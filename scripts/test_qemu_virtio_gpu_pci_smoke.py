@@ -32,6 +32,16 @@ WITH_SIZE = WITH_SIZE.replace("WOLFOS_VIRTIO_GPU_PCI_TEST_OK",
                               "WOLFOS_VIRTIO_GPU_PCI_TEST_OK\n"
                               "WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK")
 
+MMIO_LINE = (
+    "WOLFOS_VIRTIO_GPU_COMMON_MMIO_OK queues=2 status=0 generation=0 "
+    "ro=1 uc=1 pages=1 writes=0 dma=0"
+)
+WITH_MMIO = WITH_SIZE.replace(
+    "WOLFOS_FRAMEBUFFER_OK 1024x768",
+    MMIO_LINE + "\nWOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_OK\n"
+    "WOLFOS_FRAMEBUFFER_OK 1024x768",
+)
+
 class VirtioGpuPciEvidenceTests(unittest.TestCase):
     def test_requires_all_exact_markers(self):
         self.assertTrue(validate(SAMPLE,33))
@@ -47,11 +57,6 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
     def test_no_fake_capability_proof(self):
         self.assertFalse(validate(SAMPLE.replace("cap_reads=64","cap_reads=0"),33))
         self.assertFalse(validate(SAMPLE.replace("dma=0","dma=1"),33))
-
-    def test_multiplier_must_fit_u32(self):
-        self.assertTrue(validate(SAMPLE.replace("multiplier=4","multiplier=4294967295"),33))
-        for invalid in ("4294967296","9999999999999999999999"):
-            self.assertFalse(validate(SAMPLE.replace("multiplier=4","multiplier="+invalid),33))
 
     def test_unknown_display_vendor_not_virtio(self):
         self.assertFalse(validate(SAMPLE.replace("vendor=1af4","vendor=1234"),33))
@@ -94,6 +99,57 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(WITH_SIZE.replace("bar_writes=4","bar_writes=2"),
                                   33,require_size=True))
 
+    def test_size_mode_rejects_duplicate_or_failed_marker(self):
+        self.assertFalse(validate(WITH_SIZE + "\n" + SIZE_LINE,33,require_size=True))
+        self.assertFalse(validate(WITH_SIZE + "\nWOLFOS_VIRTIO_GPU_BAR_SIZE_FAIL restore",
+                                  33,require_size=True))
+        self.assertFalse(validate(WITH_SIZE.replace("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK",
+                                                   "WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_FAILED"),
+                                  33,require_size=True))
+
+    def test_mmio_requires_real_proof_and_excludes_other_flavors(self):
+        self.assertTrue(validate(WITH_MMIO, 33, require_mmio=True))
+        self.assertFalse(validate(WITH_SIZE, 33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO, 33, require_size=True))
+        self.assertFalse(validate(WITH_MMIO, 33))
+
+    def test_mmio_rejects_malformed_duplicate_and_fake_readonly(self):
+        self.assertFalse(validate(WITH_MMIO.replace("ro=1", "ro=0"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("uc=1", "uc=0"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("writes=0", "writes=1"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO + "\n" + MMIO_LINE,
+                                  33, require_mmio=True))
+
+    def test_mmio_rejects_invalid_hardware_values_and_failure(self):
+        self.assertFalse(validate(WITH_MMIO.replace("queues=2", "queues=0"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("status=0", "status=16"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("generation=0", "generation=256"),
+                                  33, require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO + "\nWOLFOS_VIRTIO_GPU_COMMON_MMIO_FAIL map",
+                                  33, require_mmio=True))
+
+    def test_mmio_rejects_wrong_order_short_capability_and_missing_gate(self):
+        self.assertFalse(validate(
+            WITH_MMIO.replace("common_length=64", "common_length=32"),
+            33, require_mmio=True))
+        self.assertFalse(validate(
+            WITH_MMIO.replace("WOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_OK", ""),
+            33, require_mmio=True))
+        self.assertFalse(validate(
+            WITH_MMIO.replace("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK",
+                              "WOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_OK"),
+            33, require_mmio=True))
+
+    def test_multiplier_must_fit_u32(self):
+        self.assertTrue(validate(SAMPLE.replace("multiplier=4","multiplier=4294967295"),33))
+        for invalid in ("4294967296","9999999999999999999999"):
+            self.assertFalse(validate(SAMPLE.replace("multiplier=4","multiplier="+invalid),33))
+
     def test_size_must_match_common_bar_kind(self):
         wrong=WITH_SIZE.replace("kind=mem64","kind=mem32").replace("bar_writes=4","bar_writes=2")
         self.assertFalse(validate(wrong,33,require_size=True))
@@ -105,14 +161,6 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
                         ("common_offset=256","common_offset=4294967296"),
                         ("common_length=64","common_length=4294967296")):
             self.assertFalse(validate(WITH_SIZE.replace(old,new),33,require_size=True))
-
-    def test_size_mode_rejects_duplicate_or_failed_marker(self):
-        self.assertFalse(validate(WITH_SIZE + "\n" + SIZE_LINE,33,require_size=True))
-        self.assertFalse(validate(WITH_SIZE + "\nWOLFOS_VIRTIO_GPU_BAR_SIZE_FAIL restore",
-                                  33,require_size=True))
-        self.assertFalse(validate(WITH_SIZE.replace("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK",
-                                                   "WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_FAILED"),
-                                  33,require_size=True))
 
     def test_same_bar_index_requires_consistent_kind(self):
         self.assertFalse(validate(WITH_BARS.replace("notify=mem64","notify=io"),33,require_bars=True))
@@ -126,6 +174,13 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         last=WITH_BARS.replace("common=4 notify=4 isr=4 device=4",
                               "common=5 notify=5 isr=5 device=5")
         self.assertFalse(validate(last,33,require_bars=True))
+
+    def test_mmio_requires_one_complete_page_inside_aperture(self):
+        small=WITH_MMIO.replace("bytes=4096","bytes=512")
+        self.assertFalse(validate(small,33,require_mmio=True))
+        crossing=WITH_MMIO.replace("bytes=4096","bytes=8192").replace("common_offset=256","common_offset=4080")
+        self.assertFalse(validate(crossing,33,require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("queues=2","queues="+"9"*5000),33,require_mmio=True))
 
     def test_failure_and_acceleration_claims_fail(self):
         self.assertFalse(validate(SAMPLE+"\nWOLFOS_VIRTIO_GPU_PCI_CAPS_FAIL BadPointer",33))
