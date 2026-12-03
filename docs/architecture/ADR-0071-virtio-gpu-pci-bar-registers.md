@@ -10,8 +10,10 @@ checking the mandatory common/notify/ISR/device vendor capabilities.
 Classify referenced BARs as I/O, 32-bit memory, or 64-bit memory;
 disallow unavailable/zero base addresses, reserved memory BAR types,
 the high half of a 64-bit BAR, and malformed 64-bit BAR5.
-Multiple capabilities may legally reference one BAR. The host-only
-validator includes 11 tests, with a mandatory second genuine QEMU boot
+Only type-0 endpoint headers are accepted. Multiple capabilities may legally
+reference one BAR, but their reported types must agree; serial evidence also
+rejects referenced upper halves and impossible final-slot 64-bit pairs. The host-only
+validator includes 12 tests, with a mandatory second genuine QEMU boot
 and a strict serial proof, on top of the existing PCI-only smoke.
 
 Primary specification:
