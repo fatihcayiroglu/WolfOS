@@ -17,8 +17,9 @@ pub enum CapabilityError {
     MalformedCapability,
     BadBar,
     InvalidRange,
-    IncompleteTypes,
     MisalignedRange,
+    OverlappingRegions,
+    IncompleteTypes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,6 @@ pub struct VirtioGpuCapabilities {
     pub device_length: u32,
     pub notify_multiplier: u32,
     pub vendor_caps: u8,
-    /// Additional well-formed alternate capabilities, after the preferred first.
     pub alternative_caps: u8,
 }
 
@@ -63,6 +63,7 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
     let mut multiplier=0u32;
     let mut vendor_caps=0u8;
     let mut alternative_caps=0u8;
+    let mut regions: [Option<(u8,u8,u32,u32)>;MAX_HOPS]=[None;MAX_HOPS];
     let mut hops=0usize;
 
     while pointer != 0 {
@@ -112,19 +113,27 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
                 if offset % alignment != 0 {
                     return Err(CapabilityError::MisalignedRange);
                 }
-                let notify_multiplier = if kind==2 {
+                let notify_multiplier=if kind==2 {
                     if cap_len<20 { return Err(CapabilityError::MalformedCapability); }
                     let value=le32(cfg,pointer+16);
                     if value==0 { return Err(CapabilityError::InvalidRange); }
                     value
                 } else { 0 };
+                let end=offset.checked_add(length).ok_or(CapabilityError::InvalidRange)?;
+                // Alternatives of the same kind may describe the same
+                // registers. Different kinds must not alias in this profile,
+                // even if an alternative is not selected.
+                if regions.iter().flatten().any(|&(other_kind,other_bar,start,other_end)|
+                    other_kind!=kind && other_bar==bar && offset<other_end && start<end)
+                {
+                    return Err(CapabilityError::OverlappingRegions);
+                }
+                regions[usize::from(vendor_caps)]=Some((kind,bar,offset,end));
                 let ix=(kind-1) as usize;
                 if kinds[ix].is_some() {
-                    // VirtIO 1.2 permits alternatives. The device's chain
-                    // order expresses preference; preserve the first.
                     alternative_caps=alternative_caps.saturating_add(1);
                 } else {
-                    kinds[ix]=Some((bar,offset,length));
+                    kinds[ix]=Some((bar,offset,end));
                     if kind==2 { multiplier=notify_multiplier; }
                 }
                 vendor_caps=vendor_caps.saturating_add(1);
@@ -136,13 +145,13 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
         }
         pointer=next;
     }
-    let [Some((common_bar,common_offset,common_length)),Some((notify_bar,_,_)),
-         Some((isr_bar,_,_)),Some((device_bar,device_offset,device_length))]=kinds else {
+    let [Some((common_bar,common_offset,common_end)),Some((notify_bar,_,_)),
+         Some((isr_bar,_,_)),Some((device_bar,device_offset,device_end))]=kinds else {
         return Err(CapabilityError::IncompleteTypes);
     };
     Ok(VirtioGpuCapabilities {
-        common_bar,common_offset,common_length,notify_bar,isr_bar,device_bar,
-        device_offset,device_length,
+        common_bar,common_offset,common_length:common_end-common_offset,notify_bar,isr_bar,device_bar,
+        device_offset,device_length:device_end-device_offset,
         notify_multiplier:multiplier,vendor_caps,alternative_caps,
     })
 }
@@ -152,7 +161,7 @@ mod tests {
     use super::*;
     fn vendor_cap(cfg:&mut [u8;256],p:usize,next:u8,kind:u8,bar:u8,len:u32) {
         cfg[p]=9;cfg[p+1]=next;cfg[p+2]=if kind==2 {20} else {16};
-        cfg[p+3]=kind;cfg[p+4]=bar;cfg[p+8..p+12].copy_from_slice(&0x100u32.to_le_bytes());
+        cfg[p+3]=kind;cfg[p+4]=bar;cfg[p+8..p+12].copy_from_slice(&(u32::from(kind)*0x100).to_le_bytes());
         cfg[p+12..p+16].copy_from_slice(&len.to_le_bytes());
         if kind==2 {cfg[p+16..p+20].copy_from_slice(&4u32.to_le_bytes());}
     }
@@ -169,8 +178,8 @@ mod tests {
     }
     #[test]
     fn device_specific_capability_window_is_exposed_exactly() {
-        let c = inspect(&example()).expect("QEMU sample has device config");
-        assert_eq!((c.device_bar, c.device_offset, c.device_length), (4, 0x100, 16));
+        let c=inspect(&example()).unwrap();
+        assert_eq!((c.device_bar,c.device_offset,c.device_length),(4,0x400,16));
     }
     #[test]
     fn known_valid_four_required_capabilities() {
@@ -178,8 +187,8 @@ mod tests {
         assert_eq!((s.vendor_caps,s.common_bar,s.notify_bar,s.isr_bar,s.device_bar),
                    (4,4,4,4,4));
         assert_eq!(s.notify_multiplier,4);
-        assert_eq!((s.common_offset,s.common_length),(0x100,64));
         assert_eq!(s.alternative_caps,0);
+        assert_eq!((s.common_offset,s.common_length),(0x100,64));
     }
     #[test]
     fn wrong_vendor_device_or_pci_class_rejected() {
@@ -235,7 +244,7 @@ mod tests {
             assert_eq!(inspect(&c),Err(CapabilityError::MisalignedRange));
         }
         // An ISR byte has no additional alignment requirement.
-        let mut c=example();c[0x88..0x8c].copy_from_slice(&0x101u32.to_le_bytes());
+        let mut c=example();c[0x88..0x8c].copy_from_slice(&0x301u32.to_le_bytes());
         assert!(inspect(&c).is_ok());
     }
     #[test]
@@ -267,6 +276,36 @@ mod tests {
         assert_eq!(inspect(&c),Err(CapabilityError::BadBar));
         let mut c=example();c[0x4c..0x50].fill(0);
         assert_eq!(inspect(&c),Err(CapabilityError::InvalidRange));
+    }
+    #[test]
+    fn reject_aliasing_required_register_regions_in_same_bar() {
+        for offset in [0x100u32,0x13e,0xfe] {
+            let mut c=example();
+            c[0x68..0x6c].copy_from_slice(&offset.to_le_bytes());
+            c[0x6c..0x70].copy_from_slice(&4u32.to_le_bytes());
+            assert_eq!(inspect(&c),Err(CapabilityError::OverlappingRegions));
+        }
+    }
+    #[test]
+    fn alternative_may_share_its_own_kind_but_not_another_kind() {
+        let mut c=example();c[0xa1]=0xc0;
+        vendor_cap(&mut c,0xc0,0,2,4,2);
+        assert_eq!(inspect(&c).unwrap().alternative_caps,1);
+        c[0xc8..0xcc].copy_from_slice(&0x100u32.to_le_bytes());
+        assert_eq!(inspect(&c),Err(CapabilityError::OverlappingRegions));
+    }
+    #[test]
+    fn adjacent_regions_do_not_overlap() {
+        let mut c=example();
+        c[0x68..0x6c].copy_from_slice(&0x140u32.to_le_bytes());
+        assert!(inspect(&c).is_ok());
+    }
+    #[test]
+    fn matching_offsets_in_distinct_bars_do_not_alias() {
+        let mut c=example();
+        c[0x64]=2;
+        c[0x68..0x6c].copy_from_slice(&0x100u32.to_le_bytes());
+        assert!(inspect(&c).is_ok());
     }
     #[test]
     fn reject_offset_plus_length_overflow() {
