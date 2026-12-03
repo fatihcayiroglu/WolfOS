@@ -48,6 +48,11 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(SAMPLE.replace("cap_reads=64","cap_reads=0"),33))
         self.assertFalse(validate(SAMPLE.replace("dma=0","dma=1"),33))
 
+    def test_multiplier_must_fit_u32(self):
+        self.assertTrue(validate(SAMPLE.replace("multiplier=4","multiplier=4294967295"),33))
+        for invalid in ("4294967296","9999999999999999999999"):
+            self.assertFalse(validate(SAMPLE.replace("multiplier=4","multiplier="+invalid),33))
+
     def test_unknown_display_vendor_not_virtio(self):
         self.assertFalse(validate(SAMPLE.replace("vendor=1af4","vendor=1234"),33))
         self.assertFalse(validate(SAMPLE.replace("device=1050","device=1111"),33))
@@ -89,6 +94,18 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(WITH_SIZE.replace("bar_writes=4","bar_writes=2"),
                                   33,require_size=True))
 
+    def test_size_must_match_common_bar_kind(self):
+        wrong=WITH_SIZE.replace("kind=mem64","kind=mem32").replace("bar_writes=4","bar_writes=2")
+        self.assertFalse(validate(wrong,33,require_size=True))
+
+    def test_size_rejects_invalid_common_region_and_wire_bounds(self):
+        for old,new in (("common_length=64","common_length=55"),
+                        ("common_offset=256","common_offset=257"),
+                        ("bytes=4096","bytes=18446744073709551616"),
+                        ("common_offset=256","common_offset=4294967296"),
+                        ("common_length=64","common_length=4294967296")):
+            self.assertFalse(validate(WITH_SIZE.replace(old,new),33,require_size=True))
+
     def test_size_mode_rejects_duplicate_or_failed_marker(self):
         self.assertFalse(validate(WITH_SIZE + "\n" + SIZE_LINE,33,require_size=True))
         self.assertFalse(validate(WITH_SIZE + "\nWOLFOS_VIRTIO_GPU_BAR_SIZE_FAIL restore",
@@ -96,6 +113,19 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(WITH_SIZE.replace("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK",
                                                    "WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_FAILED"),
                                   33,require_size=True))
+
+    def test_same_bar_index_requires_consistent_kind(self):
+        self.assertFalse(validate(WITH_BARS.replace("notify=mem64","notify=io"),33,require_bars=True))
+        distinct=WITH_BARS.replace("common=4 notify=4","common=2 notify=4")
+        self.assertTrue(validate(distinct,33,require_bars=True))
+        self.assertTrue(validate(distinct.replace("common=mem64","common=io"),33,require_bars=True))
+
+    def test_mem64_upper_half_or_final_slot_cannot_be_referenced(self):
+        adjacent=WITH_BARS.replace("common=4 notify=4","common=3 notify=4")
+        self.assertFalse(validate(adjacent,33,require_bars=True))
+        last=WITH_BARS.replace("common=4 notify=4 isr=4 device=4",
+                              "common=5 notify=5 isr=5 device=5")
+        self.assertFalse(validate(last,33,require_bars=True))
 
     def test_failure_and_acceleration_claims_fail(self):
         self.assertFalse(validate(SAMPLE+"\nWOLFOS_VIRTIO_GPU_PCI_CAPS_FAIL BadPointer",33))

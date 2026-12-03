@@ -20,7 +20,7 @@ POLICY = (
 CAPS = re.compile(
     r"WOLFOS_VIRTIO_GPU_PCI_CAPS_OK vendor=1af4 device=1050 "
     r"common=([0-5]) notify=([0-5]) isr=([0-5]) device=([0-5]) "
-    r"multiplier=([1-9]\d*) cap_reads=64 cfg_writes=0 dma=0 accel=0"
+    r"multiplier=([1-9][0-9]{0,9}) cap_reads=64 cfg_writes=0 dma=0 accel=0"
 )
 BARS = re.compile(
     r"WOLFOS_VIRTIO_GPU_BARS_OK common=(io|mem32|mem64) "
@@ -29,7 +29,7 @@ BARS = re.compile(
 )
 SIZE = re.compile(
     r"WOLFOS_VIRTIO_GPU_BAR_SIZE_OK kind=(io|mem32|mem64) "
-    r"bytes=([1-9][0-9]*) common_offset=([0-9]+) common_length=([1-9][0-9]*) "
+    r"bytes=([1-9][0-9]{0,19}) common_offset=([0-9]{1,10}) common_length=([1-9][0-9]{0,9}) "
     r"command_writes=2 bar_writes=(2|4) restored=1 decode_stopped=1 mmio=0 dma=0"
 )
 FORBIDDEN = (
@@ -70,7 +70,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
           if row.startswith("WOLFOS_FRAMEBUFFER_OK ")]
     if (len(gpu), len(policy), len(caps), len(pci), len(proof), len(fb)) != (1,1,1,1,1,1):
         return False
-    if caps[0][1] is None:
+    if caps[0][1] is None or int(caps[0][1].group(5)) > 0xffffffff:
         return False
     if require_bars and (len(bars) != 1 or bars[0][1] is None):
         return False
@@ -85,6 +85,16 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
         return False
     if require_bars and not (caps[0][0] < bars[0][0] < pci[0]):
         return False
+    if require_bars:
+        kinds = {}
+        for index, kind in zip(caps[0][1].groups()[:4], bars[0][1].groups()):
+            index = int(index)
+            if index in kinds and kinds[index] != kind:
+                return False
+            kinds[index] = kind
+        for index, kind in kinds.items():
+            if kind == "mem64" and (index == 5 or index + 1 in kinds):
+                return False
     if require_size:
         if not (bars[0][0] < size[0][0] < pci[0] < proof[0]
                 < size_test[0] < fb[0]):
@@ -92,6 +102,10 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
         parsed = size[0][1]
         kind, bytes_txt, offset_txt, length_txt, bar_writes = parsed.groups()
         bytes_count, offset, length = int(bytes_txt), int(offset_txt), int(length_txt)
+        if (kind != bars[0][1].group(1) or bytes_count > (1 << (63 if kind == "mem64" else 31))
+                or offset > 0xffffffff or length < 56 or length > 0xffffffff
+                or offset % 4 != 0 or offset + length > 0xffffffff):
+            return False
         if (bytes_count & (bytes_count - 1)) != 0 or offset + length > bytes_count:
             return False
         if (kind == "mem64") != (bar_writes == "4"):
