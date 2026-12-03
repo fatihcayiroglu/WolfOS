@@ -13,7 +13,7 @@ impl BarKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BarError {
     MissingBar, UpperHalf64, UnsupportedType, UnassignedAddress,
-    OutOfRange,
+    OutOfRange, UnsupportedHeader,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +36,11 @@ fn le32(cfg: &[u8; 256], pos: usize) -> u32 {
 /// 64-bit pair.  PCI resource sizes are unknowable without BAR probing
 /// writes, so the caller MUST NOT treat this proof as mapping authorization.
 pub fn inspect(cfg: &[u8; 256], referenced: [u8; 4]) -> Result<BarProof, BarError> {
+    // Only type-0 endpoint headers contain six BAR registers.
+    // Bit 7 is the multifunction flag, not part of the header type.
+    if cfg[0x0e] & 0x7f != 0 {
+        return Err(BarError::UnsupportedHeader);
+    }
     let mut slots = [BarSlot::Empty; 6];
     let mut i = 0usize;
     while i < 6 {
@@ -120,6 +125,15 @@ mod tests {
         assert_eq!((p.common,p.notify,p.isr,p.device),
                    (BarKind::Memory32,BarKind::Io,BarKind::Memory64,BarKind::Memory32));
         assert_eq!(p.isr.label(),"mem64");
+    }
+    #[test]
+    fn only_type_zero_pci_headers_have_six_bars() {
+        for header in [1u8,2,0x81,0xff] {
+            let mut c=cfg();c[0x0e]=header;
+            assert_eq!(inspect(&c,[0,1,2,4]),Err(BarError::UnsupportedHeader));
+        }
+        let mut c=cfg();c[0x0e]=0x80;
+        assert!(inspect(&c,[0,1,2,4]).is_ok());
     }
     #[test]
     fn repeated_references_are_legal() {

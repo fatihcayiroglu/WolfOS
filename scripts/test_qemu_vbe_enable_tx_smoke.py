@@ -22,6 +22,16 @@ class TransactionEvidenceTests(unittest.TestCase):
     def test_realistic_reversible_transaction(self):
         self.assertTrue(validate(GOOD, 33))
 
+    def test_transaction_rejects_other_readonly_vbe_revisions(self):
+        for ident in ("b0c0", "b0c1", "b0c2", "b0c3", "b0c4"):
+            with self.subTest(ident=ident):
+                self.assertFalse(validate(GOOD.replace("id=b0c5", "id=" + ident), 33))
+
+    def test_transaction_rejects_other_enabled_control_values(self):
+        for value in (1, 33, 129, 193, 321):
+            with self.subTest(value=value):
+                self.assertFalse(validate(GOOD.replace("enabled=65", f"enabled={value}"), 33))
+
     def test_wrong_qemu_exit(self):
         self.assertFalse(validate(GOOD, 0))
 
