@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from qemu_stdvga_dispi_smoke import ATTEST
 from qemu_vbe_mode_rollback_smoke import validate as validate_mode
 
 MARKER=(
@@ -20,6 +21,12 @@ def validate(output:str, exit_code:int)->bool:
     if any(flag in output for flag in FORBIDDEN):
         return False
     rows=output.splitlines()
+    # The queue smoke accepts only the exact packed surface, not a
+    # padded pitch that is valid for the more general parent proof.
+    attest=[ATTEST.fullmatch(row) for row in rows
+            if row.startswith("WOLFOS_QEMU_DISPLAY_ATTEST_OK ")]
+    if len(attest)!=1 or attest[0] is None or int(attest[0].group(3))!=5120:
+        return False
     markers=[i for i,row in enumerate(rows)
              if row.startswith("WOLFOS_GPU_SW_QUEUE_OK")]
     mode=[i for i,row in enumerate(rows)
