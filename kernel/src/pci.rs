@@ -156,12 +156,22 @@ fn prove_qemu_common_bar_aperture(
     let mask_high=if wide {read_u32(bus,slot,function,hi_reg)} else {0};
     if wide { write_config_u32(bus,slot,function,hi_reg,original_high); }
     write_config_u32(bus,slot,function,low_reg,original_low);
+    // Never re-enable decode or bus mastering over an unrestored BAR.
+    let bars_restored=read_u32(bus,slot,function,low_reg)==original_low
+        && (!wide || read_u32(bus,slot,function,hi_reg)==original_high)
+        && (read_u32(bus,slot,function,0x04) as u16)==disabled_command;
+    if !bars_restored {
+        write_command_u16(bus,slot,function,disabled_command);
+        serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_FAIL restore_mismatch_decode_off");
+        return None;
+    }
     write_command_u16(bus,slot,function,original_command);
 
     let restored=(read_u32(bus,slot,function,0x04) as u16)==original_command
         && read_u32(bus,slot,function,low_reg)==original_low
         && (!wide || read_u32(bus,slot,function,hi_reg)==original_high);
     if !restored {
+        write_command_u16(bus,slot,function,disabled_command);
         serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_FAIL restore_mismatch");
         return None;
     }

@@ -12,6 +12,15 @@ class VbeModeRollbackEvidenceTests(unittest.TestCase):
     def test_realistic_iso_success(self):
         self.assertTrue(validate(GOOD, 33))
 
+    def test_consistent_but_wrong_original_resolution(self):
+        evidence = GOOD.replace("xres=1280", "xres=1024").replace("yres=800", "yres=768")
+        evidence = evidence.replace("width=1280 height=800", "width=1024 height=768")
+        evidence = evidence.replace("WOLFOS_FRAMEBUFFER_OK 1280x800", "WOLFOS_FRAMEBUFFER_OK 1024x768")
+        self.assertFalse(validate(evidence, 33))
+
+    def test_consistent_but_padded_original_virtual_width(self):
+        self.assertFalse(validate(GOOD.replace("virtw=1280", "virtw=1288").replace("virth=3276", "virth=3200"), 33))
+
     def test_exit_status_required(self):
         self.assertFalse(validate(GOOD, 0))
 
