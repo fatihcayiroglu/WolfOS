@@ -146,6 +146,7 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
         cursor+=count;
     }
     let mut native_seen=0u8;
+    let mut dummy_seen=false;
     let mut dtd_cursor=dtd_offset;
     while dtd_cursor+DTD_LEN<=127 {
         let item=&block[dtd_cursor..dtd_cursor+DTD_LEN];
@@ -153,6 +154,16 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
             // CTA padding must be entirely zero, including any later slots.
             break;
         }
+        // QEMU emits EDID dummy descriptors (type 0x10) in unused CTA
+        // descriptor slots. Accept only the canonical all-zero payload,
+        // never arbitrary zero-clock records or a timing after padding.
+        // Source: QEMU hw/display/edid-generate.c, edid_desc_dummy.
+        if item[3]==0x10 && item.iter().enumerate().all(|(i,b)|i==3 || *b==0) {
+            dummy_seen=true;
+            dtd_cursor+=DTD_LEN;
+            continue;
+        }
+        if dummy_seen { return Err(FullEdidError::InvalidCtaLayout); }
         let mut mode=display_edid_base::detailed_timing(item)
             .map_err(|_|FullEdidError::InvalidDetailedTiming)?
             .ok_or(FullEdidError::InvalidDetailedTiming)?;
@@ -403,6 +414,34 @@ mod tests {
             assert_eq!(parse_complete(&joined(base(),c)),
                        Err(FullEdidError::MalformedDataBlock));
         }
+    }
+    #[test]
+    fn canonical_qemu_dummy_descriptors_do_not_add_modes() {
+        let mut c=[0u8;128];
+        c[0]=2;c[1]=3;c[2]=11;
+        c[4]=0x46;c[5..11].copy_from_slice(&[125,101,96,89,31,97]);
+        for offset in (11..=109).step_by(DTD_LEN) { c[offset+3]=0x10; }
+        checksum(&mut c);
+        let modes=parse_complete(&joined(base(),c)).unwrap();
+        assert_eq!(modes.len(),7);
+        assert_eq!(modes.modes().iter().filter(|m|m.preferred).count(),1);
+        // Dummy descriptors must never satisfy the native-DTD count.
+        c[3]=1;checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidNativeCount));
+    }
+    #[test]
+    fn reject_malformed_dummy_and_timing_after_dummy() {
+        let mut c=extension();c[10]=0x10;c[12]=1;checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidDetailedTiming));
+        let mut c=extension();c[10]=0x10;
+        c[25..33].copy_from_slice(&base()[54..62]);checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidCtaLayout));
+        let mut c=extension();c[28]=0x10;checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidCtaLayout));
     }
     #[test]
     fn reject_nonzero_zero_clock_cta_record() {
