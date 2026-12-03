@@ -533,6 +533,125 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
             "WOLFOS_VIRTIO_GPU_CONTROLQ_TX_TEST_OK"),
             33,require_notify_ro=True))
 
+    def test_notify_rejects_unbounded_wire_numbers(self):
+        for value in ("notify_off=0", "multiplier=4", "cap_offset=768", "cap_length=16"):
+            forged = NOTIFY_LINE.replace(value, value.split("=")[0] + "=" + "9"*5000)
+            self.assertNotEqual(forged, NOTIFY_LINE)
+            self.assertFalse(validate(WITH_NOTIFY.replace(NOTIFY_LINE, forged),
+                                      33, require_notify_ro=True))
+
+    def test_queue_tx_rejects_unbounded_wire_number(self):
+        forged = TX_LINE.replace("layout_n=256", "layout_n=" + "9"*5000)
+        self.assertNotEqual(forged, TX_LINE)
+        self.assertFalse(validate(WITH_QUEUE_TX.replace(TX_LINE, forged),
+                                  33, require_queue_tx=True))
+
+    def test_pmm_rejects_unbounded_wire_number(self):
+        forged = PMM_LINE.replace("layout_n=256", "layout_n=" + "9"*5000)
+        self.assertFalse(validate(WITH_PMM.replace(PMM_LINE, forged),
+                                  33, require_pmm=True))
+
+    def test_pmm_rejects_out_of_order_evidence(self):
+        gate = "WOLFOS_VIRTIO_GPU_CONTROLQ_PMM_TEST_OK"
+        previous = "WOLFOS_VIRTIO_GPU_CONTROLQ_RO_TEST_OK"
+        reversed_proof = WITH_PMM.replace(PMM_LINE + "\n" + gate,
+                                          gate + "\n" + PMM_LINE)
+        self.assertNotEqual(reversed_proof, WITH_PMM)
+        self.assertFalse(validate(reversed_proof, 33, require_pmm=True))
+        early_proof = WITH_PMM.replace(PMM_LINE + "\n", "")
+        early_proof = early_proof.replace(previous, PMM_LINE + "\n" + previous)
+        self.assertNotEqual(early_proof, WITH_PMM)
+        self.assertFalse(validate(early_proof, 33, require_pmm=True))
+
+    def test_controlq_rejects_unbounded_wire_numbers(self):
+        for field in ("queues", "size", "notify_off", "layout_n",
+                      "desc_bytes", "avail_bytes", "used_bytes"):
+            import re
+            forged = re.sub(r"(?<= )" + field + r"=[0-9]+",
+                            field + "=" + "9"*5000, CONTROLQ_LINE)
+            self.assertNotEqual(forged, CONTROLQ_LINE)
+            self.assertFalse(validate(WITH_CONTROLQ.replace(CONTROLQ_LINE, forged),
+                                      33, require_controlq=True))
+
+    def test_controlq_requires_at_least_two_descriptors(self):
+        for size, desc, avail, used in ((1,16,8,14), (2,32,10,22)):
+            evidence = WITH_CONTROLQ.replace("queue_size=256", "queue_size="+str(size))
+            changed = CONTROLQ_LINE.replace("size=256", "size="+str(size))
+            changed = changed.replace("layout_n=256", "layout_n="+str(size))
+            changed = changed.replace("desc_bytes=4096", "desc_bytes="+str(desc))
+            changed = changed.replace("avail_bytes=518", "avail_bytes="+str(avail))
+            changed = changed.replace("used_bytes=2054", "used_bytes="+str(used))
+            evidence = evidence.replace(CONTROLQ_LINE, changed)
+            self.assertEqual(validate(evidence,33,require_controlq=True), size == 2)
+
+    def test_negotiation_rejects_out_of_order_markers(self):
+        gate = "WOLFOS_VIRTIO_GPU_FEATURE_NEGOTIATION_TEST_OK"
+        bank_gate = "WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_TEST_OK"
+        reversed_proof = WITH_NEGOTIATION.replace(
+            NEGOTIATION_LINE + "\n" + gate,
+            gate + "\n" + NEGOTIATION_LINE)
+        self.assertFalse(validate(reversed_proof, 33, require_negotiation=True))
+        early_proof = WITH_NEGOTIATION.replace(NEGOTIATION_LINE + "\n", "")
+        early_proof = early_proof.replace(bank_gate, NEGOTIATION_LINE + "\n" + bank_gate)
+        self.assertFalse(validate(early_proof, 33, require_negotiation=True))
+
+    def test_bank1_rejects_unbounded_wire_numbers(self):
+        for old in ("bank0=2", "bank1=1"):
+            self.assertFalse(validate(WITH_BANK1.replace(old, old[:-1] + "9"*5000),
+                                      33, require_bank1=True))
+
+    def test_preflight_rejects_unbounded_wire_numbers(self):
+        for old, new in (("features=2", "features=" + "9"*5000),
+                         ("queue_size=256", "queue_size=" + "9"*5000)):
+            self.assertFalse(validate(WITH_PREFLIGHT.replace(old, new),
+                                      33, require_preflight=True))
+
+    def test_multiplier_must_fit_u32(self):
+        self.assertTrue(validate(SAMPLE.replace("multiplier=4","multiplier=4294967295"),33))
+        for invalid in ("4294967296","9999999999999999999999"):
+            self.assertFalse(validate(SAMPLE.replace("multiplier=4","multiplier="+invalid),33))
+
+    def test_size_must_match_common_bar_kind(self):
+        wrong=WITH_SIZE.replace("kind=mem64","kind=mem32").replace("bar_writes=4","bar_writes=2")
+        self.assertFalse(validate(wrong,33,require_size=True))
+
+    def test_size_rejects_invalid_common_region_and_wire_bounds(self):
+        for old,new in (("common_length=64","common_length=55"),
+                        ("common_offset=256","common_offset=257"),
+                        ("bytes=4096","bytes=18446744073709551616"),
+                        ("common_offset=256","common_offset=4294967296"),
+                        ("common_length=64","common_length=4294967296")):
+            self.assertFalse(validate(WITH_SIZE.replace(old,new),33,require_size=True))
+
+    def test_same_bar_index_requires_consistent_kind(self):
+        self.assertFalse(validate(WITH_BARS.replace("notify=mem64","notify=io"),33,require_bars=True))
+        distinct=WITH_BARS.replace("common=4 notify=4","common=2 notify=4")
+        self.assertTrue(validate(distinct,33,require_bars=True))
+        self.assertTrue(validate(distinct.replace("common=mem64","common=io"),33,require_bars=True))
+
+    def test_mem64_upper_half_or_final_slot_cannot_be_referenced(self):
+        adjacent=WITH_BARS.replace("common=4 notify=4","common=3 notify=4")
+        self.assertFalse(validate(adjacent,33,require_bars=True))
+        last=WITH_BARS.replace("common=4 notify=4 isr=4 device=4",
+                              "common=5 notify=5 isr=5 device=5")
+        self.assertFalse(validate(last,33,require_bars=True))
+
+    def test_mmio_requires_one_complete_page_inside_aperture(self):
+        small=WITH_MMIO.replace("bytes=4096","bytes=512")
+        self.assertFalse(validate(small,33,require_mmio=True))
+        crossing=WITH_MMIO.replace("bytes=4096","bytes=8192").replace("common_offset=256","common_offset=4080")
+        self.assertFalse(validate(crossing,33,require_mmio=True))
+        self.assertFalse(validate(WITH_MMIO.replace("queues=2","queues="+"9"*5000),33,require_mmio=True))
+
+    def test_device_proof_requires_measured_bar_and_bounded_wire_fields(self):
+        separate=WITH_DEVICE.replace("device=4 multiplier=4","device=2 multiplier=4")
+        self.assertFalse(validate(separate,33,require_device=True))
+        self.assertTrue(validate(WITH_DEVICE.replace("capsets=0","capsets=4294967295"),
+                                 33,require_device=True))
+        for field in ("scanouts=1","capsets=0","events=0"):
+            self.assertFalse(validate(WITH_DEVICE.replace(field,field.split("=")[0]+"="+"9"*5000),
+                                      33,require_device=True))
+
     def test_failure_and_acceleration_claims_fail(self):
         self.assertFalse(validate(SAMPLE+"\nWOLFOS_VIRTIO_GPU_PCI_CAPS_FAIL BadPointer",33))
         self.assertFalse(validate(SAMPLE+"\nWOLFOS_GPU_DRIVER_LOADED",33))

@@ -247,7 +247,7 @@ pub fn verify(hhdm:u64, entries:&[&Entry], window:pci::QemuBarWindow, layout:que
 
     // Fail closed: if any MMIO queue physical address was written and reset
     // could not be proven, deliberately quarantine frames until VM teardown.
-    let may_free=!exposed_to_device || reset_confirmed;
+    let may_free=tx::may_release_frames(exposed_to_device, reset_confirmed);
     let mut released=0usize;
     let mut free_errors=0usize;
     if may_free {
