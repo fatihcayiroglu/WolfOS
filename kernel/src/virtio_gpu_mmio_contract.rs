@@ -27,12 +27,16 @@ pub enum WindowError {
 }
 
 pub fn check(window:Window)->Result<Span,WindowError> {
+    check_with_minimum(window,56)
+}
+
+pub fn check_with_minimum(window:Window,minimum:u32)->Result<Span,WindowError> {
     if !window.is_memory {return Err(WindowError::NotMmio);}
     if window.bar_base==0 {return Err(WindowError::Unassigned);}
     if window.bar_bytes==0 || !window.bar_bytes.is_power_of_two()
         || window.bar_base%window.bar_bytes!=0
     {return Err(WindowError::BadAperture);}
-    if window.length<56 {return Err(WindowError::TooShort);}
+    if window.length<minimum {return Err(WindowError::TooShort);}
     if window.offset%4!=0 {return Err(WindowError::MisalignedOffset);}
     let bar_end=window.bar_base.checked_add(window.bar_bytes)
         .ok_or(WindowError::Overflow)?;
@@ -127,6 +131,18 @@ mod tests {
         assert_eq!(check(w),Err(WindowError::MisalignedOffset));
         let mut w=win();w.bar_base=1u64<<52;
         assert_eq!(check(w),Err(WindowError::UnsupportedPhysicalAddress));
+    }
+    #[test]
+    fn sixteen_byte_gpu_device_config_region_is_supported_without_loosening_common() {
+        let mut w=win();w.length=16;
+        assert_eq!(check(w),Err(WindowError::TooShort));
+        assert!(check_with_minimum(w,16).is_ok());
+        w.length=15;
+        assert_eq!(check_with_minimum(w,16),Err(WindowError::TooShort));
+        w.length=16;w.offset=0x101;
+        assert_eq!(check_with_minimum(w,16),Err(WindowError::MisalignedOffset));
+        w.offset=0x100;w.bar_base=1u64<<52;
+        assert_eq!(check_with_minimum(w,16),Err(WindowError::UnsupportedPhysicalAddress));
     }
     #[test]
     fn common_field_offsets_are_stable() {
