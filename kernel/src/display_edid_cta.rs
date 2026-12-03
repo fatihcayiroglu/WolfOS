@@ -113,6 +113,7 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
         }
         match tag {
             2 => {
+                if count==0 { return Err(FullEdidError::MalformedDataBlock); }
                 // CTA Video Data Block, with narrow canonical VIC support.
                 for raw in &block[cursor..cursor+count] {
                     if *raw==0 { return Err(FullEdidError::UnsupportedVic); }
@@ -128,8 +129,15 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
                     modes.insert(nominal_vic(vic,native)?)?;
                 }
             }
-            1 | 4 => {
-                // Audio and speaker metadata cannot add video timings.
+            1 => {
+                // Each short audio descriptor occupies three bytes.
+                if count==0 || count%3!=0 {
+                    return Err(FullEdidError::MalformedDataBlock);
+                }
+            }
+            4 => {
+                // Speaker allocation has exactly three payload bytes.
+                if count!=3 { return Err(FullEdidError::MalformedDataBlock); }
             }
             // Vendor video modes, extended YCbCr/HDR/video descriptors, etc.
             // are deliberately unparsed, so do not trust a partial mode list.
@@ -141,13 +149,16 @@ fn parse_cta(block: &[u8], modes: &mut ConnectorModes) -> Result<(), FullEdidErr
     let mut dtd_cursor=dtd_offset;
     while dtd_cursor+DTD_LEN<=127 {
         let item=&block[dtd_cursor..dtd_cursor+DTD_LEN];
-        if let Some(mut mode)=display_edid_base::detailed_timing(item)
-            .map_err(|_|FullEdidError::InvalidDetailedTiming)?
-        {
-            mode.preferred=native_seen<native_dtds;
-            native_seen+=1;
-            modes.insert(mode)?;
+        if item.iter().all(|b|*b==0) {
+            // CTA padding must be entirely zero, including any later slots.
+            break;
         }
+        let mut mode=display_edid_base::detailed_timing(item)
+            .map_err(|_|FullEdidError::InvalidDetailedTiming)?
+            .ok_or(FullEdidError::InvalidDetailedTiming)?;
+        mode.preferred=native_seen<native_dtds;
+        native_seen+=1;
+        modes.insert(mode)?;
         dtd_cursor+=DTD_LEN;
     }
     if block[dtd_cursor..127].iter().any(|b|*b!=0) {
@@ -379,9 +390,33 @@ mod tests {
     #[test]
     fn accept_non_video_audio_and_speaker_data_blocks() {
         let mut c=extension();
-        c[2]=10;c[4]=0x23;c[5]=1;c[6]=2;c[7]=3;c[8]=0x81;c[9]=0;
+        c[2]=12;c[4]=0x23;c[5]=1;c[6]=2;c[7]=3;c[8]=0x83;c[9]=0;c[10]=0;c[11]=0;
         checksum(&mut c);
         assert_eq!(parse_complete(&joined(base(),c)).unwrap().len(),1);
+    }
+    #[test]
+    fn reject_empty_video_and_malformed_audio_or_speaker_lengths() {
+        for (tag,count) in [(2u8,0u8),(1,0),(1,1),(1,2),(1,4),(4,0),(4,1),(4,2),(4,4)] {
+            let mut c=[0u8;128];
+            c[0]=2;c[1]=3;c[2]=5+count;c[4]=(tag<<5)|count;
+            checksum(&mut c);
+            assert_eq!(parse_complete(&joined(base(),c)),
+                       Err(FullEdidError::MalformedDataBlock));
+        }
+    }
+    #[test]
+    fn reject_nonzero_zero_clock_cta_record() {
+        let mut c=extension();c[7+3]=0xfc;checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidDetailedTiming));
+    }
+    #[test]
+    fn reject_dtd_after_zero_padding_slot() {
+        let mut c=extension();
+        c[25..33].copy_from_slice(&base()[54..62]);
+        checksum(&mut c);
+        assert_eq!(parse_complete(&joined(base(),c)),
+                   Err(FullEdidError::InvalidCtaLayout));
     }
     #[test]
     fn reject_non_zero_dtd_padding_and_invalid_native_count() {
