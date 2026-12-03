@@ -369,7 +369,7 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
 
     // If queue addresses were exposed and reset is unproven, quarantine all
     // five PMM frames until QEMU teardown; never risk reuse while DMA live.
-    let may_free=!exposed||reset_confirmed;
+    let may_free=crate::virtio_gpu_controlq_tx_contract::may_release_frames(exposed, reset_confirmed);
     let mut released=0usize;
     let mut errors=0usize;
     if may_free{
