@@ -12,6 +12,9 @@ consistent with OASIS VirtIO GPU 1.4 and upstream QEMU virtio_gpu.h:
 - validate little-endian fields, echoed fence, reserved/ctx/ring flags,
   size in 128-byte blocks <=1024, then parse the **entire** EDID through
   the strict parser from #300.
+- reject noncanonical request bytes or invalid request metadata before decoding;
+  the real driver still owns negotiated feature/count, unique fence allocation,
+  descriptor identity and immutable in-flight connector state.
 - check connector generation *before* and *again upon selection*.
   VIRTIO_GPU_EVENT_DISPLAY invalidates old replies and choices.
 - user-selectable resolution/Hz must also survive separate pipeline/link
