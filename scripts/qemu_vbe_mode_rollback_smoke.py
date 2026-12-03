@@ -9,7 +9,8 @@ import re
 import subprocess
 import sys
 import tempfile
-from qemu_vbe_full_state_smoke import validate as validate_full
+from qemu_stdvga_dispi_smoke import PROOF
+from qemu_vbe_full_state_smoke import REGS, validate as validate_full
 
 MARKER = (
     "WOLFOS_QEMU_VBE_MODE_ROLLBACK_OK from=1280x800 to=1024x768 "
@@ -50,6 +51,15 @@ def validate(output: str, exit_code: int) -> bool:
         if len(places) != 1:
             return False
         indexed[key] = places[0]
+    # The mode-write contract is narrower than the parent snapshot proof.
+    probe = PROOF.fullmatch(rows[indexed["probe"]])
+    before = REGS.fullmatch(rows[indexed["before"]])
+    if probe is None or before is None:
+        return False
+    if (int(probe.group(2)), int(probe.group(3))) != (1280, 800):
+        return False
+    if int(before.group(3)) != 1280:
+        return False
     idx = found[0][0]
     return (
         indexed["probe"] < indexed["before"] < indexed["enable_tx"]

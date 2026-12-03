@@ -23,7 +23,7 @@ pub struct Span {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum WindowError {
     NotMmio, Unassigned, BadAperture, Overflow, OutsideBar,
-    CrossesPage, TooShort, BadQueues, BadStatus,
+    CrossesPage, TooShort, MisalignedOffset, UnsupportedPhysicalAddress, BadQueues, BadStatus,
 }
 
 pub fn check(window:Window)->Result<Span,WindowError> {
@@ -33,6 +33,7 @@ pub fn check(window:Window)->Result<Span,WindowError> {
         || window.bar_base%window.bar_bytes!=0
     {return Err(WindowError::BadAperture);}
     if window.length<56 {return Err(WindowError::TooShort);}
+    if window.offset%4!=0 {return Err(WindowError::MisalignedOffset);}
     let bar_end=window.bar_base.checked_add(window.bar_bytes)
         .ok_or(WindowError::Overflow)?;
     let begin=window.bar_base.checked_add(u64::from(window.offset))
@@ -46,6 +47,8 @@ pub fn check(window:Window)->Result<Span,WindowError> {
         || physical_page<window.bar_base
         || physical_page.checked_add(PAGE_BYTES).ok_or(WindowError::Overflow)? > bar_end
     {return Err(WindowError::CrossesPage);}
+    // x86_64 PhysAddr cannot represent addresses above bit 51.
+    if physical_page >= (1u64<<52) {return Err(WindowError::UnsupportedPhysicalAddress);}
     Ok(Span{physical_page,page_offset})
 }
 
@@ -117,6 +120,13 @@ mod tests {
     fn reject_reserved_status_bits() {
         assert_eq!(validate_readonly(2,0x10),Err(WindowError::BadStatus));
         assert_eq!(validate_readonly(2,0xcf),Ok(()));
+    }
+    #[test]
+    fn rejects_unaligned_common_offset_and_unrepresentable_physical_page() {
+        let mut w=win();w.offset=0x101;
+        assert_eq!(check(w),Err(WindowError::MisalignedOffset));
+        let mut w=win();w.bar_base=1u64<<52;
+        assert_eq!(check(w),Err(WindowError::UnsupportedPhysicalAddress));
     }
     #[test]
     fn common_field_offsets_are_stable() {
