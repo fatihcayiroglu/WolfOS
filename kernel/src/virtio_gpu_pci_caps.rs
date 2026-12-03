@@ -25,6 +25,8 @@ pub enum CapabilityError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtioGpuCapabilities {
     pub common_bar: u8,
+    pub common_offset: u32,
+    pub common_length: u32,
     pub notify_bar: u8,
     pub isr_bar: u8,
     pub device_bar: u8,
@@ -141,12 +143,12 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
         }
         pointer=next;
     }
-    let [Some((common_bar,_,_)),Some((notify_bar,_,_)),
+    let [Some((common_bar,common_offset,common_end)),Some((notify_bar,_,_)),
          Some((isr_bar,_,_)),Some((device_bar,_,_))]=kinds else {
         return Err(CapabilityError::IncompleteTypes);
     };
     Ok(VirtioGpuCapabilities {
-        common_bar,notify_bar,isr_bar,device_bar,
+        common_bar,common_offset,common_length:common_end-common_offset,notify_bar,isr_bar,device_bar,
         notify_multiplier:multiplier,vendor_caps,alternative_caps,
     })
 }
@@ -178,6 +180,7 @@ mod tests {
                    (4,4,4,4,4));
         assert_eq!(s.notify_multiplier,4);
         assert_eq!(s.alternative_caps,0);
+        assert_eq!((s.common_offset,s.common_length),(0x100,64));
     }
     #[test]
     fn wrong_vendor_device_or_pci_class_rejected() {
@@ -215,6 +218,7 @@ mod tests {
         vendor_cap(&mut c,0xc0,0,1,5,64);
         let got=inspect(&c).unwrap();
         assert_eq!((got.common_bar,got.alternative_caps),(4,1));
+        assert_eq!((got.common_offset,got.common_length),(0x100,64));
     }
     #[test]
     fn malformed_alternative_still_fails_closed() {
