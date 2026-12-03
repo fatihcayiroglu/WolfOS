@@ -19,7 +19,7 @@ POLICY = (
 CAPS = re.compile(
     r"WOLFOS_VIRTIO_GPU_PCI_CAPS_OK vendor=1af4 device=1050 "
     r"common=([0-5]) notify=([0-5]) isr=([0-5]) device=([0-5]) "
-    r"multiplier=([1-9]\d*) cap_reads=64 cfg_writes=0 dma=0 accel=0"
+    r"multiplier=([1-9][0-9]{0,9}) cap_reads=64 cfg_writes=0 dma=0 accel=0"
 )
 FORBIDDEN = (
     "WOLFOS_VIRTIO_GPU_PCI_CAPS_FAIL",
@@ -48,7 +48,7 @@ def validate(output: str, exit_code: int) -> bool:
           if row.startswith("WOLFOS_FRAMEBUFFER_OK ")]
     if (len(gpu), len(policy), len(caps), len(pci), len(proof), len(fb)) != (1,1,1,1,1,1):
         return False
-    if caps[0][1] is None:
+    if caps[0][1] is None or int(caps[0][1].group(5)) > 0xffffffff:
         return False
     if not (gpu[0] < policy[0] < caps[0][0] < pci[0] < proof[0]
             < fb[0] < rows.index("WOLFOS_BOOT_OK")):

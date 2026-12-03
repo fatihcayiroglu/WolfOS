@@ -31,6 +31,11 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(SAMPLE.replace("cap_reads=64","cap_reads=0"),33))
         self.assertFalse(validate(SAMPLE.replace("dma=0","dma=1"),33))
 
+    def test_multiplier_must_fit_u32(self):
+        self.assertTrue(validate(SAMPLE.replace("multiplier=4","multiplier=4294967295"),33))
+        for invalid in ("4294967296","9999999999999999999999"):
+            self.assertFalse(validate(SAMPLE.replace("multiplier=4","multiplier="+invalid),33))
+
     def test_unknown_display_vendor_not_virtio(self):
         self.assertFalse(validate(SAMPLE.replace("vendor=1af4","vendor=1234"),33))
         self.assertFalse(validate(SAMPLE.replace("device=1050","device=1111"),33))

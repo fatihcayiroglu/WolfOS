@@ -18,6 +18,7 @@ pub enum CapabilityError {
     BadBar,
     InvalidRange,
     DuplicateType,
+    OverlappingRegions,
     IncompleteTypes,
 }
 
@@ -53,7 +54,7 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
     if pointer==0 { return Err(CapabilityError::NoCapabilityList); }
     let mut seen=[false;PCI_BYTES];
     let mut occupied=[false;PCI_BYTES];
-    let mut kinds: [Option<(u8,u32)>;4]=[None;4];
+    let mut kinds: [Option<(u8,u32,u32)>;4]=[None;4];
     let mut multiplier=0u32;
     let mut vendor_caps=0u8;
     let mut hops=0usize;
@@ -109,7 +110,15 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
                     multiplier=le32(cfg,pointer+16);
                     if multiplier==0 { return Err(CapabilityError::InvalidRange); }
                 }
-                kinds[(kind-1) as usize]=Some((bar,length));
+                // For this supported QEMU transport profile, required
+                // register regions in the same BAR must not alias.
+                let end=offset.checked_add(length).ok_or(CapabilityError::InvalidRange)?;
+                if kinds.iter().flatten().any(|&(other_bar,start,other_end)|
+                    other_bar==bar && offset<other_end && start<end)
+                {
+                    return Err(CapabilityError::OverlappingRegions);
+                }
+                kinds[(kind-1) as usize]=Some((bar,offset,end));
                 vendor_caps=vendor_caps.saturating_add(1);
             }
         }
@@ -119,8 +128,8 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
         }
         pointer=next;
     }
-    let [Some((common_bar,_)),Some((notify_bar,_)),
-         Some((isr_bar,_)),Some((device_bar,_))]=kinds else {
+    let [Some((common_bar,_,_)),Some((notify_bar,_,_)),
+         Some((isr_bar,_,_)),Some((device_bar,_,_))]=kinds else {
         return Err(CapabilityError::IncompleteTypes);
     };
     Ok(VirtioGpuCapabilities {
@@ -134,7 +143,7 @@ mod tests {
     use super::*;
     fn vendor_cap(cfg:&mut [u8;256],p:usize,next:u8,kind:u8,bar:u8,len:u32) {
         cfg[p]=9;cfg[p+1]=next;cfg[p+2]=if kind==2 {20} else {16};
-        cfg[p+3]=kind;cfg[p+4]=bar;cfg[p+8..p+12].copy_from_slice(&0x100u32.to_le_bytes());
+        cfg[p+3]=kind;cfg[p+4]=bar;cfg[p+8..p+12].copy_from_slice(&(u32::from(kind)*0x100).to_le_bytes());
         cfg[p+12..p+16].copy_from_slice(&len.to_le_bytes());
         if kind==2 {cfg[p+16..p+20].copy_from_slice(&4u32.to_le_bytes());}
     }
@@ -211,6 +220,27 @@ mod tests {
         assert_eq!(inspect(&c),Err(CapabilityError::BadBar));
         let mut c=example();c[0x4c..0x50].fill(0);
         assert_eq!(inspect(&c),Err(CapabilityError::InvalidRange));
+    }
+    #[test]
+    fn reject_aliasing_required_register_regions_in_same_bar() {
+        for offset in [0x100u32,0x13f,0xff] {
+            let mut c=example();
+            c[0x68..0x6c].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(inspect(&c),Err(CapabilityError::OverlappingRegions));
+        }
+    }
+    #[test]
+    fn adjacent_regions_do_not_overlap() {
+        let mut c=example();
+        c[0x68..0x6c].copy_from_slice(&0x140u32.to_le_bytes());
+        assert!(inspect(&c).is_ok());
+    }
+    #[test]
+    fn matching_offsets_in_distinct_bars_do_not_alias() {
+        let mut c=example();
+        c[0x64]=2;
+        c[0x68..0x6c].copy_from_slice(&0x100u32.to_le_bytes());
+        assert!(inspect(&c).is_ok());
     }
     #[test]
     fn reject_offset_plus_length_overflow() {
