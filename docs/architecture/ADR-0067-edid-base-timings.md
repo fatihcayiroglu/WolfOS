@@ -18,6 +18,12 @@ framebuffer or QEMU Bochs VBE reports only geometry.
   non-timing monitor information descriptors from genuine pixel clocks,
   extracts active width/height, blanking totals, 10 kHz pixel clock and
   interlace flag, and calculates refresh in millihertz (not rounded to Hz).
+- Interlaced detailed timings encode field geometry. Normalize active
+  height to the full frame and use 2*field_total+1 vertical lines for
+  the full timing. Report field refresh in millihertz (1080i60 is 60
+  fields/s, not 60 complete frames/s); reject excessive full-frame
+  totals. Pipeline interlace support remains mandatory. Synthetic 1080i
+  and malformed-total host fixtures exercise the contract.
 - Honors the EDID 1.0–1.3 preferred timing feature bit; EDID 1.4 selects
   the first valid detailed timing as preferred. Deduplicates exact timings.
 - Returns at most four verified modes without heap allocation. Its result
