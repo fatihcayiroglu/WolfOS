@@ -28,6 +28,8 @@ pub struct VirtioGpuCapabilities {
     pub common_offset: u32,
     pub common_length: u32,
     pub notify_bar: u8,
+    pub notify_offset: u32,
+    pub notify_length: u32,
     pub isr_bar: u8,
     pub device_bar: u8,
     pub device_offset: u32,
@@ -145,12 +147,13 @@ pub fn inspect(cfg: &[u8;PCI_BYTES]) -> Result<VirtioGpuCapabilities, Capability
         }
         pointer=next;
     }
-    let [Some((common_bar,common_offset,common_end)),Some((notify_bar,_,_)),
+    let [Some((common_bar,common_offset,common_end)),Some((notify_bar,notify_offset,notify_end)),
          Some((isr_bar,_,_)),Some((device_bar,device_offset,device_end))]=kinds else {
         return Err(CapabilityError::IncompleteTypes);
     };
     Ok(VirtioGpuCapabilities {
-        common_bar,common_offset,common_length:common_end-common_offset,notify_bar,isr_bar,device_bar,
+        common_bar,common_offset,common_length:common_end-common_offset,
+        notify_bar,notify_offset,notify_length:notify_end-notify_offset,isr_bar,device_bar,
         device_offset,device_length:device_end-device_offset,
         notify_multiplier:multiplier,vendor_caps,alternative_caps,
     })
@@ -187,6 +190,7 @@ mod tests {
         assert_eq!((s.vendor_caps,s.common_bar,s.notify_bar,s.isr_bar,s.device_bar),
                    (4,4,4,4,4));
         assert_eq!(s.notify_multiplier,4);
+        assert_eq!((s.notify_offset,s.notify_length),(0x200,2));
         assert_eq!(s.alternative_caps,0);
         assert_eq!((s.common_offset,s.common_length),(0x100,64));
     }
@@ -214,10 +218,12 @@ mod tests {
     #[test]
     fn valid_alternative_notify_preserves_first_preference() {
         let mut c=example();c[0xa1]=0xc0;
-        vendor_cap(&mut c,0xc0,0,2,1,2);
+        vendor_cap(&mut c,0xc0,0,2,1,8);
+        c[0xc8..0xcc].copy_from_slice(&0x600u32.to_le_bytes());
         c[0xd0..0xd4].copy_from_slice(&8u32.to_le_bytes());
         let got=inspect(&c).unwrap();
         assert_eq!((got.notify_bar,got.notify_multiplier),(4,4));
+        assert_eq!((got.notify_offset,got.notify_length),(0x200,2));
         assert_eq!((got.vendor_caps,got.alternative_caps),(5,1));
     }
     #[test]
