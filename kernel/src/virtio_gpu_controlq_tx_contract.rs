@@ -45,6 +45,11 @@ pub fn validate(
     { return Err(Error::ResetUnconfirmed); }
     Ok(())
 }
+/// Once a physical address is published, only confirmed reset permits release.
+/// Unpublished frames may be freed even if setup fails before negotiation.
+pub const fn may_release_frames(exposed: bool, reset_confirmed: bool) -> bool {
+    !exposed || reset_confirmed
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +66,12 @@ mod tests {
     }
     fn check(s:Observation)->Result<(),Error>{
         validate(s,256,0x1000,0x2000,0x3000)
+    }
+    #[test] fn frame_release_requires_reset_after_exposure() {
+        assert!(may_release_frames(false, false));
+        assert!(may_release_frames(false, true));
+        assert!(!may_release_frames(true, false));
+        assert!(may_release_frames(true, true));
     }
     #[test] fn good_transaction_reset() { assert_eq!(check(good()),Ok(())); }
     #[test] fn reject_active_before() {
