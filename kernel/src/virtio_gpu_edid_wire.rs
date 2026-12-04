@@ -21,6 +21,7 @@ pub enum VirtioEdidError {
     InvalidScanout,
     InvalidGeneration,
     InvalidFence,
+    InvalidRequestHeader,
     WrongResponseLength,
     WrongResponseType,
     WrongResponseHeader,
@@ -200,6 +201,16 @@ pub fn decode_get_edid(
     if current_generation == 0 || current_generation != request.generation {
         return Err(VirtioEdidError::StaleConnector);
     }
+    // The public request record carries both metadata and wire bytes.
+    // Reject inconsistent records rather than trusting either alone.
+    // The driver still owns negotiated feature/count and unique fence state.
+    let canonical = encode_get_edid(
+        VIRTIO_GPU_F_EDID, MAX_SCANOUTS, request.scanout,
+        request.generation, request.fence,
+    )?;
+    if canonical.bytes != request.bytes {
+        return Err(VirtioEdidError::InvalidRequestHeader);
+    }
     if response.len() != RESPONSE_LEN {
         return Err(VirtioEdidError::WrongResponseLength);
     }
@@ -351,6 +362,29 @@ mod tests {
     fn generation_and_fence_must_be_nonzero() {
         assert_eq!(encode_get_edid(2,1,0,0,1),Err(VirtioEdidError::InvalidGeneration));
         assert_eq!(encode_get_edid(2,1,0,1,0),Err(VirtioEdidError::InvalidFence));
+    }
+    #[test]
+    fn reject_mutated_request_metadata_even_with_valid_reply() {
+        let mut r=request();
+        r.scanout=MAX_SCANOUTS;
+        assert_eq!(decode_get_edid(r,9,&response(&base())),
+                   Err(VirtioEdidError::InvalidScanout));
+        let mut r=request();
+        r.fence=0;
+        let mut reply=response(&base());reply[8..16].fill(0);
+        assert_eq!(decode_get_edid(r,9,&reply),Err(VirtioEdidError::InvalidFence));
+        let mut r=request();
+        r.scanout=0;
+        assert_eq!(decode_get_edid(r,9,&response(&base())),
+                   Err(VirtioEdidError::InvalidRequestHeader));
+    }
+    #[test]
+    fn reject_noncanonical_request_wire_bytes() {
+        for offset in [0usize,4,8,16,20,24,28] {
+            let mut r=request();r.bytes[offset]^=1;
+            assert_eq!(decode_get_edid(r,9,&response(&base())),
+                       Err(VirtioEdidError::InvalidRequestHeader));
+        }
     }
     #[test]
     fn valid_base_response_chooses_firmware_advertised_1080p60_only() {
