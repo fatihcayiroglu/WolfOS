@@ -19,10 +19,12 @@ This change:
   trailing alternatives still fail closed.
 - Requires common and GPU device offsets aligned to 4 bytes, notify
   aligned to 2 bytes, ISR byte-aligned. All other previous pointer,
-  overlap and loop checks remain in force.
+  overlap and loop checks remain in force. In this QEMU profile,
+  distinct capability kinds must not overlap within a BAR, including
+  alternatives; same-kind alternatives may share their region.
 - Changes the genuine QEMU capability gate from exactly four recognized
   capabilities to **at least four**, while retaining the two existing
-  real-QEMU 1af4:1050 ISO tests. Adds four host parser tests.
+  real-QEMU 1af4:1050 ISO tests. Adds five host parser tests beyond the integrated #303 baseline.
 
 Specification: https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html
 (section 4.1.4 and preference order for duplicated vendor capabilities).

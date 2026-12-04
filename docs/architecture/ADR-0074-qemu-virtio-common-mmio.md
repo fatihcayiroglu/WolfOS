@@ -14,6 +14,9 @@ That requirement eventually needs a complete VirtIO driver, EDID/display
 capability transport, validated mode negotiation, safe rollback, persistent
 user preferences, and hotplug handling. This ADR is only a small prerequisite,
 not evidence that those end-user features are implemented.
+Automatic driver discovery, trusted package signature and compatibility checks,
+offline fallback, controlled automatic loading and Recovery rollback remain
+product requirements; none is implemented by this diagnostic.
 
 ## Decision
 
@@ -28,7 +31,7 @@ default boot or a physical-GPU driver:
 3. Carries the independently measured BAR base, aperture, common offset/length,
    and memory-vs-I/O classification to the MMIO layer. Rejects I/O BARs,
    unassigned/misaligned/overflowed windows, short common regions, cross-page
-   capabilities, and mappings overlapping RAM or the boot framebuffer.
+   capabilities, unaligned offsets and unrepresentable physical addresses, and mappings overlapping RAM or the boot framebuffer.
 4. On the BSP, with interrupts disabled and before any AP starts, maps exactly
    **one 4KiB page** at private virtual slot `0x0000_4000_0000_3000`.
    Leaf permissions are PRESENT + NO_CACHE + WRITE_THROUGH, **not** writable or

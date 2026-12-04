@@ -24,12 +24,15 @@ For exact QEMU `1af4:1050`, only in feature
    hardware-emulated masks and restore every original BAR immediately
    with no early-exit path. A 64-bit BAR is treated as a paired low/high
    register.
-4. Restore COMMAND exactly, re-read original BARs and COMMAND, and
-   refuse success on any mismatch. Validate power-of-two aperture,
+4. Verify both restored BAR dwords while decode and mastering are still
+   disabled. Only then restore COMMAND exactly and re-read BARs and COMMAND.
+   On mismatch, attempt to keep decode/mastering disabled and fail the boot; never
+   report a successful rollback. Validate power-of-two aperture,
    naturally aligned base and complete in-range common configuration.
 5. Emit precise `WOLFOS_VIRTIO_GPU_BAR_SIZE_OK` and boot proof only
    after full rollback + mathematical checks. Mandatory real QEMU smoke
-   and strict Python evidence reject missing, forged or duplicate proof.
+   and strict Python evidence reject missing, forged or duplicate proof,
+   including inconsistent BAR kinds and out-of-range common regions.
 
 ## Rules and limits
 
