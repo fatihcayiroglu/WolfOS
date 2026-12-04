@@ -15,7 +15,9 @@ Do not interpret an unsupported VIC as another timing. Do not silently ignore
 unknown video-capable block families (vendor-specific HDMI codes, YCbCr 4:2:0,
 HDR, other extended blocks): fail the entire parse so we cannot present a
 misleading "complete" automatic mode list. Audio and speaker blocks cannot
-advertise video timings and can be ignored after exact bounds validation.
+advertise video timings and can be ignored after exact bounds and payload-length
+validation. Video blocks cannot be empty. CTA detailed timing records must be
+contiguous, followed only by zero padding; zero-clock nonzero records are rejected.
 Native SVD and CTA-native DTD flags may upgrade a timing's preference; exact
 duplicate timings are merged. All refreshes are integer millihertz; 640x480
 VIC 1 is 59,940 mHz, not 60,000 mHz.
