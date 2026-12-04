@@ -69,10 +69,14 @@ mod tests{
     }
     #[test] fn refuses_missing_completion(){
         assert_eq!(validate(256,0,0,408,&good()),Err(Error::BadUsedIndex));
+        assert_eq!(validate(256,2,0,408,&good()),Err(Error::BadUsedIndex));
+        assert_eq!(validate(256,u16::MAX,0,408,&good()),Err(Error::BadUsedIndex));
     }
     #[test] fn refuses_wrong_head_or_size(){
         assert_eq!(validate(256,1,1,408,&good()),Err(Error::BadUsedHead));
         assert_eq!(validate(256,1,0,24,&good()),Err(Error::BadUsedLength));
+        assert_eq!(validate(256,1,0,409,&good()),Err(Error::BadUsedLength));
+        assert_eq!(validate(256,1,0,u32::MAX,&good()),Err(Error::BadUsedLength));
         assert_eq!(validate(1,1,0,408,&good()),Err(Error::QueueTooSmall));
     }
     #[test] fn refuses_wrong_response_type_or_flags(){

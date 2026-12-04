@@ -4,7 +4,10 @@
 The ordinary PCI modes are read-only. --size requires a QEMU-only, bounded,
 fully restored BAR-size probe. --mmio additionally proves one volatile
 read-only common-config MMIO mapping, and --device adds GPU-specific
-scanout/capset reads. --preflight adds GPU feature-bank and controlq\ncapacity readback. --bank1 adds a QEMU-only two-write selector\ntransaction with exact rollback. No DMA, configured queues,
+scanout/capset reads. --preflight adds GPU feature-bank and controlq
+capacity readback. --bank1 adds a QEMU-only two-write selector
+transaction with exact rollback. --negotiate adds the feature handshake
+and mandatory reset. All pages unmap before boot. No DMA, configured queues,
 physical GPU, disk, or driver binding.
 """
 from pathlib import Path
@@ -23,7 +26,7 @@ POLICY = (
 CAPS = re.compile(
     r"WOLFOS_VIRTIO_GPU_PCI_CAPS_OK vendor=1af4 device=1050 "
     r"common=([0-5]) notify=([0-5]) isr=([0-5]) device=([0-5]) "
-    r"multiplier=([1-9]\d*) cap_reads=64 cfg_writes=0 dma=0 accel=0"
+    r"multiplier=([1-9][0-9]{0,9}) cap_reads=64 cfg_writes=0 dma=0 accel=0"
 )
 BARS = re.compile(
     r"WOLFOS_VIRTIO_GPU_BARS_OK common=(io|mem32|mem64) "
@@ -32,27 +35,27 @@ BARS = re.compile(
 )
 SIZE = re.compile(
     r"WOLFOS_VIRTIO_GPU_BAR_SIZE_OK kind=(io|mem32|mem64) "
-    r"bytes=([1-9][0-9]*) common_offset=([0-9]+) common_length=([1-9][0-9]*) "
+    r"bytes=([1-9][0-9]{0,19}) common_offset=([0-9]{1,10}) common_length=([1-9][0-9]{0,9}) "
     r"command_writes=2 bar_writes=(2|4) restored=1 decode_stopped=1 mmio=0 dma=0"
 )
 MMIO = re.compile(
-    r"WOLFOS_VIRTIO_GPU_COMMON_MMIO_OK queues=([1-9][0-9]*) "
-    r"status=([0-9]+) generation=([0-9]+) "
+    r"WOLFOS_VIRTIO_GPU_COMMON_MMIO_OK queues=([1-9][0-9]{0,2}) "
+    r"status=([0-9]{1,3}) generation=([0-9]{1,3}) "
     r"ro=1 uc=1 pages=1 writes=0 dma=0"
 )
 DEVICE = re.compile(
-    r"WOLFOS_VIRTIO_GPU_DEVICE_MMIO_OK scanouts=([1-9][0-9]*) "
-    r"capsets=([0-9]+) events=([0-9]+) "
+    r"WOLFOS_VIRTIO_GPU_DEVICE_MMIO_OK scanouts=([1-9][0-9]?) "
+    r"capsets=([0-9]{1,10}) events=([0-9]) "
     r"ro=1 uc=1 pages=1 writes=0 dma=0"
 )
 PREFLIGHT = re.compile(
     r"WOLFOS_VIRTIO_GPU_TRANSPORT_PREFLIGHT_OK feature_select=0 "
-    r"features=([0-9]+) edid=([01]) queue_select=0 queue_size=([1-9][0-9]*) "
+    r"features=([0-9]{1,10}) edid=([01]) queue_select=0 queue_size=([1-9][0-9]{0,4}) "
     r"queue_enabled=0 status=0 ro=1 uc=1 pages=1 writes=0 dma=0"
 )
 BANK1 = re.compile(
-    r"WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_OK bank0=([0-9]+) "
-    r"bank1=([0-9]+) version1=1 selector_writes=2 restored=1 "
+    r"WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_OK bank0=([0-9]{1,10}) "
+    r"bank1=([0-9]{1,10}) version1=1 selector_writes=2 restored=1 "
     r"status=0 queue_enabled=0 dma=0"
 )
 NEGOTIATION = re.compile(
@@ -61,33 +64,33 @@ NEGOTIATION = re.compile(
     r"selector_writes=2 reset=0 queue_enabled=0 dma=0"
 )
 CONTROLQ = re.compile(
-    r"WOLFOS_VIRTIO_GPU_CONTROLQ_RO_OK queues=([1-9][0-9]*) selected=0 "
-    r"size=([1-9][0-9]*) notify_off=([0-9]+) "
-    r"desc=0 driver=0 device=0 enabled=0 layout_n=([1-9][0-9]*) "
-    r"desc_bytes=([1-9][0-9]*) avail_bytes=([1-9][0-9]*) "
-    r"used_bytes=([1-9][0-9]*) ro=1 uc=1 pages=1 writes=0 dma=0"
+    r"WOLFOS_VIRTIO_GPU_CONTROLQ_RO_OK queues=([1-9][0-9]{0,4}) selected=0 "
+    r"size=([1-9][0-9]{0,4}) notify_off=([0-9]{1,5}) "
+    r"desc=0 driver=0 device=0 enabled=0 layout_n=([1-9][0-9]{0,4}) "
+    r"desc_bytes=([1-9][0-9]{0,4}) avail_bytes=([1-9][0-9]{0,4}) "
+    r"used_bytes=([1-9][0-9]{0,4}) ro=1 uc=1 pages=1 writes=0 dma=0"
 )
 CONTROLQ_PMM = re.compile(
-    r"WOLFOS_VIRTIO_GPU_CONTROLQ_PMM_OK layout_n=([1-9][0-9]*) "
+    r"WOLFOS_VIRTIO_GPU_CONTROLQ_PMM_OK layout_n=([1-9][0-9]{0,2}) "
     r"frames_allocated=3 frames_released=3 disjoint=1 zeroed=1 "
     r"pmm_leak=0 no_queue=1 dma=0"
 )
 CONTROLQ_TX = re.compile(
-    r"WOLFOS_VIRTIO_GPU_CONTROLQ_TX_OK layout_n=([1-9][0-9]*) "
+    r"WOLFOS_VIRTIO_GPU_CONTROLQ_TX_OK layout_n=([1-9][0-9]{0,2}) "
     r"desc_written=1 avail_written=1 used_written=1 queue_enabled=1 "
     r"features_ok=11 driver_ok=0 notify=0 reset=0 queue_disabled=1 "
     r"frames_released=3 pmm_leak=0 qemu_only=1"
 )
 NOTIFY_RO = re.compile(
-    r"WOLFOS_VIRTIO_GPU_NOTIFY_RO_OK queue=0 notify_off=([0-9]+) "
-    r"multiplier=([1-9][0-9]*) cap_offset=([0-9]+) "
-    r"cap_length=([1-9][0-9]*) physical_bounded=1 ro=1 "
+    r"WOLFOS_VIRTIO_GPU_NOTIFY_RO_OK queue=0 notify_off=([0-9]{1,5}) "
+    r"multiplier=([1-9][0-9]{0,9}) cap_offset=([0-9]{1,10}) "
+    r"cap_length=([1-9][0-9]{0,9}) physical_bounded=1 ro=1 "
     r"notify_reads=0 writes=0 dma=0"
 )
 DISPLAY_INFO = re.compile(
     r"WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK req=256 resp=4353 "
     r"used_idx=1 used_head=0 used_len=408 scanout0_enabled=([01]) "
-    r"width=([0-9]+) height=([0-9]+) notify_writes=1 "
+    r"width=([0-9]{1,5}) height=([0-9]{1,5}) notify_writes=1 "
     r"driver_ok=15 reset=0 queue_disabled=1 frames_allocated=5 "
     r"frames_released=5 response_dma_verified=1 pmm_leak=0 qemu_only=1"
 )
@@ -218,7 +221,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
           if row.startswith("WOLFOS_FRAMEBUFFER_OK ")]
     if (len(gpu), len(policy), len(caps), len(pci), len(proof), len(fb)) != (1,1,1,1,1,1):
         return False
-    if caps[0][1] is None:
+    if caps[0][1] is None or int(caps[0][1].group(5)) > 0xffffffff:
         return False
     if require_bars and (len(bars) != 1 or bars[0][1] is None):
         return False
@@ -282,6 +285,16 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
         return False
     if require_bars and not (caps[0][0] < bars[0][0] < pci[0]):
         return False
+    if require_bars:
+        kinds = {}
+        for index, kind in zip(caps[0][1].groups()[:4], bars[0][1].groups()):
+            index = int(index)
+            if index in kinds and kinds[index] != kind:
+                return False
+            kinds[index] = kind
+        for index, kind in kinds.items():
+            if kind == "mem64" and (index == 5 or index + 1 in kinds):
+                return False
     if require_size:
         if not (bars[0][0] < size[0][0] < pci[0] < proof[0]
                 < size_test[0] < fb[0]):
@@ -289,6 +302,10 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
         parsed = size[0][1]
         kind, bytes_txt, offset_txt, length_txt, bar_writes = parsed.groups()
         bytes_count, offset, length = int(bytes_txt), int(offset_txt), int(length_txt)
+        if (kind != bars[0][1].group(1) or bytes_count > (1 << (63 if kind == "mem64" else 31))
+                or offset > 0xffffffff or length < 56 or length > 0xffffffff
+                or offset % 4 != 0 or offset + length > 0xffffffff):
+            return False
         if (bytes_count & (bytes_count - 1)) != 0 or offset + length > bytes_count:
             return False
         if (kind == "mem64") != (bar_writes == "4"):
@@ -301,9 +318,11 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
             if not (1 <= queues <= 256 and 0 <= status <= 255
                     and status & ~0xcf == 0 and 0 <= generation <= 255):
                 return False
-            if length < 56:
+            if bytes_count < 4096 or offset % 4096 + length > 4096:
                 return False
             if require_device:
+                if caps[0][1].group(1) != caps[0][1].group(4):
+                    return False
                 if not (mmio_test[0] < device[0][0] < device_test[0] < fb[0]):
                     return False
                 scanouts, capsets, events = map(int, device[0][1].groups())
@@ -345,7 +364,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
                                 chosen = min(advertised, 256)
                                 if not (nqueues == queues and nqueues >= 2 and
                                         advertised == queue_size and
-                                        advertised <= 32768 and
+                                        2 <= advertised <= 32768 and
                                         advertised & (advertised-1) == 0 and
                                         0 <= notify_offset <= 65535 and
                                         selected == chosen and
@@ -373,7 +392,12 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
                                              cap_offset, cap_length) = map(
                                                 int, notify_ro[0][1].groups())
                                             if not (
+                                                0 <= notify_off <= 65535 and
                                                 notify_off == notify_offset and
+                                                2 <= multiplier <= 0xffffffff and
+                                                0 <= cap_offset <= 0xffffffff and
+                                                2 <= cap_length <= 0xffffffff and
+                                                cap_offset+cap_length <= 0xffffffff and
                                                 multiplier == int(caps[0][1].group(5)) and
                                                 multiplier >= 2 and
                                                 multiplier & (multiplier-1) == 0 and
