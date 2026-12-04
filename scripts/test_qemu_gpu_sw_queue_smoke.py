@@ -22,6 +22,11 @@ class GpuSoftwareQueueEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(GOOD.replace(MARKER,MARKER.replace("native_accel=0","native_accel=1")),33))
     def test_exact_pitch_required(self):
         self.assertFalse(validate(GOOD.replace("size=1280x800 pitch=5120","size=1280x800 pitch=4096"),33))
+    def test_attested_pitch_must_match_queue_surface(self):
+        # Parent accepts aligned padded pitch; this smoke requires 5120.
+        evidence=GOOD.replace("pitch=5120 bpp=32","pitch=5184 bpp=32")
+        self.assertNotEqual(evidence,GOOD)
+        self.assertFalse(validate(evidence,33))
     def test_two_batches_are_required(self):
         self.assertFalse(validate(GOOD.replace("submissions=2 commands=4","submissions=1 commands=4"),33))
     def test_exact_command_count_required(self):
