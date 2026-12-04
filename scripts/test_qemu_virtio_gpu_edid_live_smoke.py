@@ -64,6 +64,13 @@ class TestLiveEdidProof(unittest.TestCase):
         ]:
             with self.subTest(old=old):
                 self.assertFalse(validate_edid_marker(TEXT.replace(EDID,EDID.replace(old,new))))
+    def test_unbounded_wire_numbers_rejected(self):
+        for value in ("edid_size=128", "modes=1", "preferred_width=1920",
+                      "preferred_height=1080", "refresh_millihz=60000"):
+            forged = EDID.replace(value, value.split("=")[0] + "=" + "9"*5000)
+            self.assertNotEqual(forged, EDID)
+            self.assertFalse(validate_edid_marker(TEXT.replace(EDID, forged)))
+
     def test_reordered_acks_or_missing_display(self):
         self.assertFalse(validate_edid_marker(TEXT.replace(DISPLAY,"")))
         self.assertFalse(validate_edid_marker("\n".join((EDID,DISPLAY,
