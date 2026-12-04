@@ -45,7 +45,14 @@ impl PipelineLimits {
             && mode.height <= self.max_height
             && mode.pixel_clock_khz <= self.max_pixel_clock_khz
             && (!mode.interlaced || self.supports_interlaced)
-            && (mode.width as u64).checked_mul(mode.height as u64).is_some()
+            // Progressive scanout requires at least one clock per active
+            // pixel, even with zero blanking. Widen before multiplying:
+            // u32 dimensions and millihertz can exceed u64 in combination.
+            // Interlaced field/frame timing requires a separate contract.
+            && (mode.interlaced
+                || u128::from(mode.width) * u128::from(mode.height)
+                    * u128::from(mode.refresh_millihz)
+                    <= u128::from(mode.pixel_clock_khz) * 1_000_000)
     }
 }
 
@@ -306,6 +313,38 @@ mod tests {
             assert_eq!(choose(&[invalid],GPU,UserChoice::AUTOMATIC),
                        Err(ModeError::UnsupportedSelection));
         }
+    }
+    #[test]
+    fn progressive_clock_must_cover_active_pixels() {
+        let minimum = DisplayMode { pixel_clock_khz: 124_416, ..M1080_60 };
+        assert!(GPU.allows(minimum));
+        for pixel_clock_khz in [1, 124_415] {
+            let impossible = DisplayMode { pixel_clock_khz, ..minimum };
+            assert!(!GPU.allows(impossible));
+            assert_eq!(choose(&[impossible], GPU, UserChoice::AUTOMATIC),
+                       Err(ModeError::UnsupportedSelection));
+        }
+    }
+    #[test]
+    fn progressive_fractional_refresh_does_not_round_down_clock_requirement() {
+        let mode = DisplayMode { width: 1000, height: 1000,
+            refresh_millihz: 59_941, pixel_clock_khz: 59_940, ..M1080_60 };
+        assert!(!GPU.allows(mode));
+        assert!(GPU.allows(DisplayMode { pixel_clock_khz: 59_941, ..mode }));
+    }
+    #[test]
+    fn progressive_clock_check_cannot_overflow_on_extreme_inputs() {
+        let limits = PipelineLimits {
+            max_width: u32::MAX, max_height: u32::MAX,
+            max_pixel_clock_khz: u32::MAX, max_refresh_millihz: u32::MAX,
+            supports_interlaced: false,
+        };
+        let impossible = DisplayMode {
+            width: u32::MAX, height: u32::MAX,
+            refresh_millihz: u32::MAX, pixel_clock_khz: u32::MAX,
+            ..M1080_60
+        };
+        assert!(!limits.allows(impossible));
     }
     #[test]
     fn native_tie_chooses_highest_verified_refresh() {
