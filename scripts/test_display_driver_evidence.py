@@ -44,6 +44,25 @@ class DisplayDriverEvidenceTests(unittest.TestCase):
     def test_wrong_classification(self):
         self.assertFalse(validate_display_evidence(GOOD.replace("family=qemu", "family=unsupported")))
 
+    def test_valid_but_wrong_vendor_family(self):
+        for family in ("nvidia", "amd", "intel", "virtio", "other"):
+            with self.subTest(family=family):
+                self.assertFalse(validate_display_evidence(GOOD.replace("family=qemu", "family=" + family)))
+
+    def test_vendor_family_mapping(self):
+        for vendor, family in (("10de", "nvidia"), ("1002", "amd"),
+                               ("8086", "intel"), ("1b36", "qemu"),
+                               ("1af4", "virtio"), ("9999", "other")):
+            with self.subTest(vendor=vendor):
+                evidence = GOOD.replace("vendor=1234", "vendor=" + vendor).replace("family=qemu", "family=" + family)
+                self.assertTrue(validate_display_evidence(evidence))
+
+    def test_invalid_vendor_identity(self):
+        for vendor in ("0000", "ffff"):
+            with self.subTest(vendor=vendor):
+                evidence = GOOD.replace("vendor=1234", "vendor=" + vendor).replace("family=qemu", "family=other")
+                self.assertFalse(validate_display_evidence(evidence))
+
     def test_upper_hex(self):
         self.assertFalse(validate_display_evidence(GOOD.replace("vendor=1234", "vendor=ABCD")))
 
