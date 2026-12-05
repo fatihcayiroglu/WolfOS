@@ -12,6 +12,10 @@ FOUND = re.compile(
     r"device=([0-9a-f]{4}) bus=([0-9a-f]{2}) slot=([0-9a-f]{2})"
 )
 BOOT = "WOLFOS_DISPLAY_BOOT_POLICY backend=limine-framebuffer native_accel=0 driver_loaded=0"
+VENDOR_FAMILIES = {
+    "10de": "nvidia", "1002": "amd", "8086": "intel",
+    "1234": "qemu", "1b36": "qemu", "1af4": "virtio",
+}
 FORBIDDEN = (
     "WOLFOS_GPU_NATIVE_OK", "WOLFOS_GPU_DRIVER_LOADED",
     "native_accel=1", "driver_loaded=1", "cfg_write=1",
@@ -42,5 +46,8 @@ def validate_display_evidence(output: str) -> bool:
         f = FOUND.fullmatch(found)
         p = GPU.fullmatch(policy)
         if not f or not p or fi >= pi or f.group(1, 2) != p.group(1, 2):
+            return False
+        vendor = f.group(1)
+        if vendor in ("0000", "ffff") or p.group(3) != VENDOR_FAMILIES.get(vendor, "other"):
             return False
     return True

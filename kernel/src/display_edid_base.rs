@@ -60,9 +60,21 @@ pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidE
         return Err(EdidError::InvalidDetailedTiming);
     }
     let pixel_clock_khz = u32::from(pixel_clock_units) * 10;
-    let period_pixels = u64::from(h_total) * u64::from(v_total);
+    // Interlaced EDID DTD vertical dimensions describe one field.
+    // Expose full-frame active height and field refresh (1080i60 = 60
+    // fields/s, 30 frames/s). The two fields total 2*v_total+1 lines.
+    let interlaced = bytes[17] & 0x80 != 0;
+    let (frame_height, frame_total, fields_per_frame) = if interlaced {
+        (v_active * 2, v_total * 2 + 1, 2u64)
+    } else {
+        (v_active, v_total, 1u64)
+    };
+    if frame_height > 8192 || frame_total > 8192 {
+        return Err(EdidError::InvalidDetailedTiming);
+    }
+    let period_pixels = u64::from(h_total) * u64::from(frame_total);
     // kHz * 1000 Hz/kHz * 1000 mHz/Hz. Nearest millihertz.
-    let numerator = u64::from(pixel_clock_khz) * 1_000_000;
+    let numerator = u64::from(pixel_clock_khz) * 1_000_000 * fields_per_frame;
     let refresh_millihz = ((numerator + period_pixels / 2) / period_pixels)
         .try_into().map_err(|_| EdidError::InvalidDetailedTiming)?;
     if refresh_millihz == 0 {
@@ -70,11 +82,11 @@ pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidE
     }
     Ok(Some(DisplayMode {
         width: h_active,
-        height: v_active,
+        height: frame_height,
         refresh_millihz,
         pixel_clock_khz,
         preferred: false,
-        interlaced: bytes[17] & 0x80 != 0,
+        interlaced,
     }))
 }
 
@@ -85,8 +97,8 @@ pub fn parse_base(edid: &[u8]) -> Result<BaseModes, EdidError> {
     parse_base_inner(edid, false)
 }
 
-/// Used only after a complete EDID consumer verifies *all* advertised
-/// extension blocks. The base-only API continues to reject extensions.
+/// Only for consumers which validate all advertised extensions before
+/// returning a complete result. The public base-only API remains strict.
 pub(crate) fn parse_base_with_checked_extensions(edid: &[u8]) -> Result<BaseModes, EdidError> {
     parse_base_inner(edid, true)
 }
@@ -250,6 +262,35 @@ mod tests {
         assert!(modes.modes()[0].interlaced);
         assert_eq!(choose(modes.modes(),pipeline(),UserChoice::AUTOMATIC),
                    Err(ModeError::UnsupportedSelection));
+    }
+    #[test]
+    fn interlaced_1080i60_exposes_full_height_and_field_rate() {
+        let mut e=edid();
+        // 74.25 MHz; 2200 horizontal pixels; 540 active + 22 blank
+        // lines per field, 1125 total lines across both fields.
+        e[54..62].copy_from_slice(&[0x01,0x1d,0x80,0x18,0x71,0x1c,0x16,0x20]);
+        e[71]=0x80;
+        checksum(&mut e);
+        let modes=parse_base(&e).unwrap();
+        let mode=modes.modes()[0];
+        assert_eq!((mode.width,mode.height,mode.refresh_millihz,mode.pixel_clock_khz),
+                   (1920,1080,60_000,74_250));
+        assert!(mode.interlaced);
+        let capable=PipelineLimits { supports_interlaced:true,..pipeline() };
+        assert_eq!(choose(modes.modes(),capable,UserChoice::AUTOMATIC),Ok(mode));
+        let half_height=UserChoice {
+            resolution:ResolutionChoice::Exact{width:1920,height:540},
+            refresh:RefreshChoice::Automatic
+        };
+        assert_eq!(choose(modes.modes(),capable,half_height),
+                   Err(ModeError::UnsupportedSelection));
+    }
+    #[test]
+    fn interlaced_full_frame_total_must_fit_parser_bound() {
+        let mut e=edid();
+        // 4095 active + 2 blank field lines => 8195 full-frame total.
+        e[59]=0xff;e[60]=2;e[61]=0xf0;e[71]=0x80;checksum(&mut e);
+        assert_eq!(parse_base(&e),Err(EdidError::InvalidDetailedTiming));
     }
     #[test]
     fn old_edid_preferred_flag_controls_preference() {
