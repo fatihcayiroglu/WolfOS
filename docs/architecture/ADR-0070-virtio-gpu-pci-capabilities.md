@@ -10,6 +10,9 @@ no capability-chain loops, vendor capability ID 0x09, capacity and length
 checks, BAR indexes 0..5, sane offset/length, and the four mandatory
 VirtIO PCI capability kinds (common, notify, ISR, GPU device config).
 Reject duplicate, malformed, truncated, absent or overlapping capabilities.
+For the supported QEMU profile, required register ranges within one BAR
+must also be disjoint. Adjacent ranges and equal offsets in different BARs
+are allowed. The serial verifier bounds the multiplier to its u32 field.
 
 The QEMU-only gate starts the actual independent WolfOS kernel on an ISO:
 `qemu-system-x86_64 -M q35 -vga none -device virtio-vga`. The kernel

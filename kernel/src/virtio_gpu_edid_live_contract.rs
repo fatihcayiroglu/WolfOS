@@ -22,5 +22,8 @@ mod tests{
         assert_eq!(validate(true,2,1,1056),Err(Error::WrongDescriptor));
         assert_eq!(validate(true,2,0,32),Err(Error::WrongLength));
         assert_eq!(validate(true,3,0,1056),Err(Error::MissingSecondCompletion));
+        assert_eq!(validate(true,u16::MAX,0,1056),Err(Error::MissingSecondCompletion));
+        assert_eq!(validate(true,2,0,1057),Err(Error::WrongLength));
+        assert_eq!(validate(true,2,0,u32::MAX),Err(Error::WrongLength));
     }
 }
