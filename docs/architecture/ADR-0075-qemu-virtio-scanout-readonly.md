@@ -18,6 +18,8 @@ while still deliberately not enabling an accelerated driver.
 - This QEMU-only milestone **requires that device_config and common_config
   select the same BAR**. Reuse is safe only because the preceding test measured
   that BAR's aperture and restored its PCI COMMAND and BAR values exactly.
+  Capability lengths are derived from checked exclusive ends, not the ends
+  themselves; earlier cross-kind isolation and rollback checks remain active.
   A distinct BAR is rejected until independent sizing is implemented.
 - Reuse the single-page, overflow-checked PCI memory-window contract with a
   separate minimum of 16 bytes. Reject cross-page and RAM/framebuffer overlap.
@@ -36,7 +38,8 @@ while still deliberately not enabling an accelerated driver.
 - Require a new independent `--device` real-QEMU CI boot proving exact
   ordering: PCI caps, BAR restore, common MMIO unmap, device MMIO unmap,
   framebuffer, success. Earlier `--bars`, `--size` and `--mmio` flavors
-  must reject any unexpected GPU-specific proof.
+  must reject any unexpected GPU-specific proof. Host evidence requires the
+  same measured BAR index and bounded decimal wire fields.
 
 ## Future work
 
