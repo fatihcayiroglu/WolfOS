@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from qemu_stdvga_dispi_smoke import validate as validate_readonly
+from qemu_stdvga_dispi_smoke import PROOF, validate as validate_readonly
 
 TRANSACTION = (
     "WOLFOS_QEMU_VBE_ENABLE_TX_OK pci=1234:1111 initial=0041 "
@@ -41,6 +41,11 @@ def validate(output: str, exit_code: int) -> bool:
     probe = [index for index, row in enumerate(rows)
              if row.startswith("WOLFOS_QEMU_DISPI_PROBE_OK ")]
     if len(attest) != 1 or len(text) != 1 or len(probe) != 1:
+        return False
+    # The read-only probe permits more VBE revisions and ENABLE values
+    # than the actual register-write transaction. Bind both proof records.
+    observed = PROOF.fullmatch(rows[probe[0]])
+    if observed is None or observed.group(1) != "b0c5" or int(observed.group(5)) != 0x0041:
         return False
     if not (probe[0] < attest[0] < tx_rows[0][0] < text[0] < rows.index("WOLFOS_BOOT_OK")):
         return False
