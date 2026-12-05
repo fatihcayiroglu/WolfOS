@@ -16,6 +16,10 @@ maximum dimensions, rate and pixel clock. Allowed modes are the intersection.
 ## Implemented pure Rust policy
 - DisplayMode and PipelineLimits reject zero/invalid/unsupported timings,
   interlaced modes on unsupported pipelines and modes beyond link limits.
+- Progressive scanout must also satisfy the active-pixel clock lower bound
+  using widened integer arithmetic. This necessary bound does not verify
+  blanking or actual link bandwidth; interlaced timings need a separate
+  field/frame-rate contract.
 - UserChoice independently represents automatic/manual resolution and
   automatic/manual refresh. Unsupported exact requests are *rejected*;
   WolfOS never invents an unsupported Hz or silently overclocks the panel.
@@ -29,7 +33,7 @@ maximum dimensions, rate and pixel clock. Allowed modes are the intersection.
   confirmation deadline. On failed apply, timeout, or connector hotplug,
   the display manager MUST reapply rollback_target and verify the restored
   hardware state. Planning alone does not perform a mode switch.
-- 22 standalone host Rust tests cover preferred automatic choice, independent
+- 25 standalone host Rust tests cover preferred automatic choice, independent
   user overrides, unsupported Hz, 59.94-vs-60 exactness, overclock rejection,
   stale connector, wrong readback and deadline expiry.
 
