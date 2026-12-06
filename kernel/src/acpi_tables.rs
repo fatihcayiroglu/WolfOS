@@ -4,6 +4,7 @@
 pub const SDT_HEADER_LEN: usize = 36;
 pub const MADT_FIXED_LEN: usize = SDT_HEADER_LEN + 8;
 pub const MAX_SDT_LENGTH: usize = 1024 * 1024;
+pub const MAX_MADT_PROCESSORS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableError {
@@ -13,6 +14,8 @@ pub enum TableError {
     WrongSignature,
     InvalidRootEntries,
     InvalidMadtEntry,
+    DuplicateProcessorId,
+    TooManyProcessors,
 }
 
 pub struct Sdt<'a> {
@@ -92,6 +95,8 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         io_apics: 0, entries: 0,
     };
     let mut cursor = MADT_FIXED_LEN;
+    let mut processor_ids = [0u32; MAX_MADT_PROCESSORS];
+    let mut processor_id_count = 0;
     while cursor < bytes.len() {
         if bytes.len() - cursor < 2 { return Err(TableError::InvalidMadtEntry); }
         let kind = bytes[cursor];
@@ -104,8 +109,16 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
             0 => {
                 if length < 8 { return Err(TableError::InvalidMadtEntry); }
                 let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                if flags & 1 != 0 { summary.enabled_lapic += 1; }
-                else if flags & 2 != 0 { summary.online_capable += 1; }
+                if flags & 1 != 0 {
+                    register_processor_id(
+                        &mut processor_ids,
+                        &mut processor_id_count,
+                        u32::from(entry[3]),
+                    )?;
+                    summary.enabled_lapic += 1;
+                } else if flags & 2 != 0 {
+                    summary.online_capable += 1;
+                }
             }
             1 => {
                 if length < 12 { return Err(TableError::InvalidMadtEntry); }
@@ -114,8 +127,16 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
             9 => {
                 if length < 16 { return Err(TableError::InvalidMadtEntry); }
                 let flags = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-                if flags & 1 != 0 { summary.enabled_x2apic += 1; }
-                else if flags & 2 != 0 { summary.online_capable += 1; }
+                if flags & 1 != 0 {
+                    register_processor_id(
+                        &mut processor_ids,
+                        &mut processor_id_count,
+                        u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+                    )?;
+                    summary.enabled_x2apic += 1;
+                } else if flags & 2 != 0 {
+                    summary.online_capable += 1;
+                }
             }
             _ => {} // Unknown ACPI subtable types are forward-compatible.
         }
@@ -123,6 +144,22 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         cursor += length;
     }
     Ok(summary)
+}
+
+fn register_processor_id(
+    ids: &mut [u32; MAX_MADT_PROCESSORS],
+    count: &mut usize,
+    id: u32,
+) -> Result<(), TableError> {
+    if ids[..*count].contains(&id) {
+        return Err(TableError::DuplicateProcessorId);
+    }
+    if *count == ids.len() {
+        return Err(TableError::TooManyProcessors);
+    }
+    ids[*count] = id;
+    *count += 1;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -164,7 +201,7 @@ mod tests {
         m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
         m[44..52].copy_from_slice(&[0,8,0,1,1,0,0,0]);
         m[52..64].copy_from_slice(&[1,12,2,0,0,0,0xc0,0xfe,0,0,0,0]);
-        m[64..80].copy_from_slice(&[9,16,0,0,1,0,0,0,1,0,0,0,2,0,0,0]);
+        m[64..80].copy_from_slice(&[9,16,0,0,2,0,0,0,1,0,0,0,2,0,0,0]);
         checksum(&mut m[..80]);
         let table = parse_sdt(&m).unwrap();
         let info = parse_madt(&table).unwrap();
@@ -172,6 +209,45 @@ mod tests {
         assert_eq!(info.enabled_x2apic, 1);
         assert_eq!(info.io_apics, 1);
         assert_eq!(info.entries, 3);
+    }
+    #[test]
+    fn rejects_duplicate_enabled_apic_ids_within_and_across_record_types() {
+        let lapic = [0, 8, 0, 7, 1, 0, 0, 0];
+        let duplicate_lapic = [0, 8, 1, 7, 1, 0, 0, 0];
+        let x2apic = [9, 16, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+        for records in [
+            [&lapic[..], &duplicate_lapic[..]],
+            [&lapic[..], &x2apic[..]],
+        ] {
+            let mut bytes = sdt(b"APIC", MADT_FIXED_LEN + records.iter().map(|r| r.len()).sum::<usize>());
+            let mut offset = MADT_FIXED_LEN;
+            for record in records {
+                bytes[offset..offset + record.len()].copy_from_slice(record);
+                offset += record.len();
+            }
+            checksum(&mut bytes[..offset]);
+            let table = parse_sdt(&bytes).unwrap();
+            assert_eq!(parse_madt(&table), Err(TableError::DuplicateProcessorId));
+        }
+    }
+    #[test]
+    fn enabled_processor_count_is_bounded_to_kernel_boot_capacity() {
+        let length = MADT_FIXED_LEN + MAX_MADT_PROCESSORS * 8 + 16;
+        let mut bytes = vec![0u8; length];
+        bytes[..4].copy_from_slice(b"APIC");
+        bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        for id in 0..MAX_MADT_PROCESSORS {
+            let offset = MADT_FIXED_LEN + id * 8;
+            bytes[offset..offset + 8].copy_from_slice(&[
+                0, 8, id as u8, id as u8, 1, 0, 0, 0,
+            ]);
+        }
+        let x2apic_offset = MADT_FIXED_LEN + MAX_MADT_PROCESSORS * 8;
+        bytes[x2apic_offset..x2apic_offset + 16]
+            .copy_from_slice(&[9, 16, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0]);
+        checksum(&mut bytes);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(parse_madt(&table), Err(TableError::TooManyProcessors));
     }
     #[test]
     fn rejects_corruption_and_zero_length_records() {
