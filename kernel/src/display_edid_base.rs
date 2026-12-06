@@ -19,6 +19,7 @@ pub enum EdidError {
     UnsupportedVersion,
     UnparsedExtensions,
     InvalidDetailedTiming,
+    UnsupportedStereoTiming,
     MissingDetailedTiming,
 }
 
@@ -46,6 +47,9 @@ pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidE
         // EDID monitor name/range/serial descriptors are not timings.
         // They must not be guessed as refresh/resolution capabilities.
         return Ok(None);
+    }
+    if bytes[17] & 0x60 != 0 {
+        return Err(EdidError::UnsupportedStereoTiming);
     }
     let h_active = u32::from(bytes[2]) | (u32::from(bytes[4] & 0xf0) << 4);
     let h_blank = u32::from(bytes[3]) | (u32::from(bytes[4] & 0x0f) << 8);
@@ -262,6 +266,15 @@ mod tests {
         assert!(modes.modes()[0].interlaced);
         assert_eq!(choose(modes.modes(),pipeline(),UserChoice::AUTOMATIC),
                    Err(ModeError::UnsupportedSelection));
+    }
+    #[test]
+    fn stereo_encoded_detailed_timings_are_never_exposed_as_ordinary_modes() {
+        for stereo in [0x20, 0x40, 0x60] {
+            let mut e=edid();
+            e[54+17]=stereo;
+            checksum(&mut e);
+            assert_eq!(parse_base(&e),Err(EdidError::UnsupportedStereoTiming));
+        }
     }
     #[test]
     fn interlaced_1080i60_exposes_full_height_and_field_rate() {
