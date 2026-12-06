@@ -9,6 +9,66 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),qemu-stdvga-dispi)
+FEATURES := --features qemu-stdvga-dispi-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
+FEATURES := --features qemu-virtio-gpu-pci-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
+FEATURES := --features qemu-virtio-gpu-bars-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
+FEATURES := --features qemu-virtio-gpu-bar-size-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-common-mmio)
+FEATURES := --features qemu-virtio-gpu-common-mmio-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-device-mmio)
+FEATURES := --features qemu-virtio-gpu-device-mmio-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-transport-preflight)
+FEATURES := --features qemu-virtio-gpu-transport-preflight-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-bank1-tx)
+FEATURES := --features qemu-virtio-gpu-bank1-tx-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-negotiate)
+FEATURES := --features qemu-virtio-gpu-negotiate-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-controlq-ro)
+FEATURES := --features qemu-virtio-gpu-controlq-ro-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-controlq-pmm)
+FEATURES := --features qemu-virtio-gpu-controlq-pmm-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-controlq-tx)
+FEATURES := --features qemu-virtio-gpu-controlq-tx-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-notify-ro)
+FEATURES := --features qemu-virtio-gpu-notify-ro-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-display-info)
+FEATURES := --features qemu-virtio-gpu-display-info-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-edid-live)
+FEATURES := --features qemu-virtio-gpu-edid-live-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-resource2d)
+FEATURES := --features qemu-virtio-gpu-resource2d-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-attach-backing)
+FEATURES := --features qemu-virtio-gpu-attach-backing-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-transfer2d)
+FEATURES := --features qemu-virtio-gpu-transfer2d-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-scanout-live)
+FEATURES := --features qemu-virtio-gpu-scanout-live-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-scanout-reset)
+FEATURES := --features qemu-virtio-gpu-scanout-reset-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-native-rollback)
+FEATURES := --features qemu-virtio-gpu-native-rollback-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-desktop-scanout)
+FEATURES := --features qemu-virtio-gpu-desktop-scanout-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-damage-live)
+FEATURES := --features qemu-virtio-gpu-damage-live-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-two-dirty-rects)
+FEATURES := --features qemu-virtio-gpu-two-dirty-rects-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-window-move)
+FEATURES := --features qemu-virtio-gpu-window-move-smoke
+else ifeq ($(FLAVOR),qemu-virtio-gpu-opaque-occlusion)
+FEATURES := --features qemu-virtio-gpu-opaque-occlusion-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-enable-tx)
+FEATURES := --features qemu-stdvga-enable-tx-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-full-state)
+FEATURES := --features qemu-stdvga-full-state-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-mode-rollback)
+FEATURES := --features qemu-stdvga-mode-rollback-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-software-queue)
+FEATURES := --features qemu-stdvga-software-queue-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
@@ -73,6 +133,12 @@ else ifeq ($(FLAVOR),user-syscall)
 FEATURES := --features user-syscall-smoke
 else ifeq ($(FLAVOR),user-elf-run)
 FEATURES := --features user-elf-run-smoke
+else ifeq ($(FLAVOR),user-surface-exit)
+FEATURES := --features user-surface-exit-smoke
+else ifeq ($(FLAVOR),user-surface-ud)
+FEATURES := --features user-surface-ud-retire-smoke
+else ifeq ($(FLAVOR),user-surface-pf)
+FEATURES := --features user-surface-pf-retire-smoke
 else ifeq ($(FLAVOR),user-elf-one-load-run)
 FEATURES := --features user-elf-one-load-run-smoke
 else ifeq ($(FLAVOR),user-elf-two-pt-run)
@@ -87,6 +153,8 @@ else ifeq ($(FLAVOR),user-page-fault-retire)
 FEATURES := --features user-page-fault-retire-smoke
 else ifeq ($(FLAVOR),user-process-fault-recovery)
 FEATURES := --features user-process-fault-recovery-smoke
+else ifeq ($(FLAVOR),user-surface-fault-recovery)
+FEATURES := --features user-surface-fault-recovery-smoke
 else ifeq ($(FLAVOR),user-process)
 FEATURES := --features user-process-smoke
 else ifeq ($(FLAVOR),user-ramfs)
@@ -131,10 +199,18 @@ else ifeq ($(FLAVOR),kernel-stack-lease)
 FEATURES := --features kernel-stack-lease-smoke
 else ifeq ($(FLAVOR),user-context)
 FEATURES := --features user-context-smoke
+else ifeq ($(FLAVOR),qemu-surface-reap-pmm)
+FEATURES := --features qemu-surface-reap-pmm-smoke
 else ifeq ($(FLAVOR),process-table)
 FEATURES := --features process-table-smoke
 else ifeq ($(FLAVOR),user-file-io)
 FEATURES := --features user-file-io-smoke
+else ifeq ($(FLAVOR),user-surface-writer)
+FEATURES := --features user-surface-writer-smoke
+else ifeq ($(FLAVOR),user-surface-writer-display)
+FEATURES := --features user-surface-writer-display-smoke
+else ifeq ($(FLAVOR),user-surface-copy-hardware)
+FEATURES := --features user-surface-copy-hardware-smoke
 else ifeq ($(FLAVOR),user-copy)
 FEATURES := --features user-copy-smoke
 else ifeq ($(FLAVOR),normal)
@@ -225,6 +301,251 @@ run-uefi: iso
 smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
+
+.PHONY: qemu-virtio-gpu-pci-smoke
+qemu-virtio-gpu-pci-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-pci.iso
+
+.PHONY: qemu-virtio-gpu-bars-smoke
+qemu-virtio-gpu-bars-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-bars
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-bars.iso --bars
+
+.PHONY: qemu-virtio-gpu-bar-size-smoke
+qemu-virtio-gpu-bar-size-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-bar-size
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-bar-size.iso --size
+
+.PHONY: qemu-virtio-gpu-common-mmio-smoke
+qemu-virtio-gpu-common-mmio-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-common-mmio
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-common-mmio.iso --mmio
+
+.PHONY: qemu-virtio-gpu-device-mmio-smoke
+qemu-virtio-gpu-device-mmio-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-device-mmio
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-device-mmio.iso --device
+
+.PHONY: qemu-virtio-gpu-transport-preflight-smoke
+qemu-virtio-gpu-transport-preflight-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-transport-preflight
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-transport-preflight.iso --preflight
+
+.PHONY: qemu-virtio-gpu-bank1-tx-smoke
+qemu-virtio-gpu-bank1-tx-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-bank1-tx
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-bank1-tx.iso --bank1
+
+.PHONY: qemu-virtio-gpu-negotiate-smoke
+qemu-virtio-gpu-negotiate-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-negotiate
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-negotiate.iso --negotiate
+
+.PHONY: qemu-virtio-gpu-controlq-ro-smoke
+qemu-virtio-gpu-controlq-ro-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-controlq-ro
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-controlq-ro.iso --controlq-ro
+
+.PHONY: qemu-virtio-gpu-controlq-pmm-smoke
+qemu-virtio-gpu-controlq-pmm-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-controlq-pmm
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-controlq-pmm.iso --controlq-pmm
+
+.PHONY: qemu-virtio-gpu-controlq-tx-smoke
+qemu-virtio-gpu-controlq-tx-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-controlq-tx
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-controlq-tx.iso --controlq-tx
+
+.PHONY: qemu-virtio-gpu-notify-ro-smoke
+qemu-virtio-gpu-notify-ro-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-notify-ro
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-notify-ro.iso --notify-ro
+
+.PHONY: qemu-virtio-gpu-display-info-smoke
+qemu-virtio-gpu-display-info-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-display-info
+	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-display-info.iso --display-info
+
+.PHONY: qemu-virtio-gpu-edid-live-smoke
+qemu-virtio-gpu-edid-live-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-edid-live
+	rustc --edition=2021 --test kernel/src/virtio_gpu_edid_live_contract.rs -o $(OUT)/edid_live_contract_test
+	$(OUT)/edid_live_contract_test
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_edid_live_smoke.py
+	python3 scripts/qemu_virtio_gpu_edid_live_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-edid-live.iso
+
+.PHONY: qemu-virtio-gpu-resource2d-smoke
+qemu-virtio-gpu-resource2d-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-resource2d
+	rustc --edition=2024 --test kernel/src/virtio_gpu_resource2d_contract.rs -o $(OUT)/virtio_gpu_resource2d_contract_tests
+	$(OUT)/virtio_gpu_resource2d_contract_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_resource2d_smoke.py
+	python3 scripts/qemu_virtio_gpu_resource2d_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-resource2d.iso
+
+.PHONY: qemu-virtio-gpu-attach-backing-smoke
+qemu-virtio-gpu-attach-backing-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-attach-backing
+	rustc --edition=2024 --test kernel/src/virtio_gpu_backing_contract.rs -o $(OUT)/virtio_gpu_backing_contract_tests
+	$(OUT)/virtio_gpu_backing_contract_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_attach_backing_smoke.py
+	python3 scripts/qemu_virtio_gpu_attach_backing_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-attach-backing.iso
+
+.PHONY: qemu-virtio-gpu-transfer2d-smoke
+qemu-virtio-gpu-transfer2d-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-transfer2d
+	rustc --edition=2024 --test kernel/src/virtio_gpu_transfer2d_contract.rs -o $(OUT)/virtio_gpu_transfer2d_contract_tests
+	$(OUT)/virtio_gpu_transfer2d_contract_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_transfer2d_smoke.py
+	python3 scripts/qemu_virtio_gpu_transfer2d_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-transfer2d.iso
+
+.PHONY: qemu-virtio-gpu-scanout-live-smoke
+qemu-virtio-gpu-scanout-live-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-scanout-live
+	rustc --edition=2024 --test kernel/src/virtio_gpu_scanout_contract.rs -o $(OUT)/virtio_gpu_scanout_contract_tests
+	$(OUT)/virtio_gpu_scanout_contract_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_scanout_live_smoke.py
+	python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-scanout-live.iso
+
+.PHONY: qemu-virtio-gpu-scanout-reset-smoke
+qemu-virtio-gpu-scanout-reset-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-scanout-reset
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_scanout_reset_smoke.py
+	python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py --reset-restore $(OUT)/wolfos-qemu-virtio-gpu-scanout-reset.iso
+
+.PHONY: qemu-virtio-gpu-native-rollback-smoke
+qemu-virtio-gpu-native-rollback-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-native-rollback
+	rustc --edition=2024 --test kernel/src/virtio_gpu_scanout_contract.rs -o $(OUT)/virtio_gpu_native_rollback_contract_tests
+	$(OUT)/virtio_gpu_native_rollback_contract_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_native_rollback_smoke.py
+	python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py --native-rollback $(OUT)/wolfos-qemu-virtio-gpu-native-rollback.iso
+
+.PHONY: qemu-virtio-gpu-desktop-scanout-smoke
+qemu-virtio-gpu-desktop-scanout-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-desktop-scanout
+	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
+	$(OUT)/virtio_gpu_desktop_wire_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
+	$(OUT)/virtio_gpu_damage_tests
+	python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_desktop_scanout.py
+	python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-desktop-scanout.iso
+
+
+.PHONY: qemu-virtio-gpu-damage-live-smoke
+qemu-virtio-gpu-damage-live-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-damage-live
+	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
+	$(OUT)/virtio_gpu_damage_tests
+	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_damage_live_smoke.py
+	WOLFOS_DAMAGE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-damage-live.iso
+
+
+.PHONY: qemu-virtio-gpu-two-dirty-rects-smoke
+qemu-virtio-gpu-two-dirty-rects-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-two-dirty-rects
+	rustc --edition=2024 --test kernel/src/virtio_gpu_damage.rs -o $(OUT)/virtio_gpu_damage_tests
+	$(OUT)/virtio_gpu_damage_tests
+	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_two_dirty_rects_smoke.py
+	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-two-dirty-rects.iso
+
+
+.PHONY: qemu-virtio-gpu-window-move-smoke
+qemu-virtio-gpu-window-move-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-window-move
+	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
+	$(OUT)/virtio_gpu_desktop_wire_tests
+	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_window_move_smoke.py
+	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-window-move.iso
+
+
+.PHONY: qemu-virtio-gpu-opaque-occlusion-smoke
+qemu-virtio-gpu-opaque-occlusion-smoke:
+	$(MAKE) iso FLAVOR=qemu-virtio-gpu-opaque-occlusion
+	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
+	$(OUT)/virtio_gpu_desktop_wire_tests
+	PYTHONPATH=scripts WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 WOLFOS_OCCLUSION_LIVE=1 python3 -m unittest discover -s scripts -p test_qemu_virtio_gpu_occlusion_smoke.py
+	WOLFOS_DAMAGE_LIVE=1 WOLFOS_MULTIDAMAGE_LIVE=1 WOLFOS_WINDOW_MOVE_LIVE=1 WOLFOS_OCCLUSION_LIVE=1 python3 scripts/qemu_virtio_gpu_desktop_scanout.py $(OUT)/wolfos-qemu-virtio-gpu-opaque-occlusion.iso
+
+.PHONY: qemu-virtio-gpu-desktop-scanout-negative
+# The desktop proof must be able to fail. Two independent classes:
+#  * a lying host corrupted attestation field must abort the whole proof;
+#  * a lying host verdict must be graded, not obeyed: an early "expired" claim
+#    is refused outright, and a really elapsed window forces a verified
+#    rollback to the previous mode;
+#  * a peer that says nothing at all must not strand the guest: the guest ends
+#    the window on its own HPET clock and rolls back.
+# DESKTOP_ATTEST_FAULTS / DESKTOP_MODE_FAULTS may be narrowed locally.
+DESKTOP_ATTEST_FAULTS ?= digest nonce geometry
+DESKTOP_MODE_FAULTS ?= mode_early mode_expired mode_silent
+qemu-virtio-gpu-desktop-scanout-negative:
+	@for fault in $(DESKTOP_ATTEST_FAULTS); do \
+	  if WOLFOS_DESKTOP_FAULT=$$fault python3 scripts/qemu_virtio_gpu_desktop_scanout.py \
+	       --require-refusal $(OUT)/wolfos-qemu-virtio-gpu-desktop-scanout.iso \
+	       > $(OUT)/desktop-$$fault.log 2>&1; then \
+	    echo "OK: desktop attestation fault $$fault refused by the guest"; \
+	  else \
+	    echo "FAIL: desktop attestation fault $$fault was accepted"; exit 1; \
+	  fi; \
+	done
+	@for fault in $(DESKTOP_MODE_FAULTS); do \
+	  if WOLFOS_DESKTOP_FAULT=$$fault python3 scripts/qemu_virtio_gpu_desktop_scanout.py \
+	       $(OUT)/wolfos-qemu-virtio-gpu-desktop-scanout.iso \
+	       > $(OUT)/desktop-$$fault.log 2>&1; then \
+	    echo "OK: desktop mode-transaction fault $$fault refused by the guest"; \
+	  else \
+	    echo "FAIL: desktop mode-transaction fault $$fault was accepted"; exit 1; \
+	  fi; \
+	done
+
+.PHONY: qemu-virtio-gpu-attestation-negative
+# The attestation gate must be able to fail: a host that lies about the digest,
+# the nonce or the geometry has to be refused by the guest, loudly.
+# ATTEST_FAULTS may be narrowed locally, e.g. ATT... "FAULTS=digest".
+ATTEST_FAULTS ?= digest nonce geometry
+qemu-virtio-gpu-attestation-negative:
+	@for fault in $(ATTEST_FAULTS); do \
+	  case "$$fault" in \
+	    digest) reason=digest_mismatch ;; \
+	    nonce) reason=bad_nonce ;; \
+	    geometry) reason=wrong_geometry ;; \
+	    *) echo "FAIL: unknown attestation fault $$fault"; exit 1 ;; \
+	  esac; \
+	  if WOLFOS_ATTEST_FAULT=$$fault python3 scripts/qemu_virtio_gpu_scanout_live_smoke.py \
+	       --native-rollback $(OUT)/wolfos-qemu-virtio-gpu-native-rollback.iso \
+	       > $(OUT)/attest-$$fault.log 2>&1; then \
+	    echo "FAIL: attestation fault $$fault was not refused"; exit 1; \
+	  elif ! grep -q "WOLFOS_GPU_ATTEST_FAIL stage=active reason=$$reason " $(OUT)/attest-$$fault.log; then \
+	    echo "FAIL: attestation fault $$fault refused without matching kernel evidence"; exit 1; \
+	  else \
+	    echo "OK: attestation fault $$fault refused by the guest as $$reason"; \
+	  fi; \
+	done
+
+.PHONY: qemu-stdvga-dispi-smoke
+qemu-stdvga-dispi-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-dispi
+	python3 scripts/qemu_stdvga_dispi_smoke.py $(OUT)/wolfos-qemu-stdvga-dispi.iso
+
+.PHONY: qemu-stdvga-enable-tx-smoke
+qemu-stdvga-enable-tx-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-enable-tx
+	python3 scripts/qemu_vbe_enable_tx_smoke.py $(OUT)/wolfos-qemu-stdvga-enable-tx.iso
+
+.PHONY: qemu-stdvga-full-state-smoke
+qemu-stdvga-full-state-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-full-state
+	python3 scripts/qemu_vbe_full_state_smoke.py $(OUT)/wolfos-qemu-stdvga-full-state.iso
+
+.PHONY: qemu-stdvga-mode-rollback-smoke
+qemu-stdvga-mode-rollback-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-mode-rollback
+	python3 scripts/qemu_vbe_mode_rollback_smoke.py $(OUT)/wolfos-qemu-stdvga-mode-rollback.iso
+
+.PHONY: qemu-stdvga-software-queue-smoke
+qemu-stdvga-software-queue-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-software-queue
+	python3 scripts/qemu_gpu_sw_queue_smoke.py $(OUT)/wolfos-qemu-stdvga-software-queue.iso
 
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
@@ -328,6 +649,20 @@ user-elf-run-smoke:
 	$(MAKE) iso FLAVOR=user-elf-run
 	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-elf-run.iso
 
+.PHONY: user-surface-exit-smoke
+user-surface-exit-smoke:
+	$(MAKE) iso FLAVOR=user-surface-exit
+	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-surface-exit.iso --surface-exit
+
+.PHONY: user-surface-ud-retire-smoke user-surface-pf-retire-smoke
+user-surface-ud-retire-smoke:
+	$(MAKE) iso FLAVOR=user-surface-ud
+	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-surface-ud.iso --surface-ud
+
+user-surface-pf-retire-smoke:
+	$(MAKE) iso FLAVOR=user-surface-pf
+	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-surface-pf.iso --surface-pf
+
 user-elf-two-pt-run-smoke:
 	$(MAKE) iso FLAVOR=user-elf-two-pt-run
 	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-elf-two-pt-run.iso --two-pt
@@ -356,6 +691,11 @@ user-process-fault-recovery-smoke:
 	$(MAKE) iso FLAVOR=user-process-fault-recovery
 	python3 scripts/user_process_fault_recovery_smoke.py $(OUT)/wolfos-user-process-fault-recovery.iso
 
+.PHONY: user-surface-fault-recovery-smoke
+user-surface-fault-recovery-smoke:
+	$(MAKE) iso FLAVOR=user-surface-fault-recovery
+	python3 scripts/user_process_fault_recovery_smoke.py $(OUT)/wolfos-user-surface-fault-recovery.iso --surface
+
 user-process-smoke:
 	$(MAKE) iso FLAVOR=user-process
 	python3 scripts/user_process_smoke.py $(OUT)/wolfos-user-process.iso
@@ -372,6 +712,21 @@ user-copy-smoke:
 	$(MAKE) iso FLAVOR=user-copy
 	python3 scripts/user_copy_smoke.py $(OUT)/wolfos-user-copy.iso
 
+.PHONY: user-surface-copy-hardware-smoke
+user-surface-copy-hardware-smoke:
+	$(MAKE) iso FLAVOR=user-surface-copy-hardware
+	WOLFOS_USER_SURFACE_HARDWARE=1 python3 scripts/user_copy_smoke.py $(OUT)/wolfos-user-surface-copy-hardware.iso
+
+.PHONY: user-surface-writer-smoke
+user-surface-writer-smoke:
+	$(MAKE) iso FLAVOR=user-surface-writer
+	WOLFOS_USER_SURFACE_HARDWARE=1 WOLFOS_USER_SURFACE_WRITER=1 python3 scripts/user_copy_smoke.py $(OUT)/wolfos-user-surface-writer.iso
+
+.PHONY: user-surface-writer-display-smoke
+user-surface-writer-display-smoke:
+	$(MAKE) iso FLAVOR=user-surface-writer-display
+	python3 scripts/user_surface_writer_display_smoke.py $(OUT)/wolfos-user-surface-writer-display.iso
+
 user-file-io-smoke:
 	$(MAKE) iso FLAVOR=user-file-io
 	python3 scripts/user_file_io_smoke.py $(OUT)/wolfos-user-file-io.iso
@@ -379,6 +734,11 @@ user-file-io-smoke:
 process-table-smoke:
 	$(MAKE) iso FLAVOR=process-table
 	python3 scripts/process_table_smoke.py $(OUT)/wolfos-process-table.iso
+
+.PHONY: qemu-surface-reap-pmm-smoke
+qemu-surface-reap-pmm-smoke:
+	$(MAKE) iso FLAVOR=qemu-surface-reap-pmm
+	WOLFOS_SURFACE_REAP_PMM=1 python3 scripts/process_table_smoke.py $(OUT)/wolfos-qemu-surface-reap-pmm.iso
 
 user-context-smoke:
 	$(MAKE) iso FLAVOR=user-context
@@ -458,6 +818,40 @@ p3-ring3-four-live-smoke:
 
 test:
 	mkdir -p $(OUT)
+	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
+	$(OUT)/virtio_gpu_pci_caps_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests
+	$(OUT)/virtio_gpu_pci_bars_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_bar_size_contract.rs -o $(OUT)/virtio_gpu_bar_size_contract_tests
+	$(OUT)/virtio_gpu_bar_size_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_mmio_contract.rs -o $(OUT)/virtio_gpu_mmio_contract_tests
+	$(OUT)/virtio_gpu_mmio_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_device_mmio_contract.rs -o $(OUT)/virtio_gpu_device_mmio_contract_tests
+	$(OUT)/virtio_gpu_device_mmio_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_transport_preflight_contract.rs -o $(OUT)/virtio_gpu_transport_preflight_contract_tests
+	$(OUT)/virtio_gpu_transport_preflight_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_bank1_tx_contract.rs -o $(OUT)/virtio_gpu_bank1_tx_contract_tests
+	$(OUT)/virtio_gpu_bank1_tx_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_feature_neg_contract.rs -o $(OUT)/virtio_gpu_feature_neg_contract_tests
+	$(OUT)/virtio_gpu_feature_neg_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_controlq_ro_contract.rs -o $(OUT)/virtio_gpu_controlq_ro_contract_tests
+	$(OUT)/virtio_gpu_controlq_ro_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_controlq_tx_contract.rs -o $(OUT)/virtio_gpu_controlq_tx_contract_tests
+	$(OUT)/virtio_gpu_controlq_tx_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_notify_contract.rs -o $(OUT)/virtio_gpu_notify_contract_tests
+	$(OUT)/virtio_gpu_notify_contract_tests
+	rustc --edition=2024 --test kernel/src/virtio_gpu_display_info_contract.rs -o $(OUT)/virtio_gpu_display_info_contract_tests
+	$(OUT)/virtio_gpu_display_info_contract_tests
+	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
+	$(OUT)/display_driver_policy_tests
+	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
+	$(OUT)/display_edid_policy_tests
+	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
+	$(OUT)/gpu_sw_queue_contract_tests
+	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
+	$(OUT)/qemu_dispi_contract_tests
+	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
+	$(OUT)/qemu_display_attestation_tests
 	rustc --edition=2024 --test kernel/src/ps2_scancode_queue.rs -o $(OUT)/ps2_scancode_queue_tests
 	$(OUT)/ps2_scancode_queue_tests
 	rustc --edition=2024 --test kernel/src/ps2_keyboard.rs -o $(OUT)/ps2_keyboard_tests
@@ -473,6 +867,17 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
+	$(OUT)/virtio_gpu_desktop_wire_tests
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_surface_writer_display_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_display_driver_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_pci_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_stdvga_dispi_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_enable_tx_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_full_state_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_mode_rollback_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gpu_sw_queue_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v
@@ -570,6 +975,8 @@ test:
 	$(OUT)/ring3_irq_eoi_ledger_tests
 	rustc --edition=2024 --test kernel/src/user_irq_preempt_contract.rs -o $(OUT)/user_irq_preempt_contract_tests
 	$(OUT)/user_irq_preempt_contract_tests
+	rustc --edition=2024 --test kernel/src/user_saved_frame_ledger.rs -o $(OUT)/user_saved_frame_ledger_tests
+	$(OUT)/user_saved_frame_ledger_tests
 	rustc --edition=2024 --test kernel/src/user_fx_bank.rs -o $(OUT)/user_fx_bank_tests
 	$(OUT)/user_fx_bank_tests
 	rustc --edition=2024 --test kernel/src/high_half_stack_arena.rs -o $(OUT)/high_half_stack_arena_tests

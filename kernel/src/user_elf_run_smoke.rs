@@ -39,6 +39,12 @@ use crate::{
 };
 #[cfg(feature = "user-elf-two-pt-run-smoke")]
 use crate::{user_vm_two_pt, user_image_admission::{self, BackingPage}};
+#[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+use crate::virtio_gpu_desktop_wire::{
+    surface_ledger::{Error as SurfaceError, SurfaceLedger, State as SurfaceState},
+    surface_pixels::Identity,
+    surface_process_bridge::{open_registered, reap_counted_guarded, Error as SurfaceBridgeError},
+};
 
 mod symbols {
     include!(concat!(env!("OUT_DIR"), "/wolfos_elf_symbols.rs"));
@@ -164,6 +170,33 @@ struct OwnerCell(UnsafeCell<Option<LiveElf>>);
 // No reference escapes a slot access; retirement takes the owner permanently.
 unsafe impl Sync for OwnerCell {}
 static LIVE_ELF: OwnerCell = OwnerCell(UnsafeCell::new(None));
+
+/// Isolated smoke-only metadata surface, not physical GPU backing or a
+/// userspace mapping. No AP ever runs this BSP-only IF=0 path. All access
+/// occurs before the first IRET or after the final terminal trap, never
+/// concurrently. Production must use the trusted process/GUI lock.
+#[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+struct SurfaceSmoke {
+    ledger: SurfaceLedger<1>,
+    handle: Option<Identity>,
+    /// Last fully retired PID's identity remains for explicit stale-handle
+    /// refusal when the next real Ring3 process recycles the same slot.
+    last_retired: Option<Identity>,
+}
+#[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+struct SurfaceSmokeCell(UnsafeCell<SurfaceSmoke>);
+// SAFETY: entry and terminal exit are serial BSP-only, with interrupts
+// disabled. The stored mutable reference never escapes either critical
+// section, and no AP can access this isolated fixture.
+#[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+unsafe impl Sync for SurfaceSmokeCell {}
+#[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+static SURFACE_SMOKE: SurfaceSmokeCell =
+    SurfaceSmokeCell(UnsafeCell::new(SurfaceSmoke {
+        ledger: SurfaceLedger::new(),
+        handle: None,
+        last_retired: None,
+    }));
 
 // Fallible ELF preparation has deeper stack use than a terminal trap. Never
 // recursively prepare PID2 on the fixed 16-KiB TSS.RSP0 exception stack.
@@ -778,6 +811,58 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
         if !matches!(PROCESS_TABLE.with(|t| t.mark_running(pid, frames[0])), Ok(Ok(()))) {
             fail("process_table_running_transition")
         }
+        #[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+        {
+            // Authenticated against the SAME real process registry that
+            // marks this private CR3 RUNNING. No userspace pointer is used.
+            // The two fences are synthetic policy placeholders ONLY. No
+            // VirtIO queue is touched in this feature.
+            let fixture = &mut *SURFACE_SMOKE.0.get();
+            if fixture.handle.is_some() { fail("surface_fixture_stale_handle") }
+            let id = match PROCESS_TABLE.with(|t|
+                open_registered(t, &mut fixture.ledger, pid)
+            ) {
+                Ok(Ok(id)) if id.pid == pid && id.process_generation == pid => id,
+                _ => fail("surface_fixture_registry_admission"),
+            };
+            let transfer = pid.checked_mul(2)
+                .and_then(|value| value.checked_sub(1))
+                .unwrap_or_else(|| fail("surface_fence_overflow"));
+            let flush = pid.checked_mul(2)
+                .unwrap_or_else(|| fail("surface_flush_overflow"));
+            #[cfg(feature = "user-surface-fault-recovery-smoke")]
+            {
+                if pid == 1 {
+                    if fixture.last_retired.is_some() || id.surface_generation != 1 {
+                        fail("surface_first_owner_was_not_fresh")
+                    }
+                } else if pid == 2 {
+                    let prior = fixture.last_retired
+                        .unwrap_or_else(|| fail("surface_prior_fault_owner_missing"));
+                    if prior.pid != 1 || prior.process_generation != 1
+                        || prior.slot != id.slot
+                        || id.surface_generation <= prior.surface_generation
+                        || fixture.ledger.require_live(prior) != Err(SurfaceError::StaleHandle)
+                        || fixture.ledger.owner_remaining(1,1) != 0
+                        || fixture.ledger.close_owner(1,1) != Err(SurfaceError::StaleOwner)
+                        || fixture.ledger.begin_submit(id,1,2) != Err(SurfaceError::InvalidFence)
+                    { fail("surface_fault_recovery_stale_handle_or_gpu_fence") }
+                    serial::write_line(
+                        "WOLFOS_RING3_SURFACE_REUSE_OK old_pid=1 new_pid=2 slot_reused=1 generation_advanced=1 stale_handle_denied=1 stale_fence_denied=1"
+                    );
+                } else {
+                    fail("surface_fault_recovery_unexpected_pid")
+                }
+            }
+            if fixture.ledger.begin_submit(id,transfer,flush)!=Ok(()) {
+                fail("surface_fixture_fence_admission")
+            }
+            fixture.handle=Some(id);
+            serial::write_fmt(format_args!(
+                "WOLFOS_RING3_SURFACE_OPEN_OK pid={} registry=1 owner_generation=1 software_submit=1 gpu_dma=0\n",
+                pid,
+            ));
+        }
         // Read the actual hardware CR3 above; this table check must reject
         // freeing a RUNNING user root or any of its own PMM frames.
         if !matches!(PROCESS_TABLE.with(|t| (
@@ -950,6 +1035,67 @@ fn finish_exited(pid: u64, exit_status: u32, active: u64) -> ! {
     { fail("boot_cr3_not_restored_or_acknowledged") }
     // The audited PID ledger authorizes release ONLY after CR3
     // restoration, only for this exact owning PID, exactly once.
+    #[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
+    let owned_by_pid = {
+        // Actual hardware CPL3 has already exited through INT80 and
+        // actual boot CR3 has been restored. The only synthetic part
+        // is the deliberately unsubmitted GPU fence sequence.
+        let fixture = unsafe { &mut *SURFACE_SMOKE.0.get() };
+        let id = fixture.handle.unwrap_or_else(|| fail("surface_fixture_missing"));
+        if !matches!(
+            PROCESS_TABLE.with(|t|
+                reap_counted_guarded(t, &mut fixture.ledger, pid, boot)),
+            Ok(Err(SurfaceBridgeError::OutstandingSurfaces))
+        ) || fixture.ledger.state(id) != Ok(SurfaceState::ClosingSubmitted)
+            || fixture.ledger.release(id) != Err(SurfaceError::StillPinned)
+            || pmm::statistics().allocated_frames !=
+                ALLOCATED_BEFORE.load(Ordering::Acquire) + FRAMES
+        { fail("surface_first_guard_did_not_pin_real_ring3_pmm") }
+
+        let transfer = pid.checked_mul(2)
+            .and_then(|value| value.checked_sub(1))
+            .unwrap_or_else(|| fail("surface_fence_retire_overflow"));
+        let flush = pid.checked_mul(2)
+            .unwrap_or_else(|| fail("surface_flush_retire_overflow"));
+        if fixture.ledger.ack_flush(id,flush) != Err(SurfaceError::FlushBeforeTransfer)
+            || fixture.ledger.ack_transfer(id,transfer) != Ok(())
+            || !matches!(
+                PROCESS_TABLE.with(|t|
+                    reap_counted_guarded(t, &mut fixture.ledger, pid, boot)),
+                Ok(Err(SurfaceBridgeError::OutstandingSurfaces))
+            )
+            || fixture.ledger.state(id) != Ok(SurfaceState::ClosingTransferred)
+        { fail("surface_half_gpu_ack_early_ring3_reap") }
+
+        if fixture.ledger.ack_flush(id,flush) != Ok(())
+            || !matches!(
+                PROCESS_TABLE.with(|t|
+                    reap_counted_guarded(t, &mut fixture.ledger, pid, boot)),
+                Ok(Err(SurfaceBridgeError::OutstandingSurfaces))
+            )
+            || fixture.ledger.release(id) != Ok(id)
+        { fail("surface_retained_handle_early_ring3_reap") }
+
+        let lease = match PROCESS_TABLE.with(|t|
+            reap_counted_guarded(t, &mut fixture.ledger, pid, boot))
+        {
+            Ok(Ok((code,lease))) if code==exit_status && lease.count==FRAMES => lease,
+            _ => fail("surface_guarded_ring3_reap_or_status"),
+        };
+        if fixture.ledger.owner_remaining(pid,pid)!=0
+            || pmm::statistics().allocated_frames !=
+                ALLOCATED_BEFORE.load(Ordering::Acquire) + FRAMES
+        { fail("surface_reap_before_cpu_or_pmm_release") }
+        fixture.handle=None;
+        #[cfg(feature = "user-surface-fault-recovery-smoke")]
+        { fixture.last_retired = Some(id); }
+        serial::write_fmt(format_args!(
+            "WOLFOS_RING3_SURFACE_EXIT_GUARD_OK pid={} real_cpl3=1 restored_cr3=1 early_reap_denied=1 half_ack_denied=1 retained_handle_denied=1 software_acks=1 guarded_reap=1 real_pmm_frames={} gpu_dma=0\n",
+            pid, FRAMES,
+        ));
+        lease
+    };
+    #[cfg(not(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke")))]
     let owned_by_pid = match PROCESS_TABLE.with(|t| t.reap_with_status_counted(pid, boot)) {
         Ok(Ok((code, lease))) if code == exit_status && lease.count == FRAMES => lease,
         _ => fail("process_reap_or_exit_status"),
@@ -1065,6 +1211,204 @@ fn finish_exited(pid: u64, exit_status: u32, active: u64) -> ! {
     #[cfg(feature = "user-vfs-smoke")]
     crate::vfs_smoke::report_exit();
     serial::qemu_exit_success()
+}
+
+/// Real single-BSP CPL3->INT80 proof: the guest provided a valid pointer
+/// into its *genuine linked ELF RX user page*. Translate two disjoint
+/// 8-byte source slices via the actual active private 4-level CR3, validate
+/// every physical byte against the live ProcessTable PMM lease, and compose
+/// the resulting xRGB8888 words in a bounded kernel stack viewport.
+///
+/// Not a graphics syscall, not user-written pixel data, not GPU scanout,
+/// not DMA, and not an SMP-safe production compositor.
+#[cfg(feature = "user-surface-copy-hardware-smoke")]
+fn verify_live_user_surface_pointer(pid:u64, active:u64, guest_ptr:u64) {
+    use crate::virtio_gpu_desktop_wire::{
+        damage::Rect,
+        surface_ledger::{SurfaceLedger,Error as LedgerError},
+        surface_pixels::{CompositionReport,Identity},
+        surface_process_bridge,
+        user_surface_copy::{self,UserSurface,Error as SurfaceCopyError},
+    };
+    require_serial_bsp();
+    let (cr3,_) = Cr3::read();
+    if cr3.start_address().as_u64()!=active || pid==0 {
+        fail("cpl3_surface_authenticated_cr3")
+    }
+    // NO process/PMM lock is dropped between owner validation, page walks,
+    // bytes read and compositor completion. The test is BSP-only, IF=0.
+    let mut ledger=SurfaceLedger::<2>::new();
+    let verified=PROCESS_TABLE.with(|processes| -> bool {
+        let Some(record)=processes.snapshot(pid) else {return false};
+        if record.state != ProcessState::Running || record.cr3_root!=active {
+            return false
+        }
+        let Ok(a)=surface_process_bridge::open_registered(processes,&mut ledger,pid)
+            else {return false};
+        let Ok(b)=surface_process_bridge::open_registered(processes,&mut ledger,pid)
+            else {return false};
+        let Ok(a_rect)=Rect::checked(1,1,2,1) else {return false};
+        let Ok(b_rect)=Rect::checked(2,1,2,1) else {return false};
+        let Ok(view)=Rect::checked(0,0,5,3) else {return false};
+        let first=UserSurface {
+            identity:a,rect:a_rect,stride:2,user_va:guest_ptr,
+        };
+        let second=UserSurface {
+            identity:b,rect:b_rect,stride:2,user_va:guest_ptr+8,
+        };
+        let background=[0x0012_3456;15];
+        let mut output=[0x00fe_edab;15];
+        let result=user_surface_copy::compose_user_snapshots(
+            processes,&ledger,&mut output,&background,view,5,view,
+            first,second,b,private_pte,private_byte,
+        );
+        if result!=Ok(CompositionReport{first:1,second:2,background:12}) {
+            return false
+        }
+        // These first 16 bytes originate in the real validated user ELF,
+        // passed from CPL3 in RDI at the syscall trap—not a kernel
+        // synthetic pixel array or a disconnected host-only fixture.
+        let word_a=u32::from_le_bytes(HELLO[0..4].try_into().unwrap());
+        let word_b=u32::from_le_bytes(HELLO[8..12].try_into().unwrap());
+        let word_c=u32::from_le_bytes(HELLO[12..16].try_into().unwrap());
+        for y in 0..3usize {
+            for x in 0..5usize {
+                let expected=match (x,y) {
+                    (1,1)=>word_a,
+                    (2,1)=>word_b,
+                    (3,1)=>word_c,
+                    _=>0x0012_3456,
+                };
+                if output[y*5+x]!=expected {return false}
+            }
+        }
+        if ledger.close_owner(pid,pid)!=Ok(2) {return false}
+        output.fill(0x00fe_edab);
+        if user_surface_copy::compose_user_snapshots(
+            processes,&ledger,&mut output,&background,view,5,view,
+            first,second,b,private_pte,private_byte,
+        )!=Err(SurfaceCopyError::Ledger(LedgerError::NotLive))
+            || output != [0x00fe_edab;15]
+        {return false}
+        // Stale generation cannot access the same still-mapped ELF bytes.
+        let stale=UserSurface {
+            identity:Identity{process_generation:pid+1,..a},
+            ..first
+        };
+        if user_surface_copy::compose_user_snapshots(
+            processes,&ledger,&mut output,&background,view,5,view,
+            stale,second,b,private_pte,private_byte,
+        )!=Err(SurfaceCopyError::InvalidOwnerGeneration)
+            || output != [0x00fe_edab;15]
+        {return false}
+        true
+    });
+    if verified!=Ok(true) { fail("cpl3_surface_user_pte_owner_or_pixels") }
+    serial::write_line(
+        "WOLFOS_USER_SURFACE_CPL3_OK guest_rdi_pointer=1 real_user_cr3=1 exact_owner_frames=1 source_bytes=16 two_surfaces=1 composed_pixels=15 revoked_denied=1 synthetic_gpu_acks=0 real_gpu_dma=0"
+    );
+}
+
+/// A stronger isolated QEMU proof: actual CPL3 ELF instructions wrote
+/// xRGB8888 pixel words into its private RW/NX user stack BEFORE the INT80.
+/// R12/R13 contain two independent real user virtual pointers. The trusted
+/// kernel may only read those bytes through the current CR3's four-level
+/// USER walk and through the exact ProcessTable-owned PMM physical frames.
+/// No production user-surface syscall or real VirtIO GPU use is implied.
+#[cfg(feature = "user-surface-writer-smoke")]
+fn verify_guest_written_surface_stack(
+    pid:u64, active:u64, rsp:u64, first_va:u64, second_va:u64,
+) {
+    use crate::virtio_gpu_desktop_wire::{
+        damage::Rect,
+        surface_ledger::{SurfaceLedger,Error as LedgerError},
+        surface_pixels::CompositionReport,
+        surface_process_bridge,
+        user_surface_copy::{self,UserSurface,Error as SurfaceCopyError},
+    };
+    require_serial_bsp();
+    let (real_cr3,_) = Cr3::read();
+    if real_cr3.start_address().as_u64()!=active ||
+        first_va!=rsp-64 || second_va!=rsp-48 ||
+        first_va&3!=0 || second_va&3!=0 ||
+        first_va==second_va {
+        fail("user_surface_writer_real_stack_pointers")
+    }
+    let mut surfaces=SurfaceLedger::<2>::new();
+    // Snapshot only composed immutable kernel words, NEVER user-VA pointers.
+    // The QMP handshake happens AFTER the process registry lock is dropped.
+    #[cfg(feature = "user-surface-writer-display-smoke")]
+    let mut display_snapshot = [0u32; 15];
+    let verified=PROCESS_TABLE.with(|table| -> bool {
+        let Some(record)=table.snapshot(pid) else {return false};
+        if record.state!=ProcessState::Running || record.cr3_root!=active {
+            return false
+        }
+        // Hardware-authenticated RW user-page permissions, not merely a
+        // supervisor HHDM write to a privately-owned physical data page.
+        let Ok(phys_a)=crate::user_copy::walk(
+            active,first_va,crate::user_copy::Access::Write,private_pte
+        ) else {return false};
+        let Ok(phys_b)=crate::user_copy::walk(
+            active,second_va,crate::user_copy::Access::Write,private_pte
+        ) else {return false};
+        if phys_a&!4095 != phys_b&!4095 ||
+            !record.owned_frames().contains(&(phys_a&!4095)) ||
+            !record.owned_frames().contains(&(phys_b&!4095)) ||
+            phys_a&4095>4096-8 || phys_b&4095>4096-8 {
+            return false
+        }
+        let Ok(a)=surface_process_bridge::open_registered(
+            table,&mut surfaces,pid) else {return false};
+        let Ok(b)=surface_process_bridge::open_registered(
+            table,&mut surfaces,pid) else {return false};
+        let Ok(a_rect)=Rect::checked(1,1,2,1) else {return false};
+        let Ok(b_rect)=Rect::checked(2,1,2,1) else {return false};
+        let Ok(view)=Rect::checked(0,0,5,3) else {return false};
+        let first=UserSurface {
+            identity:a,rect:a_rect,stride:2,user_va:first_va,
+        };
+        let second=UserSurface {
+            identity:b,rect:b_rect,stride:2,user_va:second_va,
+        };
+        let bg=[0x0012_3456;15];
+        let mut out=[0x00fe_edab;15];
+        if user_surface_copy::compose_user_snapshots(
+            table,&surfaces,&mut out,&bg,view,5,view,
+            first,second,b,private_pte,private_byte,
+        )!=Ok(CompositionReport {first:1,second:2,background:12}) {
+            return false
+        }
+        for y in 0..3usize {
+            for x in 0..5usize {
+                let expected=match (x,y) {
+                    (1,1)=>0x00e2_1409,
+                    (2,1)=>0x000c_1eda,
+                    (3,1)=>0x00ab_cdef,
+                    _=>0x0012_3456,
+                };
+                if out[y*5+x]!=expected {return false}
+            }
+        }
+        #[cfg(feature = "user-surface-writer-display-smoke")]
+        { display_snapshot = out; }
+        if surfaces.close_owner(pid,pid)!=Ok(2) {return false}
+        out.fill(0x00fe_edab);
+        if user_surface_copy::compose_user_snapshots(
+            table,&surfaces,&mut out,&bg,view,5,view,
+            first,second,b,private_pte,private_byte,
+        )!=Err(SurfaceCopyError::Ledger(LedgerError::NotLive))
+           || out!=[0x00fe_edab;15] {
+            return false
+        }
+        true
+    });
+    if verified!=Ok(true) {fail("user_surface_writer_owner_or_pixels")}
+    #[cfg(feature = "user-surface-writer-display-smoke")]
+    crate::attest_cpl3_pixels_on_stdvga(&display_snapshot);
+    serial::write_line(
+        "WOLFOS_USER_SURFACE_WRITER_CPL3_OK guest_stack_written=1 user_rw_nx=1 saved_r12_r13=1 real_user_cr3=1 exact_owner_frames=1 composed_pixels=15 revoked_denied=1 pmm_no_leak_pending_exit=1 real_gpu_dma=0"
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -1263,6 +1607,15 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(
         STAGE.store(stage + 1, Ordering::Release);
         serial::write_fmt(format_args!("{}", core::str::from_utf8(&buffer).unwrap()));
         serial::write_line("WOLFOS_USERCOPY_WRITE_OK guest_pointer=1 user_cr3_walk=4 copied=19 kernel_denied=1 rx_write_denied=1 stack_copy_roundtrip=1");
+        #[cfg(feature = "user-surface-copy-hardware-smoke")]
+        verify_live_user_surface_pointer(
+            RUN_INDEX.load(Ordering::Acquire) as u64+1,active,frame.registers.rdi,
+        );
+        #[cfg(feature = "user-surface-writer-smoke")]
+        verify_guest_written_surface_stack(
+            RUN_INDEX.load(Ordering::Acquire) as u64+1,
+            active,user_top,frame.registers.r12,frame.registers.r13,
+        );
         frame.registers.rax = HELLO.len() as u64;
         return raw;
     }
