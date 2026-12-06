@@ -123,6 +123,90 @@ mod vfs_smoke;
 #[cfg(any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod ramfs_smoke;
 mod pci;
+mod display_driver_policy;
+mod display_mode_policy;
+mod display_mode_catalog;
+mod display_mode_transaction;
+mod hpet_clock;
+mod virtio_gpu_desktop_wire;
+mod display_edid_base;
+mod display_edid_cta;
+mod virtio_gpu_edid_wire;
+#[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
+mod virtio_gpu_edid_live_contract;
+#[cfg(feature = "qemu-virtio-gpu-resource2d-smoke")]
+mod virtio_gpu_resource2d_contract;
+#[cfg(feature = "qemu-virtio-gpu-attach-backing-smoke")]
+mod virtio_gpu_backing_contract;
+#[cfg(feature = "qemu-virtio-gpu-transfer2d-smoke")]
+mod virtio_gpu_transfer2d_contract;
+#[cfg(feature = "qemu-virtio-gpu-scanout-live-smoke")]
+mod virtio_gpu_scanout_contract;
+#[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
+mod virtio_gpu_pci_caps;
+#[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
+mod virtio_gpu_pci_bars;
+#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+mod virtio_gpu_bar_size_contract;
+#[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
+mod virtio_gpu_mmio_contract;
+#[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
+mod virtio_gpu_common_mmio;
+#[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
+mod virtio_gpu_device_mmio_contract;
+#[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
+mod virtio_gpu_device_mmio;
+#[cfg(feature = "qemu-virtio-gpu-transport-preflight-smoke")]
+mod virtio_gpu_transport_preflight_contract;
+#[cfg(feature = "qemu-virtio-gpu-transport-preflight-smoke")]
+mod virtio_gpu_transport_preflight;
+#[cfg(feature = "qemu-virtio-gpu-bank1-tx-smoke")]
+mod virtio_gpu_bank1_tx_contract;
+#[cfg(feature = "qemu-virtio-gpu-bank1-tx-smoke")]
+mod virtio_gpu_bank1_tx;
+#[cfg(feature = "qemu-virtio-gpu-negotiate-smoke")]
+mod virtio_gpu_feature_neg_contract;
+#[cfg(feature = "qemu-virtio-gpu-negotiate-smoke")]
+mod virtio_gpu_feature_neg;
+#[cfg(feature = "qemu-virtio-gpu-controlq-ro-smoke")]
+mod virtio_gpu_controlq_ro_contract;
+#[cfg(feature = "qemu-virtio-gpu-controlq-ro-smoke")]
+mod virtio_gpu_controlq_ro;
+#[cfg(feature = "qemu-virtio-gpu-controlq-pmm-smoke")]
+mod virtio_gpu_controlq_pmm;
+#[cfg(feature = "qemu-virtio-gpu-controlq-tx-smoke")]
+mod virtio_gpu_controlq_tx_contract;
+#[cfg(feature = "qemu-virtio-gpu-controlq-tx-smoke")]
+mod virtio_gpu_controlq_tx;
+#[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
+mod virtio_gpu_notify_contract;
+#[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
+mod virtio_gpu_notify_ro;
+#[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
+mod virtio_gpu_display_info_contract;
+#[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
+mod virtio_gpu_display_info;
+#[cfg(feature = "qemu-stdvga-dispi-smoke")]
+mod qemu_dispi_contract;
+#[cfg(feature = "qemu-stdvga-dispi-smoke")]
+mod qemu_display_attestation;
+#[cfg(feature = "qemu-stdvga-dispi-smoke")]
+mod qemu_stdvga_dispi_smoke;
+#[cfg(feature = "qemu-stdvga-enable-tx-smoke")]
+mod qemu_vbe_transaction_contract;
+#[cfg(feature = "qemu-stdvga-enable-tx-smoke")]
+mod qemu_vbe_enable_tx;
+#[cfg(feature = "qemu-stdvga-full-state-smoke")]
+mod qemu_vbe_full_state_contract;
+#[cfg(feature = "qemu-stdvga-full-state-smoke")]
+mod qemu_vbe_full_state_smoke;
+#[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
+mod qemu_vbe_mode_rollback_contract;
+#[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
+mod qemu_vbe_mode_rollback_smoke;
+mod gpu_sw_queue_contract;
+#[cfg(feature = "qemu-stdvga-software-queue-smoke")]
+mod gpu_sw_queue_smoke;
 mod paging;
 #[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod elf64_preflight;
@@ -305,6 +389,110 @@ mod timer;
           feature = "apic-calibration-smoke", feature = "apic-preempt-smoke"))]
 mod timer_tasks;
 
+/// An isolated QEMU std-VGA *host screenshot* acceptance adapter.
+/// User-authored pixels were already snapshotted via the authenticated
+/// four-level user PTE walk. This adapter only touches the Limine-provided
+/// 32bpp boot framebuffer, never a VirtIO command queue or guest user VA.
+/// All coordinates, masks and mapped byte extents are validated first.
+/// The host must capture baseline, present and restored QMP images before
+/// the guest is allowed to finish. No physical GPU driver is implied.
+#[cfg(feature = "user-surface-writer-display-smoke")]
+pub(crate) fn attest_cpl3_pixels_on_stdvga(pixels: &[u32; 15]) {
+    const X: u64 = 200;
+    const Y: u64 = 150;
+    let Some(fb) = FRAMEBUFFER_REQUEST.response()
+        .and_then(|response| response.framebuffers().first()) else {
+        serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL missing_framebuffer");
+        halt_forever()
+    };
+    let Some(layout) = framebuffer_text::Layout::new(fb.width, fb.height, fb.pitch)
+        else { serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL geometry"); halt_forever() };
+    if fb.width < X + 5 || fb.height < Y + 3
+        || fb.bpp != 32
+        || fb.memory_model != limine::framebuffer::FRAMEBUFFER_RGB
+        || fb.red_mask_size != 8 || fb.green_mask_size != 8
+        || fb.blue_mask_size != 8
+        || fb.red_mask_shift > 24 || fb.green_mask_shift > 24
+        || fb.blue_mask_shift > 24
+        || fb.red_mask_shift == fb.green_mask_shift
+        || fb.red_mask_shift == fb.blue_mask_shift
+        || fb.green_mask_shift == fb.blue_mask_shift
+        || (fb.address() as usize) & 3 != 0
+    {
+        serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL unsupported_rgb");
+        halt_forever()
+    }
+
+    let offsets = core::array::from_fn::<_,15,_>(|n|
+        layout.pixel_offset(X + (n % 5) as u64, Y + (n / 5) as u64)
+            .unwrap_or_else(|| {
+                serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL out_of_bounds");
+                halt_forever()
+            }));
+    // Restore exactly what was on the host display, not a made-up fallback.
+    let saved = core::array::from_fn::<_,15,_>(|n| {
+        // SAFETY: Limine maps the entire framebuffer; validated layout
+        // constrains every aligned offset to its accessible 32-bit extent.
+        unsafe { fb.address().cast::<u8>().add(offsets[n]).cast::<u32>().read_volatile() }
+    });
+
+    fn host_ack(expected: u8) {
+        // Bounded BSP-only polling. Timeout NEVER constitutes an attestation.
+        for _ in 0..400_000_000u32 {
+            if let Some(ch) = serial::read_byte_nonblocking() {
+                if ch == expected { return }
+                serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL invalid_host_ack");
+                crate::halt_forever()
+            }
+            core::hint::spin_loop();
+        }
+        serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL timeout");
+        crate::halt_forever()
+    }
+
+    serial::write_line("WOLFOS_CPL3_DISPLAY_CAPTURE stage=baseline");
+    host_ack(b'B');
+
+    for (n,px) in pixels.iter().copied().enumerate() {
+        let rgb = px & 0x00ff_ffff;
+        let value = (((rgb >> 16) & 0xff) << fb.red_mask_shift)
+            | (((rgb >> 8) & 0xff) << fb.green_mask_shift)
+            | ((rgb & 0xff) << fb.blue_mask_shift);
+        // SAFETY: full output is a fixed, checked, 5x3 patch in mapped
+        // Limine RGB framebuffer; no user pointer reaches this write.
+        unsafe {
+            fb.address().cast::<u8>().add(offsets[n]).cast::<u32>()
+                .write_volatile(value);
+        }
+    }
+    serial::write_line("WOLFOS_CPL3_DISPLAY_CAPTURE stage=active");
+    host_ack(b'A');
+
+    for (n,old) in saved.iter().copied().enumerate() {
+        // SAFETY: exactly the same 15 checked mapped framebuffer addresses.
+        unsafe {
+            fb.address().cast::<u8>().add(offsets[n]).cast::<u32>()
+                .write_volatile(old);
+        }
+    }
+    serial::write_line("WOLFOS_CPL3_DISPLAY_CAPTURE stage=restored");
+    host_ack(b'R');
+    for (n,old) in saved.iter().copied().enumerate() {
+        // SAFETY: same validated 15 offsets and mapped 32-bit read.
+        let actual = unsafe {
+            fb.address().cast::<u8>().add(offsets[n]).cast::<u32>()
+                .read_volatile()
+        };
+        if actual != old {
+            serial::write_line("WOLFOS_CPL3_DISPLAY_FAIL restoration");
+            halt_forever()
+        }
+    }
+    serial::write_line(
+        "WOLFOS_CPL3_DISPLAY_OK source=real_cpl3_stack copied_via_4level_pte=1 stdvga_framebuffer=1 host_qmp_captures=3 changed_pixels=15 restored=1 real_virtio_dma=0"
+    );
+}
+
 #[used]
 #[unsafe(link_section = ".requests_start_marker")]
 static START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
@@ -408,6 +596,178 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     }
     serial::write_line("WOLFOS_PCI_TEST_OK");
+    #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
+    if pci_summary.virtio_gpu_caps_verified != 1 {
+        serial::write_line("WOLFOS_VIRTIO_GPU_PCI_TEST_FAILED");
+        halt_forever();
+    } else {
+        serial::write_line("WOLFOS_VIRTIO_GPU_PCI_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+    if pci_summary.virtio_gpu_bar_size_verified != 1 {
+        serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_FAILED");
+        halt_forever();
+    } else {
+        serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
+    {
+        let Some(window) = pci_summary.common_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_FAILED no_window");
+            halt_forever();
+        };
+        if !virtio_gpu_common_mmio::verify(hhdm.offset, entries, window) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_FAILED");
+            halt_forever();
+        }
+        serial::write_line("WOLFOS_VIRTIO_GPU_COMMON_MMIO_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
+    {
+        let Some(window) = pci_summary.device_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_DEVICE_MMIO_TEST_FAILED no_window");
+            halt_forever();
+        };
+        if !virtio_gpu_device_mmio::verify(hhdm.offset, entries, window) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_DEVICE_MMIO_TEST_FAILED");
+            halt_forever();
+        }
+        serial::write_line("WOLFOS_VIRTIO_GPU_DEVICE_MMIO_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-transport-preflight-smoke")]
+    {
+        let Some(window) = pci_summary.common_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_TRANSPORT_PREFLIGHT_TEST_FAILED no_common_window");
+            halt_forever();
+        };
+        if !virtio_gpu_transport_preflight::verify(hhdm.offset, entries, window) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_TRANSPORT_PREFLIGHT_TEST_FAILED");
+            halt_forever();
+        }
+        serial::write_line("WOLFOS_VIRTIO_GPU_TRANSPORT_PREFLIGHT_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-bank1-tx-smoke")]
+    {
+        let Some(window) = pci_summary.common_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_TEST_FAILED no_common_window");
+            halt_forever();
+        };
+        if !virtio_gpu_bank1_tx::verify(hhdm.offset, entries, window) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_TEST_FAILED");
+            halt_forever();
+        }
+        serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_BANK1_TX_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-negotiate-smoke")]
+    {
+        let Some(window) = pci_summary.common_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_NEGOTIATION_TEST_FAILED no_common_window");
+            halt_forever();
+        };
+        if !virtio_gpu_feature_neg::verify(hhdm.offset, entries, window) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_NEGOTIATION_TEST_FAILED");
+            halt_forever();
+        }
+        serial::write_line("WOLFOS_VIRTIO_GPU_FEATURE_NEGOTIATION_TEST_OK");
+    }
+    #[cfg(feature = "qemu-virtio-gpu-controlq-ro-smoke")]
+    {
+        let Some(window) = pci_summary.common_window else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_RO_TEST_FAILED no_common_window");
+            halt_forever();
+        };
+        let Some(controlq_layout) =
+            virtio_gpu_controlq_ro::verify(hhdm.offset, entries, window)
+        else {
+            serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_RO_TEST_FAILED");
+            halt_forever();
+        };
+        serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_RO_TEST_OK");
+        #[cfg(feature = "qemu-virtio-gpu-controlq-pmm-smoke")]
+        {
+            if !virtio_gpu_controlq_pmm::verify(hhdm.offset, controlq_layout) {
+                serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_PMM_TEST_FAILED");
+                halt_forever();
+            }
+            serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_PMM_TEST_OK");
+            #[cfg(feature = "qemu-virtio-gpu-controlq-tx-smoke")]
+            {
+                if !virtio_gpu_controlq_tx::verify(
+                    hhdm.offset, entries, window, controlq_layout
+                ) {
+                    serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_TX_TEST_FAILED");
+                    halt_forever();
+                }
+                serial::write_line("WOLFOS_VIRTIO_GPU_CONTROLQ_TX_TEST_OK");
+                #[cfg(feature = "qemu-virtio-gpu-notify-ro-smoke")]
+                {
+                    let Some(notify_window)=pci_summary.notify_window else{
+                        serial::write_line("WOLFOS_VIRTIO_GPU_NOTIFY_RO_TEST_FAILED missing_notify_cap");
+                        halt_forever();
+                    };
+                    if !virtio_gpu_notify_ro::verify(
+                        hhdm.offset,entries,window,notify_window
+                    ){
+                        serial::write_line("WOLFOS_VIRTIO_GPU_NOTIFY_RO_TEST_FAILED");
+                        halt_forever();
+                    }
+                    serial::write_line("WOLFOS_VIRTIO_GPU_NOTIFY_RO_TEST_OK");
+                    #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
+                    {
+                        #[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
+                        let desktop_fb = FRAMEBUFFER_REQUEST
+                            .response()
+                            .and_then(|response| response.framebuffers().first())
+                            .map(|fb| virtio_gpu_desktop_wire::Framebuffer {
+                                address: fb.address() as usize as u64,
+                                width: fb.width as u32,
+                                height: fb.height as u32,
+                                pitch: fb.pitch as u32,
+                                bits_per_pixel: u32::from(fb.bpp),
+                                red_shift: u32::from(fb.red_mask_shift),
+                                green_shift: u32::from(fb.green_mask_shift),
+                                blue_shift: u32::from(fb.blue_mask_shift),
+                            })
+                            .unwrap_or(virtio_gpu_desktop_wire::Framebuffer::NONE);
+                        #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+                        let desktop_fb = virtio_gpu_desktop_wire::Framebuffer::NONE;
+                        // The confirmation window is enforced by the guest's own
+                        // validated clock, not by the peer that answers it.
+                        #[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
+                        hpet_clock::init(hhdm.offset,entries);
+                        if !virtio_gpu_display_info::verify(
+                            hhdm.offset,entries,window,notify_window,controlq_layout,
+                            &desktop_fb
+                        ){
+                            serial::write_line("WOLFOS_VIRTIO_GPU_DISPLAY_INFO_TEST_FAILED");
+                            halt_forever();
+                        }
+                        serial::write_line("WOLFOS_VIRTIO_GPU_DISPLAY_INFO_TEST_OK");
+                        #[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
+                        serial::write_line("WOLFOS_VIRTIO_GPU_EDID_LIVE_TEST_OK");
+                        #[cfg(all(feature = "qemu-virtio-gpu-resource2d-smoke",
+                                  not(feature = "qemu-virtio-gpu-attach-backing-smoke")))]
+                        serial::write_line("WOLFOS_VIRTIO_GPU_RESOURCE2D_TEST_OK");
+                        #[cfg(all(feature = "qemu-virtio-gpu-attach-backing-smoke",
+                                  not(feature = "qemu-virtio-gpu-transfer2d-smoke")))]
+                        serial::write_line("WOLFOS_VIRTIO_GPU_ATTACH_BACKING_TEST_OK");
+                        #[cfg(all(feature = "qemu-virtio-gpu-transfer2d-smoke",
+                                  not(feature = "qemu-virtio-gpu-scanout-live-smoke")))]
+                        serial::write_line("WOLFOS_VIRTIO_GPU_TRANSFER2D_TEST_OK");
+                        #[cfg(feature = "qemu-virtio-gpu-scanout-live-smoke")]
+                        serial::write_line("WOLFOS_VIRTIO_GPU_SCANOUT_TEST_OK");
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "qemu-virtio-gpu-controlq-pmm-smoke"))]
+        let _ = controlq_layout;
+    }
+    #[cfg(feature = "qemu-stdvga-dispi-smoke")]
+    let Some(dispi_snapshot) = qemu_stdvga_dispi_smoke::prove(pci_summary.qemu_stdvga) else {
+        serial::write_line("WOLFOS_QEMU_DISPI_TEST_FAILED");
+        halt_forever();
+    };
     let Some(rsdp_response) = RSDP_REQUEST.response() else {
         serial::write_line("WOLFOS_ACPI_ERROR no Limine RSDP response");
         halt_forever();
@@ -477,6 +837,62 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_ERROR: invalid framebuffer geometry");
         halt_forever();
     }
+    // Validate the full mapped pitch*height and aligned pointer BEFORE the
+    // first framebuffer write, including the initial color-band fill.
+    let Some(layout) = framebuffer_text::Layout::new(fb.width, fb.height, fb.pitch) else {
+        serial::write_line("WOLFOS_FB_TEXT_FAILED invalid_geometry");
+        halt_forever();
+    };
+    if (fb.address() as usize) % 4 != 0
+        || fb.red_mask_shift > 24
+        || fb.green_mask_shift > 24
+        || fb.blue_mask_shift > 24
+    {
+        serial::write_line("WOLFOS_FB_TEXT_FAILED unaligned_or_invalid_shifts");
+        halt_forever();
+    }
+    #[cfg(feature = "qemu-stdvga-dispi-smoke")]
+    {
+        if !qemu_display_attestation::matches_scanout(
+            dispi_snapshot, fb.width, fb.height, fb.pitch, fb.bpp as u16,
+        ) {
+            serial::write_line("WOLFOS_QEMU_DISPLAY_ATTEST_FAILED stage=mode_or_vram");
+            halt_forever();
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_DISPLAY_ATTEST_OK width={} height={} pitch={} bpp={} vram64k={} rgb=1 mode_writes=0\n",
+            fb.width, fb.height, fb.pitch, fb.bpp, dispi_snapshot.vram64k,
+        ));
+        #[cfg(feature = "qemu-stdvga-full-state-smoke")]
+        let Some(full_before) = qemu_vbe_full_state_smoke::capture(dispi_snapshot) else {
+            serial::write_line("WOLFOS_QEMU_VBE_FULL_TEST_FAILED stage=before");
+            halt_forever();
+        };
+        #[cfg(feature = "qemu-stdvga-enable-tx-smoke")]
+        if !qemu_vbe_enable_tx::prove(dispi_snapshot, fb.address().cast::<u32>()) {
+            serial::write_line("WOLFOS_QEMU_VBE_ENABLE_TX_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-full-state-smoke")]
+        if !qemu_vbe_full_state_smoke::verify_after(full_before, dispi_snapshot) {
+            serial::write_line("WOLFOS_QEMU_VBE_FULL_TEST_FAILED stage=after");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
+        if !qemu_vbe_mode_rollback_smoke::prove(
+            dispi_snapshot, full_before, fb.address().cast::<u32>()
+        ) {
+            serial::write_line("WOLFOS_QEMU_VBE_MODE_ROLLBACK_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
+        if !gpu_sw_queue_smoke::prove(
+            fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()
+        ) {
+            serial::write_line("WOLFOS_GPU_SW_QUEUE_TEST_FAILED");
+            halt_forever();
+        }
+    }
     for y in 0..height {
         for x in 0..width {
             let (r,g,b) = if y < 64 { (22_u32, 54_u32, 68_u32) }
@@ -490,19 +906,7 @@ pub extern "C" fn kmain() -> ! {
         }
     }
     // Allocation-free original Rust glyphs are written through volatile stores.
-    // Validate stride and pointer arithmetic before calculating raw offsets.
-    let Some(layout) = framebuffer_text::Layout::new(fb.width, fb.height, fb.pitch) else {
-        serial::write_line("WOLFOS_FB_TEXT_FAILED invalid_geometry");
-        halt_forever();
-    };
-    if (fb.address() as usize) % 4 != 0
-        || fb.red_mask_shift > 24
-        || fb.green_mask_shift > 24
-        || fb.blue_mask_shift > 24
-    {
-        serial::write_line("WOLFOS_FB_TEXT_FAILED unaligned_or_invalid_shifts");
-        halt_forever();
-    }
+    // The mapped stride and raw pointer were already validated before painting.
     let white = (255u32 << fb.red_mask_shift)
         | (255u32 << fb.green_mask_shift)
         | (255u32 << fb.blue_mask_shift);
@@ -595,6 +999,15 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_FB_CONSOLE_SCROLL_OK rows=2 scrolls=1 pixels=verified");
     }
 
+    // The bootloader has supplied a validated RGB framebuffer. This is
+    // a safe early display fallback, NOT a vendor GPU driver or acceleration.
+    let display_plan = display_driver_policy::early_boot_plan(true);
+    serial::write_fmt(format_args!(
+        "WOLFOS_DISPLAY_BOOT_POLICY backend={} native_accel={} driver_loaded={}\n",
+        display_plan.backend.label(),
+        u8::from(display_plan.native_acceleration),
+        u8::from(display_plan.native_driver_loaded),
+    ));
     serial::write_fmt(format_args!("WOLFOS_FRAMEBUFFER_OK {}x{}\n", fb.width, fb.height));
     let Some(mp) = MP_REQUEST.response() else {
         serial::write_line("WOLFOS_SMP_ERROR no Limine MP response");
@@ -730,6 +1143,11 @@ pub extern "C" fn kmain() -> ! {
 
     #[cfg(feature = "process-table-smoke")]
     process_table_smoke::verify();
+
+    // Separate opt-in proof: real PMM leases must not be reclaimed while
+    // surface metadata awaits synthetic (NOT hardware) fence acknowledgements.
+    #[cfg(feature = "qemu-surface-reap-pmm-smoke")]
+    process_table_smoke::verify_surface_reap_pmm(hhdm.offset);
 
     #[cfg(feature = "user-context-smoke")]
     user_context_smoke::verify();
