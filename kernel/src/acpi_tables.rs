@@ -4,6 +4,7 @@
 pub const SDT_HEADER_LEN: usize = 36;
 pub const MADT_FIXED_LEN: usize = SDT_HEADER_LEN + 8;
 pub const MAX_SDT_LENGTH: usize = 1024 * 1024;
+pub const MAX_ROOT_ENTRIES: usize = 256;
 pub const MAX_MADT_PROCESSORS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum TableError {
     BadChecksum,
     WrongSignature,
     InvalidRootEntries,
+    RootEntryLimit,
+    DuplicateRootEntry,
     InvalidMadtEntry,
     DuplicateProcessorId,
     TooManyProcessors,
@@ -58,7 +61,17 @@ impl<'a> RootTable<'a> {
         if (table.bytes.len() - SDT_HEADER_LEN) % stride != 0 {
             return Err(TableError::InvalidRootEntries);
         }
-        Ok(Self { bytes: &table.bytes[SDT_HEADER_LEN..], stride })
+        let root = Self { bytes: &table.bytes[SDT_HEADER_LEN..], stride };
+        if root.len() > MAX_ROOT_ENTRIES {
+            return Err(TableError::RootEntryLimit);
+        }
+        for index in 0..root.len() {
+            let physical = root.physical_at(index).ok_or(TableError::InvalidRootEntries)?;
+            if (0..index).any(|previous| root.physical_at(previous) == Some(physical)) {
+                return Err(TableError::DuplicateRootEntry);
+            }
+        }
+        Ok(root)
     }
     pub fn len(&self) -> usize { self.bytes.len() / self.stride }
     pub fn physical_at(&self, index: usize) -> Option<u64> {
@@ -194,6 +207,27 @@ mod tests {
         checksum(&mut r[..40]);
         let t = parse_sdt(&r).unwrap();
         assert_eq!(RootTable::parse(&t).unwrap().physical_at(0), Some(0xabcd_4000));
+    }
+    #[test]
+    fn root_directory_rejects_duplicate_and_excess_entries() {
+        let mut duplicate = sdt(b"XSDT", 52);
+        duplicate[36..44].copy_from_slice(&0x1000u64.to_le_bytes());
+        duplicate[44..52].copy_from_slice(&0x1000u64.to_le_bytes());
+        checksum(&mut duplicate[..52]);
+        let table = parse_sdt(&duplicate).unwrap();
+        assert_eq!(RootTable::parse(&table).err(), Some(TableError::DuplicateRootEntry));
+
+        let length = SDT_HEADER_LEN + (MAX_ROOT_ENTRIES + 1) * 8;
+        let mut oversized = vec![0u8; length];
+        oversized[..4].copy_from_slice(b"XSDT");
+        oversized[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        for index in 0..=MAX_ROOT_ENTRIES {
+            let offset = SDT_HEADER_LEN + index * 8;
+            oversized[offset..offset + 8].copy_from_slice(&((index as u64 + 1) * 4096).to_le_bytes());
+        }
+        checksum(&mut oversized);
+        let table = parse_sdt(&oversized).unwrap();
+        assert_eq!(RootTable::parse(&table).err(), Some(TableError::RootEntryLimit));
     }
     #[test]
     fn madt_counts_enabled_cpu_and_io_apic() {
