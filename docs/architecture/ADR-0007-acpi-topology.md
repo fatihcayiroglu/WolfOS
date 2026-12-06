@@ -14,8 +14,10 @@ Status: Under review; CI tests passing.
 - Restrict each SDT to 1 MiB and root directory to 256 entries; fail
   closed on untrusted lengths, invalid checksums and duplicates.
 - Recognize MADT (APIC) and safely walk variable-size local APIC,
-  x2APIC and I/O APIC records. Count enabled logical processors,
-  online-capable processors and I/O APICs. No actual AP startup.
+  x2APIC and I/O APIC records. Apply at most one valid, page-aligned
+  64-bit Local APIC Address Override before reporting the effective
+  physical address. Count enabled logical processors, online-capable
+  processors and I/O APICs. No actual AP startup.
 - Unknown MADT record types are skipped by bounded record lengths.
 
 ## Scope and limits

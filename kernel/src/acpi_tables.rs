@@ -72,7 +72,7 @@ impl<'a> RootTable<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MadtSummary {
-    pub local_apic_phys: u32,
+    pub local_apic_phys: u64,
     pub flags: u32,
     pub enabled_lapic: usize,
     pub enabled_x2apic: usize,
@@ -86,11 +86,12 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
     let bytes = table.bytes;
     if bytes.len() < MADT_FIXED_LEN { return Err(TableError::TooShort); }
     let mut summary = MadtSummary {
-        local_apic_phys: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+        local_apic_phys: u64::from(u32::from_le_bytes(bytes[36..40].try_into().unwrap())),
         flags: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
         enabled_lapic: 0, enabled_x2apic: 0, online_capable: 0,
         io_apics: 0, entries: 0,
     };
+    let mut seen_address_override = false;
     let mut cursor = MADT_FIXED_LEN;
     while cursor < bytes.len() {
         if bytes.len() - cursor < 2 { return Err(TableError::InvalidMadtEntry); }
@@ -111,6 +112,17 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
                 if length < 12 { return Err(TableError::InvalidMadtEntry); }
                 summary.io_apics += 1;
             }
+            5 => {
+                if length < 12 || entry[2..4] != [0, 0] || seen_address_override {
+                    return Err(TableError::InvalidMadtEntry);
+                }
+                let address = u64::from_le_bytes(entry[4..12].try_into().unwrap());
+                if address == 0 || address & 0xfff != 0 {
+                    return Err(TableError::InvalidMadtEntry);
+                }
+                summary.local_apic_phys = address;
+                seen_address_override = true;
+            }
             9 => {
                 if length < 16 { return Err(TableError::InvalidMadtEntry); }
                 let flags = u32::from_le_bytes(entry[8..12].try_into().unwrap());
@@ -121,6 +133,9 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         }
         summary.entries += 1;
         cursor += length;
+    }
+    if summary.local_apic_phys == 0 || summary.local_apic_phys & 0xfff != 0 {
+        return Err(TableError::InvalidMadtEntry);
     }
     Ok(summary)
 }
@@ -172,6 +187,56 @@ mod tests {
         assert_eq!(info.enabled_x2apic, 1);
         assert_eq!(info.io_apics, 1);
         assert_eq!(info.entries, 3);
+    }
+    #[test]
+    fn madt_uses_page_aligned_64_bit_local_apic_address_override() {
+        let address = 0x1_0000_0000u64;
+        let mut m = sdt(b"APIC", 56);
+        m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        m[44..48].copy_from_slice(&[5, 12, 0, 0]);
+        m[48..56].copy_from_slice(&address.to_le_bytes());
+        checksum(&mut m[..56]);
+        let table = parse_sdt(&m).unwrap();
+        assert_eq!(parse_madt(&table).unwrap().local_apic_phys, address);
+    }
+    #[test]
+    fn madt_rejects_malformed_or_ambiguous_local_apic_overrides() {
+        let mut short = sdt(b"APIC", 55);
+        short[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        short[44..55].copy_from_slice(&[5, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        checksum(&mut short[..55]);
+        assert_eq!(parse_madt(&parse_sdt(&short).unwrap()), Err(TableError::InvalidMadtEntry));
+
+        let mut duplicate = sdt(b"APIC", 68);
+        duplicate[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        duplicate[44..56].copy_from_slice(&[5, 12, 0, 0, 0, 0xf0, 0xe0, 0xfe, 0, 0, 0, 0]);
+        duplicate[56..68].copy_from_slice(&[5, 12, 0, 0, 0, 0xf0, 0xe0, 0xfe, 0, 0, 0, 0]);
+        checksum(&mut duplicate[..68]);
+        assert_eq!(parse_madt(&parse_sdt(&duplicate).unwrap()), Err(TableError::InvalidMadtEntry));
+    }
+    #[test]
+    fn madt_rejects_zero_or_unaligned_lapic_address() {
+        let mut m = sdt(b"APIC", 44);
+        assert_eq!(parse_madt(&parse_sdt(&m).unwrap()), Err(TableError::InvalidMadtEntry));
+        m[36..40].copy_from_slice(&0xfee0_0001u32.to_le_bytes());
+        checksum(&mut m[..44]);
+        assert_eq!(parse_madt(&parse_sdt(&m).unwrap()), Err(TableError::InvalidMadtEntry));
+    }
+    #[test]
+    fn madt_rejects_zero_unaligned_or_reserved_address_overrides() {
+        for (reserved, address) in [
+            (0u16, 0u64),
+            (0u16, 0xfee0_0001),
+            (1u16, 0xfee0_0000),
+        ] {
+            let mut m = sdt(b"APIC", 56);
+            m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+            m[44..46].copy_from_slice(&[5, 12]);
+            m[46..48].copy_from_slice(&reserved.to_le_bytes());
+            m[48..56].copy_from_slice(&address.to_le_bytes());
+            checksum(&mut m[..56]);
+            assert_eq!(parse_madt(&parse_sdt(&m).unwrap()), Err(TableError::InvalidMadtEntry));
+        }
     }
     #[test]
     fn rejects_corruption_and_zero_length_records() {
