@@ -46,6 +46,70 @@ jobs:
         run: make test
       - name: Build and smoke test in QEMU
         run: make smoke
+      - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
+        run: make qemu-virtio-gpu-pci-smoke
+      - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO
+        run: make qemu-virtio-gpu-bars-smoke
+      - name: QEMU-only reversible VirtIO BAR sizing with decode disabled, exact restore, no MMIO
+        run: make qemu-virtio-gpu-bar-size-smoke
+      - name: QEMU-only VirtIO common config register reads through transient uncached RO page
+        run: make qemu-virtio-gpu-common-mmio-smoke
+      - name: QEMU-only VirtIO GPU scanout/capset readback through separate uncached RO page
+        run: make qemu-virtio-gpu-device-mmio-smoke
+      - name: QEMU-only read-only VirtIO GPU feature bank and controlq preflight
+        run: make qemu-virtio-gpu-transport-preflight-smoke
+      - name: QEMU-only VirtIO feature bank1 selector transaction and exact rollback
+        run: make qemu-virtio-gpu-bank1-tx-smoke
+      - name: QEMU-only VirtIO 1.2 feature negotiation and mandatory device reset, no queues
+        run: make qemu-virtio-gpu-negotiate-smoke
+      - name: QEMU-only read-only controlq address registers and split-ring layout evidence
+        run: make qemu-virtio-gpu-controlq-ro-smoke
+      - name: QEMU-only three split-ring PMM frames real allocate-zero-read-free without DMA
+        run: make qemu-virtio-gpu-controlq-pmm-smoke
+      - name: QEMU-only real controlq0 physical registers, enable, reset then PMM free, no DRIVER_OK
+        run: make qemu-virtio-gpu-controlq-tx-smoke
+      - name: QEMU-only read-only queue0 notify capability physical address and size, no notify writes
+        run: make qemu-virtio-gpu-notify-ro-smoke
+      - name: QEMU-only real GET_DISPLAY_INFO one request/response DMA, used ring, reset-before-free
+        run: make qemu-virtio-gpu-display-info-smoke
+      - name: QEMU-only real GET_EDID with negotiated feature, second used ring and reset-before-free
+        run: make qemu-virtio-gpu-edid-live-smoke
+      - name: QEMU-only real 64x64 VirtIO-GPU resource create/unref, four completions, reset-before-free
+        run: make qemu-virtio-gpu-resource2d-smoke
+      - name: QEMU-only real GPU four PMM backing pages attach, detach and unref; reset-before-free
+        run: make qemu-virtio-gpu-attach-backing-smoke
+      - name: Real QEMU VirtIO-GPU bounded 16KiB transfer-to-host, fenced cleanup and reset
+        run: make qemu-virtio-gpu-transfer2d-smoke
+      - name: Real QEMU VirtIO-GPU 4096 host RGB pixels and explicit scanout disable, headless only
+        run: make qemu-virtio-gpu-scanout-live-smoke
+      - name: Real QEMU VirtIO-VGA post-reset baseline geometry and every pixel restored, headless only
+        run: make qemu-virtio-gpu-scanout-reset-smoke
+      - name: Real QEMU native 64x64-to-32x32-to-64x64 rollback; EDID-only mode refusal leaves every pixel
+        run: make qemu-virtio-gpu-native-rollback-smoke
+      - name: Host pixel attestation must refuse a forged digest, nonce or geometry
+        run: make qemu-virtio-gpu-attestation-negative
+      - name: "Desktop transaction: real 1024x384 discovery, readback and host-confirmed 1024x768 change"
+        run: make qemu-virtio-gpu-desktop-scanout-smoke
+      - name: "Real QEMU bounded 32x32 partial GPU damage, full-screen host pixels and restoration"
+        run: make qemu-virtio-gpu-damage-live-smoke
+      - name: "Real QEMU two disjoint dirty rectangles: exact changed and unchanged pixels, separate fences"
+        run: make qemu-virtio-gpu-two-dirty-rects-smoke
+      - name: "Real QEMU move one window: exact old/new/fixed surface RGB and GPU fences"
+        run: make qemu-virtio-gpu-window-move-smoke
+      - name: "Real QEMU opaque two-window overlap z-order and exact full-screen clipping"
+        run: make qemu-virtio-gpu-opaque-occlusion-smoke
+      - name: Desktop transaction must refuse a forged digest, nonce, geometry, early expiry and roll back after a real window
+        run: make qemu-virtio-gpu-desktop-scanout-negative
+      - name: Genuine QEMU standard VGA Bochs VBE port probe, selector restored with no mode writes
+        run: make qemu-stdvga-dispi-smoke
+      - name: Controlled QEMU VGA ENABLE register writes, restored mode and preserved VRAM pixel
+        run: make qemu-stdvga-enable-tx-smoke
+      - name: Full QEMU VGA virtual-plane and pan registers unchanged across two real ENABLE writes
+        run: make qemu-stdvga-full-state-smoke
+      - name: QEMU-only real 1280x800 to 1024x768 mode switch and exact 1280x800 rollback
+        run: make qemu-stdvga-mode-rollback-smoke
+      - name: CPU software GPU command queue and synchronous fences on real QEMU framebuffer
+        run: make qemu-stdvga-software-queue-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
       - name: Real PS/2 keyboard input to Rust framebuffer text (QEMU HMP sendkey)
@@ -84,6 +148,12 @@ jobs:
         run: make user-syscall-smoke
       - name: P2 independently linked ELF64 hello from real CPL3 with physical-frame cleanup
         run: make user-elf-run-smoke
+      - name: Real CPL3 INT80 EXIT surface-drain gate with counted 7-frame PMM cleanup (synthetic GPU acknowledgements)
+        run: make user-surface-exit-smoke
+      - name: Real CPL3 invalid-opcode UD surface-drain gate, exact SIGILL status and PMM cleanup (synthetic GPU acknowledgements)
+        run: make user-surface-ud-retire-smoke
+      - name: Real CPL3 protection-fault PF surface-drain gate, exact SIGSEGV status and PMM cleanup (synthetic GPU acknowledgements)
+        run: make user-surface-pf-retire-smoke
       - name: P2 real single-LOAD RX ELF executes in CPL3 with NX stack and exact six-frame reap
         run: make user-elf-one-load-run-smoke
       - name: P2 relocated two-PT ELF64 actually executes in CPL3, restores CR3 and reaps eight frames
@@ -98,6 +168,8 @@ jobs:
         run: make user-page-fault-retire-smoke
       - name: P2 faulted PID1 fully retires then independent healthy PID2 runs and exits
         run: make user-process-fault-recovery-smoke
+      - name: "Real CPL3 faulted PID1 to healthy PID2: surface slot ABA, stale fence refusal and exact PMM release (synthetic GPU acks)"
+        run: make user-surface-fault-recovery-smoke
       - name: P2 two real sequential Ring3 ELF processes with PID generation and verified full cleanup
         run: make user-process-smoke
       - name: P2 original RamFS staged ELF64 native Hello executes as real Ring3 process and reaps
@@ -106,10 +178,18 @@ jobs:
         run: make user-vfs-smoke
       - name: P2 real user-pointer WRITE syscall via private user CR3 and denied kernel/RX writes
         run: make user-copy-smoke
+      - name: Real CPL3 user ELF pointer feeds owner-checked surface pixel snapshot (no GPU DMA)
+        run: make user-surface-copy-hardware-smoke
+      - name: Real CPL3 guest ELF writes RW/NX surface pixels and passes R12/R13 user pointers
+        run: make user-surface-writer-smoke
+      - name: "Real CPL3 authored RGB pixels on standard VGA: QMP full-screen proof and exact restoration (no GPU DMA)"
+        run: make user-surface-writer-display-smoke
       - name: P2 genuine CPL3 OPEN READ CLOSE, bad pointers, stale fd, exact 7-frame cleanup
         run: make user-file-io-smoke
       - name: P2 three simultaneous reserved PIDs with disjoint real PMM frames and safe cancellation
         run: make process-table-smoke
+      - name: "Real QEMU PMM surface-retirement barrier (synthetic GPU fence acknowledgements)"
+        run: make qemu-surface-reap-pmm-smoke
       - name: P2 saved per-PID user IRET frame and separate RSP0 preflight (no hardware handoff)
         run: make user-context-smoke
       - name: P2 real PMM-backed 16KiB per-PID kernel stacks, canaries and no-leak retirement
