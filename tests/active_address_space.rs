@@ -19,7 +19,7 @@ use saved_context_retirement::{Error as ContextError, Phase as ContextPhase};
 use ring3_context_retirement::{Error as BindError, Ring3SavedBinding};
 use ring3_runqueue::{Error as QueueError, Ring3RunQueue, State as QueueState};
 use address_space_retirement::{Error, Phase};
-use pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport};
+use pmm_frame_batch::{AcquireError, FrameBatch, FrameSource, ReleaseReport};
 use process_table::ProcessTable;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
@@ -86,6 +86,57 @@ fn transfer_and_live_drop_never_call_allocator_release() {
     drop(owner);
     assert!(trace.borrow().releases.is_empty());
     assert_eq!(trace.borrow().owned.len(), 3);
+}
+
+#[test]
+fn externally_allocated_pmm_lease_survives_publication_until_retired() {
+    let mut source = Source::new(&[0x1000, 0x2000, 0x3000]);
+    let trace = source.trace.clone();
+    let frames = [
+        source.allocate().unwrap(),
+        source.allocate().unwrap(),
+        source.allocate().unwrap(),
+        0,
+    ];
+    // SAFETY: source issued these three exclusive PMM leases and no caller
+    // cleanup path remains after the successful staged ownership transfer.
+    let batch = unsafe { FrameBatch::<_, 4>::adopt_allocated(&mut source, frames, 3) }
+        .unwrap_or_else(|_| panic!("adopt"));
+    let mut owner = ActiveAddressSpace::<_, 4, 4>::publish(batch, 7, 0x1000, 0x9000)
+        .unwrap_or_else(|_| panic!("publish"));
+    assert_eq!(owner.leased_frames(), &[0x1000, 0x2000, 0x3000]);
+    let ticket = owner.reserve_cpu(3).unwrap();
+    owner.confirm_active(ticket, 0x1000).unwrap();
+    owner.begin_retirement().unwrap();
+    assert!(trace.borrow().releases.is_empty());
+    owner = match reclaim(owner) {
+        Err((owner, Error::WrongPhase)) => owner,
+        _ => panic!("premature reclaim was allowed"),
+    };
+    owner.acknowledge_quiescent(ticket, 0x9000).unwrap();
+    owner.finish_retirement().unwrap();
+    // SAFETY: synthetic host fixture has no real CPU loaded with this CR3,
+    // no real saved Ring3 frames, mappings, or pending asynchronous users.
+    assert_eq!(reclaim(owner).ok(), Some(ReleaseReport { released: 3, failed: 0 }));
+    assert_eq!(trace.borrow().releases, [0x3000, 0x2000, 0x1000]);
+    assert!(trace.borrow().owned.is_empty());
+}
+
+#[test]
+fn failed_active_publication_returns_adopted_staged_owner_for_rollback() {
+    let mut source = Source::new(&[0x1000, 0x2000]);
+    let trace = source.trace.clone();
+    let frames = [source.allocate().unwrap(), source.allocate().unwrap(), 0];
+    // SAFETY: both fresh frames are exclusively held by this handoff.
+    let batch = unsafe { FrameBatch::<_, 3>::adopt_allocated(&mut source, frames, 2) }
+        .unwrap_or_else(|_| panic!("adopt"));
+    let (batch, error) = ActiveAddressSpace::<_, 3, 4>::publish(batch, 7, 0x3000, 0x9000)
+        .err().expect("unowned CR3 must be rejected");
+    assert_eq!(error, PublishError::RootNotOwned);
+    assert!(trace.borrow().releases.is_empty());
+    assert_eq!(batch.close(), ReleaseReport { released: 2, failed: 0 });
+    assert_eq!(trace.borrow().releases, [0x2000, 0x1000]);
+    assert!(trace.borrow().owned.is_empty());
 }
 
 #[test]
@@ -167,13 +218,29 @@ fn malformed_provider_addresses_never_become_active() {
 }
 
 #[test]
-fn empty_batch_cannot_own_a_root() {
-    let mut source = Source::new(&[]);
-    let batch = FrameBatch::<_, 0>::acquire(&mut source).unwrap_or_else(|_| panic!());
-    match ActiveAddressSpace::<_, 0, 1>::publish(batch, 7, 0x1000, 0x9000) {
-        Err((_, error)) => assert_eq!(error, PublishError::RootNotOwned),
-        Ok(_) => panic!("empty owner"),
-    }
+fn zero_capacity_batch_is_rejected_before_owner_publication() {
+    let mut source = Source::new(&[0x1000]);
+    let trace = source.trace.clone();
+    // Neither API may manufacture an empty owned lease, even when
+    // the backing provider could supply a valid physical root.
+    assert_eq!(
+        FrameBatch::<_, 0>::acquire(&mut source).err(),
+        Some(AcquireError::InvalidCount { requested: 0, capacity: 0 }),
+    );
+    assert_eq!(
+        FrameBatch::<_, 0>::acquire_count(&mut source, 0).err(),
+        Some(AcquireError::InvalidCount { requested: 0, capacity: 0 }),
+    );
+    assert!(trace.borrow().owned.is_empty());
+    assert!(trace.borrow().releases.is_empty());
+
+    // The refused zero-lease must not consume or disturb the next
+    // real PMM frame; a valid owner can still acquire and release it.
+    let batch = FrameBatch::<_, 1>::acquire(&mut source).unwrap();
+    assert_eq!(batch.leased_frames(), &[0x1000]);
+    assert_eq!(batch.close(), ReleaseReport { released: 1, failed: 0 });
+    assert_eq!(trace.borrow().releases, [0x1000]);
+    assert!(trace.borrow().owned.is_empty());
 }
 
 #[test]
@@ -820,6 +887,117 @@ fn counted_blocked_binding_tracks_exact_lease_until_safe_cancel() {
     owner.finish_retirement().unwrap();
     assert_eq!(reclaim(owner).ok(),
                Some(ReleaseReport { released: 7, failed: 0 }));
+}
+
+#[test]
+fn bound_wake_rechecks_live_registry_and_atomically_updates_both_ledgers() {
+    let mut source = Source::new(&[0x1000, 0x2000]);
+    let trace = source.trace.clone();
+    let batch = FrameBatch::<_, 2>::acquire(&mut source).unwrap();
+    let mut owner = ActiveAddressSpace::<_, 2, 1>::publish(
+        batch, 1, 0x1000, 0x9000,
+    ).unwrap_or_else(|_| panic!("publish"));
+    let mut registry = ProcessTable::<2, 2>::new();
+    let pid = registry.reserve(0x1000, [0x1000, 0x2000]).unwrap();
+    let mut queue = Ring3RunQueue::<2>::new();
+    let handle = queue.admit(pid).unwrap();
+    assert_eq!(queue.start_next(), Ok(handle));
+    registry.mark_running(pid, 0x1000).unwrap();
+    let (next, wait) = queue.block_current_for_event(handle, 0xabc).unwrap();
+    assert_eq!(next, None);
+    registry.block_running(pid, 0x1000).unwrap();
+    let binding = Ring3SavedBinding::attach_from_process_table(
+        &mut owner, &registry, &queue, handle, 5,
+    ).unwrap();
+    let queue_before = queue;
+    let registry_before = registry.snapshot(pid);
+    assert_eq!(
+        binding.wake_for_event_with_registry(
+            &mut queue, &mut registry, &owner, 0x9000, wait, 0xabd,
+        ),
+        Err(BindError::Queue(QueueError::WrongEvent)),
+    );
+    assert_eq!(
+        binding.wake_for_event_with_registry(
+            &mut queue, &mut registry, &owner, 0xa000, wait, 0xabc,
+        ),
+        Err(BindError::WrongSupervisorRoot),
+    );
+    assert_eq!(queue, queue_before);
+    assert_eq!(registry.snapshot(pid), registry_before);
+
+    let mut wrong_owner_registry = ProcessTable::<2, 2>::new();
+    assert_eq!(wrong_owner_registry.reserve(0x1000, [0x1000, 0x3000]), Ok(pid));
+    wrong_owner_registry.mark_running(pid, 0x1000).unwrap();
+    wrong_owner_registry.block_running(pid, 0x1000).unwrap();
+    let wrong_owner_before = wrong_owner_registry.snapshot(pid);
+    assert_eq!(
+        binding.wake_for_event_with_registry(
+            &mut queue, &mut wrong_owner_registry, &owner, 0x9000, wait, 0xabc,
+        ),
+        Err(BindError::OwnerMismatch),
+    );
+    assert_eq!(queue, queue_before);
+    assert_eq!(wrong_owner_registry.snapshot(pid), wrong_owner_before);
+
+    // Even with a correct blocked PID, an independently admitted peer may
+    // own the alleged supervisor root. Reject the registry transition and
+    // do not publish the already-staged READY queue entry.
+    let mut alias_registry = ProcessTable::<2, 2>::new();
+    assert_eq!(alias_registry.reserve(0x1000, [0x1000, 0x2000]), Ok(pid));
+    alias_registry.mark_running(pid, 0x1000).unwrap();
+    alias_registry.block_running(pid, 0x1000).unwrap();
+    let other = alias_registry.reserve(0x9000, [0x9000, 0xa000]).unwrap();
+    let alias_before = (alias_registry.snapshot(pid), alias_registry.snapshot(other));
+    assert_eq!(
+        binding.wake_for_event_with_registry(
+            &mut queue, &mut alias_registry, &owner, 0x9000, wait, 0xabc,
+        ),
+        Err(BindError::RegistryTransition(
+            process_table::TableError::Process(
+                process_table::standalone_process::ProcessError::ActiveCr3,
+            ),
+        )),
+    );
+    assert_eq!(queue, queue_before);
+    assert_eq!((alias_registry.snapshot(pid), alias_registry.snapshot(other)), alias_before);
+
+    binding.wake_for_event_with_registry(
+        &mut queue, &mut registry, &owner, 0x9000, wait, 0xabc,
+    ).unwrap();
+    assert_eq!(queue.slots()[0].state, QueueState::Ready);
+    assert_eq!(registry.snapshot(pid).unwrap().state,
+               process_table::standalone_process::ProcessState::Ready);
+    assert_eq!(queue.wake_for_event(wait, 0xabc), Err(QueueError::WrongState));
+
+    // A registry with the right PID/root but a changed frame lease cannot
+    // reserve a CPU or publish the RUNNING queue state.
+    let ready_before = queue;
+    let mut forged_ready = ProcessTable::<2, 2>::new();
+    assert_eq!(forged_ready.reserve(0x1000, [0x1000, 0x3000]), Ok(pid));
+    assert_eq!(
+        binding.start_next_with_registry(&mut queue, &forged_ready, &mut owner, 0),
+        Err(BindError::OwnerMismatch),
+    );
+    assert_eq!(queue, ready_before);
+    assert_eq!(owner.snapshot().reserved, 0);
+
+    let cpu = binding.start_next_with_registry(&mut queue, &registry, &mut owner, 0)
+        .unwrap();
+    assert_eq!(queue.running(), Some(handle));
+    owner.confirm_active(cpu, 0x1000).unwrap();
+    registry.mark_running(pid, 0x1000).unwrap();
+    assert_eq!(queue.exit_current(handle), Ok(None));
+    registry.exit_zero(pid, 0x1000).unwrap();
+    owner.begin_retirement().unwrap();
+    owner.acknowledge_quiescent(cpu, 0x9000).unwrap();
+    // SAFETY: host fixture has no genuine user GPR/IRET/FX frame, pending
+    // event source, hardware CR3 load, timer, IPI or saved hardware user.
+    unsafe { binding.retire_exited(&queue, &mut owner) }.unwrap();
+    assert_eq!(registry.reap(pid, 0x9000), Ok([0x1000, 0x2000]));
+    owner.finish_retirement().unwrap();
+    assert_eq!(reclaim(owner).ok(), Some(ReleaseReport { released: 2, failed: 0 }));
+    assert_eq!(trace.borrow().releases, [0x2000, 0x1000]);
 }
 
 #[test]
