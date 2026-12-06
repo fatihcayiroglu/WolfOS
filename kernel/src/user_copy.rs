@@ -222,6 +222,25 @@ mod tests {
         assert_eq!(unchanged,[0xa5;4]);
     }
     #[test]
+    fn copy_from_does_not_reread_after_validation() {
+        let p=Pages::new();
+        let mut out=[0xa5u8;3];
+        let mut reads=0;
+        // A provider permits the first three bytes and one extra read.
+        // The former two-pass implementation then failed on read five,
+        // after already overwriting dst[0].
+        let result=copy_from(
+            0x1000,0x403000,&mut out,|a|p.pte(a),
+            |phys| {
+                reads+=1;
+                if reads > 4 { None } else { Some((phys-0x6000) as u8) }
+            },
+        );
+        assert_eq!(result,Ok(()));
+        assert_eq!(reads,3);
+        assert_eq!(out,[0,1,2]);
+    }
+    #[test]
     fn copy_to_readonly_rejected_and_data_readback() {
         let mut p=Pages::new();
         let result=copy_to(0x1000,0x401000,b"oops",|a|p.pte(a),|_,_|Some(0));
