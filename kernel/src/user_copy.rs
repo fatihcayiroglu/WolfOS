@@ -77,8 +77,8 @@ pub fn walk(
 }
 
 /// All physical memory reads/writes are performed through a caller owned
-/// provider, never through the raw user VA. Two-pass address validation
-/// prevents a partly overwritten destination on invalid later pages.
+/// provider, never through the raw user VA. Staging prevents a failed later
+/// translation or physical read from partly overwriting the destination.
 pub fn copy_from(
     root: u64,
     addr: u64,
@@ -87,14 +87,12 @@ pub fn copy_from(
     mut read: impl FnMut(u64) -> Option<u8>,
 ) -> Result<(), CopyError> {
     checked_range(addr, dst.len())?;
-    for i in 0..dst.len() {
+    let mut staged = [0u8; MAX_COPY];
+    for (i, byte) in staged[..dst.len()].iter_mut().enumerate() {
         let phys = walk(root, addr + i as u64, Access::Read, &mut pte)?;
-        if read(phys).is_none() { return Err(CopyError::BadPhysical) }
+        *byte = read(phys).ok_or(CopyError::BadPhysical)?;
     }
-    for (i, b) in dst.iter_mut().enumerate() {
-        let phys = walk(root, addr + i as u64, Access::Read, &mut pte)?;
-        *b = read(phys).ok_or(CopyError::BadPhysical)?;
-    }
+    dst.copy_from_slice(&staged[..dst.len()]);
     Ok(())
 }
 
@@ -177,6 +175,51 @@ mod tests {
         let result=copy_from(0x1000,0x401ffe,&mut out,|a|p.pte(a),|_|Some(55));
         assert_eq!(result,Err(CopyError::NotPresent));
         assert_eq!(out,[0xa5;3]);
+    }
+    #[test]
+    fn late_physical_read_failure_leaves_destination_unchanged() {
+        let p=Pages::new();
+        let mut out=[0xa5u8;3];
+        let mut reads=0;
+        let result=copy_from(
+            0x1000,
+            0x403000,
+            &mut out,
+            |a|p.pte(a),
+            |_| {
+                reads+=1;
+                if reads == 3 { None } else { Some(55) }
+            },
+        );
+        assert_eq!(result,Err(CopyError::BadPhysical));
+        assert_eq!(reads,3);
+        assert_eq!(out,[0xa5;3]);
+    }
+    #[test]
+    fn copy_from_crosses_page_boundary_atomically() {
+        let mut p=Pages::new();
+        p.tables[3][4]=0x7000|7;
+        let read = |phys| match phys {
+            0x6ffe => Some(b'a'),
+            0x6fff => Some(b'b'),
+            0x7000 => Some(b'c'),
+            0x7001 => Some(b'd'),
+            _ => None,
+        };
+        let mut out=[0u8;4];
+        copy_from(0x1000,0x403ffe,&mut out,|a|p.pte(a),read).unwrap();
+        assert_eq!(&out,b"abcd");
+
+        let mut unchanged=[0xa5u8;4];
+        let result=copy_from(
+            0x1000,
+            0x403ffe,
+            &mut unchanged,
+            |a|p.pte(a),
+            |phys| if phys < 0x7000 { Some(b'x') } else { None },
+        );
+        assert_eq!(result,Err(CopyError::BadPhysical));
+        assert_eq!(unchanged,[0xa5;4]);
     }
     #[test]
     fn copy_to_readonly_rejected_and_data_readback() {
