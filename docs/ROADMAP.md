@@ -1,5 +1,7 @@
 # WolfOS roadmap and acceptance gates
 
+The [P0–P7 master roadmap](MASTER_ROADMAP_P0_P7.md) defines the owner-directed independent WolfOS ecosystem and governs future subsystem planning. This file retains the historical kernel milestone identifiers and reproducible acceptance gates; existing P0/P1/P2/P3+ identifiers are not renumbered. Neither roadmap overrides any existing safety or verification requirement.
+
 P0: Rust no_std x86-64 kernel; QEMU serial, memory-map and framebuffer smoke checks.
 
 P1: CPUID (merged); physical frame allocator (merged), scalable HHDM-backed bitmap (merged); GDT/IDT, CPU exceptions (merged), paging map/unmap and #PF (merged), PCI read-only discovery (merged), ACPI RSDP read-only validation (merged); RSDT/XSDT checksum validation and MADT CPU count (merged), Limine AP Rust handshake (merged); AP-local GDT/TSS/IST/IDT, WolfOS-owned AP stacks and verified SMP CPU work (merged); cooperative exactly-once kernel job queue (merged); per-CPU task queues and Ready/Running/Blocked/Finished lifecycle (merged); BSP-only cooperative assembly context-switch proof (merged); three stack-backed TCB execution contexts and yield/block/wake test (merged); generic indexed 16-TCB context batch (merged); 256 BSP-owned stack-backed TCB proof with strict 4 MiB stack bank (merged); real per-CPU context switching with private kernel stacks (merged).
@@ -8,7 +10,7 @@ P2: Ring 3 user mode, syscalls, ELF loader, init, scheduler and RAM-backed file 
 
 P3+: graphics, audio, networking, tested driver packages, secure updates with rollback.
 
-Windows and Steam applications are aspirational milestones: Linux ABI / POSIX, Win32/NT API compatibility, Vulkan graphics, DRM and anti-cheat restrictions. No universal compatibility promise.
+Windows and Steam applications are aspirational milestones under the master roadmap: independently implemented Linux ABI / POSIX and Win32/NT compatibility, WolfBridge/WolfDX, native WolfGFX/WolfShader/WolfGPU, optional Vulkan and other API compatibility frontends, and legitimate DRM and anti-cheat support. Wine, Proton, DXVK, VKD3D-Proton, Mesa and Vulkan are not mandatory native runtime dependencies. No universal compatibility promise.
 
 No milestone can be marked complete without reproducible build and run evidence.
 
