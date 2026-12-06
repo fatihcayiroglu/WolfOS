@@ -16,6 +16,76 @@ x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 [features]
 default = []
 smoke-exit = []
+# Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
+# only index selector is changed/restored, NEVER video mode/data writes.
+qemu-stdvga-dispi-smoke = ["smoke-exit"]
+# QEMU virtio-vga only: read PCI config capabilities without BAR/MMIO/DMA writes.
+qemu-virtio-gpu-pci-smoke = ["smoke-exit"]
+# A separate QEMU gate proves only read-only PCI BAR register assignment.
+qemu-virtio-gpu-bars-smoke = ["qemu-virtio-gpu-pci-smoke"]
+# QEMU-only reversible BAR sizing, no physical PCI config writes.
+qemu-virtio-gpu-bar-size-smoke = ["qemu-virtio-gpu-bars-smoke"]
+# QEMU only: transient UC read-only common config page after a verified BAR
+# aperture and exact restoration. No VirtIO negotiation or GPU DMA.
+qemu-virtio-gpu-common-mmio-smoke = ["qemu-virtio-gpu-bar-size-smoke"]
+# One independently bounded read-only VirtIO GPU-specific MMIO page.
+# A separate BAR requires a separate verified probe and is refused here.
+qemu-virtio-gpu-device-mmio-smoke = ["qemu-virtio-gpu-common-mmio-smoke"]
+# Read-only QEMU common-config transport preflight: no queue writes or DMA.
+qemu-virtio-gpu-transport-preflight-smoke = ["qemu-virtio-gpu-device-mmio-smoke"]
+# QEMU-only bank1 selector transaction (0 -> 1 -> 0), exact rollback.
+# Not enabled on hardware or ordinary kernel boots.
+qemu-virtio-gpu-bank1-tx-smoke = ["qemu-virtio-gpu-transport-preflight-smoke"]
+# Isolated QEMU only: ACK/DRIVER, VERSION_1, FEATURES_OK, mandatory reset.
+# Never sets DRIVER_OK, DMA or queues; never available on physical GPUs.
+qemu-virtio-gpu-negotiate-smoke = ["qemu-virtio-gpu-bank1-tx-smoke"]
+# QEMU-only read-only post-reset controlq address and split-ring layout gate.
+# No queue writes, physical DMA, notifications or actual driver binding.
+qemu-virtio-gpu-controlq-ro-smoke = ["qemu-virtio-gpu-negotiate-smoke"]
+# QEMU-only proof of three PMM owned and fully reaped 4KiB queue ring frames.
+# No physical GPU, queue writes, DMA, notify or DRIVER_OK.
+qemu-virtio-gpu-controlq-pmm-smoke = ["qemu-virtio-gpu-controlq-ro-smoke"]
+# QEMU-only three real physical ring addresses written, queue0 briefly enabled,
+# then full device reset before PMM free; never DRIVER_OK, notify, or GPU work.
+qemu-virtio-gpu-controlq-tx-smoke = ["qemu-virtio-gpu-controlq-pmm-smoke"]
+# QEMU-only read-only queue0 notify offset and preferred PCI capability
+# physical bounds; never read the write-only notify register or submit GPU work.
+qemu-virtio-gpu-notify-ro-smoke = ["qemu-virtio-gpu-controlq-tx-smoke"]
+# QEMU-only first real single-descriptor-chain GET_DISPLAY_INFO request:
+# sends one notify, verifies used response and resets before PMM free.
+qemu-virtio-gpu-display-info-smoke = ["qemu-virtio-gpu-notify-ro-smoke"]
+# QEMU-only second real controlq command with EDID feature negotiated, strict response and reset.
+qemu-virtio-gpu-edid-live-smoke = ["qemu-virtio-gpu-display-info-smoke"]
+# QEMU-only real 64x64 2D resource create + unref, without backing or scanout.
+qemu-virtio-gpu-resource2d-smoke = ["qemu-virtio-gpu-edid-live-smoke"]
+# Isolated QEMU-only four-page backing attach/detach then UNREF, no scanout.
+qemu-virtio-gpu-attach-backing-smoke = ["qemu-virtio-gpu-resource2d-smoke"]
+# Separate QEMU-only fenced transfer of a bounded nonzero 64x64 guest pattern.
+qemu-virtio-gpu-transfer2d-smoke = ["qemu-virtio-gpu-attach-backing-smoke"]
+# QEMU-only scanout/flush/disable with synchronized QMP PPM pixel/rollback evidence.
+qemu-virtio-gpu-scanout-live-smoke = ["qemu-virtio-gpu-transfer2d-smoke"]
+# Separate QEMU-only post-device-reset VGA-compatibility restoration proof.
+qemu-virtio-gpu-scanout-reset-smoke = ["qemu-virtio-gpu-scanout-live-smoke"]
+# Isolated live native 64->32->64 scanout rollback, then full VGA reset recovery.
+qemu-virtio-gpu-native-rollback-smoke = ["qemu-virtio-gpu-scanout-reset-smoke"]
+# Real 1024x768 Limine framebuffer presented as a 3 MiB native scanout resource.
+qemu-virtio-gpu-desktop-scanout-smoke = ["qemu-virtio-gpu-scanout-reset-smoke"]
+# Isolated real 32x32 partial-width transfer+flush and pixel-exact host capture.
+qemu-virtio-gpu-damage-live-smoke = ["qemu-virtio-gpu-desktop-scanout-smoke"]
+# Real two disjoint GPU damage rectangles, two complete host QMP screenshots.
+qemu-virtio-gpu-two-dirty-rects-smoke = ["qemu-virtio-gpu-damage-live-smoke"]
+# Two-window surface scene, move with old/new dirty GPU rectangles and host pixel proof.
+qemu-virtio-gpu-window-move-smoke = ["qemu-virtio-gpu-two-dirty-rects-smoke"]
+# Real opaque window overlap and z-order recompose, pixel-exact QMP proof.
+qemu-virtio-gpu-opaque-occlusion-smoke = ["qemu-virtio-gpu-window-move-smoke"]
+# QEMU only: reversible NOCLEARMEM enable-bit write, never on physical devices.
+qemu-stdvga-enable-tx-smoke = ["qemu-stdvga-dispi-smoke"]
+# Capture all QEMU VBE virtual-plane/pan registers before and after toggling.
+qemu-stdvga-full-state-smoke = ["qemu-stdvga-enable-tx-smoke"]
+# Opt-in QEMU stdvga mode switch 1280x800 -> 1024x768 -> 1280x800 with verified rollback.
+qemu-stdvga-mode-rollback-smoke = ["qemu-stdvga-full-state-smoke"]
+# CPU reference graphics command queue on real QEMU mapped framebuffer; no native GPU DMA.
+qemu-stdvga-software-queue-smoke = ["qemu-stdvga-mode-rollback-smoke"]
 # Opt-in BSP polling diagnostics; does not write disks or launch applications.
 serial-shell = []
 # QEMU-only polling of PS/2 set-1 keyboard into bounded framebuffer cells.
@@ -56,6 +126,13 @@ user-ring3-smoke = ["smoke-exit"]
 user-ring3-isolation-smoke = ["smoke-exit"]
 user-syscall-smoke = ["smoke-exit"]
 user-elf-run-smoke = ["smoke-exit"]
+# Opt-in REAL CPL3 EXIT retirement via authenticated surface ledger, but GPU
+# fences in this fixture are synthetic and no DMA or pixels are submitted.
+user-surface-exit-smoke = ["user-elf-run-smoke"]
+# Actual hardware CPL3 #UD/#PF, genuine CPU/CR3 and seven-frame PMM
+# retirement; only GPU completion steps are isolated synthetic metadata.
+user-surface-ud-retire-smoke = ["user-invalid-opcode-retire-smoke"]
+user-surface-pf-retire-smoke = ["user-page-fault-retire-smoke"]
 # Genuine single RX PT_LOAD + isolated RW/NX stack in hardware CPL3, six PMM frames.
 user-elf-one-load-run-smoke = ["user-elf-run-smoke"]
 # Genuine relocated two-PT ELF64 in hardware CPL3, eight PMM frames; isolated QEMU gate.
@@ -70,12 +147,27 @@ user-invalid-opcode-retire-smoke = ["user-elf-run-smoke"]
 user-page-fault-retire-smoke = ["user-elf-run-smoke"]
 # Faulted PID1 -> fully reaped -> separately linked healthy PID2 on real CPL3.
 user-process-fault-recovery-smoke = ["user-page-fault-retire-smoke", "user-process-smoke"]
+# Two genuinely executing CPL3 PIDs: first faults #PF, second exits normally.
+# Surface handle ABA and globally unique synthetic-fence refusal at PID reuse.
+user-surface-fault-recovery-smoke = ["user-process-fault-recovery-smoke"]
 user-process-smoke = ["smoke-exit"]
 user-ramfs-smoke = ["smoke-exit"]
 user-vfs-smoke = ["smoke-exit"]
 user-copy-smoke = ["smoke-exit"]
+# Isolated genuine CPL3 guest-provided ELF pointer -> checked surface snapshot.
+# No application-authored pixels or physical VirtIO-GPU scanout.
+user-surface-copy-hardware-smoke = ["user-copy-smoke"]
+# Genuine CPL3 ELF writes RGBA words into RW/NX stack and passes R12/R13 pointers.
+user-surface-writer-smoke = ["user-surface-copy-hardware-smoke"]
+# Real CPL3-written stack pixels -> CPU-composited kernel snapshot ->
+# checked Limine standard VGA framebuffer -> independent QMP screenshot.
+# No VirtIO DMA, hardware GPU fences, or production GUI syscall.
+user-surface-writer-display-smoke = ["user-surface-writer-smoke"]
 user-file-io-smoke = ["smoke-exit"]
 process-table-smoke = ["smoke-exit"]
+# Real PMM backing allocation, two registry PIDs and synthetic GPU-fence
+# retirement ordering. No CPL3, GPU DMA or physical GPU claims.
+qemu-surface-reap-pmm-smoke = ["process-table-smoke"]
 user-context-smoke = ["smoke-exit"]
 kernel-stack-lease-smoke = ["smoke-exit"]
 kernel-stack-guard-smoke = ["smoke-exit"]
