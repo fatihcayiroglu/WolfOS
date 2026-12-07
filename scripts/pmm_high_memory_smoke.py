@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot WolfOS with more than 64 GiB and validate the live PMM report."""
+"""Boot WolfOS with sparse 65-GiB RAM and validate the live PMM report."""
 from __future__ import annotations
 
 import pathlib
@@ -10,7 +10,7 @@ import tempfile
 from typing import NamedTuple
 
 PAGE_SIZE = 4096
-MIN_MANAGED_FRAMES = (512 * 1024**2) // PAGE_SIZE
+MIN_FRAMES_ABOVE_64_GIB = (64 * 1024**3) // PAGE_SIZE
 PMM_PATTERN = re.compile(
     r"WOLFOS_PMM_OK regions=(\d+) total_frames=(\d+) free_frames=(\d+) "
     r"metadata_frames=(\d+) bitmap_bytes=(\d+)"
@@ -49,10 +49,10 @@ def validate_high_memory_output(output: str) -> PmmStats:
     stats = parse_pmm_stats(output)
     if stats.regions == 0:
         raise ValueError("PMM reported no usable regions")
-    if stats.total_frames <= MIN_MANAGED_FRAMES:
+    if stats.total_frames <= MIN_FRAMES_ABOVE_64_GIB:
         raise ValueError(
             f"PMM managed {stats.total_frames} frames; expected more than "
-            f"{MIN_MANAGED_FRAMES} (>512 MiB)"
+            f"{MIN_FRAMES_ABOVE_64_GIB} (>64 GiB)"
         )
 
     expected_bitmap_bytes = (stats.total_frames + 7) // 8
@@ -87,12 +87,14 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="wolfos-pmm-high-memory-") as tmp:
         log = pathlib.Path(tmp) / "serial.log"
+        ram_backing = pathlib.Path(tmp) / "ram.img"
+        with ram_backing.open("wb") as backing:
+            backing.truncate(65 * 1024**3)
         command = [
-            "qemu-system-x86_64", "-M", "q35",
-            "-m", "512M,slots=1,maxmem=65G",
-            "-object", "memory-backend-ram,id=highmem,size=64M",
-            "-device", "pc-dimm,id=highmem-dimm,memdev=highmem,addr=0x1000000000",
-            "-vga", "std",
+            "qemu-system-x86_64",
+            "-object",
+            f"memory-backend-file,id=ram,size=65G,mem-path={ram_backing},share=on,prealloc=off",
+            "-machine", "q35,memory-backend=ram", "-vga", "std",
             "-cdrom", str(iso), "-boot", "d", "-serial", f"file:{log}",
             "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
