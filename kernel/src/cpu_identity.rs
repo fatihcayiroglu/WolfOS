@@ -192,8 +192,9 @@ mod tests {
 
     #[test]
     fn refuses_feature_leaves_beyond_advertised_maximum() {
+        let leaf0 = CpuidRegisters { eax: 0, ..intel_leaf0() };
         let identity = Identity::from_snapshot(Snapshot {
-            leaf0: intel_leaf0(),
+            leaf0,
             leaf1: Some(CpuidRegisters { edx: u32::MAX, ecx: u32::MAX, ..CpuidRegisters::default() }),
             extended_max: 0x8000_0000,
             extended_leaf1: Some(CpuidRegisters { edx: u32::MAX, ..CpuidRegisters::default() }),
