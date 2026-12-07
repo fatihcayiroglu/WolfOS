@@ -9,6 +9,8 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),pmm-high-memory)
+FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
@@ -301,7 +303,8 @@ run-uefi: iso
 smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
-	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-smoke.iso
+	$(MAKE) iso FLAVOR=pmm-high-memory
+	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke
 qemu-virtio-gpu-pci-smoke:

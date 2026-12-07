@@ -10,16 +10,18 @@ import tempfile
 from typing import NamedTuple
 
 PAGE_SIZE = 4096
-MIN_FRAMES_ABOVE_64_GIB = (64 * 1024**3) // PAGE_SIZE
+MIN_MANAGED_FRAMES = (512 * 1024**2) // PAGE_SIZE
 PMM_PATTERN = re.compile(
     r"WOLFOS_PMM_OK regions=(\d+) total_frames=(\d+) free_frames=(\d+) "
     r"metadata_frames=(\d+) bitmap_bytes=(\d+)"
 )
+HIGH_FRAME_PATTERN = re.compile(r"WOLFOS_PMM_HIGH_FRAME_OK phys=0x([0-9a-f]+)")
 REQUIRED_MARKERS = (
     "WOLFOS_LIMINE_OK",
     "WOLFOS_MEMMAP_OK",
     "WOLFOS_PMM_TEST_OK iterations=10000 unique=128",
     "WOLFOS_PMM_DYNAMIC_OK",
+    "WOLFOS_PMM_HIGH_FRAME_OK",
     "WOLFOS_BOOT_OK",
 )
 
@@ -47,10 +49,10 @@ def validate_high_memory_output(output: str) -> PmmStats:
     stats = parse_pmm_stats(output)
     if stats.regions == 0:
         raise ValueError("PMM reported no usable regions")
-    if stats.total_frames <= MIN_FRAMES_ABOVE_64_GIB:
+    if stats.total_frames <= MIN_MANAGED_FRAMES:
         raise ValueError(
             f"PMM managed {stats.total_frames} frames; expected more than "
-            f"{MIN_FRAMES_ABOVE_64_GIB} (>64 GiB)"
+            f"{MIN_MANAGED_FRAMES} (>512 MiB)"
         )
 
     expected_bitmap_bytes = (stats.total_frames + 7) // 8
@@ -65,6 +67,12 @@ def validate_high_memory_output(output: str) -> PmmStats:
         )
     if stats.free_frames > stats.total_frames - stats.metadata_frames:
         raise ValueError("PMM free-frame count exceeds memory remaining after metadata")
+    high_frames = list(HIGH_FRAME_PATTERN.finditer(output))
+    if len(high_frames) != 1:
+        raise ValueError(f"expected exactly one high-frame allocation record, found {len(high_frames)}")
+    high_frame = int(high_frames[0].group(1), 16)
+    if high_frame < 64 * 1024**3 or high_frame % PAGE_SIZE:
+        raise ValueError(f"PMM returned invalid >64-GiB frame address 0x{high_frame:x}")
     return stats
 
 
@@ -80,7 +88,11 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="wolfos-pmm-high-memory-") as tmp:
         log = pathlib.Path(tmp) / "serial.log"
         command = [
-            "qemu-system-x86_64", "-M", "q35", "-m", "65G", "-vga", "std",
+            "qemu-system-x86_64", "-M", "q35",
+            "-m", "512M,slots=1,maxmem=65G",
+            "-object", "memory-backend-ram,id=highmem,size=64M",
+            "-device", "pc-dimm,id=highmem-dimm,memdev=highmem,addr=64G",
+            "-vga", "std",
             "-cdrom", str(iso), "-boot", "d", "-serial", f"file:{log}",
             "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -91,7 +103,7 @@ def main() -> int:
                 timeout=120, check=False,
             )
         except subprocess.TimeoutExpired:
-            print("FAIL: 65-GiB QEMU PMM boot timed out")
+            print("FAIL: QEMU high-address PMM boot timed out")
             if log.exists():
                 print(log.read_text(errors="replace"))
             return 1
@@ -113,7 +125,7 @@ def main() -> int:
             return 1
 
         print(
-            "PASS: 65-GiB QEMU PMM boot "
+            "PASS: QEMU PMM high-address allocation "
             f"regions={stats.regions} frames={stats.total_frames} "
             f"bitmap_bytes={stats.bitmap_bytes}"
         )
