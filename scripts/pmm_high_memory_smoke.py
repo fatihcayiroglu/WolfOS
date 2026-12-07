@@ -91,7 +91,7 @@ def main() -> int:
             "qemu-system-x86_64", "-M", "q35",
             "-m", "512M,slots=1,maxmem=65G",
             "-object", "memory-backend-ram,id=highmem,size=64M",
-            "-device", "pc-dimm,id=highmem-dimm,memdev=highmem,addr=64G",
+            "-device", "pc-dimm,id=highmem-dimm,memdev=highmem,addr=0x1000000000",
             "-vga", "std",
             "-cdrom", str(iso), "-boot", "d", "-serial", f"file:{log}",
             "-display", "none", "-no-reboot",
