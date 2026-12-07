@@ -44,7 +44,7 @@ jobs:
           targets: x86_64-unknown-none
       - name: Offline source contract checks
         run: make test
-      - name: Build and smoke test in QEMU
+      - name: Build and boot standard plus 65-GiB PMM smoke in QEMU
         run: make smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
