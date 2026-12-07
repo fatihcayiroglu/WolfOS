@@ -1,6 +1,6 @@
 # ADR-0007: RSDT/XSDT and MADT read-only discovery
 
-Status: Under review; CI tests passing.
+Status: Consolidated candidate under review; exact-head CI required.
 
 ## Decision
 - Require Limine base revision 4 for HHDM mapping of ACPI firmware regions.
@@ -16,8 +16,12 @@ Status: Under review; CI tests passing.
 - Recognize MADT (APIC) and safely walk variable-size local APIC,
   x2APIC and I/O APIC records. Apply at most one valid, page-aligned
   64-bit Local APIC Address Override before reporting the effective
-  physical address. Count enabled logical processors, online-capable
-  processors and I/O APICs. No actual AP startup.
+  physical address. Count enabled logical processors,
+  online-capable processors and I/O APICs. Reject duplicate enabled
+  Local APIC IDs across both record types and more than 256 enabled
+  processors, matching the current kernel boot CPU capacity. The
+  duplicate check uses a fixed 1 KiB ID array and no heap allocation.
+  No actual AP startup.
 - Unknown MADT record types are skipped by bounded record lengths.
 
 ## Scope and limits

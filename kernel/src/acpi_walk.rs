@@ -8,10 +8,10 @@ use limine::memmap::{Entry, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_ACPI_NVS, MEMMAP_MAP
 use x86_64::VirtAddr;
 
 use crate::acpi_layout::RsdpInfo;
-use crate::acpi_tables::{parse_madt, parse_sdt, sdt_length, RootTable, Sdt, SDT_HEADER_LEN};
+use crate::acpi_tables::{
+    parse_madt, parse_sdt, sdt_length, RootTable, Sdt, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+};
 use crate::serial;
-
-const MAX_ROOT_ENTRIES: usize = 256;
 
 fn allowed_firmware_region(physical: u64, length: usize, memmap: &[&Entry]) -> bool {
     let Some(end) = physical.checked_add(length as u64) else { return false; };
