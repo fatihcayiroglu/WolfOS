@@ -14,7 +14,7 @@ fn registers(leaf: u32) -> CpuidRegisters {
     }
 }
 
-fn identify() -> Identity {
+pub fn identify() -> Identity {
     let leaf0 = registers(0);
     let leaf1 = (leaf0.eax >= 1).then(|| registers(1));
     let extended_max = registers(0x8000_0000).eax;
