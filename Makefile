@@ -15,6 +15,8 @@ else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
 else ifeq ($(FLAVOR),qemu-iommu)
 FEATURES := --features qemu-iommu-smoke
+else ifeq ($(FLAVOR),qemu-amdvi)
+FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
 FEATURES := --features qemu-virtio-gpu-bars-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
@@ -304,10 +306,14 @@ smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke
 qemu-iommu-smoke:
 	$(MAKE) iso FLAVOR=qemu-iommu
 	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
+
+qemu-amdvi-smoke:
+	$(MAKE) iso FLAVOR=qemu-amdvi
+	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso
 
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci

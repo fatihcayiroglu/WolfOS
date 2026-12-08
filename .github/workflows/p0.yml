@@ -48,6 +48,8 @@ jobs:
         run: make smoke
       - name: QEMU VT-d root/context invalidation and isolated EDU DMA fault
         run: make qemu-iommu-smoke
+      - name: QEMU AMD-Vi IVRS EDU scope and read-only MMIO with bus mastering disabled
+        run: make qemu-amdvi-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO
