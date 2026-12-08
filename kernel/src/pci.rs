@@ -19,6 +19,13 @@ const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const MAX_LOGGED: usize = 20;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciAddress {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PciSummary {
     pub devices: usize,
@@ -27,6 +34,10 @@ pub struct PciSummary {
     pub storage: usize,
     #[cfg(feature = "qemu-iommu-smoke")]
     pub bus_master_enabled: usize,
+    #[cfg(feature = "qemu-iommu-smoke")]
+    pub qemu_edu_count: usize,
+    #[cfg(feature = "qemu-iommu-smoke")]
+    pub qemu_edu: Option<PciAddress>,
     /// Read-only count of exact QEMU PCI Standard VGA 1234:1111 functions.
     pub qemu_stdvga: usize,
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
@@ -62,7 +73,7 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -84,7 +95,7 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     }
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke"))]
 fn write_command_u16(bus:u8,slot:u8,function:u8,value:u16) {
     // A 16-bit write to COMMAND only; the upper PCI STATUS half-word
     // includes W1C bits and MUST NEVER be written back from a u32 read.
@@ -95,6 +106,41 @@ fn write_command_u16(bus:u8,slot:u8,function:u8,value:u16) {
         asm!("out dx, ax",in("dx") CONFIG_DATA,in("ax") value,
             options(nomem,nostack,preserves_flags));
     }
+}
+
+#[cfg(feature = "qemu-iommu-smoke")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QemuEduConfig {
+    pub bar0: u64,
+    pub command: u16,
+}
+
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) fn qemu_edu_config(address: PciAddress) -> Result<QemuEduConfig, &'static str> {
+    let identity = read_u32(address.bus, address.device, address.function, 0x00);
+    if identity as u16 != 0x1234 || (identity >> 16) as u16 != 0x11e8 {
+        return Err("EDU identity changed");
+    }
+    let command = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    if command & (1 << 2) != 0 {
+        return Err("EDU bus mastering was already enabled");
+    }
+    let bar = read_u32(address.bus, address.device, address.function, 0x10);
+    let bar0 = u64::from(bar & 0xffff_fff0);
+    if bar & 1 != 0 || bar & 0x6 != 0 || bar0 == 0 || bar0 & 0x000f_ffff != 0 {
+        return Err("EDU BAR0 is not an assigned 1-MiB memory BAR");
+    }
+    Ok(QemuEduConfig { bar0, command })
+}
+
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) fn qemu_edu_write_command(address: PciAddress, command: u16) -> bool {
+    let identity = read_u32(address.bus, address.device, address.function, 0x00);
+    if identity as u16 != 0x1234 || (identity >> 16) as u16 != 0x11e8 {
+        return false;
+    }
+    write_command_u16(address.bus, address.device, address.function, command);
+    read_u32(address.bus, address.device, address.function, 0x04) as u16 == command
 }
 
 #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -328,6 +374,15 @@ fn record(
     if read_u32(bus, slot, function, 0x04) & (1 << 2) != 0 {
         summary.bus_master_enabled += 1;
     }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if vendor == 0x1234 && device == 0x11e8 {
+        summary.qemu_edu_count += 1;
+        summary.qemu_edu = Some(PciAddress {
+            bus,
+            device: slot,
+            function,
+        });
+    }
     let revision_and_class = read_u32(bus, slot, function, 0x08);
     let class = (revision_and_class >> 24) as u8;
     let subclass = (revision_and_class >> 16) as u8;
@@ -384,6 +439,10 @@ pub fn discover() -> PciSummary {
         devices: 0, displays: 0, networks: 0, storage: 0, qemu_stdvga: 0,
         #[cfg(feature = "qemu-iommu-smoke")]
         bus_master_enabled: 0,
+        #[cfg(feature = "qemu-iommu-smoke")]
+        qemu_edu_count: 0,
+        #[cfg(feature = "qemu-iommu-smoke")]
+        qemu_edu: None,
         #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
         virtio_gpu_caps_verified: 0,
         #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]

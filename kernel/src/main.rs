@@ -609,6 +609,14 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL preexisting_bus_master");
         halt_forever();
     }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if pci_summary.qemu_edu_count != 1 || pci_summary.qemu_edu.is_none() {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL test_device_count={}\n",
+            pci_summary.qemu_edu_count
+        ));
+        halt_forever();
+    }
     serial::write_line("WOLFOS_PCI_TEST_OK");
     let (trusted_drivers, native_binding, dma_enabled) = driver_security::boot_policy();
     serial::write_fmt(format_args!(
@@ -795,7 +803,11 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_ACPI_TEST_FAILED");
         halt_forever();
     };
-    if !acpi_walk::discover(acpi_info, hhdm.offset, entries) {
+    #[cfg(feature = "qemu-iommu-smoke")]
+    let qemu_test_device = pci_summary.qemu_edu;
+    #[cfg(not(feature = "qemu-iommu-smoke"))]
+    let qemu_test_device = None;
+    if !acpi_walk::discover(acpi_info, hhdm.offset, entries, qemu_test_device) {
         serial::write_line("WOLFOS_ACPI_TOPOLOGY_TEST_FAILED");
         halt_forever();
     }

@@ -62,7 +62,12 @@ unsafe fn load_sdt<'a>(physical: u64, hhdm: u64, memmap: &[&Entry]) -> Result<Sd
     parse_sdt(data).map_err(|_| "SDT checksum or structure invalid")
 }
 
-pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
+pub fn discover(
+    info: RsdpInfo,
+    hhdm: u64,
+    memmap: &[&Entry],
+    qemu_test_device: Option<crate::pci::PciAddress>,
+) -> bool {
     let (root_phys, want_xsdt) = match info.xsdt_physical {
         Some(xsdt) if xsdt != 0 => (xsdt, true),
         _ => (info.rsdt_physical as u64, false),
@@ -181,8 +186,6 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                         }
                     };
                     let mut scopes = 0;
-                    #[cfg(feature = "qemu-iommu-smoke")]
-                    let mut probe_device = None;
                     for (scope_index, scope) in unit.scopes().enumerate() {
                         let scope = match scope {
                             Ok(scope) => scope,
@@ -194,18 +197,6 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                             }
                         };
                         scopes += 1;
-                        #[cfg(feature = "qemu-iommu-smoke")]
-                        if scope.scope_type == 1
-                            && scope.path_length == 1
-                            && probe_device.is_none()
-                        {
-                            probe_device = Some(PciFunction {
-                                segment: unit.segment,
-                                bus: scope.start_bus,
-                                device: scope.path[0].device,
-                                function: scope.path[0].function,
-                            });
-                        }
                         if unit_index < MAX_IOMMU_UNIT_REPORTS
                             && scope_index < MAX_IOMMU_SCOPE_REPORTS_PER_UNIT
                         {
@@ -225,9 +216,35 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                     }
                     #[cfg(feature = "qemu-iommu-smoke")]
                     if unit_index == 0 {
-                        let Some(device) = probe_device else {
-                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_direct_endpoint_scope");
+                        let Some(address) = qemu_test_device else {
+                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_test_device");
                             return false;
+                        };
+                        let mut device_in_scope = false;
+                        for scope in unit.scopes() {
+                            let Ok(scope) = scope else {
+                                serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_scope");
+                                return false;
+                            };
+                            if scope.scope_type == 1
+                                && scope.start_bus == address.bus
+                                && scope.path_length == 1
+                                && scope.path[0].device == address.device
+                                && scope.path[0].function == address.function
+                            {
+                                device_in_scope = true;
+                                break;
+                            }
+                        }
+                        if !device_in_scope {
+                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL test_device_not_in_unit_scope");
+                            return false;
+                        }
+                        let device = PciFunction {
+                            segment: unit.segment,
+                            bus: address.bus,
+                            device: address.device,
+                            function: address.function,
                         };
                         if !crate::iommu_qemu_smoke::verify(
                             hhdm,

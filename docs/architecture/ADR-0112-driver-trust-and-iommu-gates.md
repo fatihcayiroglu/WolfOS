@@ -80,18 +80,23 @@ software mappings for an exact PCI function, but hardware fault records are not
 parsed and this policy does not quiesce or reset the device. Production DMA,
 bus mastering, and driver binding therefore remain disabled.
 
-The opt-in `qemu-iommu-smoke` flavor separately checks one segment-0 Intel
-DMAR unit after validating its PCI scopes, installs one temporary supervisor-only
-UC/NX register page with no HHDM alias, reads and validates the emulated VT-d
-version/CAP/ECAP registers, and verifies the mapping is removed. It prepares
-PMM-backed root/context/empty second-level pages for a direct endpoint scope,
-programs RTADDR/SRTP, checks RTPS and root-address readback, issues a global
-context-cache invalidation, and waits for ICC completion. It deliberately does
-not set translation enable, PCI bus mastering, or DMA. A zero-budget timeout
-branch is exercised before writes; hardware-induced timeout and recovery are
-not proven. This is real QEMU device-model MMIO, not a RAM mock, but does not
-yet test context use by a device or DMA isolation; it cannot authorize
-production DMA.
+The opt-in `qemu-iommu-smoke` flavor uses a QEMU-only EDU PCI device and one
+segment-0 Intel DMAR unit whose PCI scopes are checked against the exact EDU
+BDF. It installs temporary supervisor-only UC/NX pages for the VT-d and EDU
+register windows, reads real emulated version/CAP/ECAP values, and verifies
+both mappings are removed. PMM-backed root/context/empty second-level pages
+are programmed through RTADDR/SRTP; RTPS, root-address readback, global
+context-cache invalidation and ICC completion are checked. After confirming
+all PCI bus-master bits are initially clear, it enables translation, enables
+bus mastering only for EDU, and issues one read from an unmapped IOVA. It
+requires the real FSTS/FRCD record to match the EDU SID, IOVA and not-present
+page-walk reason, then disables EDU bus mastering before translation and
+verifies both are off. A zero-budget timeout is injected with translation and
+EDU bus mastering active but before submitting DMA; recovery verifies
+bus-master disable precedes translation disable. The bounded hardware timeout
+path uses the same fail-closed cleanup, but an emulator-induced non-completing
+command is not claimed. This is QEMU device-model evidence, not physical-device
+evidence and cannot authorize production DMA.
 
 ## Adversarial acceptance
 
