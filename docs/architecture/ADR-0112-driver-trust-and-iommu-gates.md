@@ -67,6 +67,11 @@ register validation, translation setup, and hardware invalidation remain absent.
 The IOMMU backend foundation validates Intel VT-d version/CAP/ECAP snapshots and
 AMD-Vi register-window/version snapshots, and can prepare bounded Intel root,
 context, and per-device four-level translation tables from caller-owned frames.
+AMD-Vi preparation now includes a physically contiguous, bounded device table
+with exact-segment 32-byte DTE construction and a one-page command-ring producer
+for device-table invalidation and completion-wait descriptors. The command ring
+only prepares entries and checks available space against a caller-supplied
+hardware head; it does not publish a tail, access registers, or prove completion.
 It also provides an exclusive, bounded volatile MMIO window over a mapping
 installed by a caller. The wrapper validates page alignment, mapping length,
 register alignment, and every access boundary; its unsafe constructor requires

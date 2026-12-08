@@ -13,6 +13,17 @@ const ENTRY_WRITE: u64 = 2;
 const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
 const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
+const AMDVI_DTE_BYTES: usize = 32;
+const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
+const AMDVI_COMMAND_BYTES: usize = 16;
+const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
+const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
+const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
+const AMDVI_DTE_VALID: u64 = 1;
+const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
+const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
+const AMDVI_DTE_READ: u64 = 1 << 61;
+const AMDVI_DTE_WRITE: u64 = 1 << 62;
 
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
@@ -318,6 +329,265 @@ impl IommuTablePage {
 impl Default for IommuTablePage {
     fn default() -> Self {
         Self::zeroed()
+    }
+}
+
+/// AMD-Vi 32-byte device-table entries held in one physically contiguous
+/// bounded table. Construct only for frames not published as an active table.
+pub struct AmdViDeviceTable<'a> {
+    pages: &'a mut [IommuTablePage],
+    physical_pages: &'a [u64],
+    segment: u16,
+    physical_width: u8,
+}
+
+impl<'a> AmdViDeviceTable<'a> {
+    pub fn new(
+        pages: &'a mut [IommuTablePage],
+        physical_pages: &'a [u64],
+        segment: u16,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        if pages.is_empty() || pages.len() != physical_pages.len() || pages.len() > 512 {
+            return Err(IommuError::InvalidPage);
+        }
+        for (index, address) in physical_pages.iter().copied().enumerate() {
+            validate_table_page(address, physical_width)?;
+            if index != 0 && physical_pages[index - 1].checked_add(PAGE_SIZE) != Some(address) {
+                return Err(IommuError::InvalidPage);
+            }
+        }
+        for page in pages.iter_mut() {
+            page.entries.fill(0);
+        }
+        Ok(Self {
+            pages,
+            physical_pages,
+            segment,
+            physical_width,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_pages[0]
+    }
+
+    /// Value for the AMD-Vi device-table base register; the low size field
+    /// encodes the number of 4-KiB table pages minus one.
+    pub fn register_value(&self) -> u64 {
+        self.physical_address() | (self.physical_pages.len() as u64 - 1)
+    }
+
+    pub fn install_translation(
+        &mut self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+        permissions: DmaPermissions,
+    ) -> Result<(), IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if domain_id == 0 {
+            return Err(IommuError::InvalidDomain);
+        }
+        if !permissions.device_read && !permissions.device_write {
+            return Err(IommuError::InvalidPermissions);
+        }
+        validate_table_page(root_address, self.physical_width)?;
+
+        let device_id = (usize::from(device.bus) << 8)
+            | (usize::from(device.device) << 3)
+            | usize::from(device.function);
+        let entry_offset = device_id * 4;
+        let page_index = entry_offset / 512;
+        if page_index >= self.pages.len() {
+            return Err(IommuError::InvalidDevice);
+        }
+        let word_index = entry_offset % 512;
+        if self.pages[page_index].entries[word_index] & AMDVI_DTE_VALID != 0 {
+            return Err(IommuError::EntryAlreadyPresent);
+        }
+
+        let mut dte0 =
+            root_address | AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
+        if permissions.device_read {
+            dte0 |= AMDVI_DTE_READ;
+        }
+        if permissions.device_write {
+            dte0 |= AMDVI_DTE_WRITE;
+        }
+        self.pages[page_index].entries[word_index + 1] = u64::from(domain_id);
+        self.pages[page_index].entries[word_index + 2] = 0;
+        self.pages[page_index].entries[word_index + 3] = 0;
+        fence(Ordering::Release);
+        self.pages[page_index].entries[word_index] = dte0;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn contains_translation(
+        &self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+        permissions: DmaPermissions,
+    ) -> bool {
+        let device_id = (usize::from(device.bus) << 8)
+            | (usize::from(device.device) << 3)
+            | usize::from(device.function);
+        let entry_offset = device_id * 4;
+        let page_index = entry_offset / 512;
+        let word_index = entry_offset % 512;
+        if page_index >= self.pages.len() {
+            return false;
+        }
+        let mut expected =
+            root_address | AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
+        if permissions.device_read {
+            expected |= AMDVI_DTE_READ;
+        }
+        if permissions.device_write {
+            expected |= AMDVI_DTE_WRITE;
+        }
+        self.pages[page_index].entries[word_index] == expected
+            && self.pages[page_index].entries[word_index + 1] == u64::from(domain_id)
+            && self.pages[page_index].entries[word_index + 2] == 0
+            && self.pages[page_index].entries[word_index + 3] == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AmdViCommand {
+    words: [u64; 2],
+}
+
+impl AmdViCommand {
+    const fn zeroed() -> Self {
+        Self { words: [0; 2] }
+    }
+}
+
+/// One page of 16-byte AMD-Vi command descriptors.
+#[repr(C, align(4096))]
+pub struct AmdViCommandPage {
+    entries: [AmdViCommand; AMDVI_COMMANDS_PER_PAGE],
+}
+
+impl AmdViCommandPage {
+    pub const fn zeroed() -> Self {
+        Self {
+            entries: [AmdViCommand::zeroed(); AMDVI_COMMANDS_PER_PAGE],
+        }
+    }
+}
+
+/// Bounded producer for an AMD-Vi command ring. Construct only for memory
+/// owned by this ring while it is not active. The caller must read the real
+/// hardware head, submit the returned tail, and separately verify completion.
+pub struct AmdViCommandBuffer<'a> {
+    page: &'a mut AmdViCommandPage,
+    physical_address: u64,
+    segment: u16,
+    physical_width: u8,
+    tail: u16,
+}
+
+impl<'a> AmdViCommandBuffer<'a> {
+    pub fn new(
+        page: &'a mut AmdViCommandPage,
+        physical_address: u64,
+        segment: u16,
+        physical_width: u8,
+        initial_tail: u16,
+    ) -> Result<Self, IommuError> {
+        validate_table_page(physical_address, physical_width)?;
+        Self::validate_ring_offset(initial_tail)?;
+        page.entries.fill(AmdViCommand::zeroed());
+        Ok(Self {
+            page,
+            physical_address,
+            segment,
+            physical_width,
+            tail: initial_tail,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_address
+    }
+
+    /// Value for the command-buffer base register with a 4-KiB ring size.
+    pub fn register_value(&self) -> u64 {
+        self.physical_address | u64::from(PAGE_SIZE.trailing_zeros())
+    }
+
+    pub const fn tail(&self) -> u16 {
+        self.tail
+    }
+
+    pub fn invalidate_device_table_entry(
+        &mut self,
+        device: PciFunction,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let device_id = (u64::from(device.bus) << 8)
+            | (u64::from(device.device) << 3)
+            | u64::from(device.function);
+        self.push(
+            [AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE | device_id, 0],
+            hardware_head,
+        )
+    }
+
+    pub fn completion_wait(
+        &mut self,
+        completion_address: u64,
+        completion_data: u64,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        if completion_address == 0
+            || completion_address & 7 != 0
+            || completion_address
+                .checked_add(7)
+                .is_none_or(|end| end >= (1_u64 << self.physical_width))
+        {
+            return Err(IommuError::InvalidPage);
+        }
+        let address_field = (completion_address >> 3) << 3;
+        self.push(
+            [
+                AMDVI_COMMAND_COMPLETION_WAIT | address_field | 1,
+                completion_data,
+            ],
+            hardware_head,
+        )
+    }
+
+    fn push(&mut self, words: [u64; 2], hardware_head: u16) -> Result<u16, IommuError> {
+        Self::validate_ring_offset(hardware_head)?;
+        let next_tail = (usize::from(self.tail) + AMDVI_COMMAND_BYTES) % MMIO_PAGE_SIZE;
+        if next_tail == usize::from(hardware_head) {
+            return Err(IommuError::TableFull);
+        }
+        let index = usize::from(self.tail) / AMDVI_COMMAND_BYTES;
+        self.page.entries[index].words = words;
+        fence(Ordering::Release);
+        self.tail = next_tail as u16;
+        Ok(self.tail)
+    }
+
+    fn validate_ring_offset(offset: u16) -> Result<(), IommuError> {
+        if usize::from(offset) >= MMIO_PAGE_SIZE || usize::from(offset) % AMDVI_COMMAND_BYTES != 0 {
+            return Err(IommuError::InvalidPage);
+        }
+        Ok(())
     }
 }
 
@@ -801,6 +1071,152 @@ mod tests {
         assert_eq!(
             AmdViCapabilities::from_snapshot(0xffff_ffff_ffff_f000, 48, 0, 0x10, 0),
             Err(IommuError::InvalidRegisterBase),
+        );
+    }
+
+    #[test]
+    fn amd_vi_device_table_encodes_exact_segment_bound_translation_entries() {
+        let amd_device = PciFunction {
+            segment: 2,
+            bus: 0,
+            device: 3,
+            function: 1,
+        };
+        let permissions = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+        let mut table_page = IommuTablePage::zeroed();
+        let mut table =
+            AmdViDeviceTable::new(core::slice::from_mut(&mut table_page), &[0x20_000], 2, 48)
+                .unwrap();
+        assert_eq!(table.physical_address(), 0x20_000);
+        assert_eq!(table.register_value(), 0x20_000);
+        table
+            .install_translation(amd_device, 17, 0x30_000, permissions)
+            .unwrap();
+        assert!(table.contains_translation(amd_device, 17, 0x30_000, permissions));
+        let entry = 25 * 4;
+        assert_eq!(
+            table.pages[0].entries[entry],
+            0x30_000
+                | AMDVI_DTE_VALID
+                | AMDVI_DTE_TRANSLATION_VALID
+                | AMDVI_DTE_MODE_4_LEVEL
+                | AMDVI_DTE_READ
+        );
+        assert_eq!(table.pages[0].entries[entry + 1], 17);
+        assert_eq!(table.pages[0].entries[entry + 2], 0);
+        assert_eq!(table.pages[0].entries[entry + 3], 0);
+        assert_eq!(
+            table.install_translation(amd_device, 17, 0x30_000, permissions),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+        assert_eq!(
+            table.install_translation(
+                PciFunction {
+                    segment: 3,
+                    ..amd_device
+                },
+                17,
+                0x30_000,
+                permissions,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            table.install_translation(amd_device, 0, 0x30_000, permissions),
+            Err(IommuError::InvalidDomain),
+        );
+        assert_eq!(
+            table.install_translation(
+                amd_device,
+                18,
+                0x30_000,
+                DmaPermissions {
+                    device_read: false,
+                    device_write: false,
+                },
+            ),
+            Err(IommuError::InvalidPermissions),
+        );
+    }
+
+    #[test]
+    fn amd_vi_device_table_checks_contiguous_size_and_device_bounds() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        let table = AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x41_000], 0, 48).unwrap();
+        assert_eq!(table.register_value(), 0x40_001);
+
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        assert_eq!(
+            AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x42_000], 0, 48).err(),
+            Some(IommuError::InvalidPage),
+        );
+
+        let high_device = PciFunction {
+            segment: 0,
+            bus: 0,
+            device: 31,
+            function: 7,
+        };
+        let mut single_page = IommuTablePage::zeroed();
+        let mut table =
+            AmdViDeviceTable::new(core::slice::from_mut(&mut single_page), &[0x50_000], 0, 48)
+                .unwrap();
+        assert_eq!(
+            table.install_translation(
+                high_device,
+                1,
+                0x60_000,
+                DmaPermissions {
+                    device_read: true,
+                    device_write: true,
+                },
+            ),
+            Err(IommuError::InvalidDevice),
+        );
+    }
+
+    #[test]
+    fn amd_vi_command_ring_encodes_invalidations_and_completion_with_bounds() {
+        let mut page = AmdViCommandPage::zeroed();
+        let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 4080).unwrap();
+        assert_eq!(commands.physical_address(), 0x70_000);
+        assert_eq!(commands.register_value(), 0x70_00c);
+        assert_eq!(
+            commands.invalidate_device_table_entry(DEVICE, 0),
+            Err(IommuError::TableFull),
+        );
+        assert_eq!(commands.tail(), 4080);
+
+        assert_eq!(commands.invalidate_device_table_entry(DEVICE, 16), Ok(0),);
+        assert_eq!(
+            commands.page.entries[255].words,
+            [AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE | 0x4019, 0,],
+        );
+        assert_eq!(commands.completion_wait(0x80_008, 0x1234, 32), Ok(16),);
+        assert_eq!(
+            commands.page.entries[0].words,
+            [AMDVI_COMMAND_COMPLETION_WAIT | 0x80_009, 0x1234,],
+        );
+        assert_eq!(
+            commands.completion_wait(0x80_004, 0, 32),
+            Err(IommuError::InvalidPage),
+        );
+        assert_eq!(
+            commands.invalidate_device_table_entry(
+                PciFunction {
+                    segment: 3,
+                    ..DEVICE
+                },
+                32,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            AmdViCommandBuffer::new(&mut AmdViCommandPage::zeroed(), 0x70_000, 2, 48, 8).err(),
+            Some(IommuError::InvalidPage),
         );
     }
 
