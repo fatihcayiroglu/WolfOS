@@ -72,6 +72,9 @@ with exact-segment 32-byte DTE construction and a one-page command-ring producer
 for device-table invalidation and completion-wait descriptors. The command ring
 only prepares entries and checks available space against a caller-supplied
 hardware head; it does not publish a tail, access registers, or prove completion.
+IVRS inspection decodes bounded select/all/range and alias entries for an exact
+requester-ID membership check, rejects malformed or unsupported entries, and
+uses the distinct fixed-header lengths for IVHD types 10h, 11h, and 40h.
 It also provides an exclusive, bounded volatile MMIO window over a mapping
 installed by a caller. The wrapper validates page alignment, mapping length,
 register alignment, and every access boundary; its unsafe constructor requires

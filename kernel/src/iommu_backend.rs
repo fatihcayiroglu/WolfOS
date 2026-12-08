@@ -521,7 +521,7 @@ impl<'a> AmdViCommandBuffer<'a> {
 
     /// Value for the command-buffer base register with a 4-KiB ring size.
     pub fn register_value(&self) -> u64 {
-        self.physical_address | u64::from(PAGE_SIZE.trailing_zeros())
+        self.physical_address | u64::from((MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES).trailing_zeros())
     }
 
     pub const fn tail(&self) -> u16 {
@@ -1183,7 +1183,7 @@ mod tests {
         let mut page = AmdViCommandPage::zeroed();
         let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 4080).unwrap();
         assert_eq!(commands.physical_address(), 0x70_000);
-        assert_eq!(commands.register_value(), 0x70_00c);
+        assert_eq!(commands.register_value(), 0x70_008);
         assert_eq!(
             commands.invalidate_device_table_entry(DEVICE, 0),
             Err(IommuError::TableFull),
