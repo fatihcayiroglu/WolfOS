@@ -3,6 +3,7 @@
 
 pub const SDT_HEADER_LEN: usize = 36;
 pub const MADT_FIXED_LEN: usize = SDT_HEADER_LEN + 8;
+pub const IOMMU_TABLE_FIXED_LEN: usize = 48;
 pub const MAX_SDT_LENGTH: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum TableError {
     WrongSignature,
     InvalidRootEntries,
     InvalidMadtEntry,
+    InvalidDmar,
+    InvalidIvrs,
 }
 
 pub struct Sdt<'a> {
@@ -125,6 +128,136 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
     Ok(summary)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarSummary {
+    pub host_address_width: u8,
+    pub interrupt_remapping_supported: bool,
+    pub structures: usize,
+    pub remapping_units: usize,
+    pub reserved_regions: usize,
+    pub device_scopes: usize,
+}
+
+fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableError> {
+    let mut count = 0;
+    while cursor < bytes.len() {
+        if bytes.len() - cursor < 2 { return Err(TableError::InvalidDmar); }
+        let length = usize::from(bytes[cursor + 1]);
+        if length < 8 || length > bytes.len() - cursor || (length - 6) % 2 != 0 {
+            return Err(TableError::InvalidDmar);
+        }
+        cursor += length;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Parse Intel DMAR structure boundaries only. This discovers firmware's
+/// remapping description; it does not enable translation or authorize DMA.
+pub fn parse_dmar(table: &Sdt<'_>) -> Result<DmarSummary, TableError> {
+    if table.signature != *b"DMAR" { return Err(TableError::WrongSignature); }
+    let bytes = table.bytes;
+    if bytes.len() < IOMMU_TABLE_FIXED_LEN { return Err(TableError::InvalidDmar); }
+    let host_address_width = bytes[36];
+    let flags = bytes[37];
+    if host_address_width > 63 || flags & !0x07 != 0 || bytes[38..48].iter().any(|b| *b != 0) {
+        return Err(TableError::InvalidDmar);
+    }
+    let mut summary = DmarSummary {
+        host_address_width,
+        interrupt_remapping_supported: flags & 1 != 0,
+        structures: 0,
+        remapping_units: 0,
+        reserved_regions: 0,
+        device_scopes: 0,
+    };
+    let mut cursor = IOMMU_TABLE_FIXED_LEN;
+    while cursor < bytes.len() {
+        if bytes.len() - cursor < 4 { return Err(TableError::InvalidDmar); }
+        let kind = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap());
+        let length = usize::from(u16::from_le_bytes(
+            bytes[cursor + 2..cursor + 4].try_into().unwrap(),
+        ));
+        if length < 4 || length > bytes.len() - cursor {
+            return Err(TableError::InvalidDmar);
+        }
+        let structure = &bytes[cursor..cursor + length];
+        match kind {
+            0 => {
+                if length < 16 { return Err(TableError::InvalidDmar); }
+                let base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
+                if base == 0 || base & 0xfff != 0 { return Err(TableError::InvalidDmar); }
+                summary.remapping_units += 1;
+                summary.device_scopes += count_dmar_scopes(structure, 16)?;
+            }
+            1 => {
+                if length < 24 { return Err(TableError::InvalidDmar); }
+                let base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
+                let end = u64::from_le_bytes(structure[16..24].try_into().unwrap());
+                if base > end { return Err(TableError::InvalidDmar); }
+                summary.reserved_regions += 1;
+                summary.device_scopes += count_dmar_scopes(structure, 24)?;
+            }
+            2 => {
+                if length < 8 { return Err(TableError::InvalidDmar); }
+                summary.device_scopes += count_dmar_scopes(structure, 8)?;
+            }
+            3 if length < 20 => return Err(TableError::InvalidDmar),
+            4 if length < 7 || structure[length - 1] != 0 => {
+                return Err(TableError::InvalidDmar);
+            }
+            5 if length < 8 => return Err(TableError::InvalidDmar),
+            _ => {}
+        }
+        summary.structures += 1;
+        cursor += length;
+    }
+    Ok(summary)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IvrsSummary {
+    pub structures: usize,
+    pub hardware_blocks: usize,
+}
+
+/// Parse AMD IVRS structure boundaries and count IVHD-family declarations.
+/// Device-entry interpretation and IOMMU programming are intentionally absent.
+pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
+    if table.signature != *b"IVRS" { return Err(TableError::WrongSignature); }
+    let bytes = table.bytes;
+    if bytes.len() < IOMMU_TABLE_FIXED_LEN || bytes[40..48].iter().any(|b| *b != 0) {
+        return Err(TableError::InvalidIvrs);
+    }
+    let mut summary = IvrsSummary { structures: 0, hardware_blocks: 0 };
+    let mut cursor = IOMMU_TABLE_FIXED_LEN;
+    while cursor < bytes.len() {
+        if bytes.len() - cursor < 4 { return Err(TableError::InvalidIvrs); }
+        let kind = bytes[cursor];
+        let length = usize::from(u16::from_le_bytes(
+            bytes[cursor + 2..cursor + 4].try_into().unwrap(),
+        ));
+        if length < 4 || length > bytes.len() - cursor {
+            return Err(TableError::InvalidIvrs);
+        }
+        if matches!(kind, 0x10 | 0x11 | 0x40) {
+            if length < 24 {
+                return Err(TableError::InvalidIvrs);
+            }
+            let base = u64::from_le_bytes(
+                bytes[cursor + 8..cursor + 16].try_into().unwrap(),
+            );
+            if base == 0 || base & 0xfff != 0 {
+                return Err(TableError::InvalidIvrs);
+            }
+            summary.hardware_blocks += 1;
+        }
+        summary.structures += 1;
+        cursor += length;
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +320,95 @@ mod tests {
         let table = parse_sdt(&m).unwrap();
         assert_eq!(parse_madt(&table), Err(TableError::InvalidMadtEntry));
         assert_eq!(sdt_length(&[0; 8]), Err(TableError::TooShort));
+    }
+
+    #[test]
+    fn dmar_counts_only_bounded_remapping_structures() {
+        let mut bytes = sdt(b"DMAR", 48 + 16 + 8);
+        bytes[36] = 39;
+        bytes[37] = 1;
+        bytes[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&16u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[64..66].copy_from_slice(&2u16.to_le_bytes());
+        bytes[66..68].copy_from_slice(&8u16.to_le_bytes());
+        checksum(&mut bytes[..72]);
+        let table = parse_sdt(&bytes[..72]).unwrap();
+        assert_eq!(
+            parse_dmar(&table),
+            Ok(DmarSummary {
+                host_address_width: 39,
+                interrupt_remapping_supported: true,
+                structures: 2,
+                remapping_units: 1,
+                reserved_regions: 0,
+                device_scopes: 0,
+            }),
+        );
+    }
+
+    #[test]
+    fn dmar_rejects_bad_headers_ranges_and_structure_lengths() {
+        let mut bad_width = sdt(b"DMAR", 48);
+        bad_width[36] = 64;
+        checksum(&mut bad_width[..48]);
+        assert_eq!(
+            parse_dmar(&parse_sdt(&bad_width[..48]).unwrap()),
+            Err(TableError::InvalidDmar),
+        );
+
+        let mut bad_unit = sdt(b"DMAR", 64);
+        bad_unit[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_unit[50..52].copy_from_slice(&16u16.to_le_bytes());
+        bad_unit[56..64].copy_from_slice(&0xfed9_0001u64.to_le_bytes());
+        checksum(&mut bad_unit[..64]);
+        assert_eq!(
+            parse_dmar(&parse_sdt(&bad_unit[..64]).unwrap()),
+            Err(TableError::InvalidDmar),
+        );
+
+        let mut truncated = sdt(b"DMAR", 52);
+        truncated[48..50].copy_from_slice(&0u16.to_le_bytes());
+        truncated[50..52].copy_from_slice(&16u16.to_le_bytes());
+        checksum(&mut truncated[..52]);
+        assert_eq!(
+            parse_dmar(&parse_sdt(&truncated[..52]).unwrap()),
+            Err(TableError::InvalidDmar),
+        );
+
+        let mut bad_scope = sdt(b"DMAR", 48 + 24);
+        bad_scope[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_scope[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bad_scope[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bad_scope[64] = 1;
+        bad_scope[65] = 7;
+        checksum(&mut bad_scope[..72]);
+        assert_eq!(
+            parse_dmar(&parse_sdt(&bad_scope[..72]).unwrap()),
+            Err(TableError::InvalidDmar),
+        );
+    }
+
+    #[test]
+    fn ivrs_counts_known_hardware_blocks_and_rejects_malformed_records() {
+        let mut bytes = sdt(b"IVRS", 48 + 24);
+        bytes[48] = 0x10;
+        bytes[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        checksum(&mut bytes[..72]);
+        let table = parse_sdt(&bytes[..72]).unwrap();
+        assert_eq!(
+            parse_ivrs(&table),
+            Ok(IvrsSummary { structures: 1, hardware_blocks: 1 }),
+        );
+
+        let mut truncated = sdt(b"IVRS", 68);
+        truncated[48] = 0x10;
+        truncated[50..52].copy_from_slice(&20u16.to_le_bytes());
+        checksum(&mut truncated[..68]);
+        assert_eq!(
+            parse_ivrs(&parse_sdt(&truncated[..68]).unwrap()),
+            Err(TableError::InvalidIvrs),
+        );
     }
 }
