@@ -33,6 +33,8 @@ mod pmm;
 mod pmm_layout;
 #[allow(dead_code)]
 mod dma_protection;
+#[allow(dead_code)]
+mod iommu_backend;
 #[cfg(any(
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",

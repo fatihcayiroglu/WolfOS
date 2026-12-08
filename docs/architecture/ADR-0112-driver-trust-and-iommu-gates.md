@@ -64,6 +64,17 @@ PCI scope paths; IVRS discovery exposes bounded hardware-block header fields.
 These are firmware descriptions only: PCI topology resolution, capability
 register validation, translation setup, and hardware invalidation remain absent.
 
+The IOMMU backend foundation validates Intel VT-d version/CAP/ECAP snapshots and
+AMD-Vi register-window/version snapshots, and can prepare bounded Intel root,
+context, and per-device four-level translation tables from caller-owned frames.
+These routines perform no MMIO access, do not prove that supplied physical
+addresses match pinned frames, do not publish a root pointer, and do not issue
+or verify invalidations. They are table-construction tests, not hardware proof.
+Fault reports can permanently block further software mappings for an exact PCI
+function, but hardware fault records are not parsed and this policy does not
+quiesce or reset the device. Production DMA, bus mastering, and driver binding
+therefore remain disabled.
+
 ## Adversarial acceptance
 
 Host tests cover standard SHA-256 and RFC 8032 Ed25519 vectors, unknown keys,

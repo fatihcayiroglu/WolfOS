@@ -15,6 +15,7 @@ pub enum DmaError {
     MappingTableFull,
     MappingConflict,
     StaleMapping,
+    DeviceQuarantined,
     InvalidationOutOfOrder,
     GenerationExhausted,
 }
@@ -43,6 +44,22 @@ pub struct DmaPermissions {
 pub enum DmaAccess {
     DeviceRead,
     DeviceWrite,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmaFaultReason {
+    TranslationMiss,
+    ReadPermission,
+    WritePermission,
+    MalformedRequest,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaFaultObservation {
+    pub iova: u64,
+    pub access: DmaAccess,
+    pub reason: DmaFaultReason,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +145,7 @@ pub struct DmaDomain<const N: usize> {
     address_width: u8,
     mappings: [Option<Mapping>; N],
     next_generation: u64,
+    quarantine_fault: Option<DmaFaultObservation>,
 }
 
 impl<const N: usize> DmaDomain<N> {
@@ -147,7 +165,29 @@ impl<const N: usize> DmaDomain<N> {
             address_width,
             mappings: [None; N],
             next_generation: 1,
+            quarantine_fault: None,
         })
+    }
+
+    /// Record a fault report for this exact device and permanently refuse
+    /// further policy mappings. This is not a hardware isolation action:
+    /// callers must still quiesce/reset the device and prove invalidation.
+    pub fn record_fault(
+        &mut self,
+        device: PciDevice,
+        fault: DmaFaultObservation,
+    ) -> Result<(), DmaError> {
+        if device != self.device {
+            return Err(DmaError::InvalidDevice);
+        }
+        if self.quarantine_fault.is_none() {
+            self.quarantine_fault = Some(fault);
+        }
+        Ok(())
+    }
+
+    pub const fn quarantine_fault(&self) -> Option<DmaFaultObservation> {
+        self.quarantine_fault
     }
 
     fn max_address(&self) -> u64 {
@@ -199,6 +239,9 @@ impl<const N: usize> DmaDomain<N> {
         length: u64,
         permissions: DmaPermissions,
     ) -> Result<(DmaMappingLease, InvalidationRequest), DmaError> {
+        if self.quarantine_fault.is_some() {
+            return Err(DmaError::DeviceQuarantined);
+        }
         if !permissions.device_read && !permissions.device_write {
             return Err(DmaError::InvalidPermissions);
         }
@@ -314,7 +357,7 @@ impl<const N: usize> DmaDomain<N> {
         length: u64,
         access: DmaAccess,
     ) -> bool {
-        if device != self.device || length == 0 {
+        if device != self.device || length == 0 || self.quarantine_fault.is_some() {
             return false;
         }
         let Some(end) = iova.checked_add(length) else {
@@ -495,5 +538,65 @@ mod tests {
             DmaDomain::<1>::new(DEVICE_A, 7, 65).err(),
             Some(DmaError::UnsupportedAddressWidth),
         );
+    }
+
+    #[test]
+    fn fault_quarantine_is_device_bound_permanent_and_fails_closed() {
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain
+            .map(0x9000, 0x90_000, PAGE_SIZE, READ_WRITE)
+            .unwrap();
+        domain.record_invalidation_complete(publish).unwrap();
+        let fault = DmaFaultObservation {
+            iova: 0x9000,
+            access: DmaAccess::DeviceWrite,
+            reason: DmaFaultReason::WritePermission,
+        };
+        assert_eq!(
+            domain.record_fault(DEVICE_B, fault),
+            Err(DmaError::InvalidDevice),
+        );
+        domain.record_fault(DEVICE_A, fault).unwrap();
+        assert_eq!(domain.quarantine_fault(), Some(fault));
+        assert!(!domain.permits_access(DEVICE_A, 0x9000, PAGE_SIZE, DmaAccess::DeviceRead));
+        assert_eq!(
+            domain.map(0xb000, 0xb0_000, PAGE_SIZE, READ_WRITE),
+            Err(DmaError::DeviceQuarantined),
+        );
+        assert_eq!(
+            domain.unmap(lease).unwrap().kind(),
+            InvalidationKind::RevokeMapping,
+        );
+        domain
+            .record_fault(
+                DEVICE_A,
+                DmaFaultObservation {
+                    iova: 0xb000,
+                    access: DmaAccess::DeviceRead,
+                    reason: DmaFaultReason::TranslationMiss,
+                },
+            )
+            .unwrap();
+        assert_eq!(domain.quarantine_fault(), Some(fault));
+    }
+
+    #[test]
+    fn quarantine_preserves_each_known_and_unknown_fault_cause() {
+        for reason in [
+            DmaFaultReason::TranslationMiss,
+            DmaFaultReason::ReadPermission,
+            DmaFaultReason::WritePermission,
+            DmaFaultReason::MalformedRequest,
+            DmaFaultReason::Unknown,
+        ] {
+            let mut domain = domain::<1>();
+            let fault = DmaFaultObservation {
+                iova: 0x1000,
+                access: DmaAccess::DeviceRead,
+                reason,
+            };
+            domain.record_fault(DEVICE_A, fault).unwrap();
+            assert_eq!(domain.quarantine_fault(), Some(fault));
+        }
     }
 }

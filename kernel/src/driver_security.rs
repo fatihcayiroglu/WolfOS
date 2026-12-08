@@ -16,6 +16,10 @@ mod dma_protection;
 #[cfg(test)]
 #[path = "acpi_tables.rs"]
 mod acpi_tables;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "iommu_backend.rs"]
+mod iommu_backend;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
