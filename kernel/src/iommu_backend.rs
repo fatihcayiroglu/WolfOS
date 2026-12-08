@@ -222,7 +222,9 @@ impl VtdCapabilities {
             return Err(IommuError::InvalidRegisterVersion);
         }
 
-        let maximum_guest_address_width = ((cap >> 16) & 0x3f) as u8;
+        // CAP.MGAW encodes the highest address bit, so the supported width
+        // is the field value plus one (for example, 47 means 48-bit GPA).
+        let maximum_guest_address_width = (((cap >> 16) & 0x3f) as u8) + 1;
         let supported_adjusted_widths = ((cap >> 8) & 0x1f) as u8;
         if maximum_guest_address_width < 48
             || maximum_guest_address_width > physical_address_width
@@ -733,7 +735,7 @@ mod tests {
 
     fn valid_cap() -> (u32, u64, u64) {
         let version = 0x10;
-        let cap = (48_u64 << 16) | (1 << 10) | 3;
+        let cap = (47_u64 << 16) | (1 << 10) | 3;
         let ecap = (1 << 3) | (1 << 4);
         (version, cap, ecap)
     }
@@ -763,6 +765,14 @@ mod tests {
         );
         assert_eq!(
             VtdCapabilities::from_snapshot(0xfed9_0000, 48, version, cap & !(1 << 10), ecap),
+            Err(IommuError::UnsupportedGuestWidth),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 48, version, cap & !(1 << 16), ecap),
+            Err(IommuError::UnsupportedGuestWidth),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 47, version, cap, ecap),
             Err(IommuError::UnsupportedGuestWidth),
         );
         assert_eq!(
