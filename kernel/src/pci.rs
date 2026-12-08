@@ -147,7 +147,15 @@ pub(crate) fn qemu_edu_write_command(address: PciAddress, command: u16) -> bool 
         return false;
     }
     write_command_u16(address.bus, address.device, address.function, command);
-    read_u32(address.bus, address.device, address.function, 0x04) as u16 == command
+    let observed = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    if observed != command {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_EDU_COMMAND_FAIL expected={:#x} observed={:#x}\n",
+            command, observed,
+        ));
+        return false;
+    }
+    true
 }
 
 #[cfg(feature = "qemu-iommu-smoke")]

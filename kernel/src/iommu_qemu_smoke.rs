@@ -332,13 +332,21 @@ fn program_root_and_invalidate(
             edu_write32(edu_mmio, EDU_REG_DMA_COMMAND, 1);
 
             let mut completed = false;
-            for _ in 0..MAX_EDU_DMA_POLLS {
+            let mut polls = 0usize;
+            for poll in 0..MAX_EDU_DMA_POLLS {
+                polls = poll + 1;
                 if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & 1 == 0 {
                     completed = true;
                     break;
                 }
                 core::hint::spin_loop();
             }
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed={} polls={} command={:#x}\n",
+                u8::from(completed),
+                polls,
+                edu_read32(edu_mmio, EDU_REG_DMA_COMMAND),
+            ));
             if !completed {
                 return Err(SetupError::Timeout);
             }
@@ -351,6 +359,11 @@ fn program_root_and_invalidate(
                 | u16::from(address.function);
             let fault_address = record_address & VT_D_FRCD_ADDRESS_MASK;
             let reason = ((record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAULT_REGS fsts={:#x} fault_addr={:#x} frcd={:#x} sid={:#x} reason={:#x} expected_sid={:#x} expected_iova={:#x}\n",
+                fsts, record_address, record, record as u16, reason,
+                source_id, EDU_DMA_SOURCE,
+            ));
             if fsts & VT_D_FSTS_PPF == 0
                 || record & VT_D_FRCD_PRESENT == 0
                 || record as u16 != source_id
