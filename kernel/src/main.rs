@@ -604,6 +604,11 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_PCI_TEST_FAILED no supported QEMU VGA/PCI devices");
         halt_forever();
     }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if pci_summary.bus_master_enabled != 0 {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL preexisting_bus_master");
+        halt_forever();
+    }
     serial::write_line("WOLFOS_PCI_TEST_OK");
     let (trusted_drivers, native_binding, dma_enabled) = driver_security::boot_policy();
     serial::write_fmt(format_args!(

@@ -81,13 +81,17 @@ parsed and this policy does not quiesce or reset the device. Production DMA,
 bus mastering, and driver binding therefore remain disabled.
 
 The opt-in `qemu-iommu-smoke` flavor separately checks one segment-0 Intel
-DMAR unit after validating its PCI scopes, installs one temporary supervisor-only UC/NX
-register page with no HHDM alias, reads and validates the emulated VT-d
-version/CAP/ECAP registers, then verifies the mapping is removed. It performs
-no register writes. This is real QEMU device-model MMIO, not a RAM mock, but
-does not yet test root/context publication, hardware invalidation, timeout
-recovery, or DMA isolation; the test must not be used as evidence for those
-gates or to enable production DMA.
+DMAR unit after validating its PCI scopes, installs one temporary supervisor-only
+UC/NX register page with no HHDM alias, reads and validates the emulated VT-d
+version/CAP/ECAP registers, and verifies the mapping is removed. It prepares
+PMM-backed root/context/empty second-level pages for a direct endpoint scope,
+programs RTADDR/SRTP, checks RTPS and root-address readback, issues a global
+context-cache invalidation, and waits for ICC completion. It deliberately does
+not set translation enable, PCI bus mastering, or DMA. A zero-budget timeout
+branch is exercised before writes; hardware-induced timeout and recovery are
+not proven. This is real QEMU device-model MMIO, not a RAM mock, but does not
+yet test context use by a device or DMA isolation; it cannot authorize
+production DMA.
 
 ## Adversarial acceptance
 

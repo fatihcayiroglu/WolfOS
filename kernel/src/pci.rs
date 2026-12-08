@@ -25,6 +25,8 @@ pub struct PciSummary {
     pub displays: usize,
     pub networks: usize,
     pub storage: usize,
+    #[cfg(feature = "qemu-iommu-smoke")]
+    pub bus_master_enabled: usize,
     /// Read-only count of exact QEMU PCI Standard VGA 1234:1111 functions.
     pub qemu_stdvga: usize,
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
@@ -322,6 +324,10 @@ fn record(
     vendor: u16,
     device: u16,
 ) {
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if read_u32(bus, slot, function, 0x04) & (1 << 2) != 0 {
+        summary.bus_master_enabled += 1;
+    }
     let revision_and_class = read_u32(bus, slot, function, 0x08);
     let class = (revision_and_class >> 24) as u8;
     let subclass = (revision_and_class >> 16) as u8;
@@ -376,6 +382,8 @@ fn record(
 pub fn discover() -> PciSummary {
     let mut summary = PciSummary {
         devices: 0, displays: 0, networks: 0, storage: 0, qemu_stdvga: 0,
+        #[cfg(feature = "qemu-iommu-smoke")]
+        bus_master_enabled: 0,
         #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
         virtio_gpu_caps_verified: 0,
         #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -404,6 +412,11 @@ pub fn discover() -> PciSummary {
     serial::write_fmt(format_args!(
         "WOLFOS_PCI_OK devices={} displays={} networks={} storage={}\n",
         summary.devices, summary.displays, summary.networks, summary.storage
+    ));
+    #[cfg(feature = "qemu-iommu-smoke")]
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled={}\n",
+        summary.bus_master_enabled
     ));
     summary
 }

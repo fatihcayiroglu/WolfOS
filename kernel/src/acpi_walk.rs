@@ -12,6 +12,8 @@ use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
     RootTable, Sdt, SDT_HEADER_LEN,
 };
+#[cfg(feature = "qemu-iommu-smoke")]
+use crate::iommu_backend::PciFunction;
 use crate::serial;
 
 const MAX_ROOT_ENTRIES: usize = 256;
@@ -179,6 +181,8 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                         }
                     };
                     let mut scopes = 0;
+                    #[cfg(feature = "qemu-iommu-smoke")]
+                    let mut probe_device = None;
                     for (scope_index, scope) in unit.scopes().enumerate() {
                         let scope = match scope {
                             Ok(scope) => scope,
@@ -190,6 +194,18 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                             }
                         };
                         scopes += 1;
+                        #[cfg(feature = "qemu-iommu-smoke")]
+                        if scope.scope_type == 1
+                            && scope.path_length == 1
+                            && probe_device.is_none()
+                        {
+                            probe_device = Some(PciFunction {
+                                segment: unit.segment,
+                                bus: scope.start_bus,
+                                device: scope.path[0].device,
+                                function: scope.path[0].function,
+                            });
+                        }
                         if unit_index < MAX_IOMMU_UNIT_REPORTS
                             && scope_index < MAX_IOMMU_SCOPE_REPORTS_PER_UNIT
                         {
@@ -209,12 +225,17 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                     }
                     #[cfg(feature = "qemu-iommu-smoke")]
                     if unit_index == 0 {
+                        let Some(device) = probe_device else {
+                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_direct_endpoint_scope");
+                            return false;
+                        };
                         if !crate::iommu_qemu_smoke::verify(
                             hhdm,
                             memmap,
                             unit.register_base,
                             summary.host_address_width.saturating_add(1),
                             unit.segment,
+                            device,
                         ) {
                             return false;
                         }

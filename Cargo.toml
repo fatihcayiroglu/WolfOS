@@ -22,7 +22,7 @@ x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 [features]
 default = []
 smoke-exit = []
-# Isolated QEMU-only Intel VT-d ACPI/UC-MMIO capability probe; read-only and
+# Isolated QEMU-only Intel VT-d ACPI/UC-MMIO and root/invalidation probe;
 # never enables translation, bus mastering, DMA, or native driver binding.
 qemu-iommu-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
