@@ -9,6 +9,10 @@ publish = false
 name = "wolfos-kernel"
 path = "kernel/src/main.rs"
 
+[[bin]]
+name = "driver-security-tests"
+path = "kernel/src/driver_security.rs"
+
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
