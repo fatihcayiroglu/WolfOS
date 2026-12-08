@@ -605,8 +605,11 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     }
     #[cfg(feature = "qemu-iommu-smoke")]
-    if pci_summary.bus_master_enabled != 0 {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL preexisting_bus_master");
+    if pci_summary.bus_master_enabled != 0
+        || pci_summary.qemu_stdvga != 1
+        || !pci_summary.qemu_stdvga_bme_disabled
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL pci_bus_master_state");
         halt_forever();
     }
     #[cfg(feature = "qemu-iommu-smoke")]

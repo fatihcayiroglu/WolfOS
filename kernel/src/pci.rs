@@ -3,9 +3,10 @@
 //!
 //! Not a PCIe ECAM driver or driver installer. Only early-boot (BSP) access
 //! with interrupts disabled is supported; CF8/CFC are shared I/O ports.
-//! Device configuration stays read-only except the feature-gated, QEMU-only
-//! BAR-size smoke, which disables decode, restores all BARs/command and checks
-//! the restore before claiming success. Never use this on physical devices.
+//! Device configuration stays read-only except feature-gated QEMU-only tests:
+//! the BAR-size smoke restores BARs/command, and the IOMMU smoke quiesces the
+//! emulated VGA bus-master bit before allowing a controlled EDU DMA test.
+//! Never use these paths on physical devices.
 
 use core::arch::asm;
 use crate::{display_driver_policy::DisplayIdentity, serial};
@@ -38,6 +39,8 @@ pub struct PciSummary {
     pub qemu_edu_count: usize,
     #[cfg(feature = "qemu-iommu-smoke")]
     pub qemu_edu: Option<PciAddress>,
+    #[cfg(feature = "qemu-iommu-smoke")]
+    pub qemu_stdvga_bme_disabled: bool,
     /// Read-only count of exact QEMU PCI Standard VGA 1234:1111 functions.
     pub qemu_stdvga: usize,
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
@@ -371,7 +374,29 @@ fn record(
     device: u16,
 ) {
     #[cfg(feature = "qemu-iommu-smoke")]
-    if read_u32(bus, slot, function, 0x04) & (1 << 2) != 0 {
+    let command = read_u32(bus, slot, function, 0x04) as u16;
+    #[cfg(feature = "qemu-iommu-smoke")]
+    let command = if vendor == 0x1234 && device == 0x1111 {
+        let disabled = command & !(1 << 2);
+        if command & (1 << 2) != 0 {
+            write_command_u16(bus, slot, function, disabled);
+        }
+        let observed = read_u32(bus, slot, function, 0x04) as u16;
+        if observed != disabled {
+            serial::write_line("WOLFOS_QEMU_IOMMU_VGA_QUIESCE_FAIL command_mismatch");
+        } else {
+            summary.qemu_stdvga_bme_disabled = true;
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_VGA_QUIESCED bdf={:02x}:{:02x}.{} initial_bme={} final_bme=0 verified=1\n",
+                bus, slot, function, u8::from(command & (1 << 2) != 0),
+            ));
+        }
+        observed
+    } else {
+        command
+    };
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if command & (1 << 2) != 0 {
         summary.bus_master_enabled += 1;
     }
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -443,6 +468,8 @@ pub fn discover() -> PciSummary {
         qemu_edu_count: 0,
         #[cfg(feature = "qemu-iommu-smoke")]
         qemu_edu: None,
+        #[cfg(feature = "qemu-iommu-smoke")]
+        qemu_stdvga_bme_disabled: false,
         #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
         virtio_gpu_caps_verified: 0,
         #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]

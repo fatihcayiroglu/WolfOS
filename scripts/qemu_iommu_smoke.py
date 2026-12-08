@@ -10,6 +10,7 @@ from pathlib import Path
 SUCCESS = "WOLFOS_QEMU_IOMMU_CAPS_OK "
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 BUS_MASTER_DISABLED = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
+VGA_QUIESCED = "WOLFOS_QEMU_IOMMU_VGA_QUIESCED "
 HARDWARE_STEPS = "root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0"
 
 
@@ -46,6 +47,7 @@ def main() -> int:
             or "dma=0" not in output
             or FAIL_CLOSED_POLICY not in output
             or BUS_MASTER_DISABLED not in output
+            or VGA_QUIESCED not in output
             or HARDWARE_STEPS not in output
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output

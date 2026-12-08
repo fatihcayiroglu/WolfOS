@@ -86,17 +86,18 @@ BDF. It installs temporary supervisor-only UC/NX pages for the VT-d and EDU
 register windows, reads real emulated version/CAP/ECAP values, and verifies
 both mappings are removed. PMM-backed root/context/empty second-level pages
 are programmed through RTADDR/SRTP; RTPS, root-address readback, global
-context-cache invalidation and ICC completion are checked. After confirming
-all PCI bus-master bits are initially clear, it enables translation, enables
-bus mastering only for EDU, and issues one read from an unmapped IOVA. It
+context-cache invalidation and ICC completion are checked. It clears and verifies bus mastering on the exact emulated
+QEMU standard VGA function, then requires all remaining PCI bus-master bits
+to be clear before enabling translation. It enables bus mastering only for
+EDU and issues one read from an unmapped IOVA. It
 requires the real FSTS/FRCD record to match the EDU SID, IOVA and not-present
 page-walk reason, then disables EDU bus mastering before translation and
 verifies both are off. A zero-budget timeout is injected with translation and
-EDU bus mastering active but before submitting DMA; recovery verifies
-bus-master disable precedes translation disable. The bounded hardware timeout
-path uses the same fail-closed cleanup, but an emulator-induced non-completing
-command is not claimed. This is QEMU device-model evidence, not physical-device
-evidence and cannot authorize production DMA.
+EDU bus mastering active but before submitting DMA; recovery verifies bus-master
+disable precedes translation disable. The bounded hardware timeout path uses
+the same fail-closed cleanup, but an emulator-induced non-completing command is
+not claimed. This is QEMU device-model evidence, not physical-device evidence
+and cannot authorize production DMA.
 
 ## Adversarial acceptance
 
