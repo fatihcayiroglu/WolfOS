@@ -437,6 +437,34 @@ pub struct DriverInitTransaction {
     authorized: bool,
 }
 
+pub struct RollbackPlan {
+    actions: [Option<InitStep>; MAX_INIT_STEPS],
+    length: usize,
+    completed: usize,
+}
+
+impl RollbackPlan {
+    pub fn next_action(&self) -> Option<InitStep> {
+        if self.completed < self.length {
+            self.actions[self.completed]
+        } else {
+            None
+        }
+    }
+
+    pub fn record_completed(&mut self, step: InitStep) -> Result<(), DriverError> {
+        if self.next_action() != Some(step) {
+            return Err(DriverError::InvalidInitialization);
+        }
+        self.completed += 1;
+        Ok(())
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.completed == self.length
+    }
+}
+
 impl DriverInitTransaction {
     pub fn new(evidence: AuthorizationEvidence) -> Self {
         Self {
@@ -470,15 +498,20 @@ impl DriverInitTransaction {
         Ok(())
     }
 
-    pub fn rollback(&mut self) -> [Option<InitStep>; MAX_INIT_STEPS] {
+    pub fn rollback(&mut self) -> RollbackPlan {
         let mut actions = [None; MAX_INIT_STEPS];
         for index in 0..self.length {
             actions[index] = self.applied[self.length - 1 - index];
         }
+        let plan = RollbackPlan {
+            actions,
+            length: self.length,
+            completed: 0,
+        };
         self.applied = [None; MAX_INIT_STEPS];
         self.length = 0;
         self.authorized = false;
-        actions
+        plan
     }
 }
 
@@ -942,18 +975,26 @@ mod tests {
         transaction.record_applied(InitStep::InterruptHandlerInstalled).unwrap();
         transaction.record_applied(InitStep::DmaDomainAttached).unwrap();
         transaction.record_applied(InitStep::BusMasterEnabled).unwrap();
+        let mut rollback = transaction.rollback();
+        assert!(!rollback.is_complete());
+        assert_eq!(rollback.next_action(), Some(InitStep::BusMasterEnabled));
         assert_eq!(
-            transaction.rollback(),
-            [
-                Some(InitStep::BusMasterEnabled),
-                Some(InitStep::DmaDomainAttached),
-                Some(InitStep::InterruptHandlerInstalled),
-                Some(InitStep::RegistersConfigured),
-                Some(InitStep::DeviceQuiesced),
-                Some(InitStep::InterruptsMasked),
-                None, None,
-            ],
+            rollback.record_completed(InitStep::DmaDomainAttached),
+            Err(DriverError::InvalidInitialization),
         );
+        for step in [
+            InitStep::BusMasterEnabled,
+            InitStep::DmaDomainAttached,
+            InitStep::InterruptHandlerInstalled,
+            InitStep::RegistersConfigured,
+            InitStep::DeviceQuiesced,
+            InitStep::InterruptsMasked,
+        ] {
+            assert_eq!(rollback.next_action(), Some(step));
+            rollback.record_completed(step).unwrap();
+        }
+        assert!(rollback.is_complete());
+        assert_eq!(rollback.next_action(), None);
         assert_eq!(
             transaction.record_applied(InitStep::DeviceQuiesced),
             Err(DriverError::SignatureUnverified),

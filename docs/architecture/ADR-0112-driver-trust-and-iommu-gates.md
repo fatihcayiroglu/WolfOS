@@ -35,9 +35,10 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
 - Parse and report validated ACPI DMAR/IVRS table structure boundaries and
   remapping-unit counts. Firmware table presence is discovery evidence only;
   it does not enable translation, interrupt remapping, or DMA.
-- Journal successful initialization stages and return rollback actions in
-  reverse order. A returned action list is not proof that hardware rollback
-  completed.
+- Journal successful initialization stages and return a reverse-order rollback
+  plan. The plan advances only when the caller records the current action as
+  completed; these acknowledgements are policy evidence, not proof that
+  hardware rollback completed.
 - Keep monitor mode selection separate: the existing display policy supports
   automatic choices and exact manual resolution/refresh overrides from
   verified mode lists. No native driver currently supplies those lists.
