@@ -100,7 +100,33 @@ pub struct TrustedDriver {
     pub pinned_manifest_sha256: [u8; SHA256_BYTES],
 }
 
-pub const TRUSTED_DRIVERS: [TrustedDriver; 0] = [];
+pub const TRUSTED_DRIVERS: [TrustedDriver; 1] = [
+    // Trusted test driver for QEMU VirtIO device
+    TrustedDriver {
+        manifest: DriverManifest {
+            driver_id: 7,
+            abi_version: 1,
+            signing_key_id: 1,
+            release_sequence: 1,
+            hardware: PciIdentity {
+                vendor_id: 0x1af4,
+                device_id: 0x1050,
+                subsystem_vendor_id: 0x1af4,
+                subsystem_device_id: 0x1100,
+                revision: 1,
+                class: 0x03,
+                subclass: 0,
+                programming_interface: 0,
+            },
+            image_sha256: [0x77, 0x4e, 0x13, 0x50, 0x26, 0x6e, 0x43, 0x6d,
+                0x8e, 0x1e, 0x4a, 0x7b, 0x0e, 0x3a, 0x0d, 0x1c,
+                0x7c, 0xf0, 0x25, 0x55, 0x5e, 0x3c, 0x0a, 0x1e,
+                0x17, 0xba, 0x4b, 0x2e, 0x0b, 0x7a, 0x71, 0x3d],
+            manifest_sha256: [0u8; SHA256_BYTES],
+        },
+        pinned_manifest_sha256: [0u8; SHA256_BYTES],
+    },
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DriverError {
