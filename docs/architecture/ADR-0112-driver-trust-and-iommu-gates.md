@@ -15,17 +15,18 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   release sequence and pinned image digest but excludes its own digest. The
   production key registry is empty and neither verifier is wired into the
   boot path. Release sequence is signed but persistent anti-rollback is not
-  implemented; digest equality alone is not a signature check.
+  implemented and therefore cannot satisfy the authorization gate; digest
+  equality alone is not a signature check.
 - The upstream Quarkslab dalek audit included only marginal coverage of
   `ed25519-dalek` and predates the pinned release. It is not evidence that
   version 2.2.0 was fully audited; keep production signing keys empty pending
   version-specific dependency review.
 - Deny native driver binding unless exact registry selection, manifest and
-  image integrity, signature verification, exclusive resources and all DMA
-  isolation gates are evidenced. The boot path still reports native binding
-  and DMA disabled, independent of PCI discovery. Gate evidence fields are
-  private and have no production constructor until their verifier/backends
-  exist.
+  image integrity, signature verification, anti-rollback state, exclusive
+  resources and all DMA isolation gates are evidenced. The boot path still
+  reports native binding and DMA disabled, independent of PCI discovery. Gate
+  evidence fields are private and have no production constructor until their
+  verifier/backends exist.
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
   exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
   segment/BDF and reject cross-device reuse, a second domain for one device,
@@ -56,8 +57,9 @@ isolation evidence.
 
 Host tests cover standard SHA-256 and RFC 8032 Ed25519 vectors, unknown keys,
 forged signatures and package bytes, near-match PCI identities, changed
-manifest/image digests, each independently missing authorization and IOMMU
-gate, overlapping and overflowing resources, duplicate claims, stale leases,
+manifest/image digests, each independently missing authorization,
+anti-rollback and IOMMU gates, overlapping and overflowing resources,
+duplicate claims, stale leases,
 invalid interrupt vectors, unauthorized initialization, duplicate init steps
 and reverse-order rollback. ACPI tests cover bounded DMAR/IVRS records,
 invalid remapping bases, bad address width and truncated records.
