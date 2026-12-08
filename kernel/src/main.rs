@@ -605,19 +605,22 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     }
     #[cfg(feature = "qemu-iommu-smoke")]
-    if pci_summary.bus_master_enabled != 0
-        || pci_summary.qemu_stdvga != 1
-        || !pci_summary.qemu_stdvga_bme_disabled
-    {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL pci_bus_master_state");
-        halt_forever();
-    }
     #[cfg(feature = "qemu-iommu-smoke")]
     if pci_summary.qemu_edu_count != 1 || pci_summary.qemu_edu.is_none() {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_IOMMU_FAIL test_device_count={}\n",
             pci_summary.qemu_edu_count
         ));
+        halt_forever();
+    }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if !cpu::identify().hypervisor {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL not_virtualized");
+        halt_forever();
+    }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if !pci::qemu_iommu_quiesce_boot_devices(pci_summary) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL pci_bus_master_state");
         halt_forever();
     }
     serial::write_line("WOLFOS_PCI_TEST_OK");
