@@ -27,8 +27,11 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   private and have no production constructor until their verifier/backends
   exist.
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
-  exclusive ownership ledger. Reject invalid or overlapping ranges and stale
-  release tokens. Callers must serialize ledger access.
+  exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
+  segment/BDF and reject cross-device reuse, a second domain for one device,
+  segment mismatches, invalid or overlapping ranges and stale release tokens.
+  This is bookkeeping only; callers must serialize access and hardware group
+  topology must still be resolved before isolation can be evidenced.
 - Parse and report validated ACPI DMAR/IVRS table structure boundaries and
   remapping-unit counts. Firmware table presence is discovery evidence only;
   it does not enable translation, interrupt remapping, or DMA.

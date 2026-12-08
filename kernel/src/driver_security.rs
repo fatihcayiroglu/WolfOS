@@ -380,6 +380,16 @@ impl<const N: usize> ResourceLedger<N> {
             return Err(DriverError::InvalidResource);
         }
         resource.validate()?;
+        if let HardwareResource::DmaDomain { segment, .. } = resource {
+            if segment != owner.segment {
+                return Err(DriverError::InvalidResource);
+            }
+            if self.claims.iter().flatten().any(|claim| {
+                claim.owner == owner && matches!(claim.resource, HardwareResource::DmaDomain { .. })
+            }) {
+                return Err(DriverError::ResourceConflict);
+            }
+        }
         if self.claims.iter().flatten().any(|claim| claim.resource.conflicts(resource)) {
             return Err(DriverError::ResourceConflict);
         }
@@ -867,6 +877,39 @@ mod tests {
             ledger.claim(DEVICE_B, HardwareResource::IoPort { base: 0x300, length: 8 }),
             Err(DriverError::ResourceTableFull),
         );
+    }
+
+    #[test]
+    fn dma_domains_are_exclusive_to_one_pci_device() {
+        let mut ledger = ResourceLedger::<4>::new();
+        let first = HardwareResource::DmaDomain { segment: DEVICE_A.segment, domain: 7 };
+        let lease = ledger.claim(DEVICE_A, first).unwrap();
+        assert_eq!(
+            ledger.claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain { segment: DEVICE_A.segment, domain: 8 },
+            ),
+            Err(DriverError::ResourceConflict),
+        );
+        assert_eq!(
+            ledger.claim(DEVICE_B, first),
+            Err(DriverError::ResourceConflict),
+        );
+        assert!(
+            ledger.claim(
+                DEVICE_B,
+                HardwareResource::DmaDomain { segment: DEVICE_B.segment, domain: 8 },
+            ).is_ok(),
+        );
+        assert_eq!(
+            ledger.claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain { segment: DEVICE_A.segment + 1, domain: 9 },
+            ),
+            Err(DriverError::InvalidResource),
+        );
+        ledger.release(lease).unwrap();
+        assert!(ledger.claim(DEVICE_A, first).is_ok());
     }
 
     #[test]
