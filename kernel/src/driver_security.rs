@@ -98,6 +98,7 @@ pub enum DriverError {
     ManifestIntegrityMismatch,
     ImageIntegrityMismatch,
     SignatureUnverified,
+    RollbackUnverified,
     IsolationUnavailable,
     ResourceConflict,
     ResourceTableFull,
@@ -253,6 +254,7 @@ pub struct AuthorizationEvidence {
     exact_registry_match: bool,
     manifest_integrity_verified: bool,
     manifest_signature_verified: bool,
+    release_sequence_verified: bool,
     exclusive_resources_owned: bool,
     dma: DmaIsolationEvidence,
 }
@@ -266,6 +268,9 @@ pub fn authorize_native_driver(evidence: AuthorizationEvidence) -> Result<(), Dr
     }
     if !evidence.manifest_signature_verified {
         return Err(DriverError::SignatureUnverified);
+    }
+    if !evidence.release_sequence_verified {
+        return Err(DriverError::RollbackUnverified);
     }
     if !evidence.exclusive_resources_owned {
         return Err(DriverError::ResourceConflict);
@@ -783,6 +788,7 @@ mod tests {
             exact_registry_match: true,
             manifest_integrity_verified: true,
             manifest_signature_verified: true,
+            release_sequence_verified: true,
             exclusive_resources_owned: true,
             dma: complete_dma_evidence(),
         };
@@ -801,6 +807,12 @@ mod tests {
         assert_eq!(
             authorize_native_driver(missing),
             Err(DriverError::SignatureUnverified),
+        );
+        missing = full;
+        missing.release_sequence_verified = false;
+        assert_eq!(
+            authorize_native_driver(missing),
+            Err(DriverError::RollbackUnverified),
         );
         missing = full;
         missing.exclusive_resources_owned = false;
@@ -951,6 +963,7 @@ mod tests {
             exact_registry_match: true,
             manifest_integrity_verified: true,
             manifest_signature_verified: false,
+            release_sequence_verified: true,
             exclusive_resources_owned: true,
             dma: complete_dma_evidence(),
         });
@@ -962,6 +975,7 @@ mod tests {
             exact_registry_match: true,
             manifest_integrity_verified: true,
             manifest_signature_verified: true,
+            release_sequence_verified: true,
             exclusive_resources_owned: true,
             dma: complete_dma_evidence(),
         });
