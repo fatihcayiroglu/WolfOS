@@ -62,11 +62,11 @@ unsafe fn load_sdt<'a>(physical: u64, hhdm: u64, memmap: &[&Entry]) -> Result<Sd
     parse_sdt(data).map_err(|_| "SDT checksum or structure invalid")
 }
 
-pub fn discover(
+fn discover_inner(
     info: RsdpInfo,
     hhdm: u64,
     memmap: &[&Entry],
-    qemu_test_device: Option<crate::pci::PciAddress>,
+    #[cfg(feature = "qemu-iommu-smoke")] qemu_test_device: crate::pci::PciAddress,
 ) -> bool {
     let (root_phys, want_xsdt) = match info.xsdt_physical {
         Some(xsdt) if xsdt != 0 => (xsdt, true),
@@ -216,10 +216,7 @@ pub fn discover(
                     }
                     #[cfg(feature = "qemu-iommu-smoke")]
                     if unit_index == 0 {
-                        let Some(address) = qemu_test_device else {
-                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_test_device");
-                            return false;
-                        };
+                        let address = qemu_test_device;
                         let mut device_in_scope = false;
                         for scope in unit.scopes() {
                             let Ok(scope) = scope else {
@@ -336,4 +333,19 @@ pub fn discover(
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
     }
     found_madt
+}
+
+#[cfg(not(feature = "qemu-iommu-smoke"))]
+pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
+    discover_inner(info, hhdm, memmap)
+}
+
+#[cfg(feature = "qemu-iommu-smoke")]
+pub fn discover_qemu_iommu(
+    info: RsdpInfo,
+    hhdm: u64,
+    memmap: &[&Entry],
+    qemu_test_device: crate::pci::PciAddress,
+) -> bool {
+    discover_inner(info, hhdm, memmap, qemu_test_device)
 }

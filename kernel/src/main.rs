@@ -804,10 +804,21 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     };
     #[cfg(feature = "qemu-iommu-smoke")]
-    let qemu_test_device = pci_summary.qemu_edu;
+    let acpi_discovered = {
+        let Some(qemu_test_device) = pci_summary.qemu_edu else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_test_device");
+            halt_forever();
+        };
+        acpi_walk::discover_qemu_iommu(
+            acpi_info,
+            hhdm.offset,
+            entries,
+            qemu_test_device,
+        )
+    };
     #[cfg(not(feature = "qemu-iommu-smoke"))]
-    let qemu_test_device = None;
-    if !acpi_walk::discover(acpi_info, hhdm.offset, entries, qemu_test_device) {
+    let acpi_discovered = acpi_walk::discover(acpi_info, hhdm.offset, entries);
+    if !acpi_discovered {
         serial::write_line("WOLFOS_ACPI_TOPOLOGY_TEST_FAILED");
         halt_forever();
     }

@@ -191,12 +191,16 @@ fn recover_edu_dma_controls(
         return false;
     }
 
-    matches!(
+    let restored = matches!(
         (window.read32(VTD_REG_GSTS), pci::qemu_edu_config(address)),
         (Ok(status), Ok(restored))
             if status & GCMD_TRANSLATION_ENABLE == 0
                 && restored.command == config.command
-    )
+    );
+    if !restored {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL recovery_state_verification");
+    }
+    restored
 }
 
 fn program_root_and_invalidate(
@@ -717,7 +721,7 @@ pub fn verify(
         return false;
     };
     serial::write_fmt(format_args!(
-        "WOLFOS_QEMU_IOMMU_CAPS_OK base={:#x} version={:#x} cap={:#x} ecap={:#x} width={} major={} minor={} uc=1 volatile=1 mapping_rollback=1 root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 dma=0\n",
+        "WOLFOS_QEMU_IOMMU_CAPS_OK base={:#x} version={:#x} cap={:#x} ecap={:#x} width={} major={} minor={} uc=1 volatile=1 mapping_rollback=1 root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0\n",
         validated.register_base,
         version,
         cap,
