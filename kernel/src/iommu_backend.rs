@@ -336,9 +336,8 @@ fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
     Ok(())
 }
 
-/// Intel VT-d root-entry page. The context-table pointer is installed before
-/// the present bit; callers must still perform architecture-required cache
-/// maintenance and hardware invalidation before relying on a changed entry.
+/// Intel VT-d legacy-format root-entry page. Its low quadword holds the
+/// context-table pointer and its high quadword is reserved.
 pub struct VtdRootTable<'a> {
     page: &'a mut IommuTablePage,
     physical_address: u64,
@@ -383,16 +382,18 @@ impl<'a> VtdRootTable<'a> {
         if self.page.entries[low_index] & ENTRY_PRESENT != 0 {
             return Err(IommuError::EntryAlreadyPresent);
         }
-        self.page.entries[low_index + 1] = context.physical_address & ADDRESS_MASK;
+        self.page.entries[low_index + 1] = 0;
+        self.page.entries[low_index] = context.physical_address & ADDRESS_MASK;
         fence(Ordering::Release);
-        self.page.entries[low_index] = ENTRY_PRESENT;
+        self.page.entries[low_index] |= ENTRY_PRESENT;
         Ok(())
     }
 
     pub fn contains_context_table(&self, bus: u8, address: u64) -> bool {
         let low_index = usize::from(bus) * 2;
         self.page.entries[low_index] & ENTRY_PRESENT != 0
-            && self.page.entries[low_index + 1] == (address & ADDRESS_MASK)
+            && self.page.entries[low_index] & ADDRESS_MASK == (address & ADDRESS_MASK)
+            && self.page.entries[low_index + 1] == 0
     }
 }
 
@@ -813,6 +814,9 @@ mod tests {
         let context = VtdContextTable::new(&mut context_storage, 0x2000, 2, 48).unwrap();
         root.install_context_table(DEVICE.bus, &context).unwrap();
         assert!(root.contains_context_table(DEVICE.bus, 0x2000));
+        let root_entry = usize::from(DEVICE.bus) * 2;
+        assert_eq!(root.page.entries[root_entry], 0x2001);
+        assert_eq!(root.page.entries[root_entry + 1], 0);
         assert_eq!(
             root.install_context_table(DEVICE.bus, &context),
             Err(IommuError::EntryAlreadyPresent),
