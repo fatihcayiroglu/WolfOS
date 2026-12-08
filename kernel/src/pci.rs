@@ -355,14 +355,16 @@ fn record(
                 ));
             }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-            if vendor == virtio_gpu_pci_caps::VIRTIO_VENDOR
-                && device == virtio_gpu_pci_caps::VIRTIO_GPU_DEVICE
-                && subclass == 0x00
-                && inspect_qemu_virtio_gpu(bus,slot,function,summary)
-            {
-                summary.virtio_gpu_caps_verified += 1;
-                #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
-                { summary.virtio_gpu_bar_size_verified += 1; }
+            if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
+                vendor, device, class, subclass,
+            ) {
+                if !probe.permits_device_writes()
+                    && inspect_qemu_virtio_gpu(bus,slot,function,summary)
+                {
+                    summary.virtio_gpu_caps_verified += 1;
+                    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                    { summary.virtio_gpu_bar_size_verified += 1; }
+                }
             }
         }
         _ => {}

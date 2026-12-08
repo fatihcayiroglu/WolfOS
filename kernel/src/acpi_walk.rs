@@ -8,7 +8,10 @@ use limine::memmap::{Entry, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_ACPI_NVS, MEMMAP_MAP
 use x86_64::VirtAddr;
 
 use crate::acpi_layout::RsdpInfo;
-use crate::acpi_tables::{parse_madt, parse_sdt, sdt_length, RootTable, Sdt, SDT_HEADER_LEN};
+use crate::acpi_tables::{
+    parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length, RootTable, Sdt,
+    SDT_HEADER_LEN,
+};
 use crate::serial;
 
 const MAX_ROOT_ENTRIES: usize = 256;
@@ -90,6 +93,8 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     ));
 
     let mut found_madt = false;
+    let mut found_dmar = false;
+    let mut found_ivrs = false;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -104,30 +109,75 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                 return false;
             }
         };
-        if table.signature != *b"APIC" { continue; }
-        if found_madt {
-            serial::write_line("WOLFOS_ACPI_MADT_ERROR duplicate MADT");
-            return false;
-        }
-        found_madt = true;
-        let summary = match parse_madt(&table) {
-            Ok(summary) => summary,
-            Err(error) => {
-                serial::write_fmt(format_args!("WOLFOS_ACPI_MADT_ERROR {error:?}\n"));
-                return false;
+        match &table.signature {
+            b"APIC" => {
+                if found_madt {
+                    serial::write_line("WOLFOS_ACPI_MADT_ERROR duplicate MADT");
+                    return false;
+                }
+                found_madt = true;
+                let summary = match parse_madt(&table) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        serial::write_fmt(format_args!("WOLFOS_ACPI_MADT_ERROR {error:?}\n"));
+                        return false;
+                    }
+                };
+                let enabled = summary.enabled_lapic + summary.enabled_x2apic;
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_MADT_OK enabled_cpus={} lapic={} x2apic={} ioapic={} online_capable={} entries={} lapic_phys={:#x}\n",
+                    enabled, summary.enabled_lapic, summary.enabled_x2apic,
+                    summary.io_apics, summary.online_capable,
+                    summary.entries, summary.local_apic_phys
+                ));
+                if enabled == 0 {
+                    serial::write_line("WOLFOS_ACPI_MADT_ERROR no enabled processors");
+                    return false;
+                }
             }
-        };
-        let enabled = summary.enabled_lapic + summary.enabled_x2apic;
-        serial::write_fmt(format_args!(
-            "WOLFOS_ACPI_MADT_OK enabled_cpus={} lapic={} x2apic={} ioapic={} online_capable={} entries={} lapic_phys={:#x}\n",
-            enabled, summary.enabled_lapic, summary.enabled_x2apic,
-            summary.io_apics, summary.online_capable,
-            summary.entries, summary.local_apic_phys
-        ));
-        if enabled == 0 {
-            serial::write_line("WOLFOS_ACPI_MADT_ERROR no enabled processors");
-            return false;
+            b"DMAR" => {
+                if found_dmar {
+                    serial::write_line("WOLFOS_ACPI_DMAR_ERROR duplicate DMAR");
+                    return false;
+                }
+                found_dmar = true;
+                let summary = match parse_dmar(&table) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        serial::write_fmt(format_args!("WOLFOS_ACPI_DMAR_ERROR {error:?}\n"));
+                        return false;
+                    }
+                };
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_DMAR_OK units={} reserved={} scopes={} width={} interrupt_remapping={} iommu_enabled=0 dma=0\n",
+                    summary.remapping_units, summary.reserved_regions,
+                    summary.device_scopes, summary.host_address_width,
+                    u8::from(summary.interrupt_remapping_supported)
+                ));
+            }
+            b"IVRS" => {
+                if found_ivrs {
+                    serial::write_line("WOLFOS_ACPI_IVRS_ERROR duplicate IVRS");
+                    return false;
+                }
+                found_ivrs = true;
+                let summary = match parse_ivrs(&table) {
+                    Ok(summary) => summary,
+                    Err(error) => {
+                        serial::write_fmt(format_args!("WOLFOS_ACPI_IVRS_ERROR {error:?}\n"));
+                        return false;
+                    }
+                };
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_IVRS_OK structures={} units={} iommu_enabled=0 dma=0\n",
+                    summary.structures, summary.hardware_blocks
+                ));
+            }
+            _ => {}
         }
+    }
+    if !found_dmar && !found_ivrs {
+        serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
     }
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");

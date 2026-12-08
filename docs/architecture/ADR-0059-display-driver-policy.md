@@ -10,6 +10,11 @@ Status: Draft, subject to exact-head CI.
 - Until a real trusted native driver has been implemented and verified, every
   device remains **unbound**. No PCI BAR, command register, MMIO, DMA or
   firmware operations occur as a result of vendor or device matching.
+- The feature-gated QEMU VirtIO-GPU PCI observer has a separate closed exact
+  match for `1af4:1050`, display class `03`, subclass `00`. This selects only
+  the read-only diagnostic; it is not a trusted driver match and grants no
+  device-write or initialization authority. All nearby IDs and classes fail
+  closed.
 - Use the existing Limine-provided framebuffer **only after** existing strict
   framebuffer validation and pixel readback. Report
   `native_accel=0 driver_loaded=0` honestly. Absence of a validated
@@ -18,6 +23,8 @@ Status: Draft, subject to exact-head CI.
 ## Evidence and limitations
 - Host Rust tests exercise all vendor classifications, absent devices,
   non-display classes, unknown hardware, and both fallback states.
+- Host Rust tests require the exact diagnostic identity and prove that its
+  result never permits device writes.
 - Strict Python tests reject forged driver/acceleration claims, mismatched
   PCI identities and out-of-order boot evidence.
 - QEMU BIOS VGA and verified framebuffer evidence are required in `make smoke`.

@@ -124,6 +124,7 @@ mod vfs_smoke;
 mod ramfs_smoke;
 mod pci;
 mod display_driver_policy;
+mod driver_security;
 mod display_mode_policy;
 mod display_mode_catalog;
 mod display_mode_transaction;
@@ -598,6 +599,11 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     }
     serial::write_line("WOLFOS_PCI_TEST_OK");
+    let (trusted_drivers, native_binding, dma_enabled) = driver_security::boot_policy();
+    serial::write_fmt(format_args!(
+        "WOLFOS_DRIVER_POLICY_OK trusted={} native_binding={} dma={}\n",
+        trusted_drivers, u8::from(native_binding), u8::from(dma_enabled)
+    ));
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
     if pci_summary.virtio_gpu_caps_verified != 1 {
         serial::write_line("WOLFOS_VIRTIO_GPU_PCI_TEST_FAILED");
