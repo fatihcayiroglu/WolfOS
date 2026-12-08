@@ -355,14 +355,16 @@ fn record(
                 ));
             }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-            if display_driver_policy::diagnostic_probe(
+            if let Some(probe) = display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,
-            ) == Some(display_driver_policy::DiagnosticProbe::VirtioGpuPciReadOnly)
-                && inspect_qemu_virtio_gpu(bus,slot,function,summary)
-            {
-                summary.virtio_gpu_caps_verified += 1;
-                #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
-                { summary.virtio_gpu_bar_size_verified += 1; }
+            ) {
+                if !probe.permits_device_writes()
+                    && inspect_qemu_virtio_gpu(bus,slot,function,summary)
+                {
+                    summary.virtio_gpu_caps_verified += 1;
+                    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                    { summary.virtio_gpu_bar_size_verified += 1; }
+                }
             }
         }
         _ => {}

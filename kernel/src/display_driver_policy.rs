@@ -35,19 +35,15 @@ pub struct DisplayIdentity {
     pub family: DisplayVendor,
 }
 
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticProbe {
     /// QEMU-only PCI capability observation; never binds or initializes a driver.
     VirtioGpuPciReadOnly,
 }
 
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
 impl DiagnosticProbe {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::VirtioGpuPciReadOnly => "virtio-gpu-pci-readonly",
-        }
-    }
-
     pub const fn permits_device_writes(self) -> bool {
         false
     }
@@ -55,6 +51,7 @@ impl DiagnosticProbe {
 
 /// Closed exact-ID match for the existing feature-gated QEMU PCI observer.
 /// A match is diagnostic eligibility, not trust or permission to bind a driver.
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
 pub const fn diagnostic_probe(
     vendor_id: u16,
     device_id: u16,
@@ -200,7 +197,6 @@ mod tests {
     fn exact_virtio_gpu_match_is_diagnostic_and_never_authorizes_writes() {
         let probe = diagnostic_probe(0x1af4, 0x1050, 0x03, 0x00).unwrap();
         assert_eq!(probe, DiagnosticProbe::VirtioGpuPciReadOnly);
-        assert_eq!(probe.label(), "virtio-gpu-pci-readonly");
         assert!(!probe.permits_device_writes());
     }
 
