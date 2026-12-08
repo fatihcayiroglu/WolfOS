@@ -19,6 +19,7 @@ import tempfile
 GPU = re.compile(
     r"WOLFOS_GPU_DETECTED vendor=1af4 device=1050 bus=[0-9a-f]{2} slot=[0-9a-f]{2}"
 )
+MODEL = "WOLFOS_GPU_MODEL vendor=1af4 device=1050 model=virtio-gpu"
 POLICY = (
     "WOLFOS_GPU_DRIVER_POLICY vendor=1af4 device=1050 "
     "family=virtio native=none cfg_write=0"
@@ -164,6 +165,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
     if any(word in output for word in FORBIDDEN):
         return False
     gpu = [i for i, row in enumerate(rows) if GPU.fullmatch(row)]
+    model = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_GPU_MODEL ")]
     policy = [i for i, row in enumerate(rows) if row == POLICY]
     caps = [(i, CAPS.fullmatch(row)) for i, row in enumerate(rows)
             if row.startswith("WOLFOS_VIRTIO_GPU_PCI_CAPS_OK ")]
@@ -219,7 +221,9 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
              if row == "WOLFOS_VIRTIO_GPU_PCI_TEST_OK"]
     fb = [i for i, row in enumerate(rows)
           if row.startswith("WOLFOS_FRAMEBUFFER_OK ")]
-    if (len(gpu), len(policy), len(caps), len(pci), len(proof), len(fb)) != (1,1,1,1,1,1):
+    if (len(gpu), len(model), len(policy), len(caps), len(pci), len(proof), len(fb)) != (1,1,1,1,1,1,1):
+        return False
+    if rows[model[0]] != MODEL:
         return False
     if caps[0][1] is None or int(caps[0][1].group(5)) > 0xffffffff:
         return False
@@ -280,7 +284,7 @@ def validate(output: str, exit_code: int, require_bars: bool = False,
         return False
     if not require_display_info and (display_info or display_info_test):
         return False
-    if not (gpu[0] < policy[0] < caps[0][0] < pci[0] < proof[0]
+    if not (gpu[0] < model[0] < policy[0] < caps[0][0] < pci[0] < proof[0]
             < fb[0] < rows.index("WOLFOS_BOOT_OK")):
         return False
     if require_bars and not (caps[0][0] < bars[0][0] < pci[0]):
