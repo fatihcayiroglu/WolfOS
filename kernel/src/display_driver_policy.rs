@@ -29,10 +29,30 @@ impl DisplayVendor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayModel {
+    QemuStandardVga,
+    QemuQxl,
+    VirtioGpu,
+    Unknown,
+}
+
+impl DisplayModel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QemuStandardVga => "qemu-standard-vga",
+            Self::QemuQxl => "qemu-qxl",
+            Self::VirtioGpu => "virtio-gpu",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayIdentity {
     pub vendor_id: u16,
     pub device_id: u16,
     pub family: DisplayVendor,
+    pub model: DisplayModel,
 }
 
 impl DisplayIdentity {
@@ -50,7 +70,13 @@ impl DisplayIdentity {
             0x1af4 => DisplayVendor::Virtio,
             _ => DisplayVendor::Other,
         };
-        Some(Self { vendor_id, device_id, family })
+        let model = match (vendor_id, device_id) {
+            (0x1234, 0x1111) => DisplayModel::QemuStandardVga,
+            (0x1b36, 0x0100) => DisplayModel::QemuQxl,
+            (0x1af4, 0x1050) => DisplayModel::VirtioGpu,
+            _ => DisplayModel::Unknown,
+        };
+        Some(Self { vendor_id, device_id, family, model })
     }
 }
 
@@ -111,6 +137,35 @@ mod tests {
             assert_eq!(id.family, expected);
             assert_eq!(id.vendor_id, vendor);
             assert_eq!(id.device_id, 0x1234);
+        }
+    }
+
+    #[test]
+    fn exact_known_pci_ids_identify_models_without_claiming_driver_support() {
+        for (vendor_id, device_id, expected) in [
+            (0x1234, 0x1111, DisplayModel::QemuStandardVga),
+            (0x1b36, 0x0100, DisplayModel::QemuQxl),
+            (0x1af4, 0x1050, DisplayModel::VirtioGpu),
+        ] {
+            let identity = DisplayIdentity::from_pci(vendor_id, device_id, 0x03).unwrap();
+            assert_eq!(identity.model, expected);
+            let plan = early_boot_plan(true);
+            assert!(!plan.native_driver_loaded && !plan.native_acceleration);
+        }
+    }
+
+    #[test]
+    fn nearby_or_unlisted_ids_remain_unknown_models() {
+        for (vendor_id, device_id) in [
+            (0x1234, 0x1112),
+            (0x1b36, 0x0101),
+            (0x1af4, 0x1051),
+            (0x10de, 0x2222),
+        ] {
+            assert_eq!(
+                DisplayIdentity::from_pci(vendor_id, device_id, 0x03).unwrap().model,
+                DisplayModel::Unknown,
+            );
         }
     }
 

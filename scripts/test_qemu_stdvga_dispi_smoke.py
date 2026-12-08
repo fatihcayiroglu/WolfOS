@@ -4,6 +4,7 @@ from qemu_stdvga_dispi_smoke import validate
 
 GOOD = (
     "WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=00 slot=01\n"
+    "WOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga\n"
     "WOLFOS_PCI_TEST_OK\n"
     "WOLFOS_QEMU_DISPI_PROBE_OK pci=1234:1111 id=b0c5 "
     "xres=1024 yres=768 bpp=32 enabled=65 vram64k=256 "
@@ -27,6 +28,10 @@ class QemuDispiEvidenceTests(unittest.TestCase):
 
     def test_bad_gpu_identity(self):
         self.assertFalse(validate(GOOD.replace("vendor=1234 device=1111", "vendor=1234 device=2222"), 33))
+
+    def test_exact_model_is_required(self):
+        self.assertFalse(validate(GOOD.replace("model=qemu-standard-vga", "model=unknown"), 33))
+        self.assertFalse(validate(GOOD.replace("WOLFOS_GPU_MODEL ", "WOLFOS_GPU_UNKNOWN "), 33))
 
     def test_wrong_io_id(self):
         self.assertFalse(validate(GOOD.replace("id=b0c5", "id=0000"), 33))
@@ -95,7 +100,9 @@ class QemuDispiEvidenceTests(unittest.TestCase):
         self.assertFalse(validate(GOOD + "WOLFOS_BOOT_OK\n", 33))
 
     def test_duplicate_proof(self):
-        self.assertFalse(validate(GOOD + GOOD.splitlines()[2] + "\n", 33))
+        proof = next(row for row in GOOD.splitlines()
+                     if row.startswith("WOLFOS_QEMU_DISPI_PROBE_OK "))
+        self.assertFalse(validate(GOOD + proof + "\n", 33))
 
     def test_duplicate_gpu(self):
         self.assertFalse(validate(GOOD + GOOD.splitlines()[0] + "\n", 33))

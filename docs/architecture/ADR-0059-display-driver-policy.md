@@ -6,6 +6,9 @@ Status: Draft, subject to exact-head CI.
 - Identify PCI display-class functions (class 0x03) using their observed vendor
   and device IDs. Recognize NVIDIA (10de), AMD (1002), Intel (8086), emulated
   QEMU (1234/1b36), and VirtIO (1af4) **as identities, not working drivers**.
+- Label only exact known IDs as QEMU Standard VGA (1234:1111), QXL
+  (1b36:0100), or VirtIO-GPU (1af4:1050). A PCI ID is device-reported and
+  spoofable; the label is not a hardware attestation or driver trust decision.
 - Maintain independent `DisplayIdentity` and `DisplayDriverPlan` types.
 - Until a real trusted native driver has been implemented and verified, every
   device remains **unbound**. No PCI BAR, command register, MMIO, DMA or
@@ -16,8 +19,8 @@ Status: Draft, subject to exact-head CI.
   framebuffer yields `Unavailable`, not an untrusted driver installation.
 
 ## Evidence and limitations
-- Host Rust tests exercise all vendor classifications, absent devices,
-  non-display classes, unknown hardware, and both fallback states.
+- Host Rust tests exercise vendor and exact-model classifications, near-match
+  unknown devices, absent devices, non-display classes, and both fallback states.
 - Strict Python tests reject forged driver/acceleration claims, mismatched
   PCI identities and out-of-order boot evidence.
 - QEMU BIOS VGA and verified framebuffer evidence are required in `make smoke`.
