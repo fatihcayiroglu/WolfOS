@@ -80,8 +80,8 @@ software mappings for an exact PCI function, but hardware fault records are not
 parsed and this policy does not quiesce or reset the device. Production DMA,
 bus mastering, and driver binding therefore remain disabled.
 
-The opt-in `qemu-iommu-smoke` flavor separately checks a single segment-0,
-include-all Intel DMAR unit, installs one temporary supervisor-only UC/NX
+The opt-in `qemu-iommu-smoke` flavor separately checks one segment-0 Intel
+DMAR unit after validating its PCI scopes, installs one temporary supervisor-only UC/NX
 register page with no HHDM alias, reads and validates the emulated VT-d
 version/CAP/ECAP registers, then verifies the mapping is removed. It performs
 no register writes. This is real QEMU device-model MMIO, not a RAM mock, but

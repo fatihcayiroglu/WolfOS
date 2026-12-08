@@ -87,10 +87,9 @@ pub fn verify(
     register_base: u64,
     physical_address_width: u8,
     segment: u16,
-    include_all: bool,
 ) -> bool {
-    if segment != 0 || !include_all || !aperture_is_not_ram(register_base, entries) {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unsupported_unit_or_aperture");
+    if segment != 0 || !aperture_is_not_ram(register_base, entries) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unsupported_segment_or_aperture");
         return false;
     }
     if x86_64::instructions::interrupts::are_enabled() {

@@ -215,7 +215,6 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                             unit.register_base,
                             summary.host_address_width.saturating_add(1),
                             unit.segment,
-                            unit.include_all_pci_devices,
                         ) {
                             return false;
                         }
