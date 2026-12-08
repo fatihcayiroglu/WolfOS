@@ -227,7 +227,7 @@ limine/limine:
 	$(MAKE) -C limine
 
 kernel:
-	cargo build --release --target $(TARGET) $(FEATURES)
+	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 
