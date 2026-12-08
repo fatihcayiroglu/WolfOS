@@ -355,7 +355,7 @@ fn record(
                 ));
             }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-            if let Some(probe) = display_driver_policy::diagnostic_probe(
+            if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,
             ) {
                 if !probe.permits_device_writes()
