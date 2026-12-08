@@ -46,7 +46,7 @@ const VT_D_FSTS_PPF: u32 = 1 << 1;
 const VT_D_FSTS_PFO: u32 = 1;
 const VT_D_FRCD_PRESENT: u64 = 1 << 63;
 const VT_D_FRCD_REASON_SHIFT: u32 = 32;
-const VT_D_FRCD_REASON_PAGING_ENTRY_INVALID: u8 = 7;
+const VT_D_FRCD_REASON_READ_PERMISSION: u8 = 6;
 const VT_D_FRCD_ADDRESS_MASK: u64 = !0xfff;
 
 struct TableAllocator;
@@ -368,7 +368,7 @@ fn program_root_and_invalidate(
                 || record & VT_D_FRCD_PRESENT == 0
                 || record as u16 != source_id
                 || fault_address != EDU_DMA_SOURCE
-                || reason != VT_D_FRCD_REASON_PAGING_ENTRY_INVALID
+                || reason != VT_D_FRCD_REASON_READ_PERMISSION
             {
                 return Err(SetupError::Device);
             }
