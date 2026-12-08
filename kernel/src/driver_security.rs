@@ -1,16 +1,18 @@
 //! Fail-closed driver trust and hardware ownership policy.
 //!
-//! This module is policy-only: it does not load images, verify signatures,
-//! program an IOMMU, enable PCI bus mastering, or initialize native drivers.
+//! This module is policy-only: it does not load images, accept signatures in
+//! the boot path, program an IOMMU, enable PCI bus mastering, or initialize
+//! native drivers.
 //! Package integrity uses SHA-256 over supplied bytes; this does not establish
 //! authenticity. No verifier is wired into the boot path, so native binding
 //! stays disabled regardless of device discovery.
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
-const CANONICAL_MANIFEST_BYTES: usize = 50;
+pub const CANONICAL_MANIFEST_BYTES: usize = 62;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciIdentity {
@@ -28,6 +30,8 @@ pub struct PciIdentity {
 pub struct DriverManifest {
     pub driver_id: u32,
     pub abi_version: u16,
+    pub signing_key_id: u32,
+    pub release_sequence: u64,
     pub hardware: PciIdentity,
     pub image_sha256: [u8; SHA256_BYTES],
     pub manifest_sha256: [u8; SHA256_BYTES],
@@ -41,6 +45,10 @@ impl DriverManifest {
         offset += 4;
         bytes[offset..offset + 2].copy_from_slice(&self.abi_version.to_le_bytes());
         offset += 2;
+        bytes[offset..offset + 4].copy_from_slice(&self.signing_key_id.to_le_bytes());
+        offset += 4;
+        bytes[offset..offset + 8].copy_from_slice(&self.release_sequence.to_le_bytes());
+        offset += 8;
         for field in [
             self.hardware.vendor_id,
             self.hardware.device_id,
@@ -60,6 +68,19 @@ impl DriverManifest {
         bytes[offset..].copy_from_slice(&self.image_sha256);
         bytes
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrustedSigningKey {
+    key_id: u32,
+    public_key: [u8; 32],
+}
+
+/// Empty until reviewed public keys are explicitly provisioned.
+pub const TRUSTED_SIGNING_KEYS: [TrustedSigningKey; 0] = [];
+
+pub fn trusted_signing_keys() -> &'static [TrustedSigningKey] {
+    &TRUSTED_SIGNING_KEYS
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +127,57 @@ fn sha256(bytes: &[u8]) -> [u8; SHA256_BYTES] {
     Sha256::digest(bytes).into()
 }
 
+fn verify_signature_with_key(
+    key: &TrustedSigningKey,
+    message: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), DriverError> {
+    if key.key_id == 0 || key.public_key.iter().all(|byte| *byte == 0) {
+        return Err(DriverError::SignatureUnverified);
+    }
+    let verifying_key =
+        VerifyingKey::from_bytes(&key.public_key).map_err(|_| DriverError::SignatureUnverified)?;
+    let signature = Signature::from_bytes(signature);
+    verifying_key
+        .verify_strict(message, &signature)
+        .map_err(|_| DriverError::SignatureUnverified)
+}
+
+fn verify_manifest_signature_with_keys(
+    keys: &[TrustedSigningKey],
+    trusted: &TrustedDriver,
+    manifest_bytes: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), DriverError> {
+    let canonical_manifest = trusted.manifest.canonical_bytes();
+    if manifest_bytes != &canonical_manifest[..] {
+        return Err(DriverError::InvalidManifest);
+    }
+    let key = keys
+        .iter()
+        .find(|key| key.key_id == trusted.manifest.signing_key_id)
+        .ok_or(DriverError::SignatureUnverified)?;
+    verify_signature_with_key(key, manifest_bytes, signature)
+}
+
+/// Verify only with the explicit production key registry. An empty registry
+/// rejects every signature; successful verification is not wired to binding.
+pub fn verify_manifest_signature(
+    trusted: &TrustedDriver,
+    manifest_bytes: &[u8],
+    signature: &[u8; 64],
+) -> Result<(), DriverError> {
+    if trusted.manifest.signing_key_id == 0 || trusted.manifest.release_sequence == 0 {
+        return Err(DriverError::InvalidManifest);
+    }
+    verify_manifest_signature_with_keys(
+        trusted_signing_keys(),
+        trusted,
+        manifest_bytes,
+        signature,
+    )
+}
+
 /// Verify parsed manifest fields and the complete package byte streams.
 /// The manifest hash is over the fixed-width canonical encoding, which omits
 /// its own hash field but includes the pinned image digest.
@@ -117,6 +189,8 @@ pub fn verify_package_integrity(
 ) -> Result<(), DriverError> {
     if trusted.manifest.driver_id == 0
         || trusted.manifest.abi_version == 0
+        || trusted.manifest.signing_key_id == 0
+        || trusted.manifest.release_sequence == 0
         || trusted.manifest.hardware.vendor_id == 0
         || trusted.manifest.hardware.vendor_id == u16::MAX
         || trusted.manifest.image_sha256.iter().all(|byte| *byte == 0)
@@ -128,7 +202,7 @@ pub fn verify_package_integrity(
         return Err(DriverError::InvalidManifest);
     }
     let canonical_manifest = trusted.manifest.canonical_bytes();
-    if manifest_bytes != canonical_manifest {
+    if manifest_bytes != &canonical_manifest[..] {
         return Err(DriverError::InvalidManifest);
     }
     if trusted.pinned_manifest_sha256 != trusted.manifest.manifest_sha256
@@ -424,6 +498,8 @@ mod tests {
         let mut manifest = DriverManifest {
             driver_id: 7,
             abi_version: 1,
+            signing_key_id: 1,
+            release_sequence: 1,
             hardware: DEVICE,
             image_sha256: sha256(IMAGE_BYTES),
             manifest_sha256: [0; SHA256_BYTES],
@@ -496,6 +572,104 @@ mod tests {
                 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
                 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
             ],
+        );
+    }
+
+    #[test]
+    fn ed25519_strictly_verifies_only_the_exact_trusted_manifest() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        const TEST_SEED: [u8; 32] = [
+            0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60,
+            0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+            0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19,
+            0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+        ];
+        let signing_key = SigningKey::from_bytes(&TEST_SEED);
+        let key = TrustedSigningKey {
+            key_id: 1,
+            public_key: signing_key.verifying_key().to_bytes(),
+        };
+        let trusted = trusted_driver();
+        let manifest_bytes = trusted.manifest.canonical_bytes();
+        let signature = signing_key.sign(&manifest_bytes).to_bytes();
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[key],
+                &trusted,
+                &manifest_bytes,
+                &signature,
+            ),
+            Ok(()),
+        );
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[key],
+                &trusted,
+                b"forged manifest",
+                &signature,
+            ),
+            Err(DriverError::InvalidManifest),
+        );
+        let mut forged_signature = signature;
+        forged_signature[0] ^= 1;
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[key],
+                &trusted,
+                &manifest_bytes,
+                &forged_signature,
+            ),
+            Err(DriverError::SignatureUnverified),
+        );
+        assert_eq!(
+            verify_manifest_signature(&trusted, &manifest_bytes, &signature),
+            Err(DriverError::SignatureUnverified),
+        );
+        assert!(trusted_signing_keys().is_empty());
+        assert_eq!(
+            verify_manifest_signature_with_keys(&[], &trusted, &manifest_bytes, &signature),
+            Err(DriverError::SignatureUnverified),
+        );
+        let unknown_key = TrustedSigningKey { key_id: 2, ..key };
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[unknown_key],
+                &trusted,
+                &manifest_bytes,
+                &signature,
+            ),
+            Err(DriverError::SignatureUnverified),
+        );
+    }
+
+    #[test]
+    fn ed25519_verifies_rfc8032_known_answer() {
+        let key = TrustedSigningKey {
+            key_id: 1,
+            public_key: [
+                0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7,
+                0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a,
+                0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25,
+                0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+            ],
+        };
+        let signature = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72,
+            0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a,
+            0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74,
+            0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55,
+            0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac,
+            0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b,
+            0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+            0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+        assert_eq!(verify_signature_with_key(&key, b"", &signature), Ok(()));
+        let mut forged = signature;
+        forged[0] ^= 1;
+        assert_eq!(
+            verify_signature_with_key(&key, b"", &forged),
+            Err(DriverError::SignatureUnverified),
         );
     }
 

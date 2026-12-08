@@ -1,7 +1,7 @@
 # ADR-0112: Fail-closed driver trust and IOMMU foundations
 
-Status: policy and ACPI discovery foundations implemented; no native driver
-is authorized or bound.
+Status: policy, package-integrity and signature-verification foundations
+implemented; ACPI discovery only; no native driver is authorized or bound.
 
 ## Decision
 
@@ -9,10 +9,17 @@ is authorized or bound.
   subsystem vendor/device, revision, class, subclass and programming
   interface. The production trusted-driver registry is empty.
 - Compute manifest and complete-image SHA-256 directly from package bytes with
-  the RustCrypto `sha2` implementation. The fixed-width canonical manifest
-  encoding excludes its own digest and includes the expected image digest.
-  Package verification is not wired into the boot path; digest equality alone
-  is not a signature check.
+  the RustCrypto `sha2` implementation. Verify detached Ed25519 signatures
+  with `ed25519-dalek` strict verification and an explicit key ID. The
+  fixed-width canonical manifest encoding includes the signing key ID,
+  release sequence and pinned image digest but excludes its own digest. The
+  production key registry is empty and neither verifier is wired into the
+  boot path. Release sequence is signed but persistent anti-rollback is not
+  implemented; digest equality alone is not a signature check.
+- The upstream Quarkslab dalek audit included only marginal coverage of
+  `ed25519-dalek` and predates the pinned release. It is not evidence that
+  version 2.2.0 was fully audited; keep production signing keys empty pending
+  version-specific dependency review.
 - Deny native driver binding unless exact registry selection, manifest and
   image integrity, signature verification, exclusive resources and all DMA
   isolation gates are evidenced. The boot path still reports native binding
@@ -35,23 +42,25 @@ is authorized or bound.
 ## Explicitly disabled
 
 No PCI bus mastering, native device binding, IOMMU register access, DMA mapping,
-signature acceptance, dynamic loading, interrupt routing, BAR ownership claim
-from the live PCI scanner, or driver hardware transaction is enabled here.
+production signature acceptance, dynamic loading, interrupt routing, BAR
+ownership claim from the live PCI scanner, or driver hardware transaction is
+enabled here.
 ACPI parsing and policy tests are host/pure-code evidence, not physical-device
 isolation evidence.
 
 ## Adversarial acceptance
 
-Host tests cover standard SHA-256 vectors, forged package bytes, near-match
-PCI identities, changed manifest/image digests, each independently missing
-authorization and IOMMU gate, overlapping and overflowing resources,
-duplicate claims, stale leases, invalid interrupt vectors, unauthorized
-initialization, duplicate init steps and reverse-order rollback. ACPI tests
-cover bounded DMAR/IVRS records, invalid remapping bases, bad address width
-and truncated records.
+Host tests cover standard SHA-256 and RFC 8032 Ed25519 vectors, unknown keys,
+forged signatures and package bytes, near-match PCI identities, changed
+manifest/image digests, each independently missing authorization and IOMMU
+gate, overlapping and overflowing resources, duplicate claims, stale leases,
+invalid interrupt vectors, unauthorized initialization, duplicate init steps
+and reverse-order rollback. ACPI tests cover bounded DMAR/IVRS records,
+invalid remapping bases, bad address width and truncated records.
 
-Before any driver can bind, add an audited signature/digest verifier, populate
-the registry from reviewed signed manifests, implement platform-specific
-IOMMU and interrupt-remapping setup, resolve isolation groups, prove all
-resource claims against live PCI topology, and add hardware reset/quiescence
-and completed rollback evidence. Keep DMA disabled until every gate passes.
+Before any driver can bind, provision reviewed signing public keys, populate
+the registry from reviewed signed manifests, add persistent anti-rollback
+state, implement platform-specific IOMMU and interrupt-remapping setup,
+resolve isolation groups, prove all resource claims against live PCI
+topology, and add hardware reset/quiescence and completed rollback evidence.
+Keep DMA disabled until every gate passes.

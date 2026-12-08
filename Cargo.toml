@@ -14,6 +14,7 @@ name = "driver-security-tests"
 path = "kernel/src/driver_security.rs"
 
 [dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
