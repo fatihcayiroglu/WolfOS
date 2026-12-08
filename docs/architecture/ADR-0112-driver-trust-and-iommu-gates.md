@@ -46,10 +46,10 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
 
 ## Explicitly disabled
 
-No PCI bus mastering, native device binding, IOMMU register access, DMA mapping,
-production signature acceptance, dynamic loading, interrupt routing, BAR
-ownership claim from the live PCI scanner, or driver hardware transaction is
-enabled here.
+No PCI bus mastering, native device binding, IOMMU MMIO mapping or production
+register access, DMA mapping, production signature acceptance, dynamic loading,
+interrupt routing, BAR ownership claim from the live PCI scanner, or driver
+hardware transaction is enabled here.
 ACPI parsing and policy tests are host/pure-code evidence, not physical-device
 isolation evidence.
 
@@ -67,13 +67,18 @@ register validation, translation setup, and hardware invalidation remain absent.
 The IOMMU backend foundation validates Intel VT-d version/CAP/ECAP snapshots and
 AMD-Vi register-window/version snapshots, and can prepare bounded Intel root,
 context, and per-device four-level translation tables from caller-owned frames.
-These routines perform no MMIO access, do not prove that supplied physical
-addresses match pinned frames, do not publish a root pointer, and do not issue
-or verify invalidations. They are table-construction tests, not hardware proof.
-Fault reports can permanently block further software mappings for an exact PCI
-function, but hardware fault records are not parsed and this policy does not
-quiesce or reset the device. Production DMA, bus mastering, and driver binding
-therefore remain disabled.
+It also provides an exclusive, bounded volatile MMIO window over a mapping
+installed by a caller. The wrapper validates page alignment, mapping length,
+register alignment, and every access boundary; its unsafe constructor requires
+a live supervisor-only, non-executable UC mapping with no cacheable or writable
+aliases. No production path constructs this window or installs an IOMMU MMIO
+mapping. Host tests use aligned RAM as a register mock and are simulated access
+tests, not QEMU or physical-device evidence. None of these routines proves that
+supplied table addresses match pinned frames, publishes a root pointer, or
+issues or verifies invalidations. Fault reports can permanently block further
+software mappings for an exact PCI function, but hardware fault records are not
+parsed and this policy does not quiesce or reset the device. Production DMA,
+bus mastering, and driver binding therefore remain disabled.
 
 ## Adversarial acceptance
 

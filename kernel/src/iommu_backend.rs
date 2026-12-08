@@ -1,7 +1,9 @@
-//! Read-only IOMMU capability validation and fail-closed translation-table
-//! preparation. No register is read or written and no table is published.
+//! Fail-closed IOMMU capability validation, bounded MMIO access, and
+//! translation-table preparation. No production path maps or accesses IOMMU
+//! registers, and no table is published.
 
 use core::sync::atomic::{Ordering, fence};
+use core::{marker::PhantomData, ptr::NonNull};
 
 const PAGE_SIZE: u64 = 4096;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -10,6 +12,7 @@ const ENTRY_READ: u64 = 1;
 const ENTRY_WRITE: u64 = 2;
 const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
 const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
+const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
 
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
@@ -48,6 +51,124 @@ pub enum IommuError {
     ForeignTable,
     CorruptTable,
     DeviceMismatch,
+    InvalidMmioMapping,
+    RegisterOutOfRange,
+    MisalignedRegisterAccess,
+}
+
+/// A bounded exclusive view of an already-installed UC device mapping.
+///
+/// This object does not create page tables. The mapping must remain valid for
+/// `'a`, be supervisor-only, non-executable and uncached, cover exactly the
+/// reported physical register aperture without extending into unrelated
+/// resources, and have no cacheable or writable aliases. The caller must also
+/// ensure no other CPU or device-facing code
+/// accesses the mapping concurrently.
+pub struct IommuMmioWindow<'a> {
+    virtual_base: NonNull<u8>,
+    physical_base: u64,
+    mapped_bytes: usize,
+    _exclusive_mapping: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> IommuMmioWindow<'a> {
+    /// Wrap an MMIO aperture which has already been safely mapped.
+    ///
+    /// # Safety
+    /// `virtual_base..virtual_base + mapped_bytes` must be a live, exclusively
+    /// owned mapping of device MMIO at `physical_base`, with the attributes
+    /// documented on [`IommuMmioWindow`]. It must remain mapped and exclusive
+    /// for the returned lifetime.
+    pub unsafe fn from_mapped(
+        virtual_base: NonNull<u8>,
+        physical_base: u64,
+        mapped_bytes: usize,
+    ) -> Result<Self, IommuError> {
+        let virtual_address = virtual_base.as_ptr() as usize;
+        if physical_base == 0
+            || physical_base & (PAGE_SIZE - 1) != 0
+            || virtual_address & (MMIO_PAGE_SIZE - 1) != 0
+            || mapped_bytes < MMIO_PAGE_SIZE
+            || mapped_bytes & (MMIO_PAGE_SIZE - 1) != 0
+            || u64::try_from(mapped_bytes)
+                .ok()
+                .and_then(|bytes| bytes.checked_sub(1))
+                .and_then(|span| physical_base.checked_add(span))
+                .is_none()
+        {
+            return Err(IommuError::InvalidMmioMapping);
+        }
+        Ok(Self {
+            virtual_base,
+            physical_base,
+            mapped_bytes,
+            _exclusive_mapping: PhantomData,
+        })
+    }
+
+    pub const fn physical_base(&self) -> u64 {
+        self.physical_base
+    }
+
+    pub const fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    fn register_ptr<T>(&mut self, offset: u64) -> Result<*mut T, IommuError> {
+        let width = core::mem::size_of::<T>();
+        let offset = usize::try_from(offset).map_err(|_| IommuError::RegisterOutOfRange)?;
+        let end = offset
+            .checked_add(width)
+            .ok_or(IommuError::RegisterOutOfRange)?;
+        if end > self.mapped_bytes {
+            return Err(IommuError::RegisterOutOfRange);
+        }
+        let address = (self.virtual_base.as_ptr() as usize)
+            .checked_add(offset)
+            .ok_or(IommuError::RegisterOutOfRange)?;
+        if address & (core::mem::align_of::<T>() - 1) != 0 {
+            return Err(IommuError::MisalignedRegisterAccess);
+        }
+        // SAFETY: the constructor guarantees a live mapping of mapped_bytes,
+        // and the checked range proves this register is entirely within it.
+        Ok(unsafe { self.virtual_base.as_ptr().add(offset).cast::<T>() })
+    }
+
+    pub fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        let register = self.register_ptr::<u32>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        let value = unsafe { register.read_volatile() };
+        fence(Ordering::SeqCst);
+        Ok(u32::from_le(value))
+    }
+
+    pub fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        let register = self.register_ptr::<u64>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        let value = unsafe { register.read_volatile() };
+        fence(Ordering::SeqCst);
+        Ok(u64::from_le(value))
+    }
+
+    pub fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        let register = self.register_ptr::<u32>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        unsafe { register.write_volatile(value.to_le()) };
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        let register = self.register_ptr::<u64>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        unsafe { register.write_volatile(value.to_le()) };
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 fn validate_register_window(base: u64, width: u8, window: u64) -> Result<(), IommuError> {
@@ -541,12 +662,74 @@ pub enum DmaAccess {
 mod tests {
     use super::*;
 
+    #[repr(C, align(4096))]
+    struct MockMmio([u8; 8192]);
+
     const DEVICE: PciFunction = PciFunction {
         segment: 2,
         bus: 0x40,
         device: 3,
         function: 1,
     };
+
+    fn mock_window(backing: &mut MockMmio) -> IommuMmioWindow<'_> {
+        // SAFETY: test backing is page-aligned, remains live for the window
+        // lifetime, and models an exclusive uncached mapping.
+        unsafe {
+            IommuMmioWindow::from_mapped(
+                NonNull::new(backing.0.as_mut_ptr()).unwrap(),
+                0xfed9_0000,
+                backing.0.len(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn mmio_window_performs_volatile_accesses_only_within_the_mapping() {
+        let mut backing = MockMmio([0; 8192]);
+        let mut window = mock_window(&mut backing);
+        window.write32(VTD_REG_GCMD, 0x1234_5678).unwrap();
+        window
+            .write64(VTD_REG_RTADDR, 0x1234_5678_9abc_def0)
+            .unwrap();
+        assert_eq!(window.read32(VTD_REG_GCMD), Ok(0x1234_5678));
+        assert_eq!(window.read64(VTD_REG_RTADDR), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(window.read32(8192 - 4), Ok(0));
+        assert_eq!(window.read32(8192 - 3), Err(IommuError::RegisterOutOfRange),);
+        assert_eq!(window.read32(u64::MAX), Err(IommuError::RegisterOutOfRange),);
+        assert_eq!(window.read32(2), Err(IommuError::MisalignedRegisterAccess),);
+        assert_eq!(
+            window.write64(8192 - 4, 0),
+            Err(IommuError::RegisterOutOfRange),
+        );
+    }
+
+    #[test]
+    fn mmio_window_rejects_unaligned_and_overflowing_mappings() {
+        let mut backing = MockMmio([0; 8192]);
+        let base = NonNull::new(backing.0.as_mut_ptr()).unwrap();
+
+        // SAFETY: each call is rejected before retaining the otherwise-valid
+        // test mapping; it performs no access to the mock registers.
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xfed9_0001, 4096) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xfed9_0000, 4095) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xffff_ffff_ffff_f000, 8192) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        let misaligned = NonNull::new(unsafe { base.as_ptr().add(1) }).unwrap();
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(misaligned, 0xfed9_0000, 4096) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+    }
 
     fn valid_cap() -> (u32, u64, u64) {
         let version = 0x10;
