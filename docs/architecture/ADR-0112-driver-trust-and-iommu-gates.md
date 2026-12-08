@@ -59,6 +59,10 @@ immediately and retains the mapping slot until revocation completion is
 recorded. This does not allocate translation tables, issue Intel VT-d or
 AMD-Vi commands, pin or validate physical frames, or verify a hardware flush.
 It is not isolation evidence and must not be used to enable bus mastering.
+DMAR discovery now exposes bounded remapping-unit bases, segments, and validated
+PCI scope paths; IVRS discovery exposes bounded hardware-block header fields.
+These are firmware descriptions only: PCI topology resolution, capability
+register validation, translation setup, and hardware invalidation remain absent.
 
 ## Adversarial acceptance
 

@@ -138,6 +138,150 @@ pub struct DmarSummary {
     pub device_scopes: usize,
 }
 
+pub const MAX_DMAR_PATH_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarPathEntry {
+    pub device: u8,
+    pub function: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarDeviceScope {
+    pub scope_type: u8,
+    pub enumeration_id: u8,
+    pub start_bus: u8,
+    pub path: [DmarPathEntry; MAX_DMAR_PATH_DEPTH],
+    pub path_length: usize,
+}
+
+pub struct DmarScopeIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl Iterator for DmarScopeIter<'_> {
+    type Item = Result<DmarDeviceScope, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor == self.bytes.len() {
+            return None;
+        }
+        let remaining = self.bytes.len() - self.cursor;
+        if remaining < 8 {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let scope = &self.bytes[self.cursor..];
+        let length = usize::from(scope[1]);
+        if !(8..=remaining).contains(&length)
+            || (length - 6) % 2 != 0
+            || !(1..=5).contains(&scope[0])
+            || scope[2..4] != [0, 0]
+        {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let path_length = (length - 6) / 2;
+        if path_length > MAX_DMAR_PATH_DEPTH {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let mut path = [DmarPathEntry {
+            device: 0,
+            function: 0,
+        }; MAX_DMAR_PATH_DEPTH];
+        for (index, entry) in scope[6..length].chunks_exact(2).enumerate() {
+            let device = entry[0];
+            let function = entry[1];
+            if device >= 32 || function >= 8 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            path[index] = DmarPathEntry { device, function };
+        }
+        self.cursor += length;
+        Some(Ok(DmarDeviceScope {
+            scope_type: scope[0],
+            enumeration_id: scope[4],
+            start_bus: scope[5],
+            path,
+            path_length,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DmarUnit<'a> {
+    pub segment: u16,
+    pub register_base: u64,
+    pub include_all_pci_devices: bool,
+    scope_bytes: &'a [u8],
+}
+
+impl DmarUnit<'_> {
+    pub fn scopes(&self) -> DmarScopeIter<'_> {
+        DmarScopeIter {
+            bytes: self.scope_bytes,
+            cursor: 0,
+        }
+    }
+}
+
+pub struct DmarUnitIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Iterator for DmarUnitIter<'a> {
+    type Item = Result<DmarUnit<'a>, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor < self.bytes.len() {
+            let remaining = self.bytes.len() - self.cursor;
+            if remaining < 4 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            let structure = &self.bytes[self.cursor..];
+            let kind = u16::from_le_bytes([structure[0], structure[1]]);
+            let length = usize::from(u16::from_le_bytes([structure[2], structure[3]]));
+            if length < 4 || length > remaining {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            self.cursor += length;
+            if kind != 0 {
+                continue;
+            }
+            if length < 16 || structure[4] & !1 != 0 || structure[5] != 0 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            let scope_bytes = &structure[16..length];
+            if count_dmar_scopes(scope_bytes, 0).is_err() {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            return Some(Ok(DmarUnit {
+                segment: u16::from_le_bytes([structure[6], structure[7]]),
+                register_base: u64::from_le_bytes(structure[8..16].try_into().unwrap()),
+                include_all_pci_devices: structure[4] & 1 != 0,
+                scope_bytes,
+            }));
+        }
+        None
+    }
+}
+
+pub fn dmar_units<'a>(table: &Sdt<'a>) -> Result<DmarUnitIter<'a>, TableError> {
+    parse_dmar(table)?;
+    Ok(DmarUnitIter {
+        bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..],
+        cursor: 0,
+    })
+}
+
 fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableError> {
     let mut count = 0;
     while cursor < bytes.len() {
@@ -258,6 +402,72 @@ pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
     Ok(summary)
 }
 
+/// Fixed IVHD header fields needed to identify an AMD IOMMU register block.
+/// Device-table entries remain opaque until their format is fully decoded.
+#[derive(Clone, Copy)]
+pub struct IvrsHardwareBlock {
+    pub kind: u8,
+    pub flags: u8,
+    pub device_id: u16,
+    pub capability_offset: u16,
+    pub register_base: u64,
+    pub segment: u16,
+}
+
+pub struct IvrsHardwareIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Iterator for IvrsHardwareIter<'a> {
+    type Item = Result<IvrsHardwareBlock, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor < self.bytes.len() {
+            let remaining = self.bytes.len() - self.cursor;
+            if remaining < 4 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            let structure = &self.bytes[self.cursor..];
+            let kind = structure[0];
+            let length = usize::from(u16::from_le_bytes([structure[2], structure[3]]));
+            if length < 4 || length > remaining {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            self.cursor += length;
+            if !matches!(kind, 0x10 | 0x11 | 0x40) {
+                continue;
+            }
+            if length < 24 {
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            let register_base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
+            if register_base == 0 || register_base & 0xfff != 0 {
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            return Some(Ok(IvrsHardwareBlock {
+                kind,
+                flags: structure[1],
+                device_id: u16::from_le_bytes([structure[4], structure[5]]),
+                capability_offset: u16::from_le_bytes([structure[6], structure[7]]),
+                register_base,
+                segment: u16::from_le_bytes([structure[16], structure[17]]),
+            }));
+        }
+        None
+    }
+}
+
+pub fn ivrs_hardware_blocks<'a>(table: &Sdt<'a>) -> Result<IvrsHardwareIter<'a>, TableError> {
+    parse_ivrs(table)?;
+    Ok(IvrsHardwareIter {
+        bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..],
+        cursor: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +558,64 @@ mod tests {
     }
 
     #[test]
+    fn dmar_unit_iterator_exposes_register_base_and_exact_pci_scope_path() {
+        let mut bytes = sdt(b"DMAR", 48 + 16 + 8);
+        bytes[36] = 39;
+        bytes[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&0x1234u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[64..72].copy_from_slice(&[1, 8, 0, 0, 7, 0x40, 3, 1]);
+        checksum(&mut bytes[..72]);
+        let table = parse_sdt(&bytes[..72]).unwrap();
+        let mut units = dmar_units(&table).unwrap();
+        let unit = units.next().unwrap().unwrap();
+        assert_eq!(unit.segment, 0x1234);
+        assert_eq!(unit.register_base, 0xfed9_0000);
+        assert!(!unit.include_all_pci_devices);
+        let scope = unit.scopes().next().unwrap().unwrap();
+        assert_eq!(scope.scope_type, 1);
+        assert_eq!(scope.enumeration_id, 7);
+        assert_eq!(scope.start_bus, 0x40);
+        assert_eq!(scope.path_length, 1);
+        assert_eq!(
+            scope.path[0],
+            DmarPathEntry {
+                device: 3,
+                function: 1
+            }
+        );
+        assert!(units.next().is_none());
+    }
+
+    #[test]
+    fn dmar_scope_iterator_rejects_invalid_device_paths_and_reserved_flags() {
+        let mut bad_path = sdt(b"DMAR", 48 + 16 + 8);
+        bad_path[36] = 39;
+        bad_path[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_path[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bad_path[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bad_path[64..72].copy_from_slice(&[1, 8, 0, 0, 0, 0, 32, 0]);
+        checksum(&mut bad_path[..72]);
+        let table = parse_sdt(&bad_path[..72]).unwrap();
+        let unit = dmar_units(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(unit.scopes().next(), Some(Err(TableError::InvalidDmar)));
+
+        let mut bad_flags = sdt(b"DMAR", 48 + 16);
+        bad_flags[36] = 39;
+        bad_flags[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_flags[50..52].copy_from_slice(&16u16.to_le_bytes());
+        bad_flags[52] = 0x80;
+        bad_flags[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        checksum(&mut bad_flags[..64]);
+        let table = parse_sdt(&bad_flags[..64]).unwrap();
+        assert!(matches!(
+            dmar_units(&table).unwrap().next(),
+            Some(Err(TableError::InvalidDmar)),
+        ));
+    }
+
+    #[test]
     fn dmar_rejects_bad_headers_ranges_and_structure_lengths() {
         let mut bad_width = sdt(b"DMAR", 48);
         bad_width[36] = 64;
@@ -393,14 +661,29 @@ mod tests {
     fn ivrs_counts_known_hardware_blocks_and_rejects_malformed_records() {
         let mut bytes = sdt(b"IVRS", 48 + 24);
         bytes[48] = 0x10;
+        bytes[49] = 0x5a;
         bytes[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bytes[52..54].copy_from_slice(&0x4321u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&0x80u16.to_le_bytes());
         bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[64..66].copy_from_slice(&0x1234u16.to_le_bytes());
         checksum(&mut bytes[..72]);
         let table = parse_sdt(&bytes[..72]).unwrap();
         assert_eq!(
             parse_ivrs(&table),
             Ok(IvrsSummary { structures: 1, hardware_blocks: 1 }),
         );
+        let block = ivrs_hardware_blocks(&table)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(block.kind, 0x10);
+        assert_eq!(block.flags, 0x5a);
+        assert_eq!(block.device_id, 0x4321);
+        assert_eq!(block.capability_offset, 0x80);
+        assert_eq!(block.register_base, 0xfed9_0000);
+        assert_eq!(block.segment, 0x1234);
 
         let mut truncated = sdt(b"IVRS", 68);
         truncated[48] = 0x10;

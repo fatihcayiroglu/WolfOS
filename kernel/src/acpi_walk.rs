@@ -9,12 +9,14 @@ use x86_64::VirtAddr;
 
 use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
-    parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length, RootTable, Sdt,
-    SDT_HEADER_LEN,
+    dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
+    RootTable, Sdt, SDT_HEADER_LEN,
 };
 use crate::serial;
 
 const MAX_ROOT_ENTRIES: usize = 256;
+const MAX_IOMMU_UNIT_REPORTS: usize = 16;
+const MAX_IOMMU_SCOPE_REPORTS_PER_UNIT: usize = 16;
 
 fn allowed_firmware_region(physical: u64, length: usize, memmap: &[&Entry]) -> bool {
     let Some(end) = physical.checked_add(length as u64) else { return false; };
@@ -154,6 +156,61 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                     summary.device_scopes, summary.host_address_width,
                     u8::from(summary.interrupt_remapping_supported)
                 ));
+                let units = match dmar_units(&table) {
+                    Ok(units) => units,
+                    Err(error) => {
+                        serial::write_fmt(format_args!("WOLFOS_ACPI_DMAR_ERROR {error:?}\n"));
+                        return false;
+                    }
+                };
+                for (unit_index, unit) in units.enumerate() {
+                    let unit = match unit {
+                        Ok(unit) => unit,
+                        Err(error) => {
+                            serial::write_fmt(format_args!("WOLFOS_ACPI_DMAR_ERROR {error:?}\n"));
+                            return false;
+                        }
+                    };
+                    let mut scopes = 0;
+                    for (scope_index, scope) in unit.scopes().enumerate() {
+                        let scope = match scope {
+                            Ok(scope) => scope,
+                            Err(error) => {
+                                serial::write_fmt(format_args!(
+                                    "WOLFOS_ACPI_DMAR_ERROR {error:?}\n"
+                                ));
+                                return false;
+                            }
+                        };
+                        scopes += 1;
+                        if unit_index < MAX_IOMMU_UNIT_REPORTS
+                            && scope_index < MAX_IOMMU_SCOPE_REPORTS_PER_UNIT
+                        {
+                            let first_hop = scope.path[0];
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_ACPI_DMAR_SCOPE unit={} index={} type={} enumeration_id={} start_bus={} path_length={} first_device={} first_function={}\n",
+                                unit_index,
+                                scope_index,
+                                scope.scope_type,
+                                scope.enumeration_id,
+                                scope.start_bus,
+                                scope.path_length,
+                                first_hop.device,
+                                first_hop.function
+                            ));
+                        }
+                    }
+                    if unit_index < MAX_IOMMU_UNIT_REPORTS {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_ACPI_DMAR_UNIT index={} segment={} base={:#x} include_all={} scopes={} iommu_enabled=0 dma=0\n",
+                            unit_index,
+                            unit.segment,
+                            unit.register_base,
+                            u8::from(unit.include_all_pci_devices),
+                            scopes
+                        ));
+                    }
+                }
             }
             b"IVRS" => {
                 if found_ivrs {
@@ -172,6 +229,34 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                     "WOLFOS_ACPI_IVRS_OK structures={} units={} iommu_enabled=0 dma=0\n",
                     summary.structures, summary.hardware_blocks
                 ));
+                let units = match ivrs_hardware_blocks(&table) {
+                    Ok(units) => units,
+                    Err(error) => {
+                        serial::write_fmt(format_args!("WOLFOS_ACPI_IVRS_ERROR {error:?}\n"));
+                        return false;
+                    }
+                };
+                for (unit_index, unit) in units.enumerate() {
+                    let unit = match unit {
+                        Ok(unit) => unit,
+                        Err(error) => {
+                            serial::write_fmt(format_args!("WOLFOS_ACPI_IVRS_ERROR {error:?}\n"));
+                            return false;
+                        }
+                    };
+                    if unit_index < MAX_IOMMU_UNIT_REPORTS {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_ACPI_IVRS_UNIT index={} kind={:#x} flags={:#x} segment={} device_id={:#x} capability_offset={:#x} base={:#x} iommu_enabled=0 dma=0\n",
+                            unit_index,
+                            unit.kind,
+                            unit.flags,
+                            unit.segment,
+                            unit.device_id,
+                            unit.capability_offset,
+                            unit.register_base
+                        ));
+                    }
+                }
             }
             _ => {}
         }

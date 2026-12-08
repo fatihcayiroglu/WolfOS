@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;
+#[cfg(test)]
+#[path = "acpi_tables.rs"]
+mod acpi_tables;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
