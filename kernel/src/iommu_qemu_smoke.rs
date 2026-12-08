@@ -663,14 +663,25 @@ pub fn verify(
                 let version = window.read32(VTD_REG_VERSION)?;
                 let cap = window.read64(VTD_REG_CAP)?;
                 let ecap = window.read64(VTD_REG_ECAP)?;
-                let capabilities = VtdCapabilities::from_snapshot(
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_REGS version={:#x} cap={:#x} ecap={:#x} acpi_width={}\n",
+                    version, cap, ecap, physical_address_width,
+                ));
+                let capabilities = match VtdCapabilities::from_snapshot(
                     register_base,
                     physical_address_width,
                     version,
                     cap,
                     ecap,
-                );
-                let capabilities = capabilities?;
+                ) {
+                    Ok(capabilities) => capabilities,
+                    Err(error) => {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_QEMU_IOMMU_CAPS_REJECT error={error:?}\n"
+                        ));
+                        return Err(error);
+                    }
+                };
                 if !program_root_and_invalidate(
                     hhdm,
                     physical_address_width,

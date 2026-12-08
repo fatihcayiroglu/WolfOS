@@ -605,7 +605,6 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     }
     #[cfg(feature = "qemu-iommu-smoke")]
-    #[cfg(feature = "qemu-iommu-smoke")]
     if pci_summary.qemu_edu_count != 1 || pci_summary.qemu_edu.is_none() {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_IOMMU_FAIL test_device_count={}\n",
