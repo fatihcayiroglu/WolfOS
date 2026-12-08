@@ -355,9 +355,9 @@ fn record(
                 ));
             }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-            if vendor == virtio_gpu_pci_caps::VIRTIO_VENDOR
-                && device == virtio_gpu_pci_caps::VIRTIO_GPU_DEVICE
-                && subclass == 0x00
+            if display_driver_policy::diagnostic_probe(
+                vendor, device, class, subclass,
+            ) == Some(display_driver_policy::DiagnosticProbe::VirtioGpuPciReadOnly)
                 && inspect_qemu_virtio_gpu(bus,slot,function,summary)
             {
                 summary.virtio_gpu_caps_verified += 1;

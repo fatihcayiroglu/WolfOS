@@ -35,6 +35,39 @@ pub struct DisplayIdentity {
     pub family: DisplayVendor,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticProbe {
+    /// QEMU-only PCI capability observation; never binds or initializes a driver.
+    VirtioGpuPciReadOnly,
+}
+
+impl DiagnosticProbe {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VirtioGpuPciReadOnly => "virtio-gpu-pci-readonly",
+        }
+    }
+
+    pub const fn permits_device_writes(self) -> bool {
+        false
+    }
+}
+
+/// Closed exact-ID match for the existing feature-gated QEMU PCI observer.
+/// A match is diagnostic eligibility, not trust or permission to bind a driver.
+pub const fn diagnostic_probe(
+    vendor_id: u16,
+    device_id: u16,
+    class: u8,
+    subclass: u8,
+) -> Option<DiagnosticProbe> {
+    if vendor_id == 0x1af4 && device_id == 0x1050 && class == 0x03 && subclass == 0x00 {
+        Some(DiagnosticProbe::VirtioGpuPciReadOnly)
+    } else {
+        None
+    }
+}
+
 impl DisplayIdentity {
     /// Read-only PCI display-class identity. Classification does not
     /// authorize loading firmware, mapping BARs or claiming support.
@@ -161,5 +194,27 @@ mod tests {
         assert_eq!(DisplayVendor::Qemu.label(), "qemu");
         assert_eq!(DisplayVendor::Virtio.label(), "virtio");
         assert_eq!(DisplayVendor::Other.label(), "other");
+    }
+
+    #[test]
+    fn exact_virtio_gpu_match_is_diagnostic_and_never_authorizes_writes() {
+        let probe = diagnostic_probe(0x1af4, 0x1050, 0x03, 0x00).unwrap();
+        assert_eq!(probe, DiagnosticProbe::VirtioGpuPciReadOnly);
+        assert_eq!(probe.label(), "virtio-gpu-pci-readonly");
+        assert!(!probe.permits_device_writes());
+    }
+
+    #[test]
+    fn diagnostic_match_fails_closed_for_nearby_or_non_display_devices() {
+        for (vendor, device, class, subclass) in [
+            (0x1af4, 0x1051, 0x03, 0x00),
+            (0x1af4, 0x1040, 0x03, 0x00),
+            (0x1af4, 0x1050, 0x02, 0x00),
+            (0x1af4, 0x1050, 0x03, 0x01),
+            (0x1234, 0x1050, 0x03, 0x00),
+            (0xffff, 0xffff, 0x03, 0x00),
+        ] {
+            assert_eq!(diagnostic_probe(vendor, device, class, subclass), None);
+        }
     }
 }
