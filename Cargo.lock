@@ -238,7 +238,7 @@ checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 
 [[package]]
 name = "wolfos-kernel"
-version = "0.1.0"
+version = "2.4.6"
 dependencies = [
  "ed25519-dalek",
  "limine",

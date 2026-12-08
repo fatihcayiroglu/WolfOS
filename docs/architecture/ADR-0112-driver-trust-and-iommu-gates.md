@@ -75,6 +75,13 @@ hardware head; it does not publish a tail, access registers, or prove completion
 IVRS inspection decodes bounded select/all/range and alias entries for an exact
 requester-ID membership check, rejects malformed or unsupported entries, and
 uses the distinct fixed-header lengths for IVHD types 10h, 11h, and 40h.
+The opt-in QEMU AMD-Vi flavor scopes the emulated EDU BDF through IVRS, maps
+the reported register aperture UC/NX, prepares an isolated EDU DTE and empty
+four-level root, submits a device-table invalidation and completion-wait
+descriptor, verifies the hardware command head and completion word, and restores
+the original disabled controls and table-base registers. It never enables PCI
+bus mastering or issues DMA; this feature is emulator-only and is not hardware
+or production authorization evidence.
 It also provides an exclusive, bounded volatile MMIO window over a mapping
 installed by a caller. The wrapper validates page alignment, mapping length,
 register alignment, and every access boundary; its unsafe constructor requires

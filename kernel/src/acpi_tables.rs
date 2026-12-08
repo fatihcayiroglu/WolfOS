@@ -484,7 +484,7 @@ impl IvrsHardwareBlock<'_> {
     /// this requester ID. Unknown, malformed, or unclosed ranges fail closed.
     pub fn contains_device(&self, device_id: u16) -> Result<bool, TableError> {
         let mut cursor = 0;
-        let mut range_start = None;
+        let mut range_start: Option<(u16, Option<u16>)> = None;
         let mut found = false;
         while cursor < self.device_entries.len() {
             let remaining = self.device_entries.len() - cursor;
@@ -502,9 +502,14 @@ impl IvrsHardwareBlock<'_> {
                 if range_start.is_some() {
                     return Err(TableError::InvalidIvrs);
                 }
-                range_start = Some(u16::from_le_bytes([entry[1], entry[2]]));
+                let alias_start = (kind == 0x43)
+                    .then(|| u16::from_le_bytes([entry[4], entry[5]]));
+                range_start = Some((
+                    u16::from_le_bytes([entry[1], entry[2]]),
+                    alias_start,
+                ));
             } else if kind == 0x04 {
-                let Some(start) = range_start.take() else {
+                let Some((start, alias_start)) = range_start.take() else {
                     return Err(TableError::InvalidIvrs);
                 };
                 let end = u16::from_le_bytes([entry[1], entry[2]]);
@@ -512,6 +517,12 @@ impl IvrsHardwareBlock<'_> {
                     return Err(TableError::InvalidIvrs);
                 }
                 found |= (start..=end).contains(&device_id);
+                if let Some(alias_start) = alias_start {
+                    let Some(alias_end) = alias_start.checked_add(end - start) else {
+                        return Err(TableError::InvalidIvrs);
+                    };
+                    found |= (alias_start..=alias_end).contains(&device_id);
+                }
             } else {
                 match kind {
                     0x01 => found = true,
@@ -839,17 +850,20 @@ mod tests {
 
     #[test]
     fn ivrs_hardware_block_matches_device_select_ranges_and_aliases() {
-        let mut bytes = sdt(b"IVRS", 48 + 24 + 4 + 8 + 4 + 4);
+        let mut bytes = sdt(b"IVRS", 48 + 24 + 4 + 8 + 4 + 4 + 8 + 4);
         bytes[48] = 0x10;
-        bytes[50..52].copy_from_slice(&44u16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&56u16.to_le_bytes());
         bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
         let entries = 72;
         bytes[entries..entries + 4].copy_from_slice(&[0x02, 0x34, 0x12, 0]);
         bytes[entries + 4..entries + 12].copy_from_slice(&[0x42, 0x78, 0x56, 0, 0xbc, 0x9a, 0, 0]);
         bytes[entries + 12..entries + 16].copy_from_slice(&[0x03, 0x00, 0x20, 0]);
         bytes[entries + 16..entries + 20].copy_from_slice(&[0x04, 0xff, 0x20, 0]);
-        checksum(&mut bytes[..92]);
-        let table = parse_sdt(&bytes[..92]).unwrap();
+        bytes[entries + 20..entries + 28]
+            .copy_from_slice(&[0x43, 0x00, 0x30, 0, 0x00, 0x40, 0, 0]);
+        bytes[entries + 28..entries + 32].copy_from_slice(&[0x04, 1, 0x30, 0]);
+        checksum(&mut bytes[..104]);
+        let table = parse_sdt(&bytes[..104]).unwrap();
         let unit = ivrs_hardware_blocks(&table)
             .unwrap()
             .next()
@@ -861,6 +875,9 @@ mod tests {
         assert_eq!(unit.contains_device(0x2000), Ok(true));
         assert_eq!(unit.contains_device(0x20ff), Ok(true));
         assert_eq!(unit.contains_device(0x2100), Ok(false));
+        assert_eq!(unit.contains_device(0x3001), Ok(true));
+        assert_eq!(unit.contains_device(0x4001), Ok(true));
+        assert_eq!(unit.contains_device(0x4002), Ok(false));
     }
 
     #[test]
@@ -868,6 +885,7 @@ mod tests {
         for entries in [
             &[0x03, 0x20, 0, 0][..],
             &[0x03, 0x20, 0, 0, 0x04, 0x10, 0, 0],
+            &[0x43, 0xfe, 0xff, 0, 0xff, 0xff, 0, 0, 0x04, 0xff, 0xff, 0],
             &[0x04, 0x20, 0, 0],
             &[0x02, 0, 0],
             &[0xff, 0, 0, 0],

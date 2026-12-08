@@ -66,7 +66,8 @@ fn discover_inner(
     info: RsdpInfo,
     hhdm: u64,
     memmap: &[&Entry],
-    #[cfg(feature = "qemu-iommu-smoke")] qemu_test_device: crate::pci::PciAddress,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    qemu_test_device: crate::pci::PciAddress,
 ) -> bool {
     let (root_phys, want_xsdt) = match info.xsdt_physical {
         Some(xsdt) if xsdt != 0 => (xsdt, true),
@@ -106,6 +107,8 @@ fn discover_inner(
     let mut found_ivrs = false;
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_iommu_probe_done = false;
+    #[cfg(feature = "qemu-amdvi-smoke")]
+    let mut qemu_amdvi_probe_done = false;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -316,6 +319,35 @@ fn discover_inner(
                             unit.register_base
                         ));
                     }
+                    #[cfg(feature = "qemu-amdvi-smoke")]
+                    if !qemu_amdvi_probe_done {
+                        let device_id = (u16::from(qemu_test_device.bus) << 8)
+                            | (u16::from(qemu_test_device.device) << 3)
+                            | u16::from(qemu_test_device.function);
+                        let contains_device = match unit.contains_device(device_id) {
+                            Ok(contains_device) => contains_device,
+                            Err(error) => {
+                                serial::write_fmt(format_args!(
+                                    "WOLFOS_QEMU_AMDVI_FAIL invalid_ivrs_scope={error:?}\n"
+                                ));
+                                return false;
+                            }
+                        };
+                        if unit.segment != 0 || !contains_device {
+                            continue;
+                        }
+                        if !crate::amdvi_qemu_smoke::verify(
+                            hhdm,
+                            memmap,
+                            unit.register_base,
+                            unit.segment,
+                            unit.device_id,
+                            qemu_test_device,
+                        ) {
+                            return false;
+                        }
+                        qemu_amdvi_probe_done = true;
+                    }
                 }
             }
             _ => {}
@@ -329,19 +361,34 @@ fn discover_inner(
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_dmar_table");
         return false;
     }
+    #[cfg(feature = "qemu-amdvi-smoke")]
+    if !found_ivrs || !qemu_amdvi_probe_done {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_scoped_usable_ivrs_unit");
+        return false;
+    }
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
     }
     found_madt
 }
 
-#[cfg(not(feature = "qemu-iommu-smoke"))]
+#[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]
 pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     discover_inner(info, hhdm, memmap)
 }
 
 #[cfg(feature = "qemu-iommu-smoke")]
 pub fn discover_qemu_iommu(
+    info: RsdpInfo,
+    hhdm: u64,
+    memmap: &[&Entry],
+    qemu_test_device: crate::pci::PciAddress,
+) -> bool {
+    discover_inner(info, hhdm, memmap, qemu_test_device)
+}
+
+#[cfg(feature = "qemu-amdvi-smoke")]
+pub fn discover_qemu_amdvi(
     info: RsdpInfo,
     hhdm: u64,
     memmap: &[&Entry],
