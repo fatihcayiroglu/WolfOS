@@ -8,10 +8,11 @@ is authorized or bound.
 - Select drivers only by an exact PCI identity tuple: vendor/device,
   subsystem vendor/device, revision, class, subclass and programming
   interface. The production trusted-driver registry is empty.
-- Represent manifest and complete-image SHA-256 pin comparisons explicitly.
-  Digest evidence must be computed over canonical manifest and image bytes by
-  an audited verifier. No verifier, package loader or signature verifier is
-  wired into the boot path; digest equality alone is not a signature check.
+- Compute manifest and complete-image SHA-256 directly from package bytes with
+  the RustCrypto `sha2` implementation. The fixed-width canonical manifest
+  encoding excludes its own digest and includes the expected image digest.
+  Package verification is not wired into the boot path; digest equality alone
+  is not a signature check.
 - Deny native driver binding unless exact registry selection, manifest and
   image integrity, signature verification, exclusive resources and all DMA
   isolation gates are evidenced. The boot path still reports native binding
@@ -41,12 +42,13 @@ isolation evidence.
 
 ## Adversarial acceptance
 
-Host tests cover near-match PCI identities, changed manifest/image digests,
-each independently missing authorization and IOMMU gate, overlapping and
-overflowing resources, duplicate claims, stale leases, invalid interrupt
-vectors, unauthorized initialization, duplicate init steps and reverse-order
-rollback. ACPI tests cover bounded DMAR/IVRS records, invalid remapping bases,
-bad address width and truncated records.
+Host tests cover standard SHA-256 vectors, forged package bytes, near-match
+PCI identities, changed manifest/image digests, each independently missing
+authorization and IOMMU gate, overlapping and overflowing resources,
+duplicate claims, stale leases, invalid interrupt vectors, unauthorized
+initialization, duplicate init steps and reverse-order rollback. ACPI tests
+cover bounded DMAR/IVRS records, invalid remapping bases, bad address width
+and truncated records.
 
 Before any driver can bind, add an audited signature/digest verifier, populate
 the registry from reviewed signed manifests, implement platform-specific

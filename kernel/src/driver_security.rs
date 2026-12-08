@@ -2,12 +2,15 @@
 //!
 //! This module is policy-only: it does not load images, verify signatures,
 //! program an IOMMU, enable PCI bus mastering, or initialize native drivers.
-//! Digest evidence must come from an audited SHA-256 implementation. No
-//! provider is currently wired into the boot path, so native binding stays
-//! disabled regardless of device discovery.
+//! Package integrity uses SHA-256 over supplied bytes; this does not establish
+//! authenticity. No verifier is wired into the boot path, so native binding
+//! stays disabled regardless of device discovery.
+
+use sha2::{Digest, Sha256};
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
+const CANONICAL_MANIFEST_BYTES: usize = 50;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciIdentity {
@@ -28,6 +31,35 @@ pub struct DriverManifest {
     pub hardware: PciIdentity,
     pub image_sha256: [u8; SHA256_BYTES],
     pub manifest_sha256: [u8; SHA256_BYTES],
+}
+
+impl DriverManifest {
+    pub fn canonical_bytes(&self) -> [u8; CANONICAL_MANIFEST_BYTES] {
+        let mut bytes = [0; CANONICAL_MANIFEST_BYTES];
+        let mut offset = 0;
+        bytes[offset..offset + 4].copy_from_slice(&self.driver_id.to_le_bytes());
+        offset += 4;
+        bytes[offset..offset + 2].copy_from_slice(&self.abi_version.to_le_bytes());
+        offset += 2;
+        for field in [
+            self.hardware.vendor_id,
+            self.hardware.device_id,
+            self.hardware.subsystem_vendor_id,
+            self.hardware.subsystem_device_id,
+        ] {
+            bytes[offset..offset + 2].copy_from_slice(&field.to_le_bytes());
+            offset += 2;
+        }
+        bytes[offset..offset + 4].copy_from_slice(&[
+            self.hardware.revision,
+            self.hardware.class,
+            self.hardware.subclass,
+            self.hardware.programming_interface,
+        ]);
+        offset += 4;
+        bytes[offset..].copy_from_slice(&self.image_sha256);
+        bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,18 +102,18 @@ pub fn trusted_registry() -> &'static [TrustedDriver] {
     &TRUSTED_DRIVERS
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntegrityEvidence {
-    /// SHA-256 values computed over canonical manifest bytes and the complete
-    /// driver image by a trusted verifier.
-    manifest_sha256: [u8; SHA256_BYTES],
-    image_sha256: [u8; SHA256_BYTES],
+fn sha256(bytes: &[u8]) -> [u8; SHA256_BYTES] {
+    Sha256::digest(bytes).into()
 }
 
-pub fn verify_manifest_integrity(
+/// Verify parsed manifest fields and the complete package byte streams.
+/// The manifest hash is over the fixed-width canonical encoding, which omits
+/// its own hash field but includes the pinned image digest.
+pub fn verify_package_integrity(
     trusted: &TrustedDriver,
     presented: &DriverManifest,
-    evidence: IntegrityEvidence,
+    manifest_bytes: &[u8],
+    image_bytes: &[u8],
 ) -> Result<(), DriverError> {
     if trusted.manifest.driver_id == 0
         || trusted.manifest.abi_version == 0
@@ -95,12 +127,16 @@ pub fn verify_manifest_integrity(
     if presented != &trusted.manifest {
         return Err(DriverError::InvalidManifest);
     }
+    let canonical_manifest = trusted.manifest.canonical_bytes();
+    if manifest_bytes != canonical_manifest {
+        return Err(DriverError::InvalidManifest);
+    }
     if trusted.pinned_manifest_sha256 != trusted.manifest.manifest_sha256
-        || evidence.manifest_sha256 != trusted.pinned_manifest_sha256
+        || sha256(manifest_bytes) != trusted.pinned_manifest_sha256
     {
         return Err(DriverError::ManifestIntegrityMismatch);
     }
-    if evidence.image_sha256 != trusted.manifest.image_sha256 {
+    if sha256(image_bytes) != trusted.manifest.image_sha256 {
         return Err(DriverError::ImageIntegrityMismatch);
     }
     Ok(())
@@ -382,18 +418,21 @@ mod tests {
         programming_interface: 0,
     };
 
-    const MANIFEST_HASH: [u8; SHA256_BYTES] = [0x5a; SHA256_BYTES];
-    const IMAGE_HASH: [u8; SHA256_BYTES] = [0xa5; SHA256_BYTES];
+    const IMAGE_BYTES: &[u8] = b"trusted test driver bytes";
 
     fn trusted_driver() -> TrustedDriver {
-        let manifest = DriverManifest {
+        let mut manifest = DriverManifest {
             driver_id: 7,
             abi_version: 1,
             hardware: DEVICE,
-            image_sha256: IMAGE_HASH,
-            manifest_sha256: MANIFEST_HASH,
+            image_sha256: sha256(IMAGE_BYTES),
+            manifest_sha256: [0; SHA256_BYTES],
         };
-        TrustedDriver { manifest, pinned_manifest_sha256: MANIFEST_HASH }
+        manifest.manifest_sha256 = sha256(&manifest.canonical_bytes());
+        TrustedDriver {
+            manifest,
+            pinned_manifest_sha256: manifest.manifest_sha256,
+        }
     }
 
     fn complete_dma_evidence() -> DmaIsolationEvidence {
@@ -430,35 +469,92 @@ mod tests {
     }
 
     #[test]
-    fn manifest_and_image_integrity_are_both_pinned() {
-        let trusted = trusted_driver();
-        let correct = IntegrityEvidence {
-            manifest_sha256: MANIFEST_HASH,
-            image_sha256: IMAGE_HASH,
-        };
-        assert_eq!(verify_manifest_integrity(&trusted, &trusted.manifest, correct), Ok(()));
-
+    fn sha256_matches_standard_vectors() {
         assert_eq!(
-            verify_manifest_integrity(
+            sha256(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+                0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+                0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+                0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+            ],
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+                0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+                0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+                0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+            ],
+        );
+        assert_eq!(
+            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            [
+                0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
+                0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+                0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
+                0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+            ],
+        );
+    }
+
+    #[test]
+    fn manifest_and_image_integrity_are_computed_from_bytes() {
+        let trusted = trusted_driver();
+        let manifest_bytes = trusted.manifest.canonical_bytes();
+        assert_eq!(
+            verify_package_integrity(
                 &trusted,
                 &trusted.manifest,
-                IntegrityEvidence { image_sha256: [0; 32], ..correct },
+                &manifest_bytes,
+                IMAGE_BYTES,
+            ),
+            Ok(()),
+        );
+
+        assert_eq!(
+            verify_package_integrity(
+                &trusted,
+                &trusted.manifest,
+                &manifest_bytes,
+                b"forged driver bytes",
             ),
             Err(DriverError::ImageIntegrityMismatch),
         );
         assert_eq!(
-            verify_manifest_integrity(
+            verify_package_integrity(
                 &trusted,
                 &trusted.manifest,
-                IntegrityEvidence { manifest_sha256: [0; 32], ..correct },
+                b"forged manifest bytes",
+                IMAGE_BYTES,
+            ),
+            Err(DriverError::InvalidManifest),
+        );
+        let forged_manifest = DriverManifest {
+            manifest_sha256: [0x5a; SHA256_BYTES],
+            ..trusted.manifest
+        };
+        let forged_trust = TrustedDriver {
+            manifest: forged_manifest,
+            pinned_manifest_sha256: forged_manifest.manifest_sha256,
+        };
+        let forged_manifest_bytes = forged_manifest.canonical_bytes();
+        assert_eq!(
+            verify_package_integrity(
+                &forged_trust,
+                &forged_manifest,
+                &forged_manifest_bytes,
+                IMAGE_BYTES,
             ),
             Err(DriverError::ManifestIntegrityMismatch),
         );
         assert_eq!(
-            verify_manifest_integrity(
+            verify_package_integrity(
                 &trusted,
                 &DriverManifest { driver_id: 8, ..trusted.manifest },
-                correct,
+                &manifest_bytes,
+                IMAGE_BYTES,
             ),
             Err(DriverError::InvalidManifest),
         );

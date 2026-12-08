@@ -844,8 +844,7 @@ test:
 	$(OUT)/virtio_gpu_display_info_contract_tests
 	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
 	$(OUT)/display_driver_policy_tests
-	rustc --edition=2024 --test kernel/src/driver_security.rs -o $(OUT)/driver_security_tests
-	$(OUT)/driver_security_tests
+	cargo test --test driver_security
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
