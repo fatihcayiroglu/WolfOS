@@ -46,6 +46,8 @@ jobs:
         run: make test
       - name: Build and smoke test in QEMU
         run: make smoke
+      - name: QEMU Intel VT-d ACPI discovery and real capability MMIO reads, DMA disabled
+        run: make qemu-iommu-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO

@@ -97,6 +97,8 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     let mut found_madt = false;
     let mut found_dmar = false;
     let mut found_ivrs = false;
+    #[cfg(feature = "qemu-iommu-smoke")]
+    let mut qemu_iommu_probe_done = false;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -150,6 +152,11 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                         return false;
                     }
                 };
+                #[cfg(feature = "qemu-iommu-smoke")]
+                if summary.remapping_units != 1 {
+                    serial::write_line("WOLFOS_QEMU_IOMMU_FAIL expected_single_dmar_unit");
+                    return false;
+                }
                 serial::write_fmt(format_args!(
                     "WOLFOS_ACPI_DMAR_OK units={} reserved={} scopes={} width={} interrupt_remapping={} iommu_enabled=0 dma=0\n",
                     summary.remapping_units, summary.reserved_regions,
@@ -200,6 +207,20 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                             ));
                         }
                     }
+                    #[cfg(feature = "qemu-iommu-smoke")]
+                    if unit_index == 0 {
+                        if !crate::iommu_qemu_smoke::verify(
+                            hhdm,
+                            memmap,
+                            unit.register_base,
+                            summary.host_address_width.saturating_add(1),
+                            unit.segment,
+                            unit.include_all_pci_devices,
+                        ) {
+                            return false;
+                        }
+                        qemu_iommu_probe_done = true;
+                    }
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_DMAR_UNIT index={} segment={} base={:#x} include_all={} scopes={} iommu_enabled=0 dma=0\n",
@@ -210,6 +231,11 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
                             scopes
                         ));
                     }
+                }
+                #[cfg(feature = "qemu-iommu-smoke")]
+                if !qemu_iommu_probe_done {
+                    serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_usable_dmar_unit");
+                    return false;
                 }
             }
             b"IVRS" => {
@@ -263,6 +289,11 @@ pub fn discover(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> bool {
     }
     if !found_dmar && !found_ivrs {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
+    }
+    #[cfg(feature = "qemu-iommu-smoke")]
+    if !found_dmar {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_dmar_table");
+        return false;
     }
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
