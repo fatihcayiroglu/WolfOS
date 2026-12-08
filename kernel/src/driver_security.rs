@@ -10,6 +10,10 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+#[path = "dma_protection.rs"]
+mod dma_protection;
+
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
 pub const CANONICAL_MANIFEST_BYTES: usize = 62;

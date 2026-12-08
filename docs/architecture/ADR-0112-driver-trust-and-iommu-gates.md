@@ -53,6 +53,13 @@ enabled here.
 ACPI parsing and policy tests are host/pure-code evidence, not physical-device
 isolation evidence.
 
+The bounded DMA mapping policy keeps mappings inactive until a caller records
+publication invalidation completion. Unmapping revokes policy access
+immediately and retains the mapping slot until revocation completion is
+recorded. This does not allocate translation tables, issue Intel VT-d or
+AMD-Vi commands, pin or validate physical frames, or verify a hardware flush.
+It is not isolation evidence and must not be used to enable bus mastering.
+
 ## Adversarial acceptance
 
 Host tests cover standard SHA-256 and RFC 8032 Ed25519 vectors, unknown keys,

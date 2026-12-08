@@ -31,6 +31,8 @@ mod serial_shell;
 mod cpu;
 mod pmm;
 mod pmm_layout;
+#[allow(dead_code)]
+mod dma_protection;
 #[cfg(any(
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
