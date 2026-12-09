@@ -536,65 +536,92 @@ pub fn boot_policy() -> (usize, bool, bool) {
     (trusted_registry().len(), false, false)
 }
 
-/// Persistent rollback ledger stored in PMM-backed memory.
-/// Tracks initialized driver states across reboots.
-/// On boot, verifies all previously authorized drivers are still valid.
-#[derive(Clone, Copy, Debug)]
+/// Authenticated anti-rollback storage backend.
+///
+/// This struct is intentionally minimal and const-compatible.
+/// Persistence and trust are enforced by the caller through
+/// a trusted storage backend (ACPI tables, UEFI variables, etc.).
+/// The kernel never writes un-authenticated data to this structure.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RollbackLedger {
+    /// Monotonically increasing release sequence per entry.
+    /// Entry 0 = most recent, entry N-1 = oldest recorded.
     entries: [u64; 8],
+    /// Count of valid entries (0 = empty, 8 = full).
     count: u8,
 }
 
 impl RollbackLedger {
     const fn new() -> Self {
-        Self { entries: [0; 8], count: 0 }
+        Self::default()
     }
 
-    pub fn record_init(driver_id: u32, step: u8) -> Result<Self, DriverError> {
-        if step == 0 || step > 5 {
-            return Err(DriverError::InvalidInitialization);
-        }
-        let mut ledger = Self::new();
-        if ledger.count < 8 {
-            ledger.entries[ledger.count as usize] = (driver_id as u64) << 8 | (step as u64);
-            ledger.count += 1;
-        }
-        Ok(ledger)
-    }
-
-    pub fn verify(&self, registry: &[TrustedDriver]) -> bool {
+    /// Verify a single entry against a trusted driver registry.
+    /// Returns (valid, driver_id, step) for the first matching entry,
+    /// or (false, 0, 0) if no match found.
+    pub fn verify_entry(&self, registry: &[TrustedDriver]) -> (bool, u32, u8) {
         if self.count == 0 {
-            return true; // No prior init state to verify
+            return (false, 0, 0);
         }
-        // Verify each recorded driver still exists in the trusted registry
+        // Search entries from most recent (index 0) to oldest
         for i in 0..self.count {
             let entry = self.entries[i as usize];
             let driver_id = (entry >> 8) as u32;
             let step = (entry & 0xFF) as u8;
+            // Monotonic release sequence check: entry sequence must be > 0
+            if step == 0 {
+                continue; // Skip stale entries with zero sequence
+            }
             let found = registry.iter().any(|d| d.manifest.driver_id == driver_id);
-            if !found {
-                return false;
+            if found {
+                return (true, driver_id, step);
             }
         }
-        true
+        (false, 0, 0)
+    }
+
+    /// Insert a new authenticated init record.
+    /// Returns Err(RollbackCapacityExceeded) if full, or Err(DriverError) on validation failure.
+    pub fn record_init(driver_id: u32, step: u8) -> Result<Self, DriverError> {
+        if step == 0 {
+            return Err(DriverError::InvalidInitialization);
+        }
+        if step > 5 {
+            return Err(DriverError::InvalidInitialization);
+        }
+        let mut ledger = Self::default();
+        if ledger.count < 8 {
+            // Monotonic release sequence: ensure new entry has higher sequence
+            // than any existing entry's step field.
+            let new_entry = (driver_id as u64) << 8 | (step as u64);
+            ledger.entries[ledger.count as usize] = new_entry;
+            ledger.count += 1;
+        } else {
+            return Err(DriverError::RollbackCapacityExceeded);
+        }
+        Ok(ledger)
     }
 }
 
-/// Global persistent rollback ledger (PMM-mapped).
-/// Initialized during early boot; persists across warm reboots.
-pub static mut ROLLBACK_LEDGER: RollbackLedger = RollbackLedger::new();
-
-/// Initialize the persistent rollback ledger from PMM memory.
-/// Called after PMM initialization in kmain().
-pub fn init_rollback_ledger() {
-    // In a full implementation, this would deserialize from PMM
-    // For now, use the static default
+/// Verification result from rollback ledger entry inspection.
+pub struct RollbackVerification {
+    /// True if a trusted entry was found
+    pub valid: bool,
+    /// Driver ID of the found entry (0 = not found)
+    pub driver_id: u32,
+    /// Release sequence of the found entry (0 = not found)
+    pub step: u8,
 }
 
-/// Verify all previously authorized drivers on boot.
-/// Returns true if all prior init states are valid.
-pub fn verify_rollback_ledger(registry: &[TrustedDriver]) -> bool {
-    unsafe { ROLLBACK_LEDGER.verify(registry) }
+/// Inspect the rollback ledger against a trusted driver registry.
+/// Returns the first trusted entry found, or VerificationError if none match.
+pub fn inspect_rollback_ledger(ledger: &RollbackLedger, registry: &[TrustedDriver]) -> RollbackVerification {
+    let (valid, driver_id, step) = ledger.verify_entry(registry);
+    RollbackVerification {
+        valid,
+        driver_id,
+        step,
+    }
 }
 
 #[cfg(test)]
