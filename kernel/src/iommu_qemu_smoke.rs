@@ -19,8 +19,8 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
-    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, InvalidationRequest,
-    PciDevice,
+    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, InvalidationCompletion,
+    InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
     DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
@@ -250,13 +250,12 @@ fn complete_test_invalidation(
     domain: &mut DmaDomain<1>,
     request: InvalidationRequest,
     program_and_invalidate: impl FnOnce() -> Result<(), SetupError>,
-) -> Result<(), SetupError> {
+) -> Result<InvalidationCompletion, SetupError> {
     if let Err(error) = program_and_invalidate() {
         domain.record_invalidation_failed(request)?;
         return Err(error);
     }
-    domain.record_invalidation_complete(request)?;
-    Ok(())
+    Ok(domain.record_invalidation_complete(request)?)
 }
 
 fn transfer_test_payload(
@@ -318,7 +317,7 @@ fn verify_mapping_revocation(
     };
     let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48)?;
     let mut bus_master_may_be_enabled = false;
-    let result = (|| -> Result<(), SetupError> {
+    let result = (|| -> Result<RevokedDmaRange, SetupError> {
         let (lease, publish) = domain.map(
             TEST_MAPPING_IOVA,
             target.physical,
@@ -371,10 +370,12 @@ fn verify_mapping_revocation(
         }
 
         let revoke = domain.unmap(lease)?;
-        complete_test_invalidation(&mut domain, revoke, || {
+        let InvalidationCompletion::Revoked(released) = complete_test_invalidation(&mut domain, revoke, || {
             tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
             invalidate_test_domain(window)
-        })?;
+        })? else {
+            return Err(SetupError::Device);
+        };
         if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
             return Err(SetupError::Device);
         }
@@ -460,14 +461,17 @@ fn verify_mapping_revocation(
         {
             return Err(SetupError::Device);
         }
-        Ok(())
+        Ok(released)
     })();
 
     // Leave the target reserved if a failed transaction leaves uncertain
     // DMA or translation state.
     let restored = recover_edu_dma_controls(address, config, window, bus_master_may_be_enabled, true);
-    result?;
-    if !restored || pmm::free_frame(target.physical).is_err() {
+    let released_range = result?.into_physical_range();
+    if !restored
+        || released_range != (target.physical, PAGE_BYTES)
+        || pmm::free_frame(target.physical).is_err()
+    {
         return Err(SetupError::Device);
     }
     serial::write_line(

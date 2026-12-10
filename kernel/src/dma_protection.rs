@@ -143,6 +143,27 @@ pub struct DmaMappingLease {
     generation: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum InvalidationCompletion {
+    Published,
+    Revoked(RevokedDmaRange),
+}
+
+/// A record of completed revocation for the owned backing range. The owner
+/// must still verify device quiescence before releasing pinned memory.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct RevokedDmaRange {
+    physical_base: u64,
+    length: u64,
+}
+
+impl RevokedDmaRange {
+    pub fn into_physical_range(self) -> (u64, u64) {
+        (self.physical_base, self.length)
+    }
+}
+
 /// A bounded mapping ledger for one PCI function and one IOMMU domain.
 ///
 /// The caller must serialize access. Physical frames must already be owned
@@ -362,19 +383,28 @@ impl<const N: usize> DmaDomain<N> {
 
     /// Record a backend's completion report after checking all required
     /// architecture-specific flushes for this exact operation.
-    pub fn record_invalidation_complete(&mut self, request: InvalidationRequest) -> Result<(), DmaError> {
+    pub fn record_invalidation_complete(
+        &mut self,
+        request: InvalidationRequest,
+    ) -> Result<InvalidationCompletion, DmaError> {
         let mut mapping = self.pending_mapping(request)?;
-        self.mappings[request.slot] = match request.kind {
+        match request.kind {
             InvalidationKind::PublishMapping => {
                 if self.is_quarantined() {
                     return Err(DmaError::DeviceQuarantined);
                 }
                 mapping.state = MappingState::Active;
-                Some(mapping)
+                self.mappings[request.slot] = Some(mapping);
+                Ok(InvalidationCompletion::Published)
             }
-            InvalidationKind::RevokeMapping => None,
-        };
-        Ok(())
+            InvalidationKind::RevokeMapping => {
+                self.mappings[request.slot] = None;
+                Ok(InvalidationCompletion::Revoked(RevokedDmaRange {
+                    physical_base: mapping.physical_base,
+                    length: mapping.length,
+                }))
+            }
+        }
     }
 
     /// Keep the range reserved and deny domain access after uncertain
@@ -605,6 +635,32 @@ mod tests {
         assert_eq!(current.record_invalidation_failed(old), Err(DmaError::InvalidationOutOfOrder));
         current.record_invalidation_complete(own).unwrap();
         assert!(current.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
+    }
+
+    #[test]
+    fn only_current_revocation_releases_the_exact_owned_range() {
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain.map(0x4000, 0x80_000, 2 * PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(
+            domain.record_invalidation_complete(publish),
+            Ok(InvalidationCompletion::Published),
+        );
+        let initial = domain.unmap(lease).unwrap();
+        domain.record_invalidation_failed(initial).unwrap();
+        let retry = domain.unmap(lease).unwrap();
+        assert_eq!(
+            domain.record_invalidation_complete(initial),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        let InvalidationCompletion::Revoked(range) = domain.record_invalidation_complete(retry).unwrap()
+        else {
+            panic!("revocation did not return the released range");
+        };
+        assert_eq!(range.into_physical_range(), (0x80_000, 2 * PAGE_SIZE));
+        assert_eq!(
+            domain.record_invalidation_complete(retry),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
     }
 
     #[test]
