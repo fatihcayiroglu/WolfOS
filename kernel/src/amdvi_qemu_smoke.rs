@@ -186,36 +186,41 @@ fn program_test_device_and_invalidate(
     // SAFETY: this points to a unique PMM-owned frame; the command completion
     // descriptor is the only writer during this isolated BSP probe.
     let completion = completion_frame.virtual_address.as_ptr().cast::<u64>();
-    let setup_ok = window
-        .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table.register_value())
-        .and_then(|()| window.write64(AMDVI_REG_COMMAND_BUFFER_BASE, commands.register_value()))
-        .and_then(|()| {
-            window.write64(
-                AMDVI_REG_CONTROL,
-                original_control | AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE,
-            )
-        })
-        .is_ok();
-    if !setup_ok
-        || !matches!(
+    let device_table_base = device_table.register_value();
+    let command_buffer_base = commands.register_value();
+    let probe_control =
+        original_control | AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+    let bases_ok = window
+        .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
+        .is_ok()
+        && window
+            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, command_buffer_base)
+            .is_ok()
+        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(device_table_base)
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(command_buffer_base);
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_RING device_table={device_table_base:#x} command_base={command_buffer_base:#x} readback={}\n",
+        u8::from(bases_ok),
+    ));
+    let setup_ok = bases_ok
+        && window.write64(AMDVI_REG_CONTROL, probe_control).is_ok()
+        && matches!(
             window.read64(AMDVI_REG_STATUS),
             Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING != 0
-        )
-    {
-        let _ = window.write64(AMDVI_REG_CONTROL, original_control);
-        let _ = window.write64(AMDVI_REG_COMMAND_BUFFER_BASE, original_command_buffer);
-        let _ = window.write64(AMDVI_REG_DEVICE_TABLE_BASE, original_device_table);
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL command_buffer_enable");
-        return false;
-    }
+        );
 
-    let invalidation_tail = commands.invalidate_device_table_entry(device, 0);
-    let invalidation_ok = invalidation_tail.is_ok_and(|tail| {
-        window
-            .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
-            .is_ok()
-            && wait_command_head(window, u64::from(tail))
-    });
+    let invalidation_ok = setup_ok
+        && commands
+            .invalidate_device_table_entry(device, 0)
+            .is_ok_and(|tail| {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table tail={tail:#x}\n",
+                ));
+                window
+                    .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
+                    .is_ok()
+                    && wait_command_head(window, u64::from(tail))
+            });
     let completion_tail = if invalidation_ok {
         let head = window
             .read64(AMDVI_REG_COMMAND_BUFFER_HEAD)
@@ -230,6 +235,9 @@ fn program_test_device_and_invalidate(
         None
     };
     let completion_ok = completion_tail.is_some_and(|tail| {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_SUBMIT command=completion_wait tail={tail:#x}\n",
+        ));
         window
             .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
             .is_ok()
@@ -239,41 +247,35 @@ fn program_test_device_and_invalidate(
             && unsafe { completion.read_volatile() } == COMPLETION_MARKER
     });
 
-    let restore_ok = window.write64(AMDVI_REG_CONTROL, original_control).is_ok()
+    let stopped = window.write64(AMDVI_REG_CONTROL, original_control).is_ok()
+        && window.read64(AMDVI_REG_CONTROL) == Ok(original_control)
+        && matches!(
+            window.read64(AMDVI_REG_STATUS),
+            Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0
+        );
+    // The snapshot requires zero head and tail. Restore both after the ring is
+    // disabled, since resetting the base need not reset MMIO readback.
+    let restore_ok = stopped
         && window
             .write64(AMDVI_REG_COMMAND_BUFFER_BASE, original_command_buffer)
             .is_ok()
         && window
             .write64(AMDVI_REG_DEVICE_TABLE_BASE, original_device_table)
             .is_ok()
-        && matches!(
-            window.read64(AMDVI_REG_CONTROL),
-            Ok(control)
-                if control & (AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE)
-                    == original_control
-                        & (AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE)
-        )
-        && matches!(
-            window.read64(AMDVI_REG_COMMAND_BUFFER_BASE),
-            Ok(value) if value == original_command_buffer
-        )
-        && matches!(
-            window.read64(AMDVI_REG_DEVICE_TABLE_BASE),
-            Ok(value) if value == original_device_table
-        )
-        && matches!(
-            window.read64(AMDVI_REG_STATUS),
-            Ok(status)
-                if (status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING != 0)
-                    == (original_control & AMDVI_CONTROL_COMMAND_BUFFER_ENABLE != 0)
-        );
+        && window.write64(AMDVI_REG_COMMAND_BUFFER_HEAD, 0).is_ok()
+        && window.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, 0).is_ok()
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(original_command_buffer)
+        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(original_device_table)
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD) == Ok(0)
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0);
     if !restore_ok {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL control_restore");
         return false;
     }
     if !invalidation_ok || !completion_ok {
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL invalidation={} completion={}\n",
+            "WOLFOS_QEMU_AMDVI_FAIL command_buffer_enable={} invalidation={} completion={}\n",
+            u8::from(setup_ok),
             u8::from(invalidation_ok),
             u8::from(completion_ok),
         ));

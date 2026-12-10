@@ -313,7 +313,7 @@ qemu-iommu-smoke:
 
 qemu-amdvi-smoke:
 	$(MAKE) iso FLAVOR=qemu-amdvi
-	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso
+	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso --serial-log $(OUT)/wolfos-qemu-amdvi.serial.log
 
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
@@ -880,6 +880,7 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v

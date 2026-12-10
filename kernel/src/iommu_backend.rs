@@ -17,6 +17,7 @@ const AMDVI_DTE_BYTES: usize = 32;
 const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
 const AMDVI_COMMAND_BYTES: usize = 16;
 const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
+const AMDVI_COMMAND_BUFFER_LENGTH_SHIFT: u32 = 56;
 const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
 const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
 const AMDVI_DTE_VALID: u64 = 1;
@@ -521,7 +522,10 @@ impl<'a> AmdViCommandBuffer<'a> {
 
     /// Value for the command-buffer base register with a 4-KiB ring size.
     pub fn register_value(&self) -> u64 {
-        self.physical_address | u64::from((MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES).trailing_zeros())
+        // Bits 59:56 hold log2(number of 16-byte commands).
+        self.physical_address
+            | (u64::from(AMDVI_COMMANDS_PER_PAGE.trailing_zeros())
+                << AMDVI_COMMAND_BUFFER_LENGTH_SHIFT)
     }
 
     pub const fn tail(&self) -> u16 {
@@ -1183,7 +1187,9 @@ mod tests {
         let mut page = AmdViCommandPage::zeroed();
         let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 4080).unwrap();
         assert_eq!(commands.physical_address(), 0x70_000);
-        assert_eq!(commands.register_value(), 0x70_008);
+        assert_eq!(commands.register_value(), 0x0800_0000_0007_0000);
+        let length = 1_usize << ((commands.register_value() >> 56) & 0x0f);
+        assert_eq!(length * 16, 4096);
         assert_eq!(
             commands.invalidate_device_table_entry(DEVICE, 0),
             Err(IommuError::TableFull),

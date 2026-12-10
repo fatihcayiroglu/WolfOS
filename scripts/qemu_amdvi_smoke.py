@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Boot the isolated AMD-Vi IVRS/scope and read-only MMIO probe in QEMU."""
+"""Boot the isolated AMD-Vi IVRS and command-ring probe in QEMU."""
 
+import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,7 @@ from pathlib import Path
 SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 dma=0 bus_master=0"
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
+QEMU_AMD_IOMMU_PROPERTY = re.compile(r"^\s*(?:amd-iommu\.)?([a-z][a-z0-9-]*)\s*=")
 
 
 def get_qemu_amd_iommu_props() -> list[str]:
@@ -17,23 +20,13 @@ def get_qemu_amd_iommu_props() -> list[str]:
     try:
         result = subprocess.run(
             ["qemu-system-x86_64", "-device", "amd-iommu,help"],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, text=True, timeout=10, check=True,
         )
-        props = []
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if not line or "=" not in line:
-                continue
-            # Handle both formats:
-            # 1. Indented: "  intremap=on|off"
-            # 2. Prefixed: "amd-iommu.intremap=on|off"
-            prop_part = line.split("=")[0].strip()
-            # Remove device prefix if present (e.g., "amd-iommu.intremap" -> "intremap")
-            if "." in prop_part:
-                prop_part = prop_part.split(".")[-1]
-            props.append(prop_part)
-        return props
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return list(dict.fromkeys(
+            match[1] for line in result.stdout.splitlines()
+            if (match := QEMU_AMD_IOMMU_PROPERTY.match(line))
+        ))
+    except (FileNotFoundError, subprocess.SubprocessError):
         return []
 
 
@@ -67,10 +60,15 @@ def build_amd_iommu_device_args(props: list[str]) -> list[str]:
     return [f"amd-iommu,{','.join(args)}"]
 
 
-def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_amdvi_smoke.py ISO")
-        return 2
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("iso", type=Path)
+    parser.add_argument("--serial-log", type=Path)
+    args = parser.parse_args(argv)
+    if not args.iso.is_file():
+        parser.error(f"ISO is not a file: {args.iso}")
+    if args.serial_log and args.serial_log.exists() and args.iso.samefile(args.serial_log):
+        parser.error("serial log and ISO must be different files")
 
     qemu_version = get_qemu_version()
     print(f"QEMU version: {qemu_version}")
@@ -82,7 +80,8 @@ def main() -> int:
     print(f"Using AMD IOMMU args: {amd_iommu_args}")
 
     with tempfile.TemporaryDirectory(prefix="wolfos-amdvi-") as directory:
-        serial_log = Path(directory) / "serial.log"
+        serial_log = args.serial_log or Path(directory) / "serial.log"
+        serial_log.write_bytes(b"")
         command = [
             "qemu-system-x86_64", "-M", "q35", "-nodefaults",
             "-m", "512M", "-smp", "1",
@@ -91,7 +90,7 @@ def main() -> int:
         command.extend(["-device"] + amd_iommu_args)
         command.extend([
             "-device", "edu",
-            "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
+            "-cdrom", str(args.iso.resolve()), "-boot", "d",
             "-serial", f"file:{serial_log}", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ])
@@ -101,7 +100,10 @@ def main() -> int:
             )
         except (FileNotFoundError, subprocess.TimeoutExpired) as error:
             print(f"FAIL: QEMU AMD-Vi probe: {error}")
-            print(serial_log.read_text(errors="replace") if serial_log.exists() else "")
+            print(serial_log.read_text(errors="replace"))
+            if isinstance(error, subprocess.TimeoutExpired) and error.stderr:
+                # TimeoutExpired carries bytes even when the run uses text mode.
+                print(error.stderr.decode(errors="replace"), file=sys.stderr)
             return 1
 
         output = serial_log.read_text(errors="replace") if serial_log.exists() else ""
@@ -116,12 +118,12 @@ def main() -> int:
             or "WOLFOS_QEMU_AMDVI_FAIL" in output
             or result.returncode != ISA_DEBUG_EXIT_SUCCESS
         ):
-            print(f"FAIL: no complete AMD-Vi read-only probe; exit={result.returncode}")
-            print(result.stderr.decode(errors="replace"))
+            print(f"FAIL: no complete AMD-Vi command-ring probe; exit={result.returncode}")
+            print(result.stderr, file=sys.stderr, end="")
             return 1
 
-    print("PASS: QEMU IVRS EDU scope, AMD-Vi MMIO snapshot and exact UC/NX map rollback; "
-          "translation, command processing and PCI bus mastering remained disabled.")
+    print("PASS: QEMU IVRS EDU scope, AMD-Vi invalidation and completion, "
+          "and verified MMIO register and mapping restoration; PCI bus mastering stayed disabled.")
     return 0
 
 

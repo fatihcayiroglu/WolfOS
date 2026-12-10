@@ -79,9 +79,19 @@ The opt-in QEMU AMD-Vi flavor scopes the emulated EDU BDF through IVRS, maps
 the reported register aperture UC/NX, prepares an isolated EDU DTE and empty
 four-level root, submits a device-table invalidation and completion-wait
 descriptor, verifies the hardware command head and completion word, and restores
-the original disabled controls and table-base registers. It never enables PCI
+the original disabled control, table-base, head and tail registers. It never enables PCI
 bus mastering or issues DMA; this feature is emulator-only and is not hardware
 or production authorization evidence.
+
+The command-buffer base encodes `log2(number of 16-byte entries)` in bits
+59:56. The 4-KiB ring uses an encoding of 8. An earlier low-bit encoding left
+QEMU 8.2.2 with a one-entry ring and an unreachable tail at the first
+invalidation, matching the timeout in [P0 run 48534853181](https://github.com/fatihcayiroglu/WolfOS/actions/runs/48534853181).
+The corrected probe passed locally on QEMU 10.0.13. Both command submissions
+completed, the head reached `0x20`, the completion word matched, and the
+registers and UC/NX mapping were restored. `make qemu-amdvi-smoke` saves the
+guest serial log in `out/wolfos-qemu-amdvi.serial.log` for both outcomes.
+
 It also provides an exclusive, bounded volatile MMIO window over a mapping
 installed by a caller. The wrapper validates page alignment, mapping length,
 register alignment, and every access boundary; its unsafe constructor requires
