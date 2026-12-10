@@ -60,6 +60,21 @@ class PmmHighMemorySmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "found 2"):
             parse_pmm_stats(output + output)
 
+    def test_requires_unique_standalone_evidence_in_boot_order(self):
+        output = valid_output(MIN_FRAMES_ABOVE_64_GIB + 1)
+        high_frame = "WOLFOS_PMM_HIGH_FRAME_OK phys=0x1000000000"
+        for edited in [
+            output.replace(high_frame, "diagnostic " + high_frame),
+            output.replace(high_frame, high_frame + " trailing"),
+            output + high_frame + "\n",
+        ]:
+            with self.assertRaisesRegex(ValueError, "missing boot/PMM evidence"):
+                validate_high_memory_output(edited)
+        with self.assertRaisesRegex(ValueError, "out of order"):
+            validate_high_memory_output(output.replace(high_frame + "\n", "") + high_frame + "\n")
+        with self.assertRaisesRegex(ValueError, "kernel reported"):
+            validate_high_memory_output(output + "WOLFOS_PMM_HIGH_FRAME_FAILED\n")
+
 
 if __name__ == "__main__":
     unittest.main()
