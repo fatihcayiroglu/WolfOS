@@ -28,6 +28,11 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   reports native binding and DMA disabled, independent of PCI discovery. Gate
   evidence fields are private and have no production constructor until their
   verifier/backends exist.
+- Package admission now requires the exact PCI identity, a compatible loader
+  ABI, pinned hashes over the supplied manifest and image bytes, and a valid
+  Ed25519 signature. It carries those same immutable bytes into later
+  admission stages. Release-sequence authorization still requires authenticated
+  persistent state, and hardware binding still requires isolation evidence.
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
   exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
   segment/BDF and reject cross-device reuse, a second domain for one device,
