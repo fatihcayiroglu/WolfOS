@@ -69,6 +69,10 @@ publication invalidation completion. Unmapping revokes policy access
 immediately, including cancellation while publication is pending. The slot
 and address ranges remain reserved until revocation completion is recorded.
 A quarantined device rejects pending publication and still allows revocation.
+Mapping leases and completion requests carry a unique ledger instance ID.
+Recreating a ledger for the same PCI function and numerical domain ID does
+not authorize previous requests. Hardware ID reuse still requires verified
+invalidation and quiescence before releasing the prior owner's resources.
 This does not allocate translation tables, issue Intel VT-d or
 AMD-Vi commands, pin or validate physical frames, or verify a hardware flush.
 It is not isolation evidence and must not be used to enable bus mastering.
