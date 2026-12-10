@@ -114,7 +114,14 @@ impl Identity {
         if !self.brand_available {
             return "unknown";
         }
-        let end = self.brand.iter().rposition(|byte| *byte != b' ').map_or(0, |i| i + 1);
+        let end = self
+            .brand
+            .iter()
+            .rposition(|&byte| byte != b' ' && byte != 0)
+            .map_or(0, |index| index + 1);
+        if end == 0 {
+            return "unknown";
+        }
         match core::str::from_utf8(&self.brand[..end]) {
             Ok(name) if name.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ') => name,
             _ => "unknown",
@@ -224,6 +231,27 @@ mod tests {
         assert_eq!(identity.brand_name(), "CPU 123");
 
         brand[3] = 0xff;
+        let identity = Identity::from_snapshot(Snapshot { brand: Some(brand), ..snapshot });
+        assert_eq!(identity.brand_name(), "unknown");
+    }
+
+    #[test]
+    fn accepts_nul_padded_brand_but_rejects_empty_or_embedded_nul() {
+        let snapshot = Snapshot {
+            leaf0: intel_leaf0(),
+            leaf1: None,
+            extended_max: 0x8000_0004,
+            extended_leaf1: None,
+            brand: Some([0; 48]),
+        };
+        assert_eq!(Identity::from_snapshot(snapshot).brand_name(), "unknown");
+
+        let mut brand = [0; 48];
+        brand[..10].copy_from_slice(b"CPU Model ");
+        let identity = Identity::from_snapshot(Snapshot { brand: Some(brand), ..snapshot });
+        assert_eq!(identity.brand_name(), "CPU Model");
+
+        brand[3] = 0;
         let identity = Identity::from_snapshot(Snapshot { brand: Some(brand), ..snapshot });
         assert_eq!(identity.brand_name(), "unknown");
     }
