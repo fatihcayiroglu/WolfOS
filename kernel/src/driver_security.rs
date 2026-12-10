@@ -108,16 +108,19 @@ pub enum DriverError {
     RollbackCapacityExceeded,
 }
 
-/// Registry lookup is exact across the complete PCI identity tuple. There is
-/// deliberately no vendor-only, class-only, or wildcard fallback.
+/// Require a unique match across the complete PCI identity tuple.
 pub fn find_trusted_driver<'a>(
     registry: &'a [TrustedDriver],
     hardware: PciIdentity,
 ) -> Result<&'a TrustedDriver, DriverError> {
-    registry
+    let mut matches = registry
         .iter()
-        .find(|entry| entry.manifest.hardware == hardware)
-        .ok_or(DriverError::NotTrusted)
+        .filter(|entry| entry.manifest.hardware == hardware);
+    let entry = matches.next().ok_or(DriverError::NotTrusted)?;
+    if matches.next().is_some() {
+        return Err(DriverError::NotTrusted);
+    }
+    Ok(entry)
 }
 
 pub fn trusted_registry() -> &'static [TrustedDriver] {
@@ -154,10 +157,13 @@ fn verify_manifest_signature_with_keys(
     if manifest_bytes != &canonical_manifest[..] {
         return Err(DriverError::InvalidManifest);
     }
-    let key = keys
+    let mut matches = keys
         .iter()
-        .find(|key| key.key_id == trusted.manifest.signing_key_id)
-        .ok_or(DriverError::SignatureUnverified)?;
+        .filter(|key| key.key_id == trusted.manifest.signing_key_id);
+    let key = matches.next().ok_or(DriverError::SignatureUnverified)?;
+    if matches.next().is_some() {
+        return Err(DriverError::SignatureUnverified);
+    }
     verify_signature_with_key(key, manifest_bytes, signature)
 }
 
@@ -593,6 +599,25 @@ mod tests {
     }
 
     #[test]
+    fn trusted_registry_rejects_duplicate_hardware_matches_in_any_order() {
+        let trusted = trusted_driver();
+        let mut conflict = trusted;
+        conflict.manifest.driver_id += 1;
+        for registry in [[trusted, conflict], [conflict, trusted], [trusted, trusted]] {
+            assert_eq!(
+                find_trusted_driver(&registry, DEVICE),
+                Err(DriverError::NotTrusted),
+            );
+        }
+
+        conflict.manifest.hardware.device_id ^= 1;
+        assert_eq!(
+            find_trusted_driver(&[conflict, trusted], DEVICE),
+            Ok(&trusted),
+        );
+    }
+
+    #[test]
     fn sha256_matches_standard_vectors() {
         assert_eq!(
             sha256(b""),
@@ -688,6 +713,26 @@ mod tests {
                 &signature,
             ),
             Err(DriverError::SignatureUnverified),
+        );
+        let other_signing_key = SigningKey::from_bytes(&[42; 32]);
+        let conflicting_key = TrustedSigningKey {
+            public_key: other_signing_key.verifying_key().to_bytes(),
+            ..key
+        };
+        for keys in [[key, conflicting_key], [conflicting_key, key], [key, key]] {
+            assert_eq!(
+                verify_manifest_signature_with_keys(&keys, &trusted, &manifest_bytes, &signature),
+                Err(DriverError::SignatureUnverified),
+            );
+        }
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[unknown_key, key],
+                &trusted,
+                &manifest_bytes,
+                &signature,
+            ),
+            Ok(()),
         );
     }
 
