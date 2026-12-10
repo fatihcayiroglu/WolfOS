@@ -87,9 +87,12 @@ The opt-in QEMU AMD-Vi flavor scopes the emulated EDU BDF through IVRS, maps
 the reported register aperture UC/NX, prepares an isolated EDU DTE and empty
 four-level root, submits a device-table invalidation and completion-wait
 descriptor, verifies the hardware command head and completion word, and restores
-the original disabled control, table-base, head and tail registers. It never enables PCI
-bus mastering or issues DMA; this feature is emulator-only and is not hardware
-or production authorization evidence.
+the original disabled control, table-base, head and tail registers. The probe
+checks the live direct-map address of each command and table frame. It returns
+all four frames to the PMM only after verified register restoration and checks
+that the allocation count returns to its starting value. Failed restoration
+keeps the frames reserved and fails the boot probe. It never enables PCI bus
+mastering or issues device DMA. This feature provides emulator evidence only.
 
 The command-buffer base encodes `log2(number of 16-byte entries)` in bits
 59:56. The 4-KiB ring uses an encoding of 8. An earlier low-bit encoding left

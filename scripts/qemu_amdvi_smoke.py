@@ -12,6 +12,7 @@ from pathlib import Path
 SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 dma=0 bus_master=0"
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=4 pmm_restored=1"
 QEMU_AMD_IOMMU_PROPERTY = re.compile(r"^\s*(?:amd-iommu\.)?([a-z][a-z0-9-]*)\s*=")
 
 
@@ -114,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
             or "WOLFOS_QEMU_AMDVI_COMMANDS_OK " not in output
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
+            or FRAMES_RELEASED not in output
             or "WOLFOS_ACPI_IVRS_OK " not in output
             or "WOLFOS_QEMU_AMDVI_FAIL" in output
             or result.returncode != ISA_DEBUG_EXIT_SUCCESS
@@ -123,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     print("PASS: QEMU IVRS EDU scope, AMD-Vi invalidation and completion, "
-          "and verified MMIO register and mapping restoration; PCI bus mastering stayed disabled.")
+          "verified MMIO restoration and PMM reclamation; PCI bus mastering stayed disabled.")
     return 0
 
 
