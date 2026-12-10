@@ -9,13 +9,15 @@ pub enum Key {
     Backspace,
 }
 
+const PAUSE_TAIL: [u8; 5] = [0x1d, 0x45, 0xe1, 0x9d, 0xc5];
+
 pub struct Set1Decoder {
     left_shift: bool,
     right_shift: bool,
     caps_lock: bool,
     caps_lock_down: bool,
     extended: bool,
-    pause_remaining: u8,
+    pause_offset: Option<usize>,
 }
 
 impl Set1Decoder {
@@ -26,21 +28,30 @@ impl Set1Decoder {
             caps_lock: false,
             caps_lock_down: false,
             extended: false,
-            pause_remaining: 0,
+            pause_offset: None,
         }
     }
 
     /// Only report key presses. Releases, prefixes, unmapped keys and controller
-    /// responses are deliberately ignored. A Pause prefix swallows its six-byte
-    /// sequence, preventing accidental synthetic character input.
+    /// responses are deliberately ignored. Consume only the recognized Pause
+    /// sequence so a truncated prefix cannot swallow several following keys.
     pub fn feed(&mut self, scan: u8) -> Option<Key> {
-        if self.pause_remaining != 0 {
-            self.pause_remaining -= 1;
-            return None;
+        if let Some(offset) = self.pause_offset.take() {
+            if PAUSE_TAIL[offset] == scan {
+                let next = offset + 1;
+                self.pause_offset = (next < PAUSE_TAIL.len()).then_some(next);
+                return None;
+            }
+            self.left_shift = false;
+            self.right_shift = false;
+            self.caps_lock_down = false;
+            if !matches!(scan, 0xe0 | 0xe1) {
+                return None;
+            }
         }
         if scan == 0xe1 {
             self.extended = false;
-            self.pause_remaining = 5;
+            self.pause_offset = Some(0);
             return None;
         }
         if scan == 0xe0 {
@@ -261,5 +272,24 @@ mod tests {
             assert_eq!(d.feed(byte), None);
         }
         assert_eq!(d.feed(0x20), Some(Key::Character(b'd')));
+    }
+
+    #[test]
+    fn malformed_pause_resynchronizes_without_printing_its_tail_or_sticking_shift() {
+        let mut d = Set1Decoder::new();
+        assert_eq!(d.feed(0x2a), None);
+        assert_eq!(d.feed(0xe1), None);
+        assert_eq!(d.feed(0x1d), None);
+        assert_eq!(d.feed(0x30), None);
+        assert_eq!(d.feed(0x1e), Some(Key::Character(b'a')));
+    }
+
+    #[test]
+    fn malformed_pause_preserves_the_next_extended_prefix() {
+        let mut d = Set1Decoder::new();
+        assert_eq!(d.feed(0xe1), None);
+        assert_eq!(d.feed(0xe0), None);
+        assert_eq!(d.feed(0x1c), None);
+        assert_eq!(d.feed(0x1c), Some(Key::Enter));
     }
 }
