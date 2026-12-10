@@ -899,6 +899,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_irq_wake_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_ring_prep_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
 	mkdir -p $(OUT)
 	rustc --edition=2024 --test kernel/src/ap_preempt_progress_budget.rs -o $(OUT)/ap_preempt_progress_budget_tests
 	$(OUT)/ap_preempt_progress_budget_tests
@@ -910,6 +911,8 @@ test:
 	$(OUT)/address_space_retirement_tests
 	rustc --edition=2024 --test kernel/src/tlb_shootdown.rs -o $(OUT)/tlb_shootdown_tests
 	$(OUT)/tlb_shootdown_tests
+	rustc --edition=2024 --test tests/retirement_tlb_round.rs -o $(OUT)/retirement_tlb_round_tests
+	$(OUT)/retirement_tlb_round_tests
 	rustc --edition=2024 --test kernel/src/saved_context_retirement.rs -o $(OUT)/saved_context_retirement_tests
 	$(OUT)/saved_context_retirement_tests
 	rustc --edition=2024 --test tests/active_address_space.rs -o $(OUT)/active_address_space_tests
