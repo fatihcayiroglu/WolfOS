@@ -42,6 +42,11 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
 - Parse and report validated ACPI DMAR/IVRS table structure boundaries and
   remapping-unit counts. Firmware table presence is discovery evidence only;
   it does not enable translation, interrupt remapping, or DMA.
+- Select a backend family after validating the complete ACPI directory.
+  A single DMAR or IVRS table with units selects Intel VT-d or AMD-Vi.
+  Missing or empty tables leave selection unavailable. Competing table
+  families leave selection ambiguous. Emulator probes also require an exact
+  endpoint scope. Boot discovery grants no register or DMA authority.
 - Journal successful initialization stages and return a reverse-order rollback
   plan. The plan advances only when the caller records the current action as
   completed; these acknowledgements are policy evidence, not proof that
@@ -153,6 +158,11 @@ duplicate claims, stale leases,
 invalid interrupt vectors, unauthorized initialization, duplicate init steps
 and reverse-order rollback. ACPI tests cover bounded DMAR/IVRS records,
 invalid remapping bases, bad address width and truncated records.
+AMD-Vi event decoding has host coverage for legacy memory page faults. It
+returns requester identity, domain and address from one record. AMD defines
+the access and permission bits for present pages, so the decoder reports both
+as unknown for a non-present entry. Event collection and post-revocation
+AMD-Vi runtime evidence remain open.
 
 Before any driver can bind, provision reviewed signing public keys, populate
 the registry from reviewed signed manifests, add persistent anti-rollback

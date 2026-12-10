@@ -14,6 +14,7 @@ use crate::acpi_tables::{
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
+use crate::iommu_backend::FirmwareIommuBackend;
 use crate::serial;
 
 const MAX_ROOT_ENTRIES: usize = 256;
@@ -103,12 +104,12 @@ fn discover_inner(
     ));
 
     let mut found_madt = false;
-    let mut found_dmar = false;
-    let mut found_ivrs = false;
+    let mut dmar_unit_count = None;
+    let mut ivrs_unit_count = None;
     #[cfg(feature = "qemu-iommu-smoke")]
-    let mut qemu_iommu_probe_done = false;
+    let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
-    let mut qemu_amdvi_probe_done = false;
+    let mut qemu_amdvi_unit = None;
     for index in 0..root.len() {
         let Some(phys) = root.physical_at(index) else {
             serial::write_line("WOLFOS_ACPI_ROOT_ERROR invalid root pointer");
@@ -150,11 +151,10 @@ fn discover_inner(
                 }
             }
             b"DMAR" => {
-                if found_dmar {
+                if dmar_unit_count.is_some() {
                     serial::write_line("WOLFOS_ACPI_DMAR_ERROR duplicate DMAR");
                     return false;
                 }
-                found_dmar = true;
                 let summary = match parse_dmar(&table) {
                     Ok(summary) => summary,
                     Err(error) => {
@@ -162,6 +162,7 @@ fn discover_inner(
                         return false;
                     }
                 };
+                dmar_unit_count = Some(summary.remapping_units);
                 #[cfg(feature = "qemu-iommu-smoke")]
                 if summary.remapping_units != 1 {
                     serial::write_line("WOLFOS_QEMU_IOMMU_FAIL expected_single_dmar_unit");
@@ -246,17 +247,11 @@ fn discover_inner(
                             device: address.device,
                             function: address.function,
                         };
-                        if !crate::iommu_qemu_smoke::verify(
-                            hhdm,
-                            memmap,
+                        qemu_vtd_unit = Some((
                             unit.register_base,
                             summary.host_address_width.saturating_add(1),
-                            unit.segment,
                             device,
-                        ) {
-                            return false;
-                        }
-                        qemu_iommu_probe_done = true;
+                        ));
                     }
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
@@ -269,18 +264,12 @@ fn discover_inner(
                         ));
                     }
                 }
-                #[cfg(feature = "qemu-iommu-smoke")]
-                if !qemu_iommu_probe_done {
-                    serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_usable_dmar_unit");
-                    return false;
-                }
             }
             b"IVRS" => {
-                if found_ivrs {
+                if ivrs_unit_count.is_some() {
                     serial::write_line("WOLFOS_ACPI_IVRS_ERROR duplicate IVRS");
                     return false;
                 }
-                found_ivrs = true;
                 let summary = match parse_ivrs(&table) {
                     Ok(summary) => summary,
                     Err(error) => {
@@ -288,6 +277,7 @@ fn discover_inner(
                         return false;
                     }
                 };
+                ivrs_unit_count = Some(summary.hardware_blocks);
                 serial::write_fmt(format_args!(
                     "WOLFOS_ACPI_IVRS_OK structures={} units={} iommu_enabled=0 dma=0\n",
                     summary.structures, summary.hardware_blocks
@@ -320,7 +310,7 @@ fn discover_inner(
                         ));
                     }
                     #[cfg(feature = "qemu-amdvi-smoke")]
-                    if !qemu_amdvi_probe_done {
+                    {
                         let device_id = (u16::from(qemu_test_device.bus) << 8)
                             | (u16::from(qemu_test_device.device) << 3)
                             | u16::from(qemu_test_device.function);
@@ -336,40 +326,57 @@ fn discover_inner(
                         if unit.segment != 0 || !contains_device {
                             continue;
                         }
-                        if !crate::amdvi_qemu_smoke::verify(
-                            hhdm,
-                            memmap,
-                            unit.register_base,
-                            unit.segment,
-                            unit.device_id,
-                            qemu_test_device,
-                        ) {
+                        let candidate = (unit.register_base, unit.segment, unit.device_id);
+                        if qemu_amdvi_unit.is_some_and(|previous| previous != candidate) {
+                            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL ambiguous_ivrs_scope");
                             return false;
                         }
-                        qemu_amdvi_probe_done = true;
+                        qemu_amdvi_unit = Some(candidate);
                     }
                 }
             }
             _ => {}
         }
     }
-    if !found_dmar && !found_ivrs {
+    if dmar_unit_count.is_none() && ivrs_unit_count.is_none() {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
-    }
-    #[cfg(feature = "qemu-iommu-smoke")]
-    if !found_dmar {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_dmar_table");
-        return false;
-    }
-    #[cfg(feature = "qemu-amdvi-smoke")]
-    if !found_ivrs || !qemu_amdvi_probe_done {
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_scoped_usable_ivrs_unit");
-        return false;
     }
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
+        return false;
     }
-    found_madt
+    let backend = FirmwareIommuBackend::from_acpi(dmar_unit_count, ivrs_unit_count);
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
+        backend.name(),
+    ));
+    // Probe only after the complete firmware directory has been validated.
+    // Conflicting tables must not cause whichever entry came first to run.
+    #[cfg(feature = "qemu-iommu-smoke")]
+    {
+        let (FirmwareIommuBackend::IntelVtd, Some((base, width, device))) =
+            (backend, qemu_vtd_unit)
+        else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_unambiguous_scoped_dmar_unit");
+            return false;
+        };
+        if !crate::iommu_qemu_smoke::verify(hhdm, memmap, base, width, device.segment, device) {
+            return false;
+        }
+    }
+    #[cfg(feature = "qemu-amdvi-smoke")]
+    {
+        let (FirmwareIommuBackend::AmdVi, Some((base, segment, device_id))) =
+            (backend, qemu_amdvi_unit)
+        else {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_unambiguous_scoped_ivrs_unit");
+            return false;
+        };
+        if !crate::amdvi_qemu_smoke::verify(hhdm, memmap, base, segment, device_id, qemu_test_device) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]
