@@ -30,6 +30,11 @@ framebuffer or QEMU Bochs VBE reports only geometry.
 - Returns at most four verified modes without heap allocation. Its result
   feeds the existing independent DisplayModePolicy + GPU PipelineLimits.
   A user request such as 165 Hz is rejected if the EDID lacks that mode.
+- The checksummed base block also supplies the EISA manufacturer, product
+  code and optional physical dimensions. Invalid manufacturer encodings are
+  reported as unknown. The VirtIO-GPU emulator probe checks the observed
+  QEMU monitor model in its real GET_EDID response. Connector generations,
+  GPU timing limits and physical monitor validation retain separate gates.
 - Host tests cover valid 1920x1080@60, 2560x1440@120, preferred choice,
   manual mode selection, checksums, invalid fields, duplicate modes,
   interlaced capabilities and unsupported extensions.
