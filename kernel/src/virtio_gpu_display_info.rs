@@ -2320,6 +2320,11 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
             "WOLFOS_VIRTIO_GPU_MONITOR_ID scanout=0 manufacturer={} product={:04x}\n",
             manufacturer, edid.monitor.product_code,
         ));
+        if let Some(name) = edid.monitor.display_name() {
+            serial::write_fmt(format_args!(
+                "WOLFOS_VIRTIO_GPU_MONITOR_NAME scanout=0 name={}\n", name,
+            ));
+        }
         serial::write_fmt(format_args!(
             "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size={} modes={} preferred_width={} preferred_height={} refresh_millihz={} gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes=2 driver_ok=15 reset=0 queue_disabled=1 frames_allocated={} frames_released={} pmm_leak=0 qemu_only=1\n",
             edid.size,edid.modes,edid.width,edid.height,edid.refresh_millihz,FRAMES,FRAMES
