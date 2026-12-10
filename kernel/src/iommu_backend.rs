@@ -62,12 +62,43 @@ pub enum IommuError {
     TableFull,
     EntryAlreadyPresent,
     MappingMismatch,
+    InvalidEventRecord,
     ForeignTable,
     CorruptTable,
     DeviceMismatch,
     InvalidMmioMapping,
     RegisterOutOfRange,
     MisalignedRegisterAccess,
+}
+
+/// Backend family advertised by structurally validated ACPI tables.
+/// A family selection carries no device-scope or register authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirmwareIommuBackend {
+    Unavailable,
+    IntelVtd,
+    AmdVi,
+    Ambiguous,
+}
+
+impl FirmwareIommuBackend {
+    pub const fn from_acpi(dmar_units: Option<usize>, ivrs_units: Option<usize>) -> Self {
+        match (dmar_units, ivrs_units) {
+            (Some(_), Some(_)) => Self::Ambiguous,
+            (Some(1..), None) => Self::IntelVtd,
+            (None, Some(1..)) => Self::AmdVi,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::IntelVtd => "intel_vtd",
+            Self::AmdVi => "amd_vi",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
 }
 
 /// A bounded exclusive view of an already-installed UC device mapping.
@@ -304,6 +335,58 @@ pub struct PciFunction {
     pub bus: u8,
     pub device: u8,
     pub function: u8,
+}
+
+/// One ordinary, non-PASID AMD-Vi memory fault from a single event record.
+/// The event log's IOMMU supplies the segment, which is outside the record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViDmaFault {
+    pub requester: PciFunction,
+    pub domain_id: u16,
+    pub address: u64,
+    pub page_present: bool,
+    pub access: Option<DmaAccess>,
+    pub permission_denied: Option<bool>,
+}
+
+impl AmdViDmaFault {
+    pub fn from_event(segment: u16, bytes: &[u8; 16]) -> Result<Self, IommuError> {
+        // AMD IOMMU specification 48882, section 2.5.3, figure 56.
+        const IO_PAGE_FAULT: u32 = 2;
+        const RESERVED_FLAGS: u32 = 0x0e00_0000;
+        const TRANSLATION_REQUEST: u32 = 1 << 24;
+        const PERMISSION: u32 = 1 << 22;
+        const WRITE: u32 = 1 << 21;
+        const PRESENT: u32 = 1 << 20;
+        const INTERRUPT: u32 = 1 << 19;
+        const NO_EXECUTE: u32 = 1 << 17;
+        const GUEST: u32 = 1 << 16;
+
+        let requester = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let unsupported = RESERVED_FLAGS | TRANSLATION_REQUEST | INTERRUPT | NO_EXECUTE | GUEST;
+        if requester >> 16 != 0 || flags >> 28 != IO_PAGE_FAULT || flags & unsupported != 0 {
+            return Err(IommuError::InvalidEventRecord);
+        }
+        let page_present = flags & PRESENT != 0;
+        Ok(Self {
+            requester: PciFunction {
+                segment,
+                bus: (requester >> 8) as u8,
+                device: ((requester >> 3) & 0x1f) as u8,
+                function: (requester & 7) as u8,
+            },
+            domain_id: flags as u16,
+            address: u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            page_present,
+            access: page_present.then_some(if flags & WRITE == 0 {
+                DmaAccess::DeviceRead
+            } else {
+                DmaAccess::DeviceWrite
+            }),
+            permission_denied: page_present.then_some(flags & PERMISSION != 0),
+        })
+    }
 }
 
 impl PciFunction {
@@ -957,7 +1040,6 @@ impl<'a> DmaPageTables<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(test)]
 pub enum DmaAccess {
     DeviceRead,
     DeviceWrite,
@@ -966,6 +1048,67 @@ pub enum DmaAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acpi_backend_selection_requires_an_unambiguous_family_with_units() {
+        use FirmwareIommuBackend::*;
+
+        for (dmar, ivrs, expected) in [
+            (None, None, Unavailable),
+            (Some(0), None, Unavailable),
+            (None, Some(0), Unavailable),
+            (Some(1), None, IntelVtd),
+            (None, Some(2), AmdVi),
+            (Some(1), Some(1), Ambiguous),
+            (Some(1), Some(0), Ambiguous),
+            (Some(0), Some(1), Ambiguous),
+            (Some(0), Some(0), Ambiguous),
+        ] {
+            assert_eq!(FirmwareIommuBackend::from_acpi(dmar, ivrs), expected);
+        }
+    }
+
+    #[test]
+    fn amd_vi_fault_fields_are_decoded_from_one_record() {
+        let mut event = [0; 16];
+        event[..4].copy_from_slice(&0x4019_u32.to_le_bytes());
+        event[4..8].copy_from_slice(&0x2070_0007_u32.to_le_bytes());
+        event[8..].copy_from_slice(&0x8_0010_u64.to_le_bytes());
+        let fault = AmdViDmaFault::from_event(2, &event).unwrap();
+        assert_eq!(
+            (fault.requester, fault.domain_id, fault.address),
+            (DEVICE, 7, 0x8_0010)
+        );
+        assert!(fault.page_present);
+        assert_eq!(fault.access, Some(DmaAccess::DeviceWrite));
+        assert_eq!(fault.permission_denied, Some(true));
+
+        event[4..8].copy_from_slice(&0x2060_0007_u32.to_le_bytes());
+        let fault = AmdViDmaFault::from_event(2, &event).unwrap();
+        assert!(!fault.page_present);
+        assert_eq!(fault.access, None);
+        assert_eq!(fault.permission_denied, None);
+    }
+
+    #[test]
+    fn amd_vi_fault_decoder_rejects_other_event_formats() {
+        for (requester, flags) in [
+            (0x4019_u32, 0x3010_0007_u32), // another event code
+            (0x4019, 0x2018_0007),         // interrupt request
+            (0x4019, 0x2110_0007),         // translation request
+            (0x4019, 0x2011_0007),         // guest PASID address
+            (0x1_4019, 0x2010_0007),       // PASID bits in a legacy record
+            (0x4019, 0x2210_0007),         // reserved flag
+        ] {
+            let mut event = [0; 16];
+            event[..4].copy_from_slice(&requester.to_le_bytes());
+            event[4..8].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(
+                AmdViDmaFault::from_event(2, &event),
+                Err(IommuError::InvalidEventRecord)
+            );
+        }
+    }
 
     #[repr(C, align(4096))]
     struct MockMmio([u8; 8192]);
