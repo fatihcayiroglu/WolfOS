@@ -398,12 +398,17 @@ fn verify_mapping_revocation(
         let stale_fsts = window.read32(VTD_REG_FSTS)?;
         let stale_fault_address = window.read64(0x220)?;
         let stale_record = window.read64(0x228)?;
+        let stale_sid = stale_record as u16;
+        let expected_sid = (u16::from(device.bus) << 8)
+            | (u16::from(device.device) << 3)
+            | u16::from(device.function);
         let stale_reason = ((stale_record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} read_type={}\n",
+            "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts={:#x} fault_addr={:#x} frcd={:#x} sid={:#x} reason={:#x} read_type={}\n",
             stale_fsts,
             stale_fault_address,
             stale_record,
+            stale_sid,
             stale_reason,
             u8::from(stale_record & VT_D_FRCD_TYPE != 0),
         ));
@@ -411,6 +416,7 @@ fn verify_mapping_revocation(
             || stale_fsts & VT_D_FSTS_PFO != 0
             || stale_record & VT_D_FRCD_PRESENT == 0
             || stale_fault_address & VT_D_FRCD_ADDRESS_MASK != TEST_MAPPING_IOVA
+            || stale_sid != expected_sid
             || stale_reason != VT_D_FRCD_REASON_READ_PERMISSION
             || stale_record & VT_D_FRCD_TYPE == 0
         {

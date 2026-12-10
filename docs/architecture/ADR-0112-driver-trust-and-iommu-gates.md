@@ -152,6 +152,12 @@ physical-device evidence and cannot authorize production DMA.
 
 ## Adversarial acceptance
 
+The VT-d host runner requires one complete stale-fault line before cleanup
+and programming completion. It checks the address, presence, access type,
+requester and reason together. The requester must agree with the programmed
+PCI function and the requester encoded in the raw fault record. Duplicated,
+embedded or mismatched fields fail the gate.
+
 Host tests cover standard SHA-256 and RFC 8032 Ed25519 vectors, unknown keys,
 forged signatures and package bytes, near-match PCI identities, changed
 manifest/image digests, each independently missing authorization,

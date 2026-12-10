@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot the isolated Intel VT-d probe on QEMU's emulated IOMMU."""
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,46 @@ FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 BUS_MASTER_DISABLED = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 PCI_QUIESCED = "WOLFOS_QEMU_IOMMU_PCI_QUIESCED "
 HARDWARE_STEPS = "root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0"
+STALE_FAULT = "WOLFOS_QEMU_IOMMU_STALE_FAULT"
+STALE_REJECT = "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK"
+STALE_SUMMARY = f"{STALE_REJECT} stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0"
+PROGRAM = "WOLFOS_QEMU_IOMMU_PROGRAM_OK"
+FAULT_FIELDS = re.compile(
+    rf"{STALE_FAULT} fsts=0x([0-9a-f]{{1,8}}) fault_addr=0x([0-9a-f]{{1,16}}) "
+    r"frcd=0x([0-9a-f]{1,16}) sid=0x([0-9a-f]{1,4}) reason=0x([0-9a-f]{1,2}) read_type=([01])"
+)
+PROGRAM_FIELDS = re.compile(
+    rf"{PROGRAM} root=0x[0-9a-f]{{1,16}} context=0x[0-9a-f]{{1,16}} "
+    r"device=0000:([0-9a-f]{2}):([01][0-9a-f])\.([0-7]) "
+    r"root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
+)
+
+
+def validate_stale_fault(output: str) -> bool:
+    lines = output.splitlines()
+    fault_indices = [i for i, line in enumerate(lines) if STALE_FAULT in line]
+    summary_indices = [i for i, line in enumerate(lines) if STALE_REJECT in line]
+    program_indices = [i for i, line in enumerate(lines) if PROGRAM in line]
+    if len(fault_indices) != 1 or len(summary_indices) != 1 or len(program_indices) != 1:
+        return False
+    fault_index, summary_index, program_index = (
+        fault_indices[0], summary_indices[0], program_indices[0]
+    )
+    if not fault_index < summary_index < program_index or lines[summary_index] != STALE_SUMMARY:
+        return False
+    fault = FAULT_FIELDS.fullmatch(lines[fault_index])
+    program = PROGRAM_FIELDS.fullmatch(lines[program_index])
+    if fault is None or program is None:
+        return False
+
+    status, address, record, sid, reason, read_type = (int(value, 16) for value in fault.groups())
+    bus, device, function = (int(value, 16) for value in program.groups())
+    expected_sid = (bus << 8) | (device << 3) | function
+    # FRCD.F/T indicate a present read fault. Use the SID and reason from
+    # that same raw record and match them against its decoded fields.
+    return (status & 0x3 == 0x2 and address == 0x2000
+            and record >> 62 == 0x3 and sid == (record & 0xffff) == expected_sid
+            and reason == ((record >> 32) & 0xff) == 6 and read_type == 1)
 
 
 def main(argv=None) -> int:
@@ -52,12 +93,11 @@ def main(argv=None) -> int:
             or HARDWARE_STEPS not in output
             or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
-            or "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0" not in output
-            or "WOLFOS_QEMU_IOMMU_STALE_FAULT " not in output
-            or "fault_addr=0x2000" not in output
+            or not validate_stale_fault(output)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
+            or "WOLFOS_QEMU_IOMMU_FAIL" in output
             or result.returncode != 33
         ):
             print(f"FAIL: no complete VT-d/EDU isolation proof; exit={result.returncode}")

@@ -7,20 +7,28 @@ from unittest.mock import patch
 
 import qemu_iommu_smoke as smoke
 
+FAULT = (
+    "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 "
+    "frcd=0xc0ffff0600000010 sid=0x10 reason=0x6 read_type=1"
+)
+PROGRAM = (
+    "WOLFOS_QEMU_IOMMU_PROGRAM_OK root=0x65000 context=0x66000 device=0000:00:02.0 "
+    "root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
+)
 
-COMPLETE_SERIAL = """\
+COMPLETE_SERIAL = f"""\
 WOLFOS_BOOT_OK
 WOLFOS_QEMU_IOMMU_CAPS_OK version=16 cap=... ecap=...
 WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0
 WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:01.0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:1f.2
-WOLFOS_QEMU_IOMMU_PROGRAM_OK root=... context=... device=... root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0
 WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0
+{FAULT}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
 WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0
-WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 frcd=0x... reason=0x6 read_type=1
-WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0
+{smoke.STALE_SUMMARY}
+{PROGRAM}
 WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed=1 polls=1 command=0x0
 WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu=00:02.0 iova=0x1000 fsts=0x2 fault_addr=0x1000 frcd=0x... reason=0x6 bme_disabled=1 te_disabled=1
 WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
@@ -30,12 +38,8 @@ WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
 # every prior marker is present, but the revoked-translation hardware
 # rejection evidence is absent. The gate must refuse this regression.
 PR372_ERA_SERIAL = COMPLETE_SERIAL.replace(
-    "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 frcd=0x... reason=0x6 read_type=1\n",
-    "",
-).replace(
-    "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0\n",
-    "",
-)
+    FAULT + "\n", "",
+).replace(smoke.STALE_SUMMARY + "\n", "")
 
 
 class TestIommuSmoke(unittest.TestCase):
@@ -70,18 +74,57 @@ class TestIommuSmoke(unittest.TestCase):
         self.assertEqual(self.run_with_serial(forged), 1)
 
     def test_missing_stale_summary_fails(self):
-        forged = COMPLETE_SERIAL.replace(
-            "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0\n",
-            "",
-        )
+        forged = COMPLETE_SERIAL.replace(smoke.STALE_SUMMARY + "\n", "")
         self.assertEqual(self.run_with_serial(forged), 1)
 
     def test_missing_stale_detail_fails(self):
-        forged = COMPLETE_SERIAL.replace(
-            "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 frcd=0x... reason=0x6 read_type=1\n",
-            "",
-        )
+        forged = COMPLETE_SERIAL.replace(FAULT + "\n", "")
         self.assertEqual(self.run_with_serial(forged), 1)
+
+    def test_reported_address_must_come_from_the_fault_record_line(self):
+        wrong = FAULT.replace("fault_addr=0x2000", "fault_addr=0x2040")
+        output = COMPLETE_SERIAL.replace(FAULT, wrong) + "diagnostic fault_addr=0x2000\n"
+        self.assertFalse(smoke.validate_stale_fault(output))
+
+    def test_raw_record_must_agree_with_the_decoded_fields(self):
+        for original, replacement in (
+            ("c0ffff0600000010", "c0ffff0700000010"),
+            ("c0ffff0600000010", "80ffff0600000010"),
+            ("c0ffff0600000010", "40ffff0600000010"),
+            ("c0ffff0600000010", "c0ffff0600000018"),
+            ("fsts=0x2", "fsts=0x3"),
+            ("reason=0x6", "reason=0x5"),
+            ("read_type=1", "read_type=0"),
+        ):
+            with self.subTest(replacement=replacement):
+                output = COMPLETE_SERIAL.replace(FAULT, FAULT.replace(original, replacement))
+                self.assertFalse(smoke.validate_stale_fault(output))
+
+    def test_stale_fault_requester_must_match_the_programmed_endpoint(self):
+        other = FAULT.replace("00000010 sid=0x10", "00000018 sid=0x18")
+        self.assertFalse(smoke.validate_stale_fault(COMPLETE_SERIAL.replace(FAULT, other)))
+        other_program = PROGRAM.replace("00:02.0", "00:03.0")
+        self.assertFalse(smoke.validate_stale_fault(COMPLETE_SERIAL.replace(PROGRAM, other_program)))
+
+    def test_misleading_or_duplicate_markers_fail(self):
+        for output in (
+            COMPLETE_SERIAL.replace(FAULT, "debug: " + FAULT),
+            COMPLETE_SERIAL.replace(FAULT, FAULT + " extra=1"),
+            COMPLETE_SERIAL.replace(smoke.STALE_SUMMARY, "debug: " + smoke.STALE_SUMMARY),
+            COMPLETE_SERIAL + FAULT + "\n",
+            COMPLETE_SERIAL + "debug: " + PROGRAM + "\n",
+            COMPLETE_SERIAL + smoke.STALE_SUMMARY + "\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_stale_fault(output))
+
+    def test_fault_must_precede_cleanup_and_program_completion(self):
+        output = COMPLETE_SERIAL.replace(FAULT, "").replace(PROGRAM, PROGRAM + "\n" + FAULT)
+        self.assertFalse(smoke.validate_stale_fault(output))
+
+    def test_failure_marker_overrides_otherwise_complete_serial(self):
+        output = COMPLETE_SERIAL + "WOLFOS_QEMU_IOMMU_FAIL conflicting evidence\n"
+        self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL, returncode=1), 1)
