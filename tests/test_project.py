@@ -78,7 +78,8 @@ class WolfP0ContractTests(unittest.TestCase):
         main = (ROOT / "kernel/src/main.rs").read_text()
         smoke = (ROOT / "scripts/smoke.py").read_text()
         self.assertIn("pci::discover()", main)
-        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
+        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_GPU_MODEL",
+                       "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
             self.assertIn(marker, smoke)
         for symbol in ("CONFIG_ADDRESS", "CONFIG_DATA", "0x8000_0000u32",
                        "vendor == 0xffff", "0x03 =>"):
