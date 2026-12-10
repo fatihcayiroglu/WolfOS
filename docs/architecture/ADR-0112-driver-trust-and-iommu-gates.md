@@ -33,6 +33,19 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   Ed25519 signature. It carries those same immutable bytes into later
   admission stages. Release-sequence authorization still requires authenticated
   persistent state, and hardware binding still requires isolation evidence.
+- Stage each new authorized release in the inactive of two record slots and
+  read it back before committing the authenticated anchor. The anchor binds
+  the stable driver ID, generation and record digest. On restart, only the
+  anchored slot may be used. The same sequence is accepted only for the same
+  signed manifest. A missing, torn or inconsistent anchor fails closed.
+- A storage provider must guarantee durable slot writes, an atomic anchor
+  comparison and advance, and serialized authorization and activation. A
+  TPM 2.0 NV counter can prevent generation rollback, but a standalone
+  counter increment plus an independent digest write leaves a power-loss gap.
+  Evaluate a protected NV index or policy-controlled extend chain that binds
+  the entire anchor and denies replacement outside provisioning and recovery.
+  Actual TPM transport, key provisioning, secure image staging and physical
+  power-loss testing remain open. [TCG TPM 2.0 Library, Part 3](https://trustedcomputinggroup.org/resource/tpm-library-specification/)
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
   exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
   segment/BDF and reject cross-device reuse, a second domain for one device,

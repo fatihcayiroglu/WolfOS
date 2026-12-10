@@ -46,6 +46,20 @@ The integration candidates contain the original base and head commits for
 the eight divergent PR edges. The maintained draft branches and mandatory
 human review gate remain in effect.
 
+## Isolation and driver release follow-up from d710e5c
+
+- A failed DMA invalidation now quarantines its domain and retains its range.
+  Late completions are rejected, including while a fresh revocation is
+  outstanding. The 62-test host suite and the existing QEMU Intel VT-d and
+  AMD-Vi smokes passed at this milestone.
+- A package that passes signature verification can now stage and authorize a
+  release through an authenticated two-slot storage interface. The 66-test
+  host suite covers interrupted staging, lost commit responses, replayed
+  storage and conflicting manifests at the same release sequence. The
+  storage fault tests use a host model. Production still requires a
+  provisioned TPM or equivalent anchor provider, secure image staging,
+  and a signed loader.
+
 ## Scope and next acceptance
 
 - ACPI selection waits for the complete firmware directory. An empty or missing
