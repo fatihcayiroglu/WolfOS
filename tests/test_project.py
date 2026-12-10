@@ -27,6 +27,12 @@ class WolfP0ContractTests(unittest.TestCase):
             self.assertIn(marker, main)
         cpu = (ROOT / "kernel/src/cpu.rs").read_text()
         self.assertIn("WOLFOS_CPU_OK", cpu)
+        self.assertIn("max_basic={:x}", cpu)
+        self.assertIn("max_extended={:x}", cpu)
+        self.assertIn("brand={}", cpu)
+        identity = (ROOT / "kernel/src/cpu_identity.rs").read_text()
+        self.assertIn("pub struct Snapshot", identity)
+        self.assertIn("pub x2apic: bool", identity)
         self.assertIn("WOLFOS_CPU_OK", (ROOT / "scripts/smoke.py").read_text())
         self.assertIn("returncode != 33", (ROOT / "scripts/smoke.py").read_text())
 
