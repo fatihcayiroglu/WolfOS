@@ -13,11 +13,12 @@ framebuffer or QEMU Bochs VBE reports only geometry.
   block with exact header, 8-bit wraparound checksum and zero extension count.
 - Explicit fail-closed errors for invalid length, signature, checksum,
   unsupported major/minor version, unparsed extensions, malformed detailed
-  timing and absent known detailed timing.
+  timing, stereo-encoded detailed timing and absent known detailed timing.
 - Scans the four 18-byte base-block detailed timing slots, distinguishes
   non-timing monitor information descriptors from genuine pixel clocks,
   extracts active width/height, blanking totals, 10 kHz pixel clock and
-  interlace flag, and calculates refresh in millihertz (not rounded to Hz).
+  interlace flag, rejects unsupported stereo modes and calculates refresh
+  in millihertz (not rounded to Hz).
 - Interlaced detailed timings encode field geometry. Normalize active
   height to the full frame and use 2*field_total+1 vertical lines for
   the full timing. Report field refresh in millihertz (1080i60 is 60
@@ -29,6 +30,11 @@ framebuffer or QEMU Bochs VBE reports only geometry.
 - Returns at most four verified modes without heap allocation. Its result
   feeds the existing independent DisplayModePolicy + GPU PipelineLimits.
   A user request such as 165 Hz is rejected if the EDID lacks that mode.
+- The checksummed base block also supplies the EISA manufacturer, product
+  code and optional physical dimensions. Invalid manufacturer encodings are
+  reported as unknown. The VirtIO-GPU emulator probe checks the observed
+  QEMU monitor model in its real GET_EDID response. Connector generations,
+  GPU timing limits and physical monitor validation retain separate gates.
 - Host tests cover valid 1920x1080@60, 2560x1440@120, preferred choice,
   manual mode selection, checksums, invalid fields, duplicate modes,
   interlaced capabilities and unsupported extensions.

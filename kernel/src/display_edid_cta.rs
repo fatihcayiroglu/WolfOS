@@ -6,7 +6,7 @@
 //! modes are explicitly published CTA nominal timings, not measurements.
 //! Actual GPU scanout still requires a driver's link/PLL capability check.
 
-use crate::display_edid_base::{self, EdidError};
+use crate::display_edid_base::{self, EdidError, MonitorIdentity};
 use crate::display_mode_policy::DisplayMode;
 
 const BLOCK_LEN: usize = 128;
@@ -39,6 +39,7 @@ pub struct ConnectorModes {
     modes: [DisplayMode; CAP],
     len: usize,
     pub revision: u8,
+    pub monitor: MonitorIdentity,
 }
 impl ConnectorModes {
     pub fn modes(&self) -> &[DisplayMode] { &self.modes[..self.len] }
@@ -194,7 +195,7 @@ pub fn parse_complete(edid: &[u8]) -> Result<ConnectorModes,FullEdidError> {
     let base=display_edid_base::parse_base_with_checked_extensions(&edid[..BLOCK_LEN])
         .map_err(FullEdidError::Base)?;
     let mut result=ConnectorModes {
-        modes:[EMPTY;CAP],len:0,revision:base.revision,
+        modes:[EMPTY;CAP],len:0,revision:base.revision,monitor:base.monitor,
     };
     for mode in base.modes() { result.insert(*mode)?; }
     if extensions==1 { parse_cta(&edid[BLOCK_LEN..], &mut result)?; }

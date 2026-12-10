@@ -1,0 +1,946 @@
+//! Isolated QEMU-only Intel VT-d hardware probe.
+//!
+//! This proves ACPI discovery, real emulated capability reads,
+//! root/context/invalidation programming, and one denied QEMU EDU DMA request.
+//! Only the feature-gated EDU device gets bus mastering, after translation is
+//! active; both are disabled again before the proof is reported.
+
+use core::arch::asm;
+use core::ptr::NonNull;
+use limine::memmap::{
+    Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
+    MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
+};
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame,
+    Size4KiB, Translate,
+};
+use x86_64::{PhysAddr, VirtAddr};
+
+use crate::dma_protection::{
+    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, PciDevice,
+};
+use crate::iommu_backend::{
+    DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    VtdCapabilities, VtdContextTable, VtdRootTable, VTD_REG_CAP, VTD_REG_CCMD, VTD_REG_ECAP,
+    VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_RTADDR, VTD_REG_VERSION,
+};
+use crate::{pci, pmm, serial};
+
+const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
+const EDU_TEST_SLOT: u64 = TEST_SLOT + PAGE_BYTES;
+const PAGE_BYTES: u64 = 4096;
+const GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
+const GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
+const GSTS_ROOT_TABLE_POINTER_STATUS: u32 = 1 << 30;
+const CCMD_INVALIDATION_COMPLETION: u64 = 1 << 63;
+const CCMD_GLOBAL_INVALIDATION: u64 = 1 << 61;
+const IOTLB_INVALIDATE: u64 = 1 << 63;
+const IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
+const IOTLB_ACTUAL_GRANULARITY: u64 = 3 << 57;
+const IOTLB_DOMAIN_COMPLETED: u64 = 2 << 57;
+const TEST_DOMAIN: u16 = 1;
+const TEST_MAPPING_IOVA: u64 = 0x2000;
+const TEST_COPY_OFFSET: usize = 64;
+const TEST_PAYLOAD: [u8; 16] = *b"WolfOS DMA proof";
+const _: () = assert!(
+    TEST_PAYLOAD.len() <= TEST_COPY_OFFSET
+        && TEST_COPY_OFFSET + TEST_PAYLOAD.len() <= PAGE_BYTES as usize
+);
+const MAX_REGISTER_POLLS: usize = 1_000_000;
+const MAX_EDU_DMA_POLLS: usize = 100_000_000;
+const EDU_DMA_SOURCE: u64 = 0x1000;
+const EDU_DMA_BUFFER: u64 = 0x40000;
+const EDU_DMA_BYTES: u64 = 16;
+const EDU_REG_DMA_SOURCE: usize = 0x80;
+const EDU_REG_DMA_DESTINATION: usize = 0x88;
+const EDU_REG_DMA_COUNT: usize = 0x90;
+const EDU_REG_DMA_COMMAND: usize = 0x98;
+const EDU_DMA_RUN: u32 = 1;
+const EDU_DMA_TO_RAM: u32 = 1 << 1;
+const VT_D_FSTS_PPF: u32 = 1 << 1;
+const VT_D_FSTS_PFO: u32 = 1;
+const VT_D_FRCD_PRESENT: u64 = 1 << 63;
+const VT_D_FRCD_REASON_SHIFT: u32 = 32;
+const VT_D_FRCD_REASON_READ_PERMISSION: u8 = 6;
+const VT_D_FRCD_ADDRESS_MASK: u64 = !0xfff;
+
+struct TableAllocator;
+
+// SAFETY: PMM returns unique aligned usable-RAM frames. These page-table
+// frames remain owned by the active address space.
+unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        Some(PhysFrame::containing_address(PhysAddr::new(
+            pmm::allocate_frame()?,
+        )))
+    }
+}
+
+struct TestTablePage {
+    physical: u64,
+    virtual_page: NonNull<IommuTablePage>,
+}
+
+fn allocate_test_table_page(hhdm: u64) -> Result<TestTablePage, IommuError> {
+    let physical = pmm::allocate_frame().ok_or(IommuError::InvalidPage)?;
+    let address = hhdm
+        .checked_add(physical)
+        .and_then(|address| VirtAddr::try_new(address).ok())
+        .ok_or(IommuError::InvalidPage)?;
+    let virtual_page = NonNull::new(address.as_mut_ptr::<IommuTablePage>())
+        .ok_or(IommuError::InvalidPage)?;
+    // SAFETY: this is a unique PMM-owned 4-KiB frame mapped by the HHDM.
+    unsafe { virtual_page.as_ptr().write(IommuTablePage::zeroed()) };
+    Ok(TestTablePage {
+        physical,
+        virtual_page,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PollError {
+    Register(IommuError),
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SetupError {
+    Register(IommuError),
+    Policy(DmaError),
+    Timeout,
+    Device,
+}
+
+fn edu_read32(base: *mut u8, offset: usize) -> u32 {
+    // SAFETY: caller provides a mapped UC page and keeps offset within BAR0.
+    u32::from_le(unsafe { base.add(offset).cast::<u32>().read_volatile() })
+}
+
+fn edu_write32(base: *mut u8, offset: usize, value: u32) {
+    // SAFETY: caller provides a mapped UC page and keeps offset within BAR0.
+    unsafe { base.add(offset).cast::<u32>().write_volatile(value.to_le()) };
+}
+
+fn edu_write64(base: *mut u8, offset: usize, value: u64) {
+    // SAFETY: caller provides a mapped UC page and keeps offset within BAR0.
+    unsafe { base.add(offset).cast::<u64>().write_volatile(value.to_le()) };
+}
+
+impl From<IommuError> for SetupError {
+    fn from(error: IommuError) -> Self {
+        Self::Register(error)
+    }
+}
+
+impl From<DmaError> for SetupError {
+    fn from(error: DmaError) -> Self {
+        Self::Policy(error)
+    }
+}
+
+impl From<PollError> for SetupError {
+    fn from(error: PollError) -> Self {
+        match error {
+            PollError::Register(register) => Self::Register(register),
+            PollError::Timeout => Self::Timeout,
+        }
+    }
+}
+
+fn wait_register32(
+    window: &mut IommuMmioWindow<'_>,
+    offset: u64,
+    mask: u32,
+    set: bool,
+    budget: usize,
+) -> Result<(), PollError> {
+    for _ in 0..budget {
+        let value = window.read32(offset).map_err(PollError::Register)?;
+        if (value & mask != 0) == set {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(PollError::Timeout)
+}
+
+fn wait_register64(
+    window: &mut IommuMmioWindow<'_>,
+    offset: u64,
+    mask: u64,
+    set: bool,
+    budget: usize,
+) -> Result<(), PollError> {
+    for _ in 0..budget {
+        let value = window.read64(offset).map_err(PollError::Register)?;
+        if (value & mask != 0) == set {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(PollError::Timeout)
+}
+
+fn recover_edu_dma_controls(
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    window: &mut IommuMmioWindow<'_>,
+    bus_master_may_be_enabled: bool,
+    translation_may_be_enabled: bool,
+) -> bool {
+    let bus_master_disabled = !bus_master_may_be_enabled
+        || pci::qemu_edu_write_command(address, config.command);
+    if !bus_master_disabled {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL recovery_bus_master_disable");
+        return false;
+    }
+
+    let translation_disabled = if translation_may_be_enabled {
+        window.write32(VTD_REG_GCMD, 0).is_ok()
+            && wait_register32(
+                window,
+                VTD_REG_GSTS,
+                GCMD_TRANSLATION_ENABLE,
+                false,
+                MAX_REGISTER_POLLS,
+            )
+            .is_ok()
+    } else {
+        true
+    };
+    if !translation_disabled {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL recovery_translation_disable");
+        return false;
+    }
+
+    let restored = matches!(
+        (window.read32(VTD_REG_GSTS), pci::qemu_edu_config(address)),
+        (Ok(status), Ok(restored))
+            if status & GCMD_TRANSLATION_ENABLE == 0
+                && restored.command == config.command
+    );
+    if !restored {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL recovery_state_verification");
+    }
+    restored
+}
+
+fn invalidate_test_domain(window: &mut IommuMmioWindow<'_>) -> Result<(), SetupError> {
+    // ECAP.IRO is in 16-byte units. The command is the second quadword.
+    let offset = ((window.read64(VTD_REG_ECAP)? >> 8) & 0x3ff) * 16 + 8;
+    if offset < 0x48 || window.read64(offset)? & IOTLB_INVALIDATE != 0 {
+        return Err(SetupError::Device);
+    }
+    window.write64(
+        offset,
+        IOTLB_INVALIDATE | IOTLB_DOMAIN_REQUEST | (u64::from(TEST_DOMAIN) << 32),
+    )?;
+    wait_register64(window, offset, IOTLB_INVALIDATE, false, MAX_REGISTER_POLLS)?;
+    if window.read64(offset)? & IOTLB_ACTUAL_GRANULARITY != IOTLB_DOMAIN_COMPLETED {
+        return Err(SetupError::Device);
+    }
+    Ok(())
+}
+
+fn transfer_test_payload(
+    edu_mmio: *mut u8,
+    source: u64,
+    destination: u64,
+    command: u32,
+) -> Result<(), SetupError> {
+    if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN != 0 {
+        return Err(SetupError::Device);
+    }
+    edu_write64(edu_mmio, EDU_REG_DMA_SOURCE, source);
+    edu_write64(edu_mmio, EDU_REG_DMA_DESTINATION, destination);
+    edu_write64(edu_mmio, EDU_REG_DMA_COUNT, TEST_PAYLOAD.len() as u64);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    edu_write32(edu_mmio, EDU_REG_DMA_COMMAND, EDU_DMA_RUN | command);
+    for _ in 0..MAX_EDU_DMA_POLLS {
+        if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN == 0 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(SetupError::Timeout)
+}
+
+fn verify_mapping_revocation(
+    hhdm: u64,
+    device: PciFunction,
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
+    tables: &mut DmaPageTables<'_>,
+    window: &mut IommuMmioWindow<'_>,
+) -> Result<(), SetupError> {
+    if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
+        return Err(SetupError::Device);
+    }
+    let target = allocate_test_table_page(hhdm)?;
+    let bytes = target.virtual_page.cast::<u8>().as_ptr();
+    // SAFETY: this exclusive PMM frame is still unexposed. Both the input
+    // and output are bounded, disjoint portions of the same pinned page.
+    for (index, value) in TEST_PAYLOAD.iter().copied().enumerate() {
+        unsafe { bytes.add(index).write_volatile(value) };
+    }
+    let policy_device = PciDevice {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    };
+    let policy_permissions = PolicyPermissions {
+        device_read: true,
+        device_write: true,
+    };
+    let pte_permissions = DmaPermissions {
+        device_read: true,
+        device_write: true,
+    };
+    let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48)?;
+    let mut bus_master_may_be_enabled = false;
+    let result = (|| -> Result<(), SetupError> {
+        let (lease, publish) = domain.map(
+            TEST_MAPPING_IOVA,
+            target.physical,
+            PAGE_BYTES,
+            policy_permissions,
+        )?;
+        tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+        window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
+        wait_register32(
+            window,
+            VTD_REG_GSTS,
+            GCMD_TRANSLATION_ENABLE,
+            true,
+            MAX_REGISTER_POLLS,
+        )?;
+        invalidate_test_domain(window)?;
+        domain.record_invalidation_complete(publish)?;
+        let copy_iova = TEST_MAPPING_IOVA + TEST_COPY_OFFSET as u64;
+        let transfer_bytes = TEST_PAYLOAD.len() as u64;
+        let read_allowed = domain.permits_access(
+            policy_device, TEST_MAPPING_IOVA, transfer_bytes, DmaAccess::DeviceRead,
+        );
+        let write_allowed = domain.permits_access(
+            policy_device, copy_iova, transfer_bytes, DmaAccess::DeviceWrite,
+        );
+        if !read_allowed || !write_allowed {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = true;
+        if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+            return Err(SetupError::Device);
+        }
+        transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+        transfer_test_payload(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)?;
+        if !pci::qemu_edu_write_command(address, config.command)
+            || !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command)
+        {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = false;
+        // SAFETY: the transfer completed and bus mastering is disabled. The
+        // pinned page remains exclusively owned and the output stays in bounds.
+        let copy_verified = TEST_PAYLOAD.iter().copied().enumerate().all(|(index, value)| unsafe {
+            bytes.add(index).read_volatile() == value
+                && bytes.add(TEST_COPY_OFFSET + index).read_volatile() == value
+        });
+        if !copy_verified || window.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0 {
+            return Err(SetupError::Device);
+        }
+
+        let revoke = domain.unmap(lease)?;
+        tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+        invalidate_test_domain(window)?;
+        domain.record_invalidation_complete(revoke)?;
+        if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
+            return Err(SetupError::Device);
+        }
+        Ok(())
+    })();
+
+    // Leave the target reserved if a failed transaction leaves uncertain
+    // DMA or translation state.
+    let restored = recover_edu_dma_controls(address, config, window, bus_master_may_be_enabled, true);
+    result?;
+    if !restored || pmm::free_frame(target.physical).is_err() {
+        return Err(SetupError::Device);
+    }
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0",
+    );
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0",
+    );
+    Ok(())
+}
+
+fn program_root_and_invalidate(
+    hhdm: u64,
+    width: u8,
+    device: PciFunction,
+    edu_address: pci::PciAddress,
+    edu_config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
+    window: &mut IommuMmioWindow<'_>,
+) -> bool {
+    let initial_status = match window.read32(VTD_REG_GSTS) {
+        Ok(status) => status,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL status_read={error:?}\n"
+            ));
+            return false;
+        }
+    };
+    if initial_status & (GCMD_TRANSLATION_ENABLE | GSTS_ROOT_TABLE_POINTER_STATUS) != 0 {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unexpected_active_unit");
+        return false;
+    }
+
+    fn verify_edu_dma_fault(
+        address: pci::PciAddress,
+        config: pci::QemuEduConfig,
+        edu_mmio: *mut u8,
+        window: &mut IommuMmioWindow<'_>,
+    ) -> bool {
+        let initial_fsts = match window.read32(VTD_REG_FSTS) {
+            Ok(status) => status,
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_FAIL fault_status_read={error:?}\n"
+                ));
+                return false;
+            }
+        };
+        let initial_frcd = match window.read64(0x228) {
+            Ok(record) => record,
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_FAIL fault_record_read={error:?}\n"
+                ));
+                return false;
+            }
+        };
+        if initial_fsts & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0
+            || initial_frcd & VT_D_FRCD_PRESENT != 0
+        {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL preexisting_fault");
+            return false;
+        }
+
+        let mut timeout_translation = false;
+        let mut timeout_bus_master = false;
+        let timeout_attempt = (|| -> Result<(), SetupError> {
+            timeout_translation = true;
+            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
+            wait_register32(
+                window,
+                VTD_REG_GSTS,
+                GCMD_TRANSLATION_ENABLE,
+                true,
+                MAX_REGISTER_POLLS,
+            )?;
+            timeout_bus_master = true;
+            if !pci::qemu_edu_write_command(
+                address,
+                config.command | (1 << 1) | (1 << 2),
+            ) {
+                return Err(SetupError::Device);
+            }
+            if wait_register32(
+                window,
+                VTD_REG_GSTS,
+                GCMD_TRANSLATION_ENABLE,
+                false,
+                0,
+            ) != Err(PollError::Timeout)
+            {
+                return Err(SetupError::Device);
+            }
+            Ok(())
+        })();
+        let timeout_recovered = recover_edu_dma_controls(
+            address,
+            config,
+            window,
+            timeout_bus_master,
+            timeout_translation,
+        );
+        if timeout_attempt.is_err() || !timeout_recovered {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL timeout_recovery={timeout_attempt:?} recovered={}\n",
+                u8::from(timeout_recovered)
+            ));
+            return false;
+        }
+        serial::write_line(
+            "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0",
+        );
+
+        let mut translation_may_be_enabled = false;
+        let mut bus_master_may_be_enabled = false;
+        let attempt = (|| -> Result<(u32, u64, u64, u8), SetupError> {
+            translation_may_be_enabled = true;
+            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
+            wait_register32(
+                window,
+                VTD_REG_GSTS,
+                GCMD_TRANSLATION_ENABLE,
+                true,
+                MAX_REGISTER_POLLS,
+            )?;
+
+            let active_command = config.command | (1 << 1) | (1 << 2);
+            bus_master_may_be_enabled = true;
+            if !pci::qemu_edu_write_command(address, active_command) {
+                return Err(SetupError::Device);
+            }
+
+            edu_write64(edu_mmio, EDU_REG_DMA_SOURCE, EDU_DMA_SOURCE);
+            edu_write64(edu_mmio, EDU_REG_DMA_DESTINATION, EDU_DMA_BUFFER);
+            edu_write64(edu_mmio, EDU_REG_DMA_COUNT, EDU_DMA_BYTES);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            edu_write32(edu_mmio, EDU_REG_DMA_COMMAND, 1);
+
+            let mut completed = false;
+            let mut polls = 0usize;
+            for poll in 0..MAX_EDU_DMA_POLLS {
+                polls = poll + 1;
+                if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & 1 == 0 {
+                    completed = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed={} polls={} command={:#x}\n",
+                u8::from(completed),
+                polls,
+                edu_read32(edu_mmio, EDU_REG_DMA_COMMAND),
+            ));
+            if !completed {
+                return Err(SetupError::Timeout);
+            }
+
+            let fsts = window.read32(VTD_REG_FSTS)?;
+            let record_address = window.read64(0x220)?;
+            let record = window.read64(0x228)?;
+            let source_id = (u16::from(address.bus) << 8)
+                | (u16::from(address.device) << 3)
+                | u16::from(address.function);
+            let fault_address = record_address & VT_D_FRCD_ADDRESS_MASK;
+            let reason = ((record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAULT_REGS fsts={:#x} fault_addr={:#x} frcd={:#x} sid={:#x} reason={:#x} expected_sid={:#x} expected_iova={:#x}\n",
+                fsts, record_address, record, record as u16, reason,
+                source_id, EDU_DMA_SOURCE,
+            ));
+            if fsts & VT_D_FSTS_PPF == 0
+                || record & VT_D_FRCD_PRESENT == 0
+                || record as u16 != source_id
+                || fault_address != EDU_DMA_SOURCE
+                || reason != VT_D_FRCD_REASON_READ_PERMISSION
+            {
+                return Err(SetupError::Device);
+            }
+            Ok((fsts, record_address, record, reason))
+        })();
+
+        if !recover_edu_dma_controls(
+            address,
+            config,
+            window,
+            bus_master_may_be_enabled,
+            translation_may_be_enabled,
+        ) {
+            return false;
+        }
+
+        match attempt {
+            Ok((fsts, fault_address, record, reason)) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu={:02x}:{:02x}.{} iova={:#x} fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} bme_disabled=1 te_disabled=1\n",
+                    address.bus,
+                    address.device,
+                    address.function,
+                    EDU_DMA_SOURCE,
+                    fsts,
+                    fault_address & VT_D_FRCD_ADDRESS_MASK,
+                    record,
+                    reason,
+                ));
+                true
+            }
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_FAIL dma_attempt={error:?} bme_disabled=1 te_disabled=1\n"
+                ));
+                false
+            }
+        }
+    }
+
+    // Exercise the bounded timeout branch before any hardware writes. The
+    // zero budget guarantees this synthetic timeout cannot delay the boot or
+    // change the unit's disabled state.
+    if wait_register32(
+        window,
+        VTD_REG_GSTS,
+        GCMD_TRANSLATION_ENABLE,
+        true,
+        0,
+    ) != Err(PollError::Timeout)
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL timeout_guard");
+        return false;
+    }
+
+    let result = (|| -> Result<_, SetupError> {
+        let root = allocate_test_table_page(hhdm)?;
+        let context = allocate_test_table_page(hhdm)?;
+        let second_level = [
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+        ];
+        let physical_pages = second_level.each_ref().map(|frame| frame.physical);
+        // SAFETY: the PMM provides exclusive, aligned pages in its HHDM.
+        // Borrow each frame separately so the frames need not be contiguous.
+        let mut pages = second_level.map(|frame| unsafe { &mut *frame.virtual_page.as_ptr() });
+        let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, width)?;
+
+        // Set up the validated device's context while translation is disabled.
+        let context_page = unsafe { &mut *context.virtual_page.as_ptr() };
+        let mut context_table = VtdContextTable::new(
+            context_page,
+            context.physical,
+            device.segment,
+            width,
+        )?;
+        context_table.install_second_level(device, TEST_DOMAIN, tables.root_address())?;
+
+        let root_page = unsafe { &mut *root.virtual_page.as_ptr() };
+        let mut root_table =
+            VtdRootTable::new(root_page, root.physical, device.segment, width)?;
+        root_table.install_context_table(device.bus, &context_table)?;
+        if !root_table.contains_context_table(device.bus, context.physical) {
+            return Err(SetupError::Register(IommuError::CorruptTable));
+        }
+        drop(root_table);
+        drop(context_table);
+
+        window.write64(VTD_REG_RTADDR, root.physical)?;
+        window.write32(VTD_REG_GCMD, GCMD_SET_ROOT_TABLE)?;
+        wait_register32(
+            window,
+            VTD_REG_GSTS,
+            GSTS_ROOT_TABLE_POINTER_STATUS,
+            true,
+            MAX_REGISTER_POLLS,
+        )
+        .map_err(SetupError::from)?;
+        if window.read64(VTD_REG_RTADDR)? != root.physical {
+            return Err(SetupError::Register(IommuError::ForeignTable));
+        }
+
+        window.write64(
+            VTD_REG_CCMD,
+            CCMD_INVALIDATION_COMPLETION | CCMD_GLOBAL_INVALIDATION,
+        )?;
+        wait_register64(
+            window,
+            VTD_REG_CCMD,
+            CCMD_INVALIDATION_COMPLETION,
+            false,
+            MAX_REGISTER_POLLS,
+        )
+        .map_err(SetupError::from)?;
+
+        let status = window.read32(VTD_REG_GSTS)?;
+        if status & GCMD_TRANSLATION_ENABLE != 0 {
+            return Err(SetupError::Register(IommuError::CorruptTable));
+        }
+        verify_mapping_revocation(
+            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window,
+        )?;
+        Ok((root.physical, context.physical, status))
+    })();
+
+    match result {
+        Ok((root, context, status)) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_PROGRAM_OK root={:#x} context={:#x} device={:04x}:{:02x}:{:02x}.{} root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0\n",
+                root,
+                context,
+                device.segment,
+                device.bus,
+                device.device,
+                device.function,
+            ));
+            status & GCMD_TRANSLATION_ENABLE == 0
+                && verify_edu_dma_fault(edu_address, edu_config, edu_mmio, window)
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL root_or_invalidation={error:?}\n"
+            ));
+            false
+        }
+    }
+}
+
+fn aperture_is_not_ram(base: u64, entries: &[&Entry]) -> bool {
+    let Some(end) = base.checked_add(PAGE_BYTES) else {
+        return false;
+    };
+    for entry in entries.iter().copied() {
+        if !matches!(
+            entry.type_,
+            MEMMAP_USABLE
+                | MEMMAP_BOOTLOADER_RECLAIMABLE
+                | MEMMAP_EXECUTABLE_AND_MODULES
+                | MEMMAP_ACPI_RECLAIMABLE
+                | MEMMAP_ACPI_NVS
+                | MEMMAP_FRAMEBUFFER
+        ) {
+            continue;
+        }
+        let Some(region_end) = entry.base.checked_add(entry.length) else {
+            return false;
+        };
+        if base < region_end && entry.base < end {
+            return false;
+        }
+    }
+    true
+}
+
+fn pat_uc_mapping_supported() -> bool {
+    let low: u32;
+    let high: u32;
+    // SAFETY: IA32_PAT is available on x86-64. The read-only MSR access runs
+    // at CPL0; page flags select PAT entry 3 (PWT=1, PCD=1, PAT=0).
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") 0x277_u32,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let pat = (u64::from(high) << 32) | u64::from(low);
+    matches!((pat >> 24) & 0xff, 0x00 | 0x07)
+}
+
+pub fn verify(
+    hhdm: u64,
+    entries: &[&Entry],
+    register_base: u64,
+    physical_address_width: u8,
+    segment: u16,
+    device: PciFunction,
+) -> bool {
+    if segment != 0 || !aperture_is_not_ram(register_base, entries) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unsupported_segment_or_aperture");
+        return false;
+    }
+    if x86_64::instructions::interrupts::are_enabled() {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL interrupts_enabled");
+        return false;
+    }
+    if !pat_uc_mapping_supported() {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL pat_entry_not_uncached");
+        return false;
+    }
+    let pci_address = pci::PciAddress {
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    };
+    let edu = match pci::qemu_edu_config(pci_address) {
+        Ok(config) => config,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL edu_config={error}\n"
+            ));
+            return false;
+        }
+    };
+    if !aperture_is_not_ram(edu.bar0, entries) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL edu_bar_overlaps_ram");
+        return false;
+    }
+
+    let (cr3_frame, _) = Cr3::read();
+    let Some(pml4_va) = hhdm
+        .checked_add(cr3_frame.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())
+    else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_cr3");
+        return false;
+    };
+    let Some(hhdm_va) = VirtAddr::try_new(hhdm).ok() else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_hhdm");
+        return false;
+    };
+    let Some(hhdm_register_va) = hhdm
+        .checked_add(register_base)
+        .and_then(|address| VirtAddr::try_new(address).ok())
+    else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_register_address");
+        return false;
+    };
+    let Some(hhdm_edu_va) = hhdm
+        .checked_add(edu.bar0)
+        .and_then(|address| VirtAddr::try_new(address).ok())
+    else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_edu_address");
+        return false;
+    };
+
+    // SAFETY: boot remains BSP-only with interrupts disabled. CR3 and the
+    // HHDM provide the active page-table root and its RAM-only offset.
+    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
+    if mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
+        || mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT)).is_some()
+        || mapper.translate_addr(hhdm_register_va).is_some()
+        || mapper.translate_addr(hhdm_edu_va).is_some()
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL mapping_alias_or_slot_occupied");
+        return false;
+    }
+
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(TEST_SLOT));
+    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(register_base));
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::NO_EXECUTE;
+    // SAFETY: one vacant test slot is mapped to a page-aligned IOMMU
+    // aperture excluded from RAM, ACPI, boot modules, and framebuffer memory.
+    let Ok(flush) = (unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) }) else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL map");
+        return false;
+    };
+    flush.flush();
+
+    let edu_page = Page::<Size4KiB>::containing_address(VirtAddr::new(EDU_TEST_SLOT));
+    let edu_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(edu.bar0));
+    // SAFETY: the second vacant test slot maps the validated single EDU
+    // register page, which is not RAM and has no HHDM alias.
+    let edu_flush = unsafe { mapper.map_to(edu_page, edu_frame, flags, &mut TableAllocator) };
+    let Ok(edu_flush) = edu_flush else {
+        match mapper.unmap(page) {
+            Ok((_, flush)) => flush.flush(),
+            Err(_) => {
+                serial::write_line("WOLFOS_QEMU_IOMMU_FAIL iommu_mapping_rollback_after_edu_map");
+            }
+        }
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL edu_map");
+        return false;
+    };
+    edu_flush.flush();
+
+    let iommu_mapping_ok = mapper.translate_addr(VirtAddr::new(TEST_SLOT))
+        .map(|address| address.as_u64()) == Some(register_base);
+    let edu_mapping_ok = mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT))
+        .map(|address| address.as_u64()) == Some(edu.bar0);
+    let snapshot = if iommu_mapping_ok && edu_mapping_ok {
+        // SAFETY: the live page is exactly one supervisor-only, NX, UC
+        // register aperture with no HHDM alias. The wrapper bounds all reads.
+        let base = unsafe { NonNull::new_unchecked(TEST_SLOT as *mut u8) };
+        unsafe { IommuMmioWindow::from_mapped(base, register_base, PAGE_BYTES as usize) }
+            .and_then(|mut window| {
+                let version = window.read32(VTD_REG_VERSION)?;
+                let cap = window.read64(VTD_REG_CAP)?;
+                let ecap = window.read64(VTD_REG_ECAP)?;
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_IOMMU_REGS version={:#x} cap={:#x} ecap={:#x} acpi_width={}\n",
+                    version, cap, ecap, physical_address_width,
+                ));
+                let capabilities = match VtdCapabilities::from_snapshot(
+                    register_base,
+                    physical_address_width,
+                    version,
+                    cap,
+                    ecap,
+                ) {
+                    Ok(capabilities) => capabilities,
+                    Err(error) => {
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_QEMU_IOMMU_CAPS_REJECT error={error:?}\n"
+                        ));
+                        return Err(error);
+                    }
+                };
+                if !program_root_and_invalidate(
+                    hhdm,
+                    physical_address_width,
+                    device,
+                    pci_address,
+                    edu,
+                    EDU_TEST_SLOT as *mut u8,
+                    &mut window,
+                ) {
+                    return Err(IommuError::InvalidMmioMapping);
+                }
+                Ok((version, cap, ecap, capabilities))
+            })
+            .ok()
+    } else {
+        None
+    };
+
+    let edu_unmap = mapper.unmap(edu_page);
+    let iommu_unmap = mapper.unmap(page);
+    let mut unmap_ok = true;
+    match edu_unmap {
+        Ok((unmapped, flush)) => {
+            flush.flush();
+            unmap_ok &= unmapped.start_address().as_u64() == edu.bar0;
+        }
+        Err(_) => unmap_ok = false,
+    }
+    match iommu_unmap {
+        Ok((unmapped, flush)) => {
+            flush.flush();
+            unmap_ok &= unmapped.start_address().as_u64() == register_base;
+        }
+        Err(_) => unmap_ok = false,
+    }
+    if !unmap_ok
+        || !iommu_mapping_ok
+        || !edu_mapping_ok
+        || mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
+        || mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT)).is_some()
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL mapping_rollback");
+        return false;
+    }
+
+    let Some((version, cap, ecap, validated)) = snapshot else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL hardware_probe_or_isolation");
+        return false;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_CAPS_OK base={:#x} version={:#x} cap={:#x} ecap={:#x} width={} major={} minor={} uc=1 volatile=1 mapping_rollback=1 root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0\n",
+        validated.register_base,
+        version,
+        cap,
+        ecap,
+        validated.maximum_guest_address_width,
+        validated.major_version,
+        validated.minor_version,
+    ));
+    true
+}
