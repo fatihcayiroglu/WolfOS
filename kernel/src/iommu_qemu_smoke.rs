@@ -42,6 +42,12 @@ const IOTLB_ACTUAL_GRANULARITY: u64 = 3 << 57;
 const IOTLB_DOMAIN_COMPLETED: u64 = 2 << 57;
 const TEST_DOMAIN: u16 = 1;
 const TEST_MAPPING_IOVA: u64 = 0x2000;
+const TEST_COPY_OFFSET: usize = 64;
+const TEST_PAYLOAD: [u8; 16] = *b"WolfOS DMA proof";
+const _: () = assert!(
+    TEST_PAYLOAD.len() <= TEST_COPY_OFFSET
+        && TEST_COPY_OFFSET + TEST_PAYLOAD.len() <= PAGE_BYTES as usize
+);
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const MAX_EDU_DMA_POLLS: usize = 100_000_000;
 const EDU_DMA_SOURCE: u64 = 0x1000;
@@ -51,6 +57,8 @@ const EDU_REG_DMA_SOURCE: usize = 0x80;
 const EDU_REG_DMA_DESTINATION: usize = 0x88;
 const EDU_REG_DMA_COUNT: usize = 0x90;
 const EDU_REG_DMA_COMMAND: usize = 0x98;
+const EDU_DMA_RUN: u32 = 1;
+const EDU_DMA_TO_RAM: u32 = 1 << 1;
 const VT_D_FSTS_PPF: u32 = 1 << 1;
 const VT_D_FSTS_PFO: u32 = 1;
 const VT_D_FRCD_PRESENT: u64 = 1 << 63;
@@ -236,11 +244,36 @@ fn invalidate_test_domain(window: &mut IommuMmioWindow<'_>) -> Result<(), SetupE
     Ok(())
 }
 
+fn transfer_test_payload(
+    edu_mmio: *mut u8,
+    source: u64,
+    destination: u64,
+    command: u32,
+) -> Result<(), SetupError> {
+    if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN != 0 {
+        return Err(SetupError::Device);
+    }
+    edu_write64(edu_mmio, EDU_REG_DMA_SOURCE, source);
+    edu_write64(edu_mmio, EDU_REG_DMA_DESTINATION, destination);
+    edu_write64(edu_mmio, EDU_REG_DMA_COUNT, TEST_PAYLOAD.len() as u64);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    edu_write32(edu_mmio, EDU_REG_DMA_COMMAND, EDU_DMA_RUN | command);
+    for _ in 0..MAX_EDU_DMA_POLLS {
+        if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN == 0 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(SetupError::Timeout)
+}
+
 fn verify_mapping_revocation(
     hhdm: u64,
     device: PciFunction,
     address: pci::PciAddress,
     config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
     tables: &mut DmaPageTables<'_>,
     window: &mut IommuMmioWindow<'_>,
 ) -> Result<(), SetupError> {
@@ -248,6 +281,12 @@ fn verify_mapping_revocation(
         return Err(SetupError::Device);
     }
     let target = allocate_test_table_page(hhdm)?;
+    let bytes = target.virtual_page.cast::<u8>().as_ptr();
+    // SAFETY: this exclusive PMM frame is still unexposed. Both the input
+    // and output are bounded, disjoint portions of the same pinned page.
+    for (index, value) in TEST_PAYLOAD.iter().copied().enumerate() {
+        unsafe { bytes.add(index).write_volatile(value) };
+    }
     let policy_device = PciDevice {
         segment: device.segment,
         bus: device.bus,
@@ -256,13 +295,14 @@ fn verify_mapping_revocation(
     };
     let policy_permissions = PolicyPermissions {
         device_read: true,
-        device_write: false,
+        device_write: true,
     };
     let pte_permissions = DmaPermissions {
         device_read: true,
-        device_write: false,
+        device_write: true,
     };
     let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48)?;
+    let mut bus_master_may_be_enabled = false;
     let result = (|| -> Result<(), SetupError> {
         let (lease, publish) = domain.map(
             TEST_MAPPING_IOVA,
@@ -281,9 +321,36 @@ fn verify_mapping_revocation(
         )?;
         invalidate_test_domain(window)?;
         domain.record_invalidation_complete(publish)?;
-        if !domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead)
-            || domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceWrite)
+        let copy_iova = TEST_MAPPING_IOVA + TEST_COPY_OFFSET as u64;
+        let transfer_bytes = TEST_PAYLOAD.len() as u64;
+        let read_allowed = domain.permits_access(
+            policy_device, TEST_MAPPING_IOVA, transfer_bytes, DmaAccess::DeviceRead,
+        );
+        let write_allowed = domain.permits_access(
+            policy_device, copy_iova, transfer_bytes, DmaAccess::DeviceWrite,
+        );
+        if !read_allowed || !write_allowed {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = true;
+        if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+            return Err(SetupError::Device);
+        }
+        transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+        transfer_test_payload(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)?;
+        if !pci::qemu_edu_write_command(address, config.command)
+            || !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command)
         {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = false;
+        // SAFETY: the transfer completed and bus mastering is disabled. The
+        // pinned page remains exclusively owned and the output stays in bounds.
+        let copy_verified = TEST_PAYLOAD.iter().copied().enumerate().all(|(index, value)| unsafe {
+            bytes.add(index).read_volatile() == value
+                && bytes.add(TEST_COPY_OFFSET + index).read_volatile() == value
+        });
+        if !copy_verified || window.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0 {
             return Err(SetupError::Device);
         }
 
@@ -298,14 +365,17 @@ fn verify_mapping_revocation(
     })();
 
     // Leave the target reserved if a failed transaction leaves uncertain
-    // translation state. EDU bus mastering stays off throughout this proof.
-    let restored = recover_edu_dma_controls(address, config, window, false, true);
+    // DMA or translation state.
+    let restored = recover_edu_dma_controls(address, config, window, bus_master_may_be_enabled, true);
     result?;
     if !restored || pmm::free_frame(target.physical).is_err() {
         return Err(SetupError::Device);
     }
     serial::write_line(
         "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0",
+    );
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0",
     );
     Ok(())
 }
@@ -597,7 +667,9 @@ fn program_root_and_invalidate(
         if status & GCMD_TRANSLATION_ENABLE != 0 {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
-        verify_mapping_revocation(hhdm, device, edu_address, edu_config, &mut tables, window)?;
+        verify_mapping_revocation(
+            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window,
+        )?;
         Ok((root.physical, context.physical, status))
     })();
 
