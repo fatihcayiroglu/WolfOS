@@ -69,6 +69,11 @@ publication invalidation completion. Unmapping revokes policy access
 immediately, including cancellation while publication is pending. The slot
 and address ranges remain reserved until revocation completion is recorded.
 A quarantined device rejects pending publication and still allows revocation.
+An exact failed invalidation report permanently quarantines its software
+domain and retains the affected range. A revocation retry has a new attempt
+identifier. Completions from a failed attempt cannot release the range. The
+existing VT-d emulator probe records backend failures and leaves its target
+frame reserved on failure.
 Mapping leases and completion requests carry a unique ledger instance ID.
 Recreating a ledger for the same PCI function and numerical domain ID does
 not authorize previous requests. Hardware ID reuse still requires verified

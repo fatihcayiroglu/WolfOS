@@ -19,7 +19,8 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
-    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, PciDevice,
+    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, InvalidationRequest,
+    PciDevice,
 };
 use crate::iommu_backend::{
     DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
@@ -245,6 +246,19 @@ fn invalidate_test_domain(window: &mut IommuMmioWindow<'_>) -> Result<(), SetupE
     Ok(())
 }
 
+fn complete_test_invalidation(
+    domain: &mut DmaDomain<1>,
+    request: InvalidationRequest,
+    program_and_invalidate: impl FnOnce() -> Result<(), SetupError>,
+) -> Result<(), SetupError> {
+    if let Err(error) = program_and_invalidate() {
+        domain.record_invalidation_failed(request)?;
+        return Err(error);
+    }
+    domain.record_invalidation_complete(request)?;
+    Ok(())
+}
+
 fn transfer_test_payload(
     edu_mmio: *mut u8,
     source: u64,
@@ -311,17 +325,18 @@ fn verify_mapping_revocation(
             PAGE_BYTES,
             policy_permissions,
         )?;
-        tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
-        window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
-        wait_register32(
-            window,
-            VTD_REG_GSTS,
-            GCMD_TRANSLATION_ENABLE,
-            true,
-            MAX_REGISTER_POLLS,
-        )?;
-        invalidate_test_domain(window)?;
-        domain.record_invalidation_complete(publish)?;
+        complete_test_invalidation(&mut domain, publish, || {
+            tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
+            wait_register32(
+                window,
+                VTD_REG_GSTS,
+                GCMD_TRANSLATION_ENABLE,
+                true,
+                MAX_REGISTER_POLLS,
+            )?;
+            invalidate_test_domain(window)
+        })?;
         let copy_iova = TEST_MAPPING_IOVA + TEST_COPY_OFFSET as u64;
         let transfer_bytes = TEST_PAYLOAD.len() as u64;
         let read_allowed = domain.permits_access(
@@ -356,9 +371,10 @@ fn verify_mapping_revocation(
         }
 
         let revoke = domain.unmap(lease)?;
-        tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
-        invalidate_test_domain(window)?;
-        domain.record_invalidation_complete(revoke)?;
+        complete_test_invalidation(&mut domain, revoke, || {
+            tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+            invalidate_test_domain(window)
+        })?;
         if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
             return Err(SetupError::Device);
         }
