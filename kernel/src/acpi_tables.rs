@@ -24,7 +24,9 @@ pub struct Sdt<'a> {
 }
 
 pub fn sdt_length(header: &[u8]) -> Result<usize, TableError> {
-    if header.len() < SDT_HEADER_LEN { return Err(TableError::TooShort); }
+    if header.len() < SDT_HEADER_LEN {
+        return Err(TableError::TooShort);
+    }
     let length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
     if !(SDT_HEADER_LEN..=MAX_SDT_LENGTH).contains(&length) {
         return Err(TableError::InvalidLength);
@@ -34,10 +36,17 @@ pub fn sdt_length(header: &[u8]) -> Result<usize, TableError> {
 
 pub fn parse_sdt(bytes: &[u8]) -> Result<Sdt<'_>, TableError> {
     let length = sdt_length(bytes)?;
-    if bytes.len() < length { return Err(TableError::TooShort); }
+    if bytes.len() < length {
+        return Err(TableError::TooShort);
+    }
     let bytes = &bytes[..length];
-    if !crate_checksum(bytes) { return Err(TableError::BadChecksum); }
-    Ok(Sdt { signature: bytes[0..4].try_into().unwrap(), bytes })
+    if !crate_checksum(bytes) {
+        return Err(TableError::BadChecksum);
+    }
+    Ok(Sdt {
+        signature: bytes[0..4].try_into().unwrap(),
+        bytes,
+    })
 }
 
 fn crate_checksum(bytes: &[u8]) -> bool {
@@ -58,9 +67,14 @@ impl<'a> RootTable<'a> {
         if (table.bytes.len() - SDT_HEADER_LEN) % stride != 0 {
             return Err(TableError::InvalidRootEntries);
         }
-        Ok(Self { bytes: &table.bytes[SDT_HEADER_LEN..], stride })
+        Ok(Self {
+            bytes: &table.bytes[SDT_HEADER_LEN..],
+            stride,
+        })
     }
-    pub fn len(&self) -> usize { self.bytes.len() / self.stride }
+    pub fn len(&self) -> usize {
+        self.bytes.len() / self.stride
+    }
     pub fn physical_at(&self, index: usize) -> Option<u64> {
         let start = index.checked_mul(self.stride)?;
         let end = start.checked_add(self.stride)?;
@@ -85,40 +99,61 @@ pub struct MadtSummary {
 }
 
 pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
-    if table.signature != *b"APIC" { return Err(TableError::WrongSignature); }
+    if table.signature != *b"APIC" {
+        return Err(TableError::WrongSignature);
+    }
     let bytes = table.bytes;
-    if bytes.len() < MADT_FIXED_LEN { return Err(TableError::TooShort); }
+    if bytes.len() < MADT_FIXED_LEN {
+        return Err(TableError::TooShort);
+    }
     let mut summary = MadtSummary {
         local_apic_phys: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
         flags: u32::from_le_bytes(bytes[40..44].try_into().unwrap()),
-        enabled_lapic: 0, enabled_x2apic: 0, online_capable: 0,
-        io_apics: 0, entries: 0,
+        enabled_lapic: 0,
+        enabled_x2apic: 0,
+        online_capable: 0,
+        io_apics: 0,
+        entries: 0,
     };
     let mut cursor = MADT_FIXED_LEN;
     while cursor < bytes.len() {
-        if bytes.len() - cursor < 2 { return Err(TableError::InvalidMadtEntry); }
+        if bytes.len() - cursor < 2 {
+            return Err(TableError::InvalidMadtEntry);
+        }
         let kind = bytes[cursor];
-        let length = bytes[cursor+1] as usize;
+        let length = bytes[cursor + 1] as usize;
         if length < 2 || length > bytes.len() - cursor {
             return Err(TableError::InvalidMadtEntry);
         }
-        let entry = &bytes[cursor..cursor+length];
+        let entry = &bytes[cursor..cursor + length];
         match kind {
             0 => {
-                if length < 8 { return Err(TableError::InvalidMadtEntry); }
+                if length < 8 {
+                    return Err(TableError::InvalidMadtEntry);
+                }
                 let flags = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                if flags & 1 != 0 { summary.enabled_lapic += 1; }
-                else if flags & 2 != 0 { summary.online_capable += 1; }
+                if flags & 1 != 0 {
+                    summary.enabled_lapic += 1;
+                } else if flags & 2 != 0 {
+                    summary.online_capable += 1;
+                }
             }
             1 => {
-                if length < 12 { return Err(TableError::InvalidMadtEntry); }
+                if length < 12 {
+                    return Err(TableError::InvalidMadtEntry);
+                }
                 summary.io_apics += 1;
             }
             9 => {
-                if length < 16 { return Err(TableError::InvalidMadtEntry); }
+                if length < 16 {
+                    return Err(TableError::InvalidMadtEntry);
+                }
                 let flags = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-                if flags & 1 != 0 { summary.enabled_x2apic += 1; }
-                else if flags & 2 != 0 { summary.online_capable += 1; }
+                if flags & 1 != 0 {
+                    summary.enabled_x2apic += 1;
+                } else if flags & 2 != 0 {
+                    summary.online_capable += 1;
+                }
             }
             _ => {} // Unknown ACPI subtable types are forward-compatible.
         }
@@ -138,10 +173,156 @@ pub struct DmarSummary {
     pub device_scopes: usize,
 }
 
+pub const MAX_DMAR_PATH_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarPathEntry {
+    pub device: u8,
+    pub function: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarDeviceScope {
+    pub scope_type: u8,
+    pub enumeration_id: u8,
+    pub start_bus: u8,
+    pub path: [DmarPathEntry; MAX_DMAR_PATH_DEPTH],
+    pub path_length: usize,
+}
+
+pub struct DmarScopeIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl Iterator for DmarScopeIter<'_> {
+    type Item = Result<DmarDeviceScope, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor == self.bytes.len() {
+            return None;
+        }
+        let remaining = self.bytes.len() - self.cursor;
+        if remaining < 8 {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let scope = &self.bytes[self.cursor..];
+        let length = usize::from(scope[1]);
+        if !(8..=remaining).contains(&length)
+            || (length - 6) % 2 != 0
+            || !(1..=5).contains(&scope[0])
+            || scope[2..4] != [0, 0]
+        {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let path_length = (length - 6) / 2;
+        if path_length > MAX_DMAR_PATH_DEPTH {
+            self.cursor = self.bytes.len();
+            return Some(Err(TableError::InvalidDmar));
+        }
+        let mut path = [DmarPathEntry {
+            device: 0,
+            function: 0,
+        }; MAX_DMAR_PATH_DEPTH];
+        for (index, entry) in scope[6..length].chunks_exact(2).enumerate() {
+            let device = entry[0];
+            let function = entry[1];
+            if device >= 32 || function >= 8 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            path[index] = DmarPathEntry { device, function };
+        }
+        self.cursor += length;
+        Some(Ok(DmarDeviceScope {
+            scope_type: scope[0],
+            enumeration_id: scope[4],
+            start_bus: scope[5],
+            path,
+            path_length,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct DmarUnit<'a> {
+    pub segment: u16,
+    pub register_base: u64,
+    pub include_all_pci_devices: bool,
+    scope_bytes: &'a [u8],
+}
+
+impl DmarUnit<'_> {
+    pub fn scopes(&self) -> DmarScopeIter<'_> {
+        DmarScopeIter {
+            bytes: self.scope_bytes,
+            cursor: 0,
+        }
+    }
+}
+
+pub struct DmarUnitIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Iterator for DmarUnitIter<'a> {
+    type Item = Result<DmarUnit<'a>, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor < self.bytes.len() {
+            let remaining = self.bytes.len() - self.cursor;
+            if remaining < 4 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            let structure = &self.bytes[self.cursor..];
+            let kind = u16::from_le_bytes([structure[0], structure[1]]);
+            let length = usize::from(u16::from_le_bytes([structure[2], structure[3]]));
+            if length < 4 || length > remaining {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            self.cursor += length;
+            if kind != 0 {
+                continue;
+            }
+            if length < 16 || structure[4] & !1 != 0 || structure[5] != 0 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            let scope_bytes = &structure[16..length];
+            if count_dmar_scopes(scope_bytes, 0).is_err() {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidDmar));
+            }
+            return Some(Ok(DmarUnit {
+                segment: u16::from_le_bytes([structure[6], structure[7]]),
+                register_base: u64::from_le_bytes(structure[8..16].try_into().unwrap()),
+                include_all_pci_devices: structure[4] & 1 != 0,
+                scope_bytes,
+            }));
+        }
+        None
+    }
+}
+
+pub fn dmar_units<'a>(table: &Sdt<'a>) -> Result<DmarUnitIter<'a>, TableError> {
+    parse_dmar(table)?;
+    Ok(DmarUnitIter {
+        bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..],
+        cursor: 0,
+    })
+}
+
 fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableError> {
     let mut count = 0;
     while cursor < bytes.len() {
-        if bytes.len() - cursor < 2 { return Err(TableError::InvalidDmar); }
+        if bytes.len() - cursor < 2 {
+            return Err(TableError::InvalidDmar);
+        }
         let length = usize::from(bytes[cursor + 1]);
         if length < 8 || length > bytes.len() - cursor || (length - 6) % 2 != 0 {
             return Err(TableError::InvalidDmar);
@@ -155,9 +336,13 @@ fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableErro
 /// Parse Intel DMAR structure boundaries only. This discovers firmware's
 /// remapping description; it does not enable translation or authorize DMA.
 pub fn parse_dmar(table: &Sdt<'_>) -> Result<DmarSummary, TableError> {
-    if table.signature != *b"DMAR" { return Err(TableError::WrongSignature); }
+    if table.signature != *b"DMAR" {
+        return Err(TableError::WrongSignature);
+    }
     let bytes = table.bytes;
-    if bytes.len() < IOMMU_TABLE_FIXED_LEN { return Err(TableError::InvalidDmar); }
+    if bytes.len() < IOMMU_TABLE_FIXED_LEN {
+        return Err(TableError::InvalidDmar);
+    }
     let host_address_width = bytes[36];
     let flags = bytes[37];
     if host_address_width > 63 || flags & !0x07 != 0 || bytes[38..48].iter().any(|b| *b != 0) {
@@ -173,7 +358,9 @@ pub fn parse_dmar(table: &Sdt<'_>) -> Result<DmarSummary, TableError> {
     };
     let mut cursor = IOMMU_TABLE_FIXED_LEN;
     while cursor < bytes.len() {
-        if bytes.len() - cursor < 4 { return Err(TableError::InvalidDmar); }
+        if bytes.len() - cursor < 4 {
+            return Err(TableError::InvalidDmar);
+        }
         let kind = u16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap());
         let length = usize::from(u16::from_le_bytes(
             bytes[cursor + 2..cursor + 4].try_into().unwrap(),
@@ -184,22 +371,32 @@ pub fn parse_dmar(table: &Sdt<'_>) -> Result<DmarSummary, TableError> {
         let structure = &bytes[cursor..cursor + length];
         match kind {
             0 => {
-                if length < 16 { return Err(TableError::InvalidDmar); }
+                if length < 16 {
+                    return Err(TableError::InvalidDmar);
+                }
                 let base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
-                if base == 0 || base & 0xfff != 0 { return Err(TableError::InvalidDmar); }
+                if base == 0 || base & 0xfff != 0 {
+                    return Err(TableError::InvalidDmar);
+                }
                 summary.remapping_units += 1;
                 summary.device_scopes += count_dmar_scopes(structure, 16)?;
             }
             1 => {
-                if length < 24 { return Err(TableError::InvalidDmar); }
+                if length < 24 {
+                    return Err(TableError::InvalidDmar);
+                }
                 let base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
                 let end = u64::from_le_bytes(structure[16..24].try_into().unwrap());
-                if base > end { return Err(TableError::InvalidDmar); }
+                if base > end {
+                    return Err(TableError::InvalidDmar);
+                }
                 summary.reserved_regions += 1;
                 summary.device_scopes += count_dmar_scopes(structure, 24)?;
             }
             2 => {
-                if length < 8 { return Err(TableError::InvalidDmar); }
+                if length < 8 {
+                    return Err(TableError::InvalidDmar);
+                }
                 summary.device_scopes += count_dmar_scopes(structure, 8)?;
             }
             3 if length < 20 => return Err(TableError::InvalidDmar),
@@ -224,15 +421,22 @@ pub struct IvrsSummary {
 /// Parse AMD IVRS structure boundaries and count IVHD-family declarations.
 /// Device-entry interpretation and IOMMU programming are intentionally absent.
 pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
-    if table.signature != *b"IVRS" { return Err(TableError::WrongSignature); }
+    if table.signature != *b"IVRS" {
+        return Err(TableError::WrongSignature);
+    }
     let bytes = table.bytes;
     if bytes.len() < IOMMU_TABLE_FIXED_LEN || bytes[40..48].iter().any(|b| *b != 0) {
         return Err(TableError::InvalidIvrs);
     }
-    let mut summary = IvrsSummary { structures: 0, hardware_blocks: 0 };
+    let mut summary = IvrsSummary {
+        structures: 0,
+        hardware_blocks: 0,
+    };
     let mut cursor = IOMMU_TABLE_FIXED_LEN;
     while cursor < bytes.len() {
-        if bytes.len() - cursor < 4 { return Err(TableError::InvalidIvrs); }
+        if bytes.len() - cursor < 4 {
+            return Err(TableError::InvalidIvrs);
+        }
         let kind = bytes[cursor];
         let length = usize::from(u16::from_le_bytes(
             bytes[cursor + 2..cursor + 4].try_into().unwrap(),
@@ -241,12 +445,16 @@ pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
             return Err(TableError::InvalidIvrs);
         }
         if matches!(kind, 0x10 | 0x11 | 0x40) {
-            if length < 24 {
+            let fixed_length = match kind {
+                0x10 => 24,
+                0x11 => 40,
+                0x40 => 32,
+                _ => unreachable!(),
+            };
+            if length < fixed_length {
                 return Err(TableError::InvalidIvrs);
             }
-            let base = u64::from_le_bytes(
-                bytes[cursor + 8..cursor + 16].try_into().unwrap(),
-            );
+            let base = u64::from_le_bytes(bytes[cursor + 8..cursor + 16].try_into().unwrap());
             if base == 0 || base & 0xfff != 0 {
                 return Err(TableError::InvalidIvrs);
             }
@@ -256,6 +464,152 @@ pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
         cursor += length;
     }
     Ok(summary)
+}
+
+/// Fixed IVHD header fields needed to identify an AMD IOMMU register block.
+/// Device-table entries remain opaque until their format is fully decoded.
+#[derive(Clone, Copy)]
+pub struct IvrsHardwareBlock<'a> {
+    pub kind: u8,
+    pub flags: u8,
+    pub device_id: u16,
+    pub capability_offset: u16,
+    pub register_base: u64,
+    pub segment: u16,
+    device_entries: &'a [u8],
+}
+
+impl IvrsHardwareBlock<'_> {
+    /// Validate the complete device-entry list and check whether it covers
+    /// this requester ID. Unknown, malformed, or unclosed ranges fail closed.
+    pub fn contains_device(&self, device_id: u16) -> Result<bool, TableError> {
+        let mut cursor = 0;
+        let mut range_start: Option<(u16, Option<u16>)> = None;
+        let mut found = false;
+        while cursor < self.device_entries.len() {
+            let remaining = self.device_entries.len() - cursor;
+            let entry = &self.device_entries[cursor..];
+            let kind = entry[0];
+            let entry_bytes = match kind {
+                0x00 | 0x01 | 0x02 | 0x03 | 0x04 => 4,
+                0x05 | 0x42 | 0x43 | 0x46 | 0x47 | 0x48 => 8,
+                _ => return Err(TableError::InvalidIvrs),
+            };
+            if remaining < entry_bytes {
+                return Err(TableError::InvalidIvrs);
+            }
+            if matches!(kind, 0x03 | 0x43 | 0x47) {
+                if range_start.is_some() {
+                    return Err(TableError::InvalidIvrs);
+                }
+                let alias_start = (kind == 0x43)
+                    .then(|| u16::from_le_bytes([entry[4], entry[5]]));
+                range_start = Some((
+                    u16::from_le_bytes([entry[1], entry[2]]),
+                    alias_start,
+                ));
+            } else if kind == 0x04 {
+                let Some((start, alias_start)) = range_start.take() else {
+                    return Err(TableError::InvalidIvrs);
+                };
+                let end = u16::from_le_bytes([entry[1], entry[2]]);
+                if start > end {
+                    return Err(TableError::InvalidIvrs);
+                }
+                found |= (start..=end).contains(&device_id);
+                if let Some(alias_start) = alias_start {
+                    let Some(alias_end) = alias_start.checked_add(end - start) else {
+                        return Err(TableError::InvalidIvrs);
+                    };
+                    found |= (alias_start..=alias_end).contains(&device_id);
+                }
+            } else {
+                match kind {
+                    0x01 => found = true,
+                    0x02 | 0x46 => {
+                        found |= u16::from_le_bytes([entry[1], entry[2]]) == device_id;
+                    }
+                    0x42 => {
+                        let source = u16::from_le_bytes([entry[1], entry[2]]);
+                        let alias = u16::from_le_bytes([entry[4], entry[5]]);
+                        found |= source == device_id || alias == device_id;
+                    }
+                    _ => {}
+                }
+            }
+            cursor += entry_bytes;
+        }
+        if range_start.is_some() {
+            return Err(TableError::InvalidIvrs);
+        }
+        Ok(found)
+    }
+}
+
+pub struct IvrsHardwareIter<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> Iterator for IvrsHardwareIter<'a> {
+    type Item = Result<IvrsHardwareBlock<'a>, TableError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cursor < self.bytes.len() {
+            let remaining = self.bytes.len() - self.cursor;
+            if remaining < 4 {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            let structure = &self.bytes[self.cursor..];
+            let kind = structure[0];
+            let length = usize::from(u16::from_le_bytes([structure[2], structure[3]]));
+            if length < 4 || length > remaining {
+                self.cursor = self.bytes.len();
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            self.cursor += length;
+            if !matches!(kind, 0x10 | 0x11 | 0x40) {
+                continue;
+            }
+            let fixed_length = match kind {
+                0x10 => 24,
+                0x11 => 40,
+                0x40 => 32,
+                _ => return Some(Err(TableError::InvalidIvrs)),
+            };
+            if length < fixed_length {
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            let register_base = u64::from_le_bytes(structure[8..16].try_into().unwrap());
+            if register_base == 0 || register_base & 0xfff != 0 {
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            let device_entries = &structure[fixed_length..length];
+            let block = IvrsHardwareBlock {
+                kind,
+                flags: structure[1],
+                device_id: u16::from_le_bytes([structure[4], structure[5]]),
+                capability_offset: u16::from_le_bytes([structure[6], structure[7]]),
+                register_base,
+                segment: u16::from_le_bytes([structure[16], structure[17]]),
+                device_entries,
+            };
+            if block.contains_device(u16::MAX).is_err() {
+                return Some(Err(TableError::InvalidIvrs));
+            }
+            return Some(Ok(block));
+        }
+        None
+    }
+}
+
+pub fn ivrs_hardware_blocks<'a>(table: &Sdt<'a>) -> Result<IvrsHardwareIter<'a>, TableError> {
+    parse_ivrs(table)?;
+    Ok(IvrsHardwareIter {
+        bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..],
+        cursor: 0,
+    })
 }
 
 #[cfg(test)]
@@ -289,15 +643,18 @@ mod tests {
         r[36..40].copy_from_slice(&0xabcd_4000u32.to_le_bytes());
         checksum(&mut r[..40]);
         let t = parse_sdt(&r).unwrap();
-        assert_eq!(RootTable::parse(&t).unwrap().physical_at(0), Some(0xabcd_4000));
+        assert_eq!(
+            RootTable::parse(&t).unwrap().physical_at(0),
+            Some(0xabcd_4000)
+        );
     }
     #[test]
     fn madt_counts_enabled_cpu_and_io_apic() {
-        let mut m = sdt(b"APIC", 44+8+12+16);
+        let mut m = sdt(b"APIC", 44 + 8 + 12 + 16);
         m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
-        m[44..52].copy_from_slice(&[0,8,0,1,1,0,0,0]);
-        m[52..64].copy_from_slice(&[1,12,2,0,0,0,0xc0,0xfe,0,0,0,0]);
-        m[64..80].copy_from_slice(&[9,16,0,0,1,0,0,0,1,0,0,0,2,0,0,0]);
+        m[44..52].copy_from_slice(&[0, 8, 0, 1, 1, 0, 0, 0]);
+        m[52..64].copy_from_slice(&[1, 12, 2, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        m[64..80].copy_from_slice(&[9, 16, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
         checksum(&mut m[..80]);
         let table = parse_sdt(&m).unwrap();
         let info = parse_madt(&table).unwrap();
@@ -313,7 +670,10 @@ mod tests {
         assert_eq!(parse_sdt(&x).err(), Some(TableError::BadChecksum));
         let invalid_root = sdt(b"XSDT", 41);
         let table = parse_sdt(&invalid_root).unwrap();
-        assert!(matches!(RootTable::parse(&table), Err(TableError::InvalidRootEntries)));
+        assert!(matches!(
+            RootTable::parse(&table),
+            Err(TableError::InvalidRootEntries)
+        ));
         let mut m = sdt(b"APIC", 46);
         m[44..46].copy_from_slice(&[0, 0]);
         checksum(&mut m[..46]);
@@ -345,6 +705,64 @@ mod tests {
                 device_scopes: 0,
             }),
         );
+    }
+
+    #[test]
+    fn dmar_unit_iterator_exposes_register_base_and_exact_pci_scope_path() {
+        let mut bytes = sdt(b"DMAR", 48 + 16 + 8);
+        bytes[36] = 39;
+        bytes[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bytes[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&0x1234u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[64..72].copy_from_slice(&[1, 8, 0, 0, 7, 0x40, 3, 1]);
+        checksum(&mut bytes[..72]);
+        let table = parse_sdt(&bytes[..72]).unwrap();
+        let mut units = dmar_units(&table).unwrap();
+        let unit = units.next().unwrap().unwrap();
+        assert_eq!(unit.segment, 0x1234);
+        assert_eq!(unit.register_base, 0xfed9_0000);
+        assert!(!unit.include_all_pci_devices);
+        let scope = unit.scopes().next().unwrap().unwrap();
+        assert_eq!(scope.scope_type, 1);
+        assert_eq!(scope.enumeration_id, 7);
+        assert_eq!(scope.start_bus, 0x40);
+        assert_eq!(scope.path_length, 1);
+        assert_eq!(
+            scope.path[0],
+            DmarPathEntry {
+                device: 3,
+                function: 1
+            }
+        );
+        assert!(units.next().is_none());
+    }
+
+    #[test]
+    fn dmar_scope_iterator_rejects_invalid_device_paths_and_reserved_flags() {
+        let mut bad_path = sdt(b"DMAR", 48 + 16 + 8);
+        bad_path[36] = 39;
+        bad_path[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_path[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bad_path[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bad_path[64..72].copy_from_slice(&[1, 8, 0, 0, 0, 0, 32, 0]);
+        checksum(&mut bad_path[..72]);
+        let table = parse_sdt(&bad_path[..72]).unwrap();
+        let unit = dmar_units(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(unit.scopes().next(), Some(Err(TableError::InvalidDmar)));
+
+        let mut bad_flags = sdt(b"DMAR", 48 + 16);
+        bad_flags[36] = 39;
+        bad_flags[48..50].copy_from_slice(&0u16.to_le_bytes());
+        bad_flags[50..52].copy_from_slice(&16u16.to_le_bytes());
+        bad_flags[52] = 0x80;
+        bad_flags[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        checksum(&mut bad_flags[..64]);
+        let table = parse_sdt(&bad_flags[..64]).unwrap();
+        assert!(matches!(
+            dmar_units(&table).unwrap().next(),
+            Some(Err(TableError::InvalidDmar)),
+        ));
     }
 
     #[test]
@@ -393,14 +811,32 @@ mod tests {
     fn ivrs_counts_known_hardware_blocks_and_rejects_malformed_records() {
         let mut bytes = sdt(b"IVRS", 48 + 24);
         bytes[48] = 0x10;
+        bytes[49] = 0x5a;
         bytes[50..52].copy_from_slice(&24u16.to_le_bytes());
+        bytes[52..54].copy_from_slice(&0x4321u16.to_le_bytes());
+        bytes[54..56].copy_from_slice(&0x80u16.to_le_bytes());
         bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[64..66].copy_from_slice(&0x1234u16.to_le_bytes());
         checksum(&mut bytes[..72]);
         let table = parse_sdt(&bytes[..72]).unwrap();
         assert_eq!(
             parse_ivrs(&table),
-            Ok(IvrsSummary { structures: 1, hardware_blocks: 1 }),
+            Ok(IvrsSummary {
+                structures: 1,
+                hardware_blocks: 1
+            }),
         );
+        let block = ivrs_hardware_blocks(&table)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(block.kind, 0x10);
+        assert_eq!(block.flags, 0x5a);
+        assert_eq!(block.device_id, 0x4321);
+        assert_eq!(block.capability_offset, 0x80);
+        assert_eq!(block.register_base, 0xfed9_0000);
+        assert_eq!(block.segment, 0x1234);
 
         let mut truncated = sdt(b"IVRS", 68);
         truncated[48] = 0x10;
@@ -408,6 +844,91 @@ mod tests {
         checksum(&mut truncated[..68]);
         assert_eq!(
             parse_ivrs(&parse_sdt(&truncated[..68]).unwrap()),
+            Err(TableError::InvalidIvrs),
+        );
+    }
+
+    #[test]
+    fn ivrs_hardware_block_matches_device_select_ranges_and_aliases() {
+        let mut bytes = sdt(b"IVRS", 48 + 24 + 4 + 8 + 4 + 4 + 8 + 4);
+        bytes[48] = 0x10;
+        bytes[50..52].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        let entries = 72;
+        bytes[entries..entries + 4].copy_from_slice(&[0x02, 0x34, 0x12, 0]);
+        bytes[entries + 4..entries + 12].copy_from_slice(&[0x42, 0x78, 0x56, 0, 0xbc, 0x9a, 0, 0]);
+        bytes[entries + 12..entries + 16].copy_from_slice(&[0x03, 0x00, 0x20, 0]);
+        bytes[entries + 16..entries + 20].copy_from_slice(&[0x04, 0xff, 0x20, 0]);
+        bytes[entries + 20..entries + 28]
+            .copy_from_slice(&[0x43, 0x00, 0x30, 0, 0x00, 0x40, 0, 0]);
+        bytes[entries + 28..entries + 32].copy_from_slice(&[0x04, 1, 0x30, 0]);
+        checksum(&mut bytes[..104]);
+        let table = parse_sdt(&bytes[..104]).unwrap();
+        let unit = ivrs_hardware_blocks(&table)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(unit.contains_device(0x1234), Ok(true));
+        assert_eq!(unit.contains_device(0x5678), Ok(true));
+        assert_eq!(unit.contains_device(0x9abc), Ok(true));
+        assert_eq!(unit.contains_device(0x2000), Ok(true));
+        assert_eq!(unit.contains_device(0x20ff), Ok(true));
+        assert_eq!(unit.contains_device(0x2100), Ok(false));
+        assert_eq!(unit.contains_device(0x3001), Ok(true));
+        assert_eq!(unit.contains_device(0x4001), Ok(true));
+        assert_eq!(unit.contains_device(0x4002), Ok(false));
+    }
+
+    #[test]
+    fn ivrs_hardware_block_rejects_malformed_and_unsupported_device_entries() {
+        for entries in [
+            &[0x03, 0x20, 0, 0][..],
+            &[0x03, 0x20, 0, 0, 0x04, 0x10, 0, 0],
+            &[0x43, 0xfe, 0xff, 0, 0xff, 0xff, 0, 0, 0x04, 0xff, 0xff, 0],
+            &[0x04, 0x20, 0, 0],
+            &[0x02, 0, 0],
+            &[0xff, 0, 0, 0],
+        ] {
+            let length = 48 + 24 + entries.len();
+            let mut bytes = sdt(b"IVRS", length);
+            bytes[48] = 0x10;
+            bytes[50..52].copy_from_slice(&(24u16 + entries.len() as u16).to_le_bytes());
+            bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+            bytes[72..length].copy_from_slice(entries);
+            checksum(&mut bytes[..length]);
+            let table = parse_sdt(&bytes[..length]).unwrap();
+            assert!(matches!(
+                ivrs_hardware_blocks(&table).unwrap().next(),
+                Some(Err(TableError::InvalidIvrs))
+            ));
+        }
+    }
+
+    #[test]
+    fn ivrs_extended_hardware_header_bounds_the_device_scope_list() {
+        let mut bytes = sdt(b"IVRS", 48 + 40 + 4);
+        bytes[48] = 0x11;
+        bytes[50..52].copy_from_slice(&44u16.to_le_bytes());
+        bytes[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        bytes[88..92].copy_from_slice(&[0x02, 0x34, 0x12, 0]);
+        checksum(&mut bytes[..92]);
+        let table = parse_sdt(&bytes[..92]).unwrap();
+        let unit = ivrs_hardware_blocks(&table)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(unit.contains_device(0x1234), Ok(true));
+        assert_eq!(unit.contains_device(0x5678), Ok(false));
+
+        let mut short = sdt(b"IVRS", 48 + 24);
+        short[48] = 0x11;
+        short[50..52].copy_from_slice(&24u16.to_le_bytes());
+        short[56..64].copy_from_slice(&0xfed9_0000u64.to_le_bytes());
+        checksum(&mut short[..72]);
+        assert_eq!(
+            parse_ivrs(&parse_sdt(&short[..72]).unwrap()),
             Err(TableError::InvalidIvrs),
         );
     }

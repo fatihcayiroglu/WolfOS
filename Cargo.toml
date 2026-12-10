@@ -22,6 +22,11 @@ x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 [features]
 default = []
 smoke-exit = []
+# Isolated QEMU-only Intel VT-d + EDU fault test. Transient test DMA only;
+# production translation, bus mastering, and native driver binding stay off.
+qemu-iommu-smoke = ["smoke-exit"]
+# QEMU-only AMD-Vi IVRS/scope, DTE setup, invalidation and completion proof.
+qemu-amdvi-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
 # only index selector is changed/restored, NEVER video mode/data writes.
 qemu-stdvga-dispi-smoke = ["smoke-exit"]

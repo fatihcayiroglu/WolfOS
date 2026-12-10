@@ -13,6 +13,10 @@ else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
+else ifeq ($(FLAVOR),qemu-iommu)
+FEATURES := --features qemu-iommu-smoke
+else ifeq ($(FLAVOR),qemu-amdvi)
+FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
 FEATURES := --features qemu-virtio-gpu-bars-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
@@ -302,7 +306,15 @@ smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke
+qemu-iommu-smoke:
+	$(MAKE) iso FLAVOR=qemu-iommu
+	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
+
+qemu-amdvi-smoke:
+	$(MAKE) iso FLAVOR=qemu-amdvi
+	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso --serial-log $(OUT)/wolfos-qemu-amdvi.serial.log
+
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
 	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-pci.iso
@@ -868,6 +880,7 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v

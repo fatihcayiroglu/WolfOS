@@ -10,6 +10,17 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+#[path = "dma_protection.rs"]
+mod dma_protection;
+#[cfg(test)]
+#[path = "acpi_tables.rs"]
+mod acpi_tables;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "iommu_backend.rs"]
+mod iommu_backend;
+
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
 pub const CANONICAL_MANIFEST_BYTES: usize = 62;
@@ -523,6 +534,247 @@ impl DriverInitTransaction {
 /// A report-only boot policy until all trust and isolation backends exist.
 pub fn boot_policy() -> (usize, bool, bool) {
     (trusted_registry().len(), false, false)
+}
+
+/// Bounded anti-rollback bookkeeping for driver initialization progress.
+///
+/// This type does not provide persistence or authentication. A caller must
+/// authenticate stored data before constructing a ledger and serialize access.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RollbackLedger {
+    /// Entries are append-only and ordered from oldest to newest.
+    entries: [u64; 8],
+    /// Count of valid entries (0 = empty, 8 = full).
+    count: u8,
+}
+
+impl RollbackLedger {
+    const fn new() -> Self {
+        Self { entries: [0; 8], count: 0 }
+    }
+
+    /// Verify every entry and return the newest trusted driver and init step.
+    /// Any malformed, untrusted, duplicate or regressed entry invalidates the
+    /// complete ledger instead of being hidden by another trusted entry.
+    pub fn verify_entry(&self, registry: &[TrustedDriver]) -> (bool, u32, u8) {
+        let count = usize::from(self.count);
+        let Some(entries) = self.entries.get(..count) else {
+            return (false, 0, 0);
+        };
+        let Some(newest) = entries.last().copied() else {
+            return (false, 0, 0);
+        };
+
+        for (index, entry) in entries.iter().copied().enumerate() {
+            let driver_id = (entry >> 8) as u32;
+            let step = (entry & 0xff) as u8;
+            if driver_id == 0
+                || step == 0
+                || step > 5
+                || !registry.iter().any(|driver| driver.manifest.driver_id == driver_id)
+                || entries[..index].iter().any(|previous| {
+                    let previous_id = (previous >> 8) as u32;
+                    let previous_step = (previous & 0xff) as u8;
+                    previous_id == driver_id && previous_step >= step
+                })
+            {
+                return (false, 0, 0);
+            }
+        }
+
+        (true, (newest >> 8) as u32, (newest & 0xff) as u8)
+    }
+
+    /// Append an init record supplied by an authenticated storage caller.
+    /// Reject stale per-driver progress and leave a full ledger unchanged.
+    pub fn record_init(&mut self, driver_id: u32, step: u8) -> Result<(), DriverError> {
+        if driver_id == 0 || step == 0 || step > 5 {
+            return Err(DriverError::InvalidInitialization);
+        }
+        let index = usize::from(self.count);
+        {
+            let entries = self
+                .entries
+                .get(..index)
+                .ok_or(DriverError::RollbackCapacityExceeded)?;
+            if entries.iter().any(|entry| {
+                let recorded_id = (entry >> 8) as u32;
+                let recorded_step = (entry & 0xff) as u8;
+                recorded_id == driver_id && recorded_step >= step
+            }) {
+                return Err(DriverError::RollbackUnverified);
+            }
+        }
+        let slot = self
+            .entries
+            .get_mut(index)
+            .ok_or(DriverError::RollbackCapacityExceeded)?;
+        *slot = u64::from(driver_id) << 8 | u64::from(step);
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// Verification result from rollback ledger entry inspection.
+pub struct RollbackVerification {
+    /// True if a trusted entry was found
+    pub valid: bool,
+    /// Driver ID of the found entry (0 = not found)
+    pub driver_id: u32,
+    /// Release sequence of the found entry (0 = not found)
+    pub step: u8,
+}
+
+/// Inspect the rollback ledger against a trusted driver registry.
+/// Returns the first trusted entry found, or VerificationError if none match.
+pub fn inspect_rollback_ledger(ledger: &RollbackLedger, registry: &[TrustedDriver]) -> RollbackVerification {
+    let (valid, driver_id, step) = ledger.verify_entry(registry);
+    RollbackVerification {
+        valid,
+        driver_id,
+        step,
+    }
+}
+
+#[cfg(test)]
+mod rollback_ledger_tests {
+    use super::*;
+
+    const DEVICE: PciIdentity = PciIdentity {
+        vendor_id: 0x1af4,
+        device_id: 0x1050,
+        subsystem_vendor_id: 0x1af4,
+        subsystem_device_id: 0x1100,
+        revision: 1,
+        class: 0x03,
+        subclass: 0,
+        programming_interface: 0,
+    };
+
+    const IMAGE_BYTES: &[u8] = b"trusted test driver bytes";
+
+    fn trusted_driver() -> TrustedDriver {
+        let mut manifest = DriverManifest {
+            driver_id: 7,
+            abi_version: 1,
+            signing_key_id: 1,
+            release_sequence: 1,
+            hardware: DEVICE,
+            image_sha256: sha256(IMAGE_BYTES),
+            manifest_sha256: [0; SHA256_BYTES],
+        };
+        manifest.manifest_sha256 = sha256(&manifest.canonical_bytes());
+        TrustedDriver {
+            manifest,
+            pinned_manifest_sha256: manifest.manifest_sha256,
+        }
+    }
+
+    fn complete_dma_evidence() -> DmaIsolationEvidence {
+        DmaIsolationEvidence {
+            remapping_table_valid: true,
+            iommu_unit_enabled: true,
+            interrupt_remapping_enabled: true,
+            device_group_isolated: true,
+            device_domain_attached: true,
+            mappings_validated: true,
+        }
+    }
+
+    #[test]
+    fn rollback_ledger_verification_entry_returns_trusted_driver() {
+        let mut ledger = RollbackLedger::new();
+        assert_eq!(ledger.verify_entry(&[]), (false, 0, 0));
+
+        let driver = trusted_driver();
+        ledger.record_init(driver.manifest.driver_id, 3).unwrap();
+        assert_eq!(ledger.verify_entry(&[driver]), (true, 7, 3));
+    }
+
+    #[test]
+    fn rollback_ledger_verification_returns_false_for_untrusted_driver() {
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(99, 2).unwrap();
+        assert_eq!(ledger.verify_entry(&[trusted_driver()]), (false, 0, 0));
+    }
+
+    #[test]
+    fn rollback_ledger_verification_rejects_any_untrusted_entry() {
+        let driver = trusted_driver();
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(driver.manifest.driver_id, 1).unwrap();
+        ledger.record_init(99, 1).unwrap();
+        assert_eq!(ledger.verify_entry(&[driver]), (false, 0, 0));
+    }
+
+    #[test]
+    fn rollback_ledger_record_init_with_valid_step() {
+        let driver = trusted_driver();
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(driver.manifest.driver_id, 4).unwrap();
+        assert_eq!(ledger.verify_entry(&[driver]), (true, 7, 4));
+    }
+
+    #[test]
+    fn rollback_ledger_record_init_rejects_invalid_driver_and_steps() {
+        let mut ledger = RollbackLedger::new();
+        for (driver_id, step) in [(0, 1), (1, 0), (1, 6)] {
+            assert_eq!(
+                ledger.record_init(driver_id, step),
+                Err(DriverError::InvalidInitialization)
+            );
+        }
+        assert_eq!(ledger.verify_entry(&[trusted_driver()]), (false, 0, 0));
+    }
+
+    #[test]
+    fn rollback_ledger_capacity_exceeded() {
+        let mut ledger = RollbackLedger::new();
+        for driver_id in 1..=8 {
+            ledger.record_init(driver_id, 1).unwrap();
+        }
+        let before = ledger;
+        assert_eq!(
+            ledger.record_init(9, 1),
+            Err(DriverError::RollbackCapacityExceeded)
+        );
+        assert_eq!(ledger.entries, before.entries);
+        assert_eq!(ledger.count, before.count);
+    }
+
+    #[test]
+    fn rollback_ledger_inspect_ledger_returns_verification() {
+        let driver = trusted_driver();
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(driver.manifest.driver_id, 5).unwrap();
+        let verification = inspect_rollback_ledger(&ledger, &[driver]);
+        assert!(verification.valid);
+        assert_eq!(verification.driver_id, 7);
+        assert_eq!(verification.step, 5);
+    }
+
+    #[test]
+    fn rollback_ledger_inspect_ledger_no_trusted_match() {
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(42, 1).unwrap();
+        let verification = inspect_rollback_ledger(&ledger, &[]);
+        assert!(!verification.valid);
+        assert_eq!(verification.driver_id, 0);
+        assert_eq!(verification.step, 0);
+    }
+
+    #[test]
+    fn rollback_ledger_monotonic_sequence_enforcement() {
+        let driver = trusted_driver();
+        let mut ledger = RollbackLedger::new();
+        ledger.record_init(driver.manifest.driver_id, 1).unwrap();
+        ledger.record_init(driver.manifest.driver_id, 2).unwrap();
+        assert_eq!(
+            ledger.record_init(driver.manifest.driver_id, 1),
+            Err(DriverError::RollbackUnverified)
+        );
+        assert_eq!(ledger.verify_entry(&[driver]), (true, 7, 2));
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,9 @@
 //! WolfOS P0: original Rust kernel. Limine is a bootloader, not the OS kernel.
 //! No heap, userspace, real-disk operations or device driver manager yet.
 
+#[cfg(all(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+compile_error!("Intel VT-d and AMD-Vi hardware smoke features are mutually exclusive");
+
 use core::arch::asm;
 use core::panic::PanicInfo;
 use limine::{BaseRevision, RequestsEndMarker, RequestsStartMarker};
@@ -31,6 +34,14 @@ mod serial_shell;
 mod cpu;
 mod pmm;
 mod pmm_layout;
+#[allow(dead_code)]
+mod dma_protection;
+#[allow(dead_code)]
+mod iommu_backend;
+#[cfg(feature = "qemu-iommu-smoke")]
+mod iommu_qemu_smoke;
+#[cfg(feature = "qemu-amdvi-smoke")]
+mod amdvi_qemu_smoke;
 #[cfg(any(
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
@@ -598,6 +609,24 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_PCI_TEST_FAILED no supported QEMU VGA/PCI devices");
         halt_forever();
     }
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if pci_summary.qemu_edu_count != 1 || pci_summary.qemu_edu.is_none() {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL test_device_count={}\n",
+            pci_summary.qemu_edu_count
+        ));
+        halt_forever();
+    }
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if !cpu::identify().hypervisor {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL not_virtualized");
+        halt_forever();
+    }
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if !pci::qemu_iommu_quiesce_boot_devices(pci_summary) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL pci_bus_master_state");
+        halt_forever();
+    }
     serial::write_line("WOLFOS_PCI_TEST_OK");
     let (trusted_drivers, native_binding, dma_enabled) = driver_security::boot_policy();
     serial::write_fmt(format_args!(
@@ -784,7 +813,30 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_ACPI_TEST_FAILED");
         halt_forever();
     };
-    if !acpi_walk::discover(acpi_info, hhdm.offset, entries) {
+    #[cfg(feature = "qemu-iommu-smoke")]
+    let acpi_discovered = {
+        let Some(qemu_test_device) = pci_summary.qemu_edu else {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_test_device");
+            halt_forever();
+        };
+        acpi_walk::discover_qemu_iommu(
+            acpi_info,
+            hhdm.offset,
+            entries,
+            qemu_test_device,
+        )
+    };
+    #[cfg(feature = "qemu-amdvi-smoke")]
+    let acpi_discovered = {
+        let Some(qemu_test_device) = pci_summary.qemu_edu else {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_test_device");
+            halt_forever();
+        };
+        acpi_walk::discover_qemu_amdvi(acpi_info, hhdm.offset, entries, qemu_test_device)
+    };
+    #[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]
+    let acpi_discovered = acpi_walk::discover(acpi_info, hhdm.offset, entries);
+    if !acpi_discovered {
         serial::write_line("WOLFOS_ACPI_TOPOLOGY_TEST_FAILED");
         halt_forever();
     }
