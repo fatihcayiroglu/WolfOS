@@ -9,6 +9,8 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),pmm-high-memory)
+FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
@@ -305,6 +307,8 @@ run-uefi: iso
 smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
+	$(MAKE) iso FLAVOR=pmm-high-memory
+	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke
 qemu-iommu-smoke:
@@ -900,6 +904,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_ring_prep_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
 	mkdir -p $(OUT)
 	rustc --edition=2024 --test kernel/src/ap_preempt_progress_budget.rs -o $(OUT)/ap_preempt_progress_budget_tests
 	$(OUT)/ap_preempt_progress_budget_tests

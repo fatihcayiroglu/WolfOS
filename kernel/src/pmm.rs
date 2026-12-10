@@ -13,20 +13,11 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use limine::memmap::{Entry, MEMMAP_USABLE};
 
-use crate::pmm_layout::{bitmap_bytes_for_frames, metadata_pages_for_frames, PAGE_SIZE};
-
-const MAX_REGIONS: usize = 256;
-
-#[derive(Clone, Copy)]
-struct Region {
-    start: u64,
-    pages: usize,
-    first_bit: usize,
-}
-
-impl Region {
-    const EMPTY: Self = Self { start: 0, pages: 0, first_bit: 0 };
-}
+use crate::pmm_layout::{
+    bitmap_bytes_for_frames, metadata_pages_for_frames, physical_address,
+    plan_memory_map, MemoryMapError, MemoryRegion as Region, MemoryRegionInput,
+    MAX_REGIONS, PAGE_SIZE,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitError {
@@ -38,6 +29,18 @@ pub enum InitError {
     NoUsableMemory,
     NoContiguousMetadataRegion,
     InvalidHhdm,
+}
+
+impl From<MemoryMapError> for InitError {
+    fn from(error: MemoryMapError) -> Self {
+        match error {
+            MemoryMapError::TooManyRegions => Self::TooManyRegions,
+            MemoryMapError::CapacityExceeded => Self::CapacityExceeded,
+            MemoryMapError::InvalidMemoryMap => Self::InvalidMemoryMap,
+            MemoryMapError::OverlappingRegions => Self::OverlappingRegions,
+            MemoryMapError::NoUsableMemory => Self::NoUsableMemory,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,12 +138,7 @@ impl FrameState {
     }
 
     fn physical_address(&self, index: usize) -> Option<u64> {
-        for r in self.regions[..self.count].iter() {
-            if index >= r.first_bit && index - r.first_bit < r.pages {
-                return Some(r.start + ((index - r.first_bit) as u64) * PAGE_SIZE as u64);
-            }
-        }
-        None
+        physical_address(&self.regions[..self.count], index)
     }
 
     fn allocate(&mut self) -> Option<u64> {
@@ -227,33 +225,15 @@ pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<Statistics, In
     FRAMES.with(|state| {
         if state.initialized { return Err(InitError::AlreadyInitialized); }
         if hhdm_offset % PAGE_SIZE as u64 != 0 { return Err(InitError::InvalidHhdm); }
-        state.count = 0;
-        let mut total = 0usize;
-        for entry in entries.iter().copied().filter(|e| e.type_ == MEMMAP_USABLE) {
-            let end = entry.base.checked_add(entry.length).ok_or(InitError::InvalidMemoryMap)?;
-            let start = entry.base.checked_add(PAGE_SIZE as u64 - 1)
-                .ok_or(InitError::InvalidMemoryMap)? & !(PAGE_SIZE as u64 - 1);
-            let end_aligned = end & !(PAGE_SIZE as u64 - 1);
-            if end_aligned <= start { continue; }
-
-            if state.count >= MAX_REGIONS { return Err(InitError::TooManyRegions); }
-            let pages_u64 = (end_aligned - start) / PAGE_SIZE as u64;
-            let pages = usize::try_from(pages_u64).map_err(|_| InitError::CapacityExceeded)?;
-            let new_total = total.checked_add(pages).ok_or(InitError::CapacityExceeded)?;
-
-            for existing in state.regions[..state.count].iter() {
-                let old_end = existing.start
-                    .checked_add((existing.pages as u64) * PAGE_SIZE as u64)
-                    .ok_or(InitError::InvalidMemoryMap)?;
-                if start < old_end && existing.start < end_aligned {
-                    return Err(InitError::OverlappingRegions);
-                }
-            }
-            state.regions[state.count] = Region { start, pages, first_bit: total };
-            state.count += 1;
-            total = new_total;
-        }
-        if total == 0 { return Err(InitError::NoUsableMemory); }
+        let plan = plan_memory_map::<MAX_REGIONS>(entries.iter().map(|entry| MemoryRegionInput {
+            base: entry.base,
+            length: entry.length,
+            usable: entry.type_ == MEMMAP_USABLE,
+        }))?;
+        state.regions = [Region::EMPTY; MAX_REGIONS];
+        state.count = plan.regions().len();
+        state.regions[..state.count].copy_from_slice(plan.regions());
+        let total = plan.total_frames();
 
         let bitmap_bytes = bitmap_bytes_for_frames(total).ok_or(InitError::CapacityExceeded)?;
         let metadata_frames = metadata_pages_for_frames(total).ok_or(InitError::CapacityExceeded)?;
@@ -338,4 +318,47 @@ pub fn self_test() -> bool {
     after.allocated_frames == before.allocated_frames
         && after.free_frames() == before.free_frames()
         && x86_64::instructions::interrupts::are_enabled() == interrupt_state_before
+}
+
+#[cfg(feature = "pmm-high-memory-smoke")]
+pub fn allocate_and_release_frame_above_64_gib() -> Result<Option<u64>, FreeError> {
+    const HIGH_MEMORY_START: u64 = 1_u64 << 36;
+
+    FRAMES.with(|state| {
+        if !state.initialized {
+            return Err(FreeError::NotInitialized);
+        }
+        let target = state.regions[..state.count].iter().find_map(|region| {
+            let offset = if region.start >= HIGH_MEMORY_START {
+                0
+            } else {
+                usize::try_from((HIGH_MEMORY_START - region.start) / PAGE_SIZE as u64).ok()?
+            };
+            if offset >= region.pages {
+                return None;
+            }
+            region.first_bit.checked_add(offset)
+        });
+        let Some(target) = target else {
+            return Ok(None);
+        };
+
+        let previous_next = state.next;
+        let previous_used = state.used;
+        state.next = target;
+        let frame = state.allocate();
+        let high_frame = match frame {
+            Some(address) => match state.free(address) {
+                Ok(()) if address >= HIGH_MEMORY_START => Ok(Some(address)),
+                Ok(()) => Ok(None),
+                Err(error) => Err(error),
+            },
+            None => Ok(None),
+        };
+        state.next = previous_next;
+        if state.used != previous_used {
+            return Ok(None);
+        }
+        high_frame
+    })
 }

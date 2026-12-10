@@ -617,6 +617,20 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_PMM_TEST_OK iterations=10000 unique=128");
         serial::write_line("WOLFOS_PMM_DYNAMIC_OK");
     }
+    #[cfg(feature = "pmm-high-memory-smoke")]
+    match pmm::allocate_and_release_frame_above_64_gib() {
+        Ok(Some(address)) => serial::write_fmt(format_args!(
+            "WOLFOS_PMM_HIGH_FRAME_OK phys=0x{:x}\n", address,
+        )),
+        Ok(None) => {
+            serial::write_line("WOLFOS_PMM_HIGH_FRAME_FAILED");
+            halt_forever();
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_PMM_HIGH_FRAME_ERROR {error:?}\n"));
+            halt_forever();
+        }
+    }
     let pci_summary = pci::discover();
     if pci_summary.devices == 0 || pci_summary.displays == 0 {
         serial::write_line("WOLFOS_PCI_TEST_FAILED no supported QEMU VGA/PCI devices");
