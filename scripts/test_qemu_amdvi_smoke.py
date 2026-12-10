@@ -59,6 +59,29 @@ class TestAmdViSmoke(unittest.TestCase):
                 diagnostic = "qemu timeout diagnostic" if timed_out else "qemu exit diagnostic"
                 self.assertIn(diagnostic, stderr.getvalue())
 
+    def test_success_requires_reported_pmm_reclamation(self):
+        markers = [smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY,
+                   "WOLFOS_QEMU_AMDVI_REGS sample",
+                   "WOLFOS_QEMU_AMDVI_COMMANDS_OK sample", "WOLFOS_ACPI_IVRS_OK sample"]
+        for released in (False, True):
+            with self.subTest(released=released), tempfile.TemporaryDirectory() as directory:
+                iso = Path(directory) / "wolfos.iso"
+                iso.touch()
+                serial_log = Path(directory) / "serial.log"
+
+                def run(command, **kwargs):
+                    output = markers + ([smoke.FRAMES_RELEASED] if released else [])
+                    serial_log.write_text("\n".join(output) + "\n")
+                    return subprocess.CompletedProcess(command, smoke.ISA_DEBUG_EXIT_SUCCESS,
+                                                       stderr="")
+
+                with (patch.object(smoke, "get_qemu_version", return_value="test QEMU"),
+                      patch.object(smoke, "get_qemu_amd_iommu_props", return_value=[]),
+                      patch.object(smoke.subprocess, "run", side_effect=run),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(smoke.main([str(iso), "--serial-log", str(serial_log)]),
+                                     0 if released else 1)
+
 
 if __name__ == "__main__":
     unittest.main()
