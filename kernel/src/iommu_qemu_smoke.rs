@@ -18,9 +18,12 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use crate::dma_protection::{
+    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, PciDevice,
+};
 use crate::iommu_backend::{
-    IommuError, IommuMmioWindow, IommuTablePage, PciFunction, VtdCapabilities,
-    VtdContextTable, VtdRootTable, VTD_REG_CAP, VTD_REG_CCMD, VTD_REG_ECAP,
+    DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    VtdCapabilities, VtdContextTable, VtdRootTable, VTD_REG_CAP, VTD_REG_CCMD, VTD_REG_ECAP,
     VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_RTADDR, VTD_REG_VERSION,
 };
 use crate::{pci, pmm, serial};
@@ -33,6 +36,12 @@ const GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 const GSTS_ROOT_TABLE_POINTER_STATUS: u32 = 1 << 30;
 const CCMD_INVALIDATION_COMPLETION: u64 = 1 << 63;
 const CCMD_GLOBAL_INVALIDATION: u64 = 1 << 61;
+const IOTLB_INVALIDATE: u64 = 1 << 63;
+const IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
+const IOTLB_ACTUAL_GRANULARITY: u64 = 3 << 57;
+const IOTLB_DOMAIN_COMPLETED: u64 = 2 << 57;
+const TEST_DOMAIN: u16 = 1;
+const TEST_MAPPING_IOVA: u64 = 0x2000;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const MAX_EDU_DMA_POLLS: usize = 100_000_000;
 const EDU_DMA_SOURCE: u64 = 0x1000;
@@ -91,6 +100,7 @@ enum PollError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SetupError {
     Register(IommuError),
+    Policy(DmaError),
     Timeout,
     Device,
 }
@@ -113,6 +123,12 @@ fn edu_write64(base: *mut u8, offset: usize, value: u64) {
 impl From<IommuError> for SetupError {
     fn from(error: IommuError) -> Self {
         Self::Register(error)
+    }
+}
+
+impl From<DmaError> for SetupError {
+    fn from(error: DmaError) -> Self {
+        Self::Policy(error)
     }
 }
 
@@ -201,6 +217,97 @@ fn recover_edu_dma_controls(
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL recovery_state_verification");
     }
     restored
+}
+
+fn invalidate_test_domain(window: &mut IommuMmioWindow<'_>) -> Result<(), SetupError> {
+    // ECAP.IRO is in 16-byte units. The command is the second quadword.
+    let offset = ((window.read64(VTD_REG_ECAP)? >> 8) & 0x3ff) * 16 + 8;
+    if offset < 0x48 || window.read64(offset)? & IOTLB_INVALIDATE != 0 {
+        return Err(SetupError::Device);
+    }
+    window.write64(
+        offset,
+        IOTLB_INVALIDATE | IOTLB_DOMAIN_REQUEST | (u64::from(TEST_DOMAIN) << 32),
+    )?;
+    wait_register64(window, offset, IOTLB_INVALIDATE, false, MAX_REGISTER_POLLS)?;
+    if window.read64(offset)? & IOTLB_ACTUAL_GRANULARITY != IOTLB_DOMAIN_COMPLETED {
+        return Err(SetupError::Device);
+    }
+    Ok(())
+}
+
+fn verify_mapping_revocation(
+    hhdm: u64,
+    device: PciFunction,
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    tables: &mut DmaPageTables<'_>,
+    window: &mut IommuMmioWindow<'_>,
+) -> Result<(), SetupError> {
+    if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
+        return Err(SetupError::Device);
+    }
+    let target = allocate_test_table_page(hhdm)?;
+    let policy_device = PciDevice {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    };
+    let policy_permissions = PolicyPermissions {
+        device_read: true,
+        device_write: false,
+    };
+    let pte_permissions = DmaPermissions {
+        device_read: true,
+        device_write: false,
+    };
+    let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48)?;
+    let result = (|| -> Result<(), SetupError> {
+        let (lease, publish) = domain.map(
+            TEST_MAPPING_IOVA,
+            target.physical,
+            PAGE_BYTES,
+            policy_permissions,
+        )?;
+        tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+        window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
+        wait_register32(
+            window,
+            VTD_REG_GSTS,
+            GCMD_TRANSLATION_ENABLE,
+            true,
+            MAX_REGISTER_POLLS,
+        )?;
+        invalidate_test_domain(window)?;
+        domain.record_invalidation_complete(publish)?;
+        if !domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead)
+            || domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceWrite)
+        {
+            return Err(SetupError::Device);
+        }
+
+        let revoke = domain.unmap(lease)?;
+        tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+        invalidate_test_domain(window)?;
+        domain.record_invalidation_complete(revoke)?;
+        if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
+            return Err(SetupError::Device);
+        }
+        Ok(())
+    })();
+
+    // Leave the target reserved if a failed transaction leaves uncertain
+    // translation state. EDU bus mastering stays off throughout this proof.
+    let restored = recover_edu_dma_controls(address, config, window, false, true);
+    result?;
+    if !restored || pmm::free_frame(target.physical).is_err() {
+        return Err(SetupError::Device);
+    }
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0",
+    );
+    Ok(())
 }
 
 fn program_root_and_invalidate(
@@ -427,11 +534,19 @@ fn program_root_and_invalidate(
     let result = (|| -> Result<_, SetupError> {
         let root = allocate_test_table_page(hhdm)?;
         let context = allocate_test_table_page(hhdm)?;
-        let second_level = allocate_test_table_page(hhdm)?;
+        let second_level = [
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+        ];
+        let physical_pages = second_level.each_ref().map(|frame| frame.physical);
+        // SAFETY: the PMM provides exclusive, aligned pages in its HHDM.
+        // Borrow each frame separately so the frames need not be contiguous.
+        let mut pages = second_level.map(|frame| unsafe { &mut *frame.virtual_page.as_ptr() });
+        let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, width)?;
 
-        // All frames are unique PMM pages. Build a valid device context for
-        // the first validated endpoint scope, but leave its second-level map
-        // empty. Translation remains disabled throughout this smoke stage.
+        // Set up the validated device's context while translation is disabled.
         let context_page = unsafe { &mut *context.virtual_page.as_ptr() };
         let mut context_table = VtdContextTable::new(
             context_page,
@@ -439,7 +554,7 @@ fn program_root_and_invalidate(
             device.segment,
             width,
         )?;
-        context_table.install_second_level(device, 1, second_level.physical)?;
+        context_table.install_second_level(device, TEST_DOMAIN, tables.root_address())?;
 
         let root_page = unsafe { &mut *root.virtual_page.as_ptr() };
         let mut root_table =
@@ -482,6 +597,7 @@ fn program_root_and_invalidate(
         if status & GCMD_TRANSLATION_ENABLE != 0 {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
+        verify_mapping_revocation(hhdm, device, edu_address, edu_config, &mut tables, window)?;
         Ok((root.physical, context.physical, status))
     })();
 
@@ -501,7 +617,7 @@ fn program_root_and_invalidate(
         }
         Err(error) => {
             serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_IOMMU_FAIL root_or_invalidation={error:?} te=0 bme=0\n"
+                "WOLFOS_QEMU_IOMMU_FAIL root_or_invalidation={error:?}\n"
             ));
             false
         }

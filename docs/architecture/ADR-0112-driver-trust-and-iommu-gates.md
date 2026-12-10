@@ -115,7 +115,13 @@ both mappings are removed. PMM-backed root/context/empty second-level pages
 are programmed through RTADDR/SRTP; RTPS, root-address readback, global
 context-cache invalidation and ICC completion are checked. It clears and verifies bus mastering on the exact emulated
 QEMU standard VGA and ICH9 AHCI functions, then requires all remaining PCI
-bus-master bits to be clear before enabling translation. It enables bus
+bus-master bits to be clear before enabling translation. With EDU bus mastering
+disabled, the probe installs one PMM-backed read-only leaf, verifies a
+domain-selective IOTLB completion before making the policy mapping active,
+clears the exact leaf, and verifies another domain-selective completion before
+releasing the target frame after translation stops. This stage exercises the
+mapping and revocation transaction without device transfers or a populated IOTLB
+entry for the target. The separate denied-request stage enables bus
 mastering only for EDU and issues one read from an unmapped IOVA. It
 requires the real FSTS/FRCD record to match the EDU SID, IOVA and denied-read
 reason for the attempted DMA read, then disables EDU bus mastering before
