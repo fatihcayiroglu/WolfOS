@@ -1,0 +1,87 @@
+import contextlib
+import io
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import qemu_amdvi_smoke as smoke
+
+
+class TestAmdViSmoke(unittest.TestCase):
+    @patch.object(smoke.subprocess, "run")
+    def test_property_help_filters_device_names_and_builds_one_argument(self, run):
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=(
+            "amd-iommu options:\n"
+            "  device-iotlb=<bool> - on/off\n"
+            "amd-iommu.intremap=<OnOffAuto> - on/off/auto\n"
+            "  intremap=on|off\n"
+            "    pt=<bool>\n"
+            "other-device.dma-remap=<bool>\n"
+        ))
+        props = smoke.get_qemu_amd_iommu_props()
+        self.assertEqual(props, ["device-iotlb", "intremap", "pt"])
+        self.assertEqual(smoke.build_amd_iommu_device_args(props), ["amd-iommu,intremap=on"])
+
+    @patch.object(smoke.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "qemu"))
+    def test_failed_property_help_uses_no_optional_properties(self, run):
+        self.assertEqual(smoke.build_amd_iommu_device_args(smoke.get_qemu_amd_iommu_props()),
+                         ["amd-iommu"])
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_boot_errors_preserve_serial_and_report_qemu_stderr(self):
+        for timed_out in (False, True):
+            with self.subTest(timed_out=timed_out), tempfile.TemporaryDirectory() as directory:
+                iso = Path(directory) / "wolfos.iso"
+                iso.touch()
+                serial_log = Path(directory) / "serial.log"
+
+                def run(command, **kwargs):
+                    self.assertIn(f"file:{serial_log}", command)
+                    self.assertTrue(kwargs["text"])
+                    serial_log.write_text("last guest marker\n")
+                    if timed_out:
+                        raise subprocess.TimeoutExpired(command, kwargs["timeout"],
+                                                        stderr=b"qemu timeout diagnostic\n")
+                    return subprocess.CompletedProcess(command, 1, stderr="qemu exit diagnostic\n")
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (patch.object(smoke, "get_qemu_version", return_value="test QEMU"),
+                      patch.object(smoke, "get_qemu_amd_iommu_props", return_value=[]),
+                      patch.object(smoke.subprocess, "run", side_effect=run),
+                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+                    self.assertEqual(smoke.main([str(iso), "--serial-log", str(serial_log)]), 1)
+
+                self.assertEqual(serial_log.read_text(), "last guest marker\n")
+                self.assertIn("last guest marker", stdout.getvalue())
+                self.assertNotIn("PASS:", stdout.getvalue())
+                diagnostic = "qemu timeout diagnostic" if timed_out else "qemu exit diagnostic"
+                self.assertIn(diagnostic, stderr.getvalue())
+
+    def test_success_requires_reported_pmm_reclamation(self):
+        markers = [smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY,
+                   "WOLFOS_QEMU_AMDVI_REGS sample",
+                   "WOLFOS_QEMU_AMDVI_COMMANDS_OK sample", "WOLFOS_ACPI_IVRS_OK sample"]
+        for released in (False, True):
+            with self.subTest(released=released), tempfile.TemporaryDirectory() as directory:
+                iso = Path(directory) / "wolfos.iso"
+                iso.touch()
+                serial_log = Path(directory) / "serial.log"
+
+                def run(command, **kwargs):
+                    output = markers + ([smoke.FRAMES_RELEASED] if released else [])
+                    serial_log.write_text("\n".join(output) + "\n")
+                    return subprocess.CompletedProcess(command, smoke.ISA_DEBUG_EXIT_SUCCESS,
+                                                       stderr="")
+
+                with (patch.object(smoke, "get_qemu_version", return_value="test QEMU"),
+                      patch.object(smoke, "get_qemu_amd_iommu_props", return_value=[]),
+                      patch.object(smoke.subprocess, "run", side_effect=run),
+                      contextlib.redirect_stdout(io.StringIO())):
+                    self.assertEqual(smoke.main([str(iso), "--serial-log", str(serial_log)]),
+                                     0 if released else 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
