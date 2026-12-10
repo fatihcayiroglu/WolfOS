@@ -5,6 +5,7 @@
 //! bus mastering or issues DMA.
 
 use core::arch::asm;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
@@ -20,9 +21,10 @@ use x86_64::{PhysAddr, VirtAddr};
 use crate::iommu_backend::{
     AMDVI_REG_COMMAND_BUFFER_BASE, AMDVI_REG_COMMAND_BUFFER_HEAD, AMDVI_REG_COMMAND_BUFFER_TAIL,
     AMDVI_REG_CONTROL, AMDVI_REG_DEVICE_TABLE_BASE, AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS,
-    AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable, IommuError, IommuMmioWindow,
-    IommuTablePage, PciFunction,
+    AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable, IommuMmioWindow, IommuTablePage,
+    PciFunction,
 };
+use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
@@ -35,11 +37,11 @@ const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
 
-struct TableAllocator;
+struct PmmFrames;
 
 // SAFETY: PMM returns unique aligned usable-RAM frames which remain owned by
 // the active address space.
-unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
+unsafe impl FrameAllocator<Size4KiB> for PmmFrames {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
         Some(PhysFrame::containing_address(PhysAddr::new(
             pmm::allocate_frame()?,
@@ -47,25 +49,14 @@ unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
     }
 }
 
-struct TestFrame {
-    physical: u64,
-    virtual_address: NonNull<u8>,
-}
+impl FrameSource for PmmFrames {
+    fn allocate(&mut self) -> Option<u64> {
+        pmm::allocate_frame()
+    }
 
-fn allocate_test_frame(hhdm: u64) -> Result<TestFrame, IommuError> {
-    let physical = pmm::allocate_frame().ok_or(IommuError::InvalidPage)?;
-    let address = hhdm
-        .checked_add(physical)
-        .and_then(|address| VirtAddr::try_new(address).ok())
-        .ok_or(IommuError::InvalidPage)?;
-    let virtual_address =
-        NonNull::new(address.as_mut_ptr::<u8>()).ok_or(IommuError::InvalidPage)?;
-    // SAFETY: this is a unique PMM-owned 4-KiB frame mapped by the HHDM.
-    unsafe { core::ptr::write_bytes(virtual_address.as_ptr(), 0, PAGE_BYTES as usize) };
-    Ok(TestFrame {
-        physical,
-        virtual_address,
-    })
+    fn release(&mut self, frame: u64) -> bool {
+        pmm::free_frame(frame).is_ok()
+    }
 }
 
 fn wait_command_head(window: &mut IommuMmioWindow<'_>, expected: u64) -> bool {
@@ -80,57 +71,56 @@ fn wait_command_head(window: &mut IommuMmioWindow<'_>, expected: u64) -> bool {
 
 fn program_test_device_and_invalidate(
     hhdm: u64,
+    mapper: &OffsetPageTable<'_>,
     device: PciFunction,
     window: &mut IommuMmioWindow<'_>,
     original_device_table: u64,
     original_command_buffer: u64,
     original_control: u64,
 ) -> bool {
-    let device_table_frame = match allocate_test_frame(hhdm) {
-        Ok(frame) => frame,
+    const PROBE_FRAME_COUNT: usize = 4;
+    let before = pmm::statistics().allocated_frames;
+    let mut source = PmmFrames;
+    let frames = match FrameBatch::<_, PROBE_FRAME_COUNT>::acquire(&mut source) {
+        Ok(frames) => frames,
         Err(error) => {
             serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL device_table_allocation={error:?}\n"
+                "WOLFOS_QEMU_AMDVI_FAIL frame_batch={error:?}\n"
             ));
             return false;
         }
     };
-    let root_frame = match allocate_test_frame(hhdm) {
-        Ok(frame) => frame,
-        Err(error) => {
+    let [device_table_phys, root_phys, command_phys, completion_phys] = *frames.frames();
+    let mut pointers = [NonNull::<u8>::dangling(); PROBE_FRAME_COUNT];
+    for (&physical, pointer) in frames.frames().iter().zip(&mut pointers) {
+        let address = hhdm
+            .checked_add(physical)
+            .and_then(|address| VirtAddr::try_new(address).ok());
+        let Some(address) = address.filter(|address| {
+            address.is_aligned(PAGE_BYTES)
+                && mapper
+                    .translate_addr(*address)
+                    .is_some_and(|mapped| mapped.as_u64() == physical)
+        }) else {
             serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL root_allocation={error:?}\n"
+                "WOLFOS_QEMU_AMDVI_FAIL frame_mapping physical={physical:#x}\n"
             ));
             return false;
-        }
-    };
-    let command_frame = match allocate_test_frame(hhdm) {
-        Ok(frame) => frame,
-        Err(error) => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL command_buffer_allocation={error:?}\n"
-            ));
+        };
+        let Some(mapped) = NonNull::new(address.as_mut_ptr::<u8>()) else {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL frame_mapping_null");
             return false;
-        }
-    };
-    let completion_frame = match allocate_test_frame(hhdm) {
-        Ok(frame) => frame,
-        Err(error) => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL completion_allocation={error:?}\n"
-            ));
-            return false;
-        }
-    };
+        };
+        // SAFETY: PMM owns this unique frame in usable RAM, Limine maps
+        // usable RAM writable, and the active HHDM translation was checked.
+        unsafe { core::ptr::write_bytes(mapped.as_ptr(), 0, PAGE_BYTES as usize) };
+        *pointer = mapped;
+    }
+    let [device_table_ptr, _, command_ptr, completion_ptr] = pointers;
 
-    let physical_pages = [device_table_frame.physical];
-    // SAFETY: both pointers are unique PMM-owned, HHDM-mapped, aligned frames.
-    let device_table_page = unsafe {
-        &mut *device_table_frame
-            .virtual_address
-            .as_ptr()
-            .cast::<IommuTablePage>()
-    };
+    let physical_pages = [device_table_phys];
+    // SAFETY: this is an aligned and zeroed frame exclusively owned by `frames`.
+    let device_table_page = unsafe { &mut *device_table_ptr.cast::<IommuTablePage>().as_ptr() };
     let mut device_table = match AmdViDeviceTable::new(
         core::slice::from_mut(device_table_page),
         &physical_pages,
@@ -148,7 +138,7 @@ fn program_test_device_and_invalidate(
     if let Err(error) = device_table.install_translation(
         device,
         DOMAIN_ID,
-        root_frame.physical,
+        root_phys,
         crate::iommu_backend::DmaPermissions {
             device_read: true,
             device_write: true,
@@ -161,35 +151,28 @@ fn program_test_device_and_invalidate(
     }
 
     // SAFETY: this pointer is a unique PMM-owned, aligned ring frame.
-    let command_page = unsafe {
-        &mut *command_frame
-            .virtual_address
-            .as_ptr()
-            .cast::<AmdViCommandPage>()
-    };
-    let mut commands = match AmdViCommandBuffer::new(
-        command_page,
-        command_frame.physical,
-        device.segment,
-        52,
-        0,
-    ) {
-        Ok(commands) => commands,
-        Err(error) => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL command_buffer={error:?}\n"
-            ));
-            return false;
-        }
-    };
+    let command_page = unsafe { &mut *command_ptr.cast::<AmdViCommandPage>().as_ptr() };
+    let mut commands =
+        match AmdViCommandBuffer::new(command_page, command_phys, device.segment, 52, 0) {
+            Ok(commands) => commands,
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_FAIL command_buffer={error:?}\n"
+                ));
+                return false;
+            }
+        };
 
     // SAFETY: this points to a unique PMM-owned frame; the command completion
     // descriptor is the only writer during this isolated BSP probe.
-    let completion = completion_frame.virtual_address.as_ptr().cast::<u64>();
+    let completion = completion_ptr.cast::<u64>().as_ptr();
     let device_table_base = device_table.register_value();
     let command_buffer_base = commands.register_value();
     let probe_control =
         original_control | AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+    // Once a frame address can be visible to the IOMMU, keep all four frames
+    // allocated until the unit is stopped and the original registers verified.
+    let frames = ManuallyDrop::new(frames);
     let bases_ok = window
         .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
         .is_ok()
@@ -228,7 +211,7 @@ fn program_test_device_and_invalidate(
             .and_then(|head| u16::try_from(head).ok());
         head.and_then(|head| {
             commands
-                .completion_wait(completion_frame.physical, COMPLETION_MARKER, head)
+                .completion_wait(completion_phys, COMPLETION_MARKER, head)
                 .ok()
         })
     } else {
@@ -269,9 +252,20 @@ fn program_test_device_and_invalidate(
         && window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD) == Ok(0)
         && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0);
     if !restore_ok {
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL control_restore");
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL control_restore frames_retained=4");
         return false;
     }
+    let released = ManuallyDrop::into_inner(frames).close();
+    if released.released != PROBE_FRAME_COUNT
+        || released.failed != 0
+        || pmm::statistics().allocated_frames != before
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL frame_release={released:?}\n"
+        ));
+        return false;
+    }
+    serial::write_line("WOLFOS_QEMU_AMDVI_FRAMES_OK released=4 pmm_restored=1");
     if !invalidation_ok || !completion_ok {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL command_buffer_enable={} invalidation={} completion={}\n",
@@ -284,8 +278,8 @@ fn program_test_device_and_invalidate(
 
     serial::write_fmt(format_args!(
         "WOLFOS_QEMU_AMDVI_COMMANDS_OK dte_base={:#x} root={:#x} domain={} device={:04x}:{:02x}:{:02x}.{} invalidation=1 completion_wait=1 head={:#x} control_restored=1 bus_master=0\n",
-        device_table_frame.physical,
-        root_frame.physical,
+        device_table_phys,
+        root_phys,
         DOMAIN_ID,
         device.segment,
         device.bus,
@@ -431,7 +425,7 @@ pub fn verify(
         ));
         // SAFETY: each vacant test page maps one reserved device-MMIO page
         // with UC/NX attributes and no HHDM alias.
-        match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
+        match unsafe { mapper.map_to(page, frame, flags, &mut PmmFrames) } {
             Ok(flush) => {
                 flush.flush();
                 mapped_pages += 1;
@@ -507,6 +501,7 @@ pub fn verify(
                         && pci_device_safe
                         && program_test_device_and_invalidate(
                             hhdm,
+                            &mapper,
                             device,
                             &mut window,
                             device_table,
