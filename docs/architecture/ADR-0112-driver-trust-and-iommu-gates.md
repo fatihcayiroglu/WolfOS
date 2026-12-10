@@ -5,12 +5,13 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
 
 ## Decision
 
-- Select drivers only by an exact PCI identity tuple: vendor/device,
+- Select drivers only by a unique exact PCI identity tuple: vendor/device,
   subsystem vendor/device, revision, class, subclass and programming
   interface. The production trusted-driver registry is empty.
 - Compute manifest and complete-image SHA-256 directly from package bytes with
   the RustCrypto `sha2` implementation. Verify detached Ed25519 signatures
-  with `ed25519-dalek` strict verification and an explicit key ID. The
+  with `ed25519-dalek` strict verification and a unique matching key ID. A
+  duplicate PCI identity or signing-key ID fails selection. The
   fixed-width canonical manifest encoding includes the signing key ID,
   release sequence and pinned image digest but excludes its own digest. The
   production key registry is empty and neither verifier is wired into the
@@ -27,6 +28,11 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   reports native binding and DMA disabled, independent of PCI discovery. Gate
   evidence fields are private and have no production constructor until their
   verifier/backends exist.
+- Package admission now requires the exact PCI identity, a compatible loader
+  ABI, pinned hashes over the supplied manifest and image bytes, and a valid
+  Ed25519 signature. It carries those same immutable bytes into later
+  admission stages. Release-sequence authorization still requires authenticated
+  persistent state, and hardware binding still requires isolation evidence.
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
   exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
   segment/BDF and reject cross-device reuse, a second domain for one device,

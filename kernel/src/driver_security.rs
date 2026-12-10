@@ -106,6 +106,7 @@ pub const TRUSTED_DRIVERS: [TrustedDriver; 0] = [];
 pub enum DriverError {
     NotTrusted,
     InvalidManifest,
+    IncompatibleAbi,
     ManifestIntegrityMismatch,
     ImageIntegrityMismatch,
     SignatureUnverified,
@@ -119,16 +120,19 @@ pub enum DriverError {
     RollbackCapacityExceeded,
 }
 
-/// Registry lookup is exact across the complete PCI identity tuple. There is
-/// deliberately no vendor-only, class-only, or wildcard fallback.
+/// Require a unique match across the complete PCI identity tuple.
 pub fn find_trusted_driver<'a>(
     registry: &'a [TrustedDriver],
     hardware: PciIdentity,
 ) -> Result<&'a TrustedDriver, DriverError> {
-    registry
+    let mut matches = registry
         .iter()
-        .find(|entry| entry.manifest.hardware == hardware)
-        .ok_or(DriverError::NotTrusted)
+        .filter(|entry| entry.manifest.hardware == hardware);
+    let entry = matches.next().ok_or(DriverError::NotTrusted)?;
+    if matches.next().is_some() {
+        return Err(DriverError::NotTrusted);
+    }
+    Ok(entry)
 }
 
 pub fn trusted_registry() -> &'static [TrustedDriver] {
@@ -165,10 +169,13 @@ fn verify_manifest_signature_with_keys(
     if manifest_bytes != &canonical_manifest[..] {
         return Err(DriverError::InvalidManifest);
     }
-    let key = keys
+    let mut matches = keys
         .iter()
-        .find(|key| key.key_id == trusted.manifest.signing_key_id)
-        .ok_or(DriverError::SignatureUnverified)?;
+        .filter(|key| key.key_id == trusted.manifest.signing_key_id);
+    let key = matches.next().ok_or(DriverError::SignatureUnverified)?;
+    if matches.next().is_some() {
+        return Err(DriverError::SignatureUnverified);
+    }
     verify_signature_with_key(key, manifest_bytes, signature)
 }
 
@@ -226,6 +233,72 @@ pub fn verify_package_integrity(
         return Err(DriverError::ImageIntegrityMismatch);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct DriverPackage<'a> {
+    pub manifest: &'a DriverManifest,
+    pub manifest_bytes: &'a [u8],
+    pub image_bytes: &'a [u8],
+    pub signature: &'a [u8; 64],
+}
+
+/// Carries the exact signed manifest and immutable verified image for later
+/// admission stages, including persistent release-sequence authorization.
+#[cfg_attr(test, derive(Debug))]
+pub struct VerifiedDriverPackage<'a> {
+    manifest: &'a DriverManifest,
+    image: &'a [u8],
+}
+
+impl<'a> VerifiedDriverPackage<'a> {
+    pub const fn manifest(&self) -> &'a DriverManifest {
+        self.manifest
+    }
+
+    pub const fn image(&self) -> &'a [u8] {
+        self.image
+    }
+}
+
+/// Authenticate a package selected for an exact hardware identity and the
+/// active loader ABI. The caller must still obtain authorization to bind.
+pub fn verify_driver_package<'a>(
+    hardware: PciIdentity,
+    loader_abi: u16,
+    package: DriverPackage<'a>,
+) -> Result<VerifiedDriverPackage<'a>, DriverError> {
+    verify_driver_package_with_registries(
+        trusted_registry(),
+        trusted_signing_keys(),
+        hardware,
+        loader_abi,
+        package,
+    )
+}
+
+fn verify_driver_package_with_registries<'a>(
+    drivers: &[TrustedDriver],
+    keys: &[TrustedSigningKey],
+    hardware: PciIdentity,
+    loader_abi: u16,
+    package: DriverPackage<'a>,
+) -> Result<VerifiedDriverPackage<'a>, DriverError> {
+    let driver = find_trusted_driver(drivers, hardware)?;
+    if loader_abi == 0 || driver.manifest.abi_version != loader_abi {
+        return Err(DriverError::IncompatibleAbi);
+    }
+    verify_package_integrity(
+        driver,
+        package.manifest,
+        package.manifest_bytes,
+        package.image_bytes,
+    )?;
+    verify_manifest_signature_with_keys(keys, driver, package.manifest_bytes, package.signature)?;
+    Ok(VerifiedDriverPackage {
+        manifest: package.manifest,
+        image: package.image_bytes,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -845,6 +918,66 @@ mod tests {
     }
 
     #[test]
+    fn trusted_registry_rejects_duplicate_hardware_matches_in_any_order() {
+        let trusted = trusted_driver();
+        let mut conflict = trusted;
+        conflict.manifest.driver_id += 1;
+        for registry in [[trusted, conflict], [conflict, trusted], [trusted, trusted]] {
+            assert_eq!(
+                find_trusted_driver(&registry, DEVICE),
+                Err(DriverError::NotTrusted),
+            );
+        }
+
+        conflict.manifest.hardware.device_id ^= 1;
+        assert_eq!(
+            find_trusted_driver(&[conflict, trusted], DEVICE),
+            Ok(&trusted),
+        );
+    }
+
+    #[test]
+    fn package_admission_binds_hardware_abi_signature_and_exact_image() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[37; 32]);
+        let key = TrustedSigningKey {
+            key_id: 1,
+            public_key: signing.verifying_key().to_bytes(),
+        };
+        let driver = trusted_driver();
+        let manifest_bytes = driver.manifest.canonical_bytes();
+        let signature = signing.sign(&manifest_bytes).to_bytes();
+        let package = DriverPackage {
+            manifest: &driver.manifest,
+            manifest_bytes: &manifest_bytes,
+            image_bytes: IMAGE_BYTES,
+            signature: &signature,
+        };
+        let verify = |hardware, abi, package| {
+            verify_driver_package_with_registries(&[driver], &[key], hardware, abi, package)
+        };
+        let admitted = verify(DEVICE, 1, package).unwrap();
+        assert_eq!(admitted.manifest(), &driver.manifest);
+        assert!(core::ptr::eq(admitted.image(), IMAGE_BYTES));
+        for abi in [0, 2] {
+            assert_eq!(verify(DEVICE, abi, package).unwrap_err(), DriverError::IncompatibleAbi);
+        }
+        let other_device = PciIdentity { revision: DEVICE.revision ^ 1, ..DEVICE };
+        assert_eq!(verify(other_device, 1, package).unwrap_err(), DriverError::NotTrusted);
+        let other_image = DriverPackage { image_bytes: b"other image", ..package };
+        assert_eq!(verify(DEVICE, 1, other_image).unwrap_err(), DriverError::ImageIntegrityMismatch);
+        let other_signature = signing.sign(b"other manifest").to_bytes();
+        let wrong_signature = DriverPackage { signature: &other_signature, ..package };
+        assert_eq!(verify(DEVICE, 1, wrong_signature).unwrap_err(), DriverError::SignatureUnverified);
+        assert_eq!(
+            verify_driver_package_with_registries(&[driver], &[], DEVICE, 1, package).unwrap_err(),
+            DriverError::SignatureUnverified,
+        );
+        assert_eq!(verify_driver_package(DEVICE, 1, package).unwrap_err(), DriverError::NotTrusted);
+    }
+
+    #[test]
     fn sha256_matches_standard_vectors() {
         assert_eq!(
             sha256(b""),
@@ -940,6 +1073,26 @@ mod tests {
                 &signature,
             ),
             Err(DriverError::SignatureUnverified),
+        );
+        let other_signing_key = SigningKey::from_bytes(&[42; 32]);
+        let conflicting_key = TrustedSigningKey {
+            public_key: other_signing_key.verifying_key().to_bytes(),
+            ..key
+        };
+        for keys in [[key, conflicting_key], [conflicting_key, key], [key, key]] {
+            assert_eq!(
+                verify_manifest_signature_with_keys(&keys, &trusted, &manifest_bytes, &signature),
+                Err(DriverError::SignatureUnverified),
+            );
+        }
+        assert_eq!(
+            verify_manifest_signature_with_keys(
+                &[unknown_key, key],
+                &trusted,
+                &manifest_bytes,
+                &signature,
+            ),
+            Ok(()),
         );
     }
 
