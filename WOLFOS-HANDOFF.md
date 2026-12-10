@@ -59,6 +59,27 @@ human review gate remain in effect.
   storage fault tests use a host model. Production still requires a
   provisioned TPM or equivalent anchor provider, secure image staging,
   and a signed loader.
+- AMD-Vi permission evidence now requires one decoded record with the
+  matching segment/BDF, domain, address, access and permission flag. The
+  host test rejects mismatched fields and a non-present page whose access
+  and permission flags are architecturally unknown.
+- The exact #355 head `7224da12fa00afa8656b44ad104f39769497e7a9`
+  is an ancestor of this candidate. The merge retains the IRQ-state
+  preservation and retirement assertions. The sparse 65-GiB guest managed
+  17,032,942 frames, allocated and reclaimed a frame at `0x1000000000`,
+  and passed the strengthened serial evidence check.
+
+The combined source at `3d04b28d72fda62052bf590dad3c88d912f5fe86` passed
+the host suite with 67 driver-security tests, 158 EDID tests, 13 VT-d parser
+tests and seven high-memory parser tests. The freestanding kernel type check
+and built ELF boots passed. Exact-head WolfOS P0 passed all applicable steps.
+[P0 run 48621757291](https://github.com/fatihcayiroglu/WolfOS/actions/runs/48621757291)
+
+QEMU 8.2.2 and 10.0.13 passed normal boot,
+the 65-GiB PMM gate, Intel VT-d, AMD-Vi, live VirtIO-GPU EDID, four-vCPU
+retirement and AP-local timer checks. Local QEMU 8.2.2 required tmpfs for
+its sparse RAM backing file after the default container backing produced
+a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
 
 ## Scope and next acceptance
 
@@ -76,6 +97,8 @@ human review gate remain in effect.
 - QEMU 10.0.13 TCG applies its fault classification when pushing the flags for
   external interrupts. The Ring3 guard rejects the resulting resume flag. The
   six affected fixtures pass on CI QEMU 8.2.2. Kernel flag checks remain intact.
+  QEMU's upstream master snapshot still contains the unguarded classifier
+  call in the protected and long-mode interrupt paths. [Upstream source](https://github.com/qemu/qemu/blob/7223ad1c9ba358d5ead37c5b536061dfe2b3257c/target/i386/tcg/seg_helper.c)
 - Windows `curve25519-dalek` compiler crash triage still needs the original
   compiler version and crash report. Linux used rustc `4d56d8a17` with LLVM
   `23.1.7`. The freestanding AMD64 target emitted the compiler's future
