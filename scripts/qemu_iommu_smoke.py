@@ -14,8 +14,9 @@ PCI_QUIESCED = "WOLFOS_QEMU_IOMMU_PCI_QUIESCED "
 HARDWARE_STEPS = "root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0"
 
 
-def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+def main(argv=None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) != 1 or not Path(arguments[0]).is_file():
         print("Usage: qemu_iommu_smoke.py ISO")
         return 2
 
@@ -27,7 +28,7 @@ def main() -> int:
             "-vga", "std",
             "-device", "intel-iommu,aw-bits=48,intremap=on,caching-mode=on",
             "-device", "edu",
-            "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
+            "-cdrom", str(Path(arguments[0]).resolve()), "-boot", "d",
             "-serial", f"file:{serial_log}", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ]
@@ -51,6 +52,9 @@ def main() -> int:
             or HARDWARE_STEPS not in output
             or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
+            or "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0" not in output
+            or "WOLFOS_QEMU_IOMMU_STALE_FAULT " not in output
+            or "fault_addr=0x2000" not in output
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
@@ -60,8 +64,9 @@ def main() -> int:
             print(result.stderr.decode(errors="replace"))
             return 1
 
-    print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, plus "
-          "an EDU DMA fault record; EDU bus mastering and translation restored off.")
+    print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, "
+          "hardware stale-translation rejection, plus an EDU DMA fault record; EDU bus mastering "
+          "and translation restored off.")
     return 0
 
 

@@ -129,7 +129,17 @@ With both accesses checked against the mapping policy, EDU copies a fixed
 local buffer. The guest verifies the bytes, both device completions and
 bus-master disable. It clears the exact leaf and verifies another
 domain-selective completion before releasing the frame after translation
-stops. The separate denied-request stage enables bus
+stops. While translation remains enabled, the probe then retries the exact
+previously authorized transfer pair after the revocation: both the stale
+read and the stale write must be rejected by the IOMMU hardware itself.
+The source and copy regions are inverted first, so a surviving stale read
+would load inverted bytes into the EDU buffer and a surviving stale write
+would overwrite the inverted copy region with the retained buffer bytes.
+The proof requires a real FSTS primary-fault-pending state without
+overflow, a present FRCD fault record with the revoked IOVA, the denied-read
+reason and read request type, an unchanged inverted copy region, and an
+architectural write-one-to-clear of the FRCD Fault bit that returns the
+fault status to a clean baseline for the later denied-request stage. The separate denied-request stage enables bus
 mastering only for EDU and issues one read from an unmapped IOVA. It
 requires the real FSTS/FRCD record to match the EDU SID, IOVA and denied-read
 reason for the attempted DMA read, then disables EDU bus mastering before

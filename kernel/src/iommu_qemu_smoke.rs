@@ -62,6 +62,7 @@ const EDU_DMA_TO_RAM: u32 = 1 << 1;
 const VT_D_FSTS_PPF: u32 = 1 << 1;
 const VT_D_FSTS_PFO: u32 = 1;
 const VT_D_FRCD_PRESENT: u64 = 1 << 63;
+const VT_D_FRCD_TYPE: u64 = 1 << 62;
 const VT_D_FRCD_REASON_SHIFT: u32 = 32;
 const VT_D_FRCD_REASON_READ_PERMISSION: u8 = 6;
 const VT_D_FRCD_ADDRESS_MASK: u64 = !0xfff;
@@ -361,6 +362,82 @@ fn verify_mapping_revocation(
         if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
             return Err(SetupError::Device);
         }
+
+        // Hardware stale-translation rejection: translation stays enabled
+        // and the exact previously authorized EDU transfer pair is retried
+        // after the mapping revocation. Both the stale read and the stale
+        // write must be rejected by the IOMMU itself, not merely by the
+        // kernel policy ledger. Both the source and copy regions are
+        // inverted first: a surviving stale read would load the inverted
+        // source into the EDU buffer, and a surviving stale write would
+        // replace the inverted copy region with the retained buffer bytes.
+        // Either change is detectable, and the fault-record checks below
+        // independently require a denied stale READ at the revoked IOVA.
+        let inverted: [u8; TEST_PAYLOAD.len()] = core::array::from_fn(|index| !TEST_PAYLOAD[index]);
+        for (index, value) in inverted.iter().copied().enumerate() {
+            // SAFETY: the pinned page is still exclusively owned and both
+            // inverted patterns stay within the original payload bounds.
+            unsafe {
+                bytes.add(index).write_volatile(value);
+                bytes.add(TEST_COPY_OFFSET + index).write_volatile(value);
+            }
+        }
+        bus_master_may_be_enabled = true;
+        if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+            return Err(SetupError::Device);
+        }
+        transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+        transfer_test_payload(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)?;
+        if !pci::qemu_edu_write_command(address, config.command)
+            || !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command)
+        {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = false;
+
+        let stale_fsts = window.read32(VTD_REG_FSTS)?;
+        let stale_fault_address = window.read64(0x220)?;
+        let stale_record = window.read64(0x228)?;
+        let stale_reason = ((stale_record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} read_type={}\n",
+            stale_fsts,
+            stale_fault_address,
+            stale_record,
+            stale_reason,
+            u8::from(stale_record & VT_D_FRCD_TYPE != 0),
+        ));
+        if stale_fsts & VT_D_FSTS_PPF == 0
+            || stale_fsts & VT_D_FSTS_PFO != 0
+            || stale_record & VT_D_FRCD_PRESENT == 0
+            || stale_fault_address & VT_D_FRCD_ADDRESS_MASK != TEST_MAPPING_IOVA
+            || stale_reason != VT_D_FRCD_REASON_READ_PERMISSION
+            || stale_record & VT_D_FRCD_TYPE == 0
+        {
+            return Err(SetupError::Device);
+        }
+
+        // The stale transfers must not have reached the target page: the
+        // copy region still holds the inverted pattern, not the retained
+        // buffer bytes a surviving stale write would have delivered.
+        let stale_blocked = inverted.iter().copied().enumerate().all(|(index, value)| unsafe {
+            bytes.add(TEST_COPY_OFFSET + index).read_volatile() == value
+        });
+        if !stale_blocked {
+            return Err(SetupError::Device);
+        }
+
+        // Clear the recorded fault with the architectural write-one-to-clear
+        // of the FRCD Fault bit, then prove the primary fault status returns
+        // to a clean state so later stages start from a known baseline.
+        window.write64(0x228, VT_D_FRCD_PRESENT)?;
+        let cleared_fsts = window.read32(VTD_REG_FSTS)?;
+        let cleared_record = window.read64(0x228)?;
+        if cleared_fsts & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0
+            || cleared_record & VT_D_FRCD_PRESENT != 0
+        {
+            return Err(SetupError::Device);
+        }
         Ok(())
     })();
 
@@ -371,6 +448,9 @@ fn verify_mapping_revocation(
     if !restored || pmm::free_frame(target.physical).is_err() {
         return Err(SetupError::Device);
     }
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0",
+    );
     serial::write_line(
         "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0",
     );
