@@ -55,8 +55,10 @@ isolation evidence.
 
 The bounded DMA mapping policy keeps mappings inactive until a caller records
 publication invalidation completion. Unmapping revokes policy access
-immediately and retains the mapping slot until revocation completion is
-recorded. This does not allocate translation tables, issue Intel VT-d or
+immediately, including cancellation while publication is pending. The slot
+and address ranges remain reserved until revocation completion is recorded.
+A quarantined device rejects pending publication and still allows revocation.
+This does not allocate translation tables, issue Intel VT-d or
 AMD-Vi commands, pin or validate physical frames, or verify a hardware flush.
 It is not isolation evidence and must not be used to enable bus mastering.
 DMAR discovery now exposes bounded remapping-unit bases, segments, and validated

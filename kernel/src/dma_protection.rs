@@ -129,6 +129,7 @@ impl InvalidationRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmaMappingLease {
     device: PciDevice,
+    domain_id: u16,
     slot: usize,
     generation: u64,
 }
@@ -282,6 +283,7 @@ impl<const N: usize> DmaDomain<N> {
         };
         let lease = DmaMappingLease {
             device: self.device,
+            domain_id: self.domain_id,
             slot,
             generation: mapping.generation,
         };
@@ -293,15 +295,19 @@ impl<const N: usize> DmaDomain<N> {
         ))
     }
 
+    /// Revoke an active mapping or cancel an incomplete publication. The
+    /// serialized backend must retire any outstanding publication, clear the
+    /// translation and verify revocation before the range or frames can be reused.
     pub fn unmap(&mut self, lease: DmaMappingLease) -> Result<InvalidationRequest, DmaError> {
-        if lease.device != self.device {
+        if lease.device != self.device || lease.domain_id != self.domain_id {
             return Err(DmaError::StaleMapping);
         }
         let mapping = {
             let Some(mapping) = self.mappings.get_mut(lease.slot).and_then(Option::as_mut) else {
                 return Err(DmaError::StaleMapping);
             };
-            if mapping.generation != lease.generation || mapping.state != MappingState::Active {
+            if mapping.generation != lease.generation || mapping.state == MappingState::PendingUnmap
+            {
                 return Err(DmaError::StaleMapping);
             }
             mapping.state = MappingState::PendingUnmap;
@@ -320,29 +326,28 @@ impl<const N: usize> DmaDomain<N> {
         if request.device != self.device || request.domain_id != self.domain_id {
             return Err(DmaError::InvalidationOutOfOrder);
         }
-        let Some(Some(mapping)) = self.mappings.get(request.slot) else {
+        let Some(entry) = self.mappings.get_mut(request.slot) else {
+            return Err(DmaError::InvalidationOutOfOrder);
+        };
+        let Some(mapping) = entry.as_mut() else {
             return Err(DmaError::InvalidationOutOfOrder);
         };
         if mapping.generation != request.generation
             || mapping.iova_base != request.iova_base
+            || mapping.physical_base != request.physical_base
             || mapping.length != request.length
+            || mapping.permissions != request.permissions
         {
             return Err(DmaError::InvalidationOutOfOrder);
         }
         match (request.kind, mapping.state) {
             (InvalidationKind::PublishMapping, MappingState::PendingMap) => {
-                let mapping = self
-                    .mappings
-                    .get_mut(request.slot)
-                    .and_then(Option::as_mut)
-                    .ok_or(DmaError::InvalidationOutOfOrder)?;
+                if self.quarantine_fault.is_some() {
+                    return Err(DmaError::DeviceQuarantined);
+                }
                 mapping.state = MappingState::Active;
             }
             (InvalidationKind::RevokeMapping, MappingState::PendingUnmap) => {
-                let entry = self
-                    .mappings
-                    .get_mut(request.slot)
-                    .ok_or(DmaError::InvalidationOutOfOrder)?;
                 *entry = None;
             }
             _ => return Err(DmaError::InvalidationOutOfOrder),
@@ -455,6 +460,68 @@ mod tests {
         domain.record_invalidation_complete(next_publish).unwrap();
         assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
         assert!(domain.unmap(replacement).is_ok());
+    }
+
+    #[test]
+    fn cancelling_pending_publication_reserves_the_range_until_revocation_completes() {
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        let revoke = domain.unmap(lease).unwrap();
+        assert_eq!(revoke.kind(), InvalidationKind::RevokeMapping);
+        assert_eq!(revoke.range(), publish.range());
+        assert_eq!(revoke.physical_base(), publish.physical_base());
+        assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
+        assert_eq!(
+            domain.record_invalidation_complete(publish),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        assert!(!domain.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
+        assert_eq!(
+            domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE),
+            Err(DmaError::MappingConflict),
+        );
+        domain.record_invalidation_complete(revoke).unwrap();
+        assert!(domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE).is_ok());
+    }
+
+    #[test]
+    fn a_quarantined_device_can_revoke_a_mapping_awaiting_publication() {
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        domain
+            .record_fault(
+                DEVICE_A,
+                DmaFaultObservation {
+                    iova: 0x4000,
+                    access: DmaAccess::DeviceRead,
+                    reason: DmaFaultReason::TranslationMiss,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            domain.record_invalidation_complete(publish),
+            Err(DmaError::DeviceQuarantined),
+        );
+        let revoke = domain.unmap(lease).unwrap();
+        domain.record_invalidation_complete(revoke).unwrap();
+        assert_eq!(
+            domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE),
+            Err(DmaError::DeviceQuarantined),
+        );
+    }
+
+    #[test]
+    fn a_mapping_lease_is_specific_to_its_domain() {
+        let mut original = domain::<1>();
+        let (lease, _) = original
+            .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
+            .unwrap();
+        let mut independent = DmaDomain::<1>::new(DEVICE_A, 8, 48).unwrap();
+        let (own_lease, _) = independent
+            .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
+            .unwrap();
+        assert_eq!(independent.unmap(lease), Err(DmaError::StaleMapping));
+        assert!(independent.unmap(own_lease).is_ok());
     }
 
     #[test]
