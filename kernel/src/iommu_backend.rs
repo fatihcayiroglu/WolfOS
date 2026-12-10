@@ -740,7 +740,7 @@ pub struct DmaPermissions {
 /// are caller-owned, pinned 4-KiB pages; this builder never activates them.
 pub struct DmaPageTables<'a> {
     device: PciFunction,
-    pages: &'a mut [IommuTablePage],
+    pages: &'a mut [&'a mut IommuTablePage],
     physical_pages: &'a [u64],
     used_pages: usize,
     physical_width: u8,
@@ -749,7 +749,7 @@ pub struct DmaPageTables<'a> {
 impl<'a> DmaPageTables<'a> {
     pub fn new(
         device: PciFunction,
-        pages: &'a mut [IommuTablePage],
+        pages: &'a mut [&'a mut IommuTablePage],
         physical_pages: &'a [u64],
         physical_width: u8,
     ) -> Result<Self, IommuError> {
@@ -1306,7 +1306,8 @@ mod tests {
     fn page_tables_enforce_device_permissions_and_preserve_iova_offsets() {
         let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
-        let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical, 48).unwrap();
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
         assert_eq!(tables.device(), DEVICE);
         assert_eq!(tables.root_address(), physical[0]);
         let read_only = DmaPermissions {
@@ -1347,13 +1348,14 @@ mod tests {
     fn page_table_construction_rejects_bad_frames_and_mapping_permissions() {
         let mut pages = [const { IommuTablePage::zeroed() }; 2];
         assert_eq!(
-            DmaPageTables::new(DEVICE, &mut pages, &[0x1000, 0x1000], 48).err(),
+            DmaPageTables::new(DEVICE, &mut pages.each_mut(), &[0x1000, 0x1000], 48).err(),
             Some(IommuError::InvalidPage),
         );
 
         let mut pages = [const { IommuTablePage::zeroed() }; 1];
         let physical = [0x10_000];
-        let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical, 48).unwrap();
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
         assert_eq!(
             tables.map_page(
                 DEVICE,
@@ -1385,7 +1387,7 @@ mod tests {
                     device: 32,
                     ..DEVICE
                 },
-                &mut pages,
+                &mut pages.each_mut(),
                 &physical,
                 48,
             )
@@ -1398,7 +1400,8 @@ mod tests {
     fn revocation_preserves_exact_vtd_leaf_permissions_and_adjacent_mappings() {
         let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical_pages = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
-        let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical_pages, 48).unwrap();
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical_pages, 48).unwrap();
         let write_only = DmaPermissions {
             device_read: false,
             device_write: true,
@@ -1450,7 +1453,8 @@ mod tests {
     fn all_intermediate_entries_must_reference_owned_table_frames() {
         let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
-        let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical, 48).unwrap();
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
         tables.pages[0].entries[0] = 0x90_000 | ENTRY_PRESENT | ENTRY_READ | ENTRY_WRITE;
         assert_eq!(
             tables.map_page(

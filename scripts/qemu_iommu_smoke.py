@@ -49,6 +49,7 @@ def main() -> int:
             or BUS_MASTER_DISABLED not in output
             or output.count(PCI_QUIESCED) < 2
             or HARDWARE_STEPS not in output
+            or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
@@ -58,7 +59,7 @@ def main() -> int:
             print(result.stderr.decode(errors="replace"))
             return 1
 
-    print("PASS: QEMU ACPI DMAR, VT-d root/context and invalidation, plus "
+    print("PASS: QEMU ACPI DMAR, VT-d root/context, domain IOTLB revocation, plus "
           "an EDU DMA fault record; EDU bus mastering and translation restored off.")
     return 0
 
