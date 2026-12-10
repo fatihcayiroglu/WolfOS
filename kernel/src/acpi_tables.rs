@@ -16,6 +16,7 @@ pub enum TableError {
     InvalidMadtEntry,
     InvalidDmar,
     InvalidIvrs,
+    InvalidTpm2,
 }
 
 pub struct Sdt<'a> {
@@ -51,6 +52,85 @@ pub fn parse_sdt(bytes: &[u8]) -> Result<Sdt<'_>, TableError> {
 
 fn crate_checksum(bytes: &[u8]) -> bool {
     bytes.iter().fold(0_u8, |a, &b| a.wrapping_add(b)) == 0
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tpm2Interface {
+    Fifo { base: Option<u64> },
+    Crb { control_area: u64 },
+    Unsupported { start_method: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tpm2Discovery {
+    Absent,
+    Declared(Tpm2Interface),
+    Invalid,
+    Ambiguous,
+}
+
+impl Tpm2Discovery {
+    pub fn observe(&mut self, table: &Sdt<'_>) {
+        *self = match *self {
+            Self::Absent => match parse_tpm2(table) {
+                Ok(interface) => Self::Declared(interface),
+                Err(_) => Self::Invalid,
+            },
+            _ => Self::Ambiguous,
+        };
+    }
+}
+
+/// Parse the declared TPM 2.0 transport. A firmware address is descriptive
+/// and confers no authority to map registers or trust persistent state.
+pub fn parse_tpm2(table: &Sdt<'_>) -> Result<Tpm2Interface, TableError> {
+    if table.signature != *b"TPM2" {
+        return Err(TableError::WrongSignature);
+    }
+    let bytes = table.bytes;
+    let prefix = bytes.get(..52).ok_or(TableError::TooShort)?;
+    // TCG ACPI Table 7. Revision 4 uses a 12-byte parameter block when
+    // supplied, while revisions 5 and 6 use 16 bytes before the event log.
+    let log_offset = match prefix[8] {
+        4 => 64,
+        5 | 6 => 68,
+        _ => return Err(TableError::InvalidTpm2),
+    };
+    if u16::from_le_bytes(prefix[36..38].try_into().unwrap()) > 1
+        || prefix[38..40] != [0, 0]
+    {
+        return Err(TableError::InvalidTpm2);
+    }
+    let address = u64::from_le_bytes(prefix[40..48].try_into().unwrap());
+    let start_method = u32::from_le_bytes(prefix[48..52].try_into().unwrap());
+    if start_method == 0 {
+        return Err(TableError::InvalidTpm2);
+    }
+    if !matches!(start_method, 6 | 7) {
+        return Ok(Tpm2Interface::Unsupported { start_method });
+    }
+    match bytes.len() {
+        52 => {}
+        length if length == log_offset => {}
+        length if length == log_offset + 12 => {
+            let size = u32::from_le_bytes(bytes[log_offset..log_offset + 4].try_into().unwrap());
+            let base = u64::from_le_bytes(bytes[log_offset + 4..].try_into().unwrap());
+            if (size == 0) != (base == 0) || base.checked_add(u64::from(size)).is_none() {
+                return Err(TableError::InvalidTpm2);
+            }
+        }
+        _ => return Err(TableError::InvalidTpm2),
+    }
+    match start_method {
+        6 if address == 0 => Ok(Tpm2Interface::Fifo { base: None }),
+        6 if address % 4096 == 0 && address.checked_add(5 * 4096).is_some() => {
+            Ok(Tpm2Interface::Fifo { base: Some(address) })
+        }
+        7 if address >= 4096 && address % 4 == 0 && address.checked_add(48).is_some() => {
+            Ok(Tpm2Interface::Crb { control_area: address })
+        }
+        _ => Err(TableError::InvalidTpm2),
+    }
 }
 
 pub struct RootTable<'a> {
@@ -626,6 +706,68 @@ mod tests {
         bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
         checksum(&mut bytes[..length]);
         bytes
+    }
+
+    fn tpm2(revision: u8, length: usize, method: u32, address: u64) -> [u8; 128] {
+        let mut bytes = sdt(b"TPM2", length);
+        bytes[8] = revision;
+        bytes[40..48].copy_from_slice(&address.to_le_bytes());
+        bytes[48..52].copy_from_slice(&method.to_le_bytes());
+        checksum(&mut bytes[..length]);
+        bytes
+    }
+
+    #[test]
+    fn tpm2_accepts_legacy_fifo_and_current_crb_declarations() {
+        for (revision, length) in [(4, 76), (5, 80), (6, 80)] {
+            let mut bytes = tpm2(revision, length, 6, 0);
+            bytes[length - 12..length - 8].copy_from_slice(&65_536_u32.to_le_bytes());
+            bytes[length - 8..length].copy_from_slice(&0x123_0000_u64.to_le_bytes());
+            checksum(&mut bytes[..length]);
+            assert_eq!(parse_tpm2(&parse_sdt(&bytes).unwrap()), Ok(Tpm2Interface::Fifo { base: None }));
+        }
+        let bytes = tpm2(6, 52, 7, 0xfed4_0040);
+        assert_eq!(
+            parse_tpm2(&parse_sdt(&bytes).unwrap()),
+            Ok(Tpm2Interface::Crb { control_area: 0xfed4_0040 }),
+        );
+    }
+
+    #[test]
+    fn tpm2_rejects_invalid_control_windows_and_partial_log_descriptors() {
+        for bytes in [
+            tpm2(6, 52, 7, 0), tpm2(6, 52, 7, 0xfed4_0041),
+            tpm2(6, 52, 7, u64::MAX - 3), tpm2(6, 52, 6, 0xfed4_0001),
+            tpm2(6, 76, 6, 0), tpm2(4, 73, 7, 0xfed4_0040),
+            tpm2(7, 52, 6, 0), tpm2(6, 52, 0, 0),
+        ] {
+            assert_eq!(parse_tpm2(&parse_sdt(&bytes).unwrap()), Err(TableError::InvalidTpm2));
+        }
+        let mut bytes = tpm2(6, 80, 6, 0);
+        bytes[68..72].copy_from_slice(&4096_u32.to_le_bytes());
+        checksum(&mut bytes[..80]);
+        assert_eq!(parse_tpm2(&parse_sdt(&bytes).unwrap()), Err(TableError::InvalidTpm2));
+    }
+
+    #[test]
+    fn tpm2_discovery_keeps_duplicate_firmware_declarations_ambiguous() {
+        let valid = tpm2(4, 52, 6, 0);
+        let unsupported = tpm2(6, 52, 8, 0);
+        let invalid = tpm2(6, 52, 7, 0);
+        let valid = parse_sdt(&valid).unwrap();
+        let unsupported = parse_sdt(&unsupported).unwrap();
+        let invalid = parse_sdt(&invalid).unwrap();
+        assert_eq!(
+            parse_tpm2(&unsupported),
+            Ok(Tpm2Interface::Unsupported { start_method: 8 }),
+        );
+        for first in [&valid, &unsupported, &invalid] {
+            let mut discovery = Tpm2Discovery::Absent;
+            discovery.observe(first);
+            assert_ne!(discovery, Tpm2Discovery::Ambiguous);
+            discovery.observe(&valid);
+            assert_eq!(discovery, Tpm2Discovery::Ambiguous);
+        }
     }
     #[test]
     fn rsdt_and_xsdt_root_entries() {

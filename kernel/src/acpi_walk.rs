@@ -10,7 +10,7 @@ use x86_64::VirtAddr;
 use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
-    RootTable, Sdt, SDT_HEADER_LEN,
+    RootTable, Sdt, Tpm2Discovery, Tpm2Interface, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
@@ -106,6 +106,7 @@ fn discover_inner(
     let mut found_madt = false;
     let mut dmar_unit_count = None;
     let mut ivrs_unit_count = None;
+    let mut tpm2 = Tpm2Discovery::Absent;
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
@@ -125,6 +126,7 @@ fn discover_inner(
             }
         };
         match &table.signature {
+            b"TPM2" => tpm2.observe(&table),
             b"APIC" => {
                 if found_madt {
                     serial::write_line("WOLFOS_ACPI_MADT_ERROR duplicate MADT");
@@ -344,6 +346,27 @@ fn discover_inner(
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
         return false;
+    }
+    match tpm2 {
+        Tpm2Discovery::Absent => serial::write_line("WOLFOS_ACPI_TPM2 status=absent trust=0"),
+        Tpm2Discovery::Invalid => serial::write_line("WOLFOS_ACPI_TPM2 status=invalid trust=0"),
+        Tpm2Discovery::Ambiguous => serial::write_line("WOLFOS_ACPI_TPM2 status=ambiguous trust=0"),
+        Tpm2Discovery::Declared(Tpm2Interface::Unsupported { start_method }) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_TPM2 status=unsupported method={} trust=0\n", start_method,
+            ));
+        }
+        Tpm2Discovery::Declared(Tpm2Interface::Crb { control_area }) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_TPM2 status=declared interface=crb address={:#x} trust=0\n", control_area,
+            ));
+        }
+        Tpm2Discovery::Declared(Tpm2Interface::Fifo { base }) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_TPM2 status=declared interface=fifo address={:#x} trust=0\n",
+                base.unwrap_or(0),
+            ));
+        }
     }
     let backend = FirmwareIommuBackend::from_acpi(dmar_unit_count, ivrs_unit_count);
     serial::write_fmt(format_args!(
