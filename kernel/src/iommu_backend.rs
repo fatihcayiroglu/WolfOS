@@ -10,6 +10,7 @@ const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const ENTRY_PRESENT: u64 = 1;
 const ENTRY_READ: u64 = 1;
 const ENTRY_WRITE: u64 = 2;
+const SL_PERMISSIONS: u64 = ENTRY_READ | ENTRY_WRITE;
 const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
 const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
@@ -60,6 +61,7 @@ pub enum IommuError {
     InvalidPermissions,
     TableFull,
     EntryAlreadyPresent,
+    MappingMismatch,
     ForeignTable,
     CorruptTable,
     DeviceMismatch,
@@ -802,6 +804,42 @@ impl<'a> DmaPageTables<'a> {
         index
     }
 
+    fn indices(iova: u64) -> [usize; 4] {
+        [39, 30, 21, 12].map(|shift| ((iova >> shift) & 0x1ff) as usize)
+    }
+
+    fn leaf_value(
+        &self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> Result<u64, IommuError> {
+        device.validate()?;
+        if device != self.device {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let flags = (u64::from(permissions.device_read) * ENTRY_READ)
+            | (u64::from(permissions.device_write) * ENTRY_WRITE);
+        if flags == 0 {
+            return Err(IommuError::InvalidPermissions);
+        }
+        validate_table_page(iova, 48)?;
+        validate_table_page(physical, self.physical_width)?;
+        Ok(physical | flags)
+    }
+
+    fn next_table(&self, entry: u64) -> Result<Option<usize>, IommuError> {
+        if entry == 0 {
+            return Ok(None);
+        }
+        let address = entry & ADDRESS_MASK;
+        if entry != (address | SL_PERMISSIONS) {
+            return Err(IommuError::CorruptTable);
+        }
+        self.page_index(address).map(Some)
+    }
+
     /// Add one 4-KiB device mapping. The complete missing path is capacity
     /// checked before any entry is changed, so exhaustion leaves tables intact.
     pub fn map_page(
@@ -811,43 +849,24 @@ impl<'a> DmaPageTables<'a> {
         physical: u64,
         permissions: DmaPermissions,
     ) -> Result<(), IommuError> {
-        device.validate()?;
-        if device != self.device {
-            return Err(IommuError::DeviceMismatch);
-        }
-        if !permissions.device_read && !permissions.device_write {
-            return Err(IommuError::InvalidPermissions);
-        }
-        validate_table_page(iova, 48)?;
-        validate_table_page(physical, self.physical_width)?;
-
-        let indices = [
-            ((iova >> 39) & 0x1ff) as usize,
-            ((iova >> 30) & 0x1ff) as usize,
-            ((iova >> 21) & 0x1ff) as usize,
-            ((iova >> 12) & 0x1ff) as usize,
-        ];
+        let value = self.leaf_value(device, iova, physical, permissions)?;
+        let indices = Self::indices(iova);
         let mut table_index = 0;
         let mut missing = 0;
         let mut first_missing = 4;
         for level in 0..3 {
             let entry = self.pages[table_index].entries[indices[level]];
-            if entry & ENTRY_PRESENT == 0 {
+            let Some(next) = self.next_table(entry)? else {
                 first_missing = level;
                 missing = 3 - level;
                 break;
-            }
-            if entry & 0xfff != ENTRY_PRESENT | ENTRY_READ | ENTRY_WRITE
-                || entry & !(ADDRESS_MASK | 0xfff) != 0
-            {
-                return Err(IommuError::CorruptTable);
-            }
-            table_index = self.page_index(entry & ADDRESS_MASK)?;
+            };
+            table_index = next;
         }
 
         if first_missing == 4 {
             let leaf = self.pages[table_index].entries[indices[3]];
-            if leaf & ENTRY_PRESENT != 0 {
+            if leaf & SL_PERMISSIONS != 0 {
                 return Err(IommuError::EntryAlreadyPresent);
             }
             if leaf != 0 {
@@ -859,26 +878,45 @@ impl<'a> DmaPageTables<'a> {
         table_index = 0;
         for level in 0..3 {
             let entry = self.pages[table_index].entries[indices[level]];
-            if entry & ENTRY_PRESENT != 0 {
+            if entry != 0 {
                 table_index = self.page_index(entry & ADDRESS_MASK)?;
                 continue;
             }
             let next = self.allocate_page();
             let next_address = self.physical_pages[next];
-            self.pages[table_index].entries[indices[level]] =
-                next_address | ENTRY_PRESENT | ENTRY_READ | ENTRY_WRITE;
+            self.pages[table_index].entries[indices[level]] = next_address | SL_PERMISSIONS;
             fence(Ordering::Release);
             table_index = next;
         }
 
-        let mut flags = ENTRY_PRESENT;
-        if permissions.device_read {
-            flags |= ENTRY_READ;
+        self.pages[table_index].entries[indices[3]] = value;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Clear only the expected 4-KiB leaf. The serialized caller must keep
+    /// both the mapped frame and all paging structures pinned through the
+    /// required hardware invalidation and verified device quiescence.
+    pub fn unmap_page(
+        &mut self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> Result<(), IommuError> {
+        let expected = self.leaf_value(device, iova, physical, permissions)?;
+        let indices = Self::indices(iova);
+        let mut table = 0;
+        for index in &indices[..3] {
+            table = self
+                .next_table(self.pages[table].entries[*index])?
+                .ok_or(IommuError::MappingMismatch)?;
         }
-        if permissions.device_write {
-            flags |= ENTRY_WRITE;
+        let leaf = &mut self.pages[table].entries[indices[3]];
+        if *leaf != expected {
+            return Err(IommuError::MappingMismatch);
         }
-        self.pages[table_index].entries[indices[3]] = physical | flags;
+        *leaf = 0;
         fence(Ordering::Release);
         Ok(())
     }
@@ -897,27 +935,17 @@ impl<'a> DmaPageTables<'a> {
         if iova >= (1_u64 << 48) {
             return Ok(None);
         }
-        let indices = [
-            ((iova >> 39) & 0x1ff) as usize,
-            ((iova >> 30) & 0x1ff) as usize,
-            ((iova >> 21) & 0x1ff) as usize,
-            ((iova >> 12) & 0x1ff) as usize,
-        ];
+        let indices = Self::indices(iova);
         let mut table_index = 0;
         for index in &indices[..3] {
             let entry = self.pages[table_index].entries[*index];
-            if entry & ENTRY_PRESENT == 0 {
+            let Some(next) = self.next_table(entry)? else {
                 return Ok(None);
-            }
-            if entry & 0xfff != ENTRY_PRESENT | ENTRY_READ | ENTRY_WRITE
-                || entry & !(ADDRESS_MASK | 0xfff) != 0
-            {
-                return Err(IommuError::CorruptTable);
-            }
-            table_index = self.page_index(entry & ADDRESS_MASK)?;
+            };
+            table_index = next;
         }
         let leaf = self.pages[table_index].entries[indices[3]];
-        if leaf & ENTRY_PRESENT == 0 {
+        if leaf & SL_PERMISSIONS == 0 {
             return Ok(None);
         }
         let allowed = match access {
@@ -1363,6 +1391,58 @@ mod tests {
             )
             .err(),
             Some(IommuError::InvalidDevice),
+        );
+    }
+
+    #[test]
+    fn revocation_preserves_exact_vtd_leaf_permissions_and_adjacent_mappings() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical_pages = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical_pages, 48).unwrap();
+        let write_only = DmaPermissions {
+            device_read: false,
+            device_write: true,
+        };
+        let read_only = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+        tables
+            .map_page(DEVICE, 0x1000, 0x20_000, write_only)
+            .unwrap();
+        tables
+            .map_page(DEVICE, 0x2000, 0x21_000, read_only)
+            .unwrap();
+        assert_eq!(tables.pages[3].entries[1], 0x20_000 | ENTRY_WRITE);
+        assert_eq!(
+            tables.translate_for_test(DEVICE, 0x1000, DmaAccess::DeviceRead),
+            Ok(None)
+        );
+        assert_eq!(
+            tables.translate_for_test(DEVICE, 0x1000, DmaAccess::DeviceWrite),
+            Ok(Some(0x20_000))
+        );
+        assert_eq!(
+            tables.map_page(DEVICE, 0x1000, 0x22_000, read_only),
+            Err(IommuError::EntryAlreadyPresent)
+        );
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x21_000, write_only),
+            Err(IommuError::MappingMismatch)
+        );
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x20_000, read_only),
+            Err(IommuError::MappingMismatch)
+        );
+        tables
+            .unmap_page(DEVICE, 0x1000, 0x20_000, write_only)
+            .unwrap();
+        assert_eq!(tables.pages[3].entries[1], 0);
+        assert_eq!(tables.pages[3].entries[2], 0x21_000 | ENTRY_READ);
+        assert_eq!(tables.used_pages, 4);
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x20_000, write_only),
+            Err(IommuError::MappingMismatch)
         );
     }
 
