@@ -113,6 +113,8 @@ else ifeq ($(FLAVOR),ioapic-ap-irq)
 FEATURES := --features ioapic-ap-irq-smoke
 else ifeq ($(FLAVOR),msix-affinity)
 FEATURES := --features msix-affinity-smoke
+else ifeq ($(FLAVOR),ap-steal)
+FEATURES := --features ap-steal-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -253,7 +255,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke topology-smoke timer-smoke ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke topology-smoke timer-smoke ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke ap-steal-smoke edu-msi-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
 all: iso
 
 limine/limine:
@@ -639,6 +641,10 @@ msix-affinity-smoke:
 	$(MAKE) iso FLAVOR=msix-affinity
 	python3 scripts/msix_affinity_smoke.py $(OUT)/wolfos-msix-affinity.iso
 
+ap-steal-smoke:
+	$(MAKE) iso FLAVOR=ap-steal
+	python3 scripts/ap_steal_smoke.py $(OUT)/wolfos-ap-steal.iso
+
 edu-msi-smoke:
 	$(MAKE) iso FLAVOR=edu-msi
 	python3 scripts/edu_msi_smoke.py $(OUT)/wolfos-edu-msi.iso
@@ -1000,6 +1006,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_irq_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_ap_irq_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_msix_affinity_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_steal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ps2_ioapic_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
@@ -1041,6 +1048,8 @@ test:
 	$(OUT)/msi_layout_tests
 	rustc --edition=2024 --test kernel/src/msix_affinity_plan.rs -o $(OUT)/msix_affinity_plan_tests
 	$(OUT)/msix_affinity_plan_tests
+	rustc --edition=2024 --test kernel/src/steal_deque.rs -o $(OUT)/steal_deque_tests
+	$(OUT)/steal_deque_tests
 	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
 	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
