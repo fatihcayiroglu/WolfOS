@@ -71,16 +71,50 @@ impl PciIdentity {
     }
 }
 
-/// Bounded retention of exact display identities from PCI discovery.
-/// Every recorded identity is counted; identities beyond the bound are
-/// counted but not stored, and [`Self::is_complete`] reports that loss so
-/// selection reporting can fail closed on an incomplete enumeration
-/// instead of silently selecting over a partial list. PCI discovery
-/// (`pci.rs`) stores through this type and the host tests exercise the
-/// exact production retention logic.
+/// Decode the PCI header type (config offset 0x0C, byte at 0x0E, low 7
+/// bits; bit 7 is the multifunction flag and is masked off). Only type 0
+/// headers carry subsystem registers at 0x2C, so discovery validates
+/// this before interpreting that offset. Host-tested here; `pci.rs`
+/// calls this exact function.
+pub const fn pci_header_type(config_word_0c: u32) -> u8 {
+    ((config_word_0c >> 16) as u8) & 0x7f
+}
+
+/// One display device as seen by PCI discovery: the exact identity
+/// tuple paired with the segment/BDF it was read from, in a single
+/// record, so driver binding consumes the discovery pairing instead of
+/// reassembling identity and location from separate caller assertions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveredDevice {
+    identity: PciIdentity,
+    location: PciLocation,
+}
+
+impl DiscoveredDevice {
+    pub const fn new(identity: PciIdentity, location: PciLocation) -> Self {
+        Self { identity, location }
+    }
+
+    pub const fn identity(&self) -> PciIdentity {
+        self.identity
+    }
+
+    pub const fn location(&self) -> PciLocation {
+        self.location
+    }
+}
+
+/// Bounded retention of discovered display devices from PCI discovery.
+/// Every recorded device is counted; devices beyond the bound are
+/// counted but not stored, skipped (non-type-0) functions are counted
+/// via [`Self::record_skipped`], and [`Self::is_complete`] reports any
+/// such loss so selection reporting can fail closed on an incomplete
+/// enumeration instead of silently selecting over a partial list. PCI
+/// discovery (`pci.rs`) stores through this type and the host tests
+/// exercise the exact production retention logic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayIdentitySlots<const N: usize> {
-    slots: [Option<PciIdentity>; N],
+    slots: [Option<DiscoveredDevice>; N],
     count: usize,
 }
 
@@ -89,10 +123,10 @@ impl<const N: usize> DisplayIdentitySlots<N> {
         Self { slots: [None; N], count: 0 }
     }
 
-    /// Record one identity. Returns `(index, stored)`: the zero-based
-    /// discovery index of this identity and whether it was retained.
-    /// Never indexes by hostile counts and never drops the count.
-    pub fn record(&mut self, identity: PciIdentity) -> (usize, bool) {
+    /// Record one discovered device. Returns `(index, stored)`: the
+    /// zero-based discovery index and whether it was retained. Never
+    /// indexes by hostile counts and never drops the count.
+    pub fn record(&mut self, device: DiscoveredDevice) -> (usize, bool) {
         let index = self.count;
         self.count += 1;
         let stored = self
@@ -100,14 +134,21 @@ impl<const N: usize> DisplayIdentitySlots<N> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .map(|slot| {
-                *slot = Some(identity);
+                *slot = Some(device);
                 true
             })
             .unwrap_or(false);
         (index, stored)
     }
 
-    pub const fn identities(&self) -> &[Option<PciIdentity>] {
+    /// Count a display-class function whose identity could not be
+    /// interpreted (non-type-0 header). Nothing is stored, and the
+    /// enumeration is thereafter incomplete by construction.
+    pub fn record_skipped(&mut self) {
+        self.count += 1;
+    }
+
+    pub const fn devices(&self) -> &[Option<DiscoveredDevice>] {
         &self.slots
     }
 
@@ -342,29 +383,92 @@ impl SelectedDriver {
     }
 }
 
-/// Authorize the uniquely selected driver for `hardware`. The caller
-/// supplies only evidence it actually obtained (package integrity,
-/// signature verification, persistent release-sequence state, exclusive
-/// resource ownership and DMA isolation); the exact-registry-match gate is
-/// established here from the registry itself, so it cannot be asserted
-/// independently of a real unique match. Authorization is still not
-/// binding: production registries are empty and no loader is wired in.
-/// Unused by the kernel bin until that loader lifecycle exists, hence the
-/// staged-API dead-code allowance (same pattern as the display catalog).
-/// A future caller must pass evidence bound to the selected entry (a
-/// [`VerifiedDriverPackage`] plus the persistent release anchor), not
-/// bare booleans; the booleans exist only until that lifecycle lands.
+/// A verified package bound to one exact physical device. Fields are
+/// private: the only constructor is [`Self::bind`], which requires the
+/// package's signed manifest hardware tuple to equal the queried device
+/// identity. Authorization ties selection, package, release token, PCI
+/// location/BDF and DMA domain proof to this one binding, so evidence
+/// produced for one device/package cannot be replayed for another.
 #[allow(dead_code)]
-pub fn authorize_selected_driver(
-    registry: &[TrustedDriver],
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceBinding {
     hardware: PciIdentity,
-    manifest_integrity_verified: bool,
-    manifest_signature_verified: bool,
-    release_sequence_verified: bool,
-    exclusive_resources_owned: bool,
-    dma: DmaIsolationEvidence,
+    location: PciLocation,
+    driver_id: u32,
+    release_sequence: u64,
+    abi_version: u16,
+}
+
+impl DeviceBinding {
+    /// Bind a verified package to one discovered device. The identity
+    /// and its segment/BDF arrive as one discovery record; the signed
+    /// manifest hardware must equal the discovered identity exactly.
+    pub fn bind(
+        package: &VerifiedDriverPackage<'_>,
+        discovered: DiscoveredDevice,
+    ) -> Result<Self, DriverError> {
+        let hardware = discovered.identity();
+        let location = discovered.location();
+        if !hardware.is_well_formed()
+            || location.device >= 32
+            || location.function >= 8
+            || package.manifest().hardware != hardware
+        {
+            return Err(DriverError::NotTrusted);
+        }
+        Ok(Self {
+            hardware,
+            location,
+            driver_id: package.manifest().driver_id,
+            release_sequence: package.manifest().release_sequence,
+            abi_version: package.manifest().abi_version,
+        })
+    }
+
+    pub const fn hardware(self) -> PciIdentity {
+        self.hardware
+    }
+
+    pub const fn location(self) -> PciLocation {
+        self.location
+    }
+
+    pub const fn driver_id(self) -> u32 {
+        self.driver_id
+    }
+
+    pub const fn release_sequence(self) -> u64 {
+        self.release_sequence
+    }
+}
+
+/// Authorize the uniquely selected driver for one bound device. Every
+/// gate is established from typed evidence, never caller-asserted flags:
+/// package integrity and signature verification are inherent in
+/// `VerifiedDriverPackage` (its only constructor verified both), the
+/// persistent release floor is inherent in `ReleaseAuthorization` (its
+/// only constructor checked/advanced the authenticated anchor for this
+/// exact package), exclusive resources are proven against live ledger
+/// claims owned by the bound location, and DMA isolation requires a
+/// [`DmaProofBundle`] collected for this exact location (`None` —
+/// detection-only state — never passes; see
+/// [`DmaIsolationEvidence::from_detection_facts`]).
+/// Authorization is still not binding: production registries are empty
+/// and no loader is wired in. Unused by the kernel bin until that
+/// lifecycle exists, hence the staged-API dead-code allowance (same
+/// pattern as the display catalog).
+#[allow(dead_code)]
+pub fn authorize_selected_driver<const N: usize>(
+    registry: &[TrustedDriver],
+    binding: &DeviceBinding,
+    package: &VerifiedDriverPackage<'_>,
+    release: &driver_release::ReleaseAuthorization,
+    store: &mut impl driver_release::DriverReleaseStore,
+    ledger: &ResourceLedger<N>,
+    leases: &[ResourceLease],
+    dma_proof: Option<&DmaProofBundle>,
 ) -> Result<SelectedDriver, DriverError> {
-    let selected = match select_driver(registry, hardware) {
+    let selected = match select_driver(registry, binding.hardware) {
         DriverSelection::Selected {
             driver_id,
             release_sequence,
@@ -374,12 +478,63 @@ pub fn authorize_selected_driver(
             return Err(DriverError::NotTrusted);
         }
     };
+    let manifest = package.manifest();
+    // The registry entry itself must be the package's manifest in full
+    // (digests and signing key included), not merely a triple collision
+    // with some other trusted entry for the same hardware.
+    let entry = find_trusted_driver(registry, binding.hardware)?;
+    if selected.driver_id != binding.driver_id
+        || selected.release_sequence != binding.release_sequence
+        || selected.abi_version != binding.abi_version
+        || entry.manifest != *manifest
+        || manifest.driver_id != binding.driver_id
+        || manifest.release_sequence != binding.release_sequence
+        || manifest.abi_version != binding.abi_version
+        || manifest.hardware != binding.hardware
+        || !release.matches(manifest)
+    {
+        return Err(DriverError::NotTrusted);
+    }
+    // Freshness: the authenticated anchor must still be at the
+    // generation this token was minted for. A retained token for a
+    // superseded release (floor advanced since minting) is refused
+    // even though it still matches its own package.
+    let anchor = store.read_anchor(binding.driver_id)?;
+    if anchor.generation != release.generation() {
+        return Err(DriverError::RollbackUnverified);
+    }
+    if leases.is_empty()
+        || leases
+            .iter()
+            .any(|lease| !ledger.owns(*lease) || lease.owner() != binding.location)
+    {
+        return Err(DriverError::ResourceConflict);
+    }
+    // DMA evidence must have been produced for this exact location;
+    // detection-only state carries no proof bundle and never passes.
+    // The bundle's domain must additionally be backed by a live
+    // DmaDomain lease for the bound segment owned by the bound
+    // location, so a bundle minted for one domain cannot authorize a
+    // device attached to (or detached from) another.
+    let Some(bundle) = dma_proof else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    if bundle.location() != binding.location
+        || !leases.iter().any(|lease| {
+            ledger.owns_domain(*lease, binding.location.segment, bundle.domain())
+        })
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    let Some(dma) = DmaIsolationEvidence::from_validated_runtime(bundle) else {
+        return Err(DriverError::IsolationUnavailable);
+    };
     authorize_native_driver(AuthorizationEvidence {
         exact_registry_match: true,
-        manifest_integrity_verified,
-        manifest_signature_verified,
-        release_sequence_verified,
-        exclusive_resources_owned,
+        manifest_integrity_verified: true,
+        manifest_signature_verified: true,
+        release_sequence_verified: true,
+        exclusive_resources_owned: true,
         dma,
     })?;
     Ok(selected)
@@ -581,6 +736,191 @@ impl DmaIsolationEvidence {
             && self.device_domain_attached
             && self.mappings_validated
     }
+
+    /// Evidence generated from actual IOMMU detection runtime state.
+    /// Boot detection (see `iommu_detect`) only probes register windows
+    /// read-only: it validates no remapping table, enables no unit and
+    /// no interrupt remapping, proves no isolation group, attaches no
+    /// domain and validates no mapping. Firmware-enabled units are
+    /// firmware state, not OS enablement, and never count here. This
+    /// producer therefore always yields denying evidence today; the
+    /// report names the first missing gate so boot logs show exactly
+    /// how far runtime state got. Production DMA stays disabled until
+    /// a stage produces a [`DmaProofBundle`] from real runtime actions.
+    pub const fn from_detection_facts(facts: &DmaRuntimeFacts) -> DmaEvidenceReport {
+        let first_missing_gate = if !facts.detection_ready {
+            "detection_not_ready"
+        } else if !facts.units_match() {
+            "units_incomplete"
+        } else {
+            "remapping_table_not_validated"
+        };
+        DmaEvidenceReport {
+            evidence: Self::denies_all(),
+            detection_ready: facts.detection_ready,
+            first_missing_gate,
+        }
+    }
+
+    /// Evidence from a validated runtime proof bundle: every gate was
+    /// produced by counting actual runtime actions (tables examined,
+    /// units enabled by this OS, domains attached, mappings validated)
+    /// for one bound PCI location. Counts are re-validated here as
+    /// defense in depth; `None` if any pair is incomplete. See
+    /// [`DmaProofBundle::collect`] for the producer contract and its
+    /// current no-production-caller limitation.
+    pub const fn from_validated_runtime(bundle: &DmaProofBundle) -> Option<Self> {
+        if !bundle.counts_complete() {
+            return None;
+        }
+        Some(Self {
+            remapping_table_valid: true,
+            iommu_unit_enabled: true,
+            interrupt_remapping_enabled: true,
+            device_group_isolated: true,
+            device_domain_attached: true,
+            mappings_validated: true,
+        })
+    }
+}
+
+/// Plain runtime facts copied from IOMMU detection counters. A fact
+/// struct is data, not proof: `from_detection_facts` is the only
+/// producer that consumes it, and it never permits DMA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaRuntimeFacts {
+    pub detection_ready: bool,
+    pub units_declared: usize,
+    pub units_verified: usize,
+    pub units_rejected: usize,
+    pub firmware_enabled_units: usize,
+}
+
+impl DmaRuntimeFacts {
+    pub const fn units_match(&self) -> bool {
+        self.units_declared > 0
+            && self.units_verified == self.units_declared
+            && self.units_rejected == 0
+    }
+}
+
+/// Outcome of generating DMA evidence from detection facts: the
+/// (currently always denying) evidence, whether detection itself was
+/// ready, and the first missing gate in authorization order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaEvidenceReport {
+    pub evidence: DmaIsolationEvidence,
+    pub detection_ready: bool,
+    pub first_missing_gate: &'static str,
+}
+
+/// Counts of runtime actions a future isolation stage performed for one
+/// PCI location, each paired with the total it must cover. Fields are
+/// private; the only constructor is [`Self::collect`], which refuses
+/// partial or zero coverage for any gate and any segment/location
+/// mismatch. Constructing a bundle is the act of having run those
+/// validators against live hardware state; a bundle for one location
+/// is rejected for another at authorization time.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaProofBundle {
+    location: PciLocation,
+    domain: u16,
+    tables_examined: u32,
+    tables_required: u32,
+    units_enabled: u32,
+    units_declared: u32,
+    int_remap_enabled: u32,
+    int_remap_required: u32,
+    group_devices_isolated: u32,
+    group_devices_checked: u32,
+    domains_attached: u32,
+    mappings_validated: u32,
+    mappings_required: u32,
+}
+
+impl DmaProofBundle {
+    /// Structured runtime counts (not booleans): every `*_checked /
+    /// *_examined / *_enabled / *_isolated / *_attached / *_validated`
+    /// count must equal its required/declared counterpart and be
+    /// non-zero, and `location.segment` is the segment the counts were
+    /// gathered for. Any mismatch is `IsolationUnavailable`.
+    ///
+    /// Producer contract (pre-wiring blocker, recorded in ADR-0115):
+    /// this constructor is the designated seam for a future hardware
+    /// validator stage, and it has NO production caller yet. Counts
+    /// passed here are caller-supplied; nothing in this function reads
+    /// hardware. It must only be called by code that just performed the
+    /// corresponding VT-d/AMD-Vi runtime actions and counted them. Do
+    /// not wire a loader to bundles from any other source.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn collect(
+        location: PciLocation,
+        domain: u16,
+        tables_examined: u32,
+        tables_required: u32,
+        units_enabled: u32,
+        units_declared: u32,
+        int_remap_enabled: u32,
+        int_remap_required: u32,
+        group_devices_isolated: u32,
+        group_devices_checked: u32,
+        domains_attached: u32,
+        mappings_validated: u32,
+        mappings_required: u32,
+    ) -> Result<Self, DriverError> {
+        if location.device >= 32
+            || location.function >= 8
+            || !Self::count_complete(tables_examined, tables_required)
+            || !Self::count_complete(units_enabled, units_declared)
+            || !Self::count_complete(int_remap_enabled, int_remap_required)
+            || !Self::count_complete(group_devices_isolated, group_devices_checked)
+            || domains_attached != 1
+            || !Self::count_complete(mappings_validated, mappings_required)
+        {
+            return Err(DriverError::IsolationUnavailable);
+        }
+        Ok(Self {
+            location,
+            domain,
+            tables_examined,
+            tables_required,
+            units_enabled,
+            units_declared,
+            int_remap_enabled,
+            int_remap_required,
+            group_devices_isolated,
+            group_devices_checked,
+            domains_attached,
+            mappings_validated,
+            mappings_required,
+        })
+    }
+
+    const fn count_complete(done: u32, required: u32) -> bool {
+        done == required && required > 0
+    }
+
+    /// Defense-in-depth re-validation of every count pair.
+    pub const fn counts_complete(&self) -> bool {
+        Self::count_complete(self.tables_examined, self.tables_required)
+            && Self::count_complete(self.units_enabled, self.units_declared)
+            && Self::count_complete(self.int_remap_enabled, self.int_remap_required)
+            && Self::count_complete(
+                self.group_devices_isolated,
+                self.group_devices_checked,
+            )
+            && self.domains_attached == 1
+            && Self::count_complete(self.mappings_validated, self.mappings_required)
+    }
+
+    pub const fn location(&self) -> PciLocation {
+        self.location
+    }
+
+    pub const fn domain(&self) -> u16 {
+        self.domain
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -696,18 +1036,34 @@ pub struct ResourceLease {
     slot: usize,
     owner: PciLocation,
     generation: u64,
+    ledger_id: u64,
+}
+
+impl ResourceLease {
+    pub const fn owner(&self) -> PciLocation {
+        self.owner
+    }
 }
 
 /// Fixed-capacity ownership ledger. The caller must serialize access; the
 /// kernel boot path is currently single-CPU while PCI ownership is planned.
+/// Every ledger instance carries a unique ID stamped into its leases, so
+/// a lease minted by one ledger can never satisfy ownership checks
+/// against another ledger that merely holds an identically-shaped claim.
 pub struct ResourceLedger<const N: usize> {
     claims: [Option<ResourceClaim>; N],
     next_generation: u64,
+    id: u64,
 }
 
+static NEXT_LEDGER_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
 impl<const N: usize> ResourceLedger<N> {
-    pub const fn new() -> Self {
-        Self { claims: [None; N], next_generation: 1 }
+    pub fn new() -> Self {
+        let id = NEXT_LEDGER_ID
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self { claims: [None; N], next_generation: 1, id }
     }
 
     pub fn claim(
@@ -738,18 +1094,50 @@ impl<const N: usize> ResourceLedger<N> {
         self.next_generation = generation.checked_add(1)
             .ok_or(DriverError::ResourceTableFull)?;
         self.claims[slot] = Some(ResourceClaim { owner, resource, generation });
-        Ok(ResourceLease { slot, owner, generation })
+        Ok(ResourceLease { slot, owner, generation, ledger_id: self.id })
     }
 
     pub fn release(&mut self, lease: ResourceLease) -> Result<(), DriverError> {
         let Some(Some(claim)) = self.claims.get(lease.slot) else {
             return Err(DriverError::StaleLease);
         };
-        if claim.owner != lease.owner || claim.generation != lease.generation {
+        if lease.ledger_id != self.id
+            || claim.owner != lease.owner
+            || claim.generation != lease.generation
+        {
             return Err(DriverError::StaleLease);
         }
         self.claims[lease.slot] = None;
         Ok(())
+    }
+
+    /// True only while this exact lease (ledger instance, slot, owner,
+    /// generation) is a live claim here. A released, superseded, or
+    /// foreign-ledger lease copy never satisfies ownership, even though
+    /// leases are `Copy`.
+    pub fn owns(&self, lease: ResourceLease) -> bool {
+        lease.ledger_id == self.id
+            && matches!(
+                self.claims.get(lease.slot),
+                Some(Some(claim))
+                    if claim.owner == lease.owner
+                        && claim.generation == lease.generation
+            )
+    }
+
+    /// True only while this live lease claims exactly the DMA domain
+    /// `HardwareResource::DmaDomain { segment, domain }`. Binds a DMA
+    /// proof bundle's domain to a real ledger-backed attachment.
+    pub fn owns_domain(&self, lease: ResourceLease, segment: u16, domain: u16) -> bool {
+        lease.ledger_id == self.id
+            && matches!(
+            self.claims.get(lease.slot),
+            Some(Some(claim))
+                if claim.owner == lease.owner
+                    && claim.generation == lease.generation
+                    && claim.resource
+                        == HardwareResource::DmaDomain { segment, domain }
+        )
     }
 }
 
@@ -1168,6 +1556,13 @@ mod tests {
             let absent = PciIdentity { vendor_id: vendor, ..identity };
             assert!(!absent.is_well_formed());
         }
+        // Header-type byte is config 0x0E (bits 16-23 of dword 0x0C);
+        // the multifunction bit (0x80) is masked off.
+        assert_eq!(pci_header_type(0x0000_0000), 0);
+        assert_eq!(pci_header_type(0x0080_0000), 0);
+        assert_eq!(pci_header_type(0x0001_0000), 1);
+        assert_eq!(pci_header_type(0x0082_0000), 2);
+        assert_eq!(pci_header_type(0x007f_ffff), 0x7f);
     }
 
     #[test]
@@ -1316,41 +1711,313 @@ mod tests {
         }
     }
 
+    /// Minimal in-memory release store for typed-authorization tests.
+    /// Commit only advances from the exact current anchor.
+    struct TestReleaseStore {
+        anchor: driver_release::ReleaseAnchor,
+        slots: [[u8; driver_release::RECORD_BYTES]; 2],
+    }
+
+    impl TestReleaseStore {
+        fn provisioned() -> Self {
+            Self {
+                anchor: driver_release::ReleaseAnchor::PROVISIONED_EMPTY,
+                slots: [[0; driver_release::RECORD_BYTES]; 2],
+            }
+        }
+    }
+
+    impl driver_release::DriverReleaseStore for TestReleaseStore {
+        fn read_anchor(
+            &mut self,
+            _driver_id: u32,
+        ) -> Result<driver_release::ReleaseAnchor, DriverError> {
+            Ok(self.anchor)
+        }
+        fn read_slot(
+            &mut self,
+            _driver_id: u32,
+            slot: usize,
+        ) -> Result<[u8; driver_release::RECORD_BYTES], DriverError> {
+            Ok(self.slots[slot])
+        }
+        fn write_slot_durable(
+            &mut self,
+            _driver_id: u32,
+            slot: usize,
+            bytes: &[u8; driver_release::RECORD_BYTES],
+        ) -> Result<(), DriverError> {
+            self.slots[slot] = *bytes;
+            Ok(())
+        }
+        fn commit_anchor(
+            &mut self,
+            _driver_id: u32,
+            old: driver_release::ReleaseAnchor,
+            new: driver_release::ReleaseAnchor,
+        ) -> Result<(), DriverError> {
+            if self.anchor == old {
+                self.anchor = new;
+                Ok(())
+            } else {
+                Err(DriverError::RollbackUnverified)
+            }
+        }
+    }
+
+    fn full_proof_bundle(location: PciLocation) -> DmaProofBundle {
+        DmaProofBundle::collect(location, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
+            .unwrap()
+    }
+
     #[test]
-    fn authorization_is_built_only_from_a_real_unique_selection() {
+    fn authorization_consumes_only_typed_bound_evidence() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing = SigningKey::from_bytes(&[37; 32]);
+        let key = TrustedSigningKey {
+            key_id: 1,
+            public_key: signing.verifying_key().to_bytes(),
+        };
         let trusted = trusted_driver();
-        let dma = complete_dma_evidence();
+        let manifest_bytes = trusted.manifest.canonical_bytes();
+        let signature = signing.sign(&manifest_bytes).to_bytes();
+        let package = DriverPackage {
+            manifest: &trusted.manifest,
+            manifest_bytes: &manifest_bytes,
+            image_bytes: IMAGE_BYTES,
+            signature: &signature,
+        };
+        let verified = verify_driver_package_with_registries(
+            &[trusted], &[key], DEVICE, 1, package,
+        )
+        .unwrap();
+        let discovered = DiscoveredDevice::new(DEVICE, DEVICE_A);
+        let binding = DeviceBinding::bind(&verified, discovered).unwrap();
+        assert_eq!(binding.location(), DEVICE_A);
+        assert_eq!(binding.hardware(), DEVICE);
+        let mut store = TestReleaseStore::provisioned();
+        let token = verified.authorize_release_token(&mut store).unwrap();
+        assert_eq!(token.driver_id(), 7);
+        assert_eq!(token.release_sequence(), 1);
+
+        let mut ledger = ResourceLedger::<4>::new();
+        let lease = ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::Memory { base: 0x1000, length: 0x1000 },
+            )
+            .unwrap();
+        let domain_lease = ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain {
+                    segment: DEVICE_A.segment,
+                    domain: 3,
+                },
+            )
+            .unwrap();
+        let bundle = full_proof_bundle(DEVICE_A);
         let authorized = authorize_selected_driver(
-            &[trusted], DEVICE, true, true, true, true, dma,
+            &[trusted], &binding, &verified, &token, &mut store, &ledger,
+            &[lease, domain_lease],
+            Some(&bundle),
         )
         .unwrap();
         assert_eq!(authorized.driver_id(), 7);
         assert_eq!(authorized.release_sequence(), 1);
         assert_eq!(authorized.abi_version(), 1);
-        // Every caller-supplied gate is still mandatory.
-        for (integrity, signature, sequence, resources) in [
-            (false, true, true, true),
-            (true, false, true, true),
-            (true, true, false, true),
-            (true, true, true, false),
-        ] {
-            assert!(authorize_selected_driver(
-                &[trusted], DEVICE, integrity, signature, sequence, resources, dma,
-            ).is_err());
-        }
+        assert_eq!(token.generation(), 1);
+
+        // Full-manifest registry equality: a registry entry colliding on
+        // the driver/release/ABI triple and hardware but carrying a
+        // different image digest (and thus a different manifest digest)
+        // must not authorize this package.
+        let mut colliding = trusted;
+        colliding.manifest.image_sha256 = sha256(b"colliding image bytes");
+        colliding.manifest.manifest_sha256 =
+            sha256(&colliding.manifest.canonical_bytes());
+        colliding.pinned_manifest_sha256 = colliding.manifest.manifest_sha256;
         assert_eq!(
             authorize_selected_driver(
-                &[trusted], DEVICE, true, true, true, true,
-                DmaIsolationEvidence::denies_all(),
+                &[colliding], &binding, &verified, &token, &mut store, &ledger,
+                &[lease, domain_lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::NotTrusted),
+        );
+
+        // Token freshness: once the anchor generation advances past the
+        // minting generation, the retained token is stale and refused.
+        store.anchor.generation = 2;
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger,
+                &[lease, domain_lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::RollbackUnverified),
+        );
+        store.anchor.generation = 1;
+
+        // A lease minted by another ledger instance never satisfies
+        // ownership here, even with an identically shaped live claim.
+        let mut other_ledger = ResourceLedger::<4>::new();
+        let foreign_lease = other_ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::Memory { base: 0x1000, length: 0x1000 },
+            )
+            .unwrap();
+        assert!(!ledger.owns(foreign_lease));
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger,
+                &[foreign_lease, domain_lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::ResourceConflict),
+        );
+
+        // Binding refuses a package minted for a different device tuple
+        // or an out-of-range PCI location.
+        let other = PciIdentity { revision: DEVICE.revision ^ 1, ..DEVICE };
+        assert_eq!(
+            DeviceBinding::bind(
+                &verified,
+                DiscoveredDevice::new(other, DEVICE_A),
+            ),
+            Err(DriverError::NotTrusted),
+        );
+        assert_eq!(
+            DeviceBinding::bind(
+                &verified,
+                DiscoveredDevice::new(
+                    DEVICE,
+                    PciLocation { function: 8, ..DEVICE_A },
+                ),
+            ),
+            Err(DriverError::NotTrusted),
+        );
+
+        // A release token minted for another package cannot authorize
+        // this binding (digest/driver binding fails closed).
+        let mut other_trusted = trusted;
+        other_trusted.manifest.driver_id = 8;
+        other_trusted.manifest.manifest_sha256 =
+            sha256(&other_trusted.manifest.canonical_bytes());
+        other_trusted.pinned_manifest_sha256 =
+            other_trusted.manifest.manifest_sha256;
+        let other_bytes = other_trusted.manifest.canonical_bytes();
+        let other_signature = signing.sign(&other_bytes).to_bytes();
+        let other_verified = verify_driver_package_with_registries(
+            &[other_trusted], &[key], DEVICE, 1,
+            DriverPackage {
+                manifest: &other_trusted.manifest,
+                manifest_bytes: &other_bytes,
+                image_bytes: IMAGE_BYTES,
+                signature: &other_signature,
+            },
+        )
+        .unwrap();
+        // Registry selection must still be the bound driver: authorizing
+        // against a registry without it fails before token checks.
+        let other_token = other_verified
+            .authorize_release_token(&mut TestReleaseStore::provisioned())
+            .unwrap();
+        assert_eq!(
+            authorize_selected_driver(
+                &[], &binding, &verified, &other_token, &mut store, &ledger, &[lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::NotTrusted),
+        );
+        // With the real registry present, the foreign release token
+        // itself is what fails the binding (digest/driver mismatch).
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &other_token, &mut store, &ledger,
+                &[lease, domain_lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::NotTrusted),
+        );
+
+        // Exclusive resources: none presented, or a released lease copy,
+        // both fail. The ledger copy the caller kept is stale after
+        // release even though leases are Copy.
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger, &[],
+                Some(&bundle),
+            ),
+            Err(DriverError::ResourceConflict),
+        );
+        ledger.release(lease).unwrap();
+        assert!(!ledger.owns(lease));
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger, &[lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::ResourceConflict),
+        );
+        let lease = ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::Memory { base: 0x1000, length: 0x1000 },
+            )
+            .unwrap();
+
+        // DMA: detection-only state (no bundle) never passes, a correct
+        // bundle without its live DmaDomain lease never passes, and a
+        // bundle collected for another location never passes here.
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger, &[lease], None,
             ),
             Err(DriverError::IsolationUnavailable),
         );
-        // No/ambiguous selection can never be authorized by evidence flags.
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger, &[lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
+        let foreign = full_proof_bundle(DEVICE_B);
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger, &[lease],
+                Some(&foreign),
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
+        // Right location and complete counts, but the bundle's domain (4)
+        // has no matching live DmaDomain lease (the ledger holds domain 3).
+        let wrong_domain = DmaProofBundle::collect(
+            DEVICE_A, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger,
+                &[lease, domain_lease],
+                Some(&wrong_domain),
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
+
+        // Ambiguous or absent registry selection can never authorize,
+        // whatever typed evidence accompanies it.
         let mut duplicate = trusted;
         duplicate.manifest.driver_id = 8;
         for registry in [&[][..], &[trusted, duplicate][..]] {
             assert_eq!(
-                authorize_selected_driver(registry, DEVICE, true, true, true, true, dma),
+                authorize_selected_driver(
+                    registry, &binding, &verified, &token, &mut store, &ledger, &[lease],
+                    Some(&bundle),
+                ),
                 Err(DriverError::NotTrusted),
             );
         }
@@ -1360,26 +2027,105 @@ mod tests {
     }
 
     #[test]
+    fn detection_facts_never_permit_dma_and_proof_bundle_requires_counts() {
+        // Fully ready detection (firmware units enabled included) still
+        // denies every gate: detection probes registers, it enables,
+        // attaches and validates nothing.
+        let facts = DmaRuntimeFacts {
+            detection_ready: true,
+            units_declared: 2,
+            units_verified: 2,
+            units_rejected: 0,
+            firmware_enabled_units: 2,
+        };
+        let report = DmaIsolationEvidence::from_detection_facts(&facts);
+        assert!(report.detection_ready);
+        assert!(!report.evidence.permits_dma());
+        assert_eq!(report.first_missing_gate, "remapping_table_not_validated");
+        assert_eq!(report.evidence, DmaIsolationEvidence::denies_all());
+
+        let not_ready = DmaRuntimeFacts { detection_ready: false, ..facts };
+        assert_eq!(
+            DmaIsolationEvidence::from_detection_facts(&not_ready)
+                .first_missing_gate,
+            "detection_not_ready",
+        );
+        let incomplete = DmaRuntimeFacts { units_verified: 1, ..facts };
+        assert_eq!(
+            DmaIsolationEvidence::from_detection_facts(&incomplete)
+                .first_missing_gate,
+            "units_incomplete",
+        );
+        let empty = DmaRuntimeFacts {
+            units_declared: 0,
+            units_verified: 0,
+            firmware_enabled_units: 0,
+            ..facts
+        };
+        assert_eq!(
+            DmaIsolationEvidence::from_detection_facts(&empty).first_missing_gate,
+            "units_incomplete",
+        );
+
+        // Proof bundle: every count pair must cover its requirement.
+        for bad in [
+            DmaProofBundle::collect(DEVICE_A, 3, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1),
+            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2),
+            DmaProofBundle::collect(
+                PciLocation { device: 32, ..DEVICE_A },
+                3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            ),
+        ] {
+            assert_eq!(bad, Err(DriverError::IsolationUnavailable));
+        }
+        let bundle = full_proof_bundle(DEVICE_A);
+        assert_eq!(bundle.location(), DEVICE_A);
+        assert_eq!(bundle.domain(), 3);
+        assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
+            .map(|evidence| evidence.permits_dma())
+            .unwrap_or(false));
+    }
+
+    #[test]
     fn identity_slots_count_overflow_without_storing_or_losing_count() {
         let mut slots = DisplayIdentitySlots::<2>::new();
         assert!(slots.is_complete());
         assert_eq!(slots.count(), 0);
-        assert_eq!(slots.record(DEVICE), (0, true));
+        let first = DiscoveredDevice::new(DEVICE, DEVICE_A);
+        assert_eq!(slots.record(first), (0, true));
         assert!(slots.is_complete());
-        let second = PciIdentity { device_id: 0x2222, ..DEVICE };
+        let second = DiscoveredDevice::new(
+            PciIdentity { device_id: 0x2222, ..DEVICE },
+            DEVICE_B,
+        );
         assert_eq!(slots.record(second), (1, true));
         assert!(slots.is_complete());
         // Beyond the bound: counted, indexed, not stored, incomplete.
-        let third = PciIdentity { device_id: 0x3333, ..DEVICE };
+        let third = DiscoveredDevice::new(
+            PciIdentity { device_id: 0x3333, ..DEVICE },
+            DEVICE_A,
+        );
         assert_eq!(slots.record(third), (2, false));
         assert_eq!(slots.record(third), (3, false));
         assert_eq!(slots.count(), 4);
         assert_eq!(slots.stored_count(), 2);
         assert!(!slots.is_complete());
-        assert_eq!(slots.identities(), &[Some(DEVICE), Some(second)]);
+        assert_eq!(slots.devices(), &[Some(first), Some(second)]);
+        // A skipped (non-type-0) function counts and breaks completeness
+        // even when nothing was ever stored.
+        let mut skipped_only = DisplayIdentitySlots::<2>::new();
+        skipped_only.record_skipped();
+        assert_eq!(skipped_only.count(), 1);
+        assert_eq!(skipped_only.stored_count(), 0);
+        assert!(!skipped_only.is_complete());
         // A zero-bound slot store retains nothing but still counts.
         let mut none = DisplayIdentitySlots::<0>::new();
-        assert_eq!(none.record(DEVICE), (0, false));
+        assert_eq!(none.record(first), (0, false));
         assert_eq!(DisplayIdentitySlots::<0>::default().count(), 0);
         assert!(!none.is_complete());
     }

@@ -387,9 +387,28 @@ fn discover_inner(
         "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
         backend.name(),
     ));
-    if !iommu_detect::detect(hhdm, memmap, backend, &dmar_declared, &ivrs_declared) {
-        return false;
-    }
+    let detection = match iommu_detect::detect(hhdm, memmap, backend, &dmar_declared, &ivrs_declared) {
+        Ok(detection) => detection,
+        Err(()) => return false,
+    };
+    // DMA evidence is generated from the actual detection counters.
+    // Detection alone never permits DMA: the report names the first
+    // missing gate and production DMA stays disabled.
+    let dma_report = crate::driver_security::DmaIsolationEvidence::from_detection_facts(
+        &crate::driver_security::DmaRuntimeFacts {
+            detection_ready: detection.ready(),
+            units_declared: detection.declared(),
+            units_verified: detection.verified(),
+            units_rejected: detection.rejected(),
+            firmware_enabled_units: detection.firmware_enabled(),
+        },
+    );
+    serial::write_fmt(format_args!(
+        "WOLFOS_DMA_EVIDENCE detection_ready={} permits_dma={} first_missing_gate={} dma=0\n",
+        u8::from(dma_report.detection_ready),
+        u8::from(dma_report.evidence.permits_dma()),
+        dma_report.first_missing_gate,
+    ));
     // Probe only after the complete firmware directory has been validated.
     // Conflicting tables must not cause whichever entry came first to run.
     #[cfg(feature = "qemu-iommu-smoke")]

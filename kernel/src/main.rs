@@ -686,9 +686,10 @@ pub extern "C" fn kmain() -> ! {
             u8::from(driver_security::native_binding_available()),
         ));
     }
-    for identity in pci_summary.display_identities.identities().iter().flatten() {
+    for discovered in pci_summary.display_identities.devices().iter().flatten() {
+        let identity = discovered.identity();
         let selection =
-            driver_security::select_driver(driver_security::trusted_registry(), *identity);
+            driver_security::select_driver(driver_security::trusted_registry(), identity);
         serial::write_fmt(format_args!(
             "WOLFOS_DRIVER_SELECTION vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} selection={} enumeration={} native_binding={}\n",
             identity.vendor_id,

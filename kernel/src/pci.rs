@@ -11,7 +11,7 @@
 use core::arch::asm;
 use crate::{
     display_driver_policy::DisplayIdentity,
-    driver_security::{DisplayIdentitySlots, PciIdentity},
+    driver_security::{DiscoveredDevice, DisplayIdentitySlots, PciIdentity},
     serial,
 };
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
@@ -547,26 +547,55 @@ fn record(
             // vendor/device/revision/class words already read. One extra
             // read-only config dword per display function; nothing is
             // written to the device and selection still binds nothing.
-            let subsystem = read_u32(bus, slot, function, 0x2c);
-            let exact = PciIdentity::from_config_words(
-                (u32::from(device) << 16) | u32::from(vendor),
-                revision_and_class,
-                subsystem,
+            // The subsystem registers exist only in a type-0 header, so
+            // the header type (0x0C byte 3, low 7 bits) is validated
+            // BEFORE interpreting offset 0x2C: a non-type-0 function is
+            // counted as a display device above but never yields a
+            // selection identity (its 0x2C bytes are bridge registers,
+            // not subsystem IDs). Multifunction bit 7 is masked off.
+            let header_type = crate::driver_security::pci_header_type(
+                read_u32(bus, slot, function, 0x0c),
             );
-            let (index, stored) = summary.display_identities.record(exact);
-            serial::write_fmt(format_args!(
-                "WOLFOS_GPU_IDENTITY vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} revision={:02x} class={:02x} subclass={:02x} prog_if={:02x} index={} stored={} cfg_write=0\n",
-                exact.vendor_id,
-                exact.device_id,
-                exact.subsystem_vendor_id,
-                exact.subsystem_device_id,
-                exact.revision,
-                exact.class,
-                exact.subclass,
-                exact.programming_interface,
-                index,
-                u8::from(stored),
-            ));
+            if header_type != 0 {
+                // Counted as a skipped enumeration entry, so stored
+                // completeness can never claim `complete` over it.
+                summary.display_identities.record_skipped();
+                serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_IDENTITY_SKIP vendor={:04x} device={:04x} header_type={} reason=non_type0 stored=0 cfg_write=0\n",
+                    vendor, device, header_type,
+                ));
+            } else {
+                let subsystem = read_u32(bus, slot, function, 0x2c);
+                let exact = PciIdentity::from_config_words(
+                    (u32::from(device) << 16) | u32::from(vendor),
+                    revision_and_class,
+                    subsystem,
+                );
+                // Legacy CF8/CFC discovery is segment 0 by construction.
+                let discovered = DiscoveredDevice::new(
+                    exact,
+                    crate::driver_security::PciLocation {
+                        segment: 0,
+                        bus,
+                        device: slot,
+                        function,
+                    },
+                );
+                let (index, stored) = summary.display_identities.record(discovered);
+                serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_IDENTITY vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} revision={:02x} class={:02x} subclass={:02x} prog_if={:02x} index={} stored={} cfg_write=0\n",
+                    exact.vendor_id,
+                    exact.device_id,
+                    exact.subsystem_vendor_id,
+                    exact.subsystem_device_id,
+                    exact.revision,
+                    exact.class,
+                    exact.subclass,
+                    exact.programming_interface,
+                    index,
+                    u8::from(stored),
+                ));
+            }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
             if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,

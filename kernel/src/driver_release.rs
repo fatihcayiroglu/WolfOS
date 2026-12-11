@@ -86,7 +86,79 @@ fn digest(bytes: &[u8; RECORD_BYTES]) -> [u8; SHA256_BYTES] {
     hasher.finalize().into()
 }
 
+/// Typed proof that the authenticated release anchor was checked (and, for
+/// a new sequence, advanced) for one exact package. Fields are private:
+/// the only constructor is
+/// [`VerifiedDriverPackage::authorize_release_token`], so authorization in
+/// the parent module consumes this token instead of a caller-asserted
+/// `release_sequence_verified` boolean. The token binds driver ID,
+/// release sequence and manifest digest to the package it was minted for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReleaseAuthorization {
+    driver_id: u32,
+    release_sequence: u64,
+    manifest_digest: [u8; SHA256_BYTES],
+    /// Anchor generation at mint time. Authorization re-reads the anchor
+    /// and refuses tokens once the floor has advanced past this
+    /// generation, so a retained token cannot replay after a newer
+    /// release supersedes it within the same boot.
+    generation: u64,
+}
+
+impl ReleaseAuthorization {
+    /// True only for the exact manifest this token was minted for.
+    pub(crate) const fn matches(
+        &self,
+        manifest: &super::DriverManifest,
+    ) -> bool {
+        self.driver_id == manifest.driver_id
+            && self.release_sequence == manifest.release_sequence
+            && self.manifest_sha256_is(&manifest.manifest_sha256)
+    }
+
+    const fn manifest_sha256_is(&self, digest: &[u8; SHA256_BYTES]) -> bool {
+        let mut index = 0;
+        let mut equal = true;
+        while index < SHA256_BYTES {
+            if self.manifest_digest[index] != digest[index] {
+                equal = false;
+            }
+            index += 1;
+        }
+        equal
+    }
+
+    pub(crate) const fn driver_id(&self) -> u32 {
+        self.driver_id
+    }
+
+    pub(crate) const fn release_sequence(&self) -> u64 {
+        self.release_sequence
+    }
+
+    pub(crate) const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 impl VerifiedDriverPackage<'_> {
+    /// Check or advance the authenticated release floor and mint the
+    /// typed [`ReleaseAuthorization`] token for this exact package.
+    pub(crate) fn authorize_release_token(
+        &self,
+        store: &mut impl DriverReleaseStore,
+    ) -> Result<ReleaseAuthorization, DriverError> {
+        self.authorize_release(store)?;
+        let manifest = self.manifest();
+        let generation = store.read_anchor(manifest.driver_id)?.generation;
+        Ok(ReleaseAuthorization {
+            driver_id: manifest.driver_id,
+            release_sequence: manifest.release_sequence,
+            manifest_digest: manifest.manifest_sha256,
+            generation,
+        })
+    }
+
     /// Check or advance the authenticated release floor before activation.
     /// Advancing the floor is irreversible. Provision and verify the image's
     /// own durable storage before calling this method for a new release.
