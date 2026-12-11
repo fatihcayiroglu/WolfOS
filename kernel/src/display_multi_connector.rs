@@ -3,10 +3,16 @@
 //! Composes per-connector verified-mode catalogs
 //! ([`crate::display_mode_catalog`]) into one multi-monitor surface
 //! without weakening any of their rules: a mode is selectable here only
-//! when its own connector's catalog proves it, generations are
-//! per-connector and strictly increasing across hotplug detach/reattach
-//! (a reattached connector can never resurrect a stale generation), and
-//! mode-change plans/rollback stay independent per connector.
+//! when its own connector's catalog proves it *and* every entry in that
+//! catalog belongs to this connector's scanout (checked at attach — a
+//! catalog is otherwise scanout-agnostic, and the same catalog value
+//! must never serve two connectors). Generations are per-connector and
+//! strictly increasing across hotplug detach/reattach *through this
+//! manager instance*: reattach can never resurrect a stale generation,
+//! but catalog/plan copies held outside the manager remain usable by
+//! their own rules, so callers must re-validate `generation()` before
+//! applying or confirming a plan after a detach. Mode-change
+//! plans/rollback stay independent per connector.
 //!
 //! The manager invents no modes and proves none itself. Automatic
 //! primary selection picks, among attached connectors, the largest
@@ -33,6 +39,9 @@ pub enum MultiError {
     /// seen generation. Reattach must use a fresh generation so stale
     /// holders can never become valid again.
     StaleGeneration,
+    /// The catalog carries an entry proven for a different scanout
+    /// than the connector it is being attached to.
+    ScanoutMismatch,
     Catalog(CatalogError),
 }
 
@@ -43,6 +52,7 @@ impl MultiError {
             Self::AlreadyPresent => "already_present",
             Self::Absent => "absent",
             Self::StaleGeneration => "stale_generation",
+            Self::ScanoutMismatch => "scanout_mismatch",
             Self::Catalog(error) => error.label(),
         }
     }
@@ -54,7 +64,8 @@ impl From<CatalogError> for MultiError {
     }
 }
 
-#[derive(Clone, Copy)]
+// Not Clone/Copy: this is a multi-KiB aggregate (16 catalogs), and a
+// copied manager would silently fork generation-floor state.
 pub struct MultiDisplay {
     catalogs: [Option<ModeCatalog>; MAX_CONNECTORS],
     /// Last generation ever attached per connector, retained across
@@ -80,7 +91,12 @@ impl MultiDisplay {
 
     /// Attach a connector with its verified-mode catalog. The catalog
     /// generation must be strictly greater than any generation this
-    /// connector has ever had here (hotplug reattach included).
+    /// connector has ever had here (hotplug reattach included), and
+    /// every entry in the catalog must belong to this connector's
+    /// scanout: catalogs are scanout-agnostic values, so without this
+    /// check a mode proven for scanout 1 could be selected, planned
+    /// and reported as primary under connector 0, and one catalog copy
+    /// could serve two connectors at once.
     pub fn attach(
         &mut self,
         connector: u8,
@@ -89,6 +105,13 @@ impl MultiDisplay {
         let index = Self::slot(connector)?;
         if self.catalogs[index].is_some() {
             return Err(MultiError::AlreadyPresent);
+        }
+        if catalog
+            .entries()
+            .iter()
+            .any(|entry| entry.scanout != connector)
+        {
+            return Err(MultiError::ScanoutMismatch);
         }
         let generation = catalog.generation();
         if generation <= self.last_generations[index] {
@@ -288,6 +311,54 @@ mod tests {
     }
 
     #[test]
+    fn scanout_binding_is_enforced_at_attach() {
+        let mut display = MultiDisplay::new();
+        // A catalog proven for scanout 1 can never attach as connector 0.
+        let foreign = catalog(8, &[proven(1, 1280, 720)]);
+        assert_eq!(
+            display.attach(0, foreign),
+            Err(MultiError::ScanoutMismatch),
+        );
+        assert!(!display.is_attached(0));
+        // One foreign entry poisons the whole attach, even mixed with
+        // correctly bound entries.
+        let mixed = catalog(8, &[proven(0, 1024, 768), proven(1, 1280, 720)]);
+        assert_eq!(
+            display.attach(0, mixed),
+            Err(MultiError::ScanoutMismatch),
+        );
+        assert!(!display.is_attached(0));
+        // The same catalog value cannot serve two connectors: attaching
+        // its scanout-0 copy to connector 1 is a mismatch, and the
+        // failed attach must not move connector 1's generation floor.
+        let shared = catalog(8, &[proven(0, 1920, 1080)]);
+        assert_eq!(display.attach(0, shared), Ok(()));
+        assert_eq!(
+            display.attach(1, shared),
+            Err(MultiError::ScanoutMismatch),
+        );
+        assert_eq!(
+            display.attach(1, catalog(8, &[proven(1, 1280, 720)])),
+            Ok(()),
+        );
+        assert_eq!(MultiError::ScanoutMismatch.label(), "scanout_mismatch");
+        // Invalid connector indices fail identically on every entry point.
+        assert_eq!(
+            display.choose(16, 8, UserChoice::AUTOMATIC),
+            Err(MultiError::InvalidConnector),
+        );
+        let current = display.choose(0, 8, exact(1920, 1080)).unwrap();
+        assert_eq!(
+            display.plan_change(16, 8, current, exact(1024, 768), 1, 0),
+            Err(MultiError::InvalidConnector),
+        );
+        assert_eq!(
+            display.detach(16).err(),
+            Some(MultiError::InvalidConnector),
+        );
+    }
+
+    #[test]
     fn per_connector_choices_and_rollbacks_are_independent() {
         let mut display = MultiDisplay::new();
         display
@@ -336,10 +407,10 @@ mod tests {
         assert_eq!(plan1.rollback_target(), current1);
         assert_eq!(plan1.connector_generation, 20);
         // Asking connector 1 for connector 0's mode refuses outright.
-        assert!(matches!(
+        assert_eq!(
             display.plan_change(1, 20, current1, exact(1920, 1080), 78, 5_000),
-            Err(MultiError::Catalog(_)),
-        ));
+            Err(MultiError::Catalog(CatalogError::UnprovenGpuTiming)),
+        );
     }
 
     #[test]
