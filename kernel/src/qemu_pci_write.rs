@@ -1,5 +1,5 @@
 //! QEMU-only configuration-space writes for the interrupt proof flavors
-//! (EDU MSI, e1000e MSI-X). Kept out of `pci.rs`, whose discovery path stays
+//! (EDU MSI, e1000e MSI-X) and the NVMe driver proof. Kept out of `pci.rs`, whose discovery path stays
 //! read-only. Only the BSP with interrupts disabled may call these, and only
 //! on the single QEMU test function the proof located. Never used on
 //! physical devices.

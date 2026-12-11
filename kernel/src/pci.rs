@@ -99,6 +99,28 @@ pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> 
     found
 }
 
+/// QEMU-only driver proofs: the single function on bus 0 whose class,
+/// subclass and programming interface are `class` (as the top 24 bits of
+/// configuration dword 0x08). None if absent or if more than one matches.
+#[cfg(feature = "nvme-driver-smoke")]
+pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
+    let mut found = None;
+    for device in 0..32u8 {
+        for function in 0..8u8 {
+            if read_u32(0, device, function, 0x00) == u32::MAX {
+                continue;
+            }
+            if read_u32(0, device, function, 0x08) >> 8 == class {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(PciAddress { bus: 0, device, function });
+            }
+        }
+    }
+    found
+}
+
 /// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
 /// None if absent or if more than one is present.
 #[cfg(feature = "edu-msi-smoke")]
@@ -108,7 +130,7 @@ pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
 
 /// QEMU-only interrupt proofs: the function's whole legacy configuration
 /// header.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke"))]
 pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     let mut config = [0u8; 256];
     for offset in (0..256).step_by(4) {
@@ -119,7 +141,7 @@ pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
 }
 
 /// QEMU-only interrupt proofs: read one aligned dword of configuration space.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke"))]
 pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
 }

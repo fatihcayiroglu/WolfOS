@@ -1,0 +1,742 @@
+//! QEMU proof of WolfOS's native NVMe driver core.
+//!
+//! The BSP, with interrupts disabled, finds the single NVM Express function
+//! (class 01:08:02) on bus 0, maps its register and doorbell pages, resets
+//! the controller (firmware may have left it running), builds admin queues
+//! in kernel-owned frames and enables it. It then identifies the controller
+//! and namespace 1, creates one polled I/O queue pair and:
+//!
+//! - reads the first and the last page of the namespace and compares them
+//!   with patterns the host validator wrote into the disk image,
+//! - writes a pattern to the second page, flushes, and reads it back,
+//! - submits four commands before one doorbell write and reaps their
+//!   completions in whatever order they arrive,
+//! - reads one LBA past the namespace and requires LBA Out of Range with no
+//!   data transferred,
+//! - reads enough times to wrap the I/O completion ring twice.
+//!
+//! It then deletes the I/O queues, performs a normal shutdown, disables the
+//! controller, clears bus mastering, unmaps both pages and returns every
+//! frame. After QEMU exits the validator checks the disk image itself: the
+//! written page holds the pattern and nothing else changed.
+//!
+//! This is a proof flavor, not production binding: DMA goes to kernel frames
+//! without an IOMMU domain, so `driver_security::native_binding_available`
+//! stays false. Completions are polled; one command is in flight except in
+//! the batch.
+
+use core::sync::atomic::{Ordering, fence};
+use limine::memmap::Entry;
+use x86_64::VirtAddr;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{OffsetPageTable, PageTable};
+
+use crate::ioapic_probe::{map_device_page, unmap_device_page};
+use crate::nvme_layout::{
+    self as layout, Command, Completion, ControllerIdentity, LayoutError, NamespaceIdentity,
+    PAGE_BYTES, QueuePair,
+};
+use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::qemu_pci_write::config_write_u16;
+use crate::{pmm, serial};
+
+/// Register page and doorbell page; distinct from every other proof slot.
+const REGISTER_SLOT: u64 = 0x0000_4000_0018_0000;
+const DOORBELL_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
+const NVME_CLASS: u32 = 0x01_08_02;
+const PCI_COMMAND: u8 = 0x04;
+const COMMAND_MEMORY: u16 = 1 << 1;
+const COMMAND_BUS_MASTER: u16 = 1 << 2;
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+const ADMIN_ENTRIES: u16 = 8;
+const IO_ENTRIES: u16 = 16;
+const IO_QID: u16 = 1;
+const NSID: u32 = 1;
+/// Pages the namespace must hold: first, written, and last.
+const MIN_PAGES: u64 = 3;
+const BATCH: usize = 4;
+/// Reads that wrap the 16-entry I/O completion ring at least twice.
+const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
+/// Spins per wait. QEMU completes commands in its main loop, so the polling
+/// CPU only waits for another host thread.
+const WAIT_SPINS: u64 = 400_000_000;
+const FATAL_CHECK_EVERY: u64 = 1 << 16;
+const MARK: u8 = 0xee;
+
+/// Frame roles.
+const ASQ: usize = 0;
+const ACQ: usize = 1;
+const IOSQ: usize = 2;
+const IOCQ: usize = 3;
+const IDENTIFY: usize = 4;
+const DATA_A: usize = 5;
+const DATA_B: usize = 6;
+const DATA_C: usize = 7;
+const FRAMES: usize = 8;
+
+fn fail(reason: &str) -> bool {
+    serial::write_fmt(format_args!("WOLFOS_NVME_ERROR reason={}\n", reason));
+    false
+}
+
+fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    let (cr3_frame, _) = Cr3::read();
+    let pml4_va = hhdm
+        .checked_add(cr3_frame.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())?;
+    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
+    // SAFETY: CR3 is the live root reachable through the HHDM; the BSP runs
+    // alone with interrupts disabled and is the only page-table writer.
+    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+}
+
+/// The controller's register page and doorbell page.
+#[derive(Clone, Copy)]
+struct Regs {
+    stride: usize,
+}
+
+impl Regs {
+    fn address(offset: usize) -> u64 {
+        if offset < PAGE_BYTES {
+            REGISTER_SLOT + offset as u64
+        } else {
+            DOORBELL_SLOT + (offset - PAGE_BYTES) as u64
+        }
+    }
+
+    fn read32(offset: usize) -> u32 {
+        // SAFETY: both slots are mapped uncached for the whole proof and
+        // the offsets stay inside them (checked by `Capabilities::check`).
+        unsafe { (Self::address(offset) as *const u32).read_volatile() }
+    }
+
+    fn write32(offset: usize, value: u32) {
+        // SAFETY: as in `read32`.
+        unsafe { (Self::address(offset) as *mut u32).write_volatile(value) }
+    }
+
+    fn read64(offset: usize) -> u64 {
+        u64::from(Self::read32(offset)) | (u64::from(Self::read32(offset + 4)) << 32)
+    }
+
+    fn write64(offset: usize, value: u64) {
+        Self::write32(offset, value as u32);
+        Self::write32(offset + 4, (value >> 32) as u32);
+    }
+
+    fn csts() -> u32 {
+        Self::read32(layout::REG_CSTS)
+    }
+
+    fn ring_submission(self, qid: u16, tail: u16) {
+        // Entries are ordinary stores to write-back memory; the fence keeps
+        // them ahead of the uncached doorbell store.
+        fence(Ordering::SeqCst);
+        Self::write32(
+            layout::submission_doorbell(qid, self.stride),
+            u32::from(tail),
+        );
+    }
+
+    fn ring_completion(self, qid: u16, head: u16) {
+        Self::write32(
+            layout::completion_doorbell(qid, self.stride),
+            u32::from(head),
+        );
+    }
+}
+
+/// Wait for `done` on CSTS; None if the controller reports a fatal status
+/// first or the wait runs out.
+fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
+    for _ in 0..WAIT_SPINS / 64 {
+        let csts = Regs::csts();
+        if done(csts) {
+            return Some(csts);
+        }
+        if layout::fatal(csts) {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Kernel-owned frames for queues and buffers, reached through the HHDM.
+struct Frames {
+    phys: [u64; FRAMES],
+    count: usize,
+    hhdm: u64,
+}
+
+impl Frames {
+    fn allocate(hhdm: u64) -> Option<Self> {
+        let mut frames = Self {
+            phys: [0; FRAMES],
+            count: 0,
+            hhdm,
+        };
+        while frames.count < FRAMES {
+            let Some(frame) = pmm::allocate_frame() else {
+                frames.release();
+                return None;
+            };
+            frames.phys[frames.count] = frame;
+            frames.count += 1;
+            frames.page(frames.count - 1).fill(0);
+        }
+        Some(frames)
+    }
+
+    fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
+        // SAFETY: the frame was allocated for this proof and is mapped by
+        // the HHDM; callers never hold two references to one role at once.
+        unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
+    }
+
+    fn release(&mut self) -> bool {
+        let mut released = true;
+        while self.count > 0 {
+            self.count -= 1;
+            released &= pmm::free_frame(self.phys[self.count]).is_ok();
+        }
+        released
+    }
+}
+
+/// One submission/completion queue pair in its two frames.
+struct Queue {
+    qid: u16,
+    sq: u64,
+    cq: u64,
+    pair: QueuePair,
+    next_cid: u16,
+    commands: u64,
+}
+
+impl Queue {
+    fn new(qid: u16, frames: &Frames, sq: usize, cq: usize, entries: u16) -> Self {
+        Self {
+            qid,
+            sq: frames.hhdm + frames.phys[sq],
+            cq: frames.hhdm + frames.phys[cq],
+            pair: QueuePair::new(entries),
+            next_cid: 1,
+            commands: 0,
+        }
+    }
+
+    fn cid(&mut self) -> u16 {
+        let cid = self.next_cid;
+        self.next_cid = self.next_cid.wrapping_add(1).max(1);
+        cid
+    }
+
+    /// Place one command; the doorbell is written by `ring`.
+    fn push(&mut self, command: Command) -> Result<u16, &'static str> {
+        let (slot, tail) = self.pair.submit().ok_or("queue_full")?;
+        let entry = (self.sq + u64::from(slot) * layout::SQ_ENTRY_BYTES as u64) as *mut u32;
+        for (index, dword) in command.0.iter().enumerate() {
+            // SAFETY: `slot` is inside the queue frame this queue owns.
+            unsafe { entry.add(index).write_volatile(*dword) };
+        }
+        self.commands += 1;
+        Ok(tail)
+    }
+
+    /// Wait for the next completion and hand its slot back.
+    fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
+        let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
+        for spin in 0..WAIT_SPINS {
+            // SAFETY: the entry is inside the completion frame.
+            let dw3 = unsafe { ((entry + 12) as *const u32).read_volatile() };
+            if self.pair.is_new(dw3 & (1 << 16) != 0) {
+                fence(Ordering::Acquire);
+                let mut bytes = [0u8; layout::CQ_ENTRY_BYTES];
+                for (index, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+                    // SAFETY: as above.
+                    let dword =
+                        unsafe { ((entry + 4 * index as u64) as *const u32).read_volatile() };
+                    chunk.copy_from_slice(&dword.to_le_bytes());
+                }
+                let completion = Completion::parse(&bytes);
+                if completion.sq_id != self.qid {
+                    return Err("completion_for_other_queue");
+                }
+                let head = self
+                    .pair
+                    .consume(completion)
+                    .ok_or("completion_sq_head_out_of_range")?;
+                regs.ring_completion(self.qid, head);
+                return Ok(completion);
+            }
+            if spin % FATAL_CHECK_EVERY == 0 && layout::fatal(Regs::csts()) {
+                return Err("controller_fatal_status");
+            }
+            core::hint::spin_loop();
+        }
+        Err("command_timeout")
+    }
+
+    /// Submit one command and wait for its completion.
+    fn execute(
+        &mut self,
+        regs: Regs,
+        build: impl FnOnce(u16) -> Command,
+    ) -> Result<Completion, &'static str> {
+        let cid = self.cid();
+        let tail = self.push(build(cid))?;
+        regs.ring_submission(self.qid, tail);
+        let completion = self.reap(regs)?;
+        if completion.cid != cid {
+            return Err("completion_for_other_command");
+        }
+        Ok(completion)
+    }
+
+    fn require(
+        &mut self,
+        regs: Regs,
+        what: &'static str,
+        build: impl FnOnce(u16) -> Command,
+    ) -> Result<(), &'static str> {
+        if self.execute(regs, build)?.succeeded() {
+            Ok(())
+        } else {
+            Err(what)
+        }
+    }
+}
+
+struct Evidence {
+    version: u32,
+    controller: ControllerIdentity,
+    namespace: NamespaceIdentity,
+    blocks_per_page: u32,
+    tail_lba: u64,
+    write_lba: u64,
+    out_of_range_status: u16,
+    admin_commands: u64,
+    io_commands: u64,
+    io_wraps: u32,
+    shutdown: bool,
+}
+
+fn layout_error(error: LayoutError) -> &'static str {
+    error.reason()
+}
+
+/// Read one page at `lba` into `role` and compare it with the pattern for
+/// `tag` and the LBA.
+#[allow(clippy::too_many_arguments)]
+fn read_and_check(
+    io: &mut Queue,
+    regs: Regs,
+    frames: &Frames,
+    role: usize,
+    lba: u64,
+    blocks: u32,
+    tag: &[u8; 16],
+    what: &'static str,
+) -> Result<(), &'static str> {
+    frames.page(role).fill(MARK);
+    io.require(regs, what, |cid| {
+        layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[role], lba, blocks)
+    })?;
+    check_pattern(frames, role, lba, tag, what)
+}
+
+fn check_pattern(
+    frames: &Frames,
+    role: usize,
+    lba: u64,
+    tag: &[u8; 16],
+    what: &'static str,
+) -> Result<(), &'static str> {
+    let mut expected = [0u8; PAGE_BYTES];
+    layout::pattern(tag, lba, &mut expected);
+    if frames.page(role)[..] == expected[..] {
+        Ok(())
+    } else {
+        Err(what)
+    }
+}
+
+fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
+    let caps = layout::decode_capabilities(Regs::read64(layout::REG_CAP));
+    caps.check(u32::from(IO_ENTRIES), IO_QID)
+        .map_err(layout_error)?;
+    let regs = Regs {
+        stride: caps.doorbell_stride,
+    };
+    let version = Regs::read32(layout::REG_VS);
+
+    // Reset whatever firmware left running before pointing the controller
+    // at new queues.
+    *controller_was_enabled = Regs::read32(layout::REG_CC) & layout::CC_EN != 0;
+    Regs::write32(layout::REG_CC, 0);
+    wait_status(|csts| !layout::ready(csts)).ok_or("reset_timeout")?;
+
+    Regs::write32(
+        layout::REG_AQA,
+        layout::admin_queue_attributes(u32::from(ADMIN_ENTRIES)),
+    );
+    Regs::write64(layout::REG_ASQ, frames.phys[ASQ]);
+    Regs::write64(layout::REG_ACQ, frames.phys[ACQ]);
+    if Regs::read64(layout::REG_ASQ) != frames.phys[ASQ]
+        || Regs::read64(layout::REG_ACQ) != frames.phys[ACQ]
+    {
+        return Err("admin_queue_readback");
+    }
+    // Pin-based vector 0 stays masked: completions are polled.
+    Regs::write32(layout::REG_INTMS, 1);
+    Regs::write32(layout::REG_CC, layout::enable_configuration());
+    wait_status(layout::ready).ok_or("enable_timeout")?;
+
+    let mut admin = Queue::new(0, frames, ASQ, ACQ, ADMIN_ENTRIES);
+    let identify = frames.phys[IDENTIFY];
+    admin.require(regs, "identify_controller_failed", |cid| {
+        layout::identify(cid, 0, layout::CNS_CONTROLLER, identify)
+    })?;
+    let controller = layout::parse_controller(frames.page(IDENTIFY)).map_err(layout_error)?;
+    frames.page(IDENTIFY).fill(0);
+    admin.require(regs, "identify_namespace_failed", |cid| {
+        layout::identify(cid, NSID, layout::CNS_NAMESPACE, identify)
+    })?;
+    let namespace = layout::parse_namespace(frames.page(IDENTIFY)).map_err(layout_error)?;
+    let blocks = namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
+
+    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
+    admin.require(regs, "create_io_cq_failed", |cid| {
+        layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
+    })?;
+    admin.require(regs, "create_io_sq_failed", |cid| {
+        layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
+    })?;
+    let mut io = Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES);
+
+    let per_page = u64::from(blocks);
+    let tail_lba = namespace.size_blocks - per_page;
+    let write_lba = per_page;
+    read_and_check(
+        &mut io,
+        regs,
+        frames,
+        DATA_A,
+        0,
+        blocks,
+        layout::TAG_FIRST,
+        "first_page_mismatch",
+    )?;
+    read_and_check(
+        &mut io,
+        regs,
+        frames,
+        DATA_B,
+        tail_lba,
+        blocks,
+        layout::TAG_LAST,
+        "last_page_mismatch",
+    )?;
+
+    // Write, flush, then read back into a different frame.
+    layout::pattern(layout::TAG_WRITE, write_lba, frames.page(DATA_C));
+    io.require(regs, "write_failed", |cid| {
+        layout::transfer(
+            layout::NVM_WRITE,
+            cid,
+            NSID,
+            frames.phys[DATA_C],
+            write_lba,
+            blocks,
+        )
+    })?;
+    io.require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
+    read_and_check(
+        &mut io,
+        regs,
+        frames,
+        DATA_A,
+        write_lba,
+        blocks,
+        layout::TAG_WRITE,
+        "write_readback_mismatch",
+    )?;
+
+    // Four commands behind one doorbell write; completions in any order.
+    frames.page(DATA_A).fill(MARK);
+    frames.page(DATA_B).fill(MARK);
+    frames.page(DATA_C).fill(MARK);
+    let batch: [(u16, Command); BATCH] = {
+        let a = io.cid();
+        let b = io.cid();
+        let f = io.cid();
+        let c = io.cid();
+        [
+            (
+                a,
+                layout::transfer(layout::NVM_READ, a, NSID, frames.phys[DATA_A], 0, blocks),
+            ),
+            (
+                b,
+                layout::transfer(
+                    layout::NVM_READ,
+                    b,
+                    NSID,
+                    frames.phys[DATA_B],
+                    tail_lba,
+                    blocks,
+                ),
+            ),
+            (f, layout::flush(f, NSID)),
+            (
+                c,
+                layout::transfer(
+                    layout::NVM_READ,
+                    c,
+                    NSID,
+                    frames.phys[DATA_C],
+                    write_lba,
+                    blocks,
+                ),
+            ),
+        ]
+    };
+    let mut tail = 0;
+    for (_, command) in batch {
+        tail = io.push(command)?;
+    }
+    regs.ring_submission(IO_QID, tail);
+    let mut seen = [false; BATCH];
+    for _ in 0..BATCH {
+        let completion = io.reap(regs)?;
+        let index = batch
+            .iter()
+            .position(|(cid, _)| *cid == completion.cid)
+            .ok_or("batch_completion_unknown_cid")?;
+        if core::mem::replace(&mut seen[index], true) {
+            return Err("batch_completion_repeated");
+        }
+        if !completion.succeeded() {
+            return Err("batch_command_failed");
+        }
+    }
+    check_pattern(
+        frames,
+        DATA_A,
+        0,
+        layout::TAG_FIRST,
+        "batch_first_page_mismatch",
+    )?;
+    check_pattern(
+        frames,
+        DATA_B,
+        tail_lba,
+        layout::TAG_LAST,
+        "batch_last_page_mismatch",
+    )?;
+    check_pattern(
+        frames,
+        DATA_C,
+        write_lba,
+        layout::TAG_WRITE,
+        "batch_written_page_mismatch",
+    )?;
+
+    // Past the end: refused, and nothing lands in the buffer.
+    frames.page(DATA_B).fill(MARK);
+    let refused = io.execute(regs, |cid| {
+        layout::transfer(
+            layout::NVM_READ,
+            cid,
+            NSID,
+            frames.phys[DATA_B],
+            namespace.size_blocks,
+            blocks,
+        )
+    })?;
+    if refused.status != layout::STATUS_LBA_OUT_OF_RANGE {
+        return Err("out_of_range_not_refused");
+    }
+    if frames.page(DATA_B).iter().any(|byte| *byte != MARK) {
+        return Err("out_of_range_transferred_data");
+    }
+
+    for _ in 0..RING_READS {
+        read_and_check(
+            &mut io,
+            regs,
+            frames,
+            DATA_A,
+            0,
+            blocks,
+            layout::TAG_FIRST,
+            "ring_read_mismatch",
+        )?;
+    }
+    if io.pair.wraps < 2 {
+        return Err("io_ring_did_not_wrap");
+    }
+
+    admin.require(regs, "delete_io_sq_failed", |cid| {
+        layout::delete_io_sq(cid, IO_QID)
+    })?;
+    admin.require(regs, "delete_io_cq_failed", |cid| {
+        layout::delete_io_cq(cid, IO_QID)
+    })?;
+
+    Regs::write32(
+        layout::REG_CC,
+        layout::enable_configuration() | layout::CC_SHN_NORMAL,
+    );
+    let shutdown = wait_status(layout::shutdown_complete).is_some();
+    if !shutdown {
+        return Err("shutdown_timeout");
+    }
+    Ok(Evidence {
+        version,
+        controller,
+        namespace,
+        blocks_per_page: blocks,
+        tail_lba,
+        write_lba,
+        out_of_range_status: refused.status,
+        admin_commands: admin.commands,
+        io_commands: io.commands,
+        io_wraps: io.pair.wraps,
+        shutdown,
+    })
+}
+
+/// Disable the controller and stop it mastering the bus, whatever `run`
+/// reached.
+fn quiesce(function: PciAddress, original_command: u16) -> bool {
+    Regs::write32(layout::REG_CC, 0);
+    let disabled = wait_status(|csts| !layout::ready(csts)).is_some();
+    let command = original_command & !COMMAND_BUS_MASTER;
+    config_write_u16(function, PCI_COMMAND, command);
+    disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
+}
+
+fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
+    let len = layout::text_field(field, out);
+    core::str::from_utf8(&out[..len]).unwrap_or("?")
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+    x86_64::instructions::interrupts::disable();
+    let Some(function) = pci::qemu_single_class_on_bus0(NVME_CLASS) else {
+        return fail("no_single_nvme_function");
+    };
+    let config = config_snapshot(function);
+    let dword = |at: usize| {
+        u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]])
+    };
+    let (vendor, device) = (dword(0) as u16, (dword(0) >> 16) as u16);
+    let original_command = dword(4) as u16;
+    let bar_low = dword(0x10);
+    // A 64-bit memory BAR, assigned and page aligned.
+    if bar_low & 0x7 != 0b100 {
+        return fail("bar0_not_64bit_memory");
+    }
+    let bar0 = u64::from(bar_low & !0xf) | (u64::from(dword(0x14)) << 32);
+    if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
+        return fail("bar0_not_assigned");
+    }
+    let Some(mut mapper) = mapper(hhdm) else {
+        return fail("invalid_cr3_or_hhdm");
+    };
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, REGISTER_SLOT, bar0) {
+        return fail(reason);
+    }
+    if let Err(reason) = map_device_page(
+        &mut mapper,
+        hhdm,
+        entries,
+        DOORBELL_SLOT,
+        bar0 + PAGE_BYTES as u64,
+    ) {
+        let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+        return fail(reason);
+    }
+    let frames_before = pmm::statistics().allocated_frames;
+    let Some(mut frames) = Frames::allocate(hhdm) else {
+        let _ = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64);
+        let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+        return fail("frame_allocation_failed");
+    };
+
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_BEGIN bdf={:02x}:{:02x}.{} vendor={:#06x} device={:#06x} bar0={:#x} bus_master_was_on={}\n",
+        function.bus,
+        function.device,
+        function.function,
+        vendor,
+        device,
+        bar0,
+        u8::from(original_command & COMMAND_BUS_MASTER != 0),
+    ));
+
+    // Memory decoding and bus mastering on, INTx off, for the proof only.
+    config_write_u16(
+        function,
+        PCI_COMMAND,
+        original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
+    );
+    let mut controller_was_enabled = false;
+    let outcome = run(&frames, &mut controller_was_enabled);
+    let quiesced = quiesce(function, original_command);
+    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    let unmapped = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64)
+        & unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+
+    let evidence = match outcome {
+        Ok(evidence) => evidence,
+        Err(reason) => return fail(reason),
+    };
+    if !quiesced {
+        return fail("controller_not_quiesced");
+    }
+    if !returned {
+        return fail("frames_not_returned");
+    }
+    if !unmapped {
+        return fail("unmap_failed");
+    }
+    let (mut model, mut serial_number, mut firmware) = ([0u8; 40], [0u8; 40], [0u8; 40]);
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_IDENTIFY version={:#010x} pci_vendor={:#06x} subsystem_vendor={:#06x} serial=\"{}\" model=\"{}\" firmware=\"{}\" namespaces={} mdts={}\n",
+        evidence.version,
+        evidence.controller.vendor,
+        evidence.controller.subsystem_vendor,
+        text(&evidence.controller.serial, &mut serial_number),
+        text(&evidence.controller.model, &mut model),
+        text(&evidence.controller.firmware, &mut firmware),
+        evidence.controller.namespaces,
+        evidence.controller.mdts,
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_NAMESPACE nsid={} blocks={} block_bytes={} blocks_per_page={}\n",
+        NSID,
+        evidence.namespace.size_blocks,
+        evidence.namespace.block_bytes,
+        evidence.blocks_per_page,
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_OK controller_was_enabled={} read_first=1 read_last=1 tail_lba={} write_lba={} flush=1 write_readback=1 batch_depth={} out_of_range_status={:#x} out_of_range_dma=0 ring_reads={} io_wraps={} admin_commands={} io_commands={} shutdown={} disabled=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
+        u8::from(controller_was_enabled),
+        evidence.tail_lba,
+        evidence.write_lba,
+        BATCH,
+        evidence.out_of_range_status,
+        RING_READS,
+        evidence.io_wraps,
+        evidence.admin_commands,
+        evidence.io_commands,
+        u8::from(evidence.shutdown),
+    ));
+    true
+}

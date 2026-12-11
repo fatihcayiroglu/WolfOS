@@ -286,6 +286,8 @@ jobs:
         run: make ap-steal-smoke
       - name: HPET comparator from the ACPI table sends one-shot, retargeted and periodic FSB interrupts to chosen APs (3 and 4 vCPUs)
         run: make hpet-ap-timer-smoke
+      - name: Native NVMe driver core reads, writes, flushes and shuts down QEMU's NVMe controller; host checks the disk image
+        run: make nvme-driver-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)

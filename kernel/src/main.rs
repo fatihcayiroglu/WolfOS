@@ -203,8 +203,22 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke"))]
 mod qemu_pci_write;
+#[cfg(all(
+    feature = "nvme-driver-smoke",
+    any(
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(feature = "nvme-driver-smoke")]
+mod nvme_driver_smoke;
+#[cfg(feature = "nvme-driver-smoke")]
+mod nvme_layout;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
@@ -1417,6 +1431,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "edu-msi-smoke")]
     if !edu_msi_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_EDU_MSI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-driver-smoke")]
+    if !nvme_driver_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]
