@@ -1,4 +1,4 @@
-//! Pure PCI MSI capability decoding and xAPIC message encoding.
+//! Pure PCI MSI and MSI-X capability decoding and xAPIC message encoding.
 //!
 //! No port or MMIO access happens here: callers pass a snapshot of a
 //! function's 256-byte legacy configuration header and receive offsets and
@@ -9,6 +9,7 @@ pub const PCI_STATUS_CAPABILITIES: u16 = 1 << 4;
 pub const PCI_CAPABILITIES_POINTER: usize = 0x34;
 pub const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 pub const CAP_ID_MSI: u8 = 0x05;
+pub const CAP_ID_MSIX: u8 = 0x11;
 /// The capability list may hold at most this many entries in 256 bytes
 /// (each is at least 4 bytes and lies at 0x40 or above); more means a loop.
 const MAX_CAPABILITIES: usize = 48;
@@ -31,6 +32,12 @@ pub enum MsiError {
     NoMsiCapability,
     InvalidVector,
     InvalidDestination,
+    NoMsixCapability,
+    BadBarIndicator,
+    BarNotMemory32,
+    BarUnassigned,
+    TableTooSmall,
+    StructureCrossesPage,
 }
 
 impl MsiError {
@@ -42,6 +49,12 @@ impl MsiError {
             Self::NoMsiCapability => "no_msi_capability",
             Self::InvalidVector => "invalid_vector",
             Self::InvalidDestination => "invalid_destination",
+            Self::NoMsixCapability => "no_msix_capability",
+            Self::BadBarIndicator => "bad_bar_indicator",
+            Self::BarNotMemory32 => "bar_not_memory32",
+            Self::BarUnassigned => "bar_unassigned",
+            Self::TableTooSmall => "msix_table_too_small",
+            Self::StructureCrossesPage => "msix_structure_crosses_page",
         }
     }
 }
@@ -102,8 +115,10 @@ fn read_u16(config: &[u8; 256], offset: usize) -> u16 {
     u16::from_le_bytes([config[offset], config[offset + 1]])
 }
 
-/// Walk the standard capability list of a 256-byte header to the MSI entry.
-pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
+/// Walk the standard capability list of a 256-byte header to the first
+/// entry with `id`. Only the 4-byte capability header is range checked;
+/// callers check their own body span. Absence is `NoMsiCapability`.
+pub fn find_capability(config: &[u8; 256], id: u8) -> Result<u8, MsiError> {
     if read_u16(config, PCI_STATUS) & PCI_STATUS_CAPABILITIES == 0 {
         return Err(MsiError::NoCapabilityList);
     }
@@ -113,29 +128,213 @@ pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
             return Err(MsiError::NoMsiCapability);
         }
         // Capabilities live after the 64-byte header and need at least their
-        // 4-byte header in range; the MSI body span is checked below.
+        // 4-byte header in range.
         if pointer < 0x40 || usize::from(pointer) + 4 > config.len() {
             return Err(MsiError::BadCapabilityPointer);
         }
         let at = usize::from(pointer);
-        if config[at] == CAP_ID_MSI {
-            let control = read_u16(config, at + 2);
-            let span = if control & CONTROL_64BIT != 0 {
-                0x0e
-            } else {
-                0x0a
-            };
-            if at + span > config.len() {
-                return Err(MsiError::BadCapabilityPointer);
-            }
-            return Ok(MsiCapability {
-                offset: pointer,
-                control,
-            });
+        if config[at] == id {
+            return Ok(pointer);
         }
         pointer = config[at + 1] & 0xfc;
     }
     Err(MsiError::CapabilityLoop)
+}
+
+/// Walk the standard capability list of a 256-byte header to the MSI entry.
+pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
+    let pointer = find_capability(config, CAP_ID_MSI)?;
+    let at = usize::from(pointer);
+    let control = read_u16(config, at + 2);
+    let span = if control & CONTROL_64BIT != 0 {
+        0x0e
+    } else {
+        0x0a
+    };
+    if at + span > config.len() {
+        return Err(MsiError::BadCapabilityPointer);
+    }
+    Ok(MsiCapability {
+        offset: pointer,
+        control,
+    })
+}
+
+const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
+const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
+const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+const MSIX_BIR_MASK: u32 = 0x7;
+/// One MSI-X table entry: address low, address high, data, vector control.
+pub const MSIX_ENTRY_BYTES: u32 = 16;
+pub const MSIX_ENTRY_ADDRESS_LOW: u32 = 0x0;
+pub const MSIX_ENTRY_ADDRESS_HIGH: u32 = 0x4;
+pub const MSIX_ENTRY_DATA: u32 = 0x8;
+pub const MSIX_ENTRY_VECTOR_CONTROL: u32 = 0xc;
+pub const MSIX_VECTOR_MASKED: u32 = 1;
+const PAGE_BYTES: u64 = 4096;
+const BAR0: usize = 0x10;
+const BAR_COUNT: u8 = 6;
+const BAR_IO_SPACE: u32 = 1;
+const BAR_MEMORY_TYPE_MASK: u32 = 0b110;
+const BAR_MEMORY_ADDRESS_MASK: u32 = !0xf;
+
+/// Where one function's MSI-X capability lives and what it declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixCapability {
+    pub offset: u8,
+    pub control: u16,
+    /// Table offset/BIR dword (capability + 4).
+    pub table: u32,
+    /// PBA offset/BIR dword (capability + 8).
+    pub pba: u32,
+}
+
+impl MsixCapability {
+    pub const fn control_offset(&self) -> u8 {
+        self.offset + 2
+    }
+    pub const fn table_size(&self) -> u16 {
+        (self.control & MSIX_CONTROL_TABLE_SIZE_MASK) + 1
+    }
+    pub const fn enabled(&self) -> bool {
+        self.control & MSIX_CONTROL_ENABLE != 0
+    }
+    pub const fn function_masked(&self) -> bool {
+        self.control & MSIX_CONTROL_FUNCTION_MASK != 0
+    }
+    pub const fn table_bir(&self) -> u8 {
+        (self.table & MSIX_BIR_MASK) as u8
+    }
+    pub const fn table_offset(&self) -> u32 {
+        self.table & !MSIX_BIR_MASK
+    }
+    pub const fn pba_bir(&self) -> u8 {
+        (self.pba & MSIX_BIR_MASK) as u8
+    }
+    pub const fn pba_offset(&self) -> u32 {
+        self.pba & !MSIX_BIR_MASK
+    }
+    /// MSI-X on with every vector held by the function mask; other bits
+    /// (the read-only table size) preserved.
+    pub const fn enabled_function_masked(&self) -> u16 {
+        self.control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK
+    }
+    /// MSI-X on and the function mask off; per-vector masks still apply.
+    pub const fn enabled_unmasked(&self) -> u16 {
+        (self.control | MSIX_CONTROL_ENABLE) & !MSIX_CONTROL_FUNCTION_MASK
+    }
+}
+
+/// Walk the capability list of a 256-byte header to the MSI-X entry.
+pub fn find_msix(config: &[u8; 256]) -> Result<MsixCapability, MsiError> {
+    let pointer = match find_capability(config, CAP_ID_MSIX) {
+        Err(MsiError::NoMsiCapability) => return Err(MsiError::NoMsixCapability),
+        other => other?,
+    };
+    let at = usize::from(pointer);
+    // Header, control, table dword and PBA dword: 12 bytes.
+    if at + 12 > config.len() {
+        return Err(MsiError::BadCapabilityPointer);
+    }
+    Ok(MsixCapability {
+        offset: pointer,
+        control: read_u16(config, at + 2),
+        table: read_u32(config, at + 4),
+        pba: read_u32(config, at + 8),
+    })
+}
+
+fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        config[offset],
+        config[offset + 1],
+        config[offset + 2],
+        config[offset + 3],
+    ])
+}
+
+/// Base of the 32-bit, assigned memory BAR `bir` as the header records it.
+/// 64-bit and I/O BARs are refused rather than half decoded.
+pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
+    if bir >= BAR_COUNT {
+        return Err(MsiError::BadBarIndicator);
+    }
+    let raw = read_u32(config, BAR0 + 4 * usize::from(bir));
+    if raw & BAR_IO_SPACE != 0 || raw & BAR_MEMORY_TYPE_MASK != 0 {
+        return Err(MsiError::BarNotMemory32);
+    }
+    let base = u64::from(raw & BAR_MEMORY_ADDRESS_MASK);
+    if base == 0 {
+        return Err(MsiError::BarUnassigned);
+    }
+    Ok(base)
+}
+
+/// One MSI-X structure placed on a single physical page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixWindow {
+    /// Page-aligned physical address of the page that holds it.
+    pub page: u64,
+    /// Byte offset of the structure inside that page.
+    pub offset: u32,
+}
+
+fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
+    let start = memory_bar32(config, bir)? + u64::from(offset);
+    let page = start & !(PAGE_BYTES - 1);
+    let in_page = (start - page) as u32;
+    if u64::from(in_page) + u64::from(bytes) > PAGE_BYTES {
+        return Err(MsiError::StructureCrossesPage);
+    }
+    Ok(MsixWindow {
+        page,
+        offset: in_page,
+    })
+}
+
+/// The first `entries` table entries, which must exist and share one page.
+pub fn msix_table_window(
+    config: &[u8; 256],
+    cap: MsixCapability,
+    entries: u16,
+) -> Result<MsixWindow, MsiError> {
+    if entries == 0 || entries > cap.table_size() {
+        return Err(MsiError::TableTooSmall);
+    }
+    window(
+        config,
+        cap.table_bir(),
+        cap.table_offset(),
+        u32::from(entries) * MSIX_ENTRY_BYTES,
+    )
+}
+
+/// The pending-bit dwords covering the first `entries` vectors, on one page.
+pub fn msix_pba_window(
+    config: &[u8; 256],
+    cap: MsixCapability,
+    entries: u16,
+) -> Result<MsixWindow, MsiError> {
+    if entries == 0 || entries > cap.table_size() {
+        return Err(MsiError::TableTooSmall);
+    }
+    window(
+        config,
+        cap.pba_bir(),
+        cap.pba_offset(),
+        4 * u32::from(entries).div_ceil(32),
+    )
+}
+
+/// Byte offset of `field` of table entry `entry`, from the table start.
+pub const fn msix_entry_field(entry: u16, field: u32) -> u32 {
+    entry as u32 * MSIX_ENTRY_BYTES + field
+}
+
+/// (byte offset from the PBA start, bit) of `entry`'s pending bit, read as
+/// a dword.
+pub const fn msix_pending_bit(entry: u16) -> (u32, u32) {
+    ((entry as u32 / 32) * 4, 1 << (entry % 32))
 }
 
 /// Encode a fixed, edge-triggered message to one xAPIC in physical
@@ -229,6 +428,158 @@ mod tests {
         config[0xf8] = CAP_ID_MSI;
         config[0xfa] = 0x80;
         assert_eq!(find_msi(&config), Err(MsiError::BadCapabilityPointer));
+    }
+
+    /// A header shaped like QEMU's e1000e: BAR0 32-bit memory, BAR2 I/O,
+    /// BAR3 32-bit memory; capability list 0xc8 (PM) -> 0xd0 (MSI) ->
+    /// 0xe0 (PCIe) -> 0xa0 (MSI-X: 5 vectors, table BAR3+0, PBA BAR3+0x2000).
+    fn e1000e_header() -> [u8; 256] {
+        let mut config = [0u8; 256];
+        config[0..4].copy_from_slice(&[0x86, 0x80, 0xd3, 0x10]);
+        config[PCI_STATUS] = 0x10;
+        config[PCI_CAPABILITIES_POINTER] = 0xc8;
+        config[0x10..0x14].copy_from_slice(&0xfeb8_0000u32.to_le_bytes());
+        config[0x18..0x1c].copy_from_slice(&0x0000_c081u32.to_le_bytes());
+        config[0x1c..0x20].copy_from_slice(&0xfebd_0000u32.to_le_bytes());
+        config[0xc8] = 0x01;
+        config[0xc9] = 0xd0;
+        config[0xd0] = CAP_ID_MSI;
+        config[0xd1] = 0xe0;
+        config[0xd2..0xd4].copy_from_slice(&0x0080u16.to_le_bytes());
+        config[0xe0] = 0x10;
+        config[0xe1] = 0xa0;
+        config[0xa0] = CAP_ID_MSIX;
+        config[0xa1] = 0x00;
+        config[0xa2..0xa4].copy_from_slice(&0x0004u16.to_le_bytes());
+        config[0xa4..0xa8].copy_from_slice(&0x0000_0003u32.to_le_bytes());
+        config[0xa8..0xac].copy_from_slice(&0x0000_2003u32.to_le_bytes());
+        config
+    }
+
+    #[test]
+    fn finds_e1000e_msix_capability_behind_other_capabilities() {
+        let config = e1000e_header();
+        let cap = find_msix(&config).unwrap();
+        assert_eq!(cap.offset, 0xa0);
+        assert_eq!(cap.control_offset(), 0xa2);
+        assert_eq!(cap.table_size(), 5);
+        assert!(!cap.enabled() && !cap.function_masked());
+        assert_eq!((cap.table_bir(), cap.table_offset()), (3, 0));
+        assert_eq!((cap.pba_bir(), cap.pba_offset()), (3, 0x2000));
+        assert_eq!(cap.enabled_function_masked(), 0xc004);
+        assert_eq!(cap.enabled_unmasked(), 0x8004);
+        // The MSI capability on the same list is still found.
+        assert_eq!(find_msi(&config).unwrap().offset, 0xd0);
+        assert_eq!(find_capability(&config, 0x10), Ok(0xe0));
+    }
+
+    #[test]
+    fn msix_control_helpers_preserve_table_size_and_clear_function_mask() {
+        let cap = MsixCapability {
+            offset: 0x40,
+            control: 0x47ff,
+            table: 0,
+            pba: 0,
+        };
+        assert_eq!(cap.table_size(), 2048);
+        assert!(cap.function_masked() && !cap.enabled());
+        assert_eq!(cap.enabled_function_masked(), 0xc7ff);
+        assert_eq!(cap.enabled_unmasked(), 0x87ff);
+    }
+
+    #[test]
+    fn places_table_and_pba_windows_on_single_pages() {
+        let config = e1000e_header();
+        let cap = find_msix(&config).unwrap();
+        assert_eq!(
+            msix_table_window(&config, cap, 4),
+            Ok(MsixWindow {
+                page: 0xfebd_0000,
+                offset: 0
+            })
+        );
+        assert_eq!(
+            msix_pba_window(&config, cap, 4),
+            Ok(MsixWindow {
+                page: 0xfebd_2000,
+                offset: 0
+            })
+        );
+        assert_eq!(msix_table_window(&config, cap, 5).unwrap().offset, 0);
+        for entries in [0, 6] {
+            assert_eq!(
+                msix_table_window(&config, cap, entries),
+                Err(MsiError::TableTooSmall)
+            );
+            assert_eq!(
+                msix_pba_window(&config, cap, entries),
+                Err(MsiError::TableTooSmall)
+            );
+        }
+        // A table that starts 32 bytes before a page end cannot hold 4 entries.
+        let shifted = MsixCapability {
+            table: 0x0fe0 | 3,
+            ..cap
+        };
+        assert_eq!(
+            msix_table_window(&config, shifted, 4),
+            Err(MsiError::StructureCrossesPage)
+        );
+        assert_eq!(
+            msix_table_window(&config, shifted, 2).unwrap().offset,
+            0xfe0
+        );
+        // A PBA at the last qword of a page fits (offsets are 8-aligned).
+        let pba_end = MsixCapability {
+            pba: 0x2ff8 | 3,
+            ..cap
+        };
+        assert_eq!(msix_pba_window(&config, pba_end, 4).unwrap().offset, 0xff8);
+    }
+
+    #[test]
+    fn refuses_bars_that_are_not_assigned_32bit_memory() {
+        let config = e1000e_header();
+        assert_eq!(memory_bar32(&config, 0), Ok(0xfeb8_0000));
+        assert_eq!(memory_bar32(&config, 3), Ok(0xfebd_0000));
+        assert_eq!(memory_bar32(&config, 2), Err(MsiError::BarNotMemory32));
+        assert_eq!(memory_bar32(&config, 1), Err(MsiError::BarUnassigned));
+        assert_eq!(memory_bar32(&config, 6), Err(MsiError::BadBarIndicator));
+        let mut wide = config;
+        wide[0x1c] = 0x04; // 64-bit memory type
+        assert_eq!(memory_bar32(&wide, 3), Err(MsiError::BarNotMemory32));
+        let cap = find_msix(&config).unwrap();
+        let bad_bir = MsixCapability { table: 7, ..cap };
+        assert_eq!(
+            msix_table_window(&config, bad_bir, 4),
+            Err(MsiError::BadBarIndicator)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_truncated_msix_capabilities() {
+        assert_eq!(find_msix(&edu_header()), Err(MsiError::NoMsixCapability));
+        let mut config = e1000e_header();
+        config[PCI_STATUS] = 0;
+        assert_eq!(find_msix(&config), Err(MsiError::NoCapabilityList));
+        let mut config = e1000e_header();
+        config[0xe1] = 0xf8;
+        config[0xf8] = CAP_ID_MSIX; // 12-byte body would run past 256
+        assert_eq!(find_msix(&config), Err(MsiError::BadCapabilityPointer));
+        let mut config = e1000e_header();
+        config[0xe1] = 0xc8; // loop back to the first capability
+        assert_eq!(find_msix(&config), Err(MsiError::CapabilityLoop));
+    }
+
+    #[test]
+    fn computes_entry_fields_and_pending_bits() {
+        assert_eq!(msix_entry_field(0, MSIX_ENTRY_ADDRESS_LOW), 0);
+        assert_eq!(msix_entry_field(3, MSIX_ENTRY_DATA), 0x38);
+        assert_eq!(msix_entry_field(4, MSIX_ENTRY_VECTOR_CONTROL), 0x4c);
+        assert_eq!(msix_pending_bit(0), (0, 1));
+        assert_eq!(msix_pending_bit(3), (0, 8));
+        assert_eq!(msix_pending_bit(31), (0, 1 << 31));
+        assert_eq!(msix_pending_bit(32), (4, 1));
     }
 
     #[test]

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Require MSI-X to give each vector of one PCI function its own AP, those
+APs to handle their vectors at the same time, and a vector moved while
+masked to lose nothing and reach only its new AP.
+
+The kernel borrows QEMU's e1000e: four MSI-X entries (vectors 0x51..0x54)
+are aimed round-robin at the APs and IVAR sends the four queue causes to
+them. Each cause is raised by a write to the Interrupt Cause Set register;
+no DMA or traffic is involved. The BSP keeps IF=0 with its local APIC
+enabled, so a misrouted message would stay requested there. Runs at 3 and
+4 vCPUs (two and three APs).
+"""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ENTRIES = 4
+RAISES = 4
+ROUNDS = 4
+VECTORS = (0x51, 0x52, 0x53, 0x54)
+BSP = 0
+BEGIN = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_BEGIN bdf=00:([0-9a-f]{2})\.([0-7]) cap=0xa0 "
+    r"table_size=5 vectors=0x51,0x52,0x53,0x54 cpus=([0-9]+) aps=([0-9]+) "
+    r"ivar=(0x[0-9a-f]+) hz=1000 raises=4 rounds=4\r?$"
+)
+PLACED = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_PLACED entry=([0-9]+) vector=(0x[0-9a-f]+) "
+    r"dest=([0-9]+) raises=4 messages=([0-9]+)\r?$"
+)
+ROUND = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_ROUND round=([0-9]+) "
+    r"messages=([0-9]+),([0-9]+),([0-9]+),([0-9]+) overlap=([0-9]+) "
+    r"want=([0-9]+)\r?$"
+)
+MIGRATE = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_MIGRATE entry=0 vector=0x51 from=([0-9]+) "
+    r"to=([0-9]+) masked_quiet=1 pending_seen=1 migrated=1 stale=0 "
+    r"pending_cleared=1 after_mask=0\r?$"
+)
+ENTRY = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_ENTRY entry=([0-9]+) vector=(0x[0-9a-f]+) "
+    r"home=([0-9]+) dest=([0-9]+) messages=([0-9]+) eoi=([0-9]+)\r?$"
+)
+OK = re.compile(
+    r"(?m)^WOLFOS_MSIX_AFFINITY_OK bdf=00:([0-9a-f]{2})\.([0-7]) cap=0xa0 "
+    r"table_bir=3 pba_bir=3 cpus=([0-9]+) aps=([0-9]+) entries=4 "
+    r"distinct_cpus=([0-9]+) per_raise=([0-9]+) raises=4 rounds=4 "
+    r"messages=([0-9]+) eoi=([0-9]+) concurrent_min=([0-9]+) migrated=1 "
+    r"pending_seen=1 stale_after_migrate=0 after_mask=0 wrong_cpu=0 "
+    r"unknown_cpu=0 spurious=0 unexpected_ipi=0 bsp_if=0 bsp_lapic_idle=1 "
+    r"ap_lapic_idle=1 restored=1 pit=mode3_65536\r?$"
+)
+FORBIDDEN = (
+    "WOLFOS_MSIX_AFFINITY_ERROR",
+    "WOLFOS_MSIX_AFFINITY_TEST_FAILED",
+    "WOLFOS_AP_IPI_ERROR",
+    "WOLFOS_SMP_TEST_FAILED",
+    # Every exception except the deliberate boot-time int3 (#BP) self-test.
+    "WOLFOS_EXCEPTION_DE",
+    "WOLFOS_EXCEPTION_UD",
+    "WOLFOS_EXCEPTION_DF",
+    "WOLFOS_EXCEPTION_GP",
+    "WOLFOS_EXCEPTION_PF",
+    "WOLFOS_PANIC",
+)
+
+
+def home(entry: int, aps: int) -> int:
+    """xAPIC ID of entry's AP. On QEMU q35 AP n has index and ID n."""
+    return entry % aps + 1
+
+
+def check_evidence(output: str, cpus: int) -> str | None:
+    """Return why the serial log is not a genuine MSI-X affinity proof, or None."""
+    aps = cpus - 1
+    if aps < 2:
+        return "the MSI-X affinity proof needs at least two APs"
+    for marker in FORBIDDEN:
+        if marker in output:
+            return f"forbidden marker {marker}"
+    for name, pattern, marker in (
+        ("begin", BEGIN, "WOLFOS_MSIX_AFFINITY_BEGIN"),
+        ("migrate", MIGRATE, "WOLFOS_MSIX_AFFINITY_MIGRATE"),
+        ("ok", OK, "WOLFOS_MSIX_AFFINITY_OK"),
+    ):
+        # Count bare markers too, so an extra malformed copy cannot hide.
+        if output.count(marker) != 1 or pattern.search(output) is None:
+            return f"expected exactly one well-formed {name} line"
+    groups = {}
+    for name, pattern, marker, count in (
+        ("placed", PLACED, "WOLFOS_MSIX_AFFINITY_PLACED", ENTRIES),
+        ("round", ROUND, "WOLFOS_MSIX_AFFINITY_ROUND", ROUNDS),
+        ("entry", ENTRY, "WOLFOS_MSIX_AFFINITY_ENTRY", ENTRIES),
+    ):
+        lines = list(pattern.finditer(output))
+        if output.count(marker) != len(lines) or len(lines) != count:
+            return f"expected exactly {count} well-formed {name} lines"
+        groups[name] = lines
+    begin = BEGIN.search(output)
+    migrate = MIGRATE.search(output)
+    ok = OK.search(output)
+    smp_marker = f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic={BSP} "
+    if output.count("WOLFOS_SMP_APS_OK") != 1 or output.count(smp_marker) != 1:
+        return f"expected exactly one AP boot line for {cpus} CPUs with BSP {BSP}"
+    order = (
+        [output.find(smp_marker), begin.start()]
+        + [line.start() for line in groups["placed"]]
+        + [line.start() for line in groups["round"]]
+        + [migrate.start()]
+        + [line.start() for line in groups["entry"]]
+        + [ok.start()]
+    )
+    if order != sorted(order):
+        return "proof evidence out of order"
+    if output.find("WOLFOS_BOOT_OK", ok.end()) < 0:
+        return "boot did not finish after the MSI-X proof"
+    if begin.group(1, 2) != ok.group(1, 2):
+        return "begin and summary name different functions"
+    if int(begin.group(3)) != cpus or int(begin.group(4)) != aps:
+        return f"proof ran with {begin.group(3)} CPUs, QEMU had {cpus}"
+    if int(begin.group(5), 16) & 0xFFFF != 0xBA98:
+        return "IVAR does not send the four queue causes to entries 0..3"
+
+    distinct = min(aps, ENTRIES)
+    per_raise = int(ok.group(6))
+    if per_raise not in (1, 2):
+        return f"{per_raise} messages per raise is neither one nor two"
+    for entry, line in enumerate(groups["placed"]):
+        index, vector, dest, messages = line.groups()
+        if int(index) != entry or int(vector, 16) != VECTORS[entry]:
+            return f"placement line {entry} names entry {index} vector {vector}"
+        if int(dest) != home(entry, aps) or int(dest) == BSP:
+            return f"entry {entry} was aimed at {dest}, not AP {home(entry, aps)}"
+        if int(messages) != RAISES * per_raise:
+            return f"entry {entry} took {messages} messages for {RAISES} raises"
+    for number, line in enumerate(groups["round"]):
+        values = list(map(int, line.groups()))
+        if values[0] != number:
+            return f"round line {number} is numbered {values[0]}"
+        if values[1:5] != [per_raise] * ENTRIES:
+            return f"round {number} message counts {values[1:5]} differ from {per_raise}"
+        if values[5] != distinct or values[6] != distinct:
+            return f"round {number} overlap {values[5]} of {values[6]}, want {distinct}"
+    source, target = map(int, migrate.groups())
+    if source != home(0, aps) or target != home(1, aps) or source == target:
+        return f"entry 0 moved from {source} to {target}"
+    total = 0
+    for entry, line in enumerate(groups["entry"]):
+        index, vector, cpu, dest, messages, eoi = line.groups()
+        expected = (RAISES + ROUNDS) * per_raise + (1 if entry == 0 else 0)
+        if int(index) != entry or int(vector, 16) != VECTORS[entry]:
+            return f"total line {entry} names entry {index} vector {vector}"
+        if int(cpu) != int(dest) or int(dest) != home(entry, aps):
+            return f"entry {entry} home {cpu}/{dest} is not AP {home(entry, aps)}"
+        if int(messages) != expected or int(eoi) != int(messages):
+            return f"entry {entry} took {messages} messages, {eoi} EOIs; want {expected}"
+        total += expected
+    (ok_cpus, ok_aps, ok_distinct, _, messages, eoi, overlap) = map(int, ok.group(3, 4, 5, 6, 7, 8, 9))
+    if ok_cpus != cpus or ok_aps != aps:
+        return "summary CPU or AP count mismatch"
+    if ok_distinct != distinct or overlap != distinct:
+        return f"summary overlap {overlap} of {ok_distinct}, want {distinct}"
+    if messages != total or eoi != total:
+        return "summary totals differ from the per-entry lines"
+    return None
+
+
+def run_once(iso: Path, cpus: int) -> bool:
+    with tempfile.TemporaryDirectory(prefix="wolfos-msix-affinity-") as tmp:
+        serial = Path(tmp) / "serial.log"
+        cmd = [
+            "qemu-system-x86_64", "-M", "q35", "-m", "512M",
+            "-smp", str(cpus), "-vga", "std", "-cdrom", str(iso.resolve()),
+            "-boot", "d", "-serial", f"file:{serial}", "-display", "none",
+            "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            # Exactly one e1000e, with no option ROM and no network backend:
+            # it is only an MSI-X interrupt source here.
+            "-nic", "none", "-device", "e1000e,romfile=",
+        ]
+        try:
+            run = subprocess.run(cmd, capture_output=True, timeout=60, check=False)
+        except subprocess.TimeoutExpired:
+            print(f"FAIL: MSI-X affinity smoke timed out at {cpus} vCPUs")
+            if serial.exists():
+                print(serial.read_text(errors="replace"))
+            return False
+        except FileNotFoundError:
+            print("FAIL: qemu-system-x86_64 missing")
+            return False
+        output = serial.read_text(errors="replace") if serial.exists() else ""
+        print(output)
+        problem = check_evidence(output, cpus)
+        if problem is None and run.returncode != 33:
+            problem = f"QEMU exit {run.returncode}, expected 33"
+        if problem is not None:
+            print(f"FAIL ({cpus} vCPUs): {problem}")
+            print(run.stderr.decode(errors="replace"))
+            return False
+        print(
+            f"PASS ({cpus} vCPUs): e1000e MSI-X entries 0..3 each reached their own "
+            f"AP, {min(cpus - 1, ENTRIES)} APs handled them at once, and a masked "
+            "entry moved to another AP delivered its pending message there only"
+        )
+        return True
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: msix_affinity_smoke.py ISO")
+        return 2
+    iso = Path(sys.argv[1])
+    return 0 if all([run_once(iso, 3), run_once(iso, 4)]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

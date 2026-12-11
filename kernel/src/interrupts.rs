@@ -192,7 +192,7 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
     {
         idt[crate::ap_ipi_smoke::VECTOR].set_handler_fn(crate::ap_ipi_smoke::irq);
         idt[crate::ap_ipi_smoke::SPURIOUS]
@@ -202,6 +202,14 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(feature = "ioapic-ap-irq-smoke")]
     idt[crate::ioapic_ap_irq_smoke::VECTOR]
         .set_handler_fn(crate::ioapic_ap_irq_smoke::irq);
+    // MSI-X affinity proof: one handler per MSI-X entry, on the APs only.
+    #[cfg(feature = "msix-affinity-smoke")]
+    for (vector, handler) in crate::msix_affinity_smoke::VECTORS
+        .iter()
+        .zip(crate::msix_affinity_smoke::HANDLERS)
+    {
+        idt[*vector].set_handler_fn(handler);
+    }
     #[cfg(feature = "ap-local-timer-smoke")]
     idt[crate::ap_local_timer_smoke::VECTOR]
         .set_handler_fn(crate::ap_local_timer_smoke::irq);

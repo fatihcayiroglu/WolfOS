@@ -80,15 +80,15 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
-/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
-/// None if absent or if more than one is present.
-#[cfg(feature = "edu-msi-smoke")]
-pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
+/// QEMU-only interrupt proofs: the single function on bus 0 whose first
+/// configuration dword is `identity` (device << 16 | vendor). None if absent
+/// or if more than one is present.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> {
     let mut found = None;
     for device in 0..32u8 {
         for function in 0..8u8 {
-            let identity = read_u32(0, device, function, 0x00);
-            if identity == 0x11e8_1234 {
+            if read_u32(0, device, function, 0x00) == identity {
                 if found.is_some() {
                     return None;
                 }
@@ -99,8 +99,16 @@ pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
     found
 }
 
-/// QEMU-only MSI proof: the function's whole legacy configuration header.
+/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
+/// None if absent or if more than one is present.
 #[cfg(feature = "edu-msi-smoke")]
+pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
+    qemu_single_function_on_bus0(0x11e8_1234)
+}
+
+/// QEMU-only interrupt proofs: the function's whole legacy configuration
+/// header.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
 pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     let mut config = [0u8; 256];
     for offset in (0..256).step_by(4) {
@@ -110,10 +118,16 @@ pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     config
 }
 
-/// QEMU-only MSI proof: read one aligned dword of configuration space.
-#[cfg(feature = "edu-msi-smoke")]
+/// QEMU-only interrupt proofs: read one aligned dword of configuration space.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
 pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
+}
+
+/// QEMU-only interrupt proofs: the aligned 16-bit field at `offset`.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
+    (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }
 
 #[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
