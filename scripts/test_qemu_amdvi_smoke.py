@@ -59,7 +59,9 @@ class TestAmdViSmoke(unittest.TestCase):
                 diagnostic = "qemu timeout diagnostic" if timed_out else "qemu exit diagnostic"
                 self.assertIn(diagnostic, stderr.getvalue())
 
-    COMPLETE = [smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.FRAMES_RELEASED,
+    UNIT = (f"{smoke.DETECT_UNIT}base=0xfed80000 efr=0x29d3 host_levels=6 firmware_enabled=0 "
+            "readonly=1 uc=1 unmapped=1")
+    COMPLETE = [UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.FRAMES_RELEASED,
                 smoke.STALE_HAZARD, smoke.STALE_REJECT,
                 *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
 
@@ -100,6 +102,31 @@ class TestAmdViSmoke(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(self.run_with_serial([*self.COMPLETE, extra]), 1)
         self.assertEqual(self.run_with_serial(self.COMPLETE, exit_code=1), 1)
+
+    def test_boot_detection_must_confirm_the_unit_before_the_proof(self):
+        registers = next(line for line in self.COMPLETE if line.startswith(smoke.SMOKE_REGISTERS))
+        late = [line for line in self.COMPLETE if line not in (self.UNIT, smoke.DETECT)]
+        late.insert(late.index(registers) + 1, smoke.DETECT)
+        late.insert(0, self.UNIT)
+        firmware_on = self.UNIT.replace("firmware_enabled=0", "firmware_enabled=1")
+        not_ready = smoke.DETECT.replace("ready=1 reason=ok", "ready=0 reason=unit_rejected")
+        for lines in (
+            late,
+            [firmware_on if line == self.UNIT else line for line in self.COMPLETE],
+            [not_ready if line == smoke.DETECT else line for line in self.COMPLETE],
+            [*self.COMPLETE, smoke.DETECT],
+            [*self.COMPLETE, "WOLFOS_IOMMU_UNIT_REJECT index=1 backend=amd_vi reason=x"],
+            [*self.COMPLETE, "WOLFOS_IOMMU_DETECT_ERROR mapping_rollback"],
+            [self.UNIT.replace(" unmapped=1", "") if line == self.UNIT else line
+             for line in self.COMPLETE],
+            [smoke.DETECT, self.UNIT, *self.COMPLETE[2:]],
+            *([self.UNIT.replace(old, new) if line == self.UNIT else line for line in self.COMPLETE]
+              for old, new in (("base=0xfed80000", "base=0xfed81000"),
+                               ("host_levels=6", "host_levels=4"),
+                               ("efr=0x29d3", "efr=0x29d3 extra=1"))),
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
 
 
 if __name__ == "__main__":

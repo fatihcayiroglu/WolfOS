@@ -16,7 +16,15 @@ PROGRAM = (
     "root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
 )
 
+DETECT_UNIT_LINE = (
+    f"{smoke.DETECT_UNIT}base=0xfed90000 version=1.0 guest_width=48 domains=256 "
+    "interrupt_remapping=1 firmware_enabled=0 readonly=1 uc=1 unmapped=1"
+)
+
 COMPLETE_SERIAL = f"""\
+{DETECT_UNIT_LINE}
+{smoke.DETECT}
+WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
 WOLFOS_BOOT_OK
 WOLFOS_QEMU_IOMMU_CAPS_OK version=16 cap=... ecap=...
 WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0
@@ -125,6 +133,33 @@ class TestIommuSmoke(unittest.TestCase):
     def test_failure_marker_overrides_otherwise_complete_serial(self):
         output = COMPLETE_SERIAL + "WOLFOS_QEMU_IOMMU_FAIL conflicting evidence\n"
         self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_boot_detection_must_confirm_the_unit_before_the_proof(self):
+        self.assertTrue(smoke.validate_detection(COMPLETE_SERIAL))
+        late = COMPLETE_SERIAL.replace(smoke.DETECT + "\n", "").replace(
+            "WOLFOS_BOOT_OK\n", "WOLFOS_BOOT_OK\n" + smoke.DETECT + "\n")
+        for output in (
+            COMPLETE_SERIAL.replace(smoke.DETECT + "\n", ""),
+            COMPLETE_SERIAL.replace(DETECT_UNIT_LINE + "\n", ""),
+            late,
+            COMPLETE_SERIAL.replace(DETECT_UNIT_LINE,
+                                    DETECT_UNIT_LINE.replace("firmware_enabled=0", "firmware_enabled=1")),
+            COMPLETE_SERIAL.replace(smoke.DETECT,
+                                    smoke.DETECT.replace("ready=1 reason=ok", "ready=0 reason=unit_rejected")),
+            COMPLETE_SERIAL + smoke.DETECT + "\n",
+            COMPLETE_SERIAL.replace(DETECT_UNIT_LINE + "\n" + smoke.DETECT,
+                                    smoke.DETECT + "\n" + DETECT_UNIT_LINE),
+            *(COMPLETE_SERIAL.replace(DETECT_UNIT_LINE, DETECT_UNIT_LINE.replace(old, new))
+              for old, new in (("base=0xfed90000", "base=0xfed91000"),
+                               ("guest_width=48", "guest_width=39"),
+                               ("interrupt_remapping=1", "interrupt_remapping=0"),
+                               (" unmapped=1", ""))),
+            COMPLETE_SERIAL + "WOLFOS_IOMMU_UNIT_REJECT index=1 backend=intel_vtd reason=x\n",
+            COMPLETE_SERIAL + "WOLFOS_IOMMU_DETECT_ERROR mapping_rollback\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_detection(output))
+                self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL, returncode=1), 1)

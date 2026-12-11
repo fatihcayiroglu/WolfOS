@@ -11,6 +11,33 @@ from pathlib import Path
 
 SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 authorized_dma=1 revoked_dma_denied=1 event_log_clean=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 event_log_enabled=0 bus_master=0"
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
+DETECT = ("WOLFOS_IOMMU_DETECT backend=amd_vi declared=1 verified=1 rejected=0 "
+          "firmware_enabled=0 ready=1 reason=ok iommu_enabled=0 dma=0")
+DETECT_UNIT = "WOLFOS_IOMMU_UNIT_OK index=0 backend=amd_vi segment=0 "
+DETECT_UNIT_FIELDS = re.compile(
+    rf"{DETECT_UNIT}base=0xfed80000 efr=0x[0-9a-f]{{1,16}} host_levels=6 "
+    r"firmware_enabled=0 readonly=1 uc=1 unmapped=1"
+)
+SMOKE_REGISTERS = "WOLFOS_QEMU_AMDVI_REGS "
+
+
+def validate_detection(output: str) -> bool:
+    """Boot detection must confirm the unit read-only before the proof touches it."""
+    lines = output.splitlines()
+    detect = [index for index, line in enumerate(lines) if line == DETECT]
+    units = [index for index, line in enumerate(lines) if line.startswith(DETECT_UNIT)]
+    registers = [index for index, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (
+        len(detect) == 1
+        and len(units) == 1
+        and DETECT_UNIT_FIELDS.fullmatch(lines[units[0]]) is not None
+        and len(registers) >= 1
+        and units[0] < detect[0] < registers[0]
+        and "WOLFOS_IOMMU_UNIT_REJECT" not in output
+        and "WOLFOS_IOMMU_DETECT_ERROR" not in output
+    )
+
+
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
@@ -121,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         print(output)
         if (
             SUCCESS not in output
+            or not validate_detection(output)
             or any(marker not in output for marker in REQUIRED_PREFIXES)
             or STALE_HAZARD not in output
             or STALE_REJECT not in output
