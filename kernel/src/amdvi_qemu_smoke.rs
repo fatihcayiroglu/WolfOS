@@ -1,12 +1,17 @@
-//! Isolated QEMU-only AMD-Vi IVRS/scope, table and command-ring probe.
+//! Isolated QEMU-only AMD-Vi DMA revocation proof.
 //!
-//! The probe validates QEMU's firmware-selected AMD unit, submits a
-//! device-table invalidation and completion wait, and never enables PCI
-//! bus mastering or issues DMA.
+//! The probe validates QEMU's firmware-selected AMD unit, builds AMD-Vi I/O
+//! page tables for the QEMU EDU device, and enables translation, the command
+//! ring and the event log. It then shows that an authorized EDU transfer
+//! works, that clearing the leaf alone leaves a usable stale translation,
+//! and that after INVALIDATE_IOMMU_PAGES and a completion wait the same
+//! transfer is denied by the IOMMU. Bus mastering is enabled only around
+//! each transfer; the unit, registers and frames are restored afterwards.
 
 use core::arch::asm;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
+use core::sync::atomic::{Ordering, fence};
 use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
     MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
@@ -19,16 +24,20 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::iommu_backend::{
-    AMDVI_REG_COMMAND_BUFFER_BASE, AMDVI_REG_COMMAND_BUFFER_HEAD, AMDVI_REG_COMMAND_BUFFER_TAIL,
-    AMDVI_REG_CONTROL, AMDVI_REG_DEVICE_TABLE_BASE, AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS,
-    AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable, IommuMmioWindow, IommuTablePage,
-    PciFunction,
+    AMDVI_CONTROL_EVENT_LOG_ENABLE, AMDVI_REG_COMMAND_BUFFER_BASE, AMDVI_REG_COMMAND_BUFFER_HEAD,
+    AMDVI_REG_COMMAND_BUFFER_TAIL, AMDVI_REG_CONTROL, AMDVI_REG_DEVICE_TABLE_BASE,
+    AMDVI_REG_EVENT_LOG_BASE, AMDVI_REG_EVENT_LOG_HEAD, AMDVI_REG_EVENT_LOG_TAIL,
+    AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_EVENT_LOG_RUNNING,
+    AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
+    AmdViEvent, AmdViEventLog, AmdViEventPage, DmaPageTables, DmaPermissions, DmaTableFormat,
+    IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
 const REGISTER_BYTES: usize = 0x3000;
+const EDU_TEST_SLOT: u64 = TEST_SLOT + REGISTER_BYTES as u64;
 const PAGE_BYTES: u64 = 4096;
 const AMDVI_CONTROL_ENABLE: u64 = 1;
 const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
@@ -36,6 +45,43 @@ const AMDVI_STATUS_COMMAND_BUFFER_RUNNING: u64 = 1 << 4;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
+const PROBE_FRAME_COUNT: usize = 9;
+const EVENT_LOG_RECORDS: usize = 256;
+const MAX_EDU_DMA_POLLS: usize = 100_000_000;
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
+const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+const EDU_DMA_BUFFER: u64 = 0x40000;
+const EDU_REG_DMA_SOURCE: usize = 0x80;
+const EDU_REG_DMA_DESTINATION: usize = 0x88;
+const EDU_REG_DMA_COUNT: usize = 0x90;
+const EDU_REG_DMA_COMMAND: usize = 0x98;
+const EDU_DMA_RUN: u32 = 1;
+const EDU_DMA_TO_RAM: u32 = 1 << 1;
+/// IOVA that is mapped, used, then revoked.
+const REVOKED_IOVA: u64 = 0x2000;
+/// Second IOVA for the same target frame, mapped for the whole proof, so a
+/// buffer write there shows what the device last read.
+const OBSERVER_IOVA: u64 = 0x3000;
+const PATTERN_BYTES: usize = 16;
+const PAYLOAD: [u8; PATTERN_BYTES] = *b"WolfOS DMA proof";
+const SOURCE_OFFSET: usize = 0;
+const COPY_OFFSET: usize = 64;
+const OBSERVER_OFFSET: usize = 128;
+const HAZARD_SOURCE_KEY: u8 = 0x55;
+const HAZARD_COPY_KEY: u8 = 0xaa;
+const STALE_SOURCE_KEY: u8 = 0x0f;
+const STALE_COPY_KEY: u8 = 0xf0;
+const OBSERVER_KEY: u8 = 0x33;
+const _: () = assert!(OBSERVER_OFFSET + PATTERN_BYTES <= PAGE_BYTES as usize);
+
+/// Register state the probe must restore exactly.
+#[derive(Clone, Copy)]
+struct RegisterSnapshot {
+    device_table: u64,
+    command_buffer: u64,
+    event_log: u64,
+    control: u64,
+}
 
 struct PmmFrames;
 
@@ -69,16 +115,212 @@ fn wait_command_head(window: &mut IommuMmioWindow<'_>, expected: u64) -> bool {
     false
 }
 
-fn program_test_device_and_invalidate(
+/// Submit one command followed by a completion wait, then require the IOMMU
+/// to consume both and store `marker`. A completion wait completes only after
+/// every earlier command, so the marker proves the first command finished.
+fn submit_with_completion(
+    window: &mut IommuMmioWindow<'_>,
+    commands: &mut AmdViCommandBuffer<'_>,
+    completion: *mut u64,
+    completion_phys: u64,
+    marker: u64,
+    name: &str,
+    command: impl FnOnce(&mut AmdViCommandBuffer<'_>, u16) -> Result<u16, IommuError>,
+) -> bool {
+    let Some(head) = window
+        .read64(AMDVI_REG_COMMAND_BUFFER_HEAD)
+        .ok()
+        .and_then(|head| u16::try_from(head).ok())
+    else {
+        return false;
+    };
+    // SAFETY: `completion` is an aligned PMM-owned frame that only this BSP
+    // probe and the IOMMU's completion store write.
+    unsafe { completion.write_volatile(0) };
+    let Ok(_) = command(commands, head) else {
+        return false;
+    };
+    let Ok(tail) = commands.completion_wait(completion_phys, marker, head) else {
+        return false;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_SUBMIT command={name} completion_wait=1 tail={tail:#x}\n",
+    ));
+    window
+        .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
+        .is_ok()
+        && wait_command_head(window, u64::from(tail))
+        // SAFETY: the IOMMU advanced the head past the completion wait.
+        && unsafe { completion.read_volatile() } == marker
+}
+
+fn edu_read32(base: *mut u8, offset: usize) -> u32 {
+    // SAFETY: caller provides the mapped UC EDU page; offset is in bounds.
+    u32::from_le(unsafe { base.add(offset).cast::<u32>().read_volatile() })
+}
+
+fn edu_write32(base: *mut u8, offset: usize, value: u32) {
+    // SAFETY: caller provides the mapped UC EDU page; offset is in bounds.
+    unsafe { base.add(offset).cast::<u32>().write_volatile(value.to_le()) };
+}
+
+fn edu_write64(base: *mut u8, offset: usize, value: u64) {
+    // SAFETY: caller provides the mapped UC EDU page; offset is in bounds.
+    unsafe { base.add(offset).cast::<u64>().write_volatile(value.to_le()) };
+}
+
+/// Run one EDU DMA of `PATTERN_BYTES` and wait for the device to finish.
+fn edu_transfer(edu_mmio: *mut u8, source: u64, destination: u64, command: u32) -> bool {
+    if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN != 0 {
+        return false;
+    }
+    edu_write64(edu_mmio, EDU_REG_DMA_SOURCE, source);
+    edu_write64(edu_mmio, EDU_REG_DMA_DESTINATION, destination);
+    edu_write64(edu_mmio, EDU_REG_DMA_COUNT, PATTERN_BYTES as u64);
+    fence(Ordering::SeqCst);
+    edu_write32(edu_mmio, EDU_REG_DMA_COMMAND, EDU_DMA_RUN | command);
+    for _ in 0..MAX_EDU_DMA_POLLS {
+        if edu_read32(edu_mmio, EDU_REG_DMA_COMMAND) & EDU_DMA_RUN == 0 {
+            fence(Ordering::SeqCst);
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+fn pattern(key: u8) -> [u8; PATTERN_BYTES] {
+    core::array::from_fn(|index| PAYLOAD[index] ^ key)
+}
+
+/// Bounded view of the pinned DMA target frame.
+struct TargetFrame(*mut u8);
+
+impl TargetFrame {
+    fn write(&self, offset: usize, bytes: [u8; PATTERN_BYTES]) {
+        for (index, value) in bytes.into_iter().enumerate() {
+            // SAFETY: the frame is PMM-owned and pinned for the probe, and
+            // every region offset plus PATTERN_BYTES stays inside it.
+            unsafe { self.0.add(offset + index).write_volatile(value) };
+        }
+    }
+
+    fn read(&self, offset: usize) -> [u8; PATTERN_BYTES] {
+        // SAFETY: as for `write`; bus mastering is off while reading.
+        core::array::from_fn(|index| unsafe { self.0.add(offset + index).read_volatile() })
+    }
+}
+
+/// One EDU round trip: device read at `source_iova` into its buffer, device
+/// write from the buffer to `copy_iova`, then a buffer write to the still
+/// mapped observer IOVA that shows what the device read. Bus mastering is
+/// enabled only for the transfers and verified off afterwards.
+fn edu_round_trip(
+    edu_address: pci::PciAddress,
+    edu_command: u16,
+    edu_mmio: *mut u8,
+    source_iova: u64,
+    copy_iova: u64,
+) -> bool {
+    if !pci::qemu_edu_write_command(
+        edu_address,
+        edu_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
+    ) {
+        return false;
+    }
+    let transferred = edu_transfer(edu_mmio, source_iova, EDU_DMA_BUFFER, 0)
+        && edu_transfer(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)
+        && edu_transfer(
+            edu_mmio,
+            EDU_DMA_BUFFER,
+            OBSERVER_IOVA + OBSERVER_OFFSET as u64,
+            EDU_DMA_TO_RAM,
+        );
+    let restored = pci::qemu_edu_write_command(edu_address, edu_command)
+        && pci::qemu_edu_config(edu_address).is_ok_and(|current| current.command == edu_command);
+    transferred && restored
+}
+
+/// Classify the event log after the proof. Records must be I/O page faults
+/// from the EDU requester at the revoked IOVA; anything else, or an
+/// overflow, fails the proof. QEMU 8.2 encodes page faults with flags that
+/// the strict spec decoder rejects and never advances the tail register, so
+/// the zeroed log page is also scanned with this narrower QEMU check.
+fn event_log_is_clean(
+    window: &mut IommuMmioWindow<'_>,
+    log: &mut AmdViEventLog<'_>,
+    event_page: *const AmdViEventPage,
+    device: PciFunction,
+) -> bool {
+    let requester =
+        (u64::from(device.bus) << 8) | (u64::from(device.device) << 3) | u64::from(device.function);
+    let (Ok(status), Ok(tail)) = (
+        window.read64(AMDVI_REG_STATUS),
+        window.read64(AMDVI_REG_EVENT_LOG_TAIL),
+    ) else {
+        return false;
+    };
+    let mut clean = status & AMDVI_STATUS_EVENT_OVERFLOW == 0;
+    let mut drained = 0;
+    loop {
+        match log.next_event(tail) {
+            Ok(None) => break,
+            Ok(Some(AmdViEvent::DmaFault(fault))) => {
+                drained += 1;
+                clean &= fault.requester == device && fault.address & !0xfff == REVOKED_IOVA;
+            }
+            Ok(Some(AmdViEvent::Other(raw))) => {
+                drained += 1;
+                clean = false;
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_EVENT_OTHER raw={raw:02x?}\n"
+                ));
+            }
+            Err(_) => {
+                clean = false;
+                break;
+            }
+        }
+    }
+    let mut scanned = 0;
+    for index in 0..EVENT_LOG_RECORDS {
+        // SAFETY: bounded read of the pinned event-log frame; the event log
+        // is still enabled but no DMA is running and bus mastering is off.
+        let raw: [u64; 2] =
+            unsafe { core::ptr::read_volatile(event_page.cast::<[u64; 2]>().add(index)) };
+        if raw == [0, 0] {
+            continue;
+        }
+        scanned += 1;
+        let matches =
+            raw[0] >> 60 == 2 && raw[0] & 0xffff == requester && raw[1] & !0xfff == REVOKED_IOVA;
+        clean &= matches;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_EVENT index={index} word0={:#018x} word1={:#018x} io_page_fault_at_revoked_iova={}\n",
+            raw[0],
+            raw[1],
+            u8::from(matches),
+        ));
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_EVENT_LOG status={status:#x} overflow={} tail={tail:#x} drained={drained} records={scanned} clean={}\n",
+        u8::from(status & AMDVI_STATUS_EVENT_OVERFLOW != 0),
+        u8::from(clean),
+    ));
+    clean
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_dma_revocation(
     hhdm: u64,
     mapper: &OffsetPageTable<'_>,
     device: PciFunction,
+    edu_address: pci::PciAddress,
+    edu_command: u16,
+    edu_mmio: *mut u8,
     window: &mut IommuMmioWindow<'_>,
-    original_device_table: u64,
-    original_command_buffer: u64,
-    original_control: u64,
+    original: RegisterSnapshot,
 ) -> bool {
-    const PROBE_FRAME_COUNT: usize = 4;
     let before = pmm::statistics().allocated_frames;
     let mut source = PmmFrames;
     let frames = match FrameBatch::<_, PROBE_FRAME_COUNT>::acquire(&mut source) {
@@ -90,7 +332,17 @@ fn program_test_device_and_invalidate(
             return false;
         }
     };
-    let [device_table_phys, root_phys, command_phys, completion_phys] = *frames.frames();
+    let [
+        device_table_phys,
+        l4_phys,
+        l3_phys,
+        l2_phys,
+        l1_phys,
+        command_phys,
+        completion_phys,
+        event_phys,
+        target_phys,
+    ] = *frames.frames();
     let mut pointers = [NonNull::<u8>::dangling(); PROBE_FRAME_COUNT];
     for (&physical, pointer) in frames.frames().iter().zip(&mut pointers) {
         let address = hhdm
@@ -116,10 +368,21 @@ fn program_test_device_and_invalidate(
         unsafe { core::ptr::write_bytes(mapped.as_ptr(), 0, PAGE_BYTES as usize) };
         *pointer = mapped;
     }
-    let [device_table_ptr, _, command_ptr, completion_ptr] = pointers;
+    let [
+        device_table_ptr,
+        l4_ptr,
+        l3_ptr,
+        l2_ptr,
+        l1_ptr,
+        command_ptr,
+        completion_ptr,
+        event_ptr,
+        target_ptr,
+    ] = pointers;
 
     let physical_pages = [device_table_phys];
-    // SAFETY: this is an aligned and zeroed frame exclusively owned by `frames`.
+    // SAFETY: each pointer below is an aligned, zeroed frame exclusively
+    // owned by `frames` and used through exactly one of these views.
     let device_table_page = unsafe { &mut *device_table_ptr.cast::<IommuTablePage>().as_ptr() };
     let mut device_table = match AmdViDeviceTable::new(
         core::slice::from_mut(device_table_page),
@@ -135,22 +398,50 @@ fn program_test_device_and_invalidate(
             return false;
         }
     };
-    if let Err(error) = device_table.install_translation(
+    let table_phys = [l4_phys, l3_phys, l2_phys, l1_phys];
+    // SAFETY: as above, four distinct page-table frames.
+    let mut table_pages = unsafe {
+        [
+            &mut *l4_ptr.cast::<IommuTablePage>().as_ptr(),
+            &mut *l3_ptr.cast::<IommuTablePage>().as_ptr(),
+            &mut *l2_ptr.cast::<IommuTablePage>().as_ptr(),
+            &mut *l1_ptr.cast::<IommuTablePage>().as_ptr(),
+        ]
+    };
+    let read_write = DmaPermissions {
+        device_read: true,
+        device_write: true,
+    };
+    let mut tables = match DmaPageTables::with_format(
+        DmaTableFormat::AmdViMode4,
         device,
-        DOMAIN_ID,
-        root_phys,
-        crate::iommu_backend::DmaPermissions {
-            device_read: true,
-            device_write: true,
-        },
-    ) {
+        &mut table_pages,
+        &table_phys,
+        52,
+    )
+    .and_then(|mut tables| {
+        tables.map_page(device, REVOKED_IOVA, target_phys, read_write)?;
+        tables.map_page(device, OBSERVER_IOVA, target_phys, read_write)?;
+        Ok(tables)
+    }) {
+        Ok(tables) => tables,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL page_tables={error:?}\n"
+            ));
+            return false;
+        }
+    };
+    if let Err(error) =
+        device_table.install_translation(device, DOMAIN_ID, tables.root_address(), read_write)
+    {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL dte_prepare={error:?}\n"
         ));
         return false;
     }
 
-    // SAFETY: this pointer is a unique PMM-owned, aligned ring frame.
+    // SAFETY: unique PMM-owned, aligned ring frame.
     let command_page = unsafe { &mut *command_ptr.cast::<AmdViCommandPage>().as_ptr() };
     let mut commands =
         match AmdViCommandBuffer::new(command_page, command_phys, device.segment, 52, 0) {
@@ -162,15 +453,31 @@ fn program_test_device_and_invalidate(
                 return false;
             }
         };
-
-    // SAFETY: this points to a unique PMM-owned frame; the command completion
-    // descriptor is the only writer during this isolated BSP probe.
+    // SAFETY: unique PMM-owned, aligned event-log frame.
+    let event_page = event_ptr.cast::<AmdViEventPage>();
+    let mut event_log = match AmdViEventLog::new(
+        unsafe { &mut *event_page.as_ptr() },
+        event_phys,
+        device.segment,
+        52,
+    ) {
+        Ok(log) => log,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL event_log={error:?}\n"));
+            return false;
+        }
+    };
     let completion = completion_ptr.cast::<u64>().as_ptr();
+    let target = TargetFrame(target_ptr.as_ptr());
+
     let device_table_base = device_table.register_value();
     let command_buffer_base = commands.register_value();
-    let probe_control =
-        original_control | AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
-    // Once a frame address can be visible to the IOMMU, keep all four frames
+    let event_log_base = event_log.register_value();
+    let probe_control = original.control
+        | AMDVI_CONTROL_ENABLE
+        | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
+        | AMDVI_CONTROL_EVENT_LOG_ENABLE;
+    // Once a frame address can be visible to the IOMMU, keep every frame
     // allocated until the unit is stopped and the original registers verified.
     let frames = ManuallyDrop::new(frames);
     let bases_ok = window
@@ -179,10 +486,14 @@ fn program_test_device_and_invalidate(
         && window
             .write64(AMDVI_REG_COMMAND_BUFFER_BASE, command_buffer_base)
             .is_ok()
+        && window
+            .write64(AMDVI_REG_EVENT_LOG_BASE, event_log_base)
+            .is_ok()
         && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(device_table_base)
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(command_buffer_base);
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(command_buffer_base)
+        && window.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(event_log_base);
     serial::write_fmt(format_args!(
-        "WOLFOS_QEMU_AMDVI_RING device_table={device_table_base:#x} command_base={command_buffer_base:#x} readback={}\n",
+        "WOLFOS_QEMU_AMDVI_RING device_table={device_table_base:#x} command_base={command_buffer_base:#x} event_log_base={event_log_base:#x} readback={}\n",
         u8::from(bases_ok),
     ));
     let setup_ok = bases_ok
@@ -190,69 +501,147 @@ fn program_test_device_and_invalidate(
         && matches!(
             window.read64(AMDVI_REG_STATUS),
             Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING != 0
+                && status & AMDVI_STATUS_EVENT_LOG_RUNNING != 0
         );
 
-    let invalidation_ok = setup_ok
-        && commands
-            .invalidate_device_table_entry(device, 0)
-            .is_ok_and(|tail| {
-                serial::write_fmt(format_args!(
-                    "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table tail={tail:#x}\n",
-                ));
-                window
-                    .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
-                    .is_ok()
-                    && wait_command_head(window, u64::from(tail))
-            });
-    let completion_tail = if invalidation_ok {
-        let head = window
-            .read64(AMDVI_REG_COMMAND_BUFFER_HEAD)
-            .ok()
-            .and_then(|head| u16::try_from(head).ok());
-        head.and_then(|head| {
-            commands
-                .completion_wait(completion_phys, COMPLETION_MARKER, head)
-                .ok()
-        })
-    } else {
-        None
-    };
-    let completion_ok = completion_tail.is_some_and(|tail| {
-        serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_SUBMIT command=completion_wait tail={tail:#x}\n",
-        ));
-        window
-            .write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(tail))
-            .is_ok()
-            && wait_command_head(window, u64::from(tail))
-            // SAFETY: QEMU has completed the ring command before advancing
-            // the head; the completion address is aligned PMM-owned RAM.
-            && unsafe { completion.read_volatile() } == COMPLETION_MARKER
-    });
+    // Publish the DTE and drop any cached state for the test domain before
+    // the device may issue DMA.
+    let published = setup_ok
+        && submit_with_completion(
+            window,
+            &mut commands,
+            completion,
+            completion_phys,
+            COMPLETION_MARKER,
+            "invalidate_device_table",
+            |commands, head| commands.invalidate_device_table_entry(device, head),
+        )
+        && submit_with_completion(
+            window,
+            &mut commands,
+            completion,
+            completion_phys,
+            COMPLETION_MARKER + 1,
+            "invalidate_iommu_domain",
+            |commands, head| commands.invalidate_iommu_domain(DOMAIN_ID, head),
+        );
 
-    let stopped = window.write64(AMDVI_REG_CONTROL, original_control).is_ok()
-        && window.read64(AMDVI_REG_CONTROL) == Ok(original_control)
+    // 1. Authorized DMA through the live translation.
+    let copy_iova = REVOKED_IOVA + COPY_OFFSET as u64;
+    let authorized = published && {
+        target.write(SOURCE_OFFSET, PAYLOAD);
+        target.write(COPY_OFFSET, [0; PATTERN_BYTES]);
+        target.write(OBSERVER_OFFSET, [0; PATTERN_BYTES]);
+        edu_round_trip(edu_address, edu_command, edu_mmio, REVOKED_IOVA, copy_iova)
+            && target.read(COPY_OFFSET) == PAYLOAD
+            && target.read(OBSERVER_OFFSET) == PAYLOAD
+    };
+    if authorized {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK iova={REVOKED_IOVA:#x} observer_iova={OBSERVER_IOVA:#x} domain={DOMAIN_ID}\n",
+        ));
+    }
+
+    // 2. Hazard control: clear the leaf without invalidating. A cached
+    // translation that is still used shows the proof is not vacuous.
+    let leaf_cleared = authorized
+        && tables
+            .unmap_page(device, REVOKED_IOVA, target_phys, read_write)
+            .is_ok();
+    let hazard_observed = leaf_cleared
+        && {
+            target.write(SOURCE_OFFSET, pattern(HAZARD_SOURCE_KEY));
+            target.write(COPY_OFFSET, pattern(HAZARD_COPY_KEY));
+            target.write(OBSERVER_OFFSET, pattern(OBSERVER_KEY));
+            let transferred =
+                edu_round_trip(edu_address, edu_command, edu_mmio, REVOKED_IOVA, copy_iova);
+            let copy = target.read(COPY_OFFSET);
+            let observer = target.read(OBSERVER_OFFSET);
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used={} stale_write_used={}\n",
+                u8::from(observer == pattern(HAZARD_SOURCE_KEY)),
+                u8::from(copy == pattern(HAZARD_SOURCE_KEY)),
+            ));
+            transferred && copy == pattern(HAZARD_SOURCE_KEY) && observer == copy
+        };
+
+    // 3. Revocation: invalidate the IOVA and wait for completion, then the
+    // exact stale transfer pair must be denied by the IOMMU itself.
+    let invalidated = hazard_observed
+        && submit_with_completion(
+            window,
+            &mut commands,
+            completion,
+            completion_phys,
+            COMPLETION_MARKER + 2,
+            "invalidate_iommu_page",
+            |commands, head| commands.invalidate_iommu_page(DOMAIN_ID, REVOKED_IOVA, head),
+        );
+    let stale_denied = invalidated
+        && {
+            target.write(SOURCE_OFFSET, pattern(STALE_SOURCE_KEY));
+            target.write(COPY_OFFSET, pattern(STALE_COPY_KEY));
+            target.write(OBSERVER_OFFSET, pattern(OBSERVER_KEY));
+            let transferred =
+                edu_round_trip(edu_address, edu_command, edu_mmio, REVOKED_IOVA, copy_iova);
+            let source = target.read(SOURCE_OFFSET);
+            let copy = target.read(COPY_OFFSET);
+            let observer = target.read(OBSERVER_OFFSET);
+            let observer_written = observer != pattern(OBSERVER_KEY);
+            let read_denied = observer != pattern(STALE_SOURCE_KEY);
+            let write_denied = copy == pattern(STALE_COPY_KEY);
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written={} stale_read_denied={} stale_write_denied={} source_intact={}\n",
+                u8::from(observer_written),
+                u8::from(read_denied),
+                u8::from(write_denied),
+                u8::from(source == pattern(STALE_SOURCE_KEY)),
+            ));
+            transferred
+                && observer_written
+                && read_denied
+                && write_denied
+                && source == pattern(STALE_SOURCE_KEY)
+        };
+    let events_clean =
+        stale_denied && event_log_is_clean(window, &mut event_log, event_page.as_ptr(), device);
+
+    let stopped = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
+        && window.read64(AMDVI_REG_CONTROL) == Ok(original.control)
         && matches!(
             window.read64(AMDVI_REG_STATUS),
-            Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0
-        );
-    // The snapshot requires zero head and tail. Restore both after the ring is
-    // disabled, since resetting the base need not reset MMIO readback.
+            Ok(status) if status
+                & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
+                == 0
+        )
+        && pci::qemu_edu_config(edu_address).is_ok_and(|current| current.command == edu_command);
+    // The snapshot requires zero heads and tails. Restore them after the
+    // unit is disabled, since resetting a base need not reset MMIO readback.
     let restore_ok = stopped
         && window
-            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, original_command_buffer)
+            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, original.command_buffer)
             .is_ok()
         && window
-            .write64(AMDVI_REG_DEVICE_TABLE_BASE, original_device_table)
+            .write64(AMDVI_REG_DEVICE_TABLE_BASE, original.device_table)
+            .is_ok()
+        && window
+            .write64(AMDVI_REG_EVENT_LOG_BASE, original.event_log)
             .is_ok()
         && window.write64(AMDVI_REG_COMMAND_BUFFER_HEAD, 0).is_ok()
         && window.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, 0).is_ok()
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(original_command_buffer)
-        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(original_device_table)
+        && window.write64(AMDVI_REG_EVENT_LOG_HEAD, 0).is_ok()
+        && window.write64(AMDVI_REG_EVENT_LOG_TAIL, 0).is_ok()
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(original.command_buffer)
+        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(original.device_table)
+        && window.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(original.event_log)
         && window.read64(AMDVI_REG_COMMAND_BUFFER_HEAD) == Ok(0)
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0);
+        && window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL) == Ok(0)
+        && window.read64(AMDVI_REG_EVENT_LOG_HEAD) == Ok(0)
+        && window.read64(AMDVI_REG_EVENT_LOG_TAIL) == Ok(0);
     if !restore_ok {
-        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL control_restore frames_retained=4");
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL control_restore frames_retained={PROBE_FRAME_COUNT}\n"
+        ));
         return false;
     }
     let released = ManuallyDrop::into_inner(frames).close();
@@ -265,33 +654,39 @@ fn program_test_device_and_invalidate(
         ));
         return false;
     }
-    serial::write_line("WOLFOS_QEMU_AMDVI_FRAMES_OK released=4 pmm_restored=1");
-    if !invalidation_ok || !completion_ok {
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_FRAMES_OK released={PROBE_FRAME_COUNT} pmm_restored=1\n"
+    ));
+    if !events_clean {
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL command_buffer_enable={} invalidation={} completion={}\n",
+            "WOLFOS_QEMU_AMDVI_FAIL enable={} published={} authorized={} hazard={} invalidated={} stale_denied={} events_clean={}\n",
             u8::from(setup_ok),
-            u8::from(invalidation_ok),
-            u8::from(completion_ok),
+            u8::from(published),
+            u8::from(authorized),
+            u8::from(hazard_observed),
+            u8::from(invalidated),
+            u8::from(stale_denied),
+            u8::from(events_clean),
         ));
         return false;
     }
 
     serial::write_fmt(format_args!(
-        "WOLFOS_QEMU_AMDVI_COMMANDS_OK dte_base={:#x} root={:#x} domain={} device={:04x}:{:02x}:{:02x}.{} invalidation=1 completion_wait=1 head={:#x} control_restored=1 bus_master=0\n",
+        "WOLFOS_QEMU_AMDVI_REVOKE_OK dte_base={:#x} root={:#x} domain={} device={:04x}:{:02x}:{:02x}.{} revoked_iova={:#x} authorized_dma=1 stale_hazard_without_invalidation=1 invalidate_pages=1 completion_wait=1 stale_read_denied=1 stale_write_denied=1 event_log_clean=1 control_restored=1 bus_master=0\n",
         device_table_phys,
-        root_phys,
+        l4_phys,
         DOMAIN_ID,
         device.segment,
         device.bus,
         device.device,
         device.function,
-        completion_tail.unwrap_or_default(),
+        REVOKED_IOVA,
     ));
     true
 }
 
-fn aperture_is_not_ram(base: u64, entries: &[&Entry]) -> bool {
-    let Some(end) = base.checked_add(REGISTER_BYTES as u64) else {
+fn aperture_is_not_ram(base: u64, length: u64, entries: &[&Entry]) -> bool {
+    let Some(end) = base.checked_add(length) else {
         return false;
     };
     for entry in entries.iter().copied() {
@@ -366,7 +761,7 @@ pub fn verify(
     if segment != 0
         || register_base == 0
         || register_base & (PAGE_BYTES - 1) != 0
-        || !aperture_is_not_ram(register_base, entries)
+        || !aperture_is_not_ram(register_base, REGISTER_BYTES as u64, entries)
     {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL invalid_unit_aperture");
         return false;
@@ -375,6 +770,13 @@ pub fn verify(
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL unsafe_mmio_mapping_state");
         return false;
     }
+    let edu = match pci::qemu_edu_config(edu_address) {
+        Ok(edu) if aperture_is_not_ram(edu.bar0, PAGE_BYTES, entries) => edu,
+        _ => {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL edu_config");
+            return false;
+        }
+    };
 
     let (cr3_frame, _) = Cr3::read();
     let Some(pml4_va) = hhdm
@@ -395,6 +797,13 @@ pub fn verify(
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL invalid_register_address");
         return false;
     };
+    let Some(hhdm_edu_va) = hhdm
+        .checked_add(edu.bar0)
+        .and_then(|address| VirtAddr::try_new(address).ok())
+    else {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL invalid_edu_address");
+        return false;
+    };
 
     // SAFETY: boot remains BSP-only with interrupts disabled; CR3 and the
     // HHDM provide the active page-table root and RAM-only direct-map offset.
@@ -405,6 +814,10 @@ pub fn verify(
             .translate_addr(VirtAddr::new(TEST_SLOT + REGISTER_BYTES as u64 - 1))
             .is_some()
         || mapper.translate_addr(hhdm_register_va).is_some()
+        || mapper
+            .translate_addr(VirtAddr::new(EDU_TEST_SLOT))
+            .is_some()
+        || mapper.translate_addr(hhdm_edu_va).is_some()
     {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL mapping_alias_or_slot_occupied");
         return false;
@@ -443,6 +856,28 @@ pub fn verify(
         }
     }
 
+    let edu_page = Page::<Size4KiB>::containing_address(VirtAddr::new(EDU_TEST_SLOT));
+    let edu_frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(edu.bar0));
+    // SAFETY: the vacant slot after the register window maps the validated
+    // EDU register page, which is not RAM and has no HHDM alias.
+    let edu_mapped = match unsafe { mapper.map_to(edu_page, edu_frame, flags, &mut PmmFrames) } {
+        Ok(flush) => {
+            flush.flush();
+            true
+        }
+        Err(_) => false,
+    };
+    if !edu_mapped {
+        let rollback_ok =
+            unmap_register_window(&mut mapper, TEST_SLOT, register_base, mapped_pages);
+        serial::write_line(if rollback_ok {
+            "WOLFOS_QEMU_AMDVI_FAIL edu_map"
+        } else {
+            "WOLFOS_QEMU_AMDVI_FAIL edu_map_rollback"
+        });
+        return false;
+    }
+
     let mut probe_ok = false;
     let base = NonNull::new(TEST_SLOT as *mut u8);
     if let Some(base) = base {
@@ -459,24 +894,42 @@ pub fn verify(
                     window.read64(AMDVI_REG_COMMAND_BUFFER_TAIL),
                     window.read64(AMDVI_REG_STATUS),
                 );
+                let event_snapshot = (
+                    window.read64(AMDVI_REG_EVENT_LOG_BASE),
+                    window.read64(AMDVI_REG_EVENT_LOG_HEAD),
+                    window.read64(AMDVI_REG_EVENT_LOG_TAIL),
+                );
                 if let (
-                    Ok(device_table),
-                    Ok(command_buffer),
-                    Ok(control),
-                    Ok(extended_features),
-                    Ok(command_head),
-                    Ok(command_tail),
-                    Ok(status),
-                ) = snapshot
+                    (
+                        Ok(device_table),
+                        Ok(command_buffer),
+                        Ok(control),
+                        Ok(extended_features),
+                        Ok(command_head),
+                        Ok(command_tail),
+                        Ok(status),
+                    ),
+                    (Ok(event_log), Ok(event_head), Ok(event_tail)),
+                ) = (snapshot, event_snapshot)
                 {
-                    let disabled =
-                        control & (AMDVI_CONTROL_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE) == 0
-                            && status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0;
+                    let disabled = control
+                        & (AMDVI_CONTROL_ENABLE
+                            | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
+                            | AMDVI_CONTROL_EVENT_LOG_ENABLE)
+                        == 0
+                        && status
+                            & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING
+                                | AMDVI_STATUS_EVENT_LOG_RUNNING
+                                | AMDVI_STATUS_EVENT_OVERFLOW)
+                            == 0;
                     let values_valid = extended_features != u64::MAX
                         && device_table == 0
                         && command_buffer == 0
                         && command_head == 0
-                        && command_tail == 0;
+                        && command_tail == 0
+                        && event_log == 0
+                        && event_head == 0
+                        && event_tail == 0;
                     serial::write_fmt(format_args!(
                         "WOLFOS_QEMU_AMDVI_REGS base={:#x} iommu_device_id={:#x} dte_base={:#x} command_base={:#x} control={:#x} efr={:#x} head={:#x} tail={:#x} status={:#x}\n",
                         register_base,
@@ -495,18 +948,26 @@ pub fn verify(
                         device: edu_address.device,
                         function: edu_address.function,
                     };
-                    let pci_device_safe = pci::qemu_edu_config(edu_address).is_ok();
+                    let pci_device_safe = pci::qemu_edu_config(edu_address).is_ok_and(|current| {
+                        current.command == edu.command && current.bar0 == edu.bar0
+                    });
                     probe_ok = disabled
                         && values_valid
                         && pci_device_safe
-                        && program_test_device_and_invalidate(
+                        && prove_dma_revocation(
                             hhdm,
                             &mapper,
                             device,
+                            edu_address,
+                            edu.command,
+                            EDU_TEST_SLOT as *mut u8,
                             &mut window,
-                            device_table,
-                            command_buffer,
-                            control,
+                            RegisterSnapshot {
+                                device_table,
+                                command_buffer,
+                                event_log,
+                                control,
+                            },
                         );
                 }
             }
@@ -518,8 +979,19 @@ pub fn verify(
         }
     }
 
+    let edu_unmapped = match mapper.unmap(edu_page) {
+        Ok((frame, flush)) => {
+            flush.flush();
+            frame == edu_frame
+        }
+        Err(_) => false,
+    };
     let rollback_ok = unmap_register_window(&mut mapper, TEST_SLOT, register_base, mapped_pages);
     if !rollback_ok
+        || !edu_unmapped
+        || mapper
+            .translate_addr(VirtAddr::new(EDU_TEST_SLOT))
+            .is_some()
         || mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
         || mapper
             .translate_addr(VirtAddr::new(TEST_SLOT + REGISTER_BYTES as u64 - 1))
@@ -533,7 +1005,7 @@ pub fn verify(
         return false;
     }
     serial::write_line(
-        "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 dma=0 bus_master=0",
+        "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 authorized_dma=1 revoked_dma_denied=1 event_log_clean=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 event_log_enabled=0 bus_master=0",
     );
     true
 }

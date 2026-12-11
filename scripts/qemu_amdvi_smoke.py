@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the isolated AMD-Vi IVRS and command-ring probe in QEMU."""
+"""Boot the isolated AMD-Vi DMA revocation proof in QEMU."""
 
 import argparse
 import re
@@ -9,10 +9,20 @@ import tempfile
 from pathlib import Path
 
 
-SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 dma=0 bus_master=0"
+SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 authorized_dma=1 revoked_dma_denied=1 event_log_clean=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 event_log_enabled=0 bus_master=0"
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
-FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=4 pmm_restored=1"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=9 pmm_restored=1"
+STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
+STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
+                "stale_read_denied=1 stale_write_denied=1 source_intact=1")
+REQUIRED_PREFIXES = (
+    "WOLFOS_QEMU_AMDVI_REGS ",
+    "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK ",
+    "WOLFOS_QEMU_AMDVI_EVENT_LOG ",
+    "WOLFOS_QEMU_AMDVI_REVOKE_OK ",
+    "WOLFOS_ACPI_IVRS_OK ",
+)
 QEMU_AMD_IOMMU_PROPERTY = re.compile(r"^\s*(?:amd-iommu\.)?([a-z][a-z0-9-]*)\s*=")
 
 
@@ -111,21 +121,24 @@ def main(argv: list[str] | None = None) -> int:
         print(output)
         if (
             SUCCESS not in output
-            or "WOLFOS_QEMU_AMDVI_REGS " not in output
-            or "WOLFOS_QEMU_AMDVI_COMMANDS_OK " not in output
+            or any(marker not in output for marker in REQUIRED_PREFIXES)
+            or STALE_HAZARD not in output
+            or STALE_REJECT not in output
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
-            or "WOLFOS_ACPI_IVRS_OK " not in output
             or "WOLFOS_QEMU_AMDVI_FAIL" in output
+            or "WOLFOS_QEMU_AMDVI_EVENT_OTHER" in output
             or result.returncode != ISA_DEBUG_EXIT_SUCCESS
         ):
-            print(f"FAIL: no complete AMD-Vi command-ring probe; exit={result.returncode}")
+            print(f"FAIL: no complete AMD-Vi DMA revocation proof; exit={result.returncode}")
             print(result.stderr, file=sys.stderr, end="")
             return 1
 
-    print("PASS: QEMU IVRS EDU scope, AMD-Vi invalidation and completion, "
-          "verified MMIO restoration and PMM reclamation; PCI bus mastering stayed disabled.")
+    print("PASS: AMD-Vi translated an authorized EDU DMA, a cleared leaf alone left a usable "
+          "stale translation, and after INVALIDATE_IOMMU_PAGES and a completion wait the IOMMU "
+          "denied the same stale read and write; registers, bus mastering and PMM frames were "
+          "restored.")
     return 0
 
 

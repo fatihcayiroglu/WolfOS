@@ -868,7 +868,9 @@ impl<'a> AmdViEventLog<'a> {
     }
 
     fn validate_tail(hardware_tail: u64) -> Result<u16, IommuError> {
-        if hardware_tail >= MMIO_PAGE_SIZE as u64 || hardware_tail % AMDVI_EVENT_BYTES as u64 != 0 {
+        if hardware_tail >= MMIO_PAGE_SIZE as u64
+            || !hardware_tail.is_multiple_of(AMDVI_EVENT_BYTES as u64)
+        {
             return Err(IommuError::InvalidEventTail);
         }
         Ok(hardware_tail as u16)
@@ -1026,9 +1028,72 @@ pub struct DmaPermissions {
     pub device_write: bool,
 }
 
-/// Device-bound four-level second-level page-table builder. Supplied frames
-/// are caller-owned, pinned 4-KiB pages; this builder never activates them.
+/// Hardware encoding of a four-level DMA page-table hierarchy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmaTableFormat {
+    /// Intel VT-d second-level tables: bit 0 read, bit 1 write.
+    VtdSecondLevel,
+    /// AMD-Vi I/O page tables for DTE mode 4 (48-bit IOVA): bit 0 present,
+    /// bits 11:9 next level, bit 61 IR, bit 62 IW (spec 48882, 2.2.3).
+    AmdViMode4,
+}
+
+const AMDVI_PTE_PRESENT: u64 = 1;
+const AMDVI_PTE_NEXT_LEVEL_SHIFT: u32 = 9;
+const AMDVI_PTE_READ: u64 = 1 << 61;
+const AMDVI_PTE_WRITE: u64 = 1 << 62;
+
+impl DmaTableFormat {
+    /// Directory entry in the table at `depth` (0 = root) pointing at the
+    /// next table. AMD-Vi ANDs permissions along the walk, so directories
+    /// grant both and the leaf restricts.
+    fn directory(self, address: u64, depth: usize) -> u64 {
+        match self {
+            Self::VtdSecondLevel => address | SL_PERMISSIONS,
+            Self::AmdViMode4 => {
+                address
+                    | AMDVI_PTE_PRESENT
+                    | (((3 - depth) as u64) << AMDVI_PTE_NEXT_LEVEL_SHIFT)
+                    | AMDVI_PTE_READ
+                    | AMDVI_PTE_WRITE
+            }
+        }
+    }
+
+    fn leaf_flags(self, permissions: DmaPermissions) -> u64 {
+        let (read, write, present) = match self {
+            Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE, 0),
+            Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE, AMDVI_PTE_PRESENT),
+        };
+        let access = (u64::from(permissions.device_read) * read)
+            | (u64::from(permissions.device_write) * write);
+        if access == 0 { 0 } else { access | present }
+    }
+
+    fn leaf_present(self, leaf: u64) -> bool {
+        match self {
+            Self::VtdSecondLevel => leaf & SL_PERMISSIONS != 0,
+            Self::AmdViMode4 => leaf & AMDVI_PTE_PRESENT != 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn leaf_allows(self, leaf: u64, access: DmaAccess) -> bool {
+        let (read, write) = match self {
+            Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE),
+            Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE),
+        };
+        match access {
+            DmaAccess::DeviceRead => leaf & read != 0,
+            DmaAccess::DeviceWrite => leaf & write != 0,
+        }
+    }
+}
+
+/// Device-bound four-level DMA page-table builder. Supplied frames are
+/// caller-owned, pinned 4-KiB pages; this builder never activates them.
 pub struct DmaPageTables<'a> {
+    format: DmaTableFormat,
     device: PciFunction,
     pages: &'a mut [&'a mut IommuTablePage],
     physical_pages: &'a [u64],
@@ -1037,7 +1102,24 @@ pub struct DmaPageTables<'a> {
 }
 
 impl<'a> DmaPageTables<'a> {
+    /// VT-d second-level tables.
     pub fn new(
+        device: PciFunction,
+        pages: &'a mut [&'a mut IommuTablePage],
+        physical_pages: &'a [u64],
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        Self::with_format(
+            DmaTableFormat::VtdSecondLevel,
+            device,
+            pages,
+            physical_pages,
+            physical_width,
+        )
+    }
+
+    pub fn with_format(
+        format: DmaTableFormat,
         device: PciFunction,
         pages: &'a mut [&'a mut IommuTablePage],
         physical_pages: &'a [u64],
@@ -1057,6 +1139,7 @@ impl<'a> DmaPageTables<'a> {
             page.entries.fill(0);
         }
         Ok(Self {
+            format,
             device,
             pages,
             physical_pages,
@@ -1109,8 +1192,7 @@ impl<'a> DmaPageTables<'a> {
         if device != self.device {
             return Err(IommuError::DeviceMismatch);
         }
-        let flags = (u64::from(permissions.device_read) * ENTRY_READ)
-            | (u64::from(permissions.device_write) * ENTRY_WRITE);
+        let flags = self.format.leaf_flags(permissions);
         if flags == 0 {
             return Err(IommuError::InvalidPermissions);
         }
@@ -1119,12 +1201,12 @@ impl<'a> DmaPageTables<'a> {
         Ok(physical | flags)
     }
 
-    fn next_table(&self, entry: u64) -> Result<Option<usize>, IommuError> {
+    fn next_table(&self, entry: u64, depth: usize) -> Result<Option<usize>, IommuError> {
         if entry == 0 {
             return Ok(None);
         }
         let address = entry & ADDRESS_MASK;
-        if entry != (address | SL_PERMISSIONS) {
+        if entry != self.format.directory(address, depth) {
             return Err(IommuError::CorruptTable);
         }
         self.page_index(address).map(Some)
@@ -1146,7 +1228,7 @@ impl<'a> DmaPageTables<'a> {
         let mut first_missing = 4;
         for level in 0..3 {
             let entry = self.pages[table_index].entries[indices[level]];
-            let Some(next) = self.next_table(entry)? else {
+            let Some(next) = self.next_table(entry, level)? else {
                 first_missing = level;
                 missing = 3 - level;
                 break;
@@ -1156,7 +1238,7 @@ impl<'a> DmaPageTables<'a> {
 
         if first_missing == 4 {
             let leaf = self.pages[table_index].entries[indices[3]];
-            if leaf & SL_PERMISSIONS != 0 {
+            if self.format.leaf_present(leaf) {
                 return Err(IommuError::EntryAlreadyPresent);
             }
             if leaf != 0 {
@@ -1174,7 +1256,8 @@ impl<'a> DmaPageTables<'a> {
             }
             let next = self.allocate_page();
             let next_address = self.physical_pages[next];
-            self.pages[table_index].entries[indices[level]] = next_address | SL_PERMISSIONS;
+            self.pages[table_index].entries[indices[level]] =
+                self.format.directory(next_address, level);
             fence(Ordering::Release);
             table_index = next;
         }
@@ -1197,9 +1280,9 @@ impl<'a> DmaPageTables<'a> {
         let expected = self.leaf_value(device, iova, physical, permissions)?;
         let indices = Self::indices(iova);
         let mut table = 0;
-        for index in &indices[..3] {
+        for (depth, index) in indices[..3].iter().enumerate() {
             table = self
-                .next_table(self.pages[table].entries[*index])?
+                .next_table(self.pages[table].entries[*index], depth)?
                 .ok_or(IommuError::MappingMismatch)?;
         }
         let leaf = &mut self.pages[table].entries[indices[3]];
@@ -1227,21 +1310,18 @@ impl<'a> DmaPageTables<'a> {
         }
         let indices = Self::indices(iova);
         let mut table_index = 0;
-        for index in &indices[..3] {
+        for (depth, index) in indices[..3].iter().enumerate() {
             let entry = self.pages[table_index].entries[*index];
-            let Some(next) = self.next_table(entry)? else {
+            let Some(next) = self.next_table(entry, depth)? else {
                 return Ok(None);
             };
             table_index = next;
         }
         let leaf = self.pages[table_index].entries[indices[3]];
-        if leaf & SL_PERMISSIONS == 0 {
+        if !self.format.leaf_present(leaf) {
             return Ok(None);
         }
-        let allowed = match access {
-            DmaAccess::DeviceRead => leaf & ENTRY_READ != 0,
-            DmaAccess::DeviceWrite => leaf & ENTRY_WRITE != 0,
-        };
+        let allowed = self.format.leaf_allows(leaf, access);
         Ok(allowed.then_some((leaf & ADDRESS_MASK) | (iova & (PAGE_SIZE - 1))))
     }
 }
@@ -1821,6 +1901,73 @@ mod tests {
         assert_eq!(
             tables.map_page(DEVICE, 0x1_2345_000, 0xa_0000, read_only),
             Err(IommuError::EntryAlreadyPresent),
+        );
+    }
+
+    #[test]
+    fn amd_vi_page_tables_use_mode_4_encoding_and_revoke_exactly() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4,
+            DEVICE,
+            &mut frames,
+            &physical,
+            48,
+        )
+        .unwrap();
+        let write_only = DmaPermissions {
+            device_read: false,
+            device_write: true,
+        };
+        // Indices 1, 1, 1 and 3 at levels 4 to 1.
+        let iova = 0x80_4020_3000;
+        tables
+            .map_page(DEVICE, iova, 0x8765_4000, write_only)
+            .unwrap();
+        // PR, NextLevel 3/2/1 and IR+IW on every directory; the leaf has
+        // NextLevel 0, PR and only IW.
+        assert_eq!(tables.pages[0].entries[1], 0x6000_0000_0001_1601);
+        assert_eq!(tables.pages[1].entries[1], 0x6000_0000_0001_2401);
+        assert_eq!(tables.pages[2].entries[1], 0x6000_0000_0001_3201);
+        assert_eq!(tables.pages[3].entries[3], 0x4000_0000_8765_4001);
+        assert_eq!(
+            tables.translate_for_test(DEVICE, iova + 0x123, DmaAccess::DeviceWrite),
+            Ok(Some(0x8765_4123)),
+        );
+        assert_eq!(
+            tables.translate_for_test(DEVICE, iova, DmaAccess::DeviceRead),
+            Ok(None),
+        );
+        assert_eq!(
+            tables.map_page(DEVICE, iova, 0x9000_0000, write_only),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+
+        let read_write = DmaPermissions {
+            device_read: true,
+            device_write: true,
+        };
+        assert_eq!(
+            tables.unmap_page(DEVICE, iova, 0x8765_4000, read_write),
+            Err(IommuError::MappingMismatch),
+        );
+        tables
+            .unmap_page(DEVICE, iova, 0x8765_4000, write_only)
+            .unwrap();
+        assert_eq!(tables.pages[3].entries[3], 0);
+        assert_eq!(tables.pages[2].entries[1], 0x6000_0000_0001_3201);
+        assert_eq!(
+            tables.translate_for_test(DEVICE, iova, DmaAccess::DeviceWrite),
+            Ok(None),
+        );
+
+        // A VT-d style directory is corrupt in an AMD-Vi hierarchy.
+        tables.pages[0].entries[2] = 0x11_000 | SL_PERMISSIONS;
+        assert_eq!(
+            tables.map_page(DEVICE, 2 << 39, 0x8765_4000, write_only),
+            Err(IommuError::CorruptTable),
         );
     }
 
