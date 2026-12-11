@@ -23,6 +23,7 @@ pub enum TableError {
     DuplicateProcessorId,
     TooManyProcessors,
     InvalidTpm2,
+    InvalidHpet,
 }
 
 pub struct Sdt<'a> {
@@ -137,6 +138,65 @@ pub fn parse_tpm2(table: &Sdt<'_>) -> Result<Tpm2Interface, TableError> {
         }
         _ => Err(TableError::InvalidTpm2),
     }
+}
+
+/// Fixed length of the ACPI HPET description table (IA-PC HPET 1.0a, 3.2.4).
+#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+pub const HPET_TABLE_LEN: usize = 56;
+
+#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+/// One event timer block as the firmware declares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HpetTable {
+    /// Physical base of the block's 1 KiB register window.
+    pub base: u64,
+    /// The block's general capabilities and ID register, low half, as the
+    /// firmware copied it: 0:7 revision, 8:12 comparators minus one,
+    /// 13 64-bit counter, 15 legacy replacement capable, 16:31 vendor.
+    pub block_id: u32,
+    pub sequence: u8,
+    pub minimum_tick: u16,
+}
+
+#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+impl HpetTable {
+    pub fn comparators(&self) -> u8 {
+        ((self.block_id >> 8) & 0x1f) as u8 + 1
+    }
+    pub fn vendor(&self) -> u16 {
+        (self.block_id >> 16) as u16
+    }
+}
+
+#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+/// Parse the HPET table. The register window must be in system memory
+/// space (an HPET is never in I/O space), non-zero, page aligned so it can
+/// be mapped alone, and inside the 52-bit physical address space; the block
+/// ID must name a vendor and a revision.
+pub fn parse_hpet(table: &Sdt<'_>) -> Result<HpetTable, TableError> {
+    if table.signature != *b"HPET" {
+        return Err(TableError::WrongSignature);
+    }
+    let bytes = table.bytes;
+    if bytes.len() < HPET_TABLE_LEN {
+        return Err(TableError::InvalidHpet);
+    }
+    let block_id = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+    let address_space = bytes[40];
+    let base = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+    // x86-64 physical addresses are at most 52 bits wide.
+    if address_space != 0 || base == 0 || base % 4096 != 0 || base >= 1 << 52 {
+        return Err(TableError::InvalidHpet);
+    }
+    if block_id & 0xff == 0 || block_id >> 16 == 0 || block_id >> 16 == 0xffff {
+        return Err(TableError::InvalidHpet);
+    }
+    Ok(HpetTable {
+        base,
+        block_id,
+        sequence: bytes[52],
+        minimum_tick: u16::from_le_bytes(bytes[53..55].try_into().unwrap()),
+    })
 }
 
 pub struct RootTable<'a> {
@@ -774,6 +834,47 @@ mod tests {
         bytes[48..52].copy_from_slice(&method.to_le_bytes());
         checksum(&mut bytes[..length]);
         bytes
+    }
+
+    fn hpet(length: usize, space: u8, base: u64, block_id: u32) -> [u8; 128] {
+        let mut bytes = sdt(b"HPET", length);
+        bytes[36..40].copy_from_slice(&block_id.to_le_bytes());
+        bytes[40] = space;
+        bytes[44..52].copy_from_slice(&base.to_le_bytes());
+        bytes[52] = 0;
+        bytes[53..55].copy_from_slice(&0x80_u16.to_le_bytes());
+        checksum(&mut bytes[..length]);
+        bytes
+    }
+
+    #[test]
+    fn hpet_table_gives_the_block_base_and_comparators() {
+        // QEMU q35: vendor 0x8086, three comparators, 64-bit counter,
+        // legacy replacement capable, revision 1.
+        let bytes = hpet(56, 0, 0xfed0_0000, 0x8086_a201);
+        let table = parse_hpet(&parse_sdt(&bytes).unwrap()).unwrap();
+        assert_eq!(table.base, 0xfed0_0000);
+        assert_eq!(table.comparators(), 3);
+        assert_eq!(table.vendor(), 0x8086);
+        assert_eq!(table.minimum_tick, 0x80);
+    }
+
+    #[test]
+    fn hpet_table_rejects_io_space_unaligned_zero_and_short_declarations() {
+        for bytes in [
+            hpet(56, 1, 0xfed0_0000, 0x8086_a201),
+            hpet(56, 0, 0, 0x8086_a201),
+            hpet(56, 0, 0xfed0_0400, 0x8086_a201),
+            hpet(56, 0, u64::MAX & !0xfff, 0x8086_a201),
+            hpet(56, 0, 0xfed0_0000, 0x8086_a200),
+            hpet(56, 0, 0xfed0_0000, 0x0000_a201),
+            hpet(56, 0, 0xfed0_0000, 0xffff_a201),
+            hpet(52, 0, 0xfed0_0000, 0x8086_a201),
+        ] {
+            assert_eq!(parse_hpet(&parse_sdt(&bytes).unwrap()), Err(TableError::InvalidHpet));
+        }
+        let wrong = sdt(b"APIC", 56);
+        assert_eq!(parse_hpet(&parse_sdt(&wrong).unwrap()), Err(TableError::WrongSignature));
     }
 
     #[test]

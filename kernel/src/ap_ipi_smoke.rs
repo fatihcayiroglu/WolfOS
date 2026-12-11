@@ -163,7 +163,7 @@ pub(crate) fn ap_slot(id: u32) -> Option<usize> {
 /// Read-only BSP observation after an AP publishes its offline state.
 #[cfg(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
 pub(crate) fn is_offline(index: usize) -> bool {
     index < MAX_BOOT_CPUS && OFFLINE[index].load(Ordering::Acquire)
 }
@@ -171,7 +171,7 @@ pub(crate) fn is_offline(index: usize) -> bool {
 /// the standalone AP-local periodic timer test.
 #[cfg(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
 pub(crate) fn ipi_count() -> u64 {
     (0..COUNT.load(Ordering::Acquire))
         .map(|i| SEEN[i].load(Ordering::Acquire))
@@ -179,7 +179,7 @@ pub(crate) fn ipi_count() -> u64 {
 }
 #[cfg(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
 pub(crate) fn spurious_count() -> u64 {
     SPURIOUS_COUNT.load(Ordering::Acquire)
 }
@@ -330,6 +330,19 @@ pub fn secondary_wait(index: usize, expected_id: u32) -> bool {
         OFFLINE[index].store(true, Ordering::Release);
         return result;
     }
+    #[cfg(feature = "hpet-ap-timer-smoke")]
+    {
+        // This AP takes the HPET comparator messages the BSP aims at it,
+        // EOIs each on its own LAPIC, then parks with IF=0.
+        let result = crate::hpet_ap_timer_smoke::secondary_run(index);
+        x86_64::instructions::interrupts::disable();
+        unsafe {
+            write(TIMER_LVT, old_timer | TIMER_MASK);
+            write(lapic_irq_layout::SPURIOUS_VECTOR_OFFSET, old_svr);
+        }
+        OFFLINE[index].store(true, Ordering::Release);
+        return result;
+    }
     #[cfg(feature = "ap-steal-smoke")]
     {
         // This AP owns or steals from the work-stealing deque with IF=0,
@@ -437,15 +450,15 @@ pub fn secondary_wait(index: usize, expected_id: u32) -> bool {
     }
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke")))]
     x86_64::instructions::interrupts::enable();
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke")))]
     READY[index].store(true, Ordering::Release);
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke")))]
     {
         // Spin rather than HLT to avoid a lost STOP wake-up race.
         while !STOP.load(Ordering::Acquire) { core::hint::spin_loop(); }
