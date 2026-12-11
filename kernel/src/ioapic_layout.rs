@@ -463,6 +463,131 @@ impl TopologyVerdict {
     }
 }
 
+/// Delivery-status (send pending) and remote-IRR bits of a redirection low dword.
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+pub const IOAPIC_REDIRECTION_PENDING: u32 = 1 << 12;
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+pub const IOAPIC_REDIRECTION_REMOTE_IRR: u32 = 1 << 14;
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+const REDIRECTION_ACTIVE_LOW: u32 = 1 << 13;
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+const REDIRECTION_LEVEL: u32 = 1 << 15;
+
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    TopologyNotReady,
+    NotIsaIrq,
+    AliasedIrq,
+    NoPin,
+    InvalidVector,
+    InvalidDestination,
+}
+
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+impl RouteError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::TopologyNotReady => "topology_not_ready",
+            Self::NotIsaIrq => "not_isa_irq",
+            Self::AliasedIrq => "aliased_irq",
+            Self::NoPin => "no_pin",
+            Self::InvalidVector => "invalid_vector",
+            Self::InvalidDestination => "invalid_destination",
+        }
+    }
+}
+
+/// Where one ISA IRQ lands: which verified unit, which pin, and the
+/// electrical mode. ISA "conforms to bus" means active-high, edge-triggered.
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsaRoute {
+    pub irq: u8,
+    pub unit: usize,
+    pub pin: u8,
+    pub gsi: u32,
+    pub active_low: bool,
+    pub level: bool,
+}
+
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+impl IsaRoute {
+    /// IOREGSEL indices of the pin's redirection entry (low, high).
+    pub fn registers(&self) -> (u32, u32) {
+        let low = IOAPIC_REG_REDIRECTION_BASE + 2 * u32::from(self.pin);
+        (low, low + 1)
+    }
+
+    /// Encode a fixed, physical-destination redirection entry. Vectors below
+    /// 0x20 are exceptions and 0xff is reserved for the spurious vector. An
+    /// xAPIC physical destination is 8 bits, and 0xff there means broadcast,
+    /// so only 0..=0xfe names one CPU.
+    pub fn redirection(
+        &self,
+        vector: u8,
+        destination_apic_id: u32,
+        masked: bool,
+    ) -> Result<(u32, u32), RouteError> {
+        if !(0x20..=0xfe).contains(&vector) {
+            return Err(RouteError::InvalidVector);
+        }
+        if destination_apic_id > 0xfe {
+            return Err(RouteError::InvalidDestination);
+        }
+        let mut low = u32::from(vector);
+        if self.active_low {
+            low |= REDIRECTION_ACTIVE_LOW;
+        }
+        if self.level {
+            low |= REDIRECTION_LEVEL;
+        }
+        if masked {
+            low |= IOAPIC_REDIRECTION_MASKED;
+        }
+        Ok((low, destination_apic_id << 24))
+    }
+}
+
+/// Resolve an ISA IRQ through a ready topology to one I/O APIC pin.
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+pub fn isa_route(
+    topology: &InterruptTopology,
+    units: &[Option<VerifiedIoApic>],
+    irq: u8,
+) -> Result<IsaRoute, RouteError> {
+    if !TopologyVerdict::evaluate(topology, units).ready() {
+        return Err(RouteError::TopologyNotReady);
+    }
+    if irq >= ISA_IRQS {
+        return Err(RouteError::NotIsaIrq);
+    }
+    let gsi = topology.isa_gsi(irq).ok_or(RouteError::AliasedIrq)?;
+    let (unit, verified) = units
+        .iter()
+        .take(topology.io_apic_count())
+        .enumerate()
+        .find_map(|(index, unit)| {
+            unit.filter(|unit| unit.covers(gsi))
+                .map(|unit| (index, unit))
+        })
+        .ok_or(RouteError::NoPin)?;
+    let (polarity, trigger) = topology
+        .overrides()
+        .find(|entry| entry.source == irq)
+        .map_or((Polarity::Bus, Trigger::Bus), |entry| {
+            (entry.polarity, entry.trigger)
+        });
+    Ok(IsaRoute {
+        irq,
+        unit,
+        pin: (gsi - verified.declaration.gsi_base) as u8,
+        gsi,
+        active_low: polarity == Polarity::Low,
+        level: trigger == Trigger::Level,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -828,5 +953,67 @@ mod tests {
         let invalid = TopologyVerdict::invalid(TopologyError::DuplicateIoApicId);
         assert_eq!(invalid.reason, "duplicate_ioapic_id");
         assert!(!invalid.ready());
+    }
+    #[test]
+    fn routes_qemu_isa_irqs_to_their_pins() {
+        let topology = InterruptTopology::from_madt_entries(&qemu_entries()).unwrap();
+        let units = [Some(qemu_unit(&topology))];
+        let timer = isa_route(&topology, &units, 0).unwrap();
+        assert_eq!(
+            timer,
+            IsaRoute {
+                irq: 0,
+                unit: 0,
+                pin: 2,
+                gsi: 2,
+                active_low: false,
+                level: false,
+            }
+        );
+        assert_eq!(timer.registers(), (0x14, 0x15));
+        assert_eq!(timer.redirection(0x41, 0, true), Ok((0x0001_0041, 0)));
+        assert_eq!(timer.redirection(0x41, 3, false), Ok((0x41, 0x0300_0000)));
+        let keyboard = isa_route(&topology, &units, 1).unwrap();
+        assert_eq!((keyboard.pin, keyboard.level), (1, false));
+        let sci = isa_route(&topology, &units, 9).unwrap();
+        assert_eq!((sci.pin, sci.active_low, sci.level), (9, false, true));
+        assert_eq!(sci.redirection(0x50, 0, true), Ok((0x0001_8050, 0)));
+        assert_eq!(isa_route(&topology, &units, 2), Err(RouteError::AliasedIrq));
+        assert_eq!(isa_route(&topology, &units, 16), Err(RouteError::NotIsaIrq));
+    }
+
+    #[test]
+    fn routing_requires_a_ready_topology_and_valid_entry_fields() {
+        let topology = InterruptTopology::from_madt_entries(&qemu_entries()).unwrap();
+        assert_eq!(
+            isa_route(&topology, &[None], 0),
+            Err(RouteError::TopologyNotReady)
+        );
+        let mut low = qemu_entries();
+        // Make IRQ 9 active-low level, as many PC firmwares declare the SCI.
+        let override_offset = 8 + 12 + 2 * 10;
+        low[override_offset + 8] = 0x0f;
+        let low = InterruptTopology::from_madt_entries(&low).unwrap();
+        let units = [Some(qemu_unit(&low))];
+        let sci = isa_route(&low, &units, 9).unwrap();
+        assert_eq!((sci.active_low, sci.level), (true, true));
+        assert_eq!(sci.redirection(0x50, 1, false), Ok((0xa050, 0x0100_0000)));
+        let route = isa_route(&low, &units, 0).unwrap();
+        for vector in [0x00, 0x1f, 0xff] {
+            assert_eq!(
+                route.redirection(vector, 0, true),
+                Err(RouteError::InvalidVector)
+            );
+        }
+        for destination in [0xff, 0x100] {
+            assert_eq!(
+                route.redirection(0x41, destination, true),
+                Err(RouteError::InvalidDestination)
+            );
+        }
+        assert_eq!(
+            route.redirection(0x41, 0xfe, true),
+            Ok((0x0001_0041, 0xfe00_0000))
+        );
     }
 }

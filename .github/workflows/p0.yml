@@ -274,6 +274,8 @@ jobs:
         run: make timer-smoke
       - name: xAPIC periodic timer hardware IRQ smoke (single BSP only)
         run: make apic-timer-smoke
+      - name: PIT IRQ0 through the verified I/O APIC route to the BSP, PIC masked (1 and 4 vCPUs)
+        run: make ioapic-irq-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
         run: make apic-calibration-smoke
       - name: BSP genuine two-stack involuntary xAPIC timer preemption proof (1 and 4 vCPUs)

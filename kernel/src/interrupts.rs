@@ -364,6 +364,13 @@ pub fn initialize() {
                feature = "apic-preempt-smoke"))]
     idt[crate::apic_timer_smoke::SPURIOUS_VECTOR]
         .set_handler_fn(crate::apic_timer_smoke::spurious);
+    // Only the isolated I/O APIC routing proof owns this vector pair.
+    #[cfg(feature = "ioapic-irq-smoke")]
+    {
+        idt[crate::ioapic_irq_smoke::VECTOR].set_handler_fn(crate::ioapic_irq_smoke::irq);
+        idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::ioapic_irq_smoke::spurious);
+    }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {
         idt.double_fault.set_handler_fn(double_fault)

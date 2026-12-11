@@ -2,13 +2,16 @@
 //!
 //! Every I/O APIC the MADT declares is reached through a transient
 //! supervisor-only, non-executable, uncached mapping of its register page.
-//! The only store is to IOREGSEL, which selects the register IOWIN exposes;
-//! no redirection entry, ID or arbitration register is written, so no
-//! interrupt is routed, unmasked or retargeted. The mapping is removed before
+//! Discovery's only store is to IOREGSEL, which selects the register IOWIN
+//! exposes; it writes no redirection entry, ID or arbitration register, so no
+//! interrupt is routed, unmasked or retargeted. (`Window::write` exists for the
+//! separate QEMU-only routing proof in `ioapic_irq_smoke`.) The mapping is removed before
 //! the next unit is touched. A unit that cannot be confirmed leaves the
 //! topology "not ready"; interrupts keep their legacy PIC routing.
 
+use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 use limine::memmap::Entry;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
@@ -34,18 +37,74 @@ enum UnitOutcome {
     Rejected(&'static str),
 }
 
-struct Window {
+/// The topology from the one boot-time discovery, kept only when ready.
+struct VerifiedTopology {
+    published: AtomicBool,
+    value: UnsafeCell<Option<(InterruptTopology, [Option<VerifiedIoApic>; MAX_IO_APICS])>>,
+}
+
+// SAFETY: written once by the BSP during single-threaded ACPI discovery
+// before `published` is set with Release; read only after an Acquire load
+// observes it, and never written again.
+unsafe impl Sync for VerifiedTopology {}
+
+static VERIFIED: VerifiedTopology = VerifiedTopology {
+    published: AtomicBool::new(false),
+    value: UnsafeCell::new(None),
+};
+
+fn publish(topology: InterruptTopology, units: [Option<VerifiedIoApic>; MAX_IO_APICS]) {
+    if VERIFIED.published.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: see `VerifiedTopology`; no reader exists before publication.
+    unsafe { *VERIFIED.value.get() = Some((topology, units)) };
+    VERIFIED.published.store(true, Ordering::Release);
+}
+
+/// The verified, ready I/O APIC topology, if boot discovery produced one.
+#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+pub fn verified_topology() -> Option<(InterruptTopology, [Option<VerifiedIoApic>; MAX_IO_APICS])> {
+    if !VERIFIED.published.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: published with Release after the only write.
+    unsafe { *VERIFIED.value.get() }
+}
+
+/// Register access through one mapped I/O APIC aperture.
+pub(crate) struct Window {
     base: *mut u8,
 }
 
 impl Window {
+    /// # Safety
+    /// `base` must be the virtual address of an I/O APIC aperture mapped
+    /// uncached, with IOREGSEL and IOWIN inside the mapping, owned by the
+    /// caller for the lifetime of the window.
+    pub(crate) unsafe fn new(base: u64) -> Self {
+        Self {
+            base: base as *mut u8,
+        }
+    }
+
     /// Select `register` through IOREGSEL and read it back through IOWIN.
-    fn read(&mut self, register: u32) -> u32 {
-        // SAFETY: `base` is the start of the I/O APIC aperture, mapped UC
-        // inside one page; both offsets are dword aligned and in bounds.
+    pub(crate) fn read(&mut self, register: u32) -> u32 {
+        // SAFETY: `new` requires a mapped UC aperture; both offsets are
+        // dword aligned and inside it.
         unsafe {
             write_volatile(self.base.add(IOAPIC_REGSEL).cast::<u32>(), register);
             read_volatile(self.base.add(IOAPIC_WINDOW).cast::<u32>())
+        }
+    }
+
+    /// Select `register` through IOREGSEL and write it through IOWIN.
+    #[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+    pub(crate) fn write(&mut self, register: u32, value: u32) {
+        // SAFETY: as for `read`.
+        unsafe {
+            write_volatile(self.base.add(IOAPIC_REGSEL).cast::<u32>(), register);
+            write_volatile(self.base.add(IOAPIC_WINDOW).cast::<u32>(), value);
         }
     }
 }
@@ -71,6 +130,83 @@ fn read_registers(window: &mut Window) -> (u32, u32, u16) {
     (id, version, masked)
 }
 
+/// Map one device register page at `slot`: supervisor-only, NX and
+/// uncached (PCD|PWT -> PAT entry 3, which callers verify is strong UC),
+/// writable only because register selection needs a store. Rejects pages
+/// that overlap RAM-like regions, that already have an HHDM alias, or a slot
+/// that is already in use. Interrupts must be disabled.
+pub(crate) fn map_device_page(
+    mapper: &mut OffsetPageTable<'_>,
+    hhdm: u64,
+    entries: &[&Entry],
+    slot: u64,
+    page_base: u64,
+) -> Result<(), &'static str> {
+    if !page_base.is_multiple_of(PAGE_BYTES) {
+        return Err("unaligned_page");
+    }
+    if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
+        return Err("aperture_overlaps_ram");
+    }
+    let Some(alias) = hhdm
+        .checked_add(page_base)
+        .and_then(|alias| VirtAddr::try_new(alias).ok())
+    else {
+        return Err("hhdm_alias_out_of_range");
+    };
+    if mapper.translate_addr(alias).is_some() {
+        return Err("cacheable_alias");
+    }
+    let slot = VirtAddr::new(slot);
+    if mapper.translate_addr(slot).is_some() {
+        return Err("probe_slot_occupied");
+    }
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::NO_EXECUTE;
+    let page = Page::<Size4KiB>::containing_address(slot);
+    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(page_base));
+    // SAFETY: the slot is vacant, the frame is device MMIO outside every
+    // RAM/firmware/framebuffer region, and it has no HHDM alias. The caller
+    // runs on the BSP with interrupts disabled.
+    match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
+        Ok(flush) => flush.flush(),
+        Err(_) => return Err("mapping_failed"),
+    }
+    if mapper
+        .translate_addr(slot)
+        .map(|physical| physical.as_u64())
+        != Some(page_base)
+    {
+        // The mapping exists but points elsewhere; remove it before failing.
+        if let Ok((_, flush)) = mapper.unmap(page) {
+            flush.flush();
+        }
+        return Err("mapping_mismatch");
+    }
+    Ok(())
+}
+
+/// Remove a page mapped by `map_device_page` and confirm the slot is empty.
+/// False means the page tables could not be restored.
+pub(crate) fn unmap_device_page(
+    mapper: &mut OffsetPageTable<'_>,
+    slot: u64,
+    page_base: u64,
+) -> bool {
+    let slot = VirtAddr::new(slot);
+    let restored = match mapper.unmap(Page::<Size4KiB>::containing_address(slot)) {
+        Ok((frame, flush)) => {
+            flush.flush();
+            frame.start_address().as_u64() == page_base
+        }
+        Err(_) => false,
+    };
+    restored && mapper.translate_addr(slot).is_none()
+}
+
 /// Map, read and unmap one unit. Returns `None` only if the page tables
 /// could not be restored, which must stop the boot.
 fn probe_unit(
@@ -81,75 +217,26 @@ fn probe_unit(
 ) -> Option<UnitOutcome> {
     let address = u64::from(unit.address);
     let page_base = address & !(PAGE_BYTES - 1);
-    let offset = address - page_base;
-    if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
-        return Some(UnitOutcome::Rejected("aperture_overlaps_ram"));
+    if let Err(reason) = map_device_page(mapper, hhdm, entries, PROBE_VIRTUAL_ADDRESS, page_base) {
+        // Only a wrong mapping this call made and could not remove is fatal;
+        // a slot someone else already uses just rejects the unit.
+        let stranded = reason == "mapping_mismatch"
+            && mapper
+                .translate_addr(VirtAddr::new(PROBE_VIRTUAL_ADDRESS))
+                .is_some();
+        return (!stranded).then_some(UnitOutcome::Rejected(reason));
     }
-    let Some(alias) = hhdm
-        .checked_add(page_base)
-        .and_then(|alias| VirtAddr::try_new(alias).ok())
-    else {
-        return Some(UnitOutcome::Rejected("hhdm_alias_out_of_range"));
-    };
-    if mapper.translate_addr(alias).is_some() {
-        return Some(UnitOutcome::Rejected("cacheable_alias"));
-    }
-    let slot = VirtAddr::new(PROBE_VIRTUAL_ADDRESS);
-    if mapper.translate_addr(slot).is_some() {
-        return Some(UnitOutcome::Rejected("probe_slot_occupied"));
-    }
-
-    // Writable only so IOREGSEL can select a register; supervisor-only,
-    // NX and uncached (PCD|PWT -> PAT entry 3, verified strong UC).
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_CACHE
-        | PageTableFlags::WRITE_THROUGH
-        | PageTableFlags::NO_EXECUTE;
-    let page = Page::<Size4KiB>::containing_address(slot);
-    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(page_base));
-    // SAFETY: the slot is vacant, the frame is firmware-declared I/O APIC
-    // MMIO outside every RAM/firmware/framebuffer region, and it has no HHDM
-    // alias. Boot is BSP-only with interrupts disabled.
-    let mapped = match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
-        Ok(flush) => {
-            flush.flush();
-            true
-        }
-        Err(_) => false,
-    };
-    let translated = mapped
-        && mapper
-            .translate_addr(slot)
-            .map(|physical| physical.as_u64())
-            == Some(page_base);
-    let registers = translated.then(|| {
-        let mut window = Window {
-            base: (PROBE_VIRTUAL_ADDRESS + offset) as *mut u8,
-        };
-        read_registers(&mut window)
-    });
-
-    let mut restored = true;
-    if mapped {
-        match mapper.unmap(page) {
-            Ok((unmapped, flush)) => {
-                flush.flush();
-                restored = unmapped.start_address().as_u64() == page_base;
-            }
-            Err(_) => restored = false,
-        }
-    }
-    if !restored || mapper.translate_addr(slot).is_some() {
+    // SAFETY: the aperture was just mapped UC at the probe slot; IOREGSEL
+    // and IOWIN lie inside the page (checked by the topology parser).
+    let mut window = unsafe { Window::new(PROBE_VIRTUAL_ADDRESS + (address - page_base)) };
+    let (id, version, masked) = read_registers(&mut window);
+    if !unmap_device_page(mapper, PROBE_VIRTUAL_ADDRESS, page_base) {
         return None;
     }
-    Some(match registers {
-        Some((id, version, masked)) => UnitOutcome::Read {
-            id,
-            version,
-            masked,
-        },
-        None => UnitOutcome::Rejected("mapping_failed"),
+    Some(UnitOutcome::Read {
+        id,
+        version,
+        masked,
     })
 }
 
@@ -270,6 +357,10 @@ pub fn discover(
             }
         }
     }
-    report(&TopologyVerdict::evaluate(&topology, &units));
+    let verdict = TopologyVerdict::evaluate(&topology, &units);
+    report(&verdict);
+    if verdict.ready() {
+        publish(topology, units);
+    }
     true
 }
