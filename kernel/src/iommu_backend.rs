@@ -21,6 +21,12 @@ const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
 const AMDVI_COMMAND_BUFFER_LENGTH_SHIFT: u32 = 56;
 const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
 const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
+const AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES: u64 = 0x3 << 60;
+const AMDVI_INVALIDATE_SIZE: u64 = 1;
+const AMDVI_INVALIDATE_PDE: u64 = 1 << 1;
+const AMDVI_EVENT_BYTES: usize = 16;
+const AMDVI_EVENTS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_EVENT_BYTES;
+const AMDVI_EVENT_LOG_LENGTH_SHIFT: u32 = 56;
 const AMDVI_DTE_VALID: u64 = 1;
 const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
 const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
@@ -48,6 +54,12 @@ pub const AMDVI_REG_COMMAND_BUFFER_TAIL: u64 = 0x2008;
 pub const AMDVI_REG_EVENT_LOG_HEAD: u64 = 0x2010;
 pub const AMDVI_REG_EVENT_LOG_TAIL: u64 = 0x2018;
 pub const AMDVI_REG_STATUS: u64 = 0x2020;
+/// Control register EventLogEn (AMD IOMMU specification 48882, 3.4.6).
+pub const AMDVI_CONTROL_EVENT_LOG_ENABLE: u64 = 1 << 2;
+/// Status register EventOverflow; any lost event invalidates a proof.
+pub const AMDVI_STATUS_EVENT_OVERFLOW: u64 = 1;
+/// Status register EventLogRun.
+pub const AMDVI_STATUS_EVENT_LOG_RUNNING: u64 = 1 << 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IommuError {
@@ -635,6 +647,49 @@ impl<'a> AmdViCommandBuffer<'a> {
         )
     }
 
+    /// Invalidate one 4-KiB IOVA page, including cached page-directory
+    /// entries, for `domain_id`. Revocation must follow this with a
+    /// completion wait before the backing frame is reused.
+    pub fn invalidate_iommu_page(
+        &mut self,
+        domain_id: u16,
+        iova: u64,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        if domain_id == 0 {
+            return Err(IommuError::InvalidDomain);
+        }
+        if iova & (PAGE_SIZE - 1) != 0 || iova >> 52 != 0 {
+            return Err(IommuError::InvalidPage);
+        }
+        self.push(
+            [
+                AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES | (u64::from(domain_id) << 32),
+                iova | AMDVI_INVALIDATE_PDE,
+            ],
+            hardware_head,
+        )
+    }
+
+    /// Invalidate every cached translation and page-directory entry of
+    /// `domain_id` (S=1 with the all-ones address encoding).
+    pub fn invalidate_iommu_domain(
+        &mut self,
+        domain_id: u16,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        if domain_id == 0 {
+            return Err(IommuError::InvalidDomain);
+        }
+        self.push(
+            [
+                AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES | (u64::from(domain_id) << 32),
+                0x7fff_ffff_ffff_f000 | AMDVI_INVALIDATE_PDE | AMDVI_INVALIDATE_SIZE,
+            ],
+            hardware_head,
+        )
+    }
+
     pub fn completion_wait(
         &mut self,
         completion_address: u64,
@@ -677,6 +732,121 @@ impl<'a> AmdViCommandBuffer<'a> {
             return Err(IommuError::InvalidPage);
         }
         Ok(())
+    }
+}
+
+/// One page of 16-byte AMD-Vi event-log records written by the IOMMU.
+#[repr(C, align(4096))]
+pub struct AmdViEventPage {
+    entries: [[u8; AMDVI_EVENT_BYTES]; AMDVI_EVENTS_PER_PAGE],
+}
+
+impl AmdViEventPage {
+    pub const fn zeroed() -> Self {
+        Self {
+            entries: [[0; AMDVI_EVENT_BYTES]; AMDVI_EVENTS_PER_PAGE],
+        }
+    }
+}
+
+/// Bounded consumer for a 4-KiB AMD-Vi event log (256 records). Construct
+/// only for memory owned by this log while it is not active. The caller
+/// reads the real hardware tail, drains records, then writes `head()` back to
+/// the head register. Records are read volatile because the IOMMU writes
+/// them by DMA. An overflow in the status register means records were lost
+/// and no proof may rely on what remains.
+pub struct AmdViEventLog<'a> {
+    page: &'a mut AmdViEventPage,
+    physical_address: u64,
+    segment: u16,
+    head: u16,
+}
+
+impl<'a> AmdViEventLog<'a> {
+    pub fn new(
+        page: &'a mut AmdViEventPage,
+        physical_address: u64,
+        segment: u16,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        validate_table_page(physical_address, physical_width)?;
+        for entry in page.entries.iter_mut() {
+            *entry = [0; AMDVI_EVENT_BYTES];
+        }
+        fence(Ordering::Release);
+        Ok(Self {
+            page,
+            physical_address,
+            segment,
+            head: 0,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_address
+    }
+
+    /// Value for the event-log base register with a 4-KiB log.
+    pub fn register_value(&self) -> u64 {
+        // Bits 59:56 hold log2(number of 16-byte records).
+        self.physical_address
+            | (u64::from(AMDVI_EVENTS_PER_PAGE.trailing_zeros()) << AMDVI_EVENT_LOG_LENGTH_SHIFT)
+    }
+
+    /// Software head offset to write back after draining.
+    pub const fn head(&self) -> u16 {
+        self.head
+    }
+
+    /// Number of unread records between the software head and `tail`.
+    pub fn pending(&self, hardware_tail: u64) -> Result<usize, IommuError> {
+        let tail = Self::validate_tail(hardware_tail)?;
+        let distance =
+            (usize::from(tail) + MMIO_PAGE_SIZE - usize::from(self.head)) % MMIO_PAGE_SIZE;
+        Ok(distance / AMDVI_EVENT_BYTES)
+    }
+
+    /// Consume the oldest unread record, or `None` when the head has reached
+    /// the hardware tail. At most 255 records can be pending in a 4-KiB log.
+    pub fn next_record(
+        &mut self,
+        hardware_tail: u64,
+    ) -> Result<Option<[u8; AMDVI_EVENT_BYTES]>, IommuError> {
+        let tail = Self::validate_tail(hardware_tail)?;
+        if tail == self.head {
+            return Ok(None);
+        }
+        fence(Ordering::Acquire);
+        let index = usize::from(self.head) / AMDVI_EVENT_BYTES;
+        // SAFETY: `index` is below the entry count and the page is owned by
+        // this log; volatile because the IOMMU writes the record by DMA.
+        let record = unsafe { core::ptr::read_volatile(&self.page.entries[index]) };
+        self.head = ((usize::from(self.head) + AMDVI_EVENT_BYTES) % MMIO_PAGE_SIZE) as u16;
+        Ok(Some(record))
+    }
+
+    /// Consume the oldest unread record and decode it as an ordinary I/O
+    /// page fault in this log's segment. Any other event type is an error.
+    pub fn next_dma_fault(
+        &mut self,
+        hardware_tail: u64,
+    ) -> Result<Option<AmdViDmaFault>, IommuError> {
+        match self.next_record(hardware_tail)? {
+            Some(record) => AmdViDmaFault::from_event(self.segment, &record).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn validate_tail(hardware_tail: u64) -> Result<u16, IommuError> {
+        if hardware_tail >= MMIO_PAGE_SIZE as u64 || hardware_tail % AMDVI_EVENT_BYTES as u64 != 0 {
+            return Err(IommuError::InvalidEventRecord);
+        }
+        Ok(hardware_tail as u16)
+    }
+
+    #[cfg(test)]
+    fn write_record_for_test(&mut self, offset: usize, record: [u8; AMDVI_EVENT_BYTES]) {
+        self.page.entries[offset / AMDVI_EVENT_BYTES] = record;
     }
 }
 
@@ -1395,6 +1565,110 @@ mod tests {
             AmdViCommandBuffer::new(&mut AmdViCommandPage::zeroed(), 0x70_000, 2, 48, 8).err(),
             Some(IommuError::InvalidPage),
         );
+    }
+
+    #[test]
+    fn amd_vi_page_invalidation_encodes_domain_address_and_pde() {
+        let mut page = AmdViCommandPage::zeroed();
+        let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 0).unwrap();
+        assert_eq!(commands.invalidate_iommu_page(7, 0x1000, 0), Ok(16));
+        assert_eq!(
+            commands.page.entries[0].words,
+            [(0x3 << 60) | (7 << 32), 0x1000 | 2],
+        );
+        assert_eq!(commands.invalidate_iommu_domain(7, 0), Ok(32));
+        assert_eq!(
+            commands.page.entries[1].words,
+            [(0x3 << 60) | (7 << 32), 0x7fff_ffff_ffff_f003],
+        );
+        assert_eq!(
+            commands.invalidate_iommu_page(0, 0x1000, 0),
+            Err(IommuError::InvalidDomain),
+        );
+        assert_eq!(
+            commands.invalidate_iommu_domain(0, 0),
+            Err(IommuError::InvalidDomain),
+        );
+        for iova in [0x1008, 1 << 52] {
+            assert_eq!(
+                commands.invalidate_iommu_page(7, iova, 0),
+                Err(IommuError::InvalidPage),
+            );
+        }
+        assert_eq!(commands.tail(), 32);
+    }
+
+    fn io_page_fault_record(address: u64, flags: u32) -> [u8; 16] {
+        let mut event = [0; 16];
+        event[..4].copy_from_slice(&0x4019_u32.to_le_bytes());
+        event[4..8].copy_from_slice(&flags.to_le_bytes());
+        event[8..].copy_from_slice(&address.to_le_bytes());
+        event
+    }
+
+    #[test]
+    fn amd_vi_event_log_drains_faults_in_order_and_wraps() {
+        let mut page = AmdViEventPage::zeroed();
+        page.entries[3] = [0xff; 16];
+        let mut log = AmdViEventLog::new(&mut page, 0x90_000, 2, 48).unwrap();
+        assert_eq!(
+            log.page.entries[3], [0; 16],
+            "construction clears stale records"
+        );
+        assert_eq!(log.physical_address(), 0x90_000);
+        assert_eq!(log.register_value(), 0x0800_0000_0009_0000);
+        let length = 1_usize << ((log.register_value() >> 56) & 0x0f);
+        assert_eq!(length * 16, 4096);
+
+        assert_eq!(log.pending(0), Ok(0));
+        assert_eq!(log.next_dma_fault(0), Ok(None));
+
+        log.write_record_for_test(0, io_page_fault_record(0x1000, 0x2060_0001));
+        log.write_record_for_test(16, io_page_fault_record(0x2000, 0x2070_0001));
+        assert_eq!(log.pending(32), Ok(2));
+        let first = log.next_dma_fault(32).unwrap().unwrap();
+        assert_eq!(
+            (first.requester, first.domain_id, first.address),
+            (DEVICE, 1, 0x1000)
+        );
+        assert!(!first.page_present);
+        let second = log.next_dma_fault(32).unwrap().unwrap();
+        assert_eq!(second.address, 0x2000);
+        assert_eq!(second.access, Some(DmaAccess::DeviceWrite));
+        assert_eq!(log.next_dma_fault(32), Ok(None));
+        assert_eq!(log.head(), 32);
+
+        // Drain up to the last slot, then wrap to offset zero.
+        log.head = 4080;
+        log.write_record_for_test(4080, io_page_fault_record(0x3000, 0x2060_0001));
+        log.write_record_for_test(0, io_page_fault_record(0x4000, 0x2060_0001));
+        assert_eq!(log.pending(16), Ok(2));
+        assert_eq!(log.next_dma_fault(16).unwrap().unwrap().address, 0x3000);
+        assert_eq!(log.head(), 0);
+        assert_eq!(log.next_dma_fault(16).unwrap().unwrap().address, 0x4000);
+        assert_eq!(log.head(), 16);
+        assert_eq!(log.pending(16), Ok(0));
+    }
+
+    #[test]
+    fn amd_vi_event_log_rejects_bad_tails_and_foreign_events() {
+        let mut page = AmdViEventPage::zeroed();
+        let mut log = AmdViEventLog::new(&mut page, 0x90_000, 2, 48).unwrap();
+        for tail in [8_u64, 4096, 1 << 18] {
+            assert_eq!(log.pending(tail), Err(IommuError::InvalidEventRecord));
+            assert_eq!(log.next_record(tail), Err(IommuError::InvalidEventRecord));
+        }
+        assert_eq!(log.head(), 0, "a rejected tail consumes nothing");
+
+        // An event other than IO_PAGE_FAULT is consumed but never decoded
+        // as a DMA fault.
+        log.write_record_for_test(0, io_page_fault_record(0x1000, 0x3010_0001));
+        assert_eq!(log.next_dma_fault(16), Err(IommuError::InvalidEventRecord));
+        assert_eq!(log.head(), 16);
+
+        for (address, width) in [(0, 48), (0x90_008, 48), (0x90_000, 31)] {
+            assert!(AmdViEventLog::new(&mut AmdViEventPage::zeroed(), address, 2, width).is_err());
+        }
     }
 
     #[test]
