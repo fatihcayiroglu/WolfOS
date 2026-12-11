@@ -521,6 +521,10 @@ fn record(
             // driver. This stage neither configures BARs nor touches DMA.
             if let Some(identity) = DisplayIdentity::from_pci(vendor, device, class) {
                 serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_MODEL vendor={:04x} device={:04x} model={}\n",
+                    vendor, device, identity.model.label(),
+                ));
+                serial::write_fmt(format_args!(
                     "WOLFOS_GPU_DRIVER_POLICY vendor={:04x} device={:04x} family={} native=none cfg_write=0\n",
                     vendor, device, identity.family.label(),
                 ));

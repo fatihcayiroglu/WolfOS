@@ -13,6 +13,7 @@ import tempfile
 GPU = re.compile(
     r"WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=[0-9a-f]{2} slot=[0-9a-f]{2}"
 )
+MODEL = "WOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga"
 PROOF = re.compile(
     r"WOLFOS_QEMU_DISPI_PROBE_OK pci=1234:1111 "
     r"id=([0-9a-f]{4}) xres=(\d+) yres=(\d+) bpp=(\d+) "
@@ -38,6 +39,7 @@ def validate(output: str, exit_code: int) -> bool:
     if exit_code != 33 or rows.count("WOLFOS_BOOT_OK") != 1:
         return False
     gpu = [i for i, s in enumerate(rows) if GPU.fullmatch(s)]
+    model = [i for i, s in enumerate(rows) if s.startswith("WOLFOS_GPU_MODEL ")]
     proofs = [(i, PROOF.fullmatch(s)) for i, s in enumerate(rows)
               if s.startswith("WOLFOS_QEMU_DISPI_PROBE_OK ")]
     pci_ok = [i for i, s in enumerate(rows) if s == "WOLFOS_PCI_TEST_OK"]
@@ -45,7 +47,8 @@ def validate(output: str, exit_code: int) -> bool:
               if s.startswith("WOLFOS_QEMU_DISPLAY_ATTEST_OK ")]
     text_ok = [i for i, s in enumerate(rows) if s.startswith("WOLFOS_FB_TEXT_OK ")]
     fb_ok = [i for i, s in enumerate(rows) if s.startswith("WOLFOS_FRAMEBUFFER_OK ")]
-    if (len(gpu) != 1 or len(proofs) != 1 or len(pci_ok) != 1
+    if (len(gpu) != 1 or len(model) != 1 or rows[model[0]] != MODEL
+            or len(proofs) != 1 or len(pci_ok) != 1
             or len(attest) != 1 or len(text_ok) != 1 or len(fb_ok) != 1):
         return False
     index, evidence = proofs[0]
@@ -54,7 +57,7 @@ def validate(output: str, exit_code: int) -> bool:
     att_index, att_evidence = attest[0]
     if att_evidence is None:
         return False
-    if not (gpu[0] < pci_ok[0] < index < att_index < text_ok[0]
+    if not (gpu[0] < model[0] < pci_ok[0] < index < att_index < text_ok[0]
             < fb_ok[0] < rows.index("WOLFOS_BOOT_OK")):
         return False
     ident, xres, yres, bpp, enabled, vram64k = evidence.groups()
