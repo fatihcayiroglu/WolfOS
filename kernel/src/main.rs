@@ -41,6 +41,8 @@ mod dma_protection;
 #[allow(dead_code)]
 mod iommu_backend;
 mod iommu_detect;
+mod ioapic_layout;
+mod ioapic_probe;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
 #[cfg(feature = "qemu-amdvi-smoke")]

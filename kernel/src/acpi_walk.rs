@@ -10,13 +10,16 @@ use x86_64::VirtAddr;
 use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
-    RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MADT_FIXED_LEN, MAX_ROOT_ENTRIES,
+    SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
 use crate::iommu_backend::FirmwareIommuBackend;
 use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
 use crate::iommu_detect;
+use crate::ioapic_layout::{InterruptTopology, TopologyError};
+use crate::ioapic_probe;
 use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
@@ -111,6 +114,8 @@ fn discover_inner(
     let mut ivrs_declared = DeclaredUnits::ivrs();
     let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     let mut tpm2 = Tpm2Discovery::Absent;
+    let mut interrupt_topology: Result<InterruptTopology, TopologyError> =
+        Err(TopologyError::InvalidEntry);
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
@@ -155,6 +160,9 @@ fn discover_inner(
                     serial::write_line("WOLFOS_ACPI_MADT_ERROR no enabled processors");
                     return false;
                 }
+                interrupt_topology = InterruptTopology::from_madt_entries(
+                    table.bytes.get(MADT_FIXED_LEN..).unwrap_or(&[]),
+                );
             }
             b"DMAR" => {
                 if dmar_unit_count.is_some() {
@@ -388,6 +396,9 @@ fn discover_inner(
         backend.name(),
     ));
     if !iommu_detect::detect(hhdm, memmap, backend, &dmar_declared, &ivrs_declared) {
+        return false;
+    }
+    if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }
     // Probe only after the complete firmware directory has been validated.

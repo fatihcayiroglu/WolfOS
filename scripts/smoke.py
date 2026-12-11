@@ -27,6 +27,10 @@ MARKERS = (
     "WOLFOS_ACPI_ROOT_OK",
     "WOLFOS_ACPI_MADT_OK",
     "WOLFOS_IOMMU_DETECT backend=unavailable declared=0 verified=0 rejected=0 firmware_enabled=0 ready=0 reason=no_iommu_units iommu_enabled=0 dma=0",
+    "WOLFOS_IOAPIC_OVERRIDE source=0 gsi=2 polarity=bus trigger=bus",
+    "WOLFOS_IOAPIC_OVERRIDE source=9 gsi=9 polarity=high trigger=level",
+    "WOLFOS_IOAPIC_UNIT_OK index=0 id=0 register_id=0 base=0xfec00000 gsi_base=0 version=0x20 entries=24 masked=24 uc=1 unmapped=1 routing=0",
+    "WOLFOS_IOAPIC_TOPOLOGY declared=1 verified=1 rejected=0 gsis=24 masked=24 overrides=5 legacy_routed=16 ready=1 reason=ok routing=0",
     "WOLFOS_PAGING_MAP_OK",
     "WOLFOS_PAGING_UNMAP_OK",
     "WOLFOS_FB_TEXT_OK glyph_pixels=",
@@ -46,6 +50,13 @@ MARKERS = (
     "WOLFOS_SMP_AP_IDT_OK total=1 ap_idts=0 ap_bp_returns=0",
     "WOLFOS_SMP_PERCPU_OK total=1 ap_tables=0",
     "WOLFOS_BOOT_OK",
+)
+
+# Lines that must never appear in a normal QEMU boot.
+FORBIDDEN = (
+    "WOLFOS_IOAPIC_UNIT_REJECT",
+    "WOLFOS_IOAPIC_UNIT_REGS",
+    "WOLFOS_IOAPIC_ERROR",
 )
 
 def main() -> int:
@@ -81,6 +92,10 @@ def main() -> int:
         if missing:
             print(f"FAIL: missing boot markers: {missing}")
             print(run.stderr.decode(errors="replace"))
+            return 1
+        present = [marker for marker in FORBIDDEN if marker in output]
+        if present:
+            print(f"FAIL: unexpected boot markers: {present}")
             return 1
         if not validate_display_evidence(output):
             print("FAIL: display policy evidence missing or invalid")
