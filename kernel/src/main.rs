@@ -45,6 +45,12 @@ mod ioapic_layout;
 mod ioapic_probe;
 #[cfg(feature = "ioapic-irq-smoke")]
 mod ioapic_irq_smoke;
+#[cfg(feature = "edu-msi-smoke")]
+mod edu_msi_smoke;
+#[cfg(feature = "edu-msi-smoke")]
+mod msi_layout;
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
+mod bsp_lapic_slot;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
 #[cfg(feature = "qemu-amdvi-smoke")]
@@ -357,7 +363,7 @@ mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
-           feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke"))]
+           feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1224,6 +1230,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "ioapic-irq-smoke")]
     if !ioapic_irq_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_IOAPIC_IRQ_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "edu-msi-smoke")]
+    if !edu_msi_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+        serial::write_line("WOLFOS_EDU_MSI_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]

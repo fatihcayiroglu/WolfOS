@@ -371,6 +371,13 @@ pub fn initialize() {
         idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
             .set_handler_fn(crate::ioapic_irq_smoke::spurious);
     }
+    // Only the isolated PCI MSI delivery proof owns this vector pair.
+    #[cfg(feature = "edu-msi-smoke")]
+    {
+        idt[crate::edu_msi_smoke::VECTOR].set_handler_fn(crate::edu_msi_smoke::msi);
+        idt[crate::edu_msi_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::edu_msi_smoke::spurious);
+    }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {
         idt.double_fault.set_handler_fn(double_fault)

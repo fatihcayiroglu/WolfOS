@@ -27,18 +27,16 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use limine::memmap::Entry;
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::InterruptStackFrame;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
+use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::ioapic_layout::{
     IOAPIC_REDIRECTION_MASKED, IOAPIC_REDIRECTION_PENDING, IOAPIC_REDIRECTION_REMOTE_IRR, isa_route,
 };
 use crate::ioapic_probe::{
     PROBE_VIRTUAL_ADDRESS, Window, map_device_page, unmap_device_page, verified_topology,
 };
-use crate::{lapic_irq_layout, lapic_mmio, lapic_probe, serial};
+use crate::{lapic_irq_layout, serial};
 
 /// Not a vector either 8259 produces under the firmware defaults
 /// (0x08..=0x0f, 0x70..=0x77) or the kernel remap (0x20..=0x2f), and
@@ -46,11 +44,6 @@ use crate::{lapic_irq_layout, lapic_mmio, lapic_probe, serial};
 pub const VECTOR: u8 = 0x41;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const ISA_IRQ: u8 = 0;
-const LAPIC_SLOT: u64 = lapic_mmio::XAPIC_TEST_VIRTUAL_ADDRESS;
-const LAPIC_ID_OFFSET: usize = 0x20;
-const LAPIC_TPR_OFFSET: usize = 0x80;
-const LAPIC_ISR_BASE: usize = 0x100;
-const LAPIC_IRR_BASE: usize = 0x200;
 const PAGE_BYTES: u64 = 4096;
 const PIC_MASTER_DATA: u16 = 0x21;
 const PIC_SLAVE_DATA: u16 = 0xa1;
@@ -88,17 +81,6 @@ fn inb(port: u16) -> u8 {
     value
 }
 
-fn lapic_read(offset: usize) -> u32 {
-    // SAFETY: the LAPIC page is mapped UC at LAPIC_SLOT for the whole time
-    // the vector can fire; offsets are 16-byte aligned registers.
-    unsafe { ((LAPIC_SLOT as usize + offset) as *const u32).read_volatile() }
-}
-
-fn lapic_write(offset: usize, value: u32) {
-    // SAFETY: as for `lapic_read`.
-    unsafe { ((LAPIC_SLOT as usize + offset) as *mut u32).write_volatile(value) }
-}
-
 /// Counts one I/O APIC-delivered IRQ0 and acknowledges it at the LAPIC.
 pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
     IRQS.fetch_add(1, Ordering::Relaxed);
@@ -110,13 +92,6 @@ pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
 /// Spurious LAPIC interrupts are counted and never acknowledged.
 pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
     SPURIOUS.fetch_add(1, Ordering::Relaxed);
-}
-
-/// The vector's bit in an ISR or IRR register bank (eight 32-bit registers
-/// at 16-byte strides).
-fn lapic_vector_bit(base: usize) -> bool {
-    let register = base + 0x10 * usize::from(VECTOR / 32);
-    lapic_read(register) & (1 << (VECTOR % 32)) != 0
 }
 
 fn set_pit(mode_command: u8, divisor: u16) {
@@ -173,28 +148,16 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     let Ok((masked_low, high)) = route.redirection(VECTOR, bsp_lapic_id, true) else {
         return fail("invalid_entry");
     };
-    let Some(lapic_base) = lapic_probe::bsp_mmio_base(bsp_lapic_id) else {
-        return fail("no_xapic");
-    };
     let ioapic_address = u64::from(unit.declaration.address);
     let ioapic_page = ioapic_address & !(PAGE_BYTES - 1);
 
-    let (cr3_frame, _) = Cr3::read();
-    let (Some(pml4_va), Ok(hhdm_va)) = (
-        hhdm.checked_add(cr3_frame.start_address().as_u64())
-            .and_then(|address| VirtAddr::try_new(address).ok()),
-        VirtAddr::try_new(hhdm),
-    ) else {
+    let Some(mut mapper) = lapic::mapper(hhdm) else {
         return fail("invalid_cr3_or_hhdm");
     };
-    // SAFETY: CR3 is the live root reachable through the HHDM; the BSP is
-    // the sole page-table writer while the APs stay parked with IF=0.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
-
-    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, LAPIC_SLOT, lapic_base) {
-        return fail(reason);
-    }
+    let lapic_base = match lapic::map(&mut mapper, hhdm, entries, bsp_lapic_id) {
+        Ok(base) => base,
+        Err(reason) => return fail(reason),
+    };
     let result = match map_device_page(
         &mut mapper,
         hhdm,
@@ -218,7 +181,7 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         Err(reason) => fail(reason),
     };
     x86_64::instructions::interrupts::disable();
-    if !unmap_device_page(&mut mapper, LAPIC_SLOT, lapic_base) {
+    if !lapic::unmap(&mut mapper, lapic_base) {
         return fail("lapic_unmap_failed");
     }
     result
@@ -231,13 +194,9 @@ fn run(
     masked_low: u32,
     high: u32,
 ) -> bool {
-    let lapic_id = lapic_read(LAPIC_ID_OFFSET) >> 24;
-    if lapic_id != bsp_lapic_id {
-        return fail("lapic_identity_mismatch");
-    }
     // A task priority at or above the vector's class would block it; refuse
     // rather than report a delivery failure the route did not cause.
-    if lapic_read(LAPIC_TPR_OFFSET) & 0xf0 >= u32::from(VECTOR & 0xf0) {
+    if lapic::tpr_blocks(VECTOR) {
         return fail("tpr_blocks_vector");
     }
     let (low_register, high_register) = route.registers();
@@ -313,7 +272,7 @@ fn run(
     let after_mask = IRQS.load(Ordering::Relaxed) - irqs;
     let settled = window.read(low_register);
     let entry_idle = settled & (IOAPIC_REDIRECTION_PENDING | IOAPIC_REDIRECTION_REMOTE_IRR) == 0;
-    let lapic_idle = !lapic_vector_bit(LAPIC_ISR_BASE) && !lapic_vector_bit(LAPIC_IRR_BASE);
+    let lapic_idle = lapic::vector_idle(VECTOR);
 
     // Restore in reverse order of change.
     set_pit(0x36, 0);

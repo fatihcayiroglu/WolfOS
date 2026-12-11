@@ -126,6 +126,8 @@ timer-smoke = ["smoke-exit"]
 apic-timer-smoke = ["smoke-exit"]
 # QEMU-only: PIT IRQ0 delivered to the BSP through the verified I/O APIC route.
 ioapic-irq-smoke = ["smoke-exit"]
+# QEMU-only: QEMU EDU PCI function delivers MSIs to the BSP local APIC.
+edu-msi-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]
