@@ -48,7 +48,7 @@ jobs:
         run: make smoke
       - name: QEMU VT-d root/context invalidation and isolated EDU DMA fault
         run: make qemu-iommu-smoke
-      - name: QEMU AMD-Vi command-ring completion and restore with bus mastering disabled
+      - name: QEMU AMD-Vi DMA revocation proof with EDU, restore and PMM reclamation
         run: make qemu-amdvi-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke

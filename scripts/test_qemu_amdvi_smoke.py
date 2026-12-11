@@ -59,28 +59,47 @@ class TestAmdViSmoke(unittest.TestCase):
                 diagnostic = "qemu timeout diagnostic" if timed_out else "qemu exit diagnostic"
                 self.assertIn(diagnostic, stderr.getvalue())
 
-    def test_success_requires_reported_pmm_reclamation(self):
-        markers = [smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY,
-                   "WOLFOS_QEMU_AMDVI_REGS sample",
-                   "WOLFOS_QEMU_AMDVI_COMMANDS_OK sample", "WOLFOS_ACPI_IVRS_OK sample"]
-        for released in (False, True):
-            with self.subTest(released=released), tempfile.TemporaryDirectory() as directory:
-                iso = Path(directory) / "wolfos.iso"
-                iso.touch()
-                serial_log = Path(directory) / "serial.log"
+    COMPLETE = [smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.FRAMES_RELEASED,
+                smoke.STALE_HAZARD, smoke.STALE_REJECT,
+                *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
 
-                def run(command, **kwargs):
-                    output = markers + ([smoke.FRAMES_RELEASED] if released else [])
-                    serial_log.write_text("\n".join(output) + "\n")
-                    return subprocess.CompletedProcess(command, smoke.ISA_DEBUG_EXIT_SUCCESS,
-                                                       stderr="")
+    def run_with_serial(self, lines, exit_code=None):
+        with tempfile.TemporaryDirectory() as directory:
+            iso = Path(directory) / "wolfos.iso"
+            iso.touch()
+            serial_log = Path(directory) / "serial.log"
 
-                with (patch.object(smoke, "get_qemu_version", return_value="test QEMU"),
-                      patch.object(smoke, "get_qemu_amd_iommu_props", return_value=[]),
-                      patch.object(smoke.subprocess, "run", side_effect=run),
-                      contextlib.redirect_stdout(io.StringIO())):
-                    self.assertEqual(smoke.main([str(iso), "--serial-log", str(serial_log)]),
-                                     0 if released else 1)
+            def run(command, **kwargs):
+                serial_log.write_text("\n".join(lines) + "\n")
+                return subprocess.CompletedProcess(
+                    command, smoke.ISA_DEBUG_EXIT_SUCCESS if exit_code is None else exit_code,
+                    stderr="")
+
+            with (patch.object(smoke, "get_qemu_version", return_value="test QEMU"),
+                  patch.object(smoke, "get_qemu_amd_iommu_props", return_value=[]),
+                  patch.object(smoke.subprocess, "run", side_effect=run),
+                  contextlib.redirect_stdout(io.StringIO())):
+                return smoke.main([str(iso), "--serial-log", str(serial_log)])
+
+    def test_complete_revocation_proof_passes(self):
+        self.assertEqual(self.run_with_serial(self.COMPLETE), 0)
+
+    def test_every_required_marker_is_needed(self):
+        for missing in self.COMPLETE:
+            with self.subTest(missing=missing):
+                lines = [line for line in self.COMPLETE if line != missing]
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_stale_reuse_after_invalidation_fails(self):
+        reused = smoke.STALE_REJECT.replace("stale_write_denied=1", "stale_write_denied=0")
+        lines = [reused if line == smoke.STALE_REJECT else line for line in self.COMPLETE]
+        self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_failure_or_unexpected_event_or_bad_exit_fails(self):
+        for extra in ("WOLFOS_QEMU_AMDVI_FAIL sample", "WOLFOS_QEMU_AMDVI_EVENT_OTHER raw=[]"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_with_serial([*self.COMPLETE, extra]), 1)
+        self.assertEqual(self.run_with_serial(self.COMPLETE, exit_code=1), 1)
 
 
 if __name__ == "__main__":
