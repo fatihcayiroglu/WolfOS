@@ -1,79 +1,64 @@
-//! Read-only early x86-64 CPU identification.
-//! This identifies the virtual/physical CPU; it does not install drivers.
+//! Read-only bounded x86-64 CPU identification; no optional mode is enabled.
 
 use core::arch::x86_64::__cpuid;
+use crate::cpu_identity::{CpuidRegisters, Identity, Snapshot};
 use crate::serial;
 
-#[derive(Clone, Copy)]
-pub struct Identity {
-    vendor: [u8; 12],
-    pub family: Option<u32>,
-    pub model: Option<u32>,
-    pub sse2: bool,
-    pub hypervisor: bool,
-}
-
-impl Identity {
-    /// CPUID vendor bytes are not guaranteed to be printable display text.
-    pub fn vendor_name(&self) -> &str {
-        match core::str::from_utf8(&self.vendor) {
-            Ok(name) if name.bytes().all(|byte| byte.is_ascii_graphic()) => name,
-            _ => "unknown",
-        }
+fn registers(leaf: u32) -> CpuidRegisters {
+    let result = __cpuid(leaf);
+    CpuidRegisters {
+        eax: result.eax,
+        ebx: result.ebx,
+        ecx: result.ecx,
+        edx: result.edx,
     }
 }
 
 pub fn identify() -> Identity {
-    // CPUID is mandatory on x86-64. Leaf 0 reports maximum basic leaf.
-    let leaf0 = __cpuid(0);
-    let mut vendor = [0_u8; 12];
-    vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
-    vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
-    vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
-
-    if leaf0.eax < 1 {
-        return Identity {
-            vendor, family: None, model: None,
-            sse2: false, hypervisor: false,
-        };
-    }
-
-    let features = __cpuid(1);
-    let base_family = (features.eax >> 8) & 0x0f;
-    let base_model = (features.eax >> 4) & 0x0f;
-    let extended_family = (features.eax >> 20) & 0xff;
-    let extended_model = (features.eax >> 16) & 0x0f;
-    let family = if base_family == 0x0f {
-        base_family + extended_family
+    let leaf0 = registers(0);
+    let leaf1 = (leaf0.eax >= 1).then(|| registers(1));
+    let extended_max = registers(0x8000_0000).eax;
+    let extended_leaf1 = (extended_max >= 0x8000_0001)
+        .then(|| registers(0x8000_0001));
+    let brand = if extended_max >= 0x8000_0004 {
+        let mut bytes = [0; 48];
+        for index in 0..3 {
+            let result = registers(0x8000_0002 + index);
+            let offset = index as usize * 16;
+            bytes[offset..offset + 4].copy_from_slice(&result.eax.to_le_bytes());
+            bytes[offset + 4..offset + 8].copy_from_slice(&result.ebx.to_le_bytes());
+            bytes[offset + 8..offset + 12].copy_from_slice(&result.ecx.to_le_bytes());
+            bytes[offset + 12..offset + 16].copy_from_slice(&result.edx.to_le_bytes());
+        }
+        Some(bytes)
     } else {
-        base_family
-    };
-    let model = if base_family == 0x06 || base_family == 0x0f {
-        base_model | (extended_model << 4)
-    } else {
-        base_model
+        None
     };
 
-    Identity {
-        vendor,
-        family: Some(family),
-        model: Some(model),
-        sse2: features.edx & (1 << 26) != 0,
-        hypervisor: features.ecx & (1 << 31) != 0,
-    }
+    Identity::from_snapshot(Snapshot {
+        leaf0,
+        leaf1,
+        extended_max,
+        extended_leaf1,
+        brand,
+    })
 }
 
 pub fn log_identity() {
     let cpu = identify();
-    let vendor = cpu.vendor_name();
-    if let (Some(family), Some(model)) = (cpu.family, cpu.model) {
+    if let (Some(family), Some(model), Some(stepping)) =
+        (cpu.family, cpu.model, cpu.stepping)
+    {
         serial::write_fmt(format_args!(
-            "WOLFOS_CPU_OK vendor={} family={} model={} sse2={} hypervisor={}\n",
-            vendor, family, model, cpu.sse2, cpu.hypervisor,
+            "WOLFOS_CPU_OK vendor={} family={} model={} sse2={} hypervisor={} stepping={} apic={} nx={} x2apic={} xsave_hw={} osxsave={} max_basic={:x} max_extended={:x} brand={}\n",
+            cpu.vendor_name(), family, model, cpu.sse2, cpu.hypervisor, stepping,
+            cpu.apic, cpu.nx, cpu.x2apic, cpu.xsave, cpu.osxsave,
+            cpu.basic_max, cpu.extended_max, cpu.brand_name(),
         ));
     } else {
         serial::write_fmt(format_args!(
-            "WOLFOS_CPU_OK vendor={} feature_leaf=unavailable\n", vendor,
+            "WOLFOS_CPU_OK vendor={} brand={} feature_leaf=unavailable\n",
+            cpu.vendor_name(), cpu.brand_name(),
         ));
     }
 }

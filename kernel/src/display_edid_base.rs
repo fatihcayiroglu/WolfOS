@@ -19,7 +19,17 @@ pub enum EdidError {
     UnsupportedVersion,
     UnparsedExtensions,
     InvalidDetailedTiming,
+    UnsupportedStereoTiming,
     MissingDetailedTiming,
+}
+
+/// Identification reported by a checksummed EDID. Connector identity and
+/// generation remain driver-owned even when these model fields match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorIdentity {
+    pub manufacturer: Option<[u8; 3]>,
+    pub product_code: u16,
+    pub physical_size_cm: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +37,7 @@ pub struct BaseModes {
     modes: [DisplayMode; MODE_CAP],
     len: usize,
     pub revision: u8,
+    pub monitor: MonitorIdentity,
 }
 
 impl BaseModes {
@@ -40,12 +51,30 @@ const ZERO_MODE: DisplayMode = DisplayMode {
     pixel_clock_khz: 0, preferred: false, interlaced: false,
 };
 
+fn monitor_identity(edid: &[u8]) -> MonitorIdentity {
+    let encoded = u16::from_be_bytes([edid[8], edid[9]]);
+    let letters = [10, 5, 0].map(|shift| ((encoded >> shift) & 0x1f) as u8);
+    let manufacturer = (encoded & 0x8000 == 0 && letters.iter().all(|n| (1..=26).contains(n)))
+        .then(|| letters.map(|n| b'A' + n - 1));
+    let (width, height) = (edid[21], edid[22]);
+    MonitorIdentity {
+        manufacturer,
+        product_code: u16::from_le_bytes([edid[10], edid[11]]),
+        // A single zero can encode aspect ratio in EDID 1.4. Physical
+        // size is known only when both dimensions are present.
+        physical_size_cm: (width != 0 && height != 0).then_some((width, height)),
+    }
+}
+
 pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidError> {
     let pixel_clock_units = u16::from_le_bytes([bytes[0], bytes[1]]);
     if pixel_clock_units == 0 {
         // EDID monitor name/range/serial descriptors are not timings.
         // They must not be guessed as refresh/resolution capabilities.
         return Ok(None);
+    }
+    if bytes[17] & 0x60 != 0 {
+        return Err(EdidError::UnsupportedStereoTiming);
     }
     let h_active = u32::from(bytes[2]) | (u32::from(bytes[4] & 0xf0) << 4);
     let h_blank = u32::from(bytes[3]) | (u32::from(bytes[4] & 0x0f) << 8);
@@ -119,6 +148,7 @@ fn parse_base_inner(edid: &[u8], extensions_checked: bool) -> Result<BaseModes, 
         modes: [ZERO_MODE; MODE_CAP],
         len: 0,
         revision: edid[19],
+        monitor: monitor_identity(edid),
     };
     // EDID 1.4 always treats the first detailed mode as preferred.
     // EDID <= 1.3 requires the feature flag bit 1.
@@ -144,6 +174,26 @@ mod tests {
     use crate::display_mode_policy::{
         choose,PipelineLimits,UserChoice,ResolutionChoice,RefreshChoice,ModeError,
     };
+
+    #[test]
+    fn monitor_metadata_requires_a_valid_base_and_handles_unknown_fields() {
+        let mut base = edid();
+        base[8..12].copy_from_slice(&[0x49, 0x14, 0x34, 0x12]);
+        base[21..23].copy_from_slice(&[52, 32]);
+        assert_eq!(parse_base(&base), Err(EdidError::InvalidChecksum));
+        checksum(&mut base);
+        let monitor = parse_base(&base).unwrap().monitor;
+        assert_eq!(monitor.manufacturer, Some(*b"RHT"));
+        assert_eq!(monitor.product_code, 0x1234);
+        assert_eq!(monitor.physical_size_cm, Some((52, 32)));
+
+        base[8] |= 0x80;
+        base[22] = 0;
+        checksum(&mut base);
+        let monitor = parse_base(&base).unwrap().monitor;
+        assert_eq!(monitor.manufacturer, None);
+        assert_eq!(monitor.physical_size_cm, None);
+    }
 
     fn edid() -> [u8;BASE_LEN] {
         let mut e=[0u8;BASE_LEN];
@@ -262,6 +312,15 @@ mod tests {
         assert!(modes.modes()[0].interlaced);
         assert_eq!(choose(modes.modes(),pipeline(),UserChoice::AUTOMATIC),
                    Err(ModeError::UnsupportedSelection));
+    }
+    #[test]
+    fn stereo_encoded_detailed_timings_are_never_exposed_as_ordinary_modes() {
+        for stereo in [0x20, 0x40, 0x60] {
+            let mut e=edid();
+            e[54+17]=stereo;
+            checksum(&mut e);
+            assert_eq!(parse_base(&e),Err(EdidError::UnsupportedStereoTiming));
+        }
     }
     #[test]
     fn interlaced_1080i60_exposes_full_height_and_field_rate() {

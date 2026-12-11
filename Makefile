@@ -9,10 +9,16 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),pmm-high-memory)
+FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
+else ifeq ($(FLAVOR),qemu-iommu)
+FEATURES := --features qemu-iommu-smoke
+else ifeq ($(FLAVOR),qemu-amdvi)
+FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
 FEATURES := --features qemu-virtio-gpu-bars-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
@@ -227,7 +233,7 @@ limine/limine:
 	$(MAKE) -C limine
 
 kernel:
-	cargo build --release --target $(TARGET) $(FEATURES)
+	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 
@@ -301,8 +307,18 @@ run-uefi: iso
 smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
+	$(MAKE) iso FLAVOR=pmm-high-memory
+	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke
+qemu-iommu-smoke:
+	$(MAKE) iso FLAVOR=qemu-iommu
+	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
+
+qemu-amdvi-smoke:
+	$(MAKE) iso FLAVOR=qemu-amdvi
+	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso --serial-log $(OUT)/wolfos-qemu-amdvi.serial.log
+
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
 	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-pci.iso
@@ -844,6 +860,7 @@ test:
 	$(OUT)/virtio_gpu_display_info_contract_tests
 	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
 	$(OUT)/display_driver_policy_tests
+	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
@@ -867,6 +884,8 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
+	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
@@ -884,16 +903,23 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_irq_wake_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_ring_prep_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
 	mkdir -p $(OUT)
 	rustc --edition=2024 --test kernel/src/ap_preempt_progress_budget.rs -o $(OUT)/ap_preempt_progress_budget_tests
 	$(OUT)/ap_preempt_progress_budget_tests
+	rustc --edition=2024 --test kernel/src/pmm_bitmap_scan.rs -o $(OUT)/pmm_bitmap_scan_tests
+	$(OUT)/pmm_bitmap_scan_tests
 	rustc --edition=2024 --test kernel/src/pmm_layout.rs -o $(OUT)/pmm_layout_tests
+	rustc --edition=2024 --test kernel/src/cpu_identity.rs -o $(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test tests/pmm_frame_batch.rs -o $(OUT)/pmm_frame_batch_tests
 	$(OUT)/pmm_frame_batch_tests
 	rustc --edition=2024 --test kernel/src/address_space_retirement.rs -o $(OUT)/address_space_retirement_tests
 	$(OUT)/address_space_retirement_tests
 	rustc --edition=2024 --test kernel/src/tlb_shootdown.rs -o $(OUT)/tlb_shootdown_tests
 	$(OUT)/tlb_shootdown_tests
+	rustc --edition=2024 --test tests/retirement_tlb_round.rs -o $(OUT)/retirement_tlb_round_tests
+	$(OUT)/retirement_tlb_round_tests
 	rustc --edition=2024 --test kernel/src/saved_context_retirement.rs -o $(OUT)/saved_context_retirement_tests
 	$(OUT)/saved_context_retirement_tests
 	rustc --edition=2024 --test tests/active_address_space.rs -o $(OUT)/active_address_space_tests
@@ -903,6 +929,7 @@ test:
 	rustc --edition=2024 --test kernel/src/acpi_tables.rs -o $(OUT)/acpi_tables_tests
 	$(OUT)/acpi_tables_tests
 	$(OUT)/pmm_layout_tests
+	$(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
 	$(OUT)/lapic_layout_tests
 	rustc --edition=2024 --test kernel/src/user_apic_mmio_shadow.rs -o $(OUT)/user_apic_mmio_shadow_tests

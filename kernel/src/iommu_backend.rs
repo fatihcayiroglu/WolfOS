@@ -1,0 +1,1615 @@
+//! Fail-closed IOMMU capability validation, bounded MMIO access, and
+//! translation-table preparation. No production path maps or accesses IOMMU
+//! registers, and no table is published.
+
+use core::sync::atomic::{Ordering, fence};
+use core::{marker::PhantomData, ptr::NonNull};
+
+const PAGE_SIZE: u64 = 4096;
+const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const ENTRY_PRESENT: u64 = 1;
+const ENTRY_READ: u64 = 1;
+const ENTRY_WRITE: u64 = 2;
+const SL_PERMISSIONS: u64 = ENTRY_READ | ENTRY_WRITE;
+const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
+const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
+const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
+const AMDVI_DTE_BYTES: usize = 32;
+const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
+const AMDVI_COMMAND_BYTES: usize = 16;
+const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
+const AMDVI_COMMAND_BUFFER_LENGTH_SHIFT: u32 = 56;
+const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
+const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
+const AMDVI_DTE_VALID: u64 = 1;
+const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
+const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
+const AMDVI_DTE_READ: u64 = 1 << 61;
+const AMDVI_DTE_WRITE: u64 = 1 << 62;
+
+pub const VTD_REG_VERSION: u64 = 0x0000;
+pub const VTD_REG_CAP: u64 = 0x0008;
+pub const VTD_REG_ECAP: u64 = 0x0010;
+pub const VTD_REG_GCMD: u64 = 0x0018;
+pub const VTD_REG_GSTS: u64 = 0x001c;
+pub const VTD_REG_RTADDR: u64 = 0x0020;
+pub const VTD_REG_CCMD: u64 = 0x0028;
+pub const VTD_REG_FSTS: u64 = 0x0034;
+
+pub const AMDVI_REG_DEVICE_TABLE_BASE: u64 = 0x0000;
+pub const AMDVI_REG_COMMAND_BUFFER_BASE: u64 = 0x0008;
+pub const AMDVI_REG_EVENT_LOG_BASE: u64 = 0x0010;
+pub const AMDVI_REG_CONTROL: u64 = 0x0018;
+pub const AMDVI_REG_EXCLUSION_BASE: u64 = 0x0020;
+pub const AMDVI_REG_EXCLUSION_LIMIT: u64 = 0x0028;
+pub const AMDVI_REG_EXTENDED_FEATURES: u64 = 0x0030;
+pub const AMDVI_REG_COMMAND_BUFFER_HEAD: u64 = 0x2000;
+pub const AMDVI_REG_COMMAND_BUFFER_TAIL: u64 = 0x2008;
+pub const AMDVI_REG_EVENT_LOG_HEAD: u64 = 0x2010;
+pub const AMDVI_REG_EVENT_LOG_TAIL: u64 = 0x2018;
+pub const AMDVI_REG_STATUS: u64 = 0x2020;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IommuError {
+    InvalidRegisterBase,
+    InvalidPhysicalAddressWidth,
+    InvalidRegisterVersion,
+    UnsupportedGuestWidth,
+    InvalidDevice,
+    InvalidDomain,
+    InvalidPage,
+    InvalidPermissions,
+    TableFull,
+    EntryAlreadyPresent,
+    MappingMismatch,
+    InvalidEventRecord,
+    ForeignTable,
+    CorruptTable,
+    DeviceMismatch,
+    InvalidMmioMapping,
+    RegisterOutOfRange,
+    MisalignedRegisterAccess,
+}
+
+/// Backend family advertised by structurally validated ACPI tables.
+/// A family selection carries no device-scope or register authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FirmwareIommuBackend {
+    Unavailable,
+    IntelVtd,
+    AmdVi,
+    Ambiguous,
+}
+
+impl FirmwareIommuBackend {
+    pub const fn from_acpi(dmar_units: Option<usize>, ivrs_units: Option<usize>) -> Self {
+        match (dmar_units, ivrs_units) {
+            (Some(_), Some(_)) => Self::Ambiguous,
+            (Some(1..), None) => Self::IntelVtd,
+            (None, Some(1..)) => Self::AmdVi,
+            _ => Self::Unavailable,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::IntelVtd => "intel_vtd",
+            Self::AmdVi => "amd_vi",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// A bounded exclusive view of an already-installed UC device mapping.
+///
+/// This object does not create page tables. The mapping must remain valid for
+/// `'a`, be supervisor-only, non-executable and uncached, cover exactly the
+/// reported physical register aperture without extending into unrelated
+/// resources, and have no cacheable or writable aliases. The caller must also
+/// ensure no other CPU or device-facing code
+/// accesses the mapping concurrently.
+pub struct IommuMmioWindow<'a> {
+    virtual_base: NonNull<u8>,
+    physical_base: u64,
+    mapped_bytes: usize,
+    _exclusive_mapping: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> IommuMmioWindow<'a> {
+    /// Wrap an MMIO aperture which has already been safely mapped.
+    ///
+    /// # Safety
+    /// `virtual_base..virtual_base + mapped_bytes` must be a live, exclusively
+    /// owned mapping of device MMIO at `physical_base`, with the attributes
+    /// documented on [`IommuMmioWindow`]. It must remain mapped and exclusive
+    /// for the returned lifetime.
+    pub unsafe fn from_mapped(
+        virtual_base: NonNull<u8>,
+        physical_base: u64,
+        mapped_bytes: usize,
+    ) -> Result<Self, IommuError> {
+        let virtual_address = virtual_base.as_ptr() as usize;
+        if physical_base == 0
+            || physical_base & (PAGE_SIZE - 1) != 0
+            || virtual_address & (MMIO_PAGE_SIZE - 1) != 0
+            || mapped_bytes < MMIO_PAGE_SIZE
+            || mapped_bytes & (MMIO_PAGE_SIZE - 1) != 0
+            || u64::try_from(mapped_bytes)
+                .ok()
+                .and_then(|bytes| bytes.checked_sub(1))
+                .and_then(|span| physical_base.checked_add(span))
+                .is_none()
+        {
+            return Err(IommuError::InvalidMmioMapping);
+        }
+        Ok(Self {
+            virtual_base,
+            physical_base,
+            mapped_bytes,
+            _exclusive_mapping: PhantomData,
+        })
+    }
+
+    pub const fn physical_base(&self) -> u64 {
+        self.physical_base
+    }
+
+    pub const fn mapped_bytes(&self) -> usize {
+        self.mapped_bytes
+    }
+
+    fn register_ptr<T>(&mut self, offset: u64) -> Result<*mut T, IommuError> {
+        let width = core::mem::size_of::<T>();
+        let offset = usize::try_from(offset).map_err(|_| IommuError::RegisterOutOfRange)?;
+        let end = offset
+            .checked_add(width)
+            .ok_or(IommuError::RegisterOutOfRange)?;
+        if end > self.mapped_bytes {
+            return Err(IommuError::RegisterOutOfRange);
+        }
+        let address = (self.virtual_base.as_ptr() as usize)
+            .checked_add(offset)
+            .ok_or(IommuError::RegisterOutOfRange)?;
+        if address & (core::mem::align_of::<T>() - 1) != 0 {
+            return Err(IommuError::MisalignedRegisterAccess);
+        }
+        // SAFETY: the constructor guarantees a live mapping of mapped_bytes,
+        // and the checked range proves this register is entirely within it.
+        Ok(unsafe { self.virtual_base.as_ptr().add(offset).cast::<T>() })
+    }
+
+    pub fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        let register = self.register_ptr::<u32>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        let value = unsafe { register.read_volatile() };
+        fence(Ordering::SeqCst);
+        Ok(u32::from_le(value))
+    }
+
+    pub fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        let register = self.register_ptr::<u64>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        let value = unsafe { register.read_volatile() };
+        fence(Ordering::SeqCst);
+        Ok(u64::from_le(value))
+    }
+
+    pub fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        let register = self.register_ptr::<u32>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        unsafe { register.write_volatile(value.to_le()) };
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        let register = self.register_ptr::<u64>(offset)?;
+        fence(Ordering::SeqCst);
+        // SAFETY: register_ptr validated bounds and natural alignment.
+        unsafe { register.write_volatile(value.to_le()) };
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn validate_register_window(base: u64, width: u8, window: u64) -> Result<(), IommuError> {
+    if !(32..=52).contains(&width) {
+        return Err(IommuError::InvalidPhysicalAddressWidth);
+    }
+    if base == 0 || base & (PAGE_SIZE - 1) != 0 {
+        return Err(IommuError::InvalidRegisterBase);
+    }
+    let end = base
+        .checked_add(window - 1)
+        .ok_or(IommuError::InvalidRegisterBase)?;
+    if end >= (1_u64 << width) {
+        return Err(IommuError::InvalidRegisterBase);
+    }
+    Ok(())
+}
+
+/// Read-only snapshot of Intel VT-d registers. Construction validates the
+/// described unit but does not touch MMIO or enable translation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdCapabilities {
+    pub register_base: u64,
+    pub major_version: u8,
+    pub minor_version: u8,
+    pub maximum_guest_address_width: u8,
+    pub supported_adjusted_widths: u8,
+    pub domain_count: u16,
+    pub interrupt_remapping: bool,
+    pub extended_interrupt_mode: bool,
+}
+
+impl VtdCapabilities {
+    pub fn from_snapshot(
+        register_base: u64,
+        physical_address_width: u8,
+        version: u32,
+        cap: u64,
+        ecap: u64,
+    ) -> Result<Self, IommuError> {
+        validate_register_window(
+            register_base,
+            physical_address_width,
+            VTD_MIN_REGISTER_WINDOW,
+        )?;
+        if version & !0xff != 0 {
+            return Err(IommuError::InvalidRegisterVersion);
+        }
+        let major_version = ((version >> 4) & 0x0f) as u8;
+        if major_version == 0 {
+            return Err(IommuError::InvalidRegisterVersion);
+        }
+
+        // CAP.MGAW encodes the highest address bit, so the supported width
+        // is the field value plus one (for example, 47 means 48-bit GPA).
+        let maximum_guest_address_width = (((cap >> 16) & 0x3f) as u8) + 1;
+        let supported_adjusted_widths = ((cap >> 8) & 0x1f) as u8;
+        if maximum_guest_address_width < 48
+            || maximum_guest_address_width > physical_address_width
+            || supported_adjusted_widths & (1 << 2) == 0
+        {
+            return Err(IommuError::UnsupportedGuestWidth);
+        }
+
+        let domain_bits = (cap & 0x7) as u8;
+        Ok(Self {
+            register_base,
+            major_version,
+            minor_version: (version & 0x0f) as u8,
+            maximum_guest_address_width,
+            supported_adjusted_widths,
+            domain_count: 1_u16 << (4 + domain_bits),
+            interrupt_remapping: ecap & (1 << 3) != 0,
+            extended_interrupt_mode: ecap & (1 << 4) != 0,
+        })
+    }
+}
+
+/// Validated AMD-Vi unit metadata plus a register snapshot. `extended_features`
+/// is preserved verbatim; unknown feature bits are never treated as support.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViCapabilities {
+    pub register_base: u64,
+    pub segment: u16,
+    pub major_version: u8,
+    pub minor_version: u8,
+    pub extended_features: u64,
+}
+
+impl AmdViCapabilities {
+    pub fn from_snapshot(
+        register_base: u64,
+        physical_address_width: u8,
+        segment: u16,
+        version: u32,
+        extended_features: u64,
+    ) -> Result<Self, IommuError> {
+        validate_register_window(
+            register_base,
+            physical_address_width,
+            AMDVI_MIN_REGISTER_WINDOW,
+        )?;
+        if version & !0xff != 0 || ((version >> 4) & 0x0f) == 0 {
+            return Err(IommuError::InvalidRegisterVersion);
+        }
+        Ok(Self {
+            register_base,
+            segment,
+            major_version: ((version >> 4) & 0x0f) as u8,
+            minor_version: (version & 0x0f) as u8,
+            extended_features,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciFunction {
+    pub segment: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+/// One ordinary, non-PASID AMD-Vi memory fault from a single event record.
+/// The event log's IOMMU supplies the segment, which is outside the record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViDmaFault {
+    pub requester: PciFunction,
+    pub domain_id: u16,
+    pub address: u64,
+    pub page_present: bool,
+    pub access: Option<DmaAccess>,
+    pub permission_denied: Option<bool>,
+}
+
+impl AmdViDmaFault {
+    pub fn from_event(segment: u16, bytes: &[u8; 16]) -> Result<Self, IommuError> {
+        // AMD IOMMU specification 48882, section 2.5.3, figure 56.
+        const IO_PAGE_FAULT: u32 = 2;
+        const RESERVED_FLAGS: u32 = 0x0e00_0000;
+        const TRANSLATION_REQUEST: u32 = 1 << 24;
+        const PERMISSION: u32 = 1 << 22;
+        const WRITE: u32 = 1 << 21;
+        const PRESENT: u32 = 1 << 20;
+        const INTERRUPT: u32 = 1 << 19;
+        const NO_EXECUTE: u32 = 1 << 17;
+        const GUEST: u32 = 1 << 16;
+
+        let requester = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let unsupported = RESERVED_FLAGS | TRANSLATION_REQUEST | INTERRUPT | NO_EXECUTE | GUEST;
+        if requester >> 16 != 0 || flags >> 28 != IO_PAGE_FAULT || flags & unsupported != 0 {
+            return Err(IommuError::InvalidEventRecord);
+        }
+        let page_present = flags & PRESENT != 0;
+        Ok(Self {
+            requester: PciFunction {
+                segment,
+                bus: (requester >> 8) as u8,
+                device: ((requester >> 3) & 0x1f) as u8,
+                function: (requester & 7) as u8,
+            },
+            domain_id: flags as u16,
+            address: u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            page_present,
+            access: page_present.then_some(if flags & WRITE == 0 {
+                DmaAccess::DeviceRead
+            } else {
+                DmaAccess::DeviceWrite
+            }),
+            permission_denied: page_present.then_some(flags & PERMISSION != 0),
+        })
+    }
+}
+
+impl PciFunction {
+    fn validate(self) -> Result<(), IommuError> {
+        if self.device >= 32 || self.function >= 8 {
+            return Err(IommuError::InvalidDevice);
+        }
+        Ok(())
+    }
+}
+
+/// One page of hardware-format entries. Its virtual storage is page-aligned;
+/// the caller must separately prove that `physical_address` is the pinned,
+/// identity-correct physical frame before any future hardware publication.
+#[repr(C, align(4096))]
+pub struct IommuTablePage {
+    entries: [u64; 512],
+}
+
+impl IommuTablePage {
+    pub const fn zeroed() -> Self {
+        Self { entries: [0; 512] }
+    }
+}
+
+impl Default for IommuTablePage {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// AMD-Vi 32-byte device-table entries held in one physically contiguous
+/// bounded table. Construct only for frames not published as an active table.
+pub struct AmdViDeviceTable<'a> {
+    pages: &'a mut [IommuTablePage],
+    physical_pages: &'a [u64],
+    segment: u16,
+    physical_width: u8,
+}
+
+impl<'a> AmdViDeviceTable<'a> {
+    pub fn new(
+        pages: &'a mut [IommuTablePage],
+        physical_pages: &'a [u64],
+        segment: u16,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        if pages.is_empty() || pages.len() != physical_pages.len() || pages.len() > 512 {
+            return Err(IommuError::InvalidPage);
+        }
+        for (index, address) in physical_pages.iter().copied().enumerate() {
+            validate_table_page(address, physical_width)?;
+            if index != 0 && physical_pages[index - 1].checked_add(PAGE_SIZE) != Some(address) {
+                return Err(IommuError::InvalidPage);
+            }
+        }
+        for page in pages.iter_mut() {
+            page.entries.fill(0);
+        }
+        Ok(Self {
+            pages,
+            physical_pages,
+            segment,
+            physical_width,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_pages[0]
+    }
+
+    /// Value for the AMD-Vi device-table base register; the low size field
+    /// encodes the number of 4-KiB table pages minus one.
+    pub fn register_value(&self) -> u64 {
+        self.physical_address() | (self.physical_pages.len() as u64 - 1)
+    }
+
+    pub fn install_translation(
+        &mut self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+        permissions: DmaPermissions,
+    ) -> Result<(), IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if domain_id == 0 {
+            return Err(IommuError::InvalidDomain);
+        }
+        if !permissions.device_read && !permissions.device_write {
+            return Err(IommuError::InvalidPermissions);
+        }
+        validate_table_page(root_address, self.physical_width)?;
+
+        let device_id = (usize::from(device.bus) << 8)
+            | (usize::from(device.device) << 3)
+            | usize::from(device.function);
+        let entry_offset = device_id * 4;
+        let page_index = entry_offset / 512;
+        if page_index >= self.pages.len() {
+            return Err(IommuError::InvalidDevice);
+        }
+        let word_index = entry_offset % 512;
+        if self.pages[page_index].entries[word_index] & AMDVI_DTE_VALID != 0 {
+            return Err(IommuError::EntryAlreadyPresent);
+        }
+
+        let mut dte0 =
+            root_address | AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
+        if permissions.device_read {
+            dte0 |= AMDVI_DTE_READ;
+        }
+        if permissions.device_write {
+            dte0 |= AMDVI_DTE_WRITE;
+        }
+        self.pages[page_index].entries[word_index + 1] = u64::from(domain_id);
+        self.pages[page_index].entries[word_index + 2] = 0;
+        self.pages[page_index].entries[word_index + 3] = 0;
+        fence(Ordering::Release);
+        self.pages[page_index].entries[word_index] = dte0;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn contains_translation(
+        &self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+        permissions: DmaPermissions,
+    ) -> bool {
+        let device_id = (usize::from(device.bus) << 8)
+            | (usize::from(device.device) << 3)
+            | usize::from(device.function);
+        let entry_offset = device_id * 4;
+        let page_index = entry_offset / 512;
+        let word_index = entry_offset % 512;
+        if page_index >= self.pages.len() {
+            return false;
+        }
+        let mut expected =
+            root_address | AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
+        if permissions.device_read {
+            expected |= AMDVI_DTE_READ;
+        }
+        if permissions.device_write {
+            expected |= AMDVI_DTE_WRITE;
+        }
+        self.pages[page_index].entries[word_index] == expected
+            && self.pages[page_index].entries[word_index + 1] == u64::from(domain_id)
+            && self.pages[page_index].entries[word_index + 2] == 0
+            && self.pages[page_index].entries[word_index + 3] == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct AmdViCommand {
+    words: [u64; 2],
+}
+
+impl AmdViCommand {
+    const fn zeroed() -> Self {
+        Self { words: [0; 2] }
+    }
+}
+
+/// One page of 16-byte AMD-Vi command descriptors.
+#[repr(C, align(4096))]
+pub struct AmdViCommandPage {
+    entries: [AmdViCommand; AMDVI_COMMANDS_PER_PAGE],
+}
+
+impl AmdViCommandPage {
+    pub const fn zeroed() -> Self {
+        Self {
+            entries: [AmdViCommand::zeroed(); AMDVI_COMMANDS_PER_PAGE],
+        }
+    }
+}
+
+/// Bounded producer for an AMD-Vi command ring. Construct only for memory
+/// owned by this ring while it is not active. The caller must read the real
+/// hardware head, submit the returned tail, and separately verify completion.
+pub struct AmdViCommandBuffer<'a> {
+    page: &'a mut AmdViCommandPage,
+    physical_address: u64,
+    segment: u16,
+    physical_width: u8,
+    tail: u16,
+}
+
+impl<'a> AmdViCommandBuffer<'a> {
+    pub fn new(
+        page: &'a mut AmdViCommandPage,
+        physical_address: u64,
+        segment: u16,
+        physical_width: u8,
+        initial_tail: u16,
+    ) -> Result<Self, IommuError> {
+        validate_table_page(physical_address, physical_width)?;
+        Self::validate_ring_offset(initial_tail)?;
+        page.entries.fill(AmdViCommand::zeroed());
+        Ok(Self {
+            page,
+            physical_address,
+            segment,
+            physical_width,
+            tail: initial_tail,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_address
+    }
+
+    /// Value for the command-buffer base register with a 4-KiB ring size.
+    pub fn register_value(&self) -> u64 {
+        // Bits 59:56 hold log2(number of 16-byte commands).
+        self.physical_address
+            | (u64::from(AMDVI_COMMANDS_PER_PAGE.trailing_zeros())
+                << AMDVI_COMMAND_BUFFER_LENGTH_SHIFT)
+    }
+
+    pub const fn tail(&self) -> u16 {
+        self.tail
+    }
+
+    pub fn invalidate_device_table_entry(
+        &mut self,
+        device: PciFunction,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let device_id = (u64::from(device.bus) << 8)
+            | (u64::from(device.device) << 3)
+            | u64::from(device.function);
+        self.push(
+            [AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE | device_id, 0],
+            hardware_head,
+        )
+    }
+
+    pub fn completion_wait(
+        &mut self,
+        completion_address: u64,
+        completion_data: u64,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        if completion_address == 0
+            || completion_address & 7 != 0
+            || completion_address
+                .checked_add(7)
+                .is_none_or(|end| end >= (1_u64 << self.physical_width))
+        {
+            return Err(IommuError::InvalidPage);
+        }
+        let address_field = (completion_address >> 3) << 3;
+        self.push(
+            [
+                AMDVI_COMMAND_COMPLETION_WAIT | address_field | 1,
+                completion_data,
+            ],
+            hardware_head,
+        )
+    }
+
+    fn push(&mut self, words: [u64; 2], hardware_head: u16) -> Result<u16, IommuError> {
+        Self::validate_ring_offset(hardware_head)?;
+        let next_tail = (usize::from(self.tail) + AMDVI_COMMAND_BYTES) % MMIO_PAGE_SIZE;
+        if next_tail == usize::from(hardware_head) {
+            return Err(IommuError::TableFull);
+        }
+        let index = usize::from(self.tail) / AMDVI_COMMAND_BYTES;
+        self.page.entries[index].words = words;
+        fence(Ordering::Release);
+        self.tail = next_tail as u16;
+        Ok(self.tail)
+    }
+
+    fn validate_ring_offset(offset: u16) -> Result<(), IommuError> {
+        if usize::from(offset) >= MMIO_PAGE_SIZE || usize::from(offset) % AMDVI_COMMAND_BYTES != 0 {
+            return Err(IommuError::InvalidPage);
+        }
+        Ok(())
+    }
+}
+
+fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
+    if !(32..=52).contains(&width) {
+        return Err(IommuError::InvalidPhysicalAddressWidth);
+    }
+    if address == 0
+        || address & (PAGE_SIZE - 1) != 0
+        || address
+            .checked_add(PAGE_SIZE - 1)
+            .is_none_or(|end| end >= (1_u64 << width))
+    {
+        return Err(IommuError::InvalidPage);
+    }
+    Ok(())
+}
+
+/// Intel VT-d legacy-format root-entry page. Its low quadword holds the
+/// context-table pointer and its high quadword is reserved.
+pub struct VtdRootTable<'a> {
+    page: &'a mut IommuTablePage,
+    physical_address: u64,
+    segment: u16,
+    physical_width: u8,
+}
+
+impl<'a> VtdRootTable<'a> {
+    pub fn new(
+        page: &'a mut IommuTablePage,
+        physical_address: u64,
+        segment: u16,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        validate_table_page(physical_address, physical_width)?;
+        Ok(Self {
+            page,
+            physical_address,
+            segment,
+            physical_width,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_address
+    }
+
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub fn install_context_table(
+        &mut self,
+        bus: u8,
+        context: &VtdContextTable<'_>,
+    ) -> Result<(), IommuError> {
+        if context.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        validate_table_page(context.physical_address, self.physical_width)?;
+        let low_index = usize::from(bus) * 2;
+        if self.page.entries[low_index] & ENTRY_PRESENT != 0 {
+            return Err(IommuError::EntryAlreadyPresent);
+        }
+        self.page.entries[low_index + 1] = 0;
+        self.page.entries[low_index] = context.physical_address & ADDRESS_MASK;
+        fence(Ordering::Release);
+        self.page.entries[low_index] |= ENTRY_PRESENT;
+        Ok(())
+    }
+
+    pub fn contains_context_table(&self, bus: u8, address: u64) -> bool {
+        let low_index = usize::from(bus) * 2;
+        self.page.entries[low_index] & ENTRY_PRESENT != 0
+            && self.page.entries[low_index] & ADDRESS_MASK == (address & ADDRESS_MASK)
+            && self.page.entries[low_index + 1] == 0
+    }
+}
+
+/// Per-bus Intel VT-d context-entry page, bound to one PCI segment.
+pub struct VtdContextTable<'a> {
+    page: &'a mut IommuTablePage,
+    physical_address: u64,
+    segment: u16,
+    physical_width: u8,
+}
+
+impl<'a> VtdContextTable<'a> {
+    pub fn new(
+        page: &'a mut IommuTablePage,
+        physical_address: u64,
+        segment: u16,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        validate_table_page(physical_address, physical_width)?;
+        Ok(Self {
+            page,
+            physical_address,
+            segment,
+            physical_width,
+        })
+    }
+
+    pub const fn physical_address(&self) -> u64 {
+        self.physical_address
+    }
+
+    pub fn install_second_level(
+        &mut self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+    ) -> Result<(), IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if domain_id == 0 {
+            return Err(IommuError::InvalidDomain);
+        }
+        validate_table_page(root_address, self.physical_width)?;
+
+        let slot = (usize::from(device.device) * 8 + usize::from(device.function)) * 2;
+        if self.page.entries[slot] & ENTRY_PRESENT != 0 {
+            return Err(IommuError::EntryAlreadyPresent);
+        }
+        // TT=00 selects second-level multi-level translation. AW=2 selects a
+        // 48-bit, four-level page walk; DID occupies bits 23:8 of word 1.
+        self.page.entries[slot] = root_address & ADDRESS_MASK;
+        self.page.entries[slot + 1] = 2 | (u64::from(domain_id) << 8);
+        fence(Ordering::Release);
+        self.page.entries[slot] |= ENTRY_PRESENT;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmaPermissions {
+    pub device_read: bool,
+    pub device_write: bool,
+}
+
+/// Device-bound four-level second-level page-table builder. Supplied frames
+/// are caller-owned, pinned 4-KiB pages; this builder never activates them.
+pub struct DmaPageTables<'a> {
+    device: PciFunction,
+    pages: &'a mut [&'a mut IommuTablePage],
+    physical_pages: &'a [u64],
+    used_pages: usize,
+    physical_width: u8,
+}
+
+impl<'a> DmaPageTables<'a> {
+    pub fn new(
+        device: PciFunction,
+        pages: &'a mut [&'a mut IommuTablePage],
+        physical_pages: &'a [u64],
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        device.validate()?;
+        if pages.is_empty() || pages.len() != physical_pages.len() {
+            return Err(IommuError::InvalidPage);
+        }
+        for (index, address) in physical_pages.iter().copied().enumerate() {
+            validate_table_page(address, physical_width)?;
+            if physical_pages[..index].contains(&address) {
+                return Err(IommuError::InvalidPage);
+            }
+        }
+        for page in pages.iter_mut() {
+            page.entries.fill(0);
+        }
+        Ok(Self {
+            device,
+            pages,
+            physical_pages,
+            used_pages: 1,
+            physical_width,
+        })
+    }
+
+    pub const fn device(&self) -> PciFunction {
+        self.device
+    }
+
+    pub const fn root_address(&self) -> u64 {
+        self.physical_pages[0]
+    }
+
+    fn page_index(&self, address: u64) -> Result<usize, IommuError> {
+        self.physical_pages[..self.used_pages]
+            .iter()
+            .position(|candidate| *candidate == address)
+            .ok_or(IommuError::ForeignTable)
+    }
+
+    fn ensure_capacity(&self, count: usize) -> Result<(), IommuError> {
+        if count > self.pages.len() - self.used_pages {
+            return Err(IommuError::TableFull);
+        }
+        Ok(())
+    }
+
+    fn allocate_page(&mut self) -> usize {
+        let index = self.used_pages;
+        self.pages[index].entries.fill(0);
+        self.used_pages += 1;
+        index
+    }
+
+    fn indices(iova: u64) -> [usize; 4] {
+        [39, 30, 21, 12].map(|shift| ((iova >> shift) & 0x1ff) as usize)
+    }
+
+    fn leaf_value(
+        &self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> Result<u64, IommuError> {
+        device.validate()?;
+        if device != self.device {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let flags = (u64::from(permissions.device_read) * ENTRY_READ)
+            | (u64::from(permissions.device_write) * ENTRY_WRITE);
+        if flags == 0 {
+            return Err(IommuError::InvalidPermissions);
+        }
+        validate_table_page(iova, 48)?;
+        validate_table_page(physical, self.physical_width)?;
+        Ok(physical | flags)
+    }
+
+    fn next_table(&self, entry: u64) -> Result<Option<usize>, IommuError> {
+        if entry == 0 {
+            return Ok(None);
+        }
+        let address = entry & ADDRESS_MASK;
+        if entry != (address | SL_PERMISSIONS) {
+            return Err(IommuError::CorruptTable);
+        }
+        self.page_index(address).map(Some)
+    }
+
+    /// Add one 4-KiB device mapping. The complete missing path is capacity
+    /// checked before any entry is changed, so exhaustion leaves tables intact.
+    pub fn map_page(
+        &mut self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> Result<(), IommuError> {
+        let value = self.leaf_value(device, iova, physical, permissions)?;
+        let indices = Self::indices(iova);
+        let mut table_index = 0;
+        let mut missing = 0;
+        let mut first_missing = 4;
+        for level in 0..3 {
+            let entry = self.pages[table_index].entries[indices[level]];
+            let Some(next) = self.next_table(entry)? else {
+                first_missing = level;
+                missing = 3 - level;
+                break;
+            };
+            table_index = next;
+        }
+
+        if first_missing == 4 {
+            let leaf = self.pages[table_index].entries[indices[3]];
+            if leaf & SL_PERMISSIONS != 0 {
+                return Err(IommuError::EntryAlreadyPresent);
+            }
+            if leaf != 0 {
+                return Err(IommuError::CorruptTable);
+            }
+        }
+        self.ensure_capacity(missing)?;
+
+        table_index = 0;
+        for level in 0..3 {
+            let entry = self.pages[table_index].entries[indices[level]];
+            if entry != 0 {
+                table_index = self.page_index(entry & ADDRESS_MASK)?;
+                continue;
+            }
+            let next = self.allocate_page();
+            let next_address = self.physical_pages[next];
+            self.pages[table_index].entries[indices[level]] = next_address | SL_PERMISSIONS;
+            fence(Ordering::Release);
+            table_index = next;
+        }
+
+        self.pages[table_index].entries[indices[3]] = value;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Clear only the expected 4-KiB leaf. The serialized caller must keep
+    /// both the mapped frame and all paging structures pinned through the
+    /// required hardware invalidation and verified device quiescence.
+    pub fn unmap_page(
+        &mut self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> Result<(), IommuError> {
+        let expected = self.leaf_value(device, iova, physical, permissions)?;
+        let indices = Self::indices(iova);
+        let mut table = 0;
+        for index in &indices[..3] {
+            table = self
+                .next_table(self.pages[table].entries[*index])?
+                .ok_or(IommuError::MappingMismatch)?;
+        }
+        let leaf = &mut self.pages[table].entries[indices[3]];
+        if *leaf != expected {
+            return Err(IommuError::MappingMismatch);
+        }
+        *leaf = 0;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn translate_for_test(
+        &self,
+        device: PciFunction,
+        iova: u64,
+        access: DmaAccess,
+    ) -> Result<Option<u64>, IommuError> {
+        device.validate()?;
+        if device != self.device {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if iova >= (1_u64 << 48) {
+            return Ok(None);
+        }
+        let indices = Self::indices(iova);
+        let mut table_index = 0;
+        for index in &indices[..3] {
+            let entry = self.pages[table_index].entries[*index];
+            let Some(next) = self.next_table(entry)? else {
+                return Ok(None);
+            };
+            table_index = next;
+        }
+        let leaf = self.pages[table_index].entries[indices[3]];
+        if leaf & SL_PERMISSIONS == 0 {
+            return Ok(None);
+        }
+        let allowed = match access {
+            DmaAccess::DeviceRead => leaf & ENTRY_READ != 0,
+            DmaAccess::DeviceWrite => leaf & ENTRY_WRITE != 0,
+        };
+        Ok(allowed.then_some((leaf & ADDRESS_MASK) | (iova & (PAGE_SIZE - 1))))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmaAccess {
+    DeviceRead,
+    DeviceWrite,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acpi_backend_selection_requires_an_unambiguous_family_with_units() {
+        use FirmwareIommuBackend::*;
+
+        for (dmar, ivrs, expected) in [
+            (None, None, Unavailable),
+            (Some(0), None, Unavailable),
+            (None, Some(0), Unavailable),
+            (Some(1), None, IntelVtd),
+            (None, Some(2), AmdVi),
+            (Some(1), Some(1), Ambiguous),
+            (Some(1), Some(0), Ambiguous),
+            (Some(0), Some(1), Ambiguous),
+            (Some(0), Some(0), Ambiguous),
+        ] {
+            assert_eq!(FirmwareIommuBackend::from_acpi(dmar, ivrs), expected);
+        }
+    }
+
+    #[test]
+    fn amd_vi_fault_fields_are_decoded_from_one_record() {
+        let mut event = [0; 16];
+        event[..4].copy_from_slice(&0x4019_u32.to_le_bytes());
+        event[4..8].copy_from_slice(&0x2070_0007_u32.to_le_bytes());
+        event[8..].copy_from_slice(&0x8_0010_u64.to_le_bytes());
+        let fault = AmdViDmaFault::from_event(2, &event).unwrap();
+        assert_eq!(
+            (fault.requester, fault.domain_id, fault.address),
+            (DEVICE, 7, 0x8_0010)
+        );
+        assert!(fault.page_present);
+        assert_eq!(fault.access, Some(DmaAccess::DeviceWrite));
+        assert_eq!(fault.permission_denied, Some(true));
+
+        event[4..8].copy_from_slice(&0x2060_0007_u32.to_le_bytes());
+        let fault = AmdViDmaFault::from_event(2, &event).unwrap();
+        assert!(!fault.page_present);
+        assert_eq!(fault.access, None);
+        assert_eq!(fault.permission_denied, None);
+    }
+
+    #[test]
+    fn amd_vi_fault_decoder_rejects_other_event_formats() {
+        for (requester, flags) in [
+            (0x4019_u32, 0x3010_0007_u32), // another event code
+            (0x4019, 0x2018_0007),         // interrupt request
+            (0x4019, 0x2110_0007),         // translation request
+            (0x4019, 0x2011_0007),         // guest PASID address
+            (0x1_4019, 0x2010_0007),       // PASID bits in a legacy record
+            (0x4019, 0x2210_0007),         // reserved flag
+        ] {
+            let mut event = [0; 16];
+            event[..4].copy_from_slice(&requester.to_le_bytes());
+            event[4..8].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(
+                AmdViDmaFault::from_event(2, &event),
+                Err(IommuError::InvalidEventRecord)
+            );
+        }
+    }
+
+    #[repr(C, align(4096))]
+    struct MockMmio([u8; 8192]);
+
+    const DEVICE: PciFunction = PciFunction {
+        segment: 2,
+        bus: 0x40,
+        device: 3,
+        function: 1,
+    };
+
+    fn mock_window(backing: &mut MockMmio) -> IommuMmioWindow<'_> {
+        // SAFETY: test backing is page-aligned, remains live for the window
+        // lifetime, and models an exclusive uncached mapping.
+        unsafe {
+            IommuMmioWindow::from_mapped(
+                NonNull::new(backing.0.as_mut_ptr()).unwrap(),
+                0xfed9_0000,
+                backing.0.len(),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn mmio_window_performs_volatile_accesses_only_within_the_mapping() {
+        let mut backing = MockMmio([0; 8192]);
+        let mut window = mock_window(&mut backing);
+        window.write32(VTD_REG_GCMD, 0x1234_5678).unwrap();
+        window
+            .write64(VTD_REG_RTADDR, 0x1234_5678_9abc_def0)
+            .unwrap();
+        assert_eq!(window.read32(VTD_REG_GCMD), Ok(0x1234_5678));
+        assert_eq!(window.read64(VTD_REG_RTADDR), Ok(0x1234_5678_9abc_def0));
+        assert_eq!(window.read32(8192 - 4), Ok(0));
+        assert_eq!(window.read32(8192 - 3), Err(IommuError::RegisterOutOfRange),);
+        assert_eq!(window.read32(u64::MAX), Err(IommuError::RegisterOutOfRange),);
+        assert_eq!(window.read32(2), Err(IommuError::MisalignedRegisterAccess),);
+        assert_eq!(
+            window.write64(8192 - 4, 0),
+            Err(IommuError::RegisterOutOfRange),
+        );
+    }
+
+    #[test]
+    fn mmio_window_rejects_unaligned_and_overflowing_mappings() {
+        let mut backing = MockMmio([0; 8192]);
+        let base = NonNull::new(backing.0.as_mut_ptr()).unwrap();
+
+        // SAFETY: each call is rejected before retaining the otherwise-valid
+        // test mapping; it performs no access to the mock registers.
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xfed9_0001, 4096) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xfed9_0000, 4095) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(base, 0xffff_ffff_ffff_f000, 8192) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+        let misaligned = NonNull::new(unsafe { base.as_ptr().add(1) }).unwrap();
+        assert_eq!(
+            unsafe { IommuMmioWindow::from_mapped(misaligned, 0xfed9_0000, 4096) }.err(),
+            Some(IommuError::InvalidMmioMapping),
+        );
+    }
+
+    fn valid_cap() -> (u32, u64, u64) {
+        let version = 0x10;
+        let cap = (47_u64 << 16) | (1 << 10) | 3;
+        let ecap = (1 << 3) | (1 << 4);
+        (version, cap, ecap)
+    }
+
+    #[test]
+    fn vtd_capability_validation_requires_usable_four_level_walk() {
+        let (version, cap, ecap) = valid_cap();
+        let caps = VtdCapabilities::from_snapshot(0xfed9_0000, 48, version, cap, ecap).unwrap();
+        assert_eq!(caps.major_version, 1);
+        assert_eq!(caps.minor_version, 0);
+        assert_eq!(caps.maximum_guest_address_width, 48);
+        assert_eq!(caps.domain_count, 128);
+        assert!(caps.interrupt_remapping);
+        assert!(caps.extended_interrupt_mode);
+
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0, 48, version, cap, ecap),
+            Err(IommuError::InvalidRegisterBase),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0001, 48, version, cap, ecap),
+            Err(IommuError::InvalidRegisterBase),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 48, 0, cap, ecap),
+            Err(IommuError::InvalidRegisterVersion),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 48, version, cap & !(1 << 10), ecap),
+            Err(IommuError::UnsupportedGuestWidth),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 48, version, cap & !(1 << 16), ecap),
+            Err(IommuError::UnsupportedGuestWidth),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xfed9_0000, 47, version, cap, ecap),
+            Err(IommuError::UnsupportedGuestWidth),
+        );
+        assert_eq!(
+            VtdCapabilities::from_snapshot(0xffff_ffff_ffff_f000, 48, version, cap, ecap),
+            Err(IommuError::InvalidRegisterBase),
+        );
+    }
+
+    #[test]
+    fn amd_vi_metadata_requires_a_complete_bounded_register_window() {
+        assert_eq!(
+            AmdViCapabilities::from_snapshot(0xfed8_0000, 48, 2, 0x20, 0xfeed_beef,),
+            Ok(AmdViCapabilities {
+                register_base: 0xfed8_0000,
+                segment: 2,
+                major_version: 2,
+                minor_version: 0,
+                extended_features: 0xfeed_beef,
+            }),
+        );
+        assert_eq!(
+            AmdViCapabilities::from_snapshot(0xfed8_0000, 48, 2, 0, 0),
+            Err(IommuError::InvalidRegisterVersion),
+        );
+        assert_eq!(
+            AmdViCapabilities::from_snapshot(0xffff_ffff_ffff_f000, 48, 0, 0x10, 0),
+            Err(IommuError::InvalidRegisterBase),
+        );
+    }
+
+    #[test]
+    fn amd_vi_device_table_encodes_exact_segment_bound_translation_entries() {
+        let amd_device = PciFunction {
+            segment: 2,
+            bus: 0,
+            device: 3,
+            function: 1,
+        };
+        let permissions = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+        let mut table_page = IommuTablePage::zeroed();
+        let mut table =
+            AmdViDeviceTable::new(core::slice::from_mut(&mut table_page), &[0x20_000], 2, 48)
+                .unwrap();
+        assert_eq!(table.physical_address(), 0x20_000);
+        assert_eq!(table.register_value(), 0x20_000);
+        table
+            .install_translation(amd_device, 17, 0x30_000, permissions)
+            .unwrap();
+        assert!(table.contains_translation(amd_device, 17, 0x30_000, permissions));
+        let entry = 25 * 4;
+        assert_eq!(
+            table.pages[0].entries[entry],
+            0x30_000
+                | AMDVI_DTE_VALID
+                | AMDVI_DTE_TRANSLATION_VALID
+                | AMDVI_DTE_MODE_4_LEVEL
+                | AMDVI_DTE_READ
+        );
+        assert_eq!(table.pages[0].entries[entry + 1], 17);
+        assert_eq!(table.pages[0].entries[entry + 2], 0);
+        assert_eq!(table.pages[0].entries[entry + 3], 0);
+        assert_eq!(
+            table.install_translation(amd_device, 17, 0x30_000, permissions),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+        assert_eq!(
+            table.install_translation(
+                PciFunction {
+                    segment: 3,
+                    ..amd_device
+                },
+                17,
+                0x30_000,
+                permissions,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            table.install_translation(amd_device, 0, 0x30_000, permissions),
+            Err(IommuError::InvalidDomain),
+        );
+        assert_eq!(
+            table.install_translation(
+                amd_device,
+                18,
+                0x30_000,
+                DmaPermissions {
+                    device_read: false,
+                    device_write: false,
+                },
+            ),
+            Err(IommuError::InvalidPermissions),
+        );
+    }
+
+    #[test]
+    fn amd_vi_device_table_checks_contiguous_size_and_device_bounds() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        let table = AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x41_000], 0, 48).unwrap();
+        assert_eq!(table.register_value(), 0x40_001);
+
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        assert_eq!(
+            AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x42_000], 0, 48).err(),
+            Some(IommuError::InvalidPage),
+        );
+
+        let high_device = PciFunction {
+            segment: 0,
+            bus: 0,
+            device: 31,
+            function: 7,
+        };
+        let mut single_page = IommuTablePage::zeroed();
+        let mut table =
+            AmdViDeviceTable::new(core::slice::from_mut(&mut single_page), &[0x50_000], 0, 48)
+                .unwrap();
+        assert_eq!(
+            table.install_translation(
+                high_device,
+                1,
+                0x60_000,
+                DmaPermissions {
+                    device_read: true,
+                    device_write: true,
+                },
+            ),
+            Err(IommuError::InvalidDevice),
+        );
+    }
+
+    #[test]
+    fn amd_vi_command_ring_encodes_invalidations_and_completion_with_bounds() {
+        let mut page = AmdViCommandPage::zeroed();
+        let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 4080).unwrap();
+        assert_eq!(commands.physical_address(), 0x70_000);
+        assert_eq!(commands.register_value(), 0x0800_0000_0007_0000);
+        let length = 1_usize << ((commands.register_value() >> 56) & 0x0f);
+        assert_eq!(length * 16, 4096);
+        assert_eq!(
+            commands.invalidate_device_table_entry(DEVICE, 0),
+            Err(IommuError::TableFull),
+        );
+        assert_eq!(commands.tail(), 4080);
+
+        assert_eq!(commands.invalidate_device_table_entry(DEVICE, 16), Ok(0),);
+        assert_eq!(
+            commands.page.entries[255].words,
+            [AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE | 0x4019, 0,],
+        );
+        assert_eq!(commands.completion_wait(0x80_008, 0x1234, 32), Ok(16),);
+        assert_eq!(
+            commands.page.entries[0].words,
+            [AMDVI_COMMAND_COMPLETION_WAIT | 0x80_009, 0x1234,],
+        );
+        assert_eq!(
+            commands.completion_wait(0x80_004, 0, 32),
+            Err(IommuError::InvalidPage),
+        );
+        assert_eq!(
+            commands.invalidate_device_table_entry(
+                PciFunction {
+                    segment: 3,
+                    ..DEVICE
+                },
+                32,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            AmdViCommandBuffer::new(&mut AmdViCommandPage::zeroed(), 0x70_000, 2, 48, 8).err(),
+            Some(IommuError::InvalidPage),
+        );
+    }
+
+    #[test]
+    fn root_and_context_entries_are_segment_bound_and_not_overwritable() {
+        let mut root_storage = IommuTablePage::zeroed();
+        let mut context_storage = IommuTablePage::zeroed();
+        let mut root = VtdRootTable::new(&mut root_storage, 0x1000, 2, 48).unwrap();
+        assert_eq!(root.physical_address(), 0x1000);
+        assert_eq!(root.segment(), 2);
+        let context = VtdContextTable::new(&mut context_storage, 0x2000, 2, 48).unwrap();
+        root.install_context_table(DEVICE.bus, &context).unwrap();
+        assert!(root.contains_context_table(DEVICE.bus, 0x2000));
+        let root_entry = usize::from(DEVICE.bus) * 2;
+        assert_eq!(root.page.entries[root_entry], 0x2001);
+        assert_eq!(root.page.entries[root_entry + 1], 0);
+        assert_eq!(
+            root.install_context_table(DEVICE.bus, &context),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+
+        let mut other_segment_storage = IommuTablePage::zeroed();
+        let other_segment =
+            VtdContextTable::new(&mut other_segment_storage, 0x4000, 3, 48).unwrap();
+        let mut other_root_storage = IommuTablePage::zeroed();
+        let mut other_root = VtdRootTable::new(&mut other_root_storage, 0x5000, 2, 48).unwrap();
+        assert_eq!(
+            other_root.install_context_table(DEVICE.bus, &other_segment),
+            Err(IommuError::DeviceMismatch),
+        );
+
+        let mut context_storage = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_storage, 0x2000, 2, 48).unwrap();
+        context.install_second_level(DEVICE, 7, 0x3000).unwrap();
+        assert_eq!(
+            context.install_second_level(DEVICE, 8, 0x4000),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+        assert_eq!(
+            context.install_second_level(
+                PciFunction {
+                    segment: 3,
+                    ..DEVICE
+                },
+                9,
+                0x5000,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+    }
+
+    #[test]
+    fn page_tables_enforce_device_permissions_and_preserve_iova_offsets() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        assert_eq!(tables.device(), DEVICE);
+        assert_eq!(tables.root_address(), physical[0]);
+        let read_only = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+        tables
+            .map_page(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only)
+            .unwrap();
+        assert_eq!(
+            tables
+                .translate_for_test(DEVICE, 0x1_2345_abc, DmaAccess::DeviceRead)
+                .unwrap(),
+            Some(0x8_7654_abc),
+        );
+        assert_eq!(
+            tables.translate_for_test(DEVICE, 0x1_2345_000, DmaAccess::DeviceWrite),
+            Ok(None),
+        );
+        assert_eq!(
+            tables.translate_for_test(
+                PciFunction {
+                    function: 2,
+                    ..DEVICE
+                },
+                0x1_2345_000,
+                DmaAccess::DeviceRead,
+            ),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            tables.map_page(DEVICE, 0x1_2345_000, 0xa_0000, read_only),
+            Err(IommuError::EntryAlreadyPresent),
+        );
+    }
+
+    #[test]
+    fn page_table_construction_rejects_bad_frames_and_mapping_permissions() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        assert_eq!(
+            DmaPageTables::new(DEVICE, &mut pages.each_mut(), &[0x1000, 0x1000], 48).err(),
+            Some(IommuError::InvalidPage),
+        );
+
+        let mut pages = [const { IommuTablePage::zeroed() }; 1];
+        let physical = [0x10_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        assert_eq!(
+            tables.map_page(
+                DEVICE,
+                0x1000,
+                0x20_000,
+                DmaPermissions {
+                    device_read: false,
+                    device_write: false,
+                },
+            ),
+            Err(IommuError::InvalidPermissions),
+        );
+        assert_eq!(
+            tables.map_page(
+                DEVICE,
+                0x1000,
+                0x20_000,
+                DmaPermissions {
+                    device_read: true,
+                    device_write: false,
+                },
+            ),
+            Err(IommuError::TableFull),
+        );
+        assert_eq!(tables.used_pages, 1);
+        assert_eq!(
+            DmaPageTables::new(
+                PciFunction {
+                    device: 32,
+                    ..DEVICE
+                },
+                &mut pages.each_mut(),
+                &physical,
+                48,
+            )
+            .err(),
+            Some(IommuError::InvalidDevice),
+        );
+    }
+
+    #[test]
+    fn revocation_preserves_exact_vtd_leaf_permissions_and_adjacent_mappings() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical_pages = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical_pages, 48).unwrap();
+        let write_only = DmaPermissions {
+            device_read: false,
+            device_write: true,
+        };
+        let read_only = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+        tables
+            .map_page(DEVICE, 0x1000, 0x20_000, write_only)
+            .unwrap();
+        tables
+            .map_page(DEVICE, 0x2000, 0x21_000, read_only)
+            .unwrap();
+        assert_eq!(tables.pages[3].entries[1], 0x20_000 | ENTRY_WRITE);
+        assert_eq!(
+            tables.translate_for_test(DEVICE, 0x1000, DmaAccess::DeviceRead),
+            Ok(None)
+        );
+        assert_eq!(
+            tables.translate_for_test(DEVICE, 0x1000, DmaAccess::DeviceWrite),
+            Ok(Some(0x20_000))
+        );
+        assert_eq!(
+            tables.map_page(DEVICE, 0x1000, 0x22_000, read_only),
+            Err(IommuError::EntryAlreadyPresent)
+        );
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x21_000, write_only),
+            Err(IommuError::MappingMismatch)
+        );
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x20_000, read_only),
+            Err(IommuError::MappingMismatch)
+        );
+        tables
+            .unmap_page(DEVICE, 0x1000, 0x20_000, write_only)
+            .unwrap();
+        assert_eq!(tables.pages[3].entries[1], 0);
+        assert_eq!(tables.pages[3].entries[2], 0x21_000 | ENTRY_READ);
+        assert_eq!(tables.used_pages, 4);
+        assert_eq!(
+            tables.unmap_page(DEVICE, 0x1000, 0x20_000, write_only),
+            Err(IommuError::MappingMismatch)
+        );
+    }
+
+    #[test]
+    fn all_intermediate_entries_must_reference_owned_table_frames() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        tables.pages[0].entries[0] = 0x90_000 | ENTRY_PRESENT | ENTRY_READ | ENTRY_WRITE;
+        assert_eq!(
+            tables.map_page(
+                DEVICE,
+                0x1000,
+                0x20_000,
+                DmaPermissions {
+                    device_read: true,
+                    device_write: true,
+                },
+            ),
+            Err(IommuError::ForeignTable),
+        );
+    }
+}

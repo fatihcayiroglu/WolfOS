@@ -29,10 +29,60 @@ impl DisplayVendor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayModel {
+    QemuStandardVga,
+    QemuQxl,
+    VirtioGpu,
+    Unknown,
+}
+
+impl DisplayModel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QemuStandardVga => "qemu-standard-vga",
+            Self::QemuQxl => "qemu-qxl",
+            Self::VirtioGpu => "virtio-gpu",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayIdentity {
     pub vendor_id: u16,
     pub device_id: u16,
     pub family: DisplayVendor,
+    pub model: DisplayModel,
+}
+
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticProbe {
+    /// QEMU-only PCI capability observation; never binds or initializes a driver.
+    VirtioGpuPciReadOnly,
+}
+
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
+impl DiagnosticProbe {
+    pub const fn permits_device_writes(self) -> bool {
+        false
+    }
+}
+
+/// Closed exact-ID match for the existing feature-gated QEMU PCI observer.
+/// A match is diagnostic eligibility, not trust or permission to bind a driver.
+#[cfg(any(feature = "qemu-virtio-gpu-pci-smoke", test))]
+pub const fn diagnostic_probe(
+    vendor_id: u16,
+    device_id: u16,
+    class: u8,
+    subclass: u8,
+) -> Option<DiagnosticProbe> {
+    if vendor_id == 0x1af4 && device_id == 0x1050 && class == 0x03 && subclass == 0x00 {
+        Some(DiagnosticProbe::VirtioGpuPciReadOnly)
+    } else {
+        None
+    }
 }
 
 impl DisplayIdentity {
@@ -50,7 +100,13 @@ impl DisplayIdentity {
             0x1af4 => DisplayVendor::Virtio,
             _ => DisplayVendor::Other,
         };
-        Some(Self { vendor_id, device_id, family })
+        let model = match (vendor_id, device_id) {
+            (0x1234, 0x1111) => DisplayModel::QemuStandardVga,
+            (0x1b36, 0x0100) => DisplayModel::QemuQxl,
+            (0x1af4, 0x1050) => DisplayModel::VirtioGpu,
+            _ => DisplayModel::Unknown,
+        };
+        Some(Self { vendor_id, device_id, family, model })
     }
 }
 
@@ -115,6 +171,35 @@ mod tests {
     }
 
     #[test]
+    fn exact_known_pci_ids_identify_models_without_claiming_driver_support() {
+        for (vendor_id, device_id, expected) in [
+            (0x1234, 0x1111, DisplayModel::QemuStandardVga),
+            (0x1b36, 0x0100, DisplayModel::QemuQxl),
+            (0x1af4, 0x1050, DisplayModel::VirtioGpu),
+        ] {
+            let identity = DisplayIdentity::from_pci(vendor_id, device_id, 0x03).unwrap();
+            assert_eq!(identity.model, expected);
+            let plan = early_boot_plan(true);
+            assert!(!plan.native_driver_loaded && !plan.native_acceleration);
+        }
+    }
+
+    #[test]
+    fn nearby_or_unlisted_ids_remain_unknown_models() {
+        for (vendor_id, device_id) in [
+            (0x1234, 0x1112),
+            (0x1b36, 0x0101),
+            (0x1af4, 0x1051),
+            (0x10de, 0x2222),
+        ] {
+            assert_eq!(
+                DisplayIdentity::from_pci(vendor_id, device_id, 0x03).unwrap().model,
+                DisplayModel::Unknown,
+            );
+        }
+    }
+
+    #[test]
     fn reject_non_display_pci_classes() {
         for class in [0x00, 0x01, 0x02, 0x04, 0x06, 0x0c, 0xff] {
             assert_eq!(DisplayIdentity::from_pci(0x10de, 0x1234, class), None);
@@ -161,5 +246,26 @@ mod tests {
         assert_eq!(DisplayVendor::Qemu.label(), "qemu");
         assert_eq!(DisplayVendor::Virtio.label(), "virtio");
         assert_eq!(DisplayVendor::Other.label(), "other");
+    }
+
+    #[test]
+    fn exact_virtio_gpu_match_is_diagnostic_and_never_authorizes_writes() {
+        let probe = diagnostic_probe(0x1af4, 0x1050, 0x03, 0x00).unwrap();
+        assert_eq!(probe, DiagnosticProbe::VirtioGpuPciReadOnly);
+        assert!(!probe.permits_device_writes());
+    }
+
+    #[test]
+    fn diagnostic_match_fails_closed_for_nearby_or_non_display_devices() {
+        for (vendor, device, class, subclass) in [
+            (0x1af4, 0x1051, 0x03, 0x00),
+            (0x1af4, 0x1040, 0x03, 0x00),
+            (0x1af4, 0x1050, 0x02, 0x00),
+            (0x1af4, 0x1050, 0x03, 0x01),
+            (0x1234, 0x1050, 0x03, 0x00),
+            (0xffff, 0xffff, 0x03, 0x00),
+        ] {
+            assert_eq!(diagnostic_probe(vendor, device, class, subclass), None);
+        }
     }
 }

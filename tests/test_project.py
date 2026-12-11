@@ -27,6 +27,12 @@ class WolfP0ContractTests(unittest.TestCase):
             self.assertIn(marker, main)
         cpu = (ROOT / "kernel/src/cpu.rs").read_text()
         self.assertIn("WOLFOS_CPU_OK", cpu)
+        self.assertIn("max_basic={:x}", cpu)
+        self.assertIn("max_extended={:x}", cpu)
+        self.assertIn("brand={}", cpu)
+        identity = (ROOT / "kernel/src/cpu_identity.rs").read_text()
+        self.assertIn("pub struct Snapshot", identity)
+        self.assertIn("pub x2apic: bool", identity)
         self.assertIn("WOLFOS_CPU_OK", (ROOT / "scripts/smoke.py").read_text())
         self.assertIn("returncode != 33", (ROOT / "scripts/smoke.py").read_text())
 
@@ -72,7 +78,8 @@ class WolfP0ContractTests(unittest.TestCase):
         main = (ROOT / "kernel/src/main.rs").read_text()
         smoke = (ROOT / "scripts/smoke.py").read_text()
         self.assertIn("pci::discover()", main)
-        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
+        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_GPU_MODEL",
+                       "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
             self.assertIn(marker, smoke)
         for symbol in ("CONFIG_ADDRESS", "CONFIG_DATA", "0x8000_0000u32",
                        "vendor == 0xffff", "0x03 =>"):
