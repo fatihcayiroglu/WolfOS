@@ -80,6 +80,42 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
+/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
+/// None if absent or if more than one is present.
+#[cfg(feature = "edu-msi-smoke")]
+pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
+    let mut found = None;
+    for device in 0..32u8 {
+        for function in 0..8u8 {
+            let identity = read_u32(0, device, function, 0x00);
+            if identity == 0x11e8_1234 {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(PciAddress { bus: 0, device, function });
+            }
+        }
+    }
+    found
+}
+
+/// QEMU-only MSI proof: the function's whole legacy configuration header.
+#[cfg(feature = "edu-msi-smoke")]
+pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
+    let mut config = [0u8; 256];
+    for offset in (0..256).step_by(4) {
+        let value = read_u32(address.bus, address.device, address.function, offset as u8);
+        config[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    config
+}
+
+/// QEMU-only MSI proof: read one aligned dword of configuration space.
+#[cfg(feature = "edu-msi-smoke")]
+pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
+    read_u32(address.bus, address.device, address.function, offset)
+}
+
 #[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
