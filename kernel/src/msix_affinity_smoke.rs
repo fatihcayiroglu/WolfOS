@@ -129,6 +129,11 @@ static HOLD_ROUND: AtomicU64 = AtomicU64::new(0);
 /// first handler of a round: when entries share an AP, its later handlers
 /// in that round must not wait for CPUs that have already left theirs.
 static HELD_ROUND: [AtomicU64; MAX_BOOT_CPUS] = [const { AtomicU64::new(0) }; MAX_BOOT_CPUS];
+/// CPUs that have entered their first handler of the current round. A
+/// holding handler waits on this count, which only grows within a round,
+/// rather than on `INSIDE`: a CPU that arrives last does not hold, so it
+/// can enter and leave before a holder samples `INSIDE` at the target.
+static ROUND_ARRIVED: AtomicUsize = AtomicUsize::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static READY: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 static DONE: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
@@ -178,10 +183,15 @@ fn on_message(entry: usize) {
     // is inside at most one handler: INSIDE counts CPUs.
     let inside = INSIDE.fetch_add(1, Ordering::AcqRel) + 1;
     ROUND_MAX.fetch_max(inside, Ordering::AcqRel);
+    // Counted after INSIDE, so a holder that sees the target knows every
+    // other first handler has already been counted inside with it.
+    if first_in_round {
+        ROUND_ARRIVED.fetch_add(1, Ordering::AcqRel);
+    }
     if first_in_round && HOLD.load(Ordering::Acquire) {
         let target = HOLD_TARGET.load(Ordering::Acquire);
         for _ in 0..HOLD_SPINS {
-            if INSIDE.load(Ordering::Acquire) >= target || !HOLD.load(Ordering::Acquire) {
+            if ROUND_ARRIVED.load(Ordering::Acquire) >= target || !HOLD.load(Ordering::Acquire) {
                 break;
             }
             core::hint::spin_loop();
@@ -965,6 +975,7 @@ fn phases(device: &Device, aps: &[Ap]) -> Option<Evidence> {
     let mut concurrent_min = usize::MAX;
     for round in 0..ROUNDS {
         ROUND_MAX.store(0, Ordering::Release);
+        ROUND_ARRIVED.store(0, Ordering::Release);
         HOLD_ROUND.store(round as u64 + 1, Ordering::Release);
         HOLD.store(true, Ordering::Release);
         let Some(counts) = raise_and_count(device, ALL_CAUSES, &watch) else {
