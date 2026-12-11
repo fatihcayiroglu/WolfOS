@@ -14,6 +14,43 @@ import time
 
 TIMEOUT = 40
 
+IOAPIC_ROUTE = re.compile(
+    rb"(?m)^WOLFOS_PS2_IOAPIC_ROUTE_OK isa_irq=1 gsi=1 pin=1 vector=0x21 dest=0 pic=masked\r?$"
+)
+IOAPIC_IRQ = re.compile(
+    rb"(?m)^WOLFOS_PS2_IOAPIC_IRQ_OK keys=(\d+) irqs=(\d+) eois=(\d+) spurious=0 "
+    rb"pic=masked lapic_idle=1 entry_idle=1\r?$"
+)
+PS2_IRQ = re.compile(
+    rb"(?m)^WOLFOS_PS2_IRQ_OK keys=(\d+) irqs=(\d+) eois=(\d+) drops=(\d+) pixels=verified\r?$"
+)
+IOAPIC_FORBIDDEN = (b"WOLFOS_PS2_IOAPIC_ERROR", b"WOLFOS_PS2_IOAPIC_TEST_FAILED", b"WOLFOS_PS2_IRQ_FAILED")
+
+
+def check_ioapic_evidence(output: bytes) -> str | None:
+    """Return why the I/O APIC keyboard evidence is incomplete, or None.
+
+    On q35 ISA IRQ1 has no source override, so it must arrive on GSI 1, pin 1
+    of the verified I/O APIC, with the PIC masked for the whole proof.
+    """
+    for marker in IOAPIC_FORBIDDEN:
+        if marker in output:
+            return f"forbidden marker {marker.decode()}"
+    routes = list(IOAPIC_ROUTE.finditer(output))
+    proofs = list(IOAPIC_IRQ.finditer(output))
+    irqs = list(PS2_IRQ.finditer(output))
+    if len(routes) != 1 or len(proofs) != 1 or len(irqs) != 1:
+        return "need exactly one route, one I/O APIC IRQ proof and one PS/2 IRQ proof"
+    ready = output.find(b"WOLFOS_PS2_IRQ_READY")
+    if not (routes[0].end() < ready < proofs[0].start() < irqs[0].start()):
+        return "route must precede IRQ1 start, and the I/O APIC proof the PS/2 proof"
+    keys, count, eois = map(int, proofs[0].groups())
+    if (keys, count, eois) != tuple(map(int, irqs[0].groups()[:3])):
+        return "I/O APIC and PS/2 proofs disagree"
+    if keys != 7 or count < keys or eois != count or int(irqs[0].group(4)) != 0:
+        return "IRQ1 count, EOI count or queue drops wrong"
+    return None
+
 
 def wait_for(proc: subprocess.Popen[bytes], output: bytearray, marker: bytes) -> None:
     deadline = time.monotonic() + TIMEOUT
@@ -47,12 +84,13 @@ def connect_monitor(path: pathlib.Path) -> socket.socket:
 
 def main() -> int:
     help_mode = len(sys.argv) == 3 and sys.argv[2] == "--help-mode"
-    irq_mode = len(sys.argv) == 3 and sys.argv[2] == "--irq-mode"
+    ioapic_mode = len(sys.argv) == 3 and sys.argv[2] == "--ioapic-mode"
+    irq_mode = len(sys.argv) == 3 and sys.argv[2] in ("--irq-mode", "--ioapic-mode")
     overflow_mode = len(sys.argv) == 3 and sys.argv[2] == "--overflow-mode"
     edit_mode = len(sys.argv) == 3 and sys.argv[2] == "--edit-mode"
     info_mode = len(sys.argv) == 4 and sys.argv[2] == "--info-mode" and sys.argv[3] in ("mem", "pci", "cpu")
     if not (len(sys.argv) == 2 or help_mode or info_mode or edit_mode or irq_mode or overflow_mode):
-        print("usage: ps2_graphics_smoke.py image.iso [--help-mode | --edit-mode | --irq-mode | --overflow-mode | --info-mode mem|pci|cpu]")
+        print("usage: ps2_graphics_smoke.py image.iso [--help-mode | --edit-mode | --irq-mode | --ioapic-mode | --overflow-mode | --info-mode mem|pci|cpu]")
         return 2
     iso = pathlib.Path(sys.argv[1]).resolve()
     if not iso.is_file():
@@ -189,7 +227,13 @@ def main() -> int:
                         count, irqs, eois, dropped = map(int, match.groups())
                         if count != 7 or irqs < count or eois != irqs or dropped != 0:
                             raise RuntimeError("IRQ1 did not acknowledge every hardware event or queue lost data")
-                        print(f"PASS: actual PIC IRQ1 queued PS/2 bytes, irqs={irqs}, EOI={eois}, framebuffer verified")
+                        if ioapic_mode:
+                            reason = check_ioapic_evidence(bytes(output))
+                            if reason:
+                                raise RuntimeError(f"I/O APIC keyboard evidence: {reason}")
+                            print(f"PASS: keyboard IRQ1 via I/O APIC GSI 1 with PIC masked, irqs={irqs}, LAPIC EOI={eois}")
+                        else:
+                            print(f"PASS: actual PIC IRQ1 queued PS/2 bytes, irqs={irqs}, EOI={eois}, framebuffer verified")
                     else:
                         print("PASS: independent keyboard HELP command and framebuffer text")
                 else:

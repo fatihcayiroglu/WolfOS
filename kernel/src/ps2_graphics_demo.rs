@@ -248,6 +248,25 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
                                     serial::write_line("WOLFOS_PS2_IRQ_FAILED missing_ack_or_dropped");
                                     crate::halt_forever();
                                 }
+                                #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+                                {
+                                    // Every counted IRQ1 came through the
+                                    // I/O APIC only if the PIC never left
+                                    // fully masked.
+                                    let (pic_masked, spurious, lapic_idle, entry_idle) =
+                                        crate::ps2_ioapic_route::finish(crate::ps2_irq::VECTOR);
+                                    if !pic_masked || spurious != 0 || !lapic_idle || !entry_idle {
+                                        serial::write_fmt(format_args!(
+                                            "WOLFOS_PS2_IOAPIC_TEST_FAILED pic_masked={} spurious={} lapic_idle={} entry_idle={}\n",
+                                            u8::from(pic_masked), spurious, u8::from(lapic_idle), u8::from(entry_idle),
+                                        ));
+                                        crate::halt_forever();
+                                    }
+                                    serial::write_fmt(format_args!(
+                                        "WOLFOS_PS2_IOAPIC_IRQ_OK keys={} irqs={} eois={} spurious=0 pic=masked lapic_idle=1 entry_idle=1\n",
+                                        accepted, irqs, eois,
+                                    ));
+                                }
                                 serial::write_fmt(format_args!(
                                     "WOLFOS_PS2_IRQ_OK keys={} irqs={} eois={} drops={} pixels=verified\n",
                                     accepted, irqs, eois, dropped,
