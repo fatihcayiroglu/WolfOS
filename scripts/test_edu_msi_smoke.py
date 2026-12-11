@@ -9,10 +9,10 @@ SMP = "WOLFOS_SMP_APS_OK total=4 bsp_lapic=0 ap_acks=3"
 
 
 def ok(msis=8, eoi=8, spurious=0, after_disable=0, disabled_raise=1, intx=1, idle=1,
-       restored=1, bdf="00:02.0"):
+       restored=1, bdf="00:02.0", exact=1):
     return (
         f"WOLFOS_EDU_MSI_OK bdf={bdf} cap=0x40 bits64=1 per_vector_mask=0 multiple_capable=0 "
-        f"vector=0x42 dest=0 address=0xfee00000 data=0x42 raises=8 msis={msis} eoi={eoi} "
+        f"vector=0x42 dest=0 address=0xfee00000 data=0x42 raises=8 per_raise_exact={exact} msis={msis} eoi={eoi} "
         f"spurious={spurious} disabled_raise={disabled_raise} disabled_intx_status={intx} "
         f"after_disable={after_disable} lapic_idle={idle} restored={restored}"
     )
@@ -52,7 +52,7 @@ class EduMsiEvidenceTests(unittest.TestCase):
 
     def test_weak_negative_or_restore_evidence_is_rejected(self):
         for line in (ok(after_disable=1), ok(disabled_raise=0), ok(intx=0), ok(idle=0),
-                     ok(restored=0)):
+                     ok(restored=0), ok(exact=0)):
             self.assertIsNotNone(check_evidence(log(BEGIN, line, "WOLFOS_BOOT_OK"), 1), line)
 
     def test_mismatched_function_or_message_is_rejected(self):

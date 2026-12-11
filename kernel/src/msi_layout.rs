@@ -112,8 +112,8 @@ pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
         if pointer == 0 {
             return Err(MsiError::NoMsiCapability);
         }
-        // Capabilities live after the 64-byte header; the MSI body needs up
-        // to 0x0e bytes past its start (64-bit data word).
+        // Capabilities live after the 64-byte header and need at least their
+        // 4-byte header in range; the MSI body span is checked below.
         if pointer < 0x40 || usize::from(pointer) + 4 > config.len() {
             return Err(MsiError::BadCapabilityPointer);
         }

@@ -10,7 +10,8 @@
 //! Evidence it collects:
 //! - the capability is found by walking the function's own capability list
 //!   (`msi_layout::find_msi`), and the programmed address/data read back;
-//! - each EDU interrupt raise produces exactly one interrupt on a vector
+//! - each EDU interrupt raise produces exactly one interrupt (checked after
+//!   every raise, not only in total) on a vector
 //!   nothing else in this flavor uses, acknowledged with one LAPIC EOI;
 //! - with MSI disabled again, a raise that the device records (its status
 //!   register and the PCI INTx status bit both show it) delivers nothing,
@@ -55,6 +56,9 @@ const MAX_SPINS: u64 = 50_000_000;
 /// IF=1 spins after the MSI-disabled raise; the enabled phase shows a
 /// message lands well inside this.
 const NEGATIVE_SPINS: u64 = 5_000_000;
+/// IF=1 spins after each delivery before checking that the raise produced
+/// exactly one message.
+const SETTLE_SPINS: u64 = 500_000;
 const PIC_MASTER_DATA: u16 = 0x21;
 const PIC_SLAVE_DATA: u16 = 0xa1;
 
@@ -223,6 +227,10 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     if cap.enabled() {
         return fail("msi_already_enabled");
     }
+    // Mask and pending dwords are not saved or restored here.
+    if cap.per_vector_masking() {
+        return fail("per_vector_mask_unsupported");
+    }
     let original_command = u16::from_le_bytes([config[4], config[5]]);
     if original_command & COMMAND_BUS_MASTER != 0 {
         return fail("bus_master_already_enabled");
@@ -256,21 +264,17 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
             );
             let restored = restore(function, cap, saved);
             let unmapped = unmap_device_page(&mut mapper, EDU_SLOT, bar0);
+            if !restored {
+                serial::write_line("WOLFOS_EDU_MSI_ERROR reason=restore_mismatch");
+            }
+            if !unmapped {
+                serial::write_line("WOLFOS_EDU_MSI_ERROR reason=edu_unmap_failed");
+            }
             match outcome {
                 Some(evidence) if restored && unmapped => {
                     report(function, cap, bsp_lapic_id, address_low, message, evidence)
                 }
-                Some(_) => fail(if unmapped {
-                    "restore_mismatch"
-                } else {
-                    "edu_unmap_failed"
-                }),
-                None => {
-                    if !restored {
-                        serial::write_line("WOLFOS_EDU_MSI_ERROR reason=restore_mismatch");
-                    }
-                    false
-                }
+                _ => false,
             }
         }
         Err(reason) => fail(reason),
@@ -283,6 +287,7 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
 }
 
 struct Evidence {
+    per_raise_exact: bool,
     msis: u64,
     eois: u64,
     spurious: u64,
@@ -300,7 +305,8 @@ fn report(
     message: u16,
     evidence: Evidence,
 ) -> bool {
-    let ok = evidence.msis == RAISES
+    let ok = evidence.per_raise_exact
+        && evidence.msis == RAISES
         && evidence.eois == evidence.msis
         && evidence.disabled_status
         && evidence.disabled_intx
@@ -308,7 +314,8 @@ fn report(
         && evidence.lapic_idle;
     if !ok {
         serial::write_fmt(format_args!(
-            "WOLFOS_EDU_MSI_ERROR reason=evidence msis={} eoi={} spurious={} disabled_raise={} disabled_intx_status={} after_disable={} lapic_idle={} restored=1\n",
+            "WOLFOS_EDU_MSI_ERROR reason=evidence per_raise_exact={} msis={} eoi={} spurious={} disabled_raise={} disabled_intx_status={} after_disable={} lapic_idle={} restored=1\n",
+            u8::from(evidence.per_raise_exact),
             evidence.msis,
             evidence.eois,
             evidence.spurious,
@@ -320,7 +327,7 @@ fn report(
         return false;
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_EDU_MSI_OK bdf={:02x}:{:02x}.{} cap={:#x} bits64={} per_vector_mask={} multiple_capable={} vector={:#x} dest={} address={:#x} data={:#x} raises={} msis={} eoi={} spurious={} disabled_raise=1 disabled_intx_status=1 after_disable=0 lapic_idle=1 restored=1\n",
+        "WOLFOS_EDU_MSI_OK bdf={:02x}:{:02x}.{} cap={:#x} bits64={} per_vector_mask={} multiple_capable={} vector={:#x} dest={} address={:#x} data={:#x} raises={} per_raise_exact=1 msis={} eoi={} spurious={} disabled_raise=1 disabled_intx_status=1 after_disable=0 lapic_idle=1 restored=1\n",
         function.bus,
         function.device,
         function.function,
@@ -390,7 +397,13 @@ fn run(
     else {
         outb(PIC_MASTER_DATA, pic_masks as u8);
         outb(PIC_SLAVE_DATA, (pic_masks >> 8) as u8);
-        fail("invalid_svr");
+        let pic_restored = inb(PIC_MASTER_DATA) == pic_masks as u8
+            && inb(PIC_SLAVE_DATA) == (pic_masks >> 8) as u8;
+        fail(if pic_restored {
+            "invalid_svr"
+        } else {
+            "invalid_svr_pic_not_restored"
+        });
         return None;
     };
     lapic_write(svr_offset, enabled_svr);
@@ -412,8 +425,11 @@ fn run(
     ));
 
     x86_64::instructions::interrupts::enable();
+    // Each raise must produce exactly one message: it arrives, and after a
+    // settle period the count is still exactly the number of raises so far.
+    let mut per_raise_exact = enabled;
     for raise in 1..=RAISES {
-        if !enabled {
+        if !per_raise_exact {
             break;
         }
         edu_write(EDU_IRQ_RAISE, EDU_IRQ_BIT);
@@ -426,9 +442,10 @@ fn run(
             core::hint::spin_loop();
         }
         edu_write(EDU_IRQ_ACK, EDU_IRQ_BIT);
-        if !arrived {
-            break;
+        for _ in 0..SETTLE_SPINS {
+            core::hint::spin_loop();
         }
+        per_raise_exact = arrived && MSIS.load(Ordering::Relaxed) == raise;
     }
     // A duplicate delivery would show up here.
     for _ in 0..NEGATIVE_SPINS {
@@ -469,6 +486,7 @@ fn run(
         return None;
     }
     Some(Evidence {
+        per_raise_exact,
         msis,
         eois: EOIS.load(Ordering::Relaxed),
         spurious: SPURIOUS.load(Ordering::Relaxed),

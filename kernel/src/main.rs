@@ -7,6 +7,8 @@
 
 #[cfg(all(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 compile_error!("Intel VT-d and AMD-Vi hardware smoke features are mutually exclusive");
+#[cfg(all(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
+compile_error!("ioapic-irq-smoke and edu-msi-smoke share the spurious vector; build one flavor at a time");
 
 use core::arch::asm;
 use core::panic::PanicInfo;

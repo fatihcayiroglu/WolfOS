@@ -21,7 +21,7 @@ BEGIN = re.compile(
 OK = re.compile(
     rf"(?m)^WOLFOS_EDU_MSI_OK bdf=({BDF}) cap=0x40 bits64=1 per_vector_mask=0 "
     r"multiple_capable=0 vector=0x42 dest=0 address=0xfee00000 data=0x42 raises=8 "
-    r"msis=([0-9]+) eoi=([0-9]+) spurious=([0-9]+) disabled_raise=1 "
+    r"per_raise_exact=1 msis=([0-9]+) eoi=([0-9]+) spurious=([0-9]+) disabled_raise=1 "
     r"disabled_intx_status=1 after_disable=0 lapic_idle=1 restored=1\r?$"
 )
 FORBIDDEN = (

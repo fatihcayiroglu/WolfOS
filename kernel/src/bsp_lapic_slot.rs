@@ -42,7 +42,9 @@ pub fn map(
     let base = lapic_probe::bsp_mmio_base(bsp_lapic_id).ok_or("no_xapic")?;
     map_device_page(mapper, hhdm, entries, SLOT, base)?;
     if read(ID_OFFSET) >> 24 != bsp_lapic_id {
-        let _ = unmap_device_page(mapper, SLOT, base);
+        if !unmap_device_page(mapper, SLOT, base) {
+            return Err("lapic_unmap_failed");
+        }
         return Err("lapic_identity_mismatch");
     }
     Ok(base)
