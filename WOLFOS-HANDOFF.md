@@ -122,3 +122,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   VirtIO-GPU display-info contract (host-tested; live path still consumes
   scanout 0 pending QEMU multi-scanout proof). Do not duplicate either
   slice; coordinate through the remote branches.
+- Draft PR #394 (`feat/fcc-typed-driver-authorization`, base #390):
+  typed authorization + DMA evidence from detection facts + PCI
+  header-type gate (ADR-0115). P0 passed on `144bdc1`, run 48874956233.
+- Branch `feat/fcc-virtio-live-multiscanout` (base #391 `915c857`):
+  live GET_DISPLAY_INFO + fenced readback now validate all 16 scanouts
+  and consume `primary()` (`WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled=N`).
+  Existing QEMU smokes in CI are the acceptance path for real QEMU
+  responses; a true 2-head QEMU proof is still pending (QEMU multi-head
+  property not yet verified locally — do not claim it).
