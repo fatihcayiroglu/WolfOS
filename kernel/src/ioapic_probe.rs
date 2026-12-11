@@ -17,8 +17,8 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::ioapic_layout::{
-    IOAPIC_APERTURE_BYTES, IOAPIC_MAX_REDIRECTION_ENTRIES, IOAPIC_REDIRECTION_MASKED,
-    IOAPIC_REG_ID, IOAPIC_REG_REDIRECTION_BASE, IOAPIC_REG_VERSION, IOAPIC_REGSEL, IOAPIC_WINDOW,
+    IOAPIC_MAX_REDIRECTION_ENTRIES, IOAPIC_REDIRECTION_MASKED, IOAPIC_REG_ID,
+    IOAPIC_REG_REDIRECTION_BASE, IOAPIC_REG_VERSION, IOAPIC_REGSEL, IOAPIC_WINDOW,
     InterruptTopology, IoApicDeclaration, MAX_IO_APICS, TopologyError, TopologyVerdict,
     VerifiedIoApic,
 };
@@ -82,7 +82,7 @@ fn probe_unit(
     let address = u64::from(unit.address);
     let page_base = address & !(PAGE_BYTES - 1);
     let offset = address - page_base;
-    if !aperture_is_not_ram(address, IOAPIC_APERTURE_BYTES, entries) {
+    if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
         return Some(UnitOutcome::Rejected("aperture_overlaps_ram"));
     }
     let Some(alias) = hhdm
@@ -162,14 +162,16 @@ fn report_reject(index: usize, unit: IoApicDeclaration, reason: &str) {
 
 fn report(verdict: &TopologyVerdict) {
     serial::write_fmt(format_args!(
-        "WOLFOS_IOAPIC_TOPOLOGY declared={} verified={} rejected={} gsis={} masked={} overrides={} legacy_routed={} ready={} reason={} routing=0\n",
+        "WOLFOS_IOAPIC_TOPOLOGY declared={} verified={} rejected={} gsis={} masked={} firmware_unmasked={} overrides={} legacy_routed={} legacy_aliased={} ready={} reason={} routing=0\n",
         verdict.declared,
         verdict.verified,
         verdict.rejected,
         verdict.gsis,
         verdict.masked,
+        verdict.unmasked(),
         verdict.overrides,
         verdict.legacy_routed,
+        verdict.legacy_aliased,
         u8::from(verdict.ready()),
         verdict.reason,
     ));

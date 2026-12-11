@@ -137,18 +137,22 @@ pub struct InterruptTopology {
     io_apic_count: usize,
     overrides: [Option<SourceOverride>; MAX_SOURCE_OVERRIDES],
     override_count: usize,
+    declaration_error: Option<TopologyError>,
 }
 
 impl InterruptTopology {
     /// Parse the MADT interrupt-controller structures that follow the
     /// 44-byte fixed header. Other structure types are skipped, but every
-    /// length is still checked.
+    /// length is still checked. A malformed structure length fails the whole
+    /// parse; a well-formed but invalid declaration is recorded and parsing
+    /// continues, so the remaining units can still be reported.
     pub fn from_madt_entries(entries: &[u8]) -> Result<Self, TopologyError> {
         let mut topology = Self {
             io_apics: [None; MAX_IO_APICS],
             io_apic_count: 0,
             overrides: [None; MAX_SOURCE_OVERRIDES],
             override_count: 0,
+            declaration_error: None,
         };
         let mut cursor = 0;
         while cursor < entries.len() {
@@ -162,10 +166,19 @@ impl InterruptTopology {
             let entry = entries
                 .get(cursor..cursor + length)
                 .ok_or(TopologyError::InvalidEntry)?;
-            match header[0] {
-                MADT_IO_APIC => topology.add_io_apic(entry)?,
-                MADT_SOURCE_OVERRIDE => topology.add_override(entry)?,
-                _ => {}
+            let declared = match header[0] {
+                MADT_IO_APIC if entry.len() < MADT_IO_APIC_LEN => {
+                    return Err(TopologyError::InvalidEntry);
+                }
+                MADT_SOURCE_OVERRIDE if entry.len() < MADT_SOURCE_OVERRIDE_LEN => {
+                    return Err(TopologyError::InvalidEntry);
+                }
+                MADT_IO_APIC => topology.add_io_apic(entry),
+                MADT_SOURCE_OVERRIDE => topology.add_override(entry),
+                _ => Ok(()),
+            };
+            if let Err(error) = declared {
+                topology.declaration_error.get_or_insert(error);
             }
             cursor += length;
         }
@@ -173,9 +186,6 @@ impl InterruptTopology {
     }
 
     fn add_io_apic(&mut self, entry: &[u8]) -> Result<(), TopologyError> {
-        if entry.len() < MADT_IO_APIC_LEN {
-            return Err(TopologyError::InvalidEntry);
-        }
         let declaration = IoApicDeclaration {
             id: entry[2],
             address: u32::from_le_bytes(entry[4..8].try_into().unwrap()),
@@ -207,9 +217,6 @@ impl InterruptTopology {
     }
 
     fn add_override(&mut self, entry: &[u8]) -> Result<(), TopologyError> {
-        if entry.len() < MADT_SOURCE_OVERRIDE_LEN {
-            return Err(TopologyError::InvalidEntry);
-        }
         // ACPI defines bus 0 (ISA) as the only valid source bus.
         if entry[2] != 0 {
             return Err(TopologyError::InvalidOverrideBus);
@@ -265,11 +272,20 @@ impl InterruptTopology {
             .copied()
     }
 
+    /// First invalid I/O APIC or override declaration, if any.
+    pub fn declaration_error(&self) -> Option<TopologyError> {
+        self.declaration_error
+    }
+
     /// Global system interrupt for an ISA IRQ: its override, else identity.
-    pub fn isa_gsi(&self, irq: u8) -> u32 {
-        self.overrides()
-            .find(|entry| entry.source == irq)
-            .map_or(u32::from(irq), |entry| entry.gsi)
+    /// `None` when another IRQ's override has taken the identity pin, as
+    /// IRQ0 -> GSI 2 does to the cascade IRQ 2 on PC platforms.
+    pub fn isa_gsi(&self, irq: u8) -> Option<u32> {
+        if let Some(entry) = self.overrides().find(|entry| entry.source == irq) {
+            return Some(entry.gsi);
+        }
+        let identity = u32::from(irq);
+        (!self.overrides().any(|entry| entry.gsi == identity)).then_some(identity)
     }
 }
 
@@ -333,7 +349,8 @@ impl VerifiedIoApic {
         }
         Ok(Self {
             declaration,
-            register_id: (id_register >> 24) as u8,
+            // Bits 27:24; bits 31:28 are reserved.
+            register_id: ((id_register >> 24) & 0x0f) as u8,
             version,
             entries,
             masked: masked.min(entries),
@@ -361,12 +378,20 @@ pub struct TopologyVerdict {
     pub masked: u32,
     pub overrides: usize,
     pub legacy_routed: u8,
+    pub legacy_aliased: u8,
     pub reason: &'static str,
 }
 
 impl TopologyVerdict {
+    /// Ready implies every non-aliased ISA IRQ has a pin; it never means
+    /// that anything has been routed or unmasked.
     pub fn ready(&self) -> bool {
         self.reason == "ok"
+    }
+
+    /// Pins firmware left unmasked; WolfOS itself unmasks none.
+    pub fn unmasked(&self) -> u32 {
+        self.gsis - self.masked
     }
 
     /// Topology parsing failed before any register was read.
@@ -379,6 +404,7 @@ impl TopologyVerdict {
             masked: 0,
             overrides: 0,
             legacy_routed: 0,
+            legacy_aliased: 0,
             reason: error.reason(),
         }
     }
@@ -390,11 +416,12 @@ impl TopologyVerdict {
         let rejected = declared - verified;
         let gsis = verified_units().map(|unit| u32::from(unit.entries)).sum();
         let masked = verified_units().map(|unit| u32::from(unit.masked)).sum();
+        let legacy_aliased = (0..ISA_IRQS)
+            .filter(|&irq| topology.isa_gsi(irq).is_none())
+            .count() as u8;
         let legacy_routed = (0..ISA_IRQS)
-            .filter(|&irq| {
-                let gsi = topology.isa_gsi(irq);
-                verified_units().any(|unit| unit.covers(gsi))
-            })
+            .filter_map(|irq| topology.isa_gsi(irq))
+            .filter(|&gsi| verified_units().any(|unit| unit.covers(gsi)))
             .count() as u8;
         let overlapping = verified_units().enumerate().any(|(index, unit)| {
             verified_units().skip(index + 1).any(|other| {
@@ -405,7 +432,9 @@ impl TopologyVerdict {
         let unrouted_override = topology
             .overrides()
             .any(|entry| !verified_units().any(|unit| unit.covers(entry.gsi)));
-        let reason = if declared == 0 {
+        let reason = if let Some(error) = topology.declaration_error() {
+            error.reason()
+        } else if declared == 0 {
             "no_ioapics"
         } else if units.len() < declared {
             "unit_unprobed"
@@ -415,6 +444,8 @@ impl TopologyVerdict {
             "overlapping_gsi_ranges"
         } else if unrouted_override {
             "override_gsi_unrouted"
+        } else if legacy_routed + legacy_aliased != ISA_IRQS {
+            "isa_irqs_unrouted"
         } else {
             "ok"
         };
@@ -426,6 +457,7 @@ impl TopologyVerdict {
             masked,
             overrides: topology.override_count(),
             legacy_routed,
+            legacy_aliased,
             reason,
         }
     }
@@ -507,9 +539,11 @@ mod tests {
             (sci.source, sci.polarity, sci.trigger),
             (9, Polarity::High, Trigger::Level)
         );
-        assert_eq!(topology.isa_gsi(0), 2);
-        assert_eq!(topology.isa_gsi(1), 1);
-        assert_eq!(topology.isa_gsi(9), 9);
+        assert_eq!(topology.declaration_error(), None);
+        assert_eq!(topology.isa_gsi(0), Some(2));
+        assert_eq!(topology.isa_gsi(1), Some(1));
+        assert_eq!(topology.isa_gsi(2), None, "IRQ0 owns the cascade pin");
+        assert_eq!(topology.isa_gsi(9), Some(9));
     }
 
     #[test]
@@ -529,10 +563,18 @@ mod tests {
                 gsis: 24,
                 masked: 24,
                 overrides: 5,
-                legacy_routed: 16,
+                legacy_routed: 15,
+                legacy_aliased: 1,
                 reason: "ok",
             }
         );
+        assert_eq!(verdict.unmasked(), 0);
+    }
+
+    fn declaration_error(bytes: &[u8]) -> Option<TopologyError> {
+        InterruptTopology::from_madt_entries(bytes)
+            .unwrap()
+            .declaration_error()
     }
 
     #[test]
@@ -560,24 +602,31 @@ mod tests {
             InterruptTopology::from_madt_entries(&[1, 1]),
             Err(TopologyError::InvalidEntry)
         );
+        assert_eq!(
+            InterruptTopology::from_madt_entries(&[2, 8, 0, 0, 2, 0, 0, 0]),
+            Err(TopologyError::InvalidEntry),
+            "a source override shorter than 10 bytes"
+        );
         for address in [0, 0xfec0_0002, 0xfec0_0ff0] {
             assert_eq!(
-                InterruptTopology::from_madt_entries(&io_apic(0, address, 0)),
-                Err(TopologyError::InvalidIoApicAddress),
+                declaration_error(&io_apic(0, address, 0)),
+                Some(TopologyError::InvalidIoApicAddress),
                 "{address:#x}"
             );
         }
         let mut twice = [0u8; 24];
         twice[..12].copy_from_slice(&io_apic(1, 0xfec0_0000, 0));
         twice[12..].copy_from_slice(&io_apic(1, 0xfec0_1000, 24));
+        let duplicate = InterruptTopology::from_madt_entries(&twice).unwrap();
         assert_eq!(
-            InterruptTopology::from_madt_entries(&twice),
-            Err(TopologyError::DuplicateIoApicId)
+            duplicate.declaration_error(),
+            Some(TopologyError::DuplicateIoApicId)
         );
+        assert_eq!(duplicate.io_apic_count(), 1, "the first unit is kept");
         twice[12..].copy_from_slice(&io_apic(2, 0xfec0_0000, 24));
         assert_eq!(
-            InterruptTopology::from_madt_entries(&twice),
-            Err(TopologyError::DuplicateIoApicAddress)
+            declaration_error(&twice),
+            Some(TopologyError::DuplicateIoApicAddress)
         );
     }
 
@@ -586,29 +635,69 @@ mod tests {
         let mut bus = source_override(0, 2, 0);
         bus[2] = 1;
         assert_eq!(
-            InterruptTopology::from_madt_entries(&bus),
-            Err(TopologyError::InvalidOverrideBus)
+            declaration_error(&bus),
+            Some(TopologyError::InvalidOverrideBus)
         );
         assert_eq!(
-            InterruptTopology::from_madt_entries(&source_override(16, 16, 0)),
-            Err(TopologyError::InvalidOverrideSource)
+            declaration_error(&source_override(16, 16, 0)),
+            Some(TopologyError::InvalidOverrideSource)
         );
         assert_eq!(
-            InterruptTopology::from_madt_entries(&source_override(9, 9, 0x2)),
-            Err(TopologyError::ReservedPolarity)
+            declaration_error(&source_override(9, 9, 0x2)),
+            Some(TopologyError::ReservedPolarity)
+        );
+        assert_eq!(
+            declaration_error(&source_override(9, 9, 0x9)),
+            Some(TopologyError::ReservedTrigger)
         );
         let mut pair = [0u8; 20];
         pair[..10].copy_from_slice(&source_override(0, 2, 0));
         pair[10..].copy_from_slice(&source_override(0, 3, 0));
         assert_eq!(
-            InterruptTopology::from_madt_entries(&pair),
-            Err(TopologyError::DuplicateOverrideSource)
+            declaration_error(&pair),
+            Some(TopologyError::DuplicateOverrideSource)
         );
         pair[10..].copy_from_slice(&source_override(1, 2, 0));
         assert_eq!(
-            InterruptTopology::from_madt_entries(&pair),
-            Err(TopologyError::DuplicateOverrideGsi)
+            declaration_error(&pair),
+            Some(TopologyError::DuplicateOverrideGsi)
         );
+    }
+
+    #[test]
+    fn a_bad_override_keeps_the_declared_units_but_blocks_readiness() {
+        let mut bytes = [0u8; 12 + 10];
+        bytes[..12].copy_from_slice(&io_apic(0, 0xfec0_0000, 0));
+        let mut bus = source_override(0, 2, 0);
+        bus[2] = 3;
+        bytes[12..].copy_from_slice(&bus);
+        let topology = InterruptTopology::from_madt_entries(&bytes).unwrap();
+        assert_eq!(topology.io_apic_count(), 1);
+        assert_eq!(topology.override_count(), 0);
+        let unit = qemu_unit(&topology);
+        let verdict = TopologyVerdict::evaluate(&topology, &[Some(unit)]);
+        assert_eq!(
+            (verdict.reason, verdict.declared, verdict.verified),
+            ("invalid_override_bus", 1, 1)
+        );
+        assert!(!verdict.ready());
+    }
+
+    #[test]
+    fn isa_irqs_without_a_pin_block_readiness() {
+        let topology = InterruptTopology::from_madt_entries(&io_apic(0, 0xfec0_0000, 24)).unwrap();
+        let declaration = topology.io_apics().next().unwrap();
+        let unit = VerifiedIoApic::from_registers(declaration, 0, 0x0017_0020, 20).unwrap();
+        let verdict = TopologyVerdict::evaluate(&topology, &[Some(unit)]);
+        assert_eq!(
+            (
+                verdict.reason,
+                verdict.legacy_routed,
+                verdict.legacy_aliased
+            ),
+            ("isa_irqs_unrouted", 0, 0)
+        );
+        assert_eq!(verdict.unmasked(), 4);
     }
 
     #[test]
@@ -624,10 +713,12 @@ mod tests {
                 .io_apic_count(),
             MAX_IO_APICS
         );
+        let full = InterruptTopology::from_madt_entries(&bytes).unwrap();
         assert_eq!(
-            InterruptTopology::from_madt_entries(&bytes),
-            Err(TopologyError::TooManyIoApics)
+            full.declaration_error(),
+            Some(TopologyError::TooManyIoApics)
         );
+        assert_eq!(full.io_apic_count(), MAX_IO_APICS);
     }
 
     #[test]
@@ -638,12 +729,14 @@ mod tests {
             gsi_base: 24,
         };
         let unit =
-            VerifiedIoApic::from_registers(declaration, 0x0200_0000, 0x0017_8011, 99).unwrap();
+            VerifiedIoApic::from_registers(declaration, 0xf200_0000, 0x0017_8011, 99).unwrap();
         assert_eq!(
             (unit.register_id, unit.version, unit.entries),
             (2, 0x11, 24)
         );
         assert_eq!(unit.masked, 24, "mask count is clamped to the pin count");
+        // Reserved ID bits 31:28 are ignored.
+        assert_eq!(unit.register_id, 2);
         assert_eq!((unit.declaration.gsi_base, unit.gsi_end()), (24, 47));
         assert!(unit.covers(24) && unit.covers(47) && !unit.covers(48) && !unit.covers(23));
         assert_eq!(

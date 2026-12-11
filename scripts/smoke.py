@@ -30,7 +30,7 @@ MARKERS = (
     "WOLFOS_IOAPIC_OVERRIDE source=0 gsi=2 polarity=bus trigger=bus",
     "WOLFOS_IOAPIC_OVERRIDE source=9 gsi=9 polarity=high trigger=level",
     "WOLFOS_IOAPIC_UNIT_OK index=0 id=0 register_id=0 base=0xfec00000 gsi_base=0 version=0x20 entries=24 masked=24 uc=1 unmapped=1 routing=0",
-    "WOLFOS_IOAPIC_TOPOLOGY declared=1 verified=1 rejected=0 gsis=24 masked=24 overrides=5 legacy_routed=16 ready=1 reason=ok routing=0",
+    "WOLFOS_IOAPIC_TOPOLOGY declared=1 verified=1 rejected=0 gsis=24 masked=24 firmware_unmasked=0 overrides=5 legacy_routed=15 legacy_aliased=1 ready=1 reason=ok routing=0",
     "WOLFOS_PAGING_MAP_OK",
     "WOLFOS_PAGING_UNMAP_OK",
     "WOLFOS_FB_TEXT_OK glyph_pixels=",
