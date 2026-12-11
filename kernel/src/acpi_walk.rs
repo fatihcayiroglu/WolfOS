@@ -10,14 +10,13 @@ use x86_64::VirtAddr;
 use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
-    RootTable, Sdt, SDT_HEADER_LEN,
+    RootTable, Sdt, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
 use crate::iommu_backend::FirmwareIommuBackend;
 use crate::serial;
 
-const MAX_ROOT_ENTRIES: usize = 256;
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
 const MAX_IOMMU_SCOPE_REPORTS_PER_UNIT: usize = 16;
 
