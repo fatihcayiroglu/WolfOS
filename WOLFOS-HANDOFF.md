@@ -122,3 +122,15 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   VirtIO-GPU display-info contract (host-tested; live path still consumes
   scanout 0 pending QEMU multi-scanout proof). Do not duplicate either
   slice; coordinate through the remote branches.
+- Draft PR #394 (`feat/fcc-typed-driver-authorization`, base #390):
+  typed authorization + DMA evidence + PCI header gate (ADR-0115 on that
+  branch). P0 passed on `144bdc1`, run 48874956233.
+- Draft PR #397 (`feat/fcc-virtio-live-multiscanout`, base #391): live
+  all-scanout validation wiring. P0 passed on `921411c`, run 48881044093.
+- Draft PR #399 (this branch `feat/fcc-edid-vic-expansion`, base #391):
+  eight more CTA VICs with exact refresh (160/160 EDID host tests).
+- Next in queue: native backend work. QEMU has no Intel/AMD/NVIDIA GPU
+  device models, so the only additional CI-verifiable emulated backend
+  is QXL (1b36:0100, today identity-only). Research exact QXLRom/QXLModes
+  layout from QEMU source before any code; do not write register
+  sequences from memory. True 2-head VirtIO proof also still pending.
