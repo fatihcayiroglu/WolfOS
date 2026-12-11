@@ -4,9 +4,13 @@
 //! This is NOT an interrupt-routing driver: it borrows PIT IRQ0 for one
 //! bounded experiment on the BSP, with the APs parked with IF=0, and then
 //! puts back the redirection entry, the LAPIC spurious register and the PIC
-//! masks exactly as it found them. The PIT is left in its conventional
-//! power-on mode (mode 3, divisor 65536) because its earlier programming
-//! cannot be read back.
+//! masks exactly as it found them. The PIT's earlier programming cannot be
+//! read back, so it is left in mode 3 with divisor 65536 and the marker says
+//! exactly that (`pit=mode3_65536`) rather than claiming a restore.
+//!
+//! On real hardware, writing back a software-disabled SVR also sets the LVT
+//! mask bits; `restored=1` covers only the SVR, entry and PIC masks. This
+//! flavor is QEMU-only, like the xAPIC timer smokes that share the pattern.
 //!
 //! Evidence it collects:
 //! - the route comes only from the boot-time topology that passed register
@@ -16,8 +20,9 @@
 //!   produce, so every counted interrupt came through the I/O APIC;
 //! - the pin must be masked on entry and is masked again before the check
 //!   that no further interrupt arrives while the PIT keeps running;
-//! - each handled interrupt is acknowledged with one LAPIC EOI, and the
-//!   entry must show no pending delivery or remote IRR afterwards.
+//! - each handled interrupt writes one LAPIC EOI; afterwards the vector must
+//!   be neither in service nor requested at the LAPIC (`lapic_idle`), and the
+//!   entry must show no pending delivery or remote IRR (`entry_idle`).
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -35,14 +40,17 @@ use crate::ioapic_probe::{
 };
 use crate::{lapic_irq_layout, lapic_mmio, lapic_probe, serial};
 
-/// Above every PIC vector a remapped or unremapped 8259 can produce here
-/// (0x08..=0x0f firmware default, 0x20..=0x2f kernel remap) and distinct
-/// from the APIC timer smokes' 0xe0.
+/// Not a vector either 8259 produces under the firmware defaults
+/// (0x08..=0x0f, 0x70..=0x77) or the kernel remap (0x20..=0x2f), and
+/// distinct from the APIC timer smokes' 0xe0. Its priority class is 4.
 pub const VECTOR: u8 = 0x41;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const ISA_IRQ: u8 = 0;
 const LAPIC_SLOT: u64 = lapic_mmio::XAPIC_TEST_VIRTUAL_ADDRESS;
 const LAPIC_ID_OFFSET: usize = 0x20;
+const LAPIC_TPR_OFFSET: usize = 0x80;
+const LAPIC_ISR_BASE: usize = 0x100;
+const LAPIC_IRR_BASE: usize = 0x200;
 const PAGE_BYTES: u64 = 4096;
 const PIC_MASTER_DATA: u16 = 0x21;
 const PIC_SLAVE_DATA: u16 = 0xa1;
@@ -102,6 +110,13 @@ pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
 /// Spurious LAPIC interrupts are counted and never acknowledged.
 pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
     SPURIOUS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The vector's bit in an ISR or IRR register bank (eight 32-bit registers
+/// at 16-byte strides).
+fn lapic_vector_bit(base: usize) -> bool {
+    let register = base + 0x10 * usize::from(VECTOR / 32);
+    lapic_read(register) & (1 << (VECTOR % 32)) != 0
 }
 
 fn set_pit(mode_command: u8, divisor: u16) {
@@ -220,6 +235,11 @@ fn run(
     if lapic_id != bsp_lapic_id {
         return fail("lapic_identity_mismatch");
     }
+    // A task priority at or above the vector's class would block it; refuse
+    // rather than report a delivery failure the route did not cause.
+    if lapic_read(LAPIC_TPR_OFFSET) & 0xf0 >= u32::from(VECTOR & 0xf0) {
+        return fail("tpr_blocks_vector");
+    }
     let (low_register, high_register) = route.registers();
     let original_low = window.read(low_register);
     let original_high = window.read(high_register);
@@ -292,7 +312,8 @@ fn run(
     x86_64::instructions::interrupts::disable();
     let after_mask = IRQS.load(Ordering::Relaxed) - irqs;
     let settled = window.read(low_register);
-    let idle = settled & (IOAPIC_REDIRECTION_PENDING | IOAPIC_REDIRECTION_REMOTE_IRR) == 0;
+    let entry_idle = settled & (IOAPIC_REDIRECTION_PENDING | IOAPIC_REDIRECTION_REMOTE_IRR) == 0;
+    let lapic_idle = !lapic_vector_bit(LAPIC_ISR_BASE) && !lapic_vector_bit(LAPIC_IRR_BASE);
 
     // Restore in reverse order of change.
     set_pit(0x36, 0);
@@ -309,22 +330,30 @@ fn run(
 
     let eois = EOIS.load(Ordering::Relaxed);
     let spurious = SPURIOUS.load(Ordering::Relaxed);
-    if !(delivered && waited && after_mask == 0 && idle && restored && eois == irqs) {
+    if !(delivered
+        && waited
+        && after_mask == 0
+        && entry_idle
+        && lapic_idle
+        && restored
+        && eois == irqs)
+    {
         serial::write_fmt(format_args!(
-            "WOLFOS_IOAPIC_IRQ_ERROR reason=evidence delivered={} irqs={} eoi={} spurious={} after_mask={} masked_wait={} idle={} restored={}\n",
+            "WOLFOS_IOAPIC_IRQ_ERROR reason=evidence delivered={} irqs={} eoi={} spurious={} after_mask={} masked_wait={} entry_idle={} lapic_idle={} restored={}\n",
             u8::from(delivered),
             irqs,
             eois,
             spurious,
             after_mask,
             u8::from(waited),
-            u8::from(idle),
+            u8::from(entry_idle),
+            u8::from(lapic_idle),
             u8::from(restored),
         ));
         return false;
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_IOAPIC_IRQ_OK isa_irq={} gsi={} pin={} vector={:#x} dest={} irqs={} eoi={} spurious={} after_mask=0 idle=1 restored=1 pit=mode3_default\n",
+        "WOLFOS_IOAPIC_IRQ_OK isa_irq={} gsi={} pin={} vector={:#x} dest={} irqs={} eoi={} spurious={} after_mask=0 entry_idle=1 lapic_idle=1 restored=1 pit=mode3_65536\n",
         route.irq, route.gsi, route.pin, VECTOR, bsp_lapic_id, irqs, eois, spurious,
     ));
     true

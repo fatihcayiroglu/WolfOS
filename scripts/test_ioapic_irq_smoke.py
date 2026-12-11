@@ -14,11 +14,11 @@ BEGIN = (
 )
 
 
-def ok(irqs=9, eoi=9, spurious=0, after_mask=0, idle=1, restored=1):
+def ok(irqs=9, eoi=9, spurious=0, after_mask=0, entry_idle=1, lapic_idle=1, restored=1):
     return (
         f"WOLFOS_IOAPIC_IRQ_OK isa_irq=0 gsi=2 pin=2 vector=0x41 dest=0 irqs={irqs} "
-        f"eoi={eoi} spurious={spurious} after_mask={after_mask} idle={idle} "
-        f"restored={restored} pit=mode3_default"
+        f"eoi={eoi} spurious={spurious} after_mask={after_mask} entry_idle={entry_idle} "
+        f"lapic_idle={lapic_idle} restored={restored} pit=mode3_65536"
     )
 
 
@@ -39,6 +39,10 @@ class IoApicIrqEvidenceTests(unittest.TestCase):
 
     def test_four_cpus_require_aps_online(self):
         self.assertIsNotNone(check_evidence(GOOD, 4))
+
+    def test_aps_must_be_online_before_the_proof(self):
+        self.assertIsNotNone(check_evidence(GOOD + SMP + "\n", 4))
+        self.assertIsNotNone(check_evidence(GOOD.replace("WOLFOS_BOOT_OK", SMP + "\nWOLFOS_BOOT_OK"), 4))
 
     def test_missing_lines_are_rejected(self):
         for dropped in (TOPOLOGY, BEGIN, ok(), "WOLFOS_BOOT_OK"):
@@ -66,7 +70,7 @@ class IoApicIrqEvidenceTests(unittest.TestCase):
             )
 
     def test_leak_after_mask_or_failed_restore_is_rejected(self):
-        for line in (ok(after_mask=1), ok(idle=0), ok(restored=0)):
+        for line in (ok(after_mask=1), ok(entry_idle=0), ok(lapic_idle=0), ok(restored=0)):
             self.assertIsNotNone(
                 check_evidence(log(TOPOLOGY, BEGIN, line, "WOLFOS_BOOT_OK"), 1), line
             )

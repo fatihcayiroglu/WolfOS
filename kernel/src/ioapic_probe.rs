@@ -218,10 +218,13 @@ fn probe_unit(
     let address = u64::from(unit.address);
     let page_base = address & !(PAGE_BYTES - 1);
     if let Err(reason) = map_device_page(mapper, hhdm, entries, PROBE_VIRTUAL_ADDRESS, page_base) {
-        return mapper
-            .translate_addr(VirtAddr::new(PROBE_VIRTUAL_ADDRESS))
-            .is_none()
-            .then_some(UnitOutcome::Rejected(reason));
+        // Only a wrong mapping this call made and could not remove is fatal;
+        // a slot someone else already uses just rejects the unit.
+        let stranded = reason == "mapping_mismatch"
+            && mapper
+                .translate_addr(VirtAddr::new(PROBE_VIRTUAL_ADDRESS))
+                .is_some();
+        return (!stranded).then_some(UnitOutcome::Rejected(reason));
     }
     // SAFETY: the aperture was just mapped UC at the probe slot; IOREGSEL
     // and IOWIN lie inside the page (checked by the topology parser).

@@ -23,8 +23,8 @@ BEGIN = re.compile(
 )
 OK = re.compile(
     r"(?m)^WOLFOS_IOAPIC_IRQ_OK isa_irq=0 gsi=2 pin=2 vector=0x41 dest=0 "
-    r"irqs=([0-9]+) eoi=([0-9]+) spurious=([0-9]+) after_mask=0 idle=1 "
-    r"restored=1 pit=mode3_default\r?$"
+    r"irqs=([0-9]+) eoi=([0-9]+) spurious=([0-9]+) after_mask=0 entry_idle=1 "
+    r"lapic_idle=1 restored=1 pit=mode3_65536\r?$"
 )
 FORBIDDEN = (
     "WOLFOS_IOAPIC_IRQ_ERROR",
@@ -69,8 +69,11 @@ def check_evidence(output: str, cpus: int) -> str | None:
     boot = output.find("WOLFOS_BOOT_OK", ok.end())
     if boot < 0:
         return "boot did not finish after the routing proof"
-    if cpus > 1 and f"WOLFOS_SMP_APS_OK total={cpus} " not in output:
-        return f"expected {cpus} CPUs online"
+    if cpus > 1:
+        # The APs must be online (and so parked) before the proof begins.
+        smp = output.find(f"WOLFOS_SMP_APS_OK total={cpus} ")
+        if smp < 0 or smp > begin.start():
+            return f"expected {cpus} CPUs online before the routing proof"
     return None
 
 

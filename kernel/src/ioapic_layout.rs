@@ -520,8 +520,9 @@ impl IsaRoute {
     }
 
     /// Encode a fixed, physical-destination redirection entry. Vectors below
-    /// 0x20 are exceptions and 0xff is reserved for the spurious vector; an
-    /// xAPIC physical destination is 8 bits.
+    /// 0x20 are exceptions and 0xff is reserved for the spurious vector. An
+    /// xAPIC physical destination is 8 bits, and 0xff there means broadcast,
+    /// so only 0..=0xfe names one CPU.
     pub fn redirection(
         &self,
         vector: u8,
@@ -531,7 +532,7 @@ impl IsaRoute {
         if !(0x20..=0xfe).contains(&vector) {
             return Err(RouteError::InvalidVector);
         }
-        if destination_apic_id > 0xff {
+        if destination_apic_id > 0xfe {
             return Err(RouteError::InvalidDestination);
         }
         let mut low = u32::from(vector);
@@ -1004,9 +1005,15 @@ mod tests {
                 Err(RouteError::InvalidVector)
             );
         }
+        for destination in [0xff, 0x100] {
+            assert_eq!(
+                route.redirection(0x41, destination, true),
+                Err(RouteError::InvalidDestination)
+            );
+        }
         assert_eq!(
-            route.redirection(0x41, 0x100, true),
-            Err(RouteError::InvalidDestination)
+            route.redirection(0x41, 0xfe, true),
+            Ok((0x0001_0041, 0xfe00_0000))
         );
     }
 }
