@@ -3,8 +3,8 @@ import unittest
 
 from ps2_graphics_smoke import check_ioapic_evidence
 
-ROUTE = "WOLFOS_PS2_IOAPIC_ROUTE_OK isa_irq=1 gsi=1 pin=1 vector=0x21 dest=0 pic=masked"
-READY = "WOLFOS_PS2_IRQ_READY vector=33 queue=64"
+ROUTE = "WOLFOS_PS2_IOAPIC_ROUTE_OK isa_irq=1 gsi=1 pin=1 vector=0x41 dest=0 pic=masked"
+READY = "WOLFOS_PS2_IRQ_READY vector=65 queue=64"
 
 
 def proof(keys=7, irqs=14, eois=14, spurious=0, pic="masked", lapic_idle=1, entry_idle=1):
@@ -44,11 +44,15 @@ class IoApicKeyboardEvidence(unittest.TestCase):
         for route in (
             ROUTE.replace("gsi=1", "gsi=2"),
             ROUTE.replace("pin=1", "pin=9"),
-            ROUTE.replace("vector=0x21", "vector=0x41"),
+            ROUTE.replace("vector=0x41", "vector=0x21"),
             ROUTE.replace("pic=masked", "pic=live"),
             "x " + ROUTE,
         ):
             self.assertIsNotNone(check_ioapic_evidence(log(route, READY, proof(), ps2())), route)
+
+    def test_pic_vector_ready_line_fails(self):
+        pic_ready = READY.replace("vector=65", "vector=33")
+        self.assertIsNotNone(check_ioapic_evidence(log(ROUTE, pic_ready, proof(), ps2())))
 
     def test_order_is_enforced(self):
         self.assertIsNotNone(check_ioapic_evidence(log(READY, ROUTE, proof(), ps2())))

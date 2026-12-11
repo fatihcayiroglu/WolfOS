@@ -14,6 +14,18 @@ compile_error!("ioapic-irq-smoke and edu-msi-smoke share the spurious vector; bu
     any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke")
 ))]
 compile_error!("ps2-graphics-ioapic-smoke shares the spurious vector with the other I/O APIC and MSI proofs");
+// The xAPIC timer smokes also own vector 0xff and the xAPIC test slot.
+#[cfg(all(
+    any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"),
+    any(
+        feature = "apic-timer-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "apic-calibration-smoke",
+        feature = "apic-preempt-smoke"
+    )
+))]
+compile_error!("the I/O APIC, MSI and xAPIC timer proofs share the spurious vector and xAPIC slot");
 
 use core::arch::asm;
 use core::panic::PanicInfo;

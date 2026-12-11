@@ -37,6 +37,11 @@ const ISA_IRQ: u8 = 1;
 const PAGE_BYTES: u64 = 4096;
 const PIC_MASTER_DATA: u16 = 0x21;
 const PIC_SLAVE_DATA: u16 = 0xa1;
+const I8042_STATUS: u16 = 0x64;
+const I8042_OUTPUT_FULL: u8 = 1;
+/// IF=1 spins after the pin is masked, so an edge the LAPIC accepted just
+/// before is handled (and counted) before the idle checks.
+const DRAIN_SPINS: u64 = 1_000_000;
 
 struct Route {
     window: Window,
@@ -77,14 +82,14 @@ fn fail(reason: &str) -> bool {
     false
 }
 
-fn route() -> Option<&'static mut Route> {
+fn with_route<R>(f: impl FnOnce(&mut Route) -> R) -> Option<R> {
     if !READY.load(Ordering::Acquire) {
         return None;
     }
-    // SAFETY: published with Release after the only write; BSP-only users,
-    // never re-entered (callers run with IF=0 or inside the IRQ1 handler,
-    // which does not touch the route).
-    unsafe { (*ROUTE.0.get()).as_mut() }
+    // SAFETY: published with Release after the only write. Only `unmask`
+    // and `finish` call this, on the BSP, one at a time; the IRQ1 handler
+    // never touches the route, so the borrow is unique for `f`.
+    unsafe { (*ROUTE.0.get()).as_mut().map(f) }
 }
 
 fn pic_fully_masked() -> bool {
@@ -193,27 +198,43 @@ pub fn install(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry], vector: u8) -> 
 /// Unmask the programmed pin. Called with IF=0 by the PS/2 IRQ start path
 /// in place of the PIC setup.
 pub fn unmask() -> bool {
-    let Some(route) = route() else {
-        return fail("route_not_installed");
-    };
     if !pic_fully_masked() {
         return fail("pic_not_masked");
     }
-    let live = route.masked_low & !IOAPIC_REDIRECTION_MASKED;
-    route.window.write(route.low_register, live);
-    route.window.read(route.low_register) == live || fail("unmask_readback_mismatch")
+    // The pin is edge-triggered: a byte already waiting would hold the line
+    // high and no new edge would ever arrive. Refuse rather than hang.
+    if inb(I8042_STATUS) & I8042_OUTPUT_FULL != 0 {
+        return fail("i8042_output_full_before_unmask");
+    }
+    with_route(|route| {
+        let live = route.masked_low & !IOAPIC_REDIRECTION_MASKED;
+        route.window.write(route.low_register, live);
+        route.window.read(route.low_register) == live
+    })
+    .map_or_else(
+        || fail("route_not_installed"),
+        |ok| ok || fail("unmask_readback_mismatch"),
+    )
 }
 
-/// With IF=0 at the end of the keyboard proof: mask the pin again and check
-/// that the PIC stayed masked, nothing spurious arrived and both the LAPIC
-/// and the entry are idle. Returns (pic_masked, spurious, lapic_idle,
-/// entry_idle).
+/// Called with IF=0 at the end of the keyboard proof, and returns with
+/// IF=0: mask the pin again, let an edge already owed to this CPU arrive,
+/// then check that the PIC stayed masked, nothing spurious arrived and both
+/// the LAPIC and the entry are idle. Returns (pic_masked, spurious,
+/// lapic_idle, entry_idle).
 pub fn finish(vector: u8) -> (bool, u64, bool, bool) {
-    let Some(route) = route() else {
+    // The read-back orders the mask write before the drain.
+    let Some(low) = with_route(|route| {
+        route.window.write(route.low_register, route.masked_low);
+        route.window.read(route.low_register)
+    }) else {
         return (false, u64::MAX, false, false);
     };
-    route.window.write(route.low_register, route.masked_low);
-    let low = route.window.read(route.low_register);
+    x86_64::instructions::interrupts::enable();
+    for _ in 0..DRAIN_SPINS {
+        core::hint::spin_loop();
+    }
+    x86_64::instructions::interrupts::disable();
     let entry_idle = low & IOAPIC_REDIRECTION_MASKED != 0
         && low & (IOAPIC_REDIRECTION_PENDING | IOAPIC_REDIRECTION_REMOTE_IRR) == 0;
     (

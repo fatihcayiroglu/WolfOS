@@ -15,7 +15,7 @@ import time
 TIMEOUT = 40
 
 IOAPIC_ROUTE = re.compile(
-    rb"(?m)^WOLFOS_PS2_IOAPIC_ROUTE_OK isa_irq=1 gsi=1 pin=1 vector=0x21 dest=0 pic=masked\r?$"
+    rb"(?m)^WOLFOS_PS2_IOAPIC_ROUTE_OK isa_irq=1 gsi=1 pin=1 vector=0x41 dest=0 pic=masked\r?$"
 )
 IOAPIC_IRQ = re.compile(
     rb"(?m)^WOLFOS_PS2_IOAPIC_IRQ_OK keys=(\d+) irqs=(\d+) eois=(\d+) spurious=0 "
@@ -31,7 +31,8 @@ def check_ioapic_evidence(output: bytes) -> str | None:
     """Return why the I/O APIC keyboard evidence is incomplete, or None.
 
     On q35 ISA IRQ1 has no source override, so it must arrive on GSI 1, pin 1
-    of the verified I/O APIC, with the PIC masked for the whole proof.
+    of the verified I/O APIC, on vector 0x41 (65), which no 8259 produces,
+    with the PIC masked for the whole proof.
     """
     for marker in IOAPIC_FORBIDDEN:
         if marker in output:
@@ -41,7 +42,7 @@ def check_ioapic_evidence(output: bytes) -> str | None:
     irqs = list(PS2_IRQ.finditer(output))
     if len(routes) != 1 or len(proofs) != 1 or len(irqs) != 1:
         return "need exactly one route, one I/O APIC IRQ proof and one PS/2 IRQ proof"
-    ready = output.find(b"WOLFOS_PS2_IRQ_READY")
+    ready = output.find(b"WOLFOS_PS2_IRQ_READY vector=65 queue=64")
     if not (routes[0].end() < ready < proofs[0].start() < irqs[0].start()):
         return "route must precede IRQ1 start, and the I/O APIC proof the PS/2 proof"
     keys, count, eois = map(int, proofs[0].groups())
@@ -120,7 +121,9 @@ def main() -> int:
             monitor = connect_monitor(monitor_path)
             try:
                 # Real emulated i8042 scan codes, never serial input.
-                if irq_mode:
+                if ioapic_mode:
+                    wait_for(proc, output, b"WOLFOS_PS2_IRQ_READY vector=65 queue=64")
+                elif irq_mode:
                     wait_for(proc, output, b"WOLFOS_PS2_IRQ_READY vector=33 queue=64")
                 if overflow_mode:
                     wait_for(proc, output, b"WOLFOS_PS2_OVERFLOW_READY capacity=8 foreground=held")

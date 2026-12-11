@@ -8,7 +8,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::InterruptStackFrame;
 use crate::ps2_scancode_queue::ScancodeQueue;
 
+/// The PIC flavors use the kernel's IRQ1 remap vector. The I/O APIC flavor
+/// uses a vector no 8259 produces (firmware 0x08..=0x0f, 0x70..=0x77; remap
+/// 0x20..=0x2f), so the vector itself shows the route; priority class 4.
+#[cfg(not(feature = "ps2-graphics-ioapic-smoke"))]
 pub const VECTOR: u8 = 0x21;
+#[cfg(feature = "ps2-graphics-ioapic-smoke")]
+pub const VECTOR: u8 = 0x41;
 #[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
 const MASTER_COMMAND: u16 = 0x20;
 #[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
