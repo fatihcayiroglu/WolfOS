@@ -133,6 +133,7 @@ edu-msi-smoke = ["smoke-exit"]
 # QEMU-only: PIT IRQ0 routed by the verified I/O APIC to each AP in turn.
 ioapic-ap-irq-smoke = ["smoke-exit"]
 msix-affinity-smoke = ["smoke-exit"]
+ap-steal-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]
