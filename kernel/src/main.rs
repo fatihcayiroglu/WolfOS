@@ -34,6 +34,7 @@ mod serial_shell;
 mod cpu;
 mod cpu_identity;
 mod pmm;
+mod pmm_bitmap_scan;
 mod pmm_layout;
 #[allow(dead_code)]
 mod dma_protection;
