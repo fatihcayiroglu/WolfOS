@@ -12,7 +12,7 @@ from pathlib import Path
 SUCCESS = "WOLFOS_QEMU_AMDVI_MMIO_OK ivrs_scope=1 volatile=1 uc_nx=1 mapping_rollback=1 commands=1 invalidation=1 completion=1 authorized_dma=1 revoked_dma_denied=1 event_log_clean=1 control_restore=1 iommu_enabled=0 command_buffer_enabled=0 event_log_enabled=0 bus_master=0"
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
-FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=9 pmm_restored=1"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
                 "stale_read_denied=1 stale_write_denied=1 source_intact=1")

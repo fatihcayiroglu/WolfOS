@@ -45,9 +45,15 @@ const AMDVI_STATUS_COMMAND_BUFFER_RUNNING: u64 = 1 << 4;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
-const PROBE_FRAME_COUNT: usize = 9;
+const PROBE_FRAME_COUNT: usize = 10;
+/// Two contiguous device-table pages cover every bus-0 requester ID
+/// (0x00..=0xff). QEMU does not bound the device ID by the table size, so a
+/// one-page table would let a 00:1f.x requester read past it.
+const DEVICE_TABLE_PAGES: usize = 2;
 const EVENT_LOG_RECORDS: usize = 256;
-const MAX_EDU_DMA_POLLS: usize = 100_000_000;
+/// EDU completes a transfer after a 100 ms virtual-time timer; this bound
+/// leaves a stuck transfer to fail inside the smoke, not at the host timeout.
+const MAX_EDU_DMA_POLLS: usize = 10_000_000;
 const PCI_COMMAND_MEMORY: u16 = 1 << 1;
 const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
 const EDU_DMA_BUFFER: u64 = 0x40000;
@@ -222,13 +228,14 @@ fn edu_round_trip(
     source_iova: u64,
     copy_iova: u64,
 ) -> bool {
-    if !pci::qemu_edu_write_command(
+    let enabled = pci::qemu_edu_write_command(
         edu_address,
         edu_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
-    ) {
-        return false;
-    }
-    let transferred = edu_transfer(edu_mmio, source_iova, EDU_DMA_BUFFER, 0)
+    );
+    // The command register is written back even when enabling failed, so
+    // bus mastering never stays on after this function returns true or false.
+    let transferred = enabled
+        && edu_transfer(edu_mmio, source_iova, EDU_DMA_BUFFER, 0)
         && edu_transfer(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)
         && edu_transfer(
             edu_mmio,
@@ -241,11 +248,14 @@ fn edu_round_trip(
     transferred && restored
 }
 
-/// Classify the event log after the proof. Records must be I/O page faults
+/// Check the event log after the proof. Any record must be an I/O page fault
 /// from the EDU requester at the revoked IOVA; anything else, or an
-/// overflow, fails the proof. QEMU 8.2 encodes page faults with flags that
-/// the strict spec decoder rejects and never advances the tail register, so
-/// the zeroed log page is also scanned with this narrower QEMU check.
+/// overflow, fails the proof. QEMU 8.2 logs nothing for a cleared leaf (its
+/// page walk returns without a fault when a table entry reads as zero) and
+/// never advances the tail register, so there `drained=0 records=0` is the
+/// expected result and the denial itself is proven by the DMA checks. The
+/// zeroed log page is scanned too, so a QEMU that starts logging such
+/// faults, or logs anything unexpected, is visible in the output.
 fn event_log_is_clean(
     window: &mut IommuMmioWindow<'_>,
     log: &mut AmdViEventLog<'_>,
@@ -334,6 +344,7 @@ fn prove_dma_revocation(
     };
     let [
         device_table_phys,
+        device_table_next_phys,
         l4_phys,
         l3_phys,
         l2_phys,
@@ -370,6 +381,7 @@ fn prove_dma_revocation(
     }
     let [
         device_table_ptr,
+        _,
         l4_ptr,
         l3_ptr,
         l2_ptr,
@@ -380,24 +392,32 @@ fn prove_dma_revocation(
         target_ptr,
     ] = pointers;
 
-    let physical_pages = [device_table_phys];
-    // SAFETY: each pointer below is an aligned, zeroed frame exclusively
-    // owned by `frames` and used through exactly one of these views.
-    let device_table_page = unsafe { &mut *device_table_ptr.cast::<IommuTablePage>().as_ptr() };
-    let mut device_table = match AmdViDeviceTable::new(
-        core::slice::from_mut(device_table_page),
-        &physical_pages,
-        device.segment,
-        52,
-    ) {
-        Ok(table) => table,
-        Err(error) => {
-            serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_FAIL device_table={error:?}\n"
-            ));
-            return false;
-        }
+    let physical_pages = [device_table_phys, device_table_next_phys];
+    if device_table_phys.checked_add(PAGE_BYTES) != Some(device_table_next_phys) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL device_table_not_contiguous first={device_table_phys:#x} second={device_table_next_phys:#x}\n"
+        ));
+        return false;
+    }
+    // SAFETY: the two device-table frames are physically contiguous, so the
+    // HHDM maps them contiguously. Each pointer below is an aligned, zeroed
+    // frame exclusively owned by `frames` and used through one view only.
+    let device_table_pages = unsafe {
+        core::slice::from_raw_parts_mut(
+            device_table_ptr.cast::<IommuTablePage>().as_ptr(),
+            DEVICE_TABLE_PAGES,
+        )
     };
+    let mut device_table =
+        match AmdViDeviceTable::new(device_table_pages, &physical_pages, device.segment, 52) {
+            Ok(table) => table,
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_FAIL device_table={error:?}\n"
+                ));
+                return false;
+            }
+        };
     let table_phys = [l4_phys, l3_phys, l2_phys, l1_phys];
     // SAFETY: as above, four distinct page-table frames.
     let mut table_pages = unsafe {
@@ -566,7 +586,9 @@ fn prove_dma_revocation(
         };
 
     // 3. Revocation: invalidate the IOVA and wait for completion, then the
-    // exact stale transfer pair must be denied by the IOMMU itself.
+    // exact stale transfer pair must be denied by the IOMMU itself. QEMU 8.2
+    // flushes the whole domain for INVALIDATE_IOMMU_PAGES and ignores the
+    // address, so the per-IOVA encoding is covered by the host unit test.
     let invalidated = hazard_observed
         && submit_with_completion(
             window,
@@ -606,6 +628,20 @@ fn prove_dma_revocation(
     let events_clean =
         stale_denied && event_log_is_clean(window, &mut event_log, event_page.as_ptr(), device);
 
+    // Never turn translation off while the device may still master the bus:
+    // force the EDU command register back first, and keep the unit enabled
+    // and every frame pinned if that cannot be verified.
+    let quiesced = pci::qemu_edu_config(edu_address)
+        .is_ok_and(|current| current.command == edu_command)
+        || (pci::qemu_edu_write_command(edu_address, edu_command)
+            && pci::qemu_edu_config(edu_address)
+                .is_ok_and(|current| current.command == edu_command));
+    if !quiesced {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL bus_master_still_enabled iommu_left_enabled=1 frames_retained={PROBE_FRAME_COUNT}\n"
+        ));
+        return false;
+    }
     let stopped = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
         && window.read64(AMDVI_REG_CONTROL) == Ok(original.control)
         && matches!(
@@ -613,8 +649,7 @@ fn prove_dma_revocation(
             Ok(status) if status
                 & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
                 == 0
-        )
-        && pci::qemu_edu_config(edu_address).is_ok_and(|current| current.command == edu_command);
+        );
     // The snapshot requires zero heads and tails. Restore them after the
     // unit is disabled, since resetting a base need not reset MMIO readback.
     let restore_ok = stopped
