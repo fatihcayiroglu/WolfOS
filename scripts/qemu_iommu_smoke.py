@@ -13,6 +13,10 @@ FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 DETECT = ("WOLFOS_IOMMU_DETECT backend=intel_vtd declared=1 verified=1 rejected=0 "
           "firmware_enabled=0 ready=1 reason=ok iommu_enabled=0 dma=0")
 DETECT_UNIT = "WOLFOS_IOMMU_UNIT_OK index=0 backend=intel_vtd segment=0 "
+DETECT_UNIT_FIELDS = re.compile(
+    rf"{DETECT_UNIT}base=0xfed90000 version=[1-9]\.[0-9]+ guest_width=48 domains=[1-9][0-9]* "
+    r"interrupt_remapping=1 firmware_enabled=0 readonly=1 uc=1 unmapped=1"
+)
 SMOKE_REGISTERS = "WOLFOS_QEMU_IOMMU_REGS "
 
 
@@ -25,13 +29,14 @@ def validate_detection(output: str) -> bool:
     return (
         len(detect) == 1
         and len(units) == 1
-        and "readonly=1 uc=1 unmapped=1" in lines[units[0]]
-        and "firmware_enabled=0" in lines[units[0]]
+        and DETECT_UNIT_FIELDS.fullmatch(lines[units[0]]) is not None
         and len(registers) >= 1
         and units[0] < detect[0] < registers[0]
         and "WOLFOS_IOMMU_UNIT_REJECT" not in output
         and "WOLFOS_IOMMU_DETECT_ERROR" not in output
     )
+
+
 BUS_MASTER_DISABLED = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 PCI_QUIESCED = "WOLFOS_QEMU_IOMMU_PCI_QUIESCED "
 HARDWARE_STEPS = "root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0"

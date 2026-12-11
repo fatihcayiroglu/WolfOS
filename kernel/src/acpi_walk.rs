@@ -15,7 +15,8 @@ use crate::acpi_tables::{
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
 use crate::iommu_backend::FirmwareIommuBackend;
-use crate::iommu_detect::{self, DeclaredUnit, DeclaredUnits};
+use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
+use crate::iommu_detect;
 use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
@@ -106,8 +107,8 @@ fn discover_inner(
     let mut found_madt = false;
     let mut dmar_unit_count = None;
     let mut ivrs_unit_count = None;
-    let mut dmar_declared = DeclaredUnits::new();
-    let mut ivrs_declared = DeclaredUnits::new();
+    let mut dmar_declared = DeclaredUnits::dmar();
+    let mut ivrs_declared = DeclaredUnits::ivrs();
     let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
@@ -363,11 +364,7 @@ fn discover_inner(
         "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
         backend.name(),
     ));
-    let declared = match backend {
-        FirmwareIommuBackend::AmdVi => &ivrs_declared,
-        _ => &dmar_declared,
-    };
-    if !iommu_detect::detect(hhdm, memmap, backend, declared) {
+    if !iommu_detect::detect(hhdm, memmap, backend, &dmar_declared, &ivrs_declared) {
         return false;
     }
     // Probe only after the complete firmware directory has been validated.

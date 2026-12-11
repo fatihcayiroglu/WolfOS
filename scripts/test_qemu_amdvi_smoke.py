@@ -119,6 +119,11 @@ class TestAmdViSmoke(unittest.TestCase):
             [*self.COMPLETE, "WOLFOS_IOMMU_DETECT_ERROR mapping_rollback"],
             [self.UNIT.replace(" unmapped=1", "") if line == self.UNIT else line
              for line in self.COMPLETE],
+            [smoke.DETECT, self.UNIT, *self.COMPLETE[2:]],
+            *([self.UNIT.replace(old, new) if line == self.UNIT else line for line in self.COMPLETE]
+              for old, new in (("base=0xfed80000", "base=0xfed81000"),
+                               ("host_levels=6", "host_levels=4"),
+                               ("efr=0x29d3", "efr=0x29d3 extra=1"))),
         ):
             with self.subTest(lines=lines):
                 self.assertEqual(self.run_with_serial(lines), 1)

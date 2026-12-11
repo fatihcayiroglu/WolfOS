@@ -170,6 +170,87 @@ impl AmdViUnitState {
     }
 }
 
+/// One firmware-declared register window of the selected family.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeclaredUnit {
+    pub segment: u16,
+    pub register_base: u64,
+    /// Address width the register window must fit in: DMAR HAW + 1 for
+    /// VT-d, CPU MAXPHYADDR for AMD-Vi.
+    pub physical_address_width: u8,
+}
+
+/// Bounded list of declared units. AMD IVRS legitimately lists one unit in
+/// several IVHD block types, so IVRS repeats of a register window merge into
+/// one unit. DMAR has no such rule: a repeated DRHD is a firmware conflict
+/// and makes the backend not ready.
+pub struct DeclaredUnits {
+    units: [Option<DeclaredUnit>; MAX_DETECTED_IOMMU_UNITS],
+    count: usize,
+    overflow: bool,
+    merge_repeats: bool,
+    conflicting_repeats: usize,
+}
+
+impl DeclaredUnits {
+    /// Units from DMAR; a repeated register window is a conflict.
+    pub const fn dmar() -> Self {
+        Self::new(false)
+    }
+
+    /// Units from IVRS; IVHD blocks naming one register window merge.
+    pub const fn ivrs() -> Self {
+        Self::new(true)
+    }
+
+    const fn new(merge_repeats: bool) -> Self {
+        Self {
+            units: [None; MAX_DETECTED_IOMMU_UNITS],
+            count: 0,
+            overflow: false,
+            merge_repeats,
+            conflicting_repeats: 0,
+        }
+    }
+
+    pub fn push(&mut self, unit: DeclaredUnit) {
+        if self.units[..self.count]
+            .iter()
+            .flatten()
+            .any(|known| known.segment == unit.segment && known.register_base == unit.register_base)
+        {
+            if !self.merge_repeats {
+                self.conflicting_repeats = self.conflicting_repeats.saturating_add(1);
+            }
+            return;
+        }
+        if self.count == MAX_DETECTED_IOMMU_UNITS {
+            self.overflow = true;
+            return;
+        }
+        self.units[self.count] = Some(unit);
+        self.count += 1;
+    }
+
+    /// Declared count; one past the bound when firmware listed too many.
+    pub const fn declared(&self) -> usize {
+        if self.overflow {
+            MAX_DETECTED_IOMMU_UNITS + 1
+        } else {
+            self.count
+        }
+    }
+
+    /// Repeated DMAR register windows; any makes the backend not ready.
+    pub const fn conflicting_repeats(&self) -> usize {
+        self.conflicting_repeats
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = DeclaredUnit> + '_ {
+        self.units[..self.count].iter().flatten().copied()
+    }
+}
+
 /// Boot-time detection result for the selected backend family. Only a
 /// complete, fully verified set of units is reported ready; anything else is
 /// a fail-closed "DMA isolation unavailable" outcome, never a partial one.
@@ -240,7 +321,7 @@ impl IommuDetection {
     /// Stable reason for the serial log; "ok" only when `ready()`.
     pub const fn reason(&self) -> &'static str {
         match self.backend {
-            FirmwareIommuBackend::Unavailable => "no_iommu_tables",
+            FirmwareIommuBackend::Unavailable => "no_iommu_units",
             FirmwareIommuBackend::Ambiguous => "ambiguous_firmware",
             _ if self.declared == 0 => "no_units",
             _ if self.declared > MAX_DETECTED_IOMMU_UNITS => "too_many_units",
@@ -391,7 +472,7 @@ pub struct VtdCapabilities {
     pub minor_version: u8,
     pub maximum_guest_address_width: u8,
     pub supported_adjusted_widths: u8,
-    pub domain_count: u16,
+    pub domain_count: u32,
     pub interrupt_remapping: bool,
     pub extended_interrupt_mode: bool,
 }
@@ -428,14 +509,15 @@ impl VtdCapabilities {
             return Err(IommuError::UnsupportedGuestWidth);
         }
 
-        let domain_bits = (cap & 0x7) as u8;
+        // CAP.ND encodes 2^(4 + 2 * ND) domain identifiers (VT-d 11.4.2).
+        let domain_bits = (cap & 0x7) as u32;
         Ok(Self {
             register_base,
             major_version,
             minor_version: (version & 0x0f) as u8,
             maximum_guest_address_width,
             supported_adjusted_widths,
-            domain_count: 1_u16 << (4 + domain_bits),
+            domain_count: 1_u32 << (4 + 2 * domain_bits),
             interrupt_remapping: ecap & (1 << 3) != 0,
             extended_interrupt_mode: ecap & (1 << 4) != 0,
         })
@@ -1513,7 +1595,7 @@ mod tests {
         assert_eq!(amd.reason(), "unit_rejected");
 
         for (backend, declared, reason) in [
-            (Unavailable, 0, "no_iommu_tables"),
+            (Unavailable, 0, "no_iommu_units"),
             (Ambiguous, 2, "ambiguous_firmware"),
             (IntelVtd, 0, "no_units"),
             (AmdVi, MAX_DETECTED_IOMMU_UNITS + 1, "too_many_units"),
@@ -1526,6 +1608,41 @@ mod tests {
             assert!(!detection.ready(), "{backend:?} {declared}");
             assert_eq!(detection.reason(), reason);
         }
+    }
+
+    #[test]
+    fn declared_units_merge_ivrs_repeats_but_flag_dmar_repeats() {
+        let unit = |base| DeclaredUnit {
+            segment: 0,
+            register_base: base,
+            physical_address_width: 48,
+        };
+        let mut ivrs = DeclaredUnits::ivrs();
+        ivrs.push(unit(0xfed8_0000));
+        ivrs.push(unit(0xfed8_0000));
+        ivrs.push(DeclaredUnit {
+            segment: 1,
+            ..unit(0xfed8_0000)
+        });
+        assert_eq!(ivrs.declared(), 2);
+        assert_eq!(ivrs.conflicting_repeats(), 0);
+        assert_eq!(ivrs.iter().count(), 2);
+
+        let mut dmar = DeclaredUnits::dmar();
+        dmar.push(unit(0xfed9_0000));
+        dmar.push(unit(0xfed9_0000));
+        assert_eq!(dmar.declared(), 1);
+        assert_eq!(dmar.conflicting_repeats(), 1);
+
+        let mut many = DeclaredUnits::dmar();
+        for index in 0..=MAX_DETECTED_IOMMU_UNITS as u64 {
+            many.push(unit(0x1_0000_0000 + index * 0x1000));
+        }
+        assert_eq!(many.declared(), MAX_DETECTED_IOMMU_UNITS + 1);
+        assert_eq!(many.iter().count(), MAX_DETECTED_IOMMU_UNITS);
+        assert!(
+            !IommuDetection::new(FirmwareIommuBackend::IntelVtd, many.declared()).should_probe()
+        );
     }
 
     #[test]
@@ -1687,7 +1804,8 @@ mod tests {
         assert_eq!(caps.major_version, 1);
         assert_eq!(caps.minor_version, 0);
         assert_eq!(caps.maximum_guest_address_width, 48);
-        assert_eq!(caps.domain_count, 128);
+        // ND=3 means ten domain-id bits, so 1024 domains.
+        assert_eq!(caps.domain_count, 1024);
         assert!(caps.interrupt_remapping);
         assert!(caps.extended_interrupt_mode);
 

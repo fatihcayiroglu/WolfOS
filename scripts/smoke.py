@@ -26,7 +26,7 @@ MARKERS = (
     "WOLFOS_ACPI_RSDP_OK",
     "WOLFOS_ACPI_ROOT_OK",
     "WOLFOS_ACPI_MADT_OK",
-    "WOLFOS_IOMMU_DETECT backend=unavailable declared=0 verified=0 rejected=0 firmware_enabled=0 ready=0 reason=no_iommu_tables iommu_enabled=0 dma=0",
+    "WOLFOS_IOMMU_DETECT backend=unavailable declared=0 verified=0 rejected=0 firmware_enabled=0 ready=0 reason=no_iommu_units iommu_enabled=0 dma=0",
     "WOLFOS_PAGING_MAP_OK",
     "WOLFOS_PAGING_UNMAP_OK",
     "WOLFOS_FB_TEXT_OK glyph_pixels=",

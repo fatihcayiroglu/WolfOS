@@ -147,6 +147,13 @@ class TestIommuSmoke(unittest.TestCase):
             COMPLETE_SERIAL.replace(smoke.DETECT,
                                     smoke.DETECT.replace("ready=1 reason=ok", "ready=0 reason=unit_rejected")),
             COMPLETE_SERIAL + smoke.DETECT + "\n",
+            COMPLETE_SERIAL.replace(DETECT_UNIT_LINE + "\n" + smoke.DETECT,
+                                    smoke.DETECT + "\n" + DETECT_UNIT_LINE),
+            *(COMPLETE_SERIAL.replace(DETECT_UNIT_LINE, DETECT_UNIT_LINE.replace(old, new))
+              for old, new in (("base=0xfed90000", "base=0xfed91000"),
+                               ("guest_width=48", "guest_width=39"),
+                               ("interrupt_remapping=1", "interrupt_remapping=0"),
+                               (" unmapped=1", ""))),
             COMPLETE_SERIAL + "WOLFOS_IOMMU_UNIT_REJECT index=1 backend=intel_vtd reason=x\n",
             COMPLETE_SERIAL + "WOLFOS_IOMMU_DETECT_ERROR mapping_rollback\n",
         ):

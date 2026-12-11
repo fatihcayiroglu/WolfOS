@@ -22,8 +22,8 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::iommu_backend::{
-    AMDVI_REG_CONTROL, AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AmdViUnitState,
-    FirmwareIommuBackend, IommuDetection, IommuError, IommuMmioWindow, MAX_DETECTED_IOMMU_UNITS,
+    AMDVI_REG_CONTROL, AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AmdViUnitState, DeclaredUnit,
+    DeclaredUnits, FirmwareIommuBackend, IommuDetection, IommuError, IommuMmioWindow,
     VTD_GSTS_TRANSLATION_ENABLED, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_GSTS, VTD_REG_VERSION,
     VtdCapabilities,
 };
@@ -36,63 +36,6 @@ const VTD_PROBE_BYTES: u64 = PAGE_BYTES;
 /// AMD-Vi status lives at 0x2020, so three pages cover every probed register.
 const AMDVI_PROBE_BYTES: u64 = 3 * PAGE_BYTES;
 const DEFAULT_PHYSICAL_ADDRESS_WIDTH: u8 = 36;
-
-/// One firmware-declared register window of the selected family.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DeclaredUnit {
-    pub segment: u16,
-    pub register_base: u64,
-    /// Address width the register window must fit in: DMAR HAW + 1 for
-    /// VT-d, CPU MAXPHYADDR for AMD-Vi.
-    pub physical_address_width: u8,
-}
-
-/// Bounded, de-duplicated list of declared units. AMD IVRS commonly lists
-/// one unit in several IVHD block types; one register window is one unit.
-pub struct DeclaredUnits {
-    units: [Option<DeclaredUnit>; MAX_DETECTED_IOMMU_UNITS],
-    count: usize,
-    overflow: bool,
-}
-
-impl DeclaredUnits {
-    pub const fn new() -> Self {
-        Self {
-            units: [None; MAX_DETECTED_IOMMU_UNITS],
-            count: 0,
-            overflow: false,
-        }
-    }
-
-    pub fn push(&mut self, unit: DeclaredUnit) {
-        if self.units[..self.count]
-            .iter()
-            .flatten()
-            .any(|known| known.segment == unit.segment && known.register_base == unit.register_base)
-        {
-            return;
-        }
-        if self.count == MAX_DETECTED_IOMMU_UNITS {
-            self.overflow = true;
-            return;
-        }
-        self.units[self.count] = Some(unit);
-        self.count += 1;
-    }
-
-    /// Declared count; one past the bound when firmware listed too many.
-    pub const fn declared(&self) -> usize {
-        if self.overflow {
-            MAX_DETECTED_IOMMU_UNITS + 1
-        } else {
-            self.count
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = DeclaredUnit> + '_ {
-        self.units[..self.count].iter().flatten().copied()
-    }
-}
 
 /// Physical address width reported by CPUID 0x8000_0008 (36 if absent).
 pub fn cpu_physical_address_width() -> u8 {
@@ -146,7 +89,8 @@ fn pat_uc_mapping_supported() -> bool {
     let low: u32;
     let high: u32;
     // SAFETY: IA32_PAT exists on x86-64; this CPL0 read has no side effects.
-    // PCD|PWT without PAT selects entry 3, which must be UC or UC-.
+    // PCD|PWT without PAT selects entry 3, which must be strong UC: UC-
+    // would turn into write-combining under a WC MTRR.
     unsafe {
         asm!(
             "rdmsr",
@@ -157,7 +101,7 @@ fn pat_uc_mapping_supported() -> bool {
         );
     }
     let pat = (u64::from(high) << 32) | u64::from(low);
-    matches!((pat >> 24) & 0xff, 0x00 | 0x07)
+    (pat >> 24) & 0xff == 0x00
 }
 
 enum Snapshot {
@@ -204,9 +148,11 @@ fn read_unit(
         let alias = hhdm
             .checked_add(physical)
             .and_then(|address| VirtAddr::try_new(address).ok());
-        match alias {
-            Some(alias) if mapper.translate_addr(alias).is_none() => {}
-            _ => return Some(UnitOutcome::Rejected("cacheable_alias")),
+        let Some(alias) = alias else {
+            return Some(UnitOutcome::Rejected("hhdm_alias_out_of_range"));
+        };
+        if mapper.translate_addr(alias).is_some() {
+            return Some(UnitOutcome::Rejected("cacheable_alias"));
         }
         if mapper
             .translate_addr(VirtAddr::new(DETECT_VIRTUAL_ADDRESS + index * PAGE_BYTES))
@@ -324,18 +270,35 @@ fn report_reject(index: usize, backend: FirmwareIommuBackend, unit: DeclaredUnit
     ));
 }
 
-/// Confirm every declared unit of `backend` and print the selection.
-/// Returns false only when a page-table invariant broke and boot must stop;
-/// a platform without a usable IOMMU still boots, with `ready=0`.
+/// Confirm every declared unit of the selected backend and print the
+/// selection. A platform without a usable IOMMU still boots, with `ready=0`.
+/// Returns false, stopping the boot, only when detection cannot run safely:
+/// interrupts are enabled, CR3 or the HHDM is unusable, or a transient
+/// mapping could not be removed.
 pub fn detect(
     hhdm: u64,
     entries: &[&Entry],
     backend: FirmwareIommuBackend,
-    units: &DeclaredUnits,
+    dmar: &DeclaredUnits,
+    ivrs: &DeclaredUnits,
 ) -> bool {
-    let mut detection = IommuDetection::new(backend, units.declared());
-    if detection.should_probe() && !probe_units(hhdm, entries, &mut detection, units) {
-        return false;
+    let (units, declared) = match backend {
+        FirmwareIommuBackend::IntelVtd => (dmar, dmar.declared()),
+        FirmwareIommuBackend::AmdVi => (ivrs, ivrs.declared()),
+        _ => (dmar, dmar.declared().saturating_add(ivrs.declared())),
+    };
+    let mut detection = IommuDetection::new(backend, declared);
+    if detection.should_probe() {
+        if units.conflicting_repeats() != 0 {
+            serial::write_fmt(format_args!(
+                "WOLFOS_IOMMU_UNIT_REJECT backend={} repeats={} reason=repeated_register_window iommu_enabled=0 dma=0\n",
+                backend.name(),
+                units.conflicting_repeats(),
+            ));
+            detection.record_rejected();
+        } else if !probe_units(hhdm, entries, &mut detection, units) {
+            return false;
+        }
     }
     serial::write_fmt(format_args!(
         "WOLFOS_IOMMU_DETECT backend={} declared={} verified={} rejected={} firmware_enabled={} ready={} reason={} iommu_enabled=0 dma=0\n",

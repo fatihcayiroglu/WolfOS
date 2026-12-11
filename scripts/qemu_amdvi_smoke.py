@@ -14,6 +14,10 @@ FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 DETECT = ("WOLFOS_IOMMU_DETECT backend=amd_vi declared=1 verified=1 rejected=0 "
           "firmware_enabled=0 ready=1 reason=ok iommu_enabled=0 dma=0")
 DETECT_UNIT = "WOLFOS_IOMMU_UNIT_OK index=0 backend=amd_vi segment=0 "
+DETECT_UNIT_FIELDS = re.compile(
+    rf"{DETECT_UNIT}base=0xfed80000 efr=0x[0-9a-f]{{1,16}} host_levels=6 "
+    r"firmware_enabled=0 readonly=1 uc=1 unmapped=1"
+)
 SMOKE_REGISTERS = "WOLFOS_QEMU_AMDVI_REGS "
 
 
@@ -26,13 +30,14 @@ def validate_detection(output: str) -> bool:
     return (
         len(detect) == 1
         and len(units) == 1
-        and "readonly=1 uc=1 unmapped=1" in lines[units[0]]
-        and "firmware_enabled=0" in lines[units[0]]
+        and DETECT_UNIT_FIELDS.fullmatch(lines[units[0]]) is not None
         and len(registers) >= 1
         and units[0] < detect[0] < registers[0]
         and "WOLFOS_IOMMU_UNIT_REJECT" not in output
         and "WOLFOS_IOMMU_DETECT_ERROR" not in output
     )
+
+
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
