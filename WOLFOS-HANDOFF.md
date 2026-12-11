@@ -106,3 +106,19 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   built the ELF. [Rust tracking issue](https://github.com/rust-lang/rust/issues/117938)
 - Integration preparation preserves the original branch history. Exact-head
   checks and human review remain prerequisites for integration.
+
+## FCC exact-PCI driver selection (PR #390) and multi-scanout contract
+
+- Draft PR #390 (`feat/fcc-exact-pci-driver-selection`, base
+  `integration/evren-convergence` @ `357ffaf`) captures the complete PCI
+  identity tuple (subsystem/revision were previously never read) and adds
+  fail-closed `select_driver`/`authorize_selected_driver` plus the shared
+  `DisplayIdentitySlots` retention store; see ADR-0114. P0 CI passed on
+  head `e4ee09e` in run 48842999067 (build-and-boot). Production registries
+  stay empty and `native_binding=0`; selection binds nothing. Mandatory
+  human review still gates any merge.
+- Stacked follow-up `feat/fcc-virtio-multi-scanout-contract` adds
+  all-sixteen-scanout `validate_all`/`validate_index_fenced_all` to the
+  VirtIO-GPU display-info contract (host-tested; live path still consumes
+  scanout 0 pending QEMU multi-scanout proof). Do not duplicate either
+  slice; coordinate through the remote branches.
