@@ -68,14 +68,17 @@ pub struct DmaFaultObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MappingState {
     PendingMap,
+    FailedMap,
     Active,
     PendingUnmap,
+    FailedUnmap,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Mapping {
     state: MappingState,
     generation: u64,
+    attempt: u64,
     iova_base: u64,
     physical_base: u64,
     length: u64,
@@ -102,6 +105,7 @@ pub struct InvalidationRequest {
     permissions: DmaPermissions,
     slot: usize,
     generation: u64,
+    attempt: u64,
 }
 
 impl InvalidationRequest {
@@ -139,6 +143,27 @@ pub struct DmaMappingLease {
     generation: u64,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum InvalidationCompletion {
+    Published,
+    Revoked(RevokedDmaRange),
+}
+
+/// A record of completed revocation for the owned backing range. The owner
+/// must still verify device quiescence before releasing pinned memory.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct RevokedDmaRange {
+    physical_base: u64,
+    length: u64,
+}
+
+impl RevokedDmaRange {
+    pub fn into_physical_range(self) -> (u64, u64) {
+        (self.physical_base, self.length)
+    }
+}
+
 /// A bounded mapping ledger for one PCI function and one IOMMU domain.
 ///
 /// The caller must serialize access. Physical frames must already be owned
@@ -154,6 +179,7 @@ pub struct DmaDomain<const N: usize> {
     mappings: [Option<Mapping>; N],
     next_generation: u64,
     quarantine_fault: Option<DmaFaultObservation>,
+    invalidation_failed: bool,
 }
 
 impl<const N: usize> DmaDomain<N> {
@@ -180,6 +206,7 @@ impl<const N: usize> DmaDomain<N> {
             mappings: [None; N],
             next_generation: 1,
             quarantine_fault: None,
+            invalidation_failed: false,
         })
     }
 
@@ -202,6 +229,10 @@ impl<const N: usize> DmaDomain<N> {
 
     pub const fn quarantine_fault(&self) -> Option<DmaFaultObservation> {
         self.quarantine_fault
+    }
+
+    fn is_quarantined(&self) -> bool {
+        self.invalidation_failed || self.quarantine_fault.is_some()
     }
 
     fn max_address(&self) -> u64 {
@@ -244,6 +275,7 @@ impl<const N: usize> DmaDomain<N> {
             permissions: mapping.permissions,
             slot,
             generation: mapping.generation,
+            attempt: mapping.attempt,
         }
     }
 
@@ -254,7 +286,7 @@ impl<const N: usize> DmaDomain<N> {
         length: u64,
         permissions: DmaPermissions,
     ) -> Result<(DmaMappingLease, InvalidationRequest), DmaError> {
-        if self.quarantine_fault.is_some() {
+        if self.is_quarantined() {
             return Err(DmaError::DeviceQuarantined);
         }
         if !permissions.device_read && !permissions.device_write {
@@ -290,6 +322,7 @@ impl<const N: usize> DmaDomain<N> {
         let mapping = Mapping {
             state: MappingState::PendingMap,
             generation: self.next_generation,
+            attempt: 0,
             iova_base,
             physical_base,
             length,
@@ -310,9 +343,9 @@ impl<const N: usize> DmaDomain<N> {
         ))
     }
 
-    /// Revoke an active mapping or cancel an incomplete publication. The
-    /// serialized backend must retire any outstanding publication, clear the
-    /// translation and verify revocation before the range or frames can be reused.
+    /// Start revocation or retry it after a backend failure. The serialized
+    /// backend must retire outstanding operations and verify that the
+    /// translation is cleared before the range or frames can be reused.
     pub fn unmap(&mut self, lease: DmaMappingLease) -> Result<InvalidationRequest, DmaError> {
         if lease.device != self.device
             || lease.domain_id != self.domain_id
@@ -328,51 +361,63 @@ impl<const N: usize> DmaDomain<N> {
             {
                 return Err(DmaError::StaleMapping);
             }
+            mapping.attempt = mapping.attempt.checked_add(1).ok_or(DmaError::GenerationExhausted)?;
             mapping.state = MappingState::PendingUnmap;
             *mapping
         };
         Ok(self.invalidation(lease.slot, mapping, InvalidationKind::RevokeMapping))
     }
 
-    /// Record a backend's completion report after publishing or revoking the
-    /// translation and completing all required architecture-specific flushes.
-    /// This API cannot independently prove hardware completion.
+    fn pending_mapping(&self, request: InvalidationRequest) -> Result<Mapping, DmaError> {
+        let mapping = self.mappings.get(request.slot).copied().flatten()
+            .ok_or(DmaError::InvalidationOutOfOrder)?;
+        let state = match request.kind {
+            InvalidationKind::PublishMapping => MappingState::PendingMap,
+            InvalidationKind::RevokeMapping => MappingState::PendingUnmap,
+        };
+        if mapping.state != state || self.invalidation(request.slot, mapping, request.kind) != request {
+            return Err(DmaError::InvalidationOutOfOrder);
+        }
+        Ok(mapping)
+    }
+
+    /// Record a backend's completion report after checking all required
+    /// architecture-specific flushes for this exact operation.
     pub fn record_invalidation_complete(
         &mut self,
         request: InvalidationRequest,
-    ) -> Result<(), DmaError> {
-        if request.device != self.device
-            || request.domain_id != self.domain_id
-            || request.domain_instance != self.instance
-        {
-            return Err(DmaError::InvalidationOutOfOrder);
-        }
-        let Some(entry) = self.mappings.get_mut(request.slot) else {
-            return Err(DmaError::InvalidationOutOfOrder);
-        };
-        let Some(mapping) = entry.as_mut() else {
-            return Err(DmaError::InvalidationOutOfOrder);
-        };
-        if mapping.generation != request.generation
-            || mapping.iova_base != request.iova_base
-            || mapping.physical_base != request.physical_base
-            || mapping.length != request.length
-            || mapping.permissions != request.permissions
-        {
-            return Err(DmaError::InvalidationOutOfOrder);
-        }
-        match (request.kind, mapping.state) {
-            (InvalidationKind::PublishMapping, MappingState::PendingMap) => {
-                if self.quarantine_fault.is_some() {
+    ) -> Result<InvalidationCompletion, DmaError> {
+        let mut mapping = self.pending_mapping(request)?;
+        match request.kind {
+            InvalidationKind::PublishMapping => {
+                if self.is_quarantined() {
                     return Err(DmaError::DeviceQuarantined);
                 }
                 mapping.state = MappingState::Active;
+                self.mappings[request.slot] = Some(mapping);
+                Ok(InvalidationCompletion::Published)
             }
-            (InvalidationKind::RevokeMapping, MappingState::PendingUnmap) => {
-                *entry = None;
+            InvalidationKind::RevokeMapping => {
+                self.mappings[request.slot] = None;
+                Ok(InvalidationCompletion::Revoked(RevokedDmaRange {
+                    physical_base: mapping.physical_base,
+                    length: mapping.length,
+                }))
             }
-            _ => return Err(DmaError::InvalidationOutOfOrder),
         }
+    }
+
+    /// Keep the range reserved and deny domain access after uncertain
+    /// invalidation. Cleanup must quiesce the device and obtain a fresh
+    /// revocation completion. A late completion for this attempt is rejected.
+    pub fn record_invalidation_failed(&mut self, request: InvalidationRequest) -> Result<(), DmaError> {
+        let mut mapping = self.pending_mapping(request)?;
+        mapping.state = match request.kind {
+            InvalidationKind::PublishMapping => MappingState::FailedMap,
+            InvalidationKind::RevokeMapping => MappingState::FailedUnmap,
+        };
+        self.mappings[request.slot] = Some(mapping);
+        self.invalidation_failed = true;
         Ok(())
     }
 
@@ -383,7 +428,7 @@ impl<const N: usize> DmaDomain<N> {
         length: u64,
         access: DmaAccess,
     ) -> bool {
-        if device != self.device || length == 0 || self.quarantine_fault.is_some() {
+        if device != self.device || length == 0 || self.is_quarantined() {
             return false;
         }
         let Some(end) = iova.checked_add(length) else {
@@ -528,6 +573,93 @@ mod tests {
         assert_eq!(
             domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE),
             Err(DmaError::DeviceQuarantined),
+        );
+    }
+
+    #[test]
+    fn a_failed_publication_quarantines_the_domain_and_keeps_both_ranges_reserved() {
+        let mut domain = domain::<2>();
+        let (_, active) = domain.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
+        domain.record_invalidation_complete(active).unwrap();
+        let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        domain.record_invalidation_failed(publish).unwrap();
+        assert!(!domain.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
+        assert!(!domain.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceWrite));
+        assert_eq!(domain.record_invalidation_complete(publish), Err(DmaError::InvalidationOutOfOrder));
+        assert_eq!(domain.map(0x7000, 0x50_000, PAGE_SIZE, READ_WRITE), Err(DmaError::DeviceQuarantined));
+
+        let revoke = domain.unmap(lease).unwrap();
+        assert_eq!(revoke.range(), publish.range());
+        assert_eq!(revoke.physical_base(), publish.physical_base());
+        domain.record_invalidation_complete(revoke).unwrap();
+        assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
+        assert!(!domain.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
+    }
+
+    #[test]
+    fn failed_revocation_requires_a_fresh_completion_after_retry() {
+        use std::sync::{Barrier, Mutex};
+
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        domain.record_invalidation_complete(publish).unwrap();
+        let first = domain.unmap(lease).unwrap();
+        domain.record_invalidation_failed(first).unwrap();
+        let domain = Mutex::new(domain);
+        let retry_started = Barrier::new(2);
+
+        std::thread::scope(|threads| {
+            let backend = threads.spawn(|| {
+                let retry = domain.lock().unwrap().unmap(lease).unwrap();
+                retry_started.wait();
+                retry
+            });
+            retry_started.wait();
+            let mut domain = domain.lock().unwrap();
+            assert_eq!(domain.record_invalidation_complete(first), Err(DmaError::InvalidationOutOfOrder));
+            assert_eq!(domain.record_invalidation_failed(first), Err(DmaError::InvalidationOutOfOrder));
+            assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
+            assert_eq!(domain.mappings.iter().flatten().count(), 1);
+            domain.record_invalidation_complete(backend.join().unwrap()).unwrap();
+            assert_eq!(domain.mappings.iter().flatten().count(), 0);
+            assert_eq!(domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE), Err(DmaError::DeviceQuarantined));
+        });
+    }
+
+    #[test]
+    fn a_failure_report_from_another_domain_cannot_quarantine_this_domain() {
+        let mut original = domain::<1>();
+        let (_, old) = original.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        let mut current = domain::<1>();
+        let (_, own) = current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(current.record_invalidation_failed(old), Err(DmaError::InvalidationOutOfOrder));
+        current.record_invalidation_complete(own).unwrap();
+        assert!(current.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
+    }
+
+    #[test]
+    fn only_current_revocation_releases_the_exact_owned_range() {
+        let mut domain = domain::<1>();
+        let (lease, publish) = domain.map(0x4000, 0x80_000, 2 * PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(
+            domain.record_invalidation_complete(publish),
+            Ok(InvalidationCompletion::Published),
+        );
+        let initial = domain.unmap(lease).unwrap();
+        domain.record_invalidation_failed(initial).unwrap();
+        let retry = domain.unmap(lease).unwrap();
+        assert_eq!(
+            domain.record_invalidation_complete(initial),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        let InvalidationCompletion::Revoked(range) = domain.record_invalidation_complete(retry).unwrap()
+        else {
+            panic!("revocation did not return the released range");
+        };
+        assert_eq!(range.into_physical_range(), (0x80_000, 2 * PAGE_SIZE));
+        assert_eq!(
+            domain.record_invalidation_complete(retry),
+            Err(DmaError::InvalidationOutOfOrder),
         );
     }
 
