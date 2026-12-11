@@ -3,7 +3,10 @@
 //! This is software policy only. It does not allocate page tables, issue
 //! VT-d/AMD-Vi commands, or prove that a caller actually completed a flush.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 const PAGE_SIZE: u64 = 4096;
+static NEXT_DOMAIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmaError {
@@ -92,6 +95,7 @@ pub struct InvalidationRequest {
     kind: InvalidationKind,
     device: PciDevice,
     domain_id: u16,
+    domain_instance: u64,
     iova_base: u64,
     physical_base: u64,
     length: u64,
@@ -130,6 +134,7 @@ impl InvalidationRequest {
 pub struct DmaMappingLease {
     device: PciDevice,
     domain_id: u16,
+    domain_instance: u64,
     slot: usize,
     generation: u64,
 }
@@ -139,10 +144,12 @@ pub struct DmaMappingLease {
 /// The caller must serialize access. Physical frames must already be owned
 /// and pinned by the caller. A mapping is unusable until its publication
 /// invalidation is recorded complete, and an unmap retains the slot until its
-/// revocation invalidation is recorded complete.
+/// revocation invalidation is recorded complete. Leases and requests belong
+/// to one ledger lifetime, even when the same hardware domain ID is reused.
 pub struct DmaDomain<const N: usize> {
     device: PciDevice,
     domain_id: u16,
+    instance: u64,
     address_width: u8,
     mappings: [Option<Mapping>; N],
     next_generation: u64,
@@ -160,9 +167,15 @@ impl<const N: usize> DmaDomain<N> {
         if !(32..=64).contains(&address_width) {
             return Err(DmaError::UnsupportedAddressWidth);
         }
+        // Instances only identify objects. They do not publish mappings or
+        // replace the caller's serialization and hardware invalidation.
+        let instance = NEXT_DOMAIN_INSTANCE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| DmaError::GenerationExhausted)?;
         Ok(Self {
             device,
             domain_id,
+            instance,
             address_width,
             mappings: [None; N],
             next_generation: 1,
@@ -224,6 +237,7 @@ impl<const N: usize> DmaDomain<N> {
             kind,
             device: self.device,
             domain_id: self.domain_id,
+            domain_instance: self.instance,
             iova_base: mapping.iova_base,
             physical_base: mapping.physical_base,
             length: mapping.length,
@@ -284,6 +298,7 @@ impl<const N: usize> DmaDomain<N> {
         let lease = DmaMappingLease {
             device: self.device,
             domain_id: self.domain_id,
+            domain_instance: self.instance,
             slot,
             generation: mapping.generation,
         };
@@ -299,7 +314,10 @@ impl<const N: usize> DmaDomain<N> {
     /// serialized backend must retire any outstanding publication, clear the
     /// translation and verify revocation before the range or frames can be reused.
     pub fn unmap(&mut self, lease: DmaMappingLease) -> Result<InvalidationRequest, DmaError> {
-        if lease.device != self.device || lease.domain_id != self.domain_id {
+        if lease.device != self.device
+            || lease.domain_id != self.domain_id
+            || lease.domain_instance != self.instance
+        {
             return Err(DmaError::StaleMapping);
         }
         let mapping = {
@@ -323,7 +341,10 @@ impl<const N: usize> DmaDomain<N> {
         &mut self,
         request: InvalidationRequest,
     ) -> Result<(), DmaError> {
-        if request.device != self.device || request.domain_id != self.domain_id {
+        if request.device != self.device
+            || request.domain_id != self.domain_id
+            || request.domain_instance != self.instance
+        {
             return Err(DmaError::InvalidationOutOfOrder);
         }
         let Some(entry) = self.mappings.get_mut(request.slot) else {
@@ -522,6 +543,39 @@ mod tests {
             .unwrap();
         assert_eq!(independent.unmap(lease), Err(DmaError::StaleMapping));
         assert!(independent.unmap(own_lease).is_ok());
+    }
+
+    #[test]
+    fn recreated_domain_only_accepts_its_own_leases_and_completions() {
+        let (old_lease, old_publish, old_revoke) = {
+            let mut old = domain::<1>();
+            let (lease, publish) = old.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+            old.record_invalidation_complete(publish).unwrap();
+            let revoke = old.unmap(lease).unwrap();
+            old.record_invalidation_complete(revoke).unwrap();
+            (lease, publish, revoke)
+        };
+
+        let mut current = domain::<1>();
+        let (lease, publish) = current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(
+            current.record_invalidation_complete(old_publish),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        assert!(!current.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
+        current.record_invalidation_complete(publish).unwrap();
+        assert_eq!(current.unmap(old_lease), Err(DmaError::StaleMapping));
+        let revoke = current.unmap(lease).unwrap();
+        assert_eq!(
+            current.record_invalidation_complete(old_revoke),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        assert_eq!(
+            current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE),
+            Err(DmaError::MappingConflict),
+        );
+        current.record_invalidation_complete(revoke).unwrap();
+        assert!(current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).is_ok());
     }
 
     #[test]
