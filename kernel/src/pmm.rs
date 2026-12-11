@@ -319,3 +319,46 @@ pub fn self_test() -> bool {
         && after.free_frames() == before.free_frames()
         && x86_64::instructions::interrupts::are_enabled() == interrupt_state_before
 }
+
+#[cfg(feature = "pmm-high-memory-smoke")]
+pub fn allocate_and_release_frame_above_64_gib() -> Result<Option<u64>, FreeError> {
+    const HIGH_MEMORY_START: u64 = 1_u64 << 36;
+
+    FRAMES.with(|state| {
+        if !state.initialized {
+            return Err(FreeError::NotInitialized);
+        }
+        let target = state.regions[..state.count].iter().find_map(|region| {
+            let offset = if region.start >= HIGH_MEMORY_START {
+                0
+            } else {
+                usize::try_from((HIGH_MEMORY_START - region.start) / PAGE_SIZE as u64).ok()?
+            };
+            if offset >= region.pages {
+                return None;
+            }
+            region.first_bit.checked_add(offset)
+        });
+        let Some(target) = target else {
+            return Ok(None);
+        };
+
+        let previous_next = state.next;
+        let previous_used = state.used;
+        state.next = target;
+        let frame = state.allocate();
+        let high_frame = match frame {
+            Some(address) => match state.free(address) {
+                Ok(()) if address >= HIGH_MEMORY_START => Ok(Some(address)),
+                Ok(()) => Ok(None),
+                Err(error) => Err(error),
+            },
+            None => Ok(None),
+        };
+        state.next = previous_next;
+        if state.used != previous_used {
+            return Ok(None);
+        }
+        high_frame
+    })
+}

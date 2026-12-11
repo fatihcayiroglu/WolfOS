@@ -27,6 +27,8 @@ smoke-exit = []
 qemu-iommu-smoke = ["smoke-exit"]
 # QEMU-only AMD-Vi IVRS/scope, DTE setup, invalidation and completion proof.
 qemu-amdvi-smoke = ["smoke-exit"]
+# QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
+pmm-high-memory-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
 # only index selector is changed/restored, NEVER video mode/data writes.
 qemu-stdvga-dispi-smoke = ["smoke-exit"]
