@@ -237,7 +237,7 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -249,10 +249,26 @@ mod qemu_pci_write;
     )
 ))]
 compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+// The NVMe translation proof owns the NVMe function, its three device slots
+// and the remapping unit; it runs after the APs park, like the polled proof.
+#[cfg(all(
+    feature = "nvme-iommu-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-iommu-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the VT-d unit");
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
 mod nvme_driver_smoke;
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
 mod nvme_layout;
+#[cfg(feature = "nvme-iommu-smoke")]
+mod nvme_iommu_smoke;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
@@ -1477,6 +1493,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "nvme-driver-smoke")]
     if !nvme_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-iommu-smoke")]
+    if !nvme_iommu_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]
