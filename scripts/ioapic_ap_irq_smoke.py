@@ -75,9 +75,10 @@ def check_evidence(output: str, cpus: int) -> str | None:
     topology = TOPOLOGY.search(output)
     begin = BEGIN.search(output)
     ok = OK.search(output)
-    smp = output.find(f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic={BSP} ")
-    if smp < 0:
-        return f"expected {cpus} CPUs online with BSP {BSP}"
+    smp_marker = f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic={BSP} "
+    if output.count("WOLFOS_SMP_APS_OK") != 1 or output.count(smp_marker) != 1:
+        return f"expected exactly one AP boot line for {cpus} CPUs with BSP {BSP}"
+    smp = output.find(smp_marker)
     if not topology.end() <= smp < begin.start():
         return "routing evidence out of order"
     if any(not begin.end() <= t.start() < ok.start() for t in targets):
@@ -90,6 +91,9 @@ def check_evidence(output: str, cpus: int) -> str | None:
         index, dest, hits, eoi = map(int, target.groups())
         if dest == BSP:
             return "a target phase pointed the pin at the BSP"
+        # On QEMU q35 the CPU list index equals the xAPIC ID.
+        if index != dest or not 1 <= index < cpus:
+            return f"target index {index} does not name AP destination {dest}"
         if index in indices or dest in dests:
             return f"AP index {index} or destination {dest} targeted twice"
         indices.add(index)

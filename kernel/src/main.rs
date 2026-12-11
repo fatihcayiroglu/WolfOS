@@ -31,8 +31,8 @@ compile_error!("ps2-graphics-ioapic-smoke shares the spurious vector with the ot
     )
 ))]
 compile_error!("the I/O APIC, MSI and xAPIC timer proofs share the spurious vector and xAPIC slot");
-// The AP-targeted proof owns vector 0x41, the I/O APIC probe slot and the
-// one `ap_ipi_smoke::secondary_wait` continuation each flavor may compile.
+// The AP-targeted proof owns vector 0x41, the I/O APIC probe slot, the PIT
+// and PIC, the AP time after boot and the one `secondary_wait` continuation.
 #[cfg(all(
     feature = "ioapic-ap-irq-smoke",
     any(
@@ -49,7 +49,11 @@ compile_error!("the I/O APIC, MSI and xAPIC timer proofs share the spurious vect
         feature = "ap-handoff-smoke",
         feature = "ap-stack-migrate-smoke",
         feature = "ap-irq-migrate-smoke",
-        feature = "ap-runqueue-smoke"
+        feature = "ap-runqueue-smoke",
+        feature = "ap-ring3-hardware-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "timer-smoke",
+        feature = "ps2-graphics-irq-smoke"
     )
 ))]
 compile_error!("ioapic-ap-irq-smoke must be built alone: it owns vector 0x41, the I/O APIC slot and the AP wait loop");

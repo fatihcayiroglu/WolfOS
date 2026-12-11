@@ -3,8 +3,8 @@
 
 use core::arch::asm;
 
-pub const PIC_MASTER_DATA: u16 = 0x21;
-pub const PIC_SLAVE_DATA: u16 = 0xa1;
+const PIC_MASTER_DATA: u16 = 0x21;
+const PIC_SLAVE_DATA: u16 = 0xa1;
 const PIT_CHANNEL0: u16 = 0x40;
 const PIT_COMMAND: u16 = 0x43;
 const PIT_CLOCK_HZ: u32 = 1_193_182;
@@ -14,7 +14,7 @@ pub const MODE2_RATE: u8 = 0x34;
 pub const MODE3_SQUARE: u8 = 0x36;
 const MAX_SPINS: u64 = 500_000_000;
 
-pub fn outb(port: u16, value: u8) {
+fn outb(port: u16, value: u8) {
     // SAFETY: legacy PIT/PIC ports on the calling CPU at CPL0, used only by
     // QEMU-only proof flavors that own these devices while they run.
     unsafe {
@@ -23,7 +23,7 @@ pub fn outb(port: u16, value: u8) {
     }
 }
 
-pub fn inb(port: u16) -> u8 {
+fn inb(port: u16) -> u8 {
     let value: u8;
     // SAFETY: as for `outb`; these reads have no side effects beyond the
     // PIT latch sequence the caller drives.

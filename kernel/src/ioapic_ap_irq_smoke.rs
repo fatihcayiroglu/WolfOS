@@ -53,8 +53,9 @@ const PAGE_BYTES: u64 = 4096;
 const FREQUENCY_HZ: u32 = 100;
 const PIT_DIVISOR: u16 = pit::divisor(FREQUENCY_HZ);
 const REQUIRED_IRQS: u64 = 8;
-/// PIT periods to let an edge accepted just before the mask arrive.
-const DRAIN_PERIODS: u32 = 1;
+/// PIT periods to let an edge accepted just before the mask arrive, with
+/// slack for a target vCPU the host briefly deschedules.
+const DRAIN_PERIODS: u32 = 2;
 /// PIT periods the masked pin is watched; a leaking route would deliver.
 const MASKED_PERIODS: u32 = 4;
 const MAX_SPINS: u64 = 500_000_000;
@@ -121,13 +122,14 @@ pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
 /// and its SVR software-enabled. Returns with IF=0; the caller restores the
 /// SVR and timer and publishes OFFLINE.
 pub fn secondary_run(index: usize) -> bool {
-    if index >= MAX_BOOT_CPUS
-        || x86_64::instructions::interrupts::are_enabled()
-        || ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) != Some(index)
-    {
+    if index >= MAX_BOOT_CPUS {
         return false;
     }
-    if local_tpr_blocks(VECTOR) {
+    if x86_64::instructions::interrupts::are_enabled()
+        || ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) != Some(index)
+        || local_tpr_blocks(VECTOR)
+    {
+        // Publish the refusal so the BSP fails fast with a reason.
         FAILED[index].store(true, Ordering::Release);
         DONE[index].store(true, Ordering::Release);
         return false;
@@ -174,14 +176,25 @@ fn ap_indices<'a>(cpus: &'a [&'a MpInfo], bsp_id: u32) -> impl Iterator<Item = (
         .map(|(index, cpu)| (index, cpu.lapic_id))
 }
 
-fn wait_aps(cpus: &[&MpInfo], bsp_id: u32, flag: &[AtomicBool; MAX_BOOT_CPUS]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApStart {
+    Ready,
+    /// An AP refused to start (identity, IF or TPR check) and published it.
+    Failed,
+    TimedOut,
+}
+
+fn wait_aps(cpus: &[&MpInfo], bsp_id: u32) -> ApStart {
     for _ in 0..WAIT_SPINS {
-        if ap_indices(cpus, bsp_id).all(|(index, _)| flag[index].load(Ordering::Acquire)) {
-            return true;
+        if ap_indices(cpus, bsp_id).any(|(index, _)| FAILED[index].load(Ordering::Acquire)) {
+            return ApStart::Failed;
+        }
+        if ap_indices(cpus, bsp_id).all(|(index, _)| READY[index].load(Ordering::Acquire)) {
+            return ApStart::Ready;
         }
         core::hint::spin_loop();
     }
-    false
+    ApStart::TimedOut
 }
 
 fn total_hits(cpus: &[&MpInfo], bsp_id: u32) -> u64 {
@@ -205,22 +218,32 @@ fn stop_aps(cpus: &[&MpInfo], bsp_id: u32) -> bool {
 }
 
 /// BSP only, IF=0, right after `smp::boot_aps` returned and before any
-/// other AP test. Requires at least one AP; the QEMU step runs four vCPUs.
+/// other AP test. Requires at least one AP; the QEMU step runs 2 and 4 vCPUs.
 pub fn verify_bsp(bsp_id: u32, hhdm: u64, entries: &[&Entry], cpus: &[&MpInfo]) -> bool {
+    if cpus.len() > MAX_BOOT_CPUS {
+        // Unreachable after `smp::boot_aps`; the per-CPU arrays cannot index
+        // this set, so do not even release the APs through them.
+        return fail("cpu_set_unsupported");
+    }
     if x86_64::instructions::interrupts::are_enabled() {
+        let _ = stop_aps(cpus, bsp_id);
         return fail("bsp_if_enabled");
     }
     if cpus.len() < 2
-        || cpus.len() > MAX_BOOT_CPUS
         || cpus.iter().filter(|cpu| cpu.lapic_id == bsp_id).count() != 1
         || cpus.iter().any(|cpu| cpu.lapic_id > 0xfe)
     {
         let _ = stop_aps(cpus, bsp_id);
         return fail("cpu_set_unsupported");
     }
-    if !wait_aps(cpus, bsp_id, &READY) {
+    let ready = wait_aps(cpus, bsp_id);
+    if ready != ApStart::Ready {
         let _ = stop_aps(cpus, bsp_id);
-        return fail("ap_not_ready");
+        return fail(if ready == ApStart::Failed {
+            "ap_refused_start"
+        } else {
+            "ap_not_ready"
+        });
     }
     let outcome = map_and_run(bsp_id, hhdm, entries, cpus);
     let stopped = stop_aps(cpus, bsp_id);
@@ -369,7 +392,9 @@ fn run(window: &mut Window, route: IsaRoute, bsp_id: u32, cpus: &[&MpInfo]) -> O
         fail("invalid_svr");
         return None;
     };
+    // SAFETY: as above; the BSP writes only its own SVR, with IF=0.
     unsafe { ap_ipi_smoke::write(svr_offset, enabled_svr) };
+    // SAFETY: as above.
     let svr_ok = unsafe { ap_ipi_smoke::read(svr_offset) } == enabled_svr;
     let bsp_idle_before = local_vector_idle(VECTOR);
 
@@ -446,10 +471,12 @@ fn run(window: &mut Window, route: IsaRoute, bsp_id: u32, cpus: &[&MpInfo]) -> O
     pit::set(pit::MODE3_SQUARE, 0);
     window.write(low_register, original_low);
     window.write(high_register, original_high);
+    // SAFETY: as above; restores the BSP's own SVR read at the start.
     unsafe { ap_ipi_smoke::write(svr_offset, original_svr) };
     pit::set_pic_masks(pic_masks);
     let restored = window.read(low_register) == original_low
         && window.read(high_register) == original_high
+        // SAFETY: as above.
         && unsafe { ap_ipi_smoke::read(svr_offset) } == original_svr
         && pit::pic_masks() == pic_masks;
 

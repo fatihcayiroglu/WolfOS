@@ -115,6 +115,16 @@ class IoApicApIrqEvidenceTests(unittest.TestCase):
         early_boot = log(TOPOLOGY, smp(), begin(), *TARGETS, "WOLFOS_BOOT_OK", ok())
         self.assertIsNotNone(check_evidence(early_boot, 4))
 
+    def test_index_must_name_the_destination(self):
+        for bad in (target(2, dest=1), target(0, dest=2), target(4, dest=2)):
+            text = GOOD.replace(TARGETS[1], bad)
+            self.assertIsNotNone(check_evidence(text, 4), bad)
+
+    def test_ap_boot_line_must_be_unique_and_precede_the_proof(self):
+        self.assertIsNotNone(check_evidence(GOOD + smp() + "\n", 4))
+        late = log(TOPOLOGY, begin(), *TARGETS, ok(), smp(), "WOLFOS_BOOT_OK")
+        self.assertIsNotNone(check_evidence(late, 4))
+
     def test_duplicate_or_truncated_markers_are_rejected(self):
         self.assertIsNotNone(check_evidence(GOOD + ok() + "\n", 4))
         self.assertIsNotNone(check_evidence(GOOD + "WOLFOS_IOAPIC_AP_IRQ_OK\n", 4))
