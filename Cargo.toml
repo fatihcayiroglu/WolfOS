@@ -113,6 +113,8 @@ ps2-graphics-edit-smoke = ["ps2-graphics-demo"]
 ps2-graphics-irq-smoke = ["ps2-graphics-help-smoke"]
 # Deliberately tiny queue only in a separate QEMU IRQ overflow proof.
 ps2-graphics-overflow-smoke = ["ps2-graphics-irq-smoke"]
+# ISA IRQ1 through the verified I/O APIC route; PIC fully masked.
+ps2-graphics-ioapic-smoke = ["ps2-graphics-irq-smoke"]
 # Isolated two-row QEMU framebuffer scroll and pixel-readback proof.
 framebuffer-console-smoke = ["smoke-exit"]
 address-space-retirement-smoke = ["smoke-exit"]

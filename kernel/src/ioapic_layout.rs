@@ -464,16 +464,16 @@ impl TopologyVerdict {
 }
 
 /// Delivery-status (send pending) and remote-IRR bits of a redirection low dword.
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 pub const IOAPIC_REDIRECTION_PENDING: u32 = 1 << 12;
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 pub const IOAPIC_REDIRECTION_REMOTE_IRR: u32 = 1 << 14;
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 const REDIRECTION_ACTIVE_LOW: u32 = 1 << 13;
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 const REDIRECTION_LEVEL: u32 = 1 << 15;
 
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteError {
     TopologyNotReady,
@@ -484,7 +484,7 @@ pub enum RouteError {
     InvalidDestination,
 }
 
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 impl RouteError {
     pub const fn reason(self) -> &'static str {
         match self {
@@ -500,7 +500,7 @@ impl RouteError {
 
 /// Where one ISA IRQ lands: which verified unit, which pin, and the
 /// electrical mode. ISA "conforms to bus" means active-high, edge-triggered.
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IsaRoute {
     pub irq: u8,
@@ -511,7 +511,7 @@ pub struct IsaRoute {
     pub level: bool,
 }
 
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 impl IsaRoute {
     /// IOREGSEL indices of the pin's redirection entry (low, high).
     pub fn registers(&self) -> (u32, u32) {
@@ -550,7 +550,7 @@ impl IsaRoute {
 }
 
 /// Resolve an ISA IRQ through a ready topology to one I/O APIC pin.
-#[cfg_attr(not(feature = "ioapic-irq-smoke"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")), allow(dead_code))]
 pub fn isa_route(
     topology: &InterruptTopology,
     units: &[Option<VerifiedIoApic>],

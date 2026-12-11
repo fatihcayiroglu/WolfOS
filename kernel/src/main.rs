@@ -9,6 +9,23 @@
 compile_error!("Intel VT-d and AMD-Vi hardware smoke features are mutually exclusive");
 #[cfg(all(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
 compile_error!("ioapic-irq-smoke and edu-msi-smoke share the spurious vector; build one flavor at a time");
+#[cfg(all(
+    feature = "ps2-graphics-ioapic-smoke",
+    any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke")
+))]
+compile_error!("ps2-graphics-ioapic-smoke shares the spurious vector with the other I/O APIC and MSI proofs");
+// The xAPIC timer smokes also own vector 0xff and the xAPIC test slot.
+#[cfg(all(
+    any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"),
+    any(
+        feature = "apic-timer-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "apic-calibration-smoke",
+        feature = "apic-preempt-smoke"
+    )
+))]
+compile_error!("the I/O APIC, MSI and xAPIC timer proofs share the spurious vector and xAPIC slot");
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -51,7 +68,9 @@ mod ioapic_irq_smoke;
 mod edu_msi_smoke;
 #[cfg(feature = "edu-msi-smoke")]
 mod msi_layout;
-#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
+#[cfg(feature = "ps2-graphics-ioapic-smoke")]
+mod ps2_ioapic_route;
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
 mod bsp_lapic_slot;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
@@ -365,7 +384,7 @@ mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
-           feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke"))]
+           feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1250,6 +1269,13 @@ pub extern "C" fn kmain() -> ! {
 
     // Experimental interactive BSP-only COM1 diagnostics, separate from all
     // hardware smoke flavors and deliberately without disk or user processes.
+    // The I/O APIC keyboard flavor routes ISA IRQ1 before the demo starts;
+    // the PIC IRQ1 flavor programs the PIC inside the demo instead.
+    #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+    if !ps2_ioapic_route::install(mp.bsp_lapic_id, hhdm.offset, entries, ps2_irq::VECTOR) {
+        serial::write_line("WOLFOS_PS2_IOAPIC_TEST_FAILED stage=install");
+        halt_forever();
+    }
     #[cfg(feature = "ps2-graphics-demo")]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 

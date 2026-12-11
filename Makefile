@@ -81,6 +81,8 @@ else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
 FEATURES := --features ps2-graphics-irq-smoke
+else ifeq ($(FLAVOR),ps2-graphics-ioapic)
+FEATURES := --features ps2-graphics-ioapic-smoke
 else ifeq ($(FLAVOR),ps2-graphics-edit)
 FEATURES := --features ps2-graphics-edit-smoke
 else ifeq ($(FLAVOR),ps2-graphics-info)
@@ -307,6 +309,11 @@ ps2-graphics-edit-smoke:
 ps2-graphics-irq-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-irq
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-irq.iso --irq-mode
+
+.PHONY: ps2-graphics-ioapic-smoke
+ps2-graphics-ioapic-smoke:
+	$(MAKE) iso FLAVOR=ps2-graphics-ioapic
+	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-ioapic.iso --ioapic-mode
 
 .PHONY: ps2-graphics-overflow-smoke
 ps2-graphics-overflow-smoke:
@@ -980,6 +987,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_irq_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ps2_ioapic_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_smp_retirement_ipi_hardware_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_retire_smoke.py' -v
