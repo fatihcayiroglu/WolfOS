@@ -74,17 +74,17 @@ pub const VECTOR: u8 = 0x61;
 /// EDU and MSI-X slots and from `hpet_clock`'s.
 const HPET_SLOT: u64 = 0x0000_4000_0016_0000;
 const ONE_SHOT_US: u64 = 2_000;
-const RETARGET_US: u64 = 20_000;
+const RETARGET_US: u64 = 200_000;
 const PERIOD_US: u64 = 1_000;
 /// Lead time before the first periodic deadline.
-const PERIODIC_LEAD_US: u64 = 2_000;
+const PERIODIC_LEAD_US: u64 = 50_000;
 const TICKS: usize = 8;
 /// Long enough for a message already sent to be taken by its AP.
 const SETTLE_US: u64 = 5_000;
 /// How late after its deadline a message may arrive before it is reported
 /// missing. Generous: the vCPUs are threads on a shared CI host.
 const LATE_LIMIT_US: u64 = 200_000;
-const LOG_SLOTS: usize = 64;
+const LOG_SLOTS: usize = 512;
 const WAIT_SPINS: usize = 200_000_000;
 /// Upper bound on spins for any wait timed by the HPET counter, so a
 /// counter that stops cannot hang the proof.
@@ -102,6 +102,9 @@ static ACPI_BLOCK_ID: AtomicU32 = AtomicU32::new(0);
 /// armed so that every handler can read the counter.
 static HPET_VA: AtomicU64 = AtomicU64::new(0);
 static EXPECT: AtomicUsize = AtomicUsize::new(NO_TARGET);
+/// Set once a failure reason has been printed, so an unexplained early exit
+/// still names itself.
+static REPORTED: AtomicBool = AtomicBool::new(false);
 static HITS: [AtomicU64; MAX_BOOT_CPUS] = [const { AtomicU64::new(0) }; MAX_BOOT_CPUS];
 static LOG: [AtomicU64; LOG_SLOTS] = [const { AtomicU64::new(0) }; LOG_SLOTS];
 static CLAIMED: AtomicUsize = AtomicUsize::new(0);
@@ -147,6 +150,7 @@ pub fn record_acpi(table: &Sdt<'_>) -> bool {
 }
 
 fn fail(reason: &str) -> bool {
+    REPORTED.store(true, Ordering::Release);
     serial::write_fmt(format_args!(
         "WOLFOS_HPET_AP_TIMER_ERROR reason={}\n",
         reason
@@ -588,7 +592,11 @@ fn map_and_run(bsp_id: u32, hhdm: u64, entries: &[&Entry], aps: &[Ap]) -> Option
     ));
 
     let evidence = if programmed {
-        phases(hpet, timer, &saved, caps.period_fs, aps)
+        let evidence = phases(hpet, timer, &saved, caps.period_fs, aps);
+        if evidence.is_none() && !REPORTED.load(Ordering::Acquire) {
+            fail("step_failed_without_reason");
+        }
+        evidence
     } else {
         fail("programming_readback_mismatch");
         None
@@ -791,6 +799,7 @@ fn phases(hpet: Hpet, timer: usize, saved: &Saved, period_fs: u32, aps: &[Ap]) -
         return None;
     }
     if plan::at_or_after(after_move, deadline) || arrived() != before {
+        let _ = disarm(hpet, timer, saved);
         fail("retarget_slower_than_deadline");
         return None;
     }

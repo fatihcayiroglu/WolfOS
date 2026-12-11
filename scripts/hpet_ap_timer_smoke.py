@@ -19,6 +19,8 @@ import tempfile
 
 VECTOR = 0x61
 TICKS = 8
+# The kernel logs at most this many messages in all.
+LOG_SLOTS = 512
 LATE_LIMIT_US = 200_000
 MAX_PERIOD_FS = 100_000_000
 ACPI = re.compile(
@@ -30,7 +32,7 @@ BEGIN = re.compile(
     r"(?m)^WOLFOS_HPET_AP_TIMER_BEGIN base=(0x[0-9a-f]+) timer=([0-9]+) "
     r"comparators=([0-9]+) period_fs=([0-9]+) counter_was_running=([01]) "
     r"vector=0x61 cpus=([0-9]+) aps=([0-9]+) one_shot_us=2000 "
-    r"retarget_us=20000 period_us=1000 ticks=8\r?$"
+    r"retarget_us=200000 period_us=1000 ticks=8\r?$"
 )
 CPU = re.compile(
     r"(?m)^WOLFOS_HPET_AP_TIMER_CPU index=([0-9]+) apic=([0-9]+) "
@@ -143,6 +145,8 @@ def check_evidence(output: str, cpus: int) -> str | None:
     ticks = int(ok.group(11))
     if ticks < TICKS:
         return f"{ticks} periodic messages, want at least {TICKS}"
+    if ticks > LOG_SLOTS - aps - 1:
+        return f"{ticks} periodic messages, more than the kernel can log"
     messages, eoi = int(ok.group(12)), int(ok.group(13))
     want = expected_messages(aps, ticks)
     if messages != sum(want.values()) or eoi != messages:

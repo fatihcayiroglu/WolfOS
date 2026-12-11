@@ -23,7 +23,7 @@ def log(cpus=4, ticks=8, base="0xfed00000", block_id="0x8086a201", comparators=3
         f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic=0 ap_acks={aps}",
         f"WOLFOS_HPET_AP_TIMER_BEGIN base={base} timer={timer} comparators={comparators} "
         f"period_fs={period_fs} counter_was_running=0 vector=0x61 cpus={cpus} aps={aps} "
-        "one_shot_us=2000 retarget_us=20000 period_us=1000 ticks=8",
+        "one_shot_us=2000 retarget_us=200000 period_us=1000 ticks=8",
     ]
     if cpu_lines is None:
         cpu_lines = [
@@ -105,6 +105,10 @@ class Rejects(unittest.TestCase):
 
     def test_too_few_ticks(self):
         self.assertRejected(log(ticks=7))
+
+    def test_more_ticks_than_the_kernel_logs(self):
+        self.assertIsNone(check_evidence(log(ticks=508), 4))
+        self.assertRejected(log(ticks=509))
 
     def test_message_on_the_wrong_ap(self):
         counts = expected_messages(3, 8)
