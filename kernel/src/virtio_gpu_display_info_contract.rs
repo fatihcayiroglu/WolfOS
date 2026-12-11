@@ -4,8 +4,9 @@
 //! `validate_index_fenced_all` pair applies the same header checks and the
 //! same per-entry rules to all sixteen scanouts, so a multi-monitor stage
 //! can enumerate enabled scanouts without trusting a response whose later
-//! entries are malformed. The live QEMU path still consumes scanout 0;
-//! multi-scanout consumption awaits its own QEMU proof. `x`/`y`
+//! entries are malformed. The live QEMU path validates all scanouts and
+//! still consumes scanout 0 (`primary()`); driving a second head awaits
+//! a QEMU multi-head acceptance proof. `x`/`y`
 //! positioning, `flags` bits and overlap between enabled rects are NOT
 //! validated here (inherited legacy semantics): the future consumer
 //! must bound them before compositing. Rectangles whose far edge wraps
@@ -73,6 +74,9 @@ fn check_plain_header(selected:u16,used_idx:u16,head:u32,written:u32,
     if u32le(response,4)!=0{return Err(Error::BadResponseFlags);}
     Ok(())
 }
+// Legacy scanout-0 API retained for contract completeness and host
+// tests; the live path uses validate_all / validate_index_fenced_all.
+#[allow(dead_code)]
 pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayOne,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
@@ -84,8 +88,10 @@ pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
 /// All sixteen scanout entries of one GET_DISPLAY_INFO response. Parsing
 /// is all-or-nothing: one malformed entry refuses the whole response, so
 /// enumeration can never act on a partially trusted reply. A disabled
-/// entry is a disconnected/headless scanout, not an error. Staged API:
-/// exercised by host contract tests until the live multi-scanout stage.
+/// entry is a disconnected/headless scanout, not an error. The live
+/// path consumes `primary()`/`enabled_count()`; full enumeration
+/// accessors are exercised by host contract tests until the
+/// multi-head consumer lands.
 #[allow(dead_code)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DisplayInfoAll{
@@ -119,7 +125,8 @@ fn validate_entries(response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>
     Ok(DisplayInfoAll{entries})
 }
 /// Plain (unfenced) all-scanout validation with the same header gates as
-/// `validate`, applied to every entry. Staged: no live consumer yet.
+/// `validate`, applied to every entry. Consumed live by the
+/// GET_DISPLAY_INFO stage.
 #[allow(dead_code)]
 pub fn validate_all(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>{
@@ -154,8 +161,8 @@ fn check_fenced_header(
     if fence==0||u64le(response,8)!=fence{return Err(Error::BadFence);}
     Ok(())
 }
-// Consumer lives in the desktop-scanout feature chain; staged for
-// feature sets that compile this module without that chain.
+// Legacy scanout-0 API retained for contract completeness and host
+// tests; the live desktop chain uses validate_index_fenced_all.
 #[allow(dead_code)]
 pub fn validate_index_fenced(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
