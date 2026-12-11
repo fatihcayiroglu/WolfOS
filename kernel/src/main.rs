@@ -666,6 +666,40 @@ pub extern "C" fn kmain() -> ! {
         "WOLFOS_DRIVER_POLICY_OK trusted={} native_binding={} dma={}\n",
         trusted_drivers, u8::from(native_binding), u8::from(dma_enabled)
     ));
+    // Automatic trusted-driver selection over exact PCI identities from
+    // discovery. Selection only matches the registry; it verifies no
+    // signature and binds no driver (native_binding_available() stays
+    // false until a loader lifecycle exists), so the firmware
+    // framebuffer remains the display backend either way. Retention
+    // completeness is reported BEFORE any per-device selection line, and
+    // every per-device line carries its enumeration status: a future
+    // loader must require enumeration=complete and must never key on a
+    // per-device `selected` from an incomplete enumeration. Completeness
+    // here proves only the retention bound was not exceeded, not that
+    // discovery saw every function on the bus.
+    let enumeration_complete = pci_summary.display_identities.is_complete();
+    if !enumeration_complete {
+        serial::write_fmt(format_args!(
+            "WOLFOS_DRIVER_SELECTION_INCOMPLETE displays={} stored={} selection=incomplete_enumeration native_binding={}\n",
+            pci_summary.display_identities.count(),
+            pci_summary.display_identities.stored_count(),
+            u8::from(driver_security::native_binding_available()),
+        ));
+    }
+    for identity in pci_summary.display_identities.identities().iter().flatten() {
+        let selection =
+            driver_security::select_driver(driver_security::trusted_registry(), *identity);
+        serial::write_fmt(format_args!(
+            "WOLFOS_DRIVER_SELECTION vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} selection={} enumeration={} native_binding={}\n",
+            identity.vendor_id,
+            identity.device_id,
+            identity.subsystem_vendor_id,
+            identity.subsystem_device_id,
+            selection.label(),
+            if enumeration_complete { "complete" } else { "incomplete" },
+            u8::from(driver_security::native_binding_available()),
+        ));
+    }
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
     if pci_summary.virtio_gpu_caps_verified != 1 {
         serial::write_line("WOLFOS_VIRTIO_GPU_PCI_TEST_FAILED");

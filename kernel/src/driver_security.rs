@@ -39,6 +39,109 @@ pub struct PciIdentity {
     pub programming_interface: u8,
 }
 
+impl PciIdentity {
+    /// Decode the exact identity tuple from three aligned PCI configuration
+    /// dwords: offset 0x00 (vendor/device), offset 0x08
+    /// (revision/class/subclass/programming interface) and offset 0x2C
+    /// (subsystem vendor/device). This is the selection-grade identity used
+    /// by [`select_driver`]; vendor/device alone never selects a driver.
+    pub const fn from_config_words(
+        id_word: u32,
+        revision_and_class: u32,
+        subsystem_word: u32,
+    ) -> Self {
+        Self {
+            vendor_id: id_word as u16,
+            device_id: (id_word >> 16) as u16,
+            subsystem_vendor_id: subsystem_word as u16,
+            subsystem_device_id: (subsystem_word >> 16) as u16,
+            revision: revision_and_class as u8,
+            class: (revision_and_class >> 24) as u8,
+            subclass: (revision_and_class >> 16) as u8,
+            programming_interface: (revision_and_class >> 8) as u8,
+        }
+    }
+
+    /// An absent or malformed vendor ID can never be a real device, so it
+    /// can never select a trusted driver. Subsystem IDs legitimately vary
+    /// (including zero on some integrated devices) and stay part of the
+    /// exact tuple rather than being rejected here.
+    pub const fn is_well_formed(self) -> bool {
+        self.vendor_id != 0 && self.vendor_id != u16::MAX
+    }
+}
+
+/// Bounded retention of exact display identities from PCI discovery.
+/// Every recorded identity is counted; identities beyond the bound are
+/// counted but not stored, and [`Self::is_complete`] reports that loss so
+/// selection reporting can fail closed on an incomplete enumeration
+/// instead of silently selecting over a partial list. PCI discovery
+/// (`pci.rs`) stores through this type and the host tests exercise the
+/// exact production retention logic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayIdentitySlots<const N: usize> {
+    slots: [Option<PciIdentity>; N],
+    count: usize,
+}
+
+impl<const N: usize> DisplayIdentitySlots<N> {
+    pub const fn new() -> Self {
+        Self { slots: [None; N], count: 0 }
+    }
+
+    /// Record one identity. Returns `(index, stored)`: the zero-based
+    /// discovery index of this identity and whether it was retained.
+    /// Never indexes by hostile counts and never drops the count.
+    pub fn record(&mut self, identity: PciIdentity) -> (usize, bool) {
+        let index = self.count;
+        self.count += 1;
+        let stored = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .map(|slot| {
+                *slot = Some(identity);
+                true
+            })
+            .unwrap_or(false);
+        (index, stored)
+    }
+
+    pub const fn identities(&self) -> &[Option<PciIdentity>] {
+        &self.slots
+    }
+
+    /// Total display identities recorded, including unstored overflow.
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    pub const fn stored_count(&self) -> usize {
+        let mut stored = 0;
+        let mut index = 0;
+        while index < N {
+            if self.slots[index].is_some() {
+                stored += 1;
+            }
+            index += 1;
+        }
+        stored
+    }
+
+    /// True only when every recorded identity was retained. Note this
+    /// proves retention completeness, not discovery completeness: a
+    /// function discovery itself missed is invisible here.
+    pub const fn is_complete(&self) -> bool {
+        self.count == self.stored_count()
+    }
+}
+
+impl<const N: usize> Default for DisplayIdentitySlots<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DriverManifest {
     pub driver_id: u32,
@@ -135,6 +238,151 @@ pub fn find_trusted_driver<'a>(
         return Err(DriverError::NotTrusted);
     }
     Ok(entry)
+}
+
+/// Deterministic automatic selection outcome for one exact PCI identity.
+/// Selection is registry matching only: it verifies no signature, grants no
+/// DMA and never binds a driver. Authorization is the separate gate in
+/// [`authorize_selected_driver`], and binding additionally requires
+/// [`native_binding_available`] to become true in a future lifecycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverSelection {
+    /// No eligible trusted entry matches the complete identity tuple
+    /// (including a malformed/absent vendor ID). Boot continues on the
+    /// firmware framebuffer fallback.
+    NoTrustedDriver,
+    /// More than one eligible entry matches. Ambiguity always fails closed,
+    /// regardless of registry order.
+    AmbiguousRegistry,
+    /// Exactly one eligible entry matches. Still not authorized to bind.
+    Selected {
+        driver_id: u32,
+        release_sequence: u64,
+        abi_version: u16,
+    },
+}
+
+impl DriverSelection {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoTrustedDriver => "no_trusted_driver",
+            Self::AmbiguousRegistry => "ambiguous_registry",
+            Self::Selected { .. } => "selected",
+        }
+    }
+}
+
+/// A registry entry is eligible for selection only when it satisfies the
+/// same field rules [`verify_package_integrity`] enforces on the trusted
+/// entry: non-zero driver/ABI/signing-key/release fields, a well-formed
+/// hardware vendor ID, non-zero image and manifest digests, and a pinned
+/// manifest digest equal to the manifest's own digest. An ineligible entry
+/// can never be selected merely by matching the hardware tuple, and an
+/// ineligible duplicate cannot manufacture ambiguity either.
+fn selection_eligible(entry: &TrustedDriver) -> bool {
+    entry.manifest.driver_id != 0
+        && entry.manifest.abi_version != 0
+        && entry.manifest.signing_key_id != 0
+        && entry.manifest.release_sequence != 0
+        && entry.manifest.hardware.is_well_formed()
+        && !entry.manifest.image_sha256.iter().all(|byte| *byte == 0)
+        && !entry.manifest.manifest_sha256.iter().all(|byte| *byte == 0)
+        && entry.pinned_manifest_sha256 == entry.manifest.manifest_sha256
+}
+
+/// Select the trusted driver for one exact PCI identity, deterministically
+/// and independent of registry order. Vendor-only or near-miss matches
+/// (different subsystem, revision or class fields) never select.
+pub fn select_driver(
+    registry: &[TrustedDriver],
+    hardware: PciIdentity,
+) -> DriverSelection {
+    if !hardware.is_well_formed() {
+        return DriverSelection::NoTrustedDriver;
+    }
+    let mut matches = registry
+        .iter()
+        .filter(|entry| selection_eligible(entry) && entry.manifest.hardware == hardware);
+    let Some(entry) = matches.next() else {
+        return DriverSelection::NoTrustedDriver;
+    };
+    if matches.next().is_some() {
+        return DriverSelection::AmbiguousRegistry;
+    }
+    DriverSelection::Selected {
+        driver_id: entry.manifest.driver_id,
+        release_sequence: entry.manifest.release_sequence,
+        abi_version: entry.manifest.abi_version,
+    }
+}
+
+/// The one driver a boot path may proceed with after every authorization
+/// gate passes. Fields are private (mirroring [`VerifiedDriverPackage`]):
+/// the only constructor is [`authorize_selected_driver`], so kernel code
+/// cannot fabricate authorization by struct literal. `DriverSelection`
+/// above stays a plain diagnostic report; this token is the gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedDriver {
+    driver_id: u32,
+    release_sequence: u64,
+    abi_version: u16,
+}
+
+impl SelectedDriver {
+    pub const fn driver_id(self) -> u32 {
+        self.driver_id
+    }
+
+    pub const fn release_sequence(self) -> u64 {
+        self.release_sequence
+    }
+
+    pub const fn abi_version(self) -> u16 {
+        self.abi_version
+    }
+}
+
+/// Authorize the uniquely selected driver for `hardware`. The caller
+/// supplies only evidence it actually obtained (package integrity,
+/// signature verification, persistent release-sequence state, exclusive
+/// resource ownership and DMA isolation); the exact-registry-match gate is
+/// established here from the registry itself, so it cannot be asserted
+/// independently of a real unique match. Authorization is still not
+/// binding: production registries are empty and no loader is wired in.
+/// Unused by the kernel bin until that loader lifecycle exists, hence the
+/// staged-API dead-code allowance (same pattern as the display catalog).
+/// A future caller must pass evidence bound to the selected entry (a
+/// [`VerifiedDriverPackage`] plus the persistent release anchor), not
+/// bare booleans; the booleans exist only until that lifecycle lands.
+#[allow(dead_code)]
+pub fn authorize_selected_driver(
+    registry: &[TrustedDriver],
+    hardware: PciIdentity,
+    manifest_integrity_verified: bool,
+    manifest_signature_verified: bool,
+    release_sequence_verified: bool,
+    exclusive_resources_owned: bool,
+    dma: DmaIsolationEvidence,
+) -> Result<SelectedDriver, DriverError> {
+    let selected = match select_driver(registry, hardware) {
+        DriverSelection::Selected {
+            driver_id,
+            release_sequence,
+            abi_version,
+        } => SelectedDriver { driver_id, release_sequence, abi_version },
+        DriverSelection::NoTrustedDriver | DriverSelection::AmbiguousRegistry => {
+            return Err(DriverError::NotTrusted);
+        }
+    };
+    authorize_native_driver(AuthorizationEvidence {
+        exact_registry_match: true,
+        manifest_integrity_verified,
+        manifest_signature_verified,
+        release_sequence_verified,
+        exclusive_resources_owned,
+        dma,
+    })?;
+    Ok(selected)
 }
 
 pub fn trusted_registry() -> &'static [TrustedDriver] {
@@ -895,6 +1143,245 @@ mod tests {
             device_domain_attached: true,
             mappings_validated: true,
         }
+    }
+
+    #[test]
+    fn config_words_decode_the_complete_selection_tuple() {
+        // 8086:1912-class fixture words: id, revision/class, subsystem.
+        let identity = PciIdentity::from_config_words(
+            0x1912_8086,
+            0x0300_8002,
+            0x0011_1043,
+        );
+        assert_eq!(identity, PciIdentity {
+            vendor_id: 0x8086,
+            device_id: 0x1912,
+            subsystem_vendor_id: 0x1043,
+            subsystem_device_id: 0x0011,
+            revision: 0x02,
+            class: 0x03,
+            subclass: 0x00,
+            programming_interface: 0x80,
+        });
+        assert!(identity.is_well_formed());
+        for vendor in [0, u16::MAX] {
+            let absent = PciIdentity { vendor_id: vendor, ..identity };
+            assert!(!absent.is_well_formed());
+        }
+    }
+
+    #[test]
+    fn selection_requires_unique_complete_tuple_for_each_vendor_family() {
+        // Test fixtures only: exact tuples standing in for one Intel, one
+        // AMD and one NVIDIA display device. Selection reads no vendor
+        // support claim from these values; the production registry stays
+        // empty and these entries exist only inside this test.
+        let mut fixtures = Vec::new();
+        for vendor_id in [0x8086, 0x1002, 0x10de] {
+            let mut manifest = DriverManifest {
+                driver_id: vendor_id as u32,
+                abi_version: 1,
+                signing_key_id: 1,
+                release_sequence: 1,
+                hardware: PciIdentity { vendor_id, ..DEVICE },
+                image_sha256: sha256(IMAGE_BYTES),
+                manifest_sha256: [0; SHA256_BYTES],
+            };
+            manifest.manifest_sha256 = sha256(&manifest.canonical_bytes());
+            fixtures.push(TrustedDriver {
+                manifest,
+                pinned_manifest_sha256: manifest.manifest_sha256,
+            });
+        }
+        for entry in &fixtures {
+            let hardware = entry.manifest.hardware;
+            let expected = DriverSelection::Selected {
+                driver_id: entry.manifest.driver_id,
+                release_sequence: 1,
+                abi_version: 1,
+            };
+            assert_eq!(select_driver(&fixtures, hardware), expected);
+            assert_eq!(expected.label(), "selected");
+            // Registry order must never change the outcome.
+            let reversed: Vec<_> = fixtures.iter().rev().copied().collect();
+            assert_eq!(select_driver(&reversed, hardware), expected);
+            // Any single-field difference is a different device: all
+            // eight tuple fields are varied here.
+            for changed in [
+                PciIdentity { vendor_id: hardware.vendor_id ^ 1, ..hardware },
+                PciIdentity { subsystem_vendor_id: 0x9999, ..hardware },
+                PciIdentity { subsystem_device_id: 0x9999, ..hardware },
+                PciIdentity { revision: hardware.revision ^ 1, ..hardware },
+                PciIdentity { device_id: hardware.device_id ^ 1, ..hardware },
+                PciIdentity { class: hardware.class ^ 1, ..hardware },
+                PciIdentity { subclass: hardware.subclass ^ 1, ..hardware },
+                PciIdentity {
+                    programming_interface: hardware.programming_interface ^ 1,
+                    ..hardware
+                },
+            ] {
+                assert_eq!(select_driver(&fixtures, changed), DriverSelection::NoTrustedDriver);
+            }
+        }
+        assert_eq!(
+            DriverSelection::NoTrustedDriver.label(),
+            "no_trusted_driver",
+        );
+        assert_eq!(
+            select_driver(&fixtures, PciIdentity { vendor_id: 0xffff, ..DEVICE }),
+            DriverSelection::NoTrustedDriver,
+        );
+        assert_eq!(select_driver(&[], DEVICE), DriverSelection::NoTrustedDriver);
+        // Non-vacuous malformed-vendor proof: an otherwise fully eligible
+        // entry whose hardware tuple itself carries the malformed vendor
+        // must still never select (query gate and eligibility gate agree).
+        for vendor_id in [0, u16::MAX] {
+            let mut manifest = DriverManifest {
+                driver_id: 9,
+                abi_version: 1,
+                signing_key_id: 1,
+                release_sequence: 1,
+                hardware: PciIdentity { vendor_id, ..DEVICE },
+                image_sha256: sha256(IMAGE_BYTES),
+                manifest_sha256: [0; SHA256_BYTES],
+            };
+            manifest.manifest_sha256 = sha256(&manifest.canonical_bytes());
+            let malformed = TrustedDriver {
+                manifest,
+                pinned_manifest_sha256: manifest.manifest_sha256,
+            };
+            assert_eq!(
+                select_driver(&[malformed], malformed.manifest.hardware),
+                DriverSelection::NoTrustedDriver,
+            );
+        }
+    }
+
+    #[test]
+    fn selection_fails_closed_on_ambiguity_and_ineligible_entries() {
+        let trusted = trusted_driver();
+        let mut duplicate = trusted;
+        duplicate.manifest.driver_id = 8;
+        for registry in [[trusted, duplicate], [duplicate, trusted], [trusted, trusted]] {
+            assert_eq!(
+                select_driver(&registry, DEVICE),
+                DriverSelection::AmbiguousRegistry,
+            );
+        }
+        assert_eq!(DriverSelection::AmbiguousRegistry.label(), "ambiguous_registry");
+        // Entries failing the same field rules as package verification
+        // (non-zero scalars and digests, pin equal to the manifest digest)
+        // are invisible to selection even on an exact match.
+        for mut ineligible in [
+            TrustedDriver {
+                manifest: DriverManifest { driver_id: 0, ..trusted.manifest },
+                ..trusted
+            },
+            TrustedDriver {
+                manifest: DriverManifest { abi_version: 0, ..trusted.manifest },
+                ..trusted
+            },
+            TrustedDriver {
+                manifest: DriverManifest { signing_key_id: 0, ..trusted.manifest },
+                ..trusted
+            },
+            TrustedDriver {
+                manifest: DriverManifest { release_sequence: 0, ..trusted.manifest },
+                ..trusted
+            },
+            TrustedDriver {
+                manifest: DriverManifest {
+                    image_sha256: [0; SHA256_BYTES],
+                    ..trusted.manifest
+                },
+                ..trusted
+            },
+            TrustedDriver {
+                manifest: DriverManifest {
+                    manifest_sha256: [0; SHA256_BYTES],
+                    ..trusted.manifest
+                },
+                // Zero pin stays mismatched after the loop recomputes the
+                // manifest digest, so this entry remains ineligible.
+                pinned_manifest_sha256: [0; SHA256_BYTES],
+            },
+            TrustedDriver {
+                manifest: trusted.manifest,
+                pinned_manifest_sha256: [0x5a; SHA256_BYTES],
+            },
+        ] {
+            ineligible.manifest.manifest_sha256 =
+                sha256(&ineligible.manifest.canonical_bytes());
+            assert_eq!(select_driver(&[ineligible], DEVICE), DriverSelection::NoTrustedDriver);
+        }
+    }
+
+    #[test]
+    fn authorization_is_built_only_from_a_real_unique_selection() {
+        let trusted = trusted_driver();
+        let dma = complete_dma_evidence();
+        let authorized = authorize_selected_driver(
+            &[trusted], DEVICE, true, true, true, true, dma,
+        )
+        .unwrap();
+        assert_eq!(authorized.driver_id(), 7);
+        assert_eq!(authorized.release_sequence(), 1);
+        assert_eq!(authorized.abi_version(), 1);
+        // Every caller-supplied gate is still mandatory.
+        for (integrity, signature, sequence, resources) in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert!(authorize_selected_driver(
+                &[trusted], DEVICE, integrity, signature, sequence, resources, dma,
+            ).is_err());
+        }
+        assert_eq!(
+            authorize_selected_driver(
+                &[trusted], DEVICE, true, true, true, true,
+                DmaIsolationEvidence::denies_all(),
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
+        // No/ambiguous selection can never be authorized by evidence flags.
+        let mut duplicate = trusted;
+        duplicate.manifest.driver_id = 8;
+        for registry in [&[][..], &[trusted, duplicate][..]] {
+            assert_eq!(
+                authorize_selected_driver(registry, DEVICE, true, true, true, true, dma),
+                Err(DriverError::NotTrusted),
+            );
+        }
+        // Authorization remains policy only: binding stays unavailable.
+        assert!(!native_binding_available());
+        assert!(trusted_registry().is_empty());
+    }
+
+    #[test]
+    fn identity_slots_count_overflow_without_storing_or_losing_count() {
+        let mut slots = DisplayIdentitySlots::<2>::new();
+        assert!(slots.is_complete());
+        assert_eq!(slots.count(), 0);
+        assert_eq!(slots.record(DEVICE), (0, true));
+        assert!(slots.is_complete());
+        let second = PciIdentity { device_id: 0x2222, ..DEVICE };
+        assert_eq!(slots.record(second), (1, true));
+        assert!(slots.is_complete());
+        // Beyond the bound: counted, indexed, not stored, incomplete.
+        let third = PciIdentity { device_id: 0x3333, ..DEVICE };
+        assert_eq!(slots.record(third), (2, false));
+        assert_eq!(slots.record(third), (3, false));
+        assert_eq!(slots.count(), 4);
+        assert_eq!(slots.stored_count(), 2);
+        assert!(!slots.is_complete());
+        assert_eq!(slots.identities(), &[Some(DEVICE), Some(second)]);
+        // A zero-bound slot store retains nothing but still counts.
+        let mut none = DisplayIdentitySlots::<0>::new();
+        assert_eq!(none.record(DEVICE), (0, false));
+        assert_eq!(DisplayIdentitySlots::<0>::default().count(), 0);
+        assert!(!none.is_complete());
     }
 
     #[test]

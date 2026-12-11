@@ -9,7 +9,11 @@
 //! Never use these paths on physical devices.
 
 use core::arch::asm;
-use crate::{display_driver_policy::DisplayIdentity, serial};
+use crate::{
+    display_driver_policy::DisplayIdentity,
+    driver_security::{DisplayIdentitySlots, PciIdentity},
+    serial,
+};
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
 use crate::virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
@@ -19,6 +23,11 @@ use crate::virtio_gpu_pci_bars;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const MAX_LOGGED: usize = 20;
+/// Bounded selection-grade identities retained from PCI discovery. Every
+/// display-class function is counted; functions beyond this bound are
+/// counted but not retained, and selection reporting must fail closed on
+/// the incomplete enumeration rather than guess.
+pub const MAX_DISPLAY_IDENTITIES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PciAddress {
@@ -47,6 +56,11 @@ pub struct PciSummary {
     pub qemu_ahci_bdf: Option<PciAddress>,
     /// Read-only count of exact QEMU PCI Standard VGA 1234:1111 functions.
     pub qemu_stdvga: usize,
+    /// Exact identities (vendor/device/subsystem/revision/class) of the
+    /// first [`MAX_DISPLAY_IDENTITIES`] display-class functions, for
+    /// trusted-driver selection. Overflow functions are counted by the
+    /// slot store but not retained. Read-only discovery data only.
+    pub display_identities: DisplayIdentitySlots<MAX_DISPLAY_IDENTITIES>,
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
     pub virtio_gpu_caps_verified: usize,
     #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -529,6 +543,30 @@ fn record(
                     vendor, device, identity.family.label(),
                 ));
             }
+            // Selection-grade exact identity: subsystem IDs (0x2C) join the
+            // vendor/device/revision/class words already read. One extra
+            // read-only config dword per display function; nothing is
+            // written to the device and selection still binds nothing.
+            let subsystem = read_u32(bus, slot, function, 0x2c);
+            let exact = PciIdentity::from_config_words(
+                (u32::from(device) << 16) | u32::from(vendor),
+                revision_and_class,
+                subsystem,
+            );
+            let (index, stored) = summary.display_identities.record(exact);
+            serial::write_fmt(format_args!(
+                "WOLFOS_GPU_IDENTITY vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} revision={:02x} class={:02x} subclass={:02x} prog_if={:02x} index={} stored={} cfg_write=0\n",
+                exact.vendor_id,
+                exact.device_id,
+                exact.subsystem_vendor_id,
+                exact.subsystem_device_id,
+                exact.revision,
+                exact.class,
+                exact.subclass,
+                exact.programming_interface,
+                index,
+                u8::from(stored),
+            ));
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
             if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,
@@ -551,6 +589,7 @@ fn record(
 pub fn discover() -> PciSummary {
     let mut summary = PciSummary {
         devices: 0, displays: 0, networks: 0, storage: 0, qemu_stdvga: 0,
+        display_identities: DisplayIdentitySlots::new(),
         #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
         bus_master_enabled: 0,
         #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
