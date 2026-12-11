@@ -359,6 +359,10 @@ fn discover_inner(
                     }
                 }
             }
+            // The HPET timer proof takes its register window from the
+            // firmware's declaration, never from a fixed address.
+            #[cfg(feature = "hpet-ap-timer-smoke")]
+            b"HPET" if !crate::hpet_ap_timer_smoke::record_acpi(&table) => return false,
             _ => {}
         }
     }

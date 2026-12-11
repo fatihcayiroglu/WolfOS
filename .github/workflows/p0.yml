@@ -284,6 +284,8 @@ jobs:
         run: make msix-affinity-smoke
       - name: Idle APs steal queued work from a busy AP, every job exactly once (3, 4 and 5 vCPUs)
         run: make ap-steal-smoke
+      - name: HPET comparator from the ACPI table sends one-shot, retargeted and periodic FSB interrupts to chosen APs (3 and 4 vCPUs)
+        run: make hpet-ap-timer-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
