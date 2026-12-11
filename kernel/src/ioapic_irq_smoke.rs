@@ -24,7 +24,6 @@
 //!   be neither in service nor requested at the LAPIC (`lapic_idle`), and the
 //!   entry must show no pending delivery or remote IRR (`entry_idle`).
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use limine::memmap::Entry;
 use x86_64::structures::idt::InterruptStackFrame;
@@ -36,6 +35,7 @@ use crate::ioapic_layout::{
 use crate::ioapic_probe::{
     PROBE_VIRTUAL_ADDRESS, Window, map_device_page, unmap_device_page, verified_topology,
 };
+use crate::legacy_pit as pit;
 use crate::{lapic_irq_layout, serial};
 
 /// Not a vector either 8259 produces under the firmware defaults
@@ -45,13 +45,8 @@ pub const VECTOR: u8 = 0x41;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const ISA_IRQ: u8 = 0;
 const PAGE_BYTES: u64 = 4096;
-const PIC_MASTER_DATA: u16 = 0x21;
-const PIC_SLAVE_DATA: u16 = 0xa1;
-const PIT_CHANNEL0: u16 = 0x40;
-const PIT_COMMAND: u16 = 0x43;
-const PIT_CLOCK_HZ: u32 = 1_193_182;
 const FREQUENCY_HZ: u32 = 100;
-const PIT_DIVISOR: u16 = (PIT_CLOCK_HZ / FREQUENCY_HZ) as u16;
+const PIT_DIVISOR: u16 = pit::divisor(FREQUENCY_HZ);
 const REQUIRED_IRQS: u64 = 8;
 /// PIT periods the masked pin is watched for; at 100 Hz the line edges
 /// four times, so an unmasked or leaking route would deliver.
@@ -61,25 +56,6 @@ const MAX_SPINS: u64 = 500_000_000;
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static EOIS: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
-
-fn outb(port: u16, value: u8) {
-    // SAFETY: legacy PIT/PIC ports on the BSP at CPL0, QEMU-only flavor.
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") value,
-            options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn inb(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: as for `outb`; these reads have no side effects beyond the
-    // PIT latch sequence the caller drives.
-    unsafe {
-        asm!("in al, dx", in("dx") port, lateout("al") value,
-            options(nomem, nostack, preserves_flags));
-    }
-    value
-}
 
 /// Counts one I/O APIC-delivered IRQ0 and acknowledges it at the LAPIC.
 pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
@@ -92,39 +68,6 @@ pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
 /// Spurious LAPIC interrupts are counted and never acknowledged.
 pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
     SPURIOUS.fetch_add(1, Ordering::Relaxed);
-}
-
-fn set_pit(mode_command: u8, divisor: u16) {
-    outb(PIT_COMMAND, mode_command);
-    outb(PIT_CHANNEL0, divisor as u8);
-    outb(PIT_CHANNEL0, (divisor >> 8) as u8);
-}
-
-fn pit_count() -> u16 {
-    // Counter-latch command for channel 0, then low and high bytes.
-    outb(PIT_COMMAND, 0x00);
-    let low = inb(PIT_CHANNEL0);
-    let high = inb(PIT_CHANNEL0);
-    u16::from_le_bytes([low, high])
-}
-
-/// Wait until channel 0 has reloaded `periods` times. False on timeout.
-fn wait_pit_periods(periods: u32) -> bool {
-    let mut previous = pit_count();
-    let mut reloads = 0;
-    for _ in 0..MAX_SPINS {
-        let now = pit_count();
-        // Mode 2 counts down; a larger value means it reloaded.
-        if now > previous {
-            reloads += 1;
-            if reloads >= periods {
-                return true;
-            }
-        }
-        previous = now;
-        core::hint::spin_loop();
-    }
-    false
 }
 
 fn fail(reason: &str) -> bool {
@@ -217,17 +160,15 @@ fn run(
         return fail("entry_readback_mismatch");
     }
 
-    let pic_masks = u16::from(inb(PIC_MASTER_DATA)) | (u16::from(inb(PIC_SLAVE_DATA)) << 8);
-    outb(PIC_MASTER_DATA, 0xff);
-    outb(PIC_SLAVE_DATA, 0xff);
+    let pic_masks = pit::pic_masks();
+    pit::set_pic_masks(0xffff);
     let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
     let original_svr = lapic_read(svr_offset);
     let Ok(enabled_svr) = lapic_irq_layout::enabled_svr(original_svr, SPURIOUS_VECTOR, VECTOR)
     else {
         window.write(low_register, original_low);
         window.write(high_register, original_high);
-        outb(PIC_MASTER_DATA, pic_masks as u8);
-        outb(PIC_SLAVE_DATA, (pic_masks >> 8) as u8);
+        pit::set_pic_masks(pic_masks);
         return fail("invalid_svr");
     };
     lapic_write(svr_offset, enabled_svr);
@@ -235,8 +176,7 @@ fn run(
     IRQS.store(0, Ordering::Relaxed);
     EOIS.store(0, Ordering::Relaxed);
     SPURIOUS.store(0, Ordering::Relaxed);
-    // PIT channel 0, low/high byte, mode 2 rate generator, binary.
-    set_pit(0x34, PIT_DIVISOR);
+    pit::set(pit::MODE2_RATE, PIT_DIVISOR);
     serial::write_fmt(format_args!(
         "WOLFOS_IOAPIC_IRQ_BEGIN isa_irq={} gsi={} pin={} vector={:#x} dest={} hz={} required={}\n",
         route.irq, route.gsi, route.pin, VECTOR, bsp_lapic_id, FREQUENCY_HZ, REQUIRED_IRQS,
@@ -267,7 +207,7 @@ fn run(
     // With the pin masked and IF enabled, the still-running PIT must not
     // produce another interrupt.
     x86_64::instructions::interrupts::enable();
-    let waited = wait_pit_periods(MASKED_PERIODS);
+    let waited = pit::wait_periods(MASKED_PERIODS);
     x86_64::instructions::interrupts::disable();
     let after_mask = IRQS.load(Ordering::Relaxed) - irqs;
     let settled = window.read(low_register);
@@ -275,17 +215,15 @@ fn run(
     let lapic_idle = lapic::vector_idle(VECTOR);
 
     // Restore in reverse order of change.
-    set_pit(0x36, 0);
+    pit::set(pit::MODE3_SQUARE, 0);
     window.write(low_register, original_low);
     window.write(high_register, original_high);
     lapic_write(svr_offset, original_svr);
-    outb(PIC_MASTER_DATA, pic_masks as u8);
-    outb(PIC_SLAVE_DATA, (pic_masks >> 8) as u8);
+    pit::set_pic_masks(pic_masks);
     let restored = window.read(low_register) == original_low
         && window.read(high_register) == original_high
         && lapic_read(svr_offset) == original_svr
-        && inb(PIC_MASTER_DATA) == pic_masks as u8
-        && inb(PIC_SLAVE_DATA) == (pic_masks >> 8) as u8;
+        && pit::pic_masks() == pic_masks;
 
     let eois = EOIS.load(Ordering::Relaxed);
     let spurious = SPURIOUS.load(Ordering::Relaxed);
