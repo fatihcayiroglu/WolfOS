@@ -32,6 +32,7 @@ mod ps2_irq;
 #[cfg(feature = "serial-shell")]
 mod serial_shell;
 mod cpu;
+mod cpu_identity;
 mod pmm;
 mod pmm_layout;
 #[allow(dead_code)]
