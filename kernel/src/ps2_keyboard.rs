@@ -12,13 +12,22 @@ pub enum Key {
 pub struct Set1Decoder {
     left_shift: bool,
     right_shift: bool,
+    caps_lock: bool,
+    caps_lock_down: bool,
     extended: bool,
     pause_remaining: u8,
 }
 
 impl Set1Decoder {
     pub const fn new() -> Self {
-        Self { left_shift: false, right_shift: false, extended: false, pause_remaining: 0 }
+        Self {
+            left_shift: false,
+            right_shift: false,
+            caps_lock: false,
+            caps_lock_down: false,
+            extended: false,
+            pause_remaining: 0,
+        }
     }
 
     /// Only report key presses. Releases, prefixes, unmapped keys and controller
@@ -52,6 +61,15 @@ impl Set1Decoder {
             self.right_shift = !release;
             return None;
         }
+        if key == 0x3a {
+            if release {
+                self.caps_lock_down = false;
+            } else if !self.caps_lock_down {
+                self.caps_lock = !self.caps_lock;
+                self.caps_lock_down = true;
+            }
+            return None;
+        }
         if release {
             return None;
         }
@@ -71,11 +89,24 @@ impl Set1Decoder {
                     0x0b => b'0', 0x02 => b'1', 0x03 => b'2', 0x04 => b'3',
                     0x05 => b'4', 0x06 => b'5', 0x07 => b'6', 0x08 => b'7',
                     0x09 => b'8', 0x0a => b'9',
+                    0x0c => b'-', 0x0d => b'=',
+                    0x1a => b'[', 0x1b => b']',
+                    0x27 => b';', 0x28 => b'\'', 0x29 => b'`',
+                    0x2b => b'\\', 0x33 => b',', 0x34 => b'.', 0x35 => b'/',
                     _ => return None,
                 };
                 let shift = self.left_shift || self.right_shift;
-                let ascii = if shift && ascii.is_ascii_lowercase() {
-                    ascii.to_ascii_uppercase()
+                let ascii = if ascii.is_ascii_lowercase() {
+                    if shift ^ self.caps_lock { ascii.to_ascii_uppercase() } else { ascii }
+                } else if shift {
+                    match key {
+                        0x02 => b'!', 0x03 => b'@', 0x04 => b'#', 0x05 => b'$',
+                        0x06 => b'%', 0x07 => b'^', 0x08 => b'&', 0x09 => b'*',
+                        0x0a => b'(', 0x0b => b')', 0x0c => b'_', 0x0d => b'+',
+                        0x1a => b'{', 0x1b => b'}', 0x27 => b':', 0x28 => b'"',
+                        0x29 => b'~', 0x2b => b'|', 0x33 => b'<', 0x34 => b'>',
+                        0x35 => b'?', _ => ascii,
+                    }
                 } else {
                     ascii
                 };
@@ -175,6 +206,47 @@ mod tests {
         assert_eq!(d.feed(0x30), Some(Key::Character(b'b')));
         assert_eq!(d.feed(0x01), None); // Escape
         assert_eq!(d.feed(0x81), None);
+    }
+
+    #[test]
+    fn maps_us_punctuation_and_shifted_number_row() {
+        let mut d = Set1Decoder::new();
+        let scans = [
+            (0x02, b'1'), (0x03, b'2'), (0x04, b'3'), (0x05, b'4'),
+            (0x06, b'5'), (0x07, b'6'), (0x08, b'7'), (0x09, b'8'),
+            (0x0a, b'9'), (0x0b, b'0'), (0x0c, b'-'), (0x0d, b'='),
+            (0x1a, b'['), (0x1b, b']'), (0x27, b';'), (0x28, b'\''),
+            (0x29, b'`'), (0x2b, b'\\'), (0x33, b','), (0x34, b'.'),
+            (0x35, b'/'),
+        ];
+        for (scan, character) in scans {
+            assert_eq!(d.feed(scan), Some(Key::Character(character)));
+        }
+        assert_eq!(d.feed(0x2a), None);
+        for (scan, character) in [
+            (0x02, b'!'), (0x03, b'@'), (0x04, b'#'), (0x05, b'$'),
+            (0x06, b'%'), (0x07, b'^'), (0x08, b'&'), (0x09, b'*'),
+            (0x0a, b'('), (0x0b, b')'), (0x0c, b'_'), (0x0d, b'+'),
+            (0x1a, b'{'), (0x1b, b'}'), (0x27, b':'), (0x28, b'"'),
+            (0x29, b'~'), (0x2b, b'|'), (0x33, b'<'), (0x34, b'>'),
+            (0x35, b'?'),
+        ] {
+            assert_eq!(d.feed(scan), Some(Key::Character(character)));
+        }
+    }
+
+    #[test]
+    fn caps_lock_toggles_once_per_press_and_xors_with_shift() {
+        let mut d = Set1Decoder::new();
+        assert_eq!(d.feed(0x3a), None);
+        assert_eq!(d.feed(0x3a), None); // typematic make must not toggle twice
+        assert_eq!(d.feed(0x1e), Some(Key::Character(b'A')));
+        assert_eq!(d.feed(0x2a), None);
+        assert_eq!(d.feed(0x1e), Some(Key::Character(b'a')));
+        assert_eq!(d.feed(0xaa), None);
+        assert_eq!(d.feed(0xba), None);
+        assert_eq!(d.feed(0x3a), None);
+        assert_eq!(d.feed(0x1e), Some(Key::Character(b'a')));
     }
 
     #[test]
