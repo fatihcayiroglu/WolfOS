@@ -15,6 +15,7 @@ use crate::acpi_tables::{
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
 use crate::iommu_backend::FirmwareIommuBackend;
+use crate::iommu_detect::{self, DeclaredUnit, DeclaredUnits};
 use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
@@ -105,6 +106,9 @@ fn discover_inner(
     let mut found_madt = false;
     let mut dmar_unit_count = None;
     let mut ivrs_unit_count = None;
+    let mut dmar_declared = DeclaredUnits::new();
+    let mut ivrs_declared = DeclaredUnits::new();
+    let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
@@ -188,6 +192,11 @@ fn discover_inner(
                             return false;
                         }
                     };
+                    dmar_declared.push(DeclaredUnit {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        physical_address_width: summary.host_address_width.saturating_add(1),
+                    });
                     let mut scopes = 0;
                     for (scope_index, scope) in unit.scopes().enumerate() {
                         let scope = match scope {
@@ -296,6 +305,11 @@ fn discover_inner(
                             return false;
                         }
                     };
+                    ivrs_declared.push(DeclaredUnit {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        physical_address_width: cpu_physical_width,
+                    });
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_IVRS_UNIT index={} kind={:#x} flags={:#x} segment={} device_id={:#x} capability_offset={:#x} base={:#x} iommu_enabled=0 dma=0\n",
@@ -349,6 +363,13 @@ fn discover_inner(
         "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
         backend.name(),
     ));
+    let declared = match backend {
+        FirmwareIommuBackend::AmdVi => &ivrs_declared,
+        _ => &dmar_declared,
+    };
+    if !iommu_detect::detect(hhdm, memmap, backend, declared) {
+        return false;
+    }
     // Probe only after the complete firmware directory has been validated.
     // Conflicting tables must not cause whichever entry came first to run.
     #[cfg(feature = "qemu-iommu-smoke")]

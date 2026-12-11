@@ -10,6 +10,28 @@ from pathlib import Path
 
 SUCCESS = "WOLFOS_QEMU_IOMMU_CAPS_OK "
 FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
+DETECT = ("WOLFOS_IOMMU_DETECT backend=intel_vtd declared=1 verified=1 rejected=0 "
+          "firmware_enabled=0 ready=1 reason=ok iommu_enabled=0 dma=0")
+DETECT_UNIT = "WOLFOS_IOMMU_UNIT_OK index=0 backend=intel_vtd segment=0 "
+SMOKE_REGISTERS = "WOLFOS_QEMU_IOMMU_REGS "
+
+
+def validate_detection(output: str) -> bool:
+    """Boot detection must confirm the unit read-only before the proof touches it."""
+    lines = output.splitlines()
+    detect = [index for index, line in enumerate(lines) if line == DETECT]
+    units = [index for index, line in enumerate(lines) if line.startswith(DETECT_UNIT)]
+    registers = [index for index, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (
+        len(detect) == 1
+        and len(units) == 1
+        and "readonly=1 uc=1 unmapped=1" in lines[units[0]]
+        and "firmware_enabled=0" in lines[units[0]]
+        and len(registers) >= 1
+        and units[0] < detect[0] < registers[0]
+        and "WOLFOS_IOMMU_UNIT_REJECT" not in output
+        and "WOLFOS_IOMMU_DETECT_ERROR" not in output
+    )
 BUS_MASTER_DISABLED = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 PCI_QUIESCED = "WOLFOS_QEMU_IOMMU_PCI_QUIESCED "
 HARDWARE_STEPS = "root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0"
@@ -86,6 +108,7 @@ def main(argv=None) -> int:
         print(output)
         if (
             SUCCESS not in output
+            or not validate_detection(output)
             or "dma=0" not in output
             or FAIL_CLOSED_POLICY not in output
             or BUS_MASTER_DISABLED not in output

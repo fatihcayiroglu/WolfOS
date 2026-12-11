@@ -82,6 +82,7 @@ pub enum IommuError {
     InvalidMmioMapping,
     RegisterOutOfRange,
     MisalignedRegisterAccess,
+    UnresponsiveRegisters,
 }
 
 /// Backend family advertised by structurally validated ACPI tables.
@@ -110,6 +111,142 @@ impl FirmwareIommuBackend {
             Self::IntelVtd => "intel_vtd",
             Self::AmdVi => "amd_vi",
             Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// VT-d Global Status TES: firmware left DMA remapping switched on.
+pub const VTD_GSTS_TRANSLATION_ENABLED: u32 = 1 << 31;
+/// AMD-Vi Control IommuEn: firmware left the unit switched on.
+pub const AMDVI_CONTROL_IOMMU_ENABLE: u64 = 1;
+const AMDVI_EFR_HATS_SHIFT: u32 = 10;
+const AMDVI_EFR_HATS_MASK: u64 = 0b11;
+/// Units probed at boot. A platform declaring more fails closed rather than
+/// silently leaving some units unverified.
+pub const MAX_DETECTED_IOMMU_UNITS: usize = 16;
+
+/// Read-only AMD-Vi register snapshot taken during boot detection. AMD-Vi
+/// exposes no MMIO version register, so the unit is validated from its
+/// register window, the Extended Feature Register and the live status.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViUnitState {
+    pub register_base: u64,
+    pub segment: u16,
+    pub extended_features: u64,
+    /// Highest host page-table depth the unit walks (4, 5 or 6).
+    pub host_translation_levels: u8,
+    pub firmware_enabled: bool,
+}
+
+impl AmdViUnitState {
+    pub fn from_snapshot(
+        register_base: u64,
+        physical_address_width: u8,
+        segment: u16,
+        extended_features: u64,
+        control: u64,
+        status: u64,
+    ) -> Result<Self, IommuError> {
+        validate_register_window(
+            register_base,
+            physical_address_width,
+            AMDVI_MIN_REGISTER_WINDOW,
+        )?;
+        // All-ones reads mean nothing decoded the aperture (master abort).
+        if extended_features == u64::MAX || control == u64::MAX || status == u64::MAX {
+            return Err(IommuError::UnresponsiveRegisters);
+        }
+        let hats = (extended_features >> AMDVI_EFR_HATS_SHIFT) & AMDVI_EFR_HATS_MASK;
+        if hats == AMDVI_EFR_HATS_MASK {
+            return Err(IommuError::UnsupportedGuestWidth);
+        }
+        Ok(Self {
+            register_base,
+            segment,
+            extended_features,
+            host_translation_levels: 4 + hats as u8,
+            firmware_enabled: control & AMDVI_CONTROL_IOMMU_ENABLE != 0,
+        })
+    }
+}
+
+/// Boot-time detection result for the selected backend family. Only a
+/// complete, fully verified set of units is reported ready; anything else is
+/// a fail-closed "DMA isolation unavailable" outcome, never a partial one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IommuDetection {
+    backend: FirmwareIommuBackend,
+    declared: usize,
+    verified: usize,
+    rejected: usize,
+    firmware_enabled: usize,
+}
+
+impl IommuDetection {
+    pub const fn new(backend: FirmwareIommuBackend, declared: usize) -> Self {
+        Self {
+            backend,
+            declared,
+            verified: 0,
+            rejected: 0,
+            firmware_enabled: 0,
+        }
+    }
+
+    /// Whether units of the selected family should be probed at all.
+    pub const fn should_probe(&self) -> bool {
+        matches!(
+            self.backend,
+            FirmwareIommuBackend::IntelVtd | FirmwareIommuBackend::AmdVi
+        ) && self.declared > 0
+            && self.declared <= MAX_DETECTED_IOMMU_UNITS
+    }
+
+    pub fn record_verified(&mut self, firmware_enabled: bool) {
+        self.verified = self.verified.saturating_add(1);
+        if firmware_enabled {
+            self.firmware_enabled = self.firmware_enabled.saturating_add(1);
+        }
+    }
+
+    pub fn record_rejected(&mut self) {
+        self.rejected = self.rejected.saturating_add(1);
+    }
+
+    pub const fn backend(&self) -> FirmwareIommuBackend {
+        self.backend
+    }
+
+    pub const fn declared(&self) -> usize {
+        self.declared
+    }
+
+    pub const fn verified(&self) -> usize {
+        self.verified
+    }
+
+    pub const fn rejected(&self) -> usize {
+        self.rejected
+    }
+
+    pub const fn firmware_enabled(&self) -> usize {
+        self.firmware_enabled
+    }
+
+    pub const fn ready(&self) -> bool {
+        self.should_probe() && self.rejected == 0 && self.verified == self.declared
+    }
+
+    /// Stable reason for the serial log; "ok" only when `ready()`.
+    pub const fn reason(&self) -> &'static str {
+        match self.backend {
+            FirmwareIommuBackend::Unavailable => "no_iommu_tables",
+            FirmwareIommuBackend::Ambiguous => "ambiguous_firmware",
+            _ if self.declared == 0 => "no_units",
+            _ if self.declared > MAX_DETECTED_IOMMU_UNITS => "too_many_units",
+            _ if self.rejected != 0 => "unit_rejected",
+            _ if self.verified != self.declared => "unit_unprobed",
+            _ => "ok",
         }
     }
 }
@@ -1353,6 +1490,76 @@ mod tests {
         ] {
             assert_eq!(FirmwareIommuBackend::from_acpi(dmar, ivrs), expected);
         }
+    }
+
+    #[test]
+    fn boot_detection_is_ready_only_when_every_declared_unit_verifies() {
+        use FirmwareIommuBackend::*;
+
+        let mut vtd = IommuDetection::new(IntelVtd, 2);
+        assert!(vtd.should_probe());
+        vtd.record_verified(false);
+        assert!(!vtd.ready());
+        assert_eq!(vtd.reason(), "unit_unprobed");
+        vtd.record_verified(true);
+        assert!(vtd.ready());
+        assert_eq!(vtd.reason(), "ok");
+        assert_eq!(vtd.firmware_enabled(), 1);
+
+        let mut amd = IommuDetection::new(AmdVi, 2);
+        amd.record_verified(false);
+        amd.record_rejected();
+        assert!(!amd.ready());
+        assert_eq!(amd.reason(), "unit_rejected");
+
+        for (backend, declared, reason) in [
+            (Unavailable, 0, "no_iommu_tables"),
+            (Ambiguous, 2, "ambiguous_firmware"),
+            (IntelVtd, 0, "no_units"),
+            (AmdVi, MAX_DETECTED_IOMMU_UNITS + 1, "too_many_units"),
+        ] {
+            let mut detection = IommuDetection::new(backend, declared);
+            assert!(!detection.should_probe());
+            for _ in 0..declared {
+                detection.record_verified(false);
+            }
+            assert!(!detection.ready(), "{backend:?} {declared}");
+            assert_eq!(detection.reason(), reason);
+        }
+    }
+
+    #[test]
+    fn amd_vi_boot_snapshot_decodes_walk_depth_and_firmware_state() {
+        // QEMU 8.2 advertises HATS=2 (six levels) and boots with IommuEn off.
+        let qemu_efr = (2 << 10) | (2 << 12) | 0x1d3;
+        let state = AmdViUnitState::from_snapshot(0xfed8_0000, 48, 0, qemu_efr, 0, 0x8).unwrap();
+        assert_eq!(state.host_translation_levels, 6);
+        assert!(!state.firmware_enabled);
+        assert_eq!(state.extended_features, qemu_efr);
+
+        let enabled = AmdViUnitState::from_snapshot(0xfed8_0000, 48, 1, 0, 0x1001, 0).unwrap();
+        assert_eq!(enabled.host_translation_levels, 4);
+        assert!(enabled.firmware_enabled);
+        assert_eq!(enabled.segment, 1);
+
+        assert_eq!(
+            AmdViUnitState::from_snapshot(0xfed8_0000, 48, 0, 3 << 10, 0, 0),
+            Err(IommuError::UnsupportedGuestWidth)
+        );
+        for (efr, control, status) in [(u64::MAX, 0, 0), (0, u64::MAX, 0), (0, 0, u64::MAX)] {
+            assert_eq!(
+                AmdViUnitState::from_snapshot(0xfed8_0000, 48, 0, efr, control, status),
+                Err(IommuError::UnresponsiveRegisters)
+            );
+        }
+        assert_eq!(
+            AmdViUnitState::from_snapshot(0xfed8_0800, 48, 0, 0, 0, 0),
+            Err(IommuError::InvalidRegisterBase)
+        );
+        assert_eq!(
+            AmdViUnitState::from_snapshot(1 << 40, 40, 0, 0, 0, 0),
+            Err(IommuError::InvalidRegisterBase)
+        );
     }
 
     #[test]
