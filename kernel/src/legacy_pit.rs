@@ -72,6 +72,29 @@ pub fn wait_periods(periods: u32) -> bool {
     false
 }
 
+/// Poll `ready` until it holds (true) or channel 0 has reloaded `periods`
+/// times (false), so that a lost event shows up as a bounded failure.
+#[cfg(feature = "msix-affinity-smoke")]
+pub fn wait_until(periods: u32, mut ready: impl FnMut() -> bool) -> bool {
+    let mut previous = count();
+    let mut reloads = 0;
+    for _ in 0..MAX_SPINS {
+        if ready() {
+            return true;
+        }
+        let now = count();
+        if now > previous {
+            reloads += 1;
+            if reloads >= periods {
+                return ready();
+            }
+        }
+        previous = now;
+        core::hint::spin_loop();
+    }
+    ready()
+}
+
 /// Both 8259 mask registers, master in the low byte.
 pub fn pic_masks() -> u16 {
     u16::from(inb(PIC_MASTER_DATA)) | (u16::from(inb(PIC_SLAVE_DATA)) << 8)

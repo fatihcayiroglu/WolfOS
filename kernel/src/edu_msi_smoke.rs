@@ -31,7 +31,8 @@ use x86_64::structures::idt::InterruptStackFrame;
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::msi_layout::{MsiCapability, PCI_COMMAND_INTX_DISABLE, find_msi, xapic_message};
-use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
+use crate::qemu_pci_write::{config_write_u16, config_write_u32};
 use crate::{lapic_irq_layout, serial};
 
 /// Not produced by either 8259 under firmware defaults (0x08..=0x0f,
@@ -97,46 +98,6 @@ fn inb(port: u16) -> u8 {
     value
 }
 
-/// CF8/CFC configuration mechanism #1. Discovery in `pci` stays read-only;
-/// the only configuration writes of this proof live here.
-const CONFIG_ADDRESS: u16 = 0xcf8;
-const CONFIG_DATA: u16 = 0xcfc;
-
-fn config_select(function: PciAddress, offset: u8) -> u32 {
-    0x8000_0000
-        | (u32::from(function.bus) << 16)
-        | (u32::from(function.device) << 11)
-        | (u32::from(function.function) << 8)
-        | (u32::from(offset) & 0xfc)
-}
-
-/// Write one aligned dword. Never used on COMMAND/STATUS, whose upper half
-/// holds write-one-to-clear bits.
-fn config_write_u32(function: PciAddress, offset: u8, value: u32) {
-    let select = config_select(function, offset);
-    // SAFETY: BSP with interrupts disabled owns CF8/CFC; QEMU-only flavor.
-    unsafe {
-        asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") select,
-            options(nomem, nostack, preserves_flags));
-        asm!("out dx, eax", in("dx") CONFIG_DATA, in("eax") value,
-            options(nomem, nostack, preserves_flags));
-    }
-}
-
-/// Write one aligned word (COMMAND, MSI control or data) without touching
-/// the other half of its dword.
-fn config_write_u16(function: PciAddress, offset: u8, value: u16) {
-    let select = config_select(function, offset);
-    let port = CONFIG_DATA + u16::from(offset & 2);
-    // SAFETY: as for `config_write_u32`; the access covers only that word.
-    unsafe {
-        asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") select,
-            options(nomem, nostack, preserves_flags));
-        asm!("out dx, ax", in("dx") port, in("ax") value,
-            options(nomem, nostack, preserves_flags));
-    }
-}
-
 fn edu_read(offset: usize) -> u32 {
     // SAFETY: EDU's first BAR0 page is mapped UC at EDU_SLOT between map and
     // unmap; registers below 0x80 take 32-bit accesses.
@@ -157,13 +118,11 @@ fn intx_status(function: PciAddress) -> bool {
 }
 
 fn control(function: PciAddress, cap: MsiCapability) -> u16 {
-    let offset = cap.control_offset();
-    (config_read_u32(function, offset & !3) >> (8 * u32::from(offset & 2))) as u16
+    config_read_u16(function, cap.control_offset())
 }
 
 fn data(function: PciAddress, cap: MsiCapability) -> u16 {
-    let offset = cap.data_offset();
-    (config_read_u32(function, offset & !3) >> (8 * u32::from(offset & 2))) as u16
+    config_read_u16(function, cap.data_offset())
 }
 
 fn fail(reason: &str) -> bool {

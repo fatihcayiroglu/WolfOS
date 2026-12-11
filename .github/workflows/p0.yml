@@ -280,6 +280,8 @@ jobs:
         run: make ioapic-irq-smoke
       - name: PIT IRQ0 retargeted by the verified I/O APIC to each AP in turn, never the BSP (2 and 4 vCPUs)
         run: make ioapic-ap-irq-smoke
+      - name: e1000e MSI-X vectors steered to chosen APs, handled concurrently, migrated while masked (3, 4 and 5 vCPUs)
+        run: make msix-affinity-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)

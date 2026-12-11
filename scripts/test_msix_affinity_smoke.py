@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Adversarial checks: the MSI-X affinity proof must never be fake-green."""
+import unittest
+
+from msix_affinity_smoke import check_evidence
+
+
+def smp(cpus=4):
+    return f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic=0 ap_acks={cpus - 1}"
+
+
+def begin(cpus=4, ivar="0xba98"):
+    return (
+        "WOLFOS_MSIX_AFFINITY_BEGIN bdf=00:02.0 cap=0xa0 table_size=5 "
+        f"vectors=0x51,0x52,0x53,0x54 cpus={cpus} aps={cpus - 1} ivar={ivar} "
+        "hz=1000 raises=4 rounds=4"
+    )
+
+
+def home(entry, aps):
+    return entry % aps + 1
+
+
+def placed(entry, aps, per_raise=2, dest=None, messages=None, vector=None):
+    dest = home(entry, aps) if dest is None else dest
+    messages = 4 * per_raise if messages is None else messages
+    vector = 0x51 + entry if vector is None else vector
+    return (
+        f"WOLFOS_MSIX_AFFINITY_PLACED entry={entry} vector={vector:#x} "
+        f"dest={dest} raises=4 messages={messages}"
+    )
+
+
+def round_line(number, aps, per_raise=2, counts=None, overlap=None, want=None):
+    want = min(aps, 4) if want is None else want
+    overlap = want if overlap is None else overlap
+    counts = [per_raise] * 4 if counts is None else counts
+    return (
+        f"WOLFOS_MSIX_AFFINITY_ROUND round={number} "
+        f"messages={','.join(map(str, counts))} overlap={overlap} want={want}"
+    )
+
+
+def migrate(aps, source=None, target=None, stale=0, migrated=1, pending_seen=1):
+    source = home(0, aps) if source is None else source
+    target = home(1, aps) if target is None else target
+    return (
+        f"WOLFOS_MSIX_AFFINITY_MIGRATE entry=0 vector=0x51 from={source} "
+        f"to={target} masked_quiet=1 pending_seen={pending_seen} "
+        f"migrated={migrated} stale={stale} pending_cleared=1 after_mask=0"
+    )
+
+
+def entry_line(entry, aps, per_raise=2, messages=None, eoi=None, cpu=None):
+    expected = 8 * per_raise + (1 if entry == 0 else 0)
+    messages = expected if messages is None else messages
+    eoi = messages if eoi is None else eoi
+    dest = home(entry, aps)
+    cpu = dest if cpu is None else cpu
+    return (
+        f"WOLFOS_MSIX_AFFINITY_ENTRY entry={entry} vector={0x51 + entry:#x} "
+        f"home={cpu} dest={dest} messages={messages} eoi={eoi}"
+    )
+
+
+def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, restored=1):
+    aps = cpus - 1
+    distinct = min(aps, 4)
+    overlap = distinct if overlap is None else overlap
+    messages = 32 * per_raise + 1 if messages is None else messages
+    eoi = messages if eoi is None else eoi
+    return (
+        f"WOLFOS_MSIX_AFFINITY_OK bdf=00:02.0 cap=0xa0 table_bir=3 pba_bir=3 "
+        f"cpus={cpus} aps={aps} entries=4 distinct_cpus={distinct} "
+        f"per_raise={per_raise} raises=4 rounds=4 messages={messages} eoi={eoi} "
+        f"concurrent_min={overlap} migrated=1 pending_seen=1 stale_after_migrate=0 "
+        f"after_mask=0 wrong_cpu={wrong} unknown_cpu=0 spurious=0 unexpected_ipi=0 "
+        f"bsp_if=0 bsp_lapic_idle=1 ap_lapic_idle=1 restored={restored} "
+        "pit=mode3_65536"
+    )
+
+
+def log(*lines):
+    return "\n".join(lines) + "\n"
+
+
+def good(cpus=4, per_raise=2):
+    aps = cpus - 1
+    return log(
+        "WOLFOS_EXCEPTION_BP vector=3",
+        smp(cpus),
+        begin(cpus),
+        *[placed(entry, aps, per_raise) for entry in range(4)],
+        *[round_line(number, aps, per_raise) for number in range(4)],
+        migrate(aps),
+        *[entry_line(entry, aps, per_raise) for entry in range(4)],
+        ok(cpus, per_raise),
+        "WOLFOS_BOOT_OK",
+    )
+
+
+class MsixAffinityEvidenceTests(unittest.TestCase):
+    def test_genuine_three_four_and_five_cpu_evidence_is_accepted(self):
+        self.assertIsNone(check_evidence(good(3), 3))
+        self.assertIsNone(check_evidence(good(4), 4))
+        self.assertIsNone(check_evidence(good(5), 5))
+
+    def test_five_cpus_need_four_distinct_aps_at_once(self):
+        # With four APs every entry has its own AP, so a round where only
+        # three were inside together is not the claimed concurrency.
+        output = good(5).replace("overlap=4 want=4", "overlap=3 want=4", 1)
+        self.assertIsNotNone(check_evidence(output, 5))
+        output = good(5).replace("dest=4 ", "dest=1 ", 1)
+        self.assertIsNotNone(check_evidence(output, 5))
+
+    def test_one_message_per_raise_is_accepted(self):
+        self.assertIsNone(check_evidence(good(4, per_raise=1), 4))
+
+    def test_fewer_than_two_aps_is_refused(self):
+        self.assertIn("two APs", check_evidence(good(4), 2))
+
+    def test_cpu_count_mismatch_is_refused(self):
+        self.assertIsNotNone(check_evidence(good(4), 3))
+
+    def test_error_markers_are_refused(self):
+        for marker in ("WOLFOS_MSIX_AFFINITY_ERROR reason=x", "WOLFOS_PANIC",
+                       "WOLFOS_EXCEPTION_GP", "WOLFOS_MSIX_AFFINITY_TEST_FAILED"):
+            self.assertIn("forbidden", check_evidence(good() + marker + "\n", 4))
+
+    def test_missing_or_duplicated_lines_are_refused(self):
+        text = good()
+        for line in text.splitlines():
+            if line.startswith(("WOLFOS_MSIX", "WOLFOS_SMP", "WOLFOS_BOOT_OK")):
+                self.assertIsNotNone(check_evidence(text.replace(line + "\n", ""), 4), line)
+                if line != "WOLFOS_BOOT_OK":
+                    self.assertIsNotNone(check_evidence(text + line + "\n", 4), line)
+
+    def test_entry_aimed_at_the_wrong_ap_or_the_bsp_is_refused(self):
+        aps = 3
+        for dest in (0, 2):
+            text = good().replace(placed(0, aps), placed(0, aps, dest=dest))
+            self.assertIn("aimed", check_evidence(text, 4))
+
+    def test_wrong_message_count_in_affinity_phase_is_refused(self):
+        text = good().replace(placed(2, 3), placed(2, 3, messages=7))
+        self.assertIn("messages", check_evidence(text, 4))
+
+    def test_inconsistent_or_missing_round_messages_are_refused(self):
+        for counts in ([2, 2, 2, 1], [2, 0, 2, 2], [2, 2, 3, 2]):
+            text = good().replace(round_line(1, 3), round_line(1, 3, counts=counts))
+            self.assertIn("message counts", check_evidence(text, 4))
+
+    def test_missing_concurrency_is_refused(self):
+        text = good().replace(round_line(3, 3), round_line(3, 3, overlap=1))
+        self.assertIn("overlap", check_evidence(text, 4))
+        text = good().replace(round_line(0, 3), round_line(0, 3, overlap=2, want=2))
+        self.assertIn("overlap", check_evidence(text, 4))
+        self.assertIn("overlap", check_evidence(good().replace(ok(), ok(overlap=2)), 4))
+
+    def test_failed_migration_is_refused(self):
+        for line in (migrate(3, stale=1), migrate(3, migrated=0),
+                     migrate(3, pending_seen=0), migrate(3, target=1),
+                     migrate(3, source=2)):
+            self.assertIsNotNone(check_evidence(good().replace(migrate(3), line), 4), line)
+
+    def test_per_raise_outside_one_or_two_is_refused(self):
+        for per_raise in (0, 3):
+            self.assertIsNotNone(check_evidence(good(4, per_raise=per_raise), 4))
+
+    def test_wrong_totals_or_eoi_are_refused(self):
+        bad = good().replace(entry_line(1, 3), entry_line(1, 3, messages=17))
+        self.assertIn("messages", check_evidence(bad, 4))
+        bad = good().replace(entry_line(2, 3), entry_line(2, 3, eoi=15))
+        self.assertIn("EOI", check_evidence(bad, 4))
+        bad = good().replace(entry_line(3, 3), entry_line(3, 3, cpu=2))
+        self.assertIn("home", check_evidence(bad, 4))
+        bad = good().replace(ok(), ok(messages=64))
+        self.assertIn("totals", check_evidence(bad, 4))
+
+    def test_summary_flags_must_be_clean(self):
+        for line in (ok(wrong=1), ok(restored=0)):
+            self.assertIsNotNone(check_evidence(good().replace(ok(), line), 4))
+
+    def test_ivar_must_route_queues_to_entries(self):
+        text = good().replace(begin(), begin(ivar="0x9a8b"))
+        self.assertIn("IVAR", check_evidence(text, 4))
+        self.assertIsNone(check_evidence(good().replace(begin(), begin(ivar="0x8001ba98")), 4))
+
+    def test_out_of_order_evidence_is_refused(self):
+        text = good()
+        moved = text.replace(migrate(3) + "\n", "")
+        moved = moved.replace(begin() + "\n", begin() + "\n" + migrate(3) + "\n")
+        self.assertIn("order", check_evidence(moved, 4))
+        late = text.replace("WOLFOS_BOOT_OK\n", "")
+        late = late.replace(smp() + "\n", smp() + "\nWOLFOS_BOOT_OK\n")
+        self.assertIsNotNone(check_evidence(late, 4))
+
+
+if __name__ == "__main__":
+    unittest.main()
