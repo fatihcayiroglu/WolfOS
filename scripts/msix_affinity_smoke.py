@@ -200,8 +200,8 @@ def run_once(iso: Path, cpus: int) -> bool:
             print(run.stderr.decode(errors="replace"))
             return False
         print(
-            f"PASS ({cpus} vCPUs): e1000e MSI-X entries 0..3 each reached their own "
-            f"AP, {min(cpus - 1, ENTRIES)} APs handled them at once, and a masked "
+            f"PASS ({cpus} vCPUs): e1000e MSI-X entries 0..3 each reached only their "
+            f"chosen AP, {min(cpus - 1, ENTRIES)} APs handled them at once, and a masked "
             "entry moved to another AP delivered its pending message there only"
         )
         return True
@@ -212,7 +212,7 @@ def main() -> int:
         print("Usage: msix_affinity_smoke.py ISO")
         return 2
     iso = Path(sys.argv[1])
-    return 0 if all([run_once(iso, 3), run_once(iso, 4)]) else 1
+    return 0 if all([run_once(iso, cpus) for cpus in (3, 4, 5)]) else 1
 
 
 if __name__ == "__main__":

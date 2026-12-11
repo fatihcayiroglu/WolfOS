@@ -1,7 +1,8 @@
-//! QEMU-only proof that MSI-X gives each interrupt vector of one PCI
-//! function its own CPU, that those CPUs handle their vectors at the same
-//! time, and that a vector moved to another CPU while masked loses nothing
-//! and reaches only the new CPU.
+//! QEMU-only proof that MSI-X steers each interrupt vector of one PCI
+//! function to the CPU chosen for it (round-robin over the APs, so with
+//! four or more APs every vector has a CPU of its own), that those CPUs
+//! handle their vectors at the same time, and that a vector moved to
+//! another CPU while masked loses nothing and reaches only the new CPU.
 //!
 //! This is NOT an MSI-X driver or allocator and not an e1000e driver. It
 //! borrows QEMU's e1000e (8086:10d3) for one bounded experiment, because
@@ -16,7 +17,9 @@
 //! masked with fixed, physical-destination messages to vectors 0x51..=0x54,
 //! entry `e` aimed at AP `e % aps` (`msix_affinity_plan::home`); IVAR sends
 //! RXQ0, RXQ1, TXQ0 and TXQ1 to entries 0..=3; only those four causes are
-//! enabled in IMS. Legacy INTx is disabled and MSI stays off.
+//! enabled in IMS; each entry's EITR is set to its slowest interval
+//! (`msix_affinity_plan::EITR_SLOWEST`). Legacy INTx is disabled and MSI
+//! stays off.
 //!
 //! Phases and the evidence each collects:
 //! - affinity: each entry alone is unmasked and its cause raised
@@ -34,6 +37,8 @@
 //!   rewritten to another AP while still masked and the entry unmasked:
 //!   exactly one message must reach the new AP, none the old one, and the
 //!   pending bit must clear;
+//! - CI runs 3, 4 and 5 vCPUs: two APs sharing entries, three APs, and four
+//!   APs with one entry each;
 //! - with every entry masked again, nothing may arrive for a further
 //!   settle period; every message is acknowledged with one EOI on the
 //!   receiving CPU, and afterwards no proof vector is in service or
@@ -41,9 +46,9 @@
 //! - totals: per entry and per CPU, the counts must equal exactly what the
 //!   three phases imply.
 //!
-//! Afterwards MSI-X control, the four table entries, IVAR, IMS, the queue
-//! causes, COMMAND, the BSP SVR and the PIC masks are put back and read
-//! back. The PIT, used only as a clock for settle periods (its IRQ0 reaches
+//! Afterwards any pending bit is drained with bus mastering off, and MSI-X
+//! control, the four table entries, EITR, IVAR, IMS, the queue causes,
+//! COMMAND, the BSP SVR and the PIC masks are put back and read back. The PIT, used only as a clock for settle periods (its IRQ0 reaches
 //! no CPU: the PIC is fully masked and this flavor never touches the I/O
 //! APIC), is left in mode 3 with divisor 65536 (`pit=mode3_65536`), as the
 //! I/O APIC flavors document.
@@ -64,7 +69,8 @@ use crate::msi_layout::{
     xapic_message,
 };
 use crate::msix_affinity_plan::{
-    self as plan, ALL_CAUSES, CAUSES, QUEUES, REG_ICR, REG_ICS, REG_IMC, REG_IMS, REG_IVAR,
+    self as plan, ALL_CAUSES, CAUSES, EITR_SLOWEST, QUEUES, REG_ICR, REG_ICS, REG_IMC, REG_IMS,
+    REG_IVAR,
 };
 use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
@@ -84,16 +90,19 @@ const PAGE_BYTES: u64 = 4096;
 const PCI_COMMAND: u8 = 0x04;
 const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_BUS_MASTER: u16 = 1 << 2;
-/// The registers this proof touches all lie in BAR0's first page.
-const REGS_SPAN: usize = REG_IVAR + 4;
+/// The registers this proof touches (the last is entry 3's EITR) all lie
+/// in BAR0's first page.
+const REGS_SPAN: usize = plan::reg_eitr(QUEUES - 1) + 4;
 const RAISES: usize = 4;
 const ROUNDS: usize = 4;
-/// PIT channel 0 as a 1 kHz clock: a settle period of a few milliseconds
-/// is far longer than QEMU's 128 us EITR throttle interval.
+/// PIT channel 0 as a 1 kHz clock. A settle period of 25 ms outlasts the
+/// slowest EITR interval (`EITR_SLOWEST`, about 16.8 ms), so a throttled
+/// re-send always lands inside the settle period of the raise it belongs to.
 const CLOCK_HZ: u32 = 1000;
 const CLOCK_DIVISOR: u16 = pit::divisor(CLOCK_HZ);
-const SETTLE_PERIODS: u32 = 4;
-const MAX_SPINS: u64 = 500_000_000;
+const SETTLE_PERIODS: u32 = 25;
+/// How long to wait for an expected message before reporting it missing.
+const ARRIVAL_PERIODS: u32 = 200;
 const WAIT_SPINS: usize = 200_000_000;
 /// Bound on how long a handler waits for the other CPUs to join it.
 const HOLD_SPINS: u64 = 100_000_000;
@@ -591,6 +600,7 @@ struct Saved {
     control: u16,
     ivar: u32,
     ims: u32,
+    eitr: [u32; QUEUES],
     entries: [[u32; 4]; QUEUES],
 }
 
@@ -614,17 +624,11 @@ fn save_entries(device: &Device) -> [[u32; 4]; QUEUES] {
 fn raise_and_count(device: &Device, causes: u32, watch: &[usize]) -> Option<[u64; QUEUES]> {
     let before: [u64; QUEUES] = core::array::from_fn(entry_hits);
     device.reg_write(REG_ICS, causes);
-    let mut arrived = false;
-    for _ in 0..MAX_SPINS {
-        if watch
+    let arrived = pit::wait_until(ARRIVAL_PERIODS, || {
+        watch
             .iter()
             .all(|entry| entry_hits(*entry) > before[*entry])
-        {
-            arrived = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    });
     HOLD.store(false, Ordering::Release);
     let settled = pit::wait_periods(SETTLE_PERIODS);
     device.reg_write(REG_ICR, causes);
@@ -665,6 +669,7 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
         control: device.control(),
         ivar: device.reg_read(REG_IVAR),
         ims: device.reg_read(REG_IMS),
+        eitr: core::array::from_fn(|entry| device.reg_read(plan::reg_eitr(entry))),
         entries: save_entries(device),
     };
     let entry_state_ok = saved.ims & ALL_CAUSES == 0
@@ -688,6 +693,10 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
         };
         programmed &= device.mask(entry, true) && device.aim(entry, aps[home].apic);
         EXPECT[entry].store(aps[home].index, Ordering::Release);
+    }
+    for entry in 0..QUEUES {
+        device.reg_write(plan::reg_eitr(entry), EITR_SLOWEST);
+        programmed &= device.reg_read(plan::reg_eitr(entry)) == EITR_SLOWEST;
     }
     let ivar = plan::ivar_queue_entries(saved.ivar);
     device.reg_write(REG_IVAR, ivar);
@@ -759,8 +768,36 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
     }
     device.reg_write(REG_IMC, ALL_CAUSES & !saved.ims);
     device.reg_write(REG_ICR, ALL_CAUSES);
-    let quiet = device.latched_causes() == 0
+    // A throttled re-send still due lands as a pending bit on its masked
+    // entry; let every EITR interval run out first (the PIT is still the
+    // 1 kHz clock here).
+    let throttle_done = pit::wait_periods(SETTLE_PERIODS);
+    // Drain any pending bit with bus mastering off: unmasking a pending
+    // entry clears its bit and sends its message, which the function cannot
+    // put on the bus. The APs are still listening, so a message that did
+    // get through would be counted here.
+    let before_drain = all_hits();
+    let master_off = device.set_command(saved.command | COMMAND_MEMORY | PCI_COMMAND_INTX_DISABLE)
+        && device.set_control(cap.enabled_unmasked());
+    let mut drained = master_off;
+    for entry in 0..QUEUES {
+        if device.pending(entry) {
+            drained &= device.mask(entry, false) && device.mask(entry, true);
+        }
+    }
+    drained &= device.set_control(cap.enabled_function_masked())
+        && pit::wait_periods(SETTLE_PERIODS)
+        && all_hits() == before_drain
+        && (0..QUEUES).all(|entry| !device.pending(entry));
+    let quiet = throttle_done
+        && drained
+        && device.latched_causes() == 0
         && device.reg_read(REG_IMS) & ALL_CAUSES == saved.ims & ALL_CAUSES;
+    for (entry, eitr) in saved.eitr.iter().enumerate() {
+        device.reg_write(plan::reg_eitr(entry), *eitr);
+    }
+    let eitr_restored =
+        (0..QUEUES).all(|entry| device.reg_read(plan::reg_eitr(entry)) == saved.eitr[entry]);
     device.reg_write(REG_IVAR, saved.ivar);
     for (entry, fields) in saved.entries.iter().enumerate() {
         for (field, value) in ENTRY_FIELDS.iter().zip(fields) {
@@ -782,6 +819,7 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
         expect.store(NO_TARGET, Ordering::Release);
     }
     let restored = quiet
+        && eitr_restored
         && table_restored
         && ivar_restored
         && control_restored
@@ -789,8 +827,9 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
         && side_restored;
     if !restored || !bsp_idle {
         serial::write_fmt(format_args!(
-            "WOLFOS_MSIX_AFFINITY_ERROR reason=restore causes_quiet={} table={} ivar={} control={} command={} svr_pic={} bsp_lapic_idle={}\n",
+            "WOLFOS_MSIX_AFFINITY_ERROR reason=restore causes_quiet={} eitr={} table={} ivar={} control={} command={} svr_pic={} bsp_lapic_idle={}\n",
             u8::from(quiet),
+            u8::from(eitr_restored),
             u8::from(table_restored),
             u8::from(ivar_restored),
             u8::from(control_restored),
@@ -969,14 +1008,7 @@ fn phases(device: &Device, aps: &[Ap]) -> Option<Evidence> {
         fail("unmask_readback_mismatch");
         return None;
     }
-    let mut arrived = false;
-    for _ in 0..MAX_SPINS {
-        if entry_hits(0) > before_entry {
-            arrived = true;
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    let arrived = pit::wait_until(ARRIVAL_PERIODS, || entry_hits(0) > before_entry);
     let settled = pit::wait_periods(SETTLE_PERIODS) && arrived;
     let migrated = HITS[0][new.index].load(Ordering::Acquire) - before_new;
     let stale = HITS[0][old.index].load(Ordering::Acquire) - before_old;

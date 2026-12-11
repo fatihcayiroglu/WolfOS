@@ -12,6 +12,13 @@ pub const REG_ICS: usize = 0x00c8;
 pub const REG_IMS: usize = 0x00d0;
 pub const REG_IMC: usize = 0x00d8;
 pub const REG_IVAR: usize = 0x00e4;
+/// Extended Interrupt Throttling Rate, one register per MSI-X entry.
+pub const REG_EITR0: usize = 0x00e8;
+/// Slowest EITR interval: 0xffff units of 256 ns, about 16.8 ms. QEMU 8.2
+/// re-sends each immediate MSI-X message once when this interval ends; the
+/// longest interval keeps that second message well clear of a handler that
+/// is still holding the first one, so the two never merge in a CPU's IRR.
+pub const EITR_SLOWEST: u32 = 0xffff;
 
 /// Queue causes the proof raises, one per MSI-X entry, in entry order.
 pub const QUEUES: usize = 4;
@@ -22,6 +29,11 @@ pub const CAUSES: [u32; QUEUES] = [
     0x0080_0000, // TXQ1
 ];
 pub const ALL_CAUSES: u32 = CAUSES[0] | CAUSES[1] | CAUSES[2] | CAUSES[3];
+
+/// Offset of entry `entry`'s EITR register.
+pub const fn reg_eitr(entry: usize) -> usize {
+    REG_EITR0 + 4 * entry
+}
 
 /// IVAR: one 4-bit field per cause (RXQ0, RXQ1, TXQ0, TXQ1 at bits 0, 4,
 /// 8, 12; OTHER at 16), each a valid bit and a 3-bit MSI-X entry number.
@@ -96,6 +108,16 @@ pub fn consistent_per_raise(deltas: &[u64]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eitr_registers_follow_ivar_and_stay_in_the_first_page() {
+        assert_eq!(reg_eitr(0), 0xe8);
+        assert_eq!(reg_eitr(QUEUES - 1), 0xf4);
+        assert!(reg_eitr(0) > REG_IVAR);
+        assert!(reg_eitr(QUEUES - 1) + 4 <= 0x1000);
+        // 0xffff * 256 ns is longer than 16 ms.
+        assert!(u64::from(EITR_SLOWEST) * 256 > 16_000_000);
+    }
 
     #[test]
     fn ivar_sends_each_queue_cause_to_its_own_entry_and_keeps_other_bits() {

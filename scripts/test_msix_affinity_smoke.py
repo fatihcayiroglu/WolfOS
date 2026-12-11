@@ -100,9 +100,18 @@ def good(cpus=4, per_raise=2):
 
 
 class MsixAffinityEvidenceTests(unittest.TestCase):
-    def test_genuine_four_and_three_cpu_evidence_is_accepted(self):
-        self.assertIsNone(check_evidence(good(4), 4))
+    def test_genuine_three_four_and_five_cpu_evidence_is_accepted(self):
         self.assertIsNone(check_evidence(good(3), 3))
+        self.assertIsNone(check_evidence(good(4), 4))
+        self.assertIsNone(check_evidence(good(5), 5))
+
+    def test_five_cpus_need_four_distinct_aps_at_once(self):
+        # With four APs every entry has its own AP, so a round where only
+        # three were inside together is not the claimed concurrency.
+        output = good(5).replace("overlap=4 want=4", "overlap=3 want=4", 1)
+        self.assertIsNotNone(check_evidence(output, 5))
+        output = good(5).replace("dest=4 ", "dest=1 ", 1)
+        self.assertIsNotNone(check_evidence(output, 5))
 
     def test_one_message_per_raise_is_accepted(self):
         self.assertIsNone(check_evidence(good(4, per_raise=1), 4))
