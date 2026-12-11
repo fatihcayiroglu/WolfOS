@@ -5,7 +5,9 @@
 //! own deque, running one of its own jobs after every few pushes and
 //! whenever the deque is full. Every other AP is a thief: it starts with no
 //! work and takes the oldest queued job from the owner's deque whenever it
-//! is idle. Once the owner has pushed every job it drains what is left.
+//! is idle. The owner runs nothing until every thief has taken its first
+//! job, so the result does not hinge on when the host schedules each vCPU.
+//! Once the owner has pushed every job it drains what is left.
 //! All CPUs keep IF=0: no interrupt is involved, only shared memory.
 //!
 //! Each job is CPU-bound (`work`), and its result binds the job token to the
@@ -31,7 +33,9 @@ const JOBS: usize = 192;
 /// The owner runs one of its own jobs after this many pushes.
 const PUSHES_PER_POP: usize = 4;
 const WORK_ROUNDS: u64 = 4096;
-const WAIT_SPINS: usize = 400_000_000;
+/// Bounds every wait, so that a stuck CPU ends in an error line well
+/// inside the validator's QEMU timeout.
+const WAIT_SPINS: usize = 100_000_000;
 const NOBODY: usize = usize::MAX;
 
 static DEQUE: StealDeque = StealDeque::new(OWNER);
@@ -48,6 +52,10 @@ static READY: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; M
 static DONE: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 static FAILED: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 static FULL_PUSHES: AtomicU64 = AtomicU64::new(0);
+/// Thieves in this run, published by the BSP before GO.
+static THIEVES: AtomicUsize = AtomicUsize::new(0);
+/// Thieves that have taken their first job.
+static FIRST_STEALS: AtomicUsize = AtomicUsize::new(0);
 static ALL_PUSHED: AtomicBool = AtomicBool::new(false);
 static GO: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -102,6 +110,13 @@ fn run(cpu: usize, token: u64) -> bool {
     true
 }
 
+/// Every thief has taken one job. Until then the owner only pushes, so
+/// the result cannot depend on whether the host happened to run a thief's
+/// vCPU early enough: each thief is sure of at least one job.
+fn first_round_done() -> bool {
+    FIRST_STEALS.load(Ordering::Acquire) >= THIEVES.load(Ordering::Acquire)
+}
+
 fn owner_run(cpu: usize) -> bool {
     let mut since_pop = 0;
     let mut next = 1;
@@ -114,12 +129,21 @@ fn owner_run(cpu: usize) -> bool {
                     continue;
                 }
             }
+            Err(DequeError::Full) if !first_round_done() => {
+                if !wait(first_round_done) {
+                    return false;
+                }
+                continue;
+            }
             Err(DequeError::Full) => {
                 FULL_PUSHES.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => return false,
         }
         since_pop = 0;
+        if !first_round_done() {
+            continue;
+        }
         match DEQUE.pop(cpu) {
             Ok(Some(claimed)) => {
                 if !run(cpu, claimed) {
@@ -131,6 +155,9 @@ fn owner_run(cpu: usize) -> bool {
         }
     }
     ALL_PUSHED.store(true, Ordering::Release);
+    if !wait(first_round_done) {
+        return false;
+    }
     loop {
         match DEQUE.pop(cpu) {
             Ok(Some(claimed)) => {
@@ -159,9 +186,16 @@ fn thief_run(cpu: usize) -> bool {
     for _ in 0..WAIT_SPINS {
         match DEQUE.steal() {
             Steal::Taken(claimed) => {
-                STEALS[cpu].fetch_add(1, Ordering::Relaxed);
+                let first = STEALS[cpu].fetch_add(1, Ordering::Relaxed) == 0;
                 if !run(cpu, claimed) {
                     return false;
+                }
+                if first {
+                    // Let every other thief take its first job too.
+                    FIRST_STEALS.fetch_add(1, Ordering::AcqRel);
+                    if !wait(|| first_round_done() || FAILED[OWNER].load(Ordering::Acquire)) {
+                        return false;
+                    }
                 }
             }
             Steal::Retry => {
@@ -169,8 +203,8 @@ fn thief_run(cpu: usize) -> bool {
             }
             Steal::Empty => {
                 // Nothing will be pushed again; the owner drains the rest.
-                if ALL_PUSHED.load(Ordering::Acquire) {
-                    return true;
+                if ALL_PUSHED.load(Ordering::Acquire) || DONE[OWNER].load(Ordering::Acquire) {
+                    return STEALS[cpu].load(Ordering::Relaxed) > 0;
                 }
                 core::hint::spin_loop();
             }
@@ -249,6 +283,7 @@ pub fn verify_bsp(bsp: u32, cpus: &[&MpInfo]) -> bool {
         CAPACITY,
         PUSHES_PER_POP,
     ));
+    THIEVES.store(count - 2, Ordering::Release);
     GO.store(true, Ordering::Release);
     let finished = wait(|| aps.clone().all(|cpu| DONE[cpu].load(Ordering::Acquire)));
     STOP.store(true, Ordering::Release);

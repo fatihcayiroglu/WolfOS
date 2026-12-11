@@ -47,6 +47,8 @@ pub struct StealDeque {
     owner: usize,
     top: AtomicI64,
     bottom: AtomicI64,
+    /// Pushes accepted. `bottom` cannot serve: a pop lowers it for good.
+    pushes: AtomicU64,
     slots: [AtomicU64; CAPACITY],
 }
 
@@ -56,6 +58,7 @@ impl StealDeque {
             owner,
             top: AtomicI64::new(0),
             bottom: AtomicI64::new(0),
+            pushes: AtomicU64::new(0),
             slots: [const { AtomicU64::new(0) }; CAPACITY],
         }
     }
@@ -77,6 +80,7 @@ impl StealDeque {
         self.slots[(bottom & MASK) as usize].store(token, Ordering::Relaxed);
         fence(Ordering::Release);
         self.bottom.store(bottom + 1, Ordering::Relaxed);
+        self.pushes.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -139,9 +143,9 @@ impl StealDeque {
         self.len() == 0
     }
 
-    /// Total pushes ever accepted (`bottom` when no pop is in flight).
+    /// Total pushes ever accepted.
     pub fn pushed(&self) -> u64 {
-        self.bottom.load(Ordering::Acquire).max(0) as u64
+        self.pushes.load(Ordering::Acquire)
     }
 }
 
@@ -169,6 +173,8 @@ mod tests {
         // The empty pop left bottom where it was.
         deque.push(1, 9).unwrap();
         assert_eq!(deque.steal(), Steal::Taken(9));
+        // Pops do not reduce the count of accepted pushes.
+        assert_eq!(deque.pushed(), 5);
     }
 
     #[test]
@@ -268,6 +274,7 @@ mod tests {
                 thief.join().unwrap();
             }
             assert!(deque.is_empty());
+            assert_eq!(deque.pushed(), JOBS as u64);
             assert_eq!(popped + stolen.load(Ordering::Relaxed), JOBS);
             total_stolen += stolen.load(Ordering::Relaxed);
             for token in 1..=JOBS {
