@@ -925,6 +925,8 @@ test:
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
+	rustc --edition=2024 --test kernel/src/display_multi_host.rs -o $(OUT)/display_multi_tests
+	$(OUT)/display_multi_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
 	$(OUT)/gpu_sw_queue_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
