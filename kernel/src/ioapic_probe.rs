@@ -1,0 +1,275 @@
+//! Boot-time I/O APIC discovery.
+//!
+//! Every I/O APIC the MADT declares is reached through a transient
+//! supervisor-only, non-executable, uncached mapping of its register page.
+//! The only store is to IOREGSEL, which selects the register IOWIN exposes;
+//! no redirection entry, ID or arbitration register is written, so no
+//! interrupt is routed, unmasked or retargeted. The mapping is removed before
+//! the next unit is touched. A unit that cannot be confirmed leaves the
+//! topology "not ready"; interrupts keep their legacy PIC routing.
+
+use core::ptr::{read_volatile, write_volatile};
+use limine::memmap::Entry;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{
+    Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
+};
+use x86_64::{PhysAddr, VirtAddr};
+
+use crate::ioapic_layout::{
+    IOAPIC_MAX_REDIRECTION_ENTRIES, IOAPIC_REDIRECTION_MASKED, IOAPIC_REG_ID,
+    IOAPIC_REG_REDIRECTION_BASE, IOAPIC_REG_VERSION, IOAPIC_REGSEL, IOAPIC_WINDOW,
+    InterruptTopology, IoApicDeclaration, MAX_IO_APICS, TopologyError, TopologyVerdict,
+    VerifiedIoApic,
+};
+use crate::iommu_detect::{TableAllocator, aperture_is_not_ram, pat_uc_mapping_supported};
+use crate::serial;
+
+/// Dedicated probe slot; distinct from the IOMMU, LAPIC and smoke slots.
+pub const PROBE_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0011_0000;
+const PAGE_BYTES: u64 = 4096;
+
+enum UnitOutcome {
+    Read { id: u32, version: u32, masked: u16 },
+    Rejected(&'static str),
+}
+
+struct Window {
+    base: *mut u8,
+}
+
+impl Window {
+    /// Select `register` through IOREGSEL and read it back through IOWIN.
+    fn read(&mut self, register: u32) -> u32 {
+        // SAFETY: `base` is the start of the I/O APIC aperture, mapped UC
+        // inside one page; both offsets are dword aligned and in bounds.
+        unsafe {
+            write_volatile(self.base.add(IOAPIC_REGSEL).cast::<u32>(), register);
+            read_volatile(self.base.add(IOAPIC_WINDOW).cast::<u32>())
+        }
+    }
+}
+
+fn read_registers(window: &mut Window) -> (u32, u32, u16) {
+    let id = window.read(IOAPIC_REG_ID);
+    let version = window.read(IOAPIC_REG_VERSION);
+    if id == u32::MAX || version == u32::MAX {
+        return (id, version, 0);
+    }
+    let entries = ((version >> 16) & 0xff) + 1;
+    if entries > u32::from(IOAPIC_MAX_REDIRECTION_ENTRIES) {
+        // Larger indices would wrap the 8-bit IOREGSEL; validation rejects it.
+        return (id, version, 0);
+    }
+    let mut masked = 0u16;
+    for entry in 0..entries {
+        let low = window.read(IOAPIC_REG_REDIRECTION_BASE + 2 * entry);
+        if low != u32::MAX && low & IOAPIC_REDIRECTION_MASKED != 0 {
+            masked += 1;
+        }
+    }
+    (id, version, masked)
+}
+
+/// Map, read and unmap one unit. Returns `None` only if the page tables
+/// could not be restored, which must stop the boot.
+fn probe_unit(
+    mapper: &mut OffsetPageTable<'_>,
+    hhdm: u64,
+    entries: &[&Entry],
+    unit: IoApicDeclaration,
+) -> Option<UnitOutcome> {
+    let address = u64::from(unit.address);
+    let page_base = address & !(PAGE_BYTES - 1);
+    let offset = address - page_base;
+    if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
+        return Some(UnitOutcome::Rejected("aperture_overlaps_ram"));
+    }
+    let Some(alias) = hhdm
+        .checked_add(page_base)
+        .and_then(|alias| VirtAddr::try_new(alias).ok())
+    else {
+        return Some(UnitOutcome::Rejected("hhdm_alias_out_of_range"));
+    };
+    if mapper.translate_addr(alias).is_some() {
+        return Some(UnitOutcome::Rejected("cacheable_alias"));
+    }
+    let slot = VirtAddr::new(PROBE_VIRTUAL_ADDRESS);
+    if mapper.translate_addr(slot).is_some() {
+        return Some(UnitOutcome::Rejected("probe_slot_occupied"));
+    }
+
+    // Writable only so IOREGSEL can select a register; supervisor-only,
+    // NX and uncached (PCD|PWT -> PAT entry 3, verified strong UC).
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::NO_EXECUTE;
+    let page = Page::<Size4KiB>::containing_address(slot);
+    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(page_base));
+    // SAFETY: the slot is vacant, the frame is firmware-declared I/O APIC
+    // MMIO outside every RAM/firmware/framebuffer region, and it has no HHDM
+    // alias. Boot is BSP-only with interrupts disabled.
+    let mapped = match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
+        Ok(flush) => {
+            flush.flush();
+            true
+        }
+        Err(_) => false,
+    };
+    let translated = mapped
+        && mapper
+            .translate_addr(slot)
+            .map(|physical| physical.as_u64())
+            == Some(page_base);
+    let registers = translated.then(|| {
+        let mut window = Window {
+            base: (PROBE_VIRTUAL_ADDRESS + offset) as *mut u8,
+        };
+        read_registers(&mut window)
+    });
+
+    let mut restored = true;
+    if mapped {
+        match mapper.unmap(page) {
+            Ok((unmapped, flush)) => {
+                flush.flush();
+                restored = unmapped.start_address().as_u64() == page_base;
+            }
+            Err(_) => restored = false,
+        }
+    }
+    if !restored || mapper.translate_addr(slot).is_some() {
+        return None;
+    }
+    Some(match registers {
+        Some((id, version, masked)) => UnitOutcome::Read {
+            id,
+            version,
+            masked,
+        },
+        None => UnitOutcome::Rejected("mapping_failed"),
+    })
+}
+
+fn report_reject(index: usize, unit: IoApicDeclaration, reason: &str) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOAPIC_UNIT_REJECT index={} id={} base={:#x} gsi_base={} reason={} routing=0\n",
+        index, unit.id, unit.address, unit.gsi_base, reason,
+    ));
+}
+
+fn report(verdict: &TopologyVerdict) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOAPIC_TOPOLOGY declared={} verified={} rejected={} gsis={} masked={} firmware_unmasked={} overrides={} legacy_routed={} legacy_aliased={} ready={} reason={} routing=0\n",
+        verdict.declared,
+        verdict.verified,
+        verdict.rejected,
+        verdict.gsis,
+        verdict.masked,
+        verdict.unmasked(),
+        verdict.overrides,
+        verdict.legacy_routed,
+        verdict.legacy_aliased,
+        u8::from(verdict.ready()),
+        verdict.reason,
+    ));
+}
+
+/// Confirm the MADT interrupt topology and print it. A platform without a
+/// usable I/O APIC still boots with `ready=0`. Returns false, stopping the
+/// boot, only when probing cannot run safely: interrupts are enabled, CR3 or
+/// the HHDM is unusable, or a transient mapping could not be removed.
+pub fn discover(
+    hhdm: u64,
+    entries: &[&Entry],
+    topology: Result<InterruptTopology, TopologyError>,
+) -> bool {
+    let topology = match topology {
+        Ok(topology) => topology,
+        Err(error) => {
+            report(&TopologyVerdict::invalid(error));
+            return true;
+        }
+    };
+    for entry in topology.overrides() {
+        serial::write_fmt(format_args!(
+            "WOLFOS_IOAPIC_OVERRIDE source={} gsi={} polarity={} trigger={}\n",
+            entry.source,
+            entry.gsi,
+            entry.polarity.name(),
+            entry.trigger.name(),
+        ));
+    }
+    let mut units = [None; MAX_IO_APICS];
+    if topology.io_apic_count() != 0 {
+        if x86_64::instructions::interrupts::are_enabled() {
+            serial::write_line("WOLFOS_IOAPIC_ERROR interrupts_enabled");
+            return false;
+        }
+        if !pat_uc_mapping_supported() {
+            for (index, unit) in topology.io_apics().enumerate() {
+                report_reject(index, unit, "pat_entry_not_uncached");
+            }
+            report(&TopologyVerdict::evaluate(&topology, &units));
+            return true;
+        }
+        let (cr3_frame, _) = Cr3::read();
+        let (Some(pml4_va), Ok(hhdm_va)) = (
+            hhdm.checked_add(cr3_frame.start_address().as_u64())
+                .and_then(|address| VirtAddr::try_new(address).ok()),
+            VirtAddr::try_new(hhdm),
+        ) else {
+            serial::write_line("WOLFOS_IOAPIC_ERROR invalid_cr3_or_hhdm");
+            return false;
+        };
+        // SAFETY: CR3 is the live root, reachable through Limine's HHDM; only
+        // the BSP runs and it is the sole page-table writer at this point.
+        let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+        let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
+
+        for (index, unit) in topology.io_apics().enumerate() {
+            let Some(outcome) = probe_unit(&mut mapper, hhdm, entries, unit) else {
+                serial::write_line("WOLFOS_IOAPIC_ERROR mapping_rollback");
+                return false;
+            };
+            let (id, version, masked) = match outcome {
+                UnitOutcome::Read {
+                    id,
+                    version,
+                    masked,
+                } => (id, version, masked),
+                UnitOutcome::Rejected(reason) => {
+                    report_reject(index, unit, reason);
+                    continue;
+                }
+            };
+            match VerifiedIoApic::from_registers(unit, id, version, masked) {
+                Ok(verified) => {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_IOAPIC_UNIT_OK index={} id={} register_id={} base={:#x} gsi_base={} version={:#x} entries={} masked={} uc=1 unmapped=1 routing=0\n",
+                        index,
+                        unit.id,
+                        verified.register_id,
+                        unit.address,
+                        unit.gsi_base,
+                        verified.version,
+                        verified.entries,
+                        verified.masked,
+                    ));
+                    units[index] = Some(verified);
+                }
+                Err(error) => {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_IOAPIC_UNIT_REGS index={} id={:#x} version={:#x}\n",
+                        index, id, version,
+                    ));
+                    report_reject(index, unit, error.reason());
+                }
+            }
+        }
+    }
+    report(&TopologyVerdict::evaluate(&topology, &units));
+    true
+}
