@@ -619,6 +619,23 @@ impl AmdViDmaFault {
             permission_denied: page_present.then_some(flags & PERMISSION != 0),
         })
     }
+
+    /// Require all fields to agree within one decoded record. An absent page
+    /// does not carry architectural evidence of permission or access type.
+    pub fn proves_permission_denial(
+        self,
+        requester: PciFunction,
+        domain_id: u16,
+        address: u64,
+        access: DmaAccess,
+    ) -> bool {
+        self.requester == requester
+            && self.domain_id == domain_id
+            && self.address == address
+            && self.page_present
+            && self.permission_denied == Some(true)
+            && self.access == Some(access)
+    }
 }
 
 impl PciFunction {
@@ -1718,6 +1735,33 @@ mod tests {
                 AmdViDmaFault::from_event(2, &event),
                 Err(IommuError::InvalidEventRecord)
             );
+        }
+    }
+
+    #[test]
+    fn amd_vi_permission_evidence_requires_one_matching_present_record() {
+        let mut event = [0; 16];
+        event[..4].copy_from_slice(&0x4019_u32.to_le_bytes());
+        event[8..].copy_from_slice(&0x8_0010_u64.to_le_bytes());
+
+        event[4..8].copy_from_slice(&0x2070_0007_u32.to_le_bytes());
+        let exact = AmdViDmaFault::from_event(2, &event).unwrap();
+        assert!(exact.proves_permission_denial(DEVICE, 7, 0x8_0010, DmaAccess::DeviceWrite));
+        assert!(!exact.proves_permission_denial(DEVICE, 7, 0x8_0010, DmaAccess::DeviceRead));
+        assert!(!exact.proves_permission_denial(DEVICE, 7, 0x8_0018, DmaAccess::DeviceWrite));
+        assert!(!exact.proves_permission_denial(DEVICE, 8, 0x8_0010, DmaAccess::DeviceWrite));
+        assert!(!exact.proves_permission_denial(
+            PciFunction { segment: 3, ..DEVICE }, 7, 0x8_0010, DmaAccess::DeviceWrite,
+        ));
+        assert!(!exact.proves_permission_denial(
+            PciFunction { function: 2, ..DEVICE }, 7, 0x8_0010, DmaAccess::DeviceWrite,
+        ));
+
+        // Omit P or PE while preserving the requester, address and R/W bits.
+        for flags in [0x2060_0007_u32, 0x2030_0007] {
+            event[4..8].copy_from_slice(&flags.to_le_bytes());
+            let incomplete = AmdViDmaFault::from_event(2, &event).unwrap();
+            assert!(!incomplete.proves_permission_denial(DEVICE, 7, 0x8_0010, DmaAccess::DeviceWrite));
         }
     }
 

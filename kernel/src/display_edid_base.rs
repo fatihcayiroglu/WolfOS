@@ -10,6 +10,7 @@ const BASE_LEN: usize = 128;
 const DTD_START: usize = 54;
 const DTD_SIZE: usize = 18;
 const MODE_CAP: usize = 4;
+const DISPLAY_NAME_HEADER: [u8; 5] = [0, 0, 0, 0xfc, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdidError {
@@ -30,6 +31,14 @@ pub struct MonitorIdentity {
     pub manufacturer: Option<[u8; 3]>,
     pub product_code: u16,
     pub physical_size_cm: Option<(u8, u8)>,
+    display_name: Option<[u8; 13]>,
+}
+
+impl MonitorIdentity {
+    /// The display's optional EDID label. It does not identify a connector.
+    pub fn display_name(&self) -> Option<&str> {
+        core::str::from_utf8(self.display_name.as_ref()?).ok().map(str::trim_end)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +72,33 @@ fn monitor_identity(edid: &[u8]) -> MonitorIdentity {
         // A single zero can encode aspect ratio in EDID 1.4. Physical
         // size is known only when both dimensions are present.
         physical_size_cm: (width != 0 && height != 0).then_some((width, height)),
+        display_name: monitor_display_name(edid),
     }
+}
+
+fn monitor_display_name(edid: &[u8]) -> Option<[u8; 13]> {
+    let mut descriptors = edid[DTD_START..DTD_START + MODE_CAP * DTD_SIZE]
+        .chunks_exact(DTD_SIZE)
+        .filter_map(|descriptor| descriptor.strip_prefix(&DISPLAY_NAME_HEADER));
+    let payload = descriptors.next()?;
+    if descriptors.next().is_some() {
+        return None;
+    }
+
+    let name = match payload.iter().position(|&byte| byte == b'\n') {
+        Some(end) if payload[end + 1..].iter().all(|&byte| byte == b' ') => &payload[..end],
+        Some(_) => return None,
+        None => payload,
+    };
+    if !name.iter().all(|&byte| byte.is_ascii_graphic() || byte == b' ')
+        || !name.iter().any(u8::is_ascii_graphic)
+    {
+        return None;
+    }
+
+    let mut label = [b' '; 13];
+    label[..name.len()].copy_from_slice(name);
+    Some(label)
 }
 
 pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidError> {
@@ -193,6 +228,44 @@ mod tests {
         let monitor = parse_base(&base).unwrap().monitor;
         assert_eq!(monitor.manufacturer, None);
         assert_eq!(monitor.physical_size_cm, None);
+    }
+
+    #[test]
+    fn monitor_display_name_accepts_terminated_and_full_width_descriptors() {
+        let mut base = edid();
+        base[72..77].copy_from_slice(&DISPLAY_NAME_HEADER);
+        base[77..90].copy_from_slice(b"Wolf Monitor\n");
+        checksum(&mut base);
+        let parsed = parse_base(&base).unwrap();
+        assert_eq!(parsed.monitor.display_name(), Some("Wolf Monitor"));
+        assert_eq!(parsed.len(), 1);
+
+        base[77..90].copy_from_slice(b"WolfOS Panel1");
+        checksum(&mut base);
+        assert_eq!(parse_base(&base).unwrap().monitor.display_name(), Some("WolfOS Panel1"));
+    }
+
+    #[test]
+    fn malformed_and_duplicate_names_leave_valid_timings_available() {
+        let mut base = edid();
+        base[72..77].copy_from_slice(&DISPLAY_NAME_HEADER);
+        for payload in [b"Test\nInjected", b"Test\x1b        ", b"             "] {
+            base[77..90].copy_from_slice(payload);
+            checksum(&mut base);
+            let parsed = parse_base(&base).unwrap();
+            assert_eq!(parsed.monitor.display_name(), None);
+            assert_eq!(parsed.len(), 1);
+        }
+
+        base[77..90].copy_from_slice(b"EDID\n        ");
+        checksum(&mut base);
+        assert_eq!(parse_base(&base).unwrap().monitor.display_name(), Some("EDID"));
+
+        base.copy_within(72..90, 90);
+        checksum(&mut base);
+        let parsed = parse_base(&base).unwrap();
+        assert_eq!(parsed.monitor.display_name(), None);
+        assert_eq!(parsed.len(), 1);
     }
 
     fn edid() -> [u8;BASE_LEN] {

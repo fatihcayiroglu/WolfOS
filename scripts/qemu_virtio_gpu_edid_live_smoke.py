@@ -24,6 +24,7 @@ EDID_NINE = re.compile(EDID.pattern.replace(
 ).replace("frames_released=5", "frames_released=9"))
 TEST_OK = "WOLFOS_VIRTIO_GPU_EDID_LIVE_TEST_OK"
 MONITOR_ID = "WOLFOS_VIRTIO_GPU_MONITOR_ID scanout=0 manufacturer=RHT product=1234"
+MONITOR_NAME = "WOLFOS_VIRTIO_GPU_MONITOR_NAME scanout=0 name=QEMU Monitor"
 
 def validate_edid_marker(output: str, frame_count: int = 5) -> bool:
     if frame_count not in (5,9):
@@ -84,8 +85,9 @@ def main() -> int:
             print("FAIL: strict second GET_EDID DMA/EDID/reset proof missing")
             return 1
         monitor_lines = [line for line in output.splitlines()
-                         if line.startswith("WOLFOS_VIRTIO_GPU_MONITOR_ID ")]
-        if monitor_lines != [MONITOR_ID]:
+                         if line.startswith(("WOLFOS_VIRTIO_GPU_MONITOR_ID ",
+                                             "WOLFOS_VIRTIO_GPU_MONITOR_NAME "))]
+        if monitor_lines != [MONITOR_ID, MONITOR_NAME]:
             print("FAIL: QEMU monitor identification proof missing")
             return 1
         print("PASS: two real QEMU GPU responses, EDID timings validated, reset-before-free")

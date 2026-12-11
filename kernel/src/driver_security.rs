@@ -10,6 +10,8 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+#[path = "driver_release.rs"]
+pub(crate) mod driver_release;
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;

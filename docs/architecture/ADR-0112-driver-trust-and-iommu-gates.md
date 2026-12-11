@@ -33,6 +33,23 @@ implemented; ACPI discovery only; no native driver is authorized or bound.
   Ed25519 signature. It carries those same immutable bytes into later
   admission stages. Release-sequence authorization still requires authenticated
   persistent state, and hardware binding still requires isolation evidence.
+- Stage each new authorized release in the inactive of two record slots and
+  read it back before committing the authenticated anchor. The anchor binds
+  the stable driver ID, generation and record digest. On restart, only the
+  anchored slot may be used. The same sequence is accepted only for the same
+  signed manifest. A missing, torn or inconsistent anchor fails closed.
+- A storage provider must guarantee durable slot writes, an atomic anchor
+  comparison and advance, and serialized authorization and activation. A
+  TPM 2.0 NV counter can prevent generation rollback, but a standalone
+  counter increment plus an independent digest write leaves a power-loss gap.
+  Evaluate a protected NV index or policy-controlled extend chain that binds
+  the entire anchor and denies replacement outside provisioning and recovery.
+  TPM 2.0 Part 3 sections 31.8–31.9 also distinguish orderly counters, which
+  can jump at startup after power loss, from an extend index, which binds
+  the prior index value and the new data into one digest. Neither operation
+  alone supplies the complete driver anchor provider contract.
+  Actual TPM transport, key provisioning, secure image staging and physical
+  power-loss testing remain open. [TCG TPM 2.0 revision 1.85, Part 3](https://cdn.trustedcomputinggroup.org/production/Trusted_Platform_Module_2_0_Library_Part_3_Commands_Version_185_pub_87a5c10230.pdf)
 - Track MMIO, I/O-port, interrupt-vector and DMA-domain claims in a bounded
   exclusive ownership ledger. Bind each DMA domain claim to one exact PCI
   segment/BDF and reject cross-device reuse, a second domain for one device,
@@ -69,6 +86,11 @@ publication invalidation completion. Unmapping revokes policy access
 immediately, including cancellation while publication is pending. The slot
 and address ranges remain reserved until revocation completion is recorded.
 A quarantined device rejects pending publication and still allows revocation.
+An exact failed invalidation report permanently quarantines its software
+domain and retains the affected range. A revocation retry has a new attempt
+identifier. Completions from a failed attempt cannot release the range. The
+existing VT-d emulator probe records backend failures and leaves its target
+frame reserved on failure.
 Mapping leases and completion requests carry a unique ledger instance ID.
 Recreating a ledger for the same PCI function and numerical domain ID does
 not authorize previous requests. Hardware ID reuse still requires verified
