@@ -1,7 +1,10 @@
 //! Isolated four-CPU CPL0 quiescence proof. All CPUs borrow one cloned
 //! kernel PML4, restore the registered supervisor root, then acknowledge
 //! their own observation. Explicit active ownership pins the root throughout.
-//! No Ring3, PCID, private globals or IPI shootdown.
+//! No Ring3, PCID or private globals. After genuine CR3 departures,
+//! the legacy flavor uses AP-local CR3 reloads; the isolated hardware flavor
+//! sends genuine directed IPIs whose AP interrupt handlers reload supervisor
+//! CR3 and ack the same owner-bound TLB round before PMM reclaim.
 use crate::{
     active_address_space::ActiveAddressSpace,
     address_space_retirement::{Error, Phase},
@@ -10,6 +13,7 @@ use crate::{
     process_table::ProcessTable,
     user_context_bank::{ContextError as FrameError, UserContextBank},
     saved_context_retirement::Error as ContextError,
+    tlb_shootdown::{Error as TlbError, Round, ShootdownBarrier},
     pmm,
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
     serial,
@@ -34,6 +38,8 @@ static BSP: AtomicUsize = AtomicUsize::new(CPUS);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static RELEASE: AtomicU64 = AtomicU64::new(0);
 static ACKS: AtomicU64 = AtomicU64::new(0);
+static FLUSH_RELEASE: AtomicU64 = AtomicU64::new(0);
+static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicBool = AtomicBool::new(false);
 static ENTERED: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 static LEFT: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
@@ -70,9 +76,14 @@ type Owner = ActiveAddressSpace<'static, PmmFrames, 1, CPUS>;
 // before AP startup. Thereafter only the locked Owner can use this provider.
 static mut FRAME_SOURCE: PmmFrames = PmmFrames;
 
+struct RoundState {
+    barrier: ShootdownBarrier<CPUS>,
+    round: Round,
+}
 struct Ledger {
     held: AtomicBool,
     value: UnsafeCell<Option<Owner>>,
+    round: UnsafeCell<Option<RoundState>>,
 }
 // SAFETY: initialization and every access hold held exclusively. No borrowed
 // ledger reference escapes with(); the guard unlocks on every ordinary exit.
@@ -80,6 +91,7 @@ unsafe impl Sync for Ledger {}
 static LEDGER: Ledger = Ledger {
     held: AtomicBool::new(false),
     value: UnsafeCell::new(None),
+    round: UnsafeCell::new(None),
 };
 struct Unlock<'a>(&'a AtomicBool);
 impl Drop for Unlock<'_> {
@@ -89,6 +101,12 @@ impl Drop for Unlock<'_> {
 }
 impl Ledger {
     fn with<R>(&self, operation: impl FnOnce(&mut Option<Owner>) -> R) -> Option<R> {
+        self.with_both(|owner, _round| operation(owner))
+    }
+    fn with_both<R>(
+        &self,
+        operation: impl FnOnce(&mut Option<Owner>, &mut Option<RoundState>) -> R,
+    ) -> Option<R> {
         for _ in 0..SPINS {
             if self
                 .held
@@ -96,8 +114,11 @@ impl Ledger {
                 .is_ok()
             {
                 let _unlock = Unlock(&self.held);
-                // SAFETY: exclusive guard held for this entire closure.
-                return Some(operation(unsafe { &mut *self.value.get() }));
+                // SAFETY: the ONE shared lock guards both ledgers; neither
+                // mutable reference escapes the closure.
+                return Some(unsafe {
+                    operation(&mut *self.value.get(), &mut *self.round.get())
+                });
             }
             core::hint::spin_loop();
         }
@@ -109,6 +130,47 @@ fn with_gate<R>(operation: impl FnOnce(&mut Owner) -> R) -> Option<R> {
 }
 fn actual_root() -> u64 {
     Cr3::read().0.start_address().as_u64()
+}
+
+/// Called by the authenticated local CPU only after its actual supervisor
+/// CR3 reload. PCID is disabled and no private global mappings are allowed.
+fn acknowledge_local_flush(cpu: usize, supervisor: u64) -> bool {
+    if cpu >= CPUS || !supported() || actual_root() != supervisor { return false; }
+    LEDGER.with_both(|owner, slot| {
+        if !matches!(owner.as_ref().map(|o| o.snapshot().phase), Some(Phase::Retiring)) {
+            return false;
+        }
+        let Some(state) = slot.as_mut() else { return false; };
+        // SAFETY: this CPU actually reloaded the authenticated supervisor
+        // CR3 after publication, and the same lock guards the exact round.
+        unsafe { state.barrier.acknowledge_after_local_flush(state.round, cpu) }.is_ok()
+    }) == Some(true)
+}
+/// Runs inside the authenticated recipient's fixed-IPI IRQ with IF=0.
+/// Do not allocate, touch serial, or release frames in this interrupt context.
+#[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+pub(crate) fn on_retirement_ipi(cpu: usize) {
+    let bsp = BSP.load(Ordering::Relaxed);
+    let supervisor = SUPERVISOR.load(Ordering::Relaxed);
+    if cpu >= CPUS || cpu == bsp || !PREPARED.load(Ordering::Acquire)
+        || ACKS.load(Ordering::Acquire) & (1u64 << cpu) == 0
+        || !supported() || actual_root() != supervisor
+    {
+        BAD.store(true, Ordering::Release);
+        return;
+    }
+    let (original, flags) = Cr3::read();
+    // SAFETY: the recipient actually departed its private root before
+    // entering the APIC IPI wait. Supervisor PML4 is pinned, PCID is off,
+    // and this handler runs on the AP's permanently resident kernel stack.
+    unsafe { Cr3::write(original, flags); }
+    if !acknowledge_local_flush(cpu, supervisor) {
+        BAD.store(true, Ordering::Release);
+        return;
+    }
+    // Acknowledgement occurs ONLY after this CPU physically executes CR3
+    // reload and records it in the exact owner-controlled barrier round.
+    FLUSH_ACKS.fetch_or(1u64 << cpu, Ordering::Release);
 }
 fn supported() -> bool {
     !x86_64::instructions::interrupts::are_enabled() && !Cr4::read().contains(Cr4Flags::PCID)
@@ -306,7 +368,26 @@ pub fn secondary(index: usize) -> bool {
     // Release publishes the actual post-switch observation. This AP performs
     // no later private CR3 load and returns directly to its permanent halt.
     ACKS.fetch_or(1 << index, Ordering::Release);
-    true
+    // The real private CR3 has already departed. The IPI hardware flavor
+    // now enters AP-local interrupt wait through smp.rs; the later IRQ must
+    // authenticate this AP and do the CR3 reload before owner-bound ack.
+    #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+    { true }
+    #[cfg(not(feature = "smp-retirement-ipi-hardware-smoke"))]
+    {
+        if !wait_for(&FLUSH_RELEASE, 1u64 << index) {
+            BAD.store(true, Ordering::Release);
+            return false;
+        }
+        // SAFETY: authenticated AP stack is permanently mapped; PCID off.
+        unsafe { Cr3::write(original, flags); }
+        if !acknowledge_local_flush(index, supervisor) {
+            BAD.store(true, Ordering::Release);
+            return false;
+        }
+        FLUSH_ACKS.fetch_or(1u64 << index, Ordering::Release);
+        true
+    }
 }
 
 fn bsp_roundtrip(index: usize, root: u64, supervisor: u64) -> bool {
@@ -432,12 +513,94 @@ pub fn verify_bsp() -> bool {
     if with_gate(|gate| unsafe { binding.cancel(&mut queue, gate) }) != Some(Ok(()))
         || queue.wake_for_event(wait, 0xa11) != Err(QueueError::WrongState)
         || with_gate(|gate| gate.context_snapshot().pending) != Some(0)
-        || with_gate(|gate| gate.finish_retirement()) != Some(Ok(()))
-        || with_gate(|gate| gate.snapshot().phase) != Some(Phase::Retired)
         || pmm::statistics().allocated_frames != resident
     {
         return false;
     }
+    // The actual owner recorded all four CPUs BEFORE their real private
+    // CR3 loads. Only the owner can arm its own retired-generation round.
+    let armed = LEDGER.with_both(|owner, slot| {
+        if slot.is_some() { return false; }
+        let Ok(mut barrier) = ShootdownBarrier::<CPUS>::new(3) else { return false; };
+        let Some(owner) = owner.as_mut() else { return false; };
+        let Ok(round) = owner.begin_retirement_shootdown(&mut barrier, ALL)
+        else { return false; };
+        *slot = Some(RoundState { barrier, round });
+        true
+    });
+    if armed != Some(true) { return false; }
+
+    // Release two AP IPIs while withholding the last, or retain the
+    // baseline AP polling path when the hardware feature is absent.
+    // Owner round was already published; AP handlers verify that same round.
+    #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+    {
+        for _ in 0..SPINS {
+            if crate::ap_ipi_smoke::retirement_aps_ready(aps) { break; }
+            core::hint::spin_loop();
+        }
+        if !crate::ap_ipi_smoke::retirement_aps_ready(aps) { return false; }
+        for cpu in 0..CPUS {
+            if aps & !last_bit & (1u64 << cpu) != 0
+                && !crate::ap_ipi_smoke::send_retirement_ipi(cpu)
+            { return false; }
+        }
+    }
+    #[cfg(not(feature = "smp-retirement-ipi-hardware-smoke"))]
+    FLUSH_RELEASE.store(ALL ^ last_bit, Ordering::Release);
+    let (original, flags) = Cr3::read();
+    if original.start_address().as_u64() != supervisor { return false; }
+    // SAFETY: original supervisor CR3 is resident and PCID disabled.
+    unsafe { Cr3::write(original, flags); }
+    if !acknowledge_local_flush(bsp, supervisor) { return false; }
+    FLUSH_ACKS.fetch_or(1u64 << bsp, Ordering::Release);
+
+    if !wait_for(&FLUSH_ACKS, ALL ^ last_bit)
+        || BAD.load(Ordering::Acquire)
+        || pmm::statistics().allocated_frames != resident
+    {
+        return false;
+    }
+    let blocked = LEDGER.with_both(|owner, slot| {
+        let Some(state) = slot.as_mut() else { return false; };
+        let before = state.barrier.snapshot();
+        owner.as_mut().is_some_and(|o|
+                o.snapshot().phase == Phase::Retiring
+                    && o.finish_retirement() == Err(Error::OutstandingShootdown))
+            && before.pending == last_bit && !state.barrier.completed(state.round)
+            && state.barrier.begin_covering(ALL, ALL) == Err(TlbError::Busy)
+            && state.barrier.snapshot() == before
+    });
+    if blocked != Some(true) { return false; }
+
+    #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+    if !crate::ap_ipi_smoke::send_retirement_ipi(last) { return false; }
+    #[cfg(not(feature = "smp-retirement-ipi-hardware-smoke"))]
+    FLUSH_RELEASE.fetch_or(last_bit, Ordering::Release);
+    if !wait_for(&FLUSH_ACKS, ALL)
+        || BAD.load(Ordering::Acquire)
+        || pmm::statistics().allocated_frames != resident
+        || LEDGER.with_both(|owner, slot| {
+            let Some(state) = slot.as_ref() else { return false; };
+            state.barrier.completed(state.round)
+                && state.barrier.snapshot().pending == 0
+                && owner.as_ref().is_some_and(|o|
+                    o.snapshot().phase == Phase::Retiring
+                        && o.context_snapshot().pending == 0)
+        }) != Some(true)
+        || LEDGER.with_both(|owner, slot| {
+            let Some(state) = slot.as_ref() else { return Err(Error::OutstandingShootdown); };
+            let Some(owner) = owner.as_mut() else { return Err(Error::WrongPhase); };
+            owner.finish_retirement_after_shootdown(&state.barrier, state.round)
+        }) != Some(Ok(()))
+        || with_gate(|gate| gate.snapshot().phase) != Some(Phase::Retired)
+    {
+        return false;
+    }
+    // The hardware flavor also proves each AP fully returned from its
+    // IPI, executed local EOI, disabled IF and parked before frame free.
+    #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+    if !crate::ap_ipi_smoke::stop_retirement_aps(aps) { return false; }
     // Independently established on all four CPUs: original root restored,
     // PCID off, no private/global mappings or pending future loads. Only the
     // PML4 is owned; none of its borrowed child tables are released.
@@ -469,11 +632,18 @@ pub fn verify_bsp() -> bool {
     {
         return false;
     }
+    #[cfg(not(feature = "smp-retirement-ipi-hardware-smoke"))]
+    {
+        serial::write_line(
+            "WOLFOS_ACTIVE_SPACE_OWNERSHIP_OK staged_transfer=1 active_drop_retained=1 cpus=4 last_ap_pinned=1 drop_probe_freed=1 retired_owner_freed=1 pmm_no_leak=1 saved_context_pinned=1 runqueue_cancel=1 late_wake_rejected=1 ring3=0 ipi_shootdown=0 local_cr3_flush_acks=4 withheld_last_flush=1",
+        );
+        serial::write_line(
+            "WOLFOS_SMP_RETIRE_OK cpus=4 real_cr3_loads=4 per_cpu_restored=4 bsp_alone_rejected=1 last_ap_rejected=1 frames_freed=1 pmm_no_leak=1 saved_context_pinned=1 runqueue_cancel=1 late_wake_rejected=1 ring3=0 ipi_shootdown=0 local_cr3_flush_acks=4 withheld_last_flush=1",
+        );
+    }
+    #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
     serial::write_line(
-        "WOLFOS_ACTIVE_SPACE_OWNERSHIP_OK staged_transfer=1 active_drop_retained=1 cpus=4 last_ap_pinned=1 drop_probe_freed=1 retired_owner_freed=1 pmm_no_leak=1 saved_context_pinned=1 runqueue_cancel=1 late_wake_rejected=1 ring3=0 ipi_shootdown=0",
-    );
-    serial::write_line(
-        "WOLFOS_SMP_RETIRE_OK cpus=4 real_cr3_loads=4 per_cpu_restored=4 bsp_alone_rejected=1 last_ap_rejected=1 frames_freed=1 pmm_no_leak=1 saved_context_pinned=1 runqueue_cancel=1 late_wake_rejected=1 ring3=0 ipi_shootdown=0",
+        "WOLFOS_SMP_RETIRE_IPI_OK cpus=4 ring3=0 owner_bound=1 ipis=3 eois=3 local_cr3_flush_acks=4 withheld_last_flush=1 premature_reclaim=0 frames_freed=1 pmm_no_leak=1 offline=3",
     );
     true
 }

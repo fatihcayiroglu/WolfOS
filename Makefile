@@ -97,6 +97,8 @@ else ifeq ($(FLAVOR),address-space-retirement)
 FEATURES := --features address-space-retirement-smoke
 else ifeq ($(FLAVOR),smp-address-space-retirement)
 FEATURES := --features smp-address-space-retirement-smoke
+else ifeq ($(FLAVOR),smp-retirement-ipi-hardware)
+FEATURES := --features smp-retirement-ipi-hardware-smoke
 else ifeq ($(FLAVOR),paging-fault)
 FEATURES := --features paging-fault-smoke
 else ifeq ($(FLAVOR),timer)
@@ -109,6 +111,18 @@ else ifeq ($(FLAVOR),apic-preempt)
 FEATURES := --features apic-preempt-smoke
 else ifeq ($(FLAVOR),ap-ipi)
 FEATURES := --features ap-ipi-smoke
+else ifeq ($(FLAVOR),ap-ring3-hardware)
+FEATURES := --features ap-ring3-hardware-smoke
+else ifeq ($(FLAVOR),ap-ring3-private-cr3)
+FEATURES := --features ap-ring3-private-cr3-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf)
+FEATURES := --features ap-ring3-elf-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-reclaim)
+FEATURES := --features ap-ring3-elf-reclaim-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-multi-owner)
+FEATURES := --features ap-ring3-elf-multi-owner-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-missing-borrower)
+FEATURES := --features ap-ring3-elf-missing-borrower-smoke
 else ifeq ($(FLAVOR),tlb-shootdown-hardware)
 FEATURES := --features tlb-shootdown-hardware-smoke
 else ifeq ($(FLAVOR),ap-local-timer)
@@ -145,6 +159,10 @@ else ifeq ($(FLAVOR),user-surface-ud)
 FEATURES := --features user-surface-ud-retire-smoke
 else ifeq ($(FLAVOR),user-surface-pf)
 FEATURES := --features user-surface-pf-retire-smoke
+else ifeq ($(FLAVOR),user-elf-smp-ipi-retire)
+FEATURES := --features user-elf-smp-ipi-retire-smoke
+else ifeq ($(FLAVOR),user-elf-smp-ipi-missing-ack)
+FEATURES := --features user-elf-smp-ipi-missing-ack-smoke
 else ifeq ($(FLAVOR),user-elf-one-load-run)
 FEATURES := --features user-elf-one-load-run-smoke
 else ifeq ($(FLAVOR),user-elf-two-pt-run)
@@ -573,6 +591,11 @@ smp-address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=smp-address-space-retirement
 	python3 scripts/address_space_retirement_smoke.py $(OUT)/wolfos-smp-address-space-retirement.iso --smp
 
+.PHONY: smp-retirement-ipi-hardware-smoke
+smp-retirement-ipi-hardware-smoke:
+	$(MAKE) iso FLAVOR=smp-retirement-ipi-hardware
+	python3 scripts/smp_retirement_ipi_hardware_smoke.py $(OUT)/wolfos-smp-retirement-ipi-hardware.iso
+
 exception-smoke:
 	$(MAKE) iso FLAVOR=exception
 	python3 scripts/exception_smoke.py $(OUT)/wolfos-exception.iso
@@ -604,6 +627,36 @@ apic-preempt-smoke:
 ap-ipi-smoke:
 	$(MAKE) iso FLAVOR=ap-ipi
 	python3 scripts/ap_ipi_smoke.py $(OUT)/wolfos-ap-ipi.iso
+
+.PHONY: ap-ring3-hardware-smoke
+ap-ring3-hardware-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-hardware
+	python3 scripts/ap_ring3_hardware_smoke.py $(OUT)/wolfos-ap-ring3-hardware.iso
+
+.PHONY: ap-ring3-private-cr3-smoke
+ap-ring3-private-cr3-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-private-cr3
+	python3 scripts/ap_ring3_private_cr3_smoke.py $(OUT)/wolfos-ap-ring3-private-cr3.iso
+
+.PHONY: ap-ring3-elf-smoke
+ap-ring3-elf-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf
+	python3 scripts/ap_ring3_elf_smoke.py $(OUT)/wolfos-ap-ring3-elf.iso
+
+.PHONY: ap-ring3-elf-reclaim-smoke
+ap-ring3-elf-reclaim-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-reclaim
+	python3 scripts/ap_ring3_elf_reclaim_smoke.py $(OUT)/wolfos-ap-ring3-elf-reclaim.iso
+
+.PHONY: ap-ring3-elf-multi-owner-smoke
+ap-ring3-elf-multi-owner-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-multi-owner
+	python3 scripts/ap_ring3_elf_multi_owner_smoke.py $(OUT)/wolfos-ap-ring3-elf-multi-owner.iso
+
+.PHONY: ap-ring3-elf-missing-borrower-smoke
+ap-ring3-elf-missing-borrower-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-missing-borrower
+	python3 scripts/ap_ring3_elf_missing_borrower_smoke.py $(OUT)/wolfos-ap-ring3-elf-missing-borrower.iso
 
 tlb-shootdown-hardware-smoke:
 	$(MAKE) iso FLAVOR=tlb-shootdown-hardware
@@ -678,6 +731,15 @@ user-surface-ud-retire-smoke:
 user-surface-pf-retire-smoke:
 	$(MAKE) iso FLAVOR=user-surface-pf
 	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-surface-pf.iso --surface-pf
+.PHONY: user-elf-smp-ipi-retire-smoke
+user-elf-smp-ipi-retire-smoke:
+	$(MAKE) iso FLAVOR=user-elf-smp-ipi-retire
+	python3 scripts/user_elf_smp_ipi_retire_smoke.py $(OUT)/wolfos-user-elf-smp-ipi-retire.iso
+
+.PHONY: user-elf-smp-ipi-missing-ack-smoke
+user-elf-smp-ipi-missing-ack-smoke:
+	$(MAKE) iso FLAVOR=user-elf-smp-ipi-missing-ack
+	python3 scripts/user_elf_smp_ipi_missing_ack_smoke.py $(OUT)/wolfos-user-elf-smp-ipi-missing-ack.iso
 
 user-elf-two-pt-run-smoke:
 	$(MAKE) iso FLAVOR=user-elf-two-pt-run
@@ -905,6 +967,15 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_smp_retirement_ipi_hardware_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_retire_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_missing_ack_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_hardware_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_private_cr3_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_reclaim_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_multi_owner_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_missing_borrower_smoke.py' -v
 	mkdir -p $(OUT)
 	rustc --edition=2024 --test kernel/src/ap_preempt_progress_budget.rs -o $(OUT)/ap_preempt_progress_budget_tests
 	$(OUT)/ap_preempt_progress_budget_tests

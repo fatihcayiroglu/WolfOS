@@ -28,7 +28,7 @@ def serial_evidence():
     lines = [
         "WOLFOS_BOOT_OK", rows[0], rows[1], ENTER,
         *PROOFS[:4], *(PREFIX + stage for stage in STAGES),
-        DISPLAY_OK, WRITER_PROOF, rows[2], rows[3], *PROOFS[4:],
+        DISPLAY_OK, WRITER_PROOF, rows[2], rows[3], rows[4], *PROOFS[4:],
     ]
     return "\n".join(lines) + "\n"
 
