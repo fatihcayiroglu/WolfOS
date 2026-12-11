@@ -94,7 +94,7 @@ mod address_space_retirement_smoke;
 #[cfg(feature = "smp-address-space-retirement-smoke")]
 mod smp_address_space_retirement_smoke;
 mod interrupts;
-#[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-ring-prep-smoke", feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke")), feature = "user-process-smoke")))))]
+#[cfg(any(feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-ring-prep-smoke", feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke")), feature = "user-process-smoke")))))]
 mod user_ring_entry;
 #[cfg(feature = "user-ring3-smoke")]
 mod user_ring3_smoke;
@@ -233,7 +233,7 @@ mod gpu_sw_queue_contract;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
-#[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+#[cfg(any(feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod elf64_preflight;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-run-smoke",
           feature = "user-process-smoke", feature = "user-copy-smoke",
@@ -250,7 +250,7 @@ mod user_elf_page_tables;
 mod elf_launch_transaction;
 #[cfg(feature = "elf64-preflight-smoke")]
 mod elf64_preflight_smoke;
-#[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+#[cfg(any(feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod elf64_page_image;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 mod user_vm_layout;
@@ -274,7 +274,7 @@ mod user_vm_two_pt;
 mod pmm_frame_batch;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 mod user_image_admission;
-#[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-vm-shadow-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))))]
+#[cfg(any(feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-vm-shadow-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))))]
 mod kernel_half_shadow;
 #[cfg(feature = "user-vm-shadow-smoke")]
 mod user_vm_multi_smoke;
@@ -283,16 +283,20 @@ mod acpi_layout;
 mod acpi_tables;
 mod acpi_walk;
 mod smp;
-#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke",
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+mod ap_ring3_hardware_smoke;
+#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
 mod ipi_layout;
-#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke",
+#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
 mod ap_ipi_smoke;
 #[cfg(feature = "tlb-shootdown-hardware-smoke")]
 mod tlb_shootdown_hardware_smoke;
+#[cfg(feature = "user-elf-smp-ipi-retire-smoke")]
+mod user_elf_smp_ipi_retire_smoke;
 #[cfg(any(feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke",
            feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
 mod task_handoff;
@@ -347,7 +351,7 @@ mod lapic_mmio;
 mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
-           feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
+           feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
@@ -1101,17 +1105,27 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_SMP_ERROR no Limine MP response");
         halt_forever();
     };
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    if !ap_ring3_hardware_smoke::prepare_bsp(hhdm.offset, mp.bsp_lapic_id, mp.cpus()) {
+        serial::write_line("WOLFOS_AP_RING3_ERROR prepare_failed");
+        halt_forever();
+    }
     if !lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_LAPIC_MMIO_TEST_FAILED");
         halt_forever();
     }
     // Feature-isolated BSP mapping exists BEFORE AP startup: APs inherit
     // a writable UC local-APIC alias for private IRQ acknowledgement.
-    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke",
+    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
     if !ap_ipi_smoke::prepare_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
         serial::write_line("WOLFOS_AP_IPI_ERROR cannot_prepare_xapic");
+        halt_forever();
+    }
+    #[cfg(feature = "user-elf-smp-ipi-retire-smoke")]
+    if !user_elf_smp_ipi_retire_smoke::prepare_bsp(mp.bsp_lapic_id, mp.cpus()) {
+        serial::write_line("WOLFOS_ELF_SMP_IPI_ERROR cannot_prepare_ap_owner");
         halt_forever();
     }
     #[cfg(feature = "smp-address-space-retirement-smoke")]
@@ -1205,6 +1219,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(not(feature = "smoke-exit"))]
     serial::write_line("WOLFOS_BOOT_SELFTESTS_SKIPPED mode=non_smoke");
     serial::write_line("WOLFOS_BOOT_OK");
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    if !ap_ring3_hardware_smoke::verify_bsp() {
+        serial::write_line("WOLFOS_AP_RING3_TEST_FAILED");
+        halt_forever();
+    }
 
     // Experimental interactive BSP-only COM1 diagnostics, separate from all
     // hardware smoke flavors and deliberately without disk or user processes.

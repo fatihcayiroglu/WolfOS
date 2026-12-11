@@ -117,6 +117,9 @@ ps2-graphics-overflow-smoke = ["ps2-graphics-irq-smoke"]
 framebuffer-console-smoke = ["smoke-exit"]
 address-space-retirement-smoke = ["smoke-exit"]
 smp-address-space-retirement-smoke = ["smoke-exit"]
+# Genuine four-vCPU CPL0 owner-bound retirement: recipient-local CR3 flush on directed xAPIC IPI.
+# Not a multicore Ring3 process; uses the existing bounded SMP owner and held-root test.
+smp-retirement-ipi-hardware-smoke = ["smp-address-space-retirement-smoke"]
 exception-smoke = ["smoke-exit"]
 paging-fault-smoke = ["smoke-exit"]
 timer-smoke = ["smoke-exit"]
@@ -136,6 +139,23 @@ elf64-preflight-smoke = ["smoke-exit"]
 user-vm-shadow-smoke = ["smoke-exit"]
 user-ring-prep-smoke = ["smoke-exit"]
 user-ring3-smoke = ["smoke-exit"]
+# One genuine non-BSP AP CPL3/INT80/IRETQ roundtrip on its own GDT/TSS.RSP0.
+# Trusted static guest and shared BOOT CR3 only; not a multi-CPU user scheduler.
+ap-ring3-hardware-smoke = ["smoke-exit"]
+# One real AP runs fixed CPL3 payload under its own audited PML4/CR3.
+# BSP retains untouched boot lower half; private 7-frame lease stays pinned.
+ap-ring3-private-cr3-smoke = ["ap-ring3-hardware-smoke"]
+# Independently assembled and linked AP ELF64, derived RX/RW PT_LOAD
+# leaves under private AP CR3; no production AP scheduler or PMM reclaim.
+ap-ring3-elf-smoke = ["ap-ring3-private-cr3-smoke"]
+# Terminal one-owner AP ELF root retirement: actual AP CR3 departure,
+# BSP lease revocation, physical scrub, seven-frame PMM release and audit.
+ap-ring3-elf-reclaim-smoke = ["ap-ring3-elf-smoke"]
+# Same trusted AP Ring3 ELF plus two genuine CPL0 AP users of its PML4;
+# no frame free until all three CPUs physically restore supervisor CR3.
+ap-ring3-elf-multi-owner-smoke = ["ap-ring3-elf-reclaim-smoke"]
+# Deliberate held-CR3 negative: refuse PMM reclamation if one real AP never departs.
+ap-ring3-elf-missing-borrower-smoke = ["ap-ring3-elf-multi-owner-smoke"]
 user-ring3-isolation-smoke = ["smoke-exit"]
 user-syscall-smoke = ["smoke-exit"]
 user-elf-run-smoke = ["smoke-exit"]
@@ -146,6 +166,12 @@ user-surface-exit-smoke = ["user-elf-run-smoke"]
 # retirement; only GPU completion steps are isolated synthetic metadata.
 user-surface-ud-retire-smoke = ["user-invalid-opcode-retire-smoke"]
 user-surface-pf-retire-smoke = ["user-page-fault-retire-smoke"]
+# BSP executes a genuine ELF64 CPL3 process while 3 APs briefly borrow its
+# audited PML4 in CPL0; terminal exit requires owner-bound remote IPI flushing.
+user-elf-smp-ipi-retire-smoke = ["user-elf-run-smoke"]
+# Intentionally never deliver the final AP IPI: prove a LIVE ELF frame lease
+# cannot be reclaimed while its hardware TLB acknowledgment is missing.
+user-elf-smp-ipi-missing-ack-smoke = ["user-elf-smp-ipi-retire-smoke"]
 # Genuine single RX PT_LOAD + isolated RW/NX stack in hardware CPL3, six PMM frames.
 user-elf-one-load-run-smoke = ["user-elf-run-smoke"]
 # Genuine relocated two-PT ELF64 in hardware CPL3, eight PMM frames; isolated QEMU gate.

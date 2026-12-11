@@ -199,6 +199,10 @@ pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
     if let Some(i) = slot {
         #[cfg(feature = "tlb-shootdown-hardware-smoke")]
         crate::tlb_shootdown_hardware_smoke::on_ipi(i);
+        #[cfg(feature = "smp-retirement-ipi-hardware-smoke")]
+        crate::smp_address_space_retirement_smoke::on_retirement_ipi(i);
+        #[cfg(feature = "user-elf-smp-ipi-retire-smoke")]
+        crate::user_elf_smp_ipi_retire_smoke::on_ipi(i);
         #[cfg(feature = "ap-remote-work-smoke")]
         crate::ap_remote_work_smoke::on_ipi(i);
         #[cfg(feature = "ap-handoff-smoke")]
@@ -505,6 +509,61 @@ pub fn verify_bsp(bsp_id: u32, cpus: &[&MpInfo]) -> bool {
         ));
         false
     }
+}
+
+/// The CPL0 owner-bound smoke uses exactly one genuine directed IPI per AP.
+/// Ready is published only after this AP installs its local SVR and enables IF.
+#[cfg(any(feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke"))]
+pub(crate) fn retirement_aps_ready(mask: u64) -> bool {
+    (0..COUNT.load(Ordering::Acquire)).all(|i| {
+        mask & (1u64 << i) == 0 || (READY[i].load(Ordering::Acquire)
+            && !OFFLINE[i].load(Ordering::Acquire))
+    })
+}
+#[cfg(any(feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke"))]
+pub(crate) fn send_retirement_ipi(index: usize) -> bool {
+    if index >= COUNT.load(Ordering::Acquire)
+        || !READY[index].load(Ordering::Acquire)
+        || OFFLINE[index].load(Ordering::Acquire)
+        || local_id() != BSP_ID.load(Ordering::Acquire)
+    { return false; }
+    send(BSP_ID.load(Ordering::Relaxed), IDS[index].load(Ordering::Relaxed))
+}
+/// Shut down the AP IPI gates before root reclamation and check all IRQs
+/// reached exactly one real remote EOI. The owner already disallows re-entry.
+#[cfg(any(feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke"))]
+pub(crate) fn stop_retirement_aps(mask: u64) -> bool {
+    STOP.store(true, Ordering::Release);
+    wait(|| (0..COUNT.load(Ordering::Acquire)).all(|i| {
+        mask & (1u64 << i) == 0 || OFFLINE[i].load(Ordering::Acquire)
+    }), WAIT_SPINS)
+        && (0..COUNT.load(Ordering::Acquire)).all(|i| {
+            let expected = if mask & (1u64 << i) != 0 { 1 } else { 0 };
+            SEEN[i].load(Ordering::Acquire) == expected
+                && EOIS[i].load(Ordering::Acquire) == expected
+        })
+        && BAD.load(Ordering::Acquire) == 0
+        && SPURIOUS_COUNT.load(Ordering::Acquire) == 0
+}
+/// QEMU negative owner test: verify the two delivered AP IPIs reached their
+/// real recipient-local EOI, while the deliberately withheld third AP
+/// remains online/IRQ-ready and has received exactly zero fixed IPIs.
+#[cfg(feature = "user-elf-smp-ipi-missing-ack-smoke")]
+pub(crate) fn verify_partial_retirement_aps(sent_mask: u64, held: usize) -> bool {
+    let count = COUNT.load(Ordering::Acquire);
+    if count != 4 || held >= count || sent_mask & (1u64 << held) != 0
+        || sent_mask.count_ones() != 2 || STOP.load(Ordering::Acquire)
+        || local_id() != BSP_ID.load(Ordering::Acquire)
+    { return false; }
+    wait(|| (0..count).all(|i| {
+        let expected = if sent_mask & (1u64 << i) != 0 { 1 } else { 0 };
+        SEEN[i].load(Ordering::Acquire) == expected
+            && EOIS[i].load(Ordering::Acquire) == expected
+    }), WAIT_SPINS)
+        && READY[held].load(Ordering::Acquire)
+        && !OFFLINE[held].load(Ordering::Acquire)
+        && BAD.load(Ordering::Acquire) == 0
+        && SPURIOUS_COUNT.load(Ordering::Acquire) == 0
 }
 
 /// Three genuine four-CPU IPI epochs. The last AP is deliberately withheld
