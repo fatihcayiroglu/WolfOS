@@ -29,9 +29,11 @@
 //!   all on that entry's home AP, which identifies itself by reading its
 //!   own xAPIC ID in the handler;
 //! - concurrency: all four entries are unmasked and all four causes raised
-//!   by one register write, `ROUNDS` times. Each handler waits, bounded,
-//!   until as many CPUs are inside a handler at once as there are distinct
-//!   home APs, and every round must reach that number;
+//!   by one register write, `ROUNDS` times. Each CPU's first handler of a
+//!   round waits, bounded, until as many CPUs are inside a handler at once
+//!   as there are distinct home APs, and every round must reach that
+//!   number. Later handlers on a CPU that hosts two entries do not wait:
+//!   the other CPUs may already have left theirs;
 //! - migration: entry 0, masked, has its cause raised. Nothing may arrive
 //!   and the entry's Pending Bit Array bit must be set. Its message is then
 //!   rewritten to another AP while still masked and the entry unmasked:
@@ -121,6 +123,12 @@ static INSIDE: AtomicUsize = AtomicUsize::new(0);
 static ROUND_MAX: AtomicUsize = AtomicUsize::new(0);
 static HOLD: AtomicBool = AtomicBool::new(false);
 static HOLD_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// Concurrency round in progress, from 1; 0 outside the concurrency phase.
+static HOLD_ROUND: AtomicU64 = AtomicU64::new(0);
+/// Last round in which each CPU's handler held. A CPU holds only in its
+/// first handler of a round: when entries share an AP, its later handlers
+/// in that round must not wait for CPUs that have already left theirs.
+static HELD_ROUND: [AtomicU64; MAX_BOOT_CPUS] = [const { AtomicU64::new(0) }; MAX_BOOT_CPUS];
 static STOP: AtomicBool = AtomicBool::new(false);
 static READY: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 static DONE: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
@@ -152,12 +160,15 @@ fn local_tpr_blocks(vector: u8) -> bool {
 /// Shared body of the four entry handlers, on an AP through its private
 /// IDT with IF=0 (interrupt gate).
 fn on_message(entry: usize) {
+    let mut first_in_round = false;
     match ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) {
         Some(index) if index < MAX_BOOT_CPUS => {
             if EXPECT[entry].load(Ordering::Acquire) != index {
                 WRONG_CPU.fetch_add(1, Ordering::Relaxed);
             }
             HITS[entry][index].fetch_add(1, Ordering::Release);
+            let round = HOLD_ROUND.load(Ordering::Acquire);
+            first_in_round = round != 0 && HELD_ROUND[index].swap(round, Ordering::AcqRel) != round;
         }
         _ => {
             UNKNOWN_CPU.fetch_add(1, Ordering::Relaxed);
@@ -167,7 +178,7 @@ fn on_message(entry: usize) {
     // is inside at most one handler: INSIDE counts CPUs.
     let inside = INSIDE.fetch_add(1, Ordering::AcqRel) + 1;
     ROUND_MAX.fetch_max(inside, Ordering::AcqRel);
-    if HOLD.load(Ordering::Acquire) {
+    if first_in_round && HOLD.load(Ordering::Acquire) {
         let target = HOLD_TARGET.load(Ordering::Acquire);
         for _ in 0..HOLD_SPINS {
             if INSIDE.load(Ordering::Acquire) >= target || !HOLD.load(Ordering::Acquire) {
@@ -954,6 +965,7 @@ fn phases(device: &Device, aps: &[Ap]) -> Option<Evidence> {
     let mut concurrent_min = usize::MAX;
     for round in 0..ROUNDS {
         ROUND_MAX.store(0, Ordering::Release);
+        HOLD_ROUND.store(round as u64 + 1, Ordering::Release);
         HOLD.store(true, Ordering::Release);
         let Some(counts) = raise_and_count(device, ALL_CAUSES, &watch) else {
             fail("concurrent_message_missing");
@@ -970,6 +982,7 @@ fn phases(device: &Device, aps: &[Ap]) -> Option<Evidence> {
             recorded += 1;
         }
     }
+    HOLD_ROUND.store(0, Ordering::Release);
     for entry in 0..QUEUES {
         if !device.mask(entry, true) {
             fail("mask_readback_mismatch");
