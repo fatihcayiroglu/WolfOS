@@ -1098,6 +1098,8 @@ test:
 	$(OUT)/hid_report_tests
 	rustc --edition=2024 --test kernel/src/usb_keyboard.rs -o $(OUT)/usb_keyboard_tests
 	$(OUT)/usb_keyboard_tests
+	rustc --edition=2024 --test kernel/src/input_event.rs -o $(OUT)/input_event_tests
+	$(OUT)/input_event_tests
 	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
 	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests

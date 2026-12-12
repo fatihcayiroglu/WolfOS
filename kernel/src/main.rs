@@ -296,6 +296,8 @@ mod hid_report;
 #[cfg(feature = "xhci-smoke")]
 mod usb_keyboard;
 #[cfg(feature = "xhci-smoke")]
+mod input_event;
+#[cfg(feature = "xhci-smoke")]
 mod xhci_device;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
