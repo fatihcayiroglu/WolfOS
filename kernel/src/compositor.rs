@@ -270,6 +270,16 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    /// A window's top-left corner and size.
+    pub fn bounds(&self, id: u32) -> Result<(i32, i32, u32, u32), Error> {
+        let window = self.window(self.find(id)?);
+        Ok((window.x, window.y, window.width, window.height))
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Bring a window to the top.
     pub fn raise(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;

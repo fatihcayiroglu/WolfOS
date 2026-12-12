@@ -211,6 +211,9 @@ mod gfx_raster;
 mod gfx_raster_smoke;
 // WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
 mod compositor;
+// WolfDesktop input routing over the compositor; host-tested, no caller yet.
+#[allow(dead_code)]
+mod desktop_input;
 #[cfg(feature = "qemu-stdvga-compositor-smoke")]
 mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
