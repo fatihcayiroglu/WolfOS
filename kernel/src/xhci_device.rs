@@ -63,6 +63,7 @@ pub const DESCRIPTOR_CONFIGURATION: u8 = 2;
 pub const DESCRIPTOR_INTERFACE: u8 = 4;
 pub const DESCRIPTOR_ENDPOINT: u8 = 5;
 pub const DESCRIPTOR_HID: u8 = 0x21;
+pub const DESCRIPTOR_HID_REPORT: u8 = 0x22;
 pub const REQUEST_GET_DESCRIPTOR: u8 = 6;
 pub const REQUEST_SET_CONFIGURATION: u8 = 9;
 /// HID class requests (HID 1.11, 7.2).
@@ -95,6 +96,9 @@ pub enum DeviceError {
     EndpointZero,
     IntervalOutOfRange,
     ReportTooShort,
+    /// A HID class descriptor that is too short or lists no report
+    /// descriptor.
+    BadHidDescriptor,
 }
 
 impl DeviceError {
@@ -117,6 +121,7 @@ impl DeviceError {
             Self::EndpointZero => "endpoint_zero",
             Self::IntervalOutOfRange => "interval_out_of_range",
             Self::ReportTooShort => "report_too_short",
+            Self::BadHidDescriptor => "bad_hid_descriptor",
         }
     }
 }
@@ -428,6 +433,9 @@ pub struct ConfigSummary {
     pub interface_subclass: u8,
     pub interface_protocol: u8,
     pub hid_descriptors: u8,
+    /// wDescriptorLength of the first interface's report descriptor, from
+    /// its HID class descriptor; 0 when it has none.
+    pub report_descriptor_length: u16,
     pub endpoints: u8,
     pub endpoint_address: u8,
     pub endpoint_attributes: u8,
@@ -456,6 +464,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         interface_subclass: 0,
         interface_protocol: 0,
         hid_descriptors: 0,
+        report_descriptor_length: 0,
         endpoints: 0,
         endpoint_address: 0,
         endpoint_attributes: 0,
@@ -505,7 +514,21 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                     }
                 }
             }
-            DESCRIPTOR_HID if interfaces == 1 => summary.hid_descriptors += 1,
+            DESCRIPTOR_HID if interfaces == 1 => {
+                // bLength, bDescriptorType, bcdHID, bCountryCode,
+                // bNumDescriptors, then (bDescriptorType, wDescriptorLength)
+                // per class descriptor; the report descriptor comes first.
+                if length < 9 || descriptor[5] == 0 || length < 6 + 3 * usize::from(descriptor[5]) {
+                    return Err(DeviceError::BadHidDescriptor);
+                }
+                if descriptor[6] != DESCRIPTOR_HID_REPORT {
+                    return Err(DeviceError::BadHidDescriptor);
+                }
+                summary.hid_descriptors += 1;
+                if summary.hid_descriptors == 1 {
+                    summary.report_descriptor_length = le16(descriptor, 7);
+                }
+            }
             _ => {}
         }
         at += length;
@@ -520,6 +543,18 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)
+}
+
+/// GET_DESCRIPTOR of an interface's HID report descriptor: standard, to
+/// the interface (HID 1.11, 7.1.1).
+pub fn get_report_descriptor(interface: u8, length: u16) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x81,
+        request: REQUEST_GET_DESCRIPTOR,
+        value: u16::from(DESCRIPTOR_HID_REPORT) << 8,
+        index: u16::from(interface),
+        length,
+    }
 }
 
 /// SET_CONFIGURATION to `value`, standard, to the device; no data stage.
@@ -938,6 +973,7 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!((summary.hid_descriptors, summary.endpoints), (1, 1));
+        assert_eq!(summary.report_descriptor_length, 0x3f);
         assert_eq!(
             (
                 summary.endpoint_address,
@@ -1163,5 +1199,32 @@ mod tests {
         assert_eq!(usage_letter(0x1d), Some('z'));
         assert_eq!(usage_letter(0x1e), None);
         assert_eq!(usage_letter(0x03), None);
+    }
+
+    #[test]
+    fn hid_class_descriptor_must_name_a_report_descriptor() {
+        let mut config = KEYBOARD_CONFIG;
+        config[18 + 6] = 0x23; // a physical descriptor first
+        assert_eq!(
+            parse_configuration(&config),
+            Err(DeviceError::BadHidDescriptor)
+        );
+        let mut config = KEYBOARD_CONFIG;
+        config[18 + 5] = 0; // no class descriptors listed
+        assert_eq!(
+            parse_configuration(&config),
+            Err(DeviceError::BadHidDescriptor)
+        );
+        let mut config = KEYBOARD_CONFIG;
+        config[18 + 5] = 2; // two listed, room for one
+        assert_eq!(
+            parse_configuration(&config),
+            Err(DeviceError::BadHidDescriptor)
+        );
+        let packet = get_report_descriptor(1, 74);
+        assert_eq!(packet.request_type, 0x81);
+        assert_eq!(packet.value, 0x2200);
+        assert_eq!(packet.index, 1);
+        assert!(packet.device_to_host());
     }
 }

@@ -14,7 +14,11 @@ its own, reads its device descriptor (first eight bytes, then all of it)
 and its whole configuration descriptor over endpoint 0. Each HID device is
 then configured: Configure Endpoint for its interrupt IN endpoint must leave
 the slot Configured and the endpoint Running, and SET_CONFIGURATION must
-complete. The boot keyboard goes to boot protocol with idle 0 and its first
+complete, and the interface's report descriptor is read and parsed: the
+keyboard's must describe the boot report (modifiers, a reserved byte, six
+key slots), the tablet's an absolute pointer whose layout, applied by this
+script to the tablet's own report, gives the values the kernel decoded.
+The boot keyboard goes to boot protocol with idle 0 and its first
 report must hold the one key this script presses through QEMU's monitor
 (`sendkey a`, after the kernel says it is waiting), its second all keys up.
 The tablet gets a 4 ms idle period and must return its 6-byte report. Each
@@ -80,6 +84,10 @@ EXPECTED_KEYBOARD = {
 # QEMU's tablet report: buttons, x and y (16 bits each), wheel; nothing has
 # moved the pointer, so it reads all zero.
 EXPECTED_IDLE = ("4", "6", "000000000000")
+# The report descriptors QEMU's devices hand out: each starts with its
+# Generic Desktop application collection (keyboard, mouse).
+DESCRIPTOR_PREFIX = {5: "05010906a101", 7: "05010902a101"}
+REPORT_DESCRIPTOR_MAX = 256
 CC_SUCCESS = 1
 CC_SLOT_NOT_ENABLED = 11
 
@@ -155,6 +163,13 @@ KEYBOARD = re.compile(
 HID_IDLE = re.compile(
     r"(?m)^WOLFOS_XHCI_HID_IDLE port=([0-9]+) idle_ms=([0-9]+) length=([0-9]+) "
     r"report=([0-9a-f]*)\r?$"
+)
+REPORT_DESCRIPTOR = re.compile(
+    r"(?m)^WOLFOS_XHCI_REPORT_DESCRIPTOR port=(?P<port>[0-9]+) length=(?P<length>[0-9]+) "
+    r"fields=(?P<fields>[0-9]+) input_bits=(?P<input_bits>[0-9]+) "
+    r"output_bits=(?P<output_bits>[0-9]+) collections=(?P<collections>[0-9]+) "
+    r"report_ids=(?P<report_ids>[01]) kind=(?P<kind>boot_keyboard|pointer) "
+    r"(?P<rest>(?:[a-z_]+=-?[0-9a-z]+ )*)bytes=(?P<bytes>[0-9a-f]+)\r?$"
 )
 OK = re.compile(
     r"(?m)^WOLFOS_XHCI_OK ports_connected=([0-9]+) events=([0-9]+) stopped=1 "
@@ -291,6 +306,10 @@ def check_hid(output: str, begin, caps, devices, ok) -> str | None:
         return problem
     if output.count("WOLFOS_XHCI_HID_IDLE") != 1:
         return "more than one idle report line"
+    descriptors = list(REPORT_DESCRIPTOR.finditer(output))
+    if (len(descriptors) != len(DEVICES)
+            or output.count("WOLFOS_XHCI_REPORT_DESCRIPTOR") != len(DEVICES)):
+        return f"{len(descriptors)} well-formed REPORT_DESCRIPTOR lines, want {len(DEVICES)}"
     ends = [found.start() for found in devices[1:]] + [ok.start()]
     reports = {KEYBOARD_PORT: keyboard, TABLET_PORT: idle}
     for found, end in zip(devices, ends):
@@ -304,8 +323,11 @@ def check_hid(output: str, begin, caps, devices, ok) -> str | None:
             return (f"port {port} slot/entries/dci/interval/config/requests {got}, "
                     f"want {EXPECTED_CONFIGURED[port]}")
         report = reports[port]
-        if not found.start() < line.start() < report.start() < end:
-            return f"port {port} configuration or report out of order"
+        layout = next((d for d in descriptors if int(d["port"]) == port), None)
+        if layout is None:
+            return f"port {port} has no REPORT_DESCRIPTOR line"
+        if not found.start() < line.start() < layout.start() < report.start() < end:
+            return f"port {port} configuration, report descriptor or report out of order"
     if int(keyboard["port"]) != KEYBOARD_PORT:
         return f"keyboard line for port {keyboard['port']}"
     for field, value in EXPECTED_KEYBOARD.items():
@@ -313,6 +335,79 @@ def check_hid(output: str, begin, caps, devices, ok) -> str | None:
             return f"keyboard {field}={keyboard[field]}, want {value}"
     if int(idle.group(1)) != TABLET_PORT or idle.groups()[1:] != EXPECTED_IDLE:
         return f"tablet idle report {idle.groups()}, want port {TABLET_PORT} {EXPECTED_IDLE}"
+    for layout in descriptors:
+        problem = check_report_descriptor(layout, keyboard, idle)
+        if problem:
+            return problem
+    return None
+
+
+def bits(report: bytes, offset: int, width: int, signed: bool = False) -> int:
+    value = (int.from_bytes(report, "little") >> offset) & ((1 << width) - 1)
+    if signed and value >> (width - 1):
+        value -= 1 << width
+    return value
+
+
+def check_report_descriptor(line, keyboard, idle) -> str | None:
+    """One device's report descriptor line: the bytes as read, and the
+    layout the kernel parsed from them, checked against the boot report
+    for the keyboard and against the idle report for the tablet."""
+    port = int(line["port"])
+    length = int(line["length"])
+    raw = line["bytes"]
+    if not 0 < length <= REPORT_DESCRIPTOR_MAX or len(raw) != 2 * length:
+        return f"port {port} report descriptor length {length} with {len(raw) // 2} bytes"
+    if not raw.startswith(DESCRIPTOR_PREFIX[port]):
+        return f"port {port} report descriptor starts {raw[:12]}"
+    if line["report_ids"] != "0":
+        return f"port {port} report descriptor uses report IDs"
+    try:
+        rest = dict(pair.split("=", 1) for pair in line["rest"].split())
+    except ValueError:
+        return f"port {port} report descriptor fields malformed"
+    if port == KEYBOARD_PORT:
+        want = {"modifiers_offset": "0", "keys_offset": "16", "key_slots": "6",
+                "input_bytes": "8"}
+        if line["kind"] != "boot_keyboard" or line["input_bits"] != "64":
+            return f"keyboard layout {line['kind']} with {line['input_bits']} input bits"
+        if set(rest) != set(want) | {"key_usage_max", "led_bits"}:
+            return f"keyboard layout fields {sorted(rest)}"
+        for field, value in want.items():
+            if rest[field] != value:
+                return f"keyboard layout {field}={rest[field]}, want {value}"
+        if int(rest["key_usage_max"], 16) < 0x65 or int(rest["led_bits"]) < 5:
+            return "keyboard layout covers too few keys or LEDs"
+        if keyboard["press_length"] != rest["input_bytes"]:
+            return "keyboard report length differs from its descriptor"
+        return None
+    if line["kind"] != "pointer":
+        return f"tablet layout is {line['kind']}"
+    fields = ("report_id absolute buttons buttons_offset x_offset x_bits x_min x_max y_offset "
+              "y_bits y_max wheel wheel_offset wheel_bits idle_buttons idle_x idle_y "
+              "idle_wheel").split()
+    if list(rest) != fields:
+        return f"tablet layout fields {list(rest)}"
+    try:
+        n = {k: int(v) for k, v in rest.items() if k != "wheel"}
+    except ValueError:
+        return "tablet layout values malformed"
+    if (n["report_id"], n["absolute"], n["x_bits"], n["y_bits"], n["x_min"], n["x_max"],
+            n["y_max"], rest["wheel"]) != (0, 1, 16, 16, 0, 0x7FFF, 0x7FFF, "relative"):
+        return f"tablet layout {rest}"
+    if n["buttons"] < 3:
+        return f"tablet has {n['buttons']} buttons"
+    report = bytes.fromhex(idle.group(4))
+    if int(line["input_bits"]) != 8 * len(report):
+        return f"tablet descriptor says {line['input_bits']} bits, its report has {len(report)} bytes"
+    decoded = (
+        bits(report, n["buttons_offset"], n["buttons"]),
+        bits(report, n["x_offset"], n["x_bits"]),
+        bits(report, n["y_offset"], n["y_bits"]),
+        bits(report, n["wheel_offset"], n["wheel_bits"], signed=True),
+    )
+    if decoded != (n["idle_buttons"], n["idle_x"], n["idle_y"], n["idle_wheel"]):
+        return f"kernel decoded the tablet report as {rest}, the report itself gives {decoded}"
     return None
 
 

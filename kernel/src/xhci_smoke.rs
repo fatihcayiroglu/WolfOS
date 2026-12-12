@@ -28,7 +28,11 @@
 //!   transfers,
 //! - configures each HID device: Configure Endpoint adds its interrupt IN
 //!   endpoint (the slot must read Configured and the endpoint Running),
-//!   then SET_CONFIGURATION; a boot keyboard goes to boot protocol with
+//!   then SET_CONFIGURATION, then reads the interface's report descriptor
+//!   and parses it (`hid_report`): a boot keyboard's must describe the
+//!   boot report the driver reads, any other must describe a pointer whose
+//!   buttons, X, Y and wheel are decoded from its report; a boot keyboard
+//!   goes to boot protocol with
 //!   idle 0 and the BSP waits, after a `WOLFOS_XHCI_HID_WAIT` line, for a
 //!   report holding a pressed key and then one with every key up; any other
 //!   HID interface gets a 4 ms idle period and its first report is read,
@@ -51,6 +55,7 @@ use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
+use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
@@ -99,7 +104,7 @@ const RING: usize = 2;
 const BUFFER: usize = 3;
 const INTERRUPT_RING: usize = 4;
 const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
-/// Entries in each transfer ring; four descriptor reads of three TRBs and
+/// Entries in each transfer ring; five descriptor reads of three TRBs and
 /// three requests of two fit in endpoint 0's without a Link TRB.
 const TRANSFER_ENTRIES: u16 = 32;
 /// Spins to wait for a key: the report arrives only once QEMU's monitor
@@ -110,6 +115,8 @@ const KEY_WAIT_SPINS: u64 = 40 * WAIT_SPINS;
 const IDLE_DURATION: u8 = 1;
 /// Longest configuration this proof reads whole.
 const CONFIG_MAX: u16 = 256;
+/// Longest HID report descriptor this proof reads whole.
+const REPORT_DESCRIPTOR_MAX: usize = 256;
 
 fn device_role(device: usize, frame: usize) -> usize {
     4 + device * DEVICE_FRAMES + frame
@@ -653,7 +660,22 @@ struct HidEvidence {
     ep_state: u32,
     interval_field: u32,
     requests: u32,
+    descriptor: [u8; REPORT_DESCRIPTOR_MAX],
+    descriptor_length: usize,
+    fields: usize,
+    input_bits: u32,
+    output_bits: u32,
+    collections: u32,
+    report_ids: bool,
+    layout: HidLayout,
     reports: HidReports,
+}
+
+/// What the device's own report descriptor says its reports hold.
+enum HidLayout {
+    BootKeyboard(KeyboardLayout),
+    /// A pointer, and its idle report decoded through that layout.
+    Pointer(PointerLayout, PointerState),
 }
 
 enum HidReports {
@@ -1152,6 +1174,38 @@ fn configure_hid(
     requests += 1;
     let keyboard = config.interface_subclass == device::HID_SUBCLASS_BOOT
         && config.interface_protocol == device::HID_PROTOCOL_KEYBOARD;
+
+    let descriptor_length = usize::from(config.report_descriptor_length);
+    if descriptor_length == 0 || descriptor_length > REPORT_DESCRIPTOR_MAX {
+        return Err("report_descriptor_length");
+    }
+    let bytes = controller.control_in(
+        slot,
+        index,
+        ep0,
+        device::get_report_descriptor(interface, config.report_descriptor_length),
+    )?;
+    let mut descriptor = [0u8; REPORT_DESCRIPTOR_MAX];
+    descriptor[..descriptor_length].copy_from_slice(bytes);
+    let parsed = hid_report::parse(&descriptor[..descriptor_length]).map_err(|e| e.reason())?;
+    let keyboard_layout = if keyboard {
+        Some(hid_report::boot_keyboard_layout(&parsed).ok_or("keyboard_report_not_boot")?)
+    } else {
+        None
+    };
+    let pointer_layout = if keyboard {
+        None
+    } else {
+        Some(hid_report::pointer_layout(&parsed).ok_or("hid_report_not_a_pointer")?)
+    };
+    let (fields, input_bits, output_bits, collections, report_ids) = (
+        parsed.field_count,
+        parsed.input_bits,
+        parsed.output_bits,
+        parsed.collections,
+        parsed.uses_report_ids,
+    );
+    let pointer_bytes = pointer_layout.map(|p| parsed.input_bytes(p.report_id));
     let mut ring = TransferRing::new(TRANSFER_ENTRIES);
     let length = config.endpoint_max_packet;
     let reports = if keyboard {
@@ -1200,10 +1254,22 @@ fn configure_hid(
             return Err("idle_report_length");
         }
         report[..bytes.len()].copy_from_slice(bytes);
+        if pointer_bytes != Some(bytes.len() as u32) {
+            return Err("pointer_report_length_differs_from_descriptor");
+        }
         HidReports::Idle {
             report,
             length: bytes.len(),
         }
+    };
+    let layout = match (keyboard_layout, pointer_layout, &reports) {
+        (Some(keyboard), None, HidReports::Keyboard { .. }) => HidLayout::BootKeyboard(keyboard),
+        (None, Some(pointer), HidReports::Idle { report, length }) => {
+            let state = hid_report::decode_pointer(&pointer, &report[..*length])
+                .ok_or("pointer_report_undecodable")?;
+            HidLayout::Pointer(pointer, state)
+        }
+        _ => return Err("hid_layout_mismatch"),
     };
     Ok(HidEvidence {
         slot_state,
@@ -1212,6 +1278,14 @@ fn configure_hid(
         ep_state,
         interval_field,
         requests,
+        descriptor,
+        descriptor_length,
+        fields,
+        input_bits,
+        output_bits,
+        collections,
+        report_ids,
+        layout,
         reports,
     })
 }
@@ -1278,6 +1352,7 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
         device.config.value,
         hid.requests,
     ));
+    report_layout(device, hid);
     match &hid.reports {
         HidReports::Keyboard {
             press,
@@ -1323,6 +1398,74 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
             ));
         }
     }
+}
+
+fn write_hex(bytes: &[u8]) {
+    for byte in bytes {
+        serial::write_fmt(format_args!("{:02x}", byte));
+    }
+}
+
+fn report_layout(device: &DeviceEvidence, hid: &HidEvidence) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_REPORT_DESCRIPTOR port={} length={} fields={} input_bits={} output_bits={} collections={} report_ids={} ",
+        device.port,
+        hid.descriptor_length,
+        hid.fields,
+        hid.input_bits,
+        hid.output_bits,
+        hid.collections,
+        u8::from(hid.report_ids),
+    ));
+    match &hid.layout {
+        HidLayout::BootKeyboard(keyboard) => serial::write_fmt(format_args!(
+            "kind=boot_keyboard modifiers_offset={} keys_offset={} key_slots={} key_usage_max={:#04x} led_bits={} input_bytes={} ",
+            keyboard.modifiers_offset,
+            keyboard.keys_offset,
+            keyboard.keys,
+            keyboard.key_usage_max,
+            keyboard.led_bits,
+            keyboard.input_bytes,
+        )),
+        HidLayout::Pointer(pointer, state) => {
+            let (wheel_kind, wheel_offset, wheel_bits) = match pointer.wheel {
+                Some((field, index)) => (
+                    if field.is_relative() {
+                        "relative"
+                    } else {
+                        "absolute"
+                    },
+                    field.bit_offset + index * field.size,
+                    field.size,
+                ),
+                None => ("none", 0, 0),
+            };
+            serial::write_fmt(format_args!(
+                "kind=pointer report_id={} absolute={} buttons={} buttons_offset={} x_offset={} x_bits={} x_min={} x_max={} y_offset={} y_bits={} y_max={} wheel={} wheel_offset={} wheel_bits={} idle_buttons={} idle_x={} idle_y={} idle_wheel={} ",
+                pointer.report_id,
+                u8::from(pointer.absolute),
+                pointer.button_count(),
+                pointer.buttons.bit_offset,
+                pointer.x.0.bit_offset + pointer.x.1 * pointer.x.0.size,
+                pointer.x.0.size,
+                pointer.x.0.logical_min,
+                pointer.x.0.logical_max,
+                pointer.y.0.bit_offset + pointer.y.1 * pointer.y.0.size,
+                pointer.y.0.size,
+                pointer.y.0.logical_max,
+                wheel_kind,
+                wheel_offset,
+                wheel_bits,
+                state.buttons,
+                state.x,
+                state.y,
+                state.wheel,
+            ));
+        }
+    }
+    serial::write_fmt(format_args!("bytes="));
+    write_hex(&hid.descriptor[..hid.descriptor_length]);
+    serial::write_fmt(format_args!("\n"));
 }
 
 /// BSP only, interrupts disabled, after the APs park.
