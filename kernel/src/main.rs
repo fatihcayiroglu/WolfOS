@@ -230,6 +230,10 @@ mod desktop_input;
 // Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
 #[allow(dead_code)]
 mod hid_keymap;
+// PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
+// layouts as USB; host-tested, no caller yet.
+#[allow(dead_code)]
+mod ps2_set1_hid;
 // WolfTerminal as an editable desktop window; host-tested, no caller yet.
 #[allow(dead_code)]
 mod terminal_window;
