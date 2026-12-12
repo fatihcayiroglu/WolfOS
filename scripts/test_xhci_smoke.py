@@ -69,6 +69,69 @@ def idle(port=7, idle_ms=4, length=6, report="000000000000"):
     return f"WOLFOS_XHCI_HID_IDLE port={port} idle_ms={idle_ms} length={length} report={report}"
 
 
+# A boot keyboard's report descriptor (QEMU's usb-kbd shape) and an
+# absolute pointer's (usb-tablet shape); only their first bytes are pinned.
+KEYBOARD_DESCRIPTOR = (
+    "05010906a101750195080507" "19e029e715002501810295017508810195057501"
+    "05081901290591029501750391019506750815002"
+    "5ff050719002" "9ff8100c0"
+)
+TABLET_DESCRIPTOR = (
+    "05010902a1010901a100050919012905150025019505750181029501750381010501"
+    "0930093115002" "6ff7f35004" "6ff7f751095028102050109381581257f35004500"
+    "750895018106c0c0"
+)
+TABLET_LAYOUT = {
+    "report_id": "0", "absolute": "1", "buttons": "5", "buttons_offset": "0",
+    "x_offset": "8", "x_bits": "16", "x_min": "0", "x_max": "32767", "y_offset": "24",
+    "y_bits": "16", "y_max": "32767", "wheel": "relative", "wheel_offset": "40",
+    "wheel_bits": "8", "idle_buttons": "0", "idle_x": "0", "idle_y": "0", "idle_wheel": "0",
+}
+KEYBOARD_LAYOUT = {
+    "modifiers_offset": "0", "keys_offset": "16", "key_slots": "6", "key_usage_max": "0xff",
+    "led_bits": "8", "input_bytes": "8",
+}
+
+
+def report_descriptor(port, raw, kind, layout, input_bits, output_bits, fields, collections,
+                      length=None, report_ids=0):
+    length = len(raw) // 2 if length is None else length
+    rest = "".join(f"{k}={v} " for k, v in layout.items())
+    return (f"WOLFOS_XHCI_REPORT_DESCRIPTOR port={port} length={length} fields={fields} "
+            f"input_bits={input_bits} output_bits={output_bits} collections={collections} "
+            f"report_ids={report_ids} kind={kind} {rest}bytes={raw}")
+
+
+def kb_descriptor(port=5, raw=KEYBOARD_DESCRIPTOR, kind="boot_keyboard", input_bits=64,
+                  **overrides):
+    layout = dict(KEYBOARD_LAYOUT)
+    length = overrides.pop("length", None)
+    report_ids = overrides.pop("report_ids", 0)
+    layout.update(overrides)
+    return report_descriptor(port, raw, kind, layout, input_bits, 8, 3, 1, length, report_ids)
+
+
+def tablet_descriptor(port=7, raw=TABLET_DESCRIPTOR, kind="pointer", input_bits=48,
+                      **overrides):
+    layout = dict(TABLET_LAYOUT)
+    length = overrides.pop("length", None)
+    report_ids = overrides.pop("report_ids", 0)
+    layout.update(overrides)
+    return report_descriptor(port, raw, kind, layout, input_bits, 0, 4, 2, length, report_ids)
+
+
+def kb_hid(report=None, cfg=None, layout=None):
+    parts = [cfg or configured(), layout if layout is not None else kb_descriptor(),
+             report if report is not None else keyboard()]
+    return "\n".join(part for part in parts if part)
+
+
+def tablet_hid(report=None, cfg=None, layout=None):
+    parts = [cfg or configured(7, 2), layout if layout is not None else tablet_descriptor(),
+             report if report is not None else idle()]
+    return "\n".join(part for part in parts if part)
+
+
 def device(port=5, slot=1, address=1, subclass="0x01", protocol="0x01", hid=None, **fields):
     # QEMU 8.2.2's high-speed descriptors: the keyboard polls every 2^(7-1)
     # microframes, the tablet every 2^(4-1).
@@ -100,8 +163,7 @@ def hid_lines(port, slot, hid):
     if hid is False:
         return ""
     if hid is None:
-        hid = (configured(port, slot) + "\n"
-               + (keyboard(port) if port == 5 else idle(port)))
+        hid = kb_hid() if port == 5 else tablet_hid()
     return "\n" + hid
 
 
@@ -232,35 +294,70 @@ class HidEvidenceTests(unittest.TestCase):
         for bad in (configured(slot_state="addressed"), configured(ep_state="stopped"),
                     configured(entries=1), configured(dci=2), configured(interval=7),
                     configured(config=0), configured(requests=2), configured(slot=2)):
-            self.rejected(self.with_devices(keyboard_hid=bad + "\n" + keyboard()))
-        self.rejected(self.with_devices(keyboard_hid=keyboard()))
-        self.rejected(self.with_devices(tablet_hid=configured(7, 2, interval=6) + "\n" + idle()))
-        self.rejected(self.with_devices(tablet_hid=configured(7, 2, requests=3) + "\n" + idle()))
+            self.rejected(self.with_devices(keyboard_hid=kb_hid(cfg=bad)))
+        self.rejected(self.with_devices(keyboard_hid=kb_descriptor() + "\n" + keyboard()))
+        self.rejected(self.with_devices(tablet_hid=tablet_hid(cfg=configured(7, 2, interval=6))))
+        self.rejected(self.with_devices(tablet_hid=tablet_hid(cfg=configured(7, 2, requests=3))))
 
     def test_keyboard_report_must_hold_the_pressed_key_then_its_release(self):
         for bad in (keyboard(keys="05", letters="b"), keyboard(keys="04,05", letters="ab"),
                     keyboard(modifiers="0x02"), keyboard(press_length=6),
                     keyboard(release_empty=0), keyboard(release_length=0),
                     keyboard(port=7)):
-            self.rejected(self.with_devices(keyboard_hid=configured() + "\n" + bad))
-        self.rejected(self.with_devices(keyboard_hid=configured()))
-        self.rejected(self.with_devices(
-            keyboard_hid=configured() + "\n" + keyboard() + "\n" + keyboard()))
+            self.rejected(self.with_devices(keyboard_hid=kb_hid(bad)))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid("")))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid() + "\n" + keyboard()))
 
     def test_tablet_idle_report(self):
         for bad in (idle(report="010000000000"), idle(length=8, report="0000000000000000"),
                     idle(idle_ms=0), idle(port=5)):
-            self.rejected(self.with_devices(tablet_hid=configured(7, 2) + "\n" + bad))
-        self.rejected(self.with_devices(tablet_hid=configured(7, 2)))
+            self.rejected(self.with_devices(tablet_hid=tablet_hid(bad)))
+        self.rejected(self.with_devices(tablet_hid=tablet_hid("")))
 
     def test_report_lines_must_follow_their_own_device(self):
-        swapped = self.with_devices(keyboard_hid=configured() + "\n" + idle(),
-                                    tablet_hid=configured(7, 2) + "\n" + keyboard())
+        swapped = self.with_devices(keyboard_hid=kb_hid(idle()),
+                                    tablet_hid=tablet_hid(keyboard()))
         self.rejected(swapped)
         early = self.with_devices(keyboard_hid=False)
         early = early.replace("WOLFOS_XHCI_COMMANDS",
-                              configured() + "\n" + keyboard() + "\nWOLFOS_XHCI_COMMANDS", 1)
+                              kb_hid() + "\nWOLFOS_XHCI_COMMANDS", 1)
         self.rejected(early)
+
+    def test_report_descriptors_must_match_the_reports(self):
+        for bad in (kb_descriptor(keys_offset=8), kb_descriptor(key_slots=5),
+                    kb_descriptor(input_bits=56), kb_descriptor(key_usage_max="0x10"),
+                    kb_descriptor(led_bits=3), kb_descriptor(input_bytes=7),
+                    kb_descriptor(modifiers_offset=8), kb_descriptor(kind="pointer"),
+                    kb_descriptor(report_ids=1), kb_descriptor(length=62),
+                    kb_descriptor(raw="05010902a101" + KEYBOARD_DESCRIPTOR[12:]),
+                    kb_descriptor(port=7)):
+            self.rejected(self.with_devices(keyboard_hid=kb_hid(layout=bad)))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(layout="")))
+        for bad in (tablet_descriptor(absolute=0), tablet_descriptor(x_bits=8),
+                    tablet_descriptor(x_max=255), tablet_descriptor(wheel="absolute"),
+                    tablet_descriptor(buttons=2), tablet_descriptor(input_bits=40),
+                    tablet_descriptor(idle_x=5), tablet_descriptor(idle_wheel=-1),
+                    tablet_descriptor(kind="boot_keyboard"), tablet_descriptor(report_id=1),
+                    tablet_descriptor(raw="05010906a101" + TABLET_DESCRIPTOR[12:])):
+            self.rejected(self.with_devices(tablet_hid=tablet_hid(layout=bad)))
+        # Layout before the configuration, or after the report.
+        self.rejected(self.with_devices(
+            keyboard_hid=kb_descriptor() + "\n" + configured() + "\n" + keyboard()))
+        self.rejected(self.with_devices(
+            tablet_hid=configured(7, 2) + "\n" + idle() + "\n" + tablet_descriptor()))
+
+    def test_tablet_layout_decodes_the_report_it_came_with(self):
+        # A report that has moved, decoded the same way by the kernel and
+        # by the script: buttons 1 and 3, x 0x1234, y 0x7fff, wheel -2.
+        report = "0534" "12ff" "7ffe"
+        moved = tablet_descriptor(idle_buttons=5, idle_x=0x1234, idle_y=0x7FFF, idle_wheel=-2)
+        line = moved.splitlines()[0]
+        from xhci_smoke import REPORT_DESCRIPTOR, HID_IDLE, check_report_descriptor
+        idle_line = HID_IDLE.search(idle(report=report))
+        layout = REPORT_DESCRIPTOR.search(line)
+        self.assertIsNone(check_report_descriptor(layout, None, idle_line))
+        wrong = REPORT_DESCRIPTOR.search(tablet_descriptor(idle_x=0x1235))
+        self.assertIsNotNone(check_report_descriptor(wrong, None, idle_line))
 
     def test_qemu_gets_a_monitor_only_when_asked(self):
         plain = " ".join(qemu_command(Path("/tmp/x.iso"), Path("/tmp/s.log")))

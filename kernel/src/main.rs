@@ -285,6 +285,8 @@ compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings liv
 #[cfg(feature = "xhci-smoke")]
 mod xhci_layout;
 #[cfg(feature = "xhci-smoke")]
+mod hid_report;
+#[cfg(feature = "xhci-smoke")]
 mod xhci_device;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
