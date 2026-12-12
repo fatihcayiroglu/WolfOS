@@ -43,6 +43,8 @@ use crate::dma_protection::{
     DmaAccess as PolicyAccess, DmaDomain, DmaMappingLease, DmaPermissions as PolicyPermissions,
     InvalidationCompletion, InvalidationRequest, PciDevice,
 };
+use crate::driver_security::DmaIsolationEvidence;
+use crate::driver_security::vtd_isolation::KernelDomain;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{
     DmaAccess, DmaPageTables, DmaPermissions, IommuMmioWindow, IommuTablePage, PciFunction,
@@ -57,6 +59,7 @@ use crate::nvme_driver_smoke::{
 use crate::nvme_layout::{self as layout, PAGE_BYTES};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+use crate::vtd_isolation_probe as probe;
 use crate::{pmm, serial};
 
 const PAGE: u64 = PAGE_BYTES as u64;
@@ -362,7 +365,17 @@ struct Probes {
     bypass_overflow: bool,
     revoke_status: u16,
     revoke_overflow: bool,
+    /// Live isolation evidence before the unit is set up, while the
+    /// domain is attached and translating, and after translation is off.
+    isolation: [Option<DmaIsolationEvidence>; 3],
 }
+
+/// What the binding gate must see at each point: nothing before; table,
+/// unit, group, domain and mappings while translating, with interrupt
+/// remapping (off in this proof) the one missing property; and neither a
+/// translating unit nor an attached domain after.
+const ISOLATION_BEFORE: [bool; 6] = [false; 6];
+const ISOLATION_LIVE: [bool; 6] = [true, true, false, true, true, true];
 
 fn table_page<'a>(hhdm: u64, physical: u64) -> &'a mut IommuTablePage {
     // SAFETY: the frame was allocated for this proof, is mapped by the HHDM
@@ -528,6 +541,22 @@ fn translated(
     if status & (GCMD_TRANSLATION_ENABLE | GSTS_ROOT_TABLE_POINTER) != 0 {
         return Err("unit_already_active");
     }
+    let mut isolation = [None; 3];
+    let observe = |unit: &mut Unitregs<'_>, kernel| -> Result<_, &'static str> {
+        Ok(Some(probe::observe(
+            unit.read32(VTD_REG_GSTS)?,
+            unit.read64(VTD_REG_RTADDR)?,
+            unit_info.width,
+            hhdm,
+            tables_phys,
+            (device.bus, device.device, device.function),
+            kernel,
+        )))
+    };
+    isolation[0] = observe(unit, None)?;
+    if isolation[0].map(DmaIsolationEvidence::flags) != Some(ISOLATION_BEFORE) {
+        return Err("isolation_evidence_before_setup");
+    }
     if !unit.clean()? {
         return Err("fault_pending_before_setup");
     }
@@ -583,13 +612,31 @@ fn translated(
     }
     page_bytes(hhdm, canary).fill(CANARY);
 
+    // Every mapping agreed with the ledger above, so the kernel vouches for
+    // its own domain; the evidence must come from what the unit walks.
+    isolation[1] = observe(
+        unit,
+        Some(KernelDomain {
+            domain_id: DOMAIN,
+            root: tables.root_address(),
+            address_width_code: 2,
+            mappings_validated: true,
+        }),
+    )?;
+    if isolation[1].map(DmaIsolationEvidence::flags) != Some(ISOLATION_LIVE) {
+        return Err("isolation_evidence_while_translating");
+    }
+
     *bme_on = true;
     config_write_u16(
         function,
         PCI_COMMAND,
         original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
     );
-    let mut probes = Probes::default();
+    let mut probes = Probes {
+        isolation,
+        ..Probes::default()
+    };
     let evidence = driver::run_with(
         &*frames,
         controller_was_enabled,
@@ -685,6 +732,13 @@ fn translated(
     }
     unit.set_translation(false)?;
     *te_on = false;
+    probes.isolation[2] = observe(unit, None)?;
+    if probes.isolation[2].is_none_or(|after| {
+        let [_, unit_on, ir, group, attached, mappings] = after.flags();
+        unit_on || ir || group || attached || mappings || after.permits_dma()
+    }) {
+        return Err("isolation_evidence_after_teardown");
+    }
     Ok((evidence, probes))
 }
 
@@ -943,6 +997,21 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         probes.revoke_status,
         u8::from(probes.revoke_overflow),
         FRAMES,
+    ));
+    let [before, live, after] = probes
+        .isolation
+        .map(|evidence| evidence.unwrap_or(DmaIsolationEvidence::denies_all()));
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_IOMMU_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} after={} after_permits={}\n",
+        function.bus,
+        function.device,
+        function.function,
+        probe::text(&probe::digits(before)),
+        probe::text(&probe::digits(live)),
+        u8::from(live.permits_dma()),
+        live.first_missing().unwrap_or("none"),
+        probe::text(&probe::digits(after)),
+        u8::from(after.permits_dma()),
     ));
     true
 }

@@ -7,7 +7,9 @@ from nvme_iommu_smoke import check_evidence
 def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000",
         serial="wolfos-nvme0", blocks=2048, tail=2040, write=8, oor="0x80", wraps=3,
         admin=6, io=48, mapped=8, ro=2, wo=5, rw=1, canary="0x1234000", reason=5,
-        revoked="0x4000006000", revoked_count=8, extra="", boot=True):
+        revoked="0x4000006000", revoked_count=8, extra="", boot=True, iso_bdf=None,
+        before="000000", live="110111", permits=0,
+        missing="interrupt_remapping_enabled", after="100000", isolation=True):
     ok_bdf = ok_bdf or bdf
     lines = [
         f"WOLFOS_NVME_IOMMU_BEGIN bdf=00:{bdf} unit=0xfed90000 version=0x10 cap=0xd2008c22260462 "
@@ -25,6 +27,11 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
         f"mappings_revoked={revoked_count} te=0 bus_master_left=0 frames_returned=1 "
         "tables_returned=1 unmapped=1",
     ]
+    if isolation:
+        lines.append(
+            f"WOLFOS_NVME_IOMMU_ISOLATION bdf=00:{iso_bdf or bdf} before={before} live={live} "
+            f"live_permits={permits} live_missing={missing} after={after} after_permits=0"
+        )
     if extra:
         lines.append(extra)
     if boot:
@@ -39,6 +46,19 @@ class EvidenceTests(unittest.TestCase):
     def test_good_log(self):
         self.assertIsNone(check_evidence(log()))
         self.assertIsNone(check_evidence(log(bdf="03.0", sid="0x0018")))
+
+    def test_isolation_evidence_must_match_the_live_unit(self):
+        self.assertIsNone(check_evidence(log(after="000000")))
+        self.rejected(log(isolation=False))
+        self.rejected(log(iso_bdf="03.0"))
+        self.rejected(log(before="100000"))
+        for live in ("111111", "010111", "110011", "110101", "110110"):
+            self.rejected(log(live=live))
+        self.rejected(log(permits=1))
+        self.rejected(log(missing="none"))
+        self.rejected(log(after="110000"))
+        self.rejected(log(after="100100"))
+        self.rejected(log(extra=log().splitlines()[3]))
 
     def test_rejects_failures_and_missing_boot(self):
         self.rejected(log(extra="WOLFOS_NVME_IOMMU_ERROR reason=bypass_fault_mismatch"))

@@ -34,6 +34,14 @@ OK = re.compile(
     r"spurious=0 invalidations=([0-9]+) waits=([0-9]+) queue_errors=0 ire=0 qie=0 "
     r"lapic_idle=1 registers_restored=1 iqa_latched=[01] restored=1 frames_returned=1\r?$"
 )
+# Binding-gate evidence read back from the unit (order: remapping table,
+# unit translating, interrupt remapping, group isolated, domain attached,
+# mappings validated). This proof turns on interrupt remapping alone, so that
+# must be the only property while remapping and none before or after.
+ISOLATION = re.compile(
+    rf"(?m)^WOLFOS_VTD_IR_ISOLATION bdf=({BDF}) before=000000 live=001000 live_permits=0 "
+    r"live_missing=remapping_table_valid after=000000 after_permits=0\r?$"
+)
 # One global invalidation when the table is latched, one per entry update
 # that keeps the source-id, two per update that changes it (the entry is
 # withdrawn first), and one global drain before the queue is turned off.
@@ -65,14 +73,18 @@ def check_evidence(output: str, cpus: int) -> str | None:
     for name, pattern, marker in (
         ("begin", BEGIN, "WOLFOS_VTD_IR_BEGIN"),
         ("ok", OK, "WOLFOS_VTD_IR_OK"),
+        ("isolation", ISOLATION, "WOLFOS_VTD_IR_ISOLATION"),
     ):
         # Count bare markers too, so an extra malformed copy cannot hide.
         if output.count(marker) != 1 or pattern.search(output) is None:
             return f"expected exactly one well-formed {name} line"
     begin = BEGIN.search(output)
     ok = OK.search(output)
-    if begin.end() > ok.start():
+    isolation = ISOLATION.search(output)
+    if not begin.end() <= ok.start() < ok.end() <= isolation.start():
         return "remapping evidence out of order"
+    if isolation.group(1) != begin.group(1):
+        return "ISOLATION names a different function"
     bdf, device, function, sid = begin.group(1, 2, 3, 4)
     if (bdf, sid) != ok.group(1, 4):
         return "BEGIN and OK name different functions"
@@ -89,7 +101,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
             f"expected {EXPECTED_INVALIDATIONS} invalidations each completed by a wait, "
             f"got {invalidations} and {waits}"
         )
-    if output.find("WOLFOS_BOOT_OK", ok.end()) < 0:
+    if output.find("WOLFOS_BOOT_OK", isolation.end()) < 0:
         return "boot did not finish after the remapping proof"
     if cpus > 1:
         smp = output.find(f"WOLFOS_SMP_APS_OK total={cpus} ")

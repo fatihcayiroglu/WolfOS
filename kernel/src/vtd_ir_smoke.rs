@@ -51,10 +51,11 @@ use x86_64::structures::idt::InterruptStackFrame;
 use x86_64::structures::paging::OffsetPageTable;
 
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
+use crate::driver_security::DmaIsolationEvidence;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{
     IommuMmioWindow, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS,
-    VTD_REG_VERSION, VtdCapabilities,
+    VTD_REG_RTADDR, VTD_REG_VERSION, VtdCapabilities,
 };
 use crate::msi_layout::{MsiCapability, PCI_COMMAND_INTX_DISABLE, find_msi};
 use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
@@ -65,6 +66,7 @@ use crate::vtd_ir_layout::{
     GSTS_TES, InterruptFault, Irte, REASON_INDEX_OVER, REASON_NOT_PRESENT, REASON_SOURCE_ID,
     REG_FECTL, REG_IQA, REG_IQH, REG_IQT, REG_IRTA, SourceCheck,
 };
+use crate::vtd_isolation_probe as probe;
 use crate::{lapic_irq_layout, pmm, serial};
 
 /// Not produced by either 8259 (0x08..=0x0f, 0x70..=0x77 or 0x20..=0x2f)
@@ -240,9 +242,34 @@ struct Unit<'a> {
     sequence: u32,
     invalidations: u32,
     waits: u32,
+    /// Live isolation evidence for EDU before remapping is set up, while it
+    /// remaps, and after it is off.
+    isolation: [Option<DmaIsolationEvidence>; 3],
 }
 
+/// Interrupt remapping is the only property this proof turns on: no DMA
+/// translation, root table or domain exists, so the binding gate must see
+/// exactly that one property while remapping, and none before or after.
+const ISOLATION_OFF: [bool; 6] = [false; 6];
+const ISOLATION_LIVE: [bool; 6] = [false, false, true, false, false, false];
+
 impl Unit<'_> {
+    /// Evidence from the unit's live registers. No DMA table page belongs
+    /// to this proof, so none is read.
+    fn observe(&mut self, function: PciAddress) -> Result<DmaIsolationEvidence, &'static str> {
+        let gsts = self.read32(VTD_REG_GSTS)?;
+        let rtaddr = self.read64(VTD_REG_RTADDR)?;
+        Ok(probe::observe(
+            gsts,
+            rtaddr,
+            self.width,
+            self.hhdm,
+            &[],
+            (function.bus, function.device, function.function),
+            None,
+        ))
+    }
+
     fn read32(&mut self, offset: u64) -> Result<u32, &'static str> {
         self.window
             .read32(offset)
@@ -649,6 +676,11 @@ fn remapped(
     let width = unit.width;
     let iqa = layout::iqa(unit.queue, width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
     let irta = layout::irta(unit.table, width, IRT_SIZE_FIELD, false).map_err(|e| e.reason())?;
+    let before = unit.observe(function)?;
+    unit.isolation[0] = Some(before);
+    if before.flags() != ISOLATION_OFF {
+        return Err("isolation_evidence_before_setup");
+    }
     unit.write64(REG_IQT, 0)?;
     unit.write64(REG_IQA, iqa)?;
     *qie_on = true;
@@ -667,6 +699,11 @@ fn remapped(
     unit.command(GCMD_IRE, 0, GSTS_IRES)?;
     if !unit.clean()? {
         return Err("fault_after_enable");
+    }
+    let live = unit.observe(function)?;
+    unit.isolation[1] = Some(live);
+    if live.flags() != ISOLATION_LIVE {
+        return Err("isolation_evidence_while_remapping");
     }
 
     if lapic::tpr_blocks(VECTOR_A) || lapic::tpr_blocks(VECTOR_B) {
@@ -910,6 +947,7 @@ fn with_unit(
         sequence: 0,
         invalidations: 0,
         waits: 0,
+        isolation: [None; 3],
     };
     // The IQA value the run writes before enabling QI; an address that
     // cannot be encoded matches no read-back.
@@ -1000,6 +1038,12 @@ fn with_unit(
         && unit.read64(REG_IRTA).is_ok_and(|v| v == saved_irta)
         && unit.read64(REG_IQH).is_ok_and(|v| v == 0);
     let clean = unit.clean().unwrap_or(false);
+    unit.isolation[2] = if unit_off {
+        unit.observe(function).ok()
+    } else {
+        None
+    };
+    let isolation_off = unit.isolation[2].is_some_and(|after| after.flags() == ISOLATION_OFF);
     lapic_write(svr_offset, original_svr);
     outb(PIC_MASTER_DATA, pic_masks as u8);
     outb(PIC_SLAVE_DATA, (pic_masks >> 8) as u8);
@@ -1015,9 +1059,16 @@ fn with_unit(
         Ok(evidence) => evidence,
         Err(reason) => return fail(reason),
     };
-    if !(device_quiet && unit_off && registers_restored && clean && side_restored && returned) {
+    if !(device_quiet
+        && unit_off
+        && registers_restored
+        && clean
+        && side_restored
+        && returned
+        && isolation_off)
+    {
         serial::write_fmt(format_args!(
-            "WOLFOS_VTD_IR_ERROR reason=teardown device_quiet={} ire_off={} qie_off={} registers_restored={} clean={} svr_pic_restored={} frames_returned={}\n",
+            "WOLFOS_VTD_IR_ERROR reason=teardown device_quiet={} ire_off={} qie_off={} registers_restored={} clean={} svr_pic_restored={} frames_returned={} isolation_off={}\n",
             u8::from(device_quiet),
             u8::from(ire_off),
             u8::from(qie_off),
@@ -1025,6 +1076,7 @@ fn with_unit(
             u8::from(clean),
             u8::from(side_restored),
             u8::from(returned),
+            u8::from(isolation_off),
         ));
         return false;
     }
@@ -1128,6 +1180,21 @@ fn report(
         unit.invalidations,
         unit.waits,
         u8::from(iqa_latched),
+    ));
+    let [before, live, after] = unit
+        .isolation
+        .map(|evidence| evidence.unwrap_or(DmaIsolationEvidence::denies_all()));
+    serial::write_fmt(format_args!(
+        "WOLFOS_VTD_IR_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} after={} after_permits={}\n",
+        function.bus,
+        function.device,
+        function.function,
+        probe::text(&probe::digits(before)),
+        probe::text(&probe::digits(live)),
+        u8::from(live.permits_dma()),
+        live.first_missing().unwrap_or("none"),
+        probe::text(&probe::digits(after)),
+        u8::from(after.permits_dma()),
     ));
     true
 }

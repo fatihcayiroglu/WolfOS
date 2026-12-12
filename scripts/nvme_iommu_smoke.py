@@ -71,6 +71,17 @@ OK = re.compile(
     r"bus_master_left=0 frames_returned=1 tables_returned=1 unmapped=1\r?$"
 )
 
+# Binding-gate evidence read back from the unit and the tables it walks, in
+# the order: remapping table, unit translating, interrupt remapping, group
+# isolated, domain attached, mappings validated. Interrupt remapping is off in
+# this proof, so it must be the one property missing while translating;
+# afterwards the root table may still be latched but nothing else may hold.
+ISOLATION = re.compile(
+    r"(?m)^WOLFOS_NVME_IOMMU_ISOLATION bdf=00:([0-9a-f]{2})\.([0-7]) before=000000 "
+    r"live=110111 live_permits=0 live_missing=interrupt_remapping_enabled "
+    r"after=[01]00000 after_permits=0\r?$"
+)
+
 
 def one(regex: re.Pattern, output: str, name: str):
     found = list(regex.finditer(output))
@@ -92,8 +103,11 @@ def check_evidence(output: str) -> str | None:
     ok, problem = one(OK, output, "OK")
     if problem:
         return problem
-    if begin.group(1, 2) != ok.group(1, 2):
-        return "BEGIN and OK name different functions"
+    isolation, problem = one(ISOLATION, output, "ISOLATION")
+    if problem:
+        return problem
+    if begin.group(1, 2) != ok.group(1, 2) or isolation.group(1, 2) != ok.group(1, 2):
+        return "BEGIN, OK and ISOLATION name different functions"
     if int(begin.group(7)) < 48:
         return "the unit must translate 48-bit addresses"
     if int(begin.group(9), 16) != IOVA_BASE:
@@ -133,7 +147,7 @@ def check_evidence(output: str) -> str | None:
     if int(ok.group(11)) != FRAMES:
         return f"{ok.group(11)} mappings revoked at the end, want {FRAMES}"
 
-    order = [m.start() for m in (begin, driver, ok)]
+    order = [m.start() for m in (begin, driver, ok, isolation)]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
