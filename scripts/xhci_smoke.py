@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Require WolfOS's native xHCI driver core to drive QEMU's USB host controller.
+
+QEMU gets one qemu-xhci controller with a USB keyboard on its first USB 2
+port and a USB tablet on its third. The kernel must decode the capability
+registers, group the root hub ports by Supported Protocol, halt and reset
+the controller, build its context array, command ring and event ring in
+kernel frames, run it, complete 20 No-Op commands, Enable Slot and Disable
+Slot, have Disable Slot for a never-enabled slot refused as Slot Not
+Enabled, wrap the command ring three times and the event ring once, then
+reset both connected USB 2 ports, see a Port Status Change event for each
+and find each enabled in U0. Finally it stops and resets the controller,
+checks that the reset cleared its ring and array pointers, turns bus
+mastering off and gives back its frames and mappings.
+
+The expected port numbers, capability values and protocol ranges come from
+QEMU 8.2.2's hcd-xhci model, not from anything the kernel prints.
+"""
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+PAGE = 4096
+NOOPS = 20
+COMMAND_ENTRIES = 8
+EVENT_ENTRIES = 16
+# 20 No-Ops, Enable Slot, Disable Slot, refused Disable Slot.
+COMMANDS = NOOPS + 3
+# QEMU: usb3 ports 1-4 come first, so USB 2 port n is root hub port 4 + n.
+DEVICES = (("usb-kbd", 1), ("usb-tablet", 3))
+EXPECTED_PORTS = tuple(4 + usb2_port for _, usb2_port in DEVICES)
+CC_SUCCESS = 1
+CC_SLOT_NOT_ENABLED = 11
+
+FORBIDDEN = (
+    "WOLFOS_XHCI_ERROR",
+    "WOLFOS_XHCI_TEST_FAILED",
+    "WOLFOS_SMP_TEST_FAILED",
+    # Every exception except the deliberate boot-time int3 (#BP) self-test.
+    "WOLFOS_EXCEPTION_DE",
+    "WOLFOS_EXCEPTION_UD",
+    "WOLFOS_EXCEPTION_DF",
+    "WOLFOS_EXCEPTION_GP",
+    "WOLFOS_EXCEPTION_PF",
+    "WOLFOS_PANIC",
+)
+BEGIN = re.compile(
+    r"(?m)^WOLFOS_XHCI_BEGIN bdf=00:([0-9a-f]{2})\.([0-7]) vendor=(0x[0-9a-f]{4}) "
+    r"device=(0x[0-9a-f]{4}) bar0=(0x[0-9a-f]+) bus_master_was_on=([01])\r?$"
+)
+CAPS = re.compile(
+    r"(?m)^WOLFOS_XHCI_CAPS version=(0x[0-9a-f]{4}) caplength=(0x[0-9a-f]+) slots=([0-9]+) "
+    r"interrupters=([0-9]+) ports=([0-9]+) erst_max=([0-9]+) scratchpad=([0-9]+) ac64=([01]) "
+    r"context_bytes=([0-9]+) runtime=(0x[0-9a-f]+) doorbell=(0x[0-9a-f]+)\r?$"
+)
+PROTOCOLS = re.compile(
+    r"(?m)^WOLFOS_XHCI_PROTOCOLS usb3=([0-9]+-[0-9]+|none) usb2=([0-9]+-[0-9]+|none) "
+    r"legacy_support=([01]) bios_handoff=([01])\r?$"
+)
+RESET = re.compile(
+    r"(?m)^WOLFOS_XHCI_RESET was_running=([01]) halted=1 reset=1 cnr=0 pagesize=([0-9]+) "
+    r"max_slots_enabled=([0-9]+)\r?$"
+)
+COMMANDS_LINE = re.compile(
+    r"(?m)^WOLFOS_XHCI_COMMANDS noop=([0-9]+) command_ring_entries=([0-9]+) "
+    r"command_wraps=([0-9]+) event_ring_entries=([0-9]+) event_wraps=([0-9]+) "
+    r"enabled_slot=([0-9]+) enable_slot_cc=([0-9]+) disable_slot_cc=([0-9]+) "
+    r"not_enabled_slot=([0-9]+) not_enabled_cc=([0-9]+)\r?$"
+)
+PORT = re.compile(
+    r"(?m)^WOLFOS_XHCI_PORT port=([0-9]+) protocol=usb([23]) speed=([a-z]+) "
+    r"enabled_before=([01]) reset=([01]) event_port=([0-9]+) enabled_after=([01]) "
+    r"link_after=([0-9]+)\r?$"
+)
+OK = re.compile(
+    r"(?m)^WOLFOS_XHCI_OK ports_connected=([0-9]+) events=([0-9]+) stopped=1 "
+    r"registers_cleared=1 bus_master_left=0 frames_returned=1 unmapped=1\r?$"
+)
+
+
+def one(regex: re.Pattern, output: str, name: str):
+    found = list(regex.finditer(output))
+    if len(found) != 1:
+        return None, f"want exactly one {name} line, found {len(found)}"
+    return found[0], None
+
+
+def check_evidence(output: str) -> str | None:
+    for marker in FORBIDDEN:
+        if marker in output:
+            return f"forbidden marker {marker}"
+    lines = {}
+    for name, regex in (
+        ("BEGIN", BEGIN), ("CAPS", CAPS), ("PROTOCOLS", PROTOCOLS), ("RESET", RESET),
+        ("COMMANDS", COMMANDS_LINE), ("OK", OK),
+    ):
+        lines[name], problem = one(regex, output, name)
+        if problem:
+            return problem
+    begin, caps, protocols = lines["BEGIN"], lines["CAPS"], lines["PROTOCOLS"]
+    reset, commands, ok = lines["RESET"], lines["COMMANDS"], lines["OK"]
+    if (begin.group(3), begin.group(4)) != ("0x1b36", "0x000d"):
+        return "the function is not QEMU's xHCI controller (1b36:000d)"
+    bar0 = int(begin.group(5), 16)
+    if bar0 == 0 or bar0 % PAGE:
+        return "BAR0 is not an assigned page-aligned address"
+    want_caps = ("0x0100", "0x40", "64", "16", "8", "1", "0", "1", "32", "0x1000", "0x2000")
+    if caps.groups() != want_caps:
+        return f"capabilities {caps.groups()} differ from QEMU's model {want_caps}"
+    if protocols.groups() != ("1-4", "5-8", "0", "0"):
+        return f"protocol ranges {protocols.groups()}, want usb3=1-4 usb2=5-8 and no legacy support"
+    if reset.group(2) != "4096":
+        return f"page size {reset.group(2)}, want 4096"
+    if reset.group(3) != "8":
+        return f"MaxSlotsEn {reset.group(3)}, want 8"
+    noop, cmd_entries, cmd_wraps, ev_entries, ev_wraps = (int(commands.group(i)) for i in range(1, 6))
+    if noop != NOOPS or cmd_entries != COMMAND_ENTRIES or ev_entries != EVENT_ENTRIES:
+        return "No-Op count or ring sizes differ from the proof's"
+    # A ring of n entries holds n-1 commands per lap before its Link TRB.
+    want_cmd_wraps = (COMMANDS - 1) // (COMMAND_ENTRIES - 1)
+    if cmd_wraps != want_cmd_wraps:
+        return f"command ring wrapped {cmd_wraps} times, want {want_cmd_wraps}"
+    events = int(ok.group(2))
+    want_events = COMMANDS + len(DEVICES)
+    if events != want_events:
+        return f"{events} events consumed, want {want_events}"
+    if ev_wraps != events // EVENT_ENTRIES or ev_wraps < 1:
+        return f"event ring wrapped {ev_wraps} times for {events} events"
+    if commands.group(6) != "1":
+        return f"Enable Slot gave slot {commands.group(6)}, want 1 after reset"
+    if int(commands.group(7)) != CC_SUCCESS or int(commands.group(8)) != CC_SUCCESS:
+        return "Enable Slot or Disable Slot did not succeed"
+    if commands.group(9) != "2" or int(commands.group(10)) != CC_SLOT_NOT_ENABLED:
+        return "Disable Slot for a never-enabled slot was not refused as Slot Not Enabled"
+    ports = list(PORT.finditer(output))
+    if len(ports) != len(DEVICES) or int(ok.group(1)) != len(DEVICES):
+        return f"{len(ports)} PORT lines and ports_connected={ok.group(1)}, want {len(DEVICES)}"
+    seen = []
+    for port in ports:
+        number = int(port.group(1))
+        seen.append(number)
+        if port.group(2) != "2" or port.group(3) != "full":
+            return f"port {number} reported as usb{port.group(2)} {port.group(3)}-speed"
+        if port.group(4) != "0":
+            return f"port {number} was enabled before its reset"
+        if port.group(5) != "1" or int(port.group(6)) != number:
+            return f"port {number} reset without its own Port Status Change event"
+        if port.group(7) != "1" or port.group(8) != "0":
+            return f"port {number} not enabled in U0 after reset"
+    if tuple(seen) != EXPECTED_PORTS:
+        return f"connected ports {seen}, want {list(EXPECTED_PORTS)}"
+    order = [m.start() for m in (begin, caps, protocols, reset, commands, ports[0], ports[-1], ok)]
+    boot = output.find("WOLFOS_BOOT_OK")
+    if order != sorted(order) or boot < order[-1]:
+        return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
+    return None
+
+
+def qemu_command(iso: Path, serial: Path) -> list[str]:
+    cmd = [
+        "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
+        "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
+        "-serial", f"file:{serial}", "-display", "none", "-no-reboot",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-device", "qemu-xhci,id=xhci",
+    ]
+    for device, port in DEVICES:
+        cmd += ["-device", f"{device},bus=xhci.0,port={port}"]
+    return cmd
+
+
+def run(iso: Path) -> bool:
+    with tempfile.TemporaryDirectory(prefix="wolfos-xhci-") as tmp:
+        serial = Path(tmp) / "serial.log"
+        try:
+            result = subprocess.run(qemu_command(iso, serial), capture_output=True, timeout=90, check=False)
+        except subprocess.TimeoutExpired:
+            print("FAIL: xHCI driver smoke timed out")
+            if serial.exists():
+                print(serial.read_text(errors="replace"))
+            return False
+        except FileNotFoundError:
+            print("FAIL: qemu-system-x86_64 missing")
+            return False
+        output = serial.read_text(errors="replace") if serial.exists() else ""
+        print(output)
+        problem = check_evidence(output)
+        if problem is None and result.returncode != 33:
+            problem = f"QEMU exit {result.returncode}, expected 33"
+        if problem is not None:
+            print(f"FAIL: {problem}")
+            print(result.stderr.decode(errors="replace"))
+            return False
+        print(
+            "PASS: native xHCI driver reset QEMU's controller, ran its command and event rings "
+            "through three and one wraps, enabled and disabled a slot, had a never-enabled slot "
+            "refused, reset both connected USB 2 ports with a Port Status Change event each and "
+            "stopped the controller with its pointers cleared"
+        )
+        return True
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: xhci_smoke.py ISO")
+        return 2
+    return 0 if run(Path(sys.argv[1])) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

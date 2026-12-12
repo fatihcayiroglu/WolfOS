@@ -1,0 +1,850 @@
+//! QEMU proof of WolfOS's native xHCI (USB host controller) driver core.
+//!
+//! The BSP, with interrupts disabled and the APs parked, finds the single
+//! xHCI function (class 0c:03:30) on bus 0 and maps the pages its own
+//! capability registers point to: capability/operational/port registers,
+//! the runtime page holding interrupter 0 and the doorbell page. It then:
+//!
+//! - decodes the capability registers and walks the extended capability
+//!   list, grouping the root hub ports by Supported Protocol, and takes the
+//!   controller from firmware through USB Legacy Support if present,
+//! - halts the controller (firmware may have left it running), resets it
+//!   and waits for Controller Not Ready to clear,
+//! - builds a Device Context Base Address Array, an 8-entry command ring
+//!   closed by a Link TRB and a 16-entry event ring with its segment table,
+//!   all in kernel-owned frames, and runs the controller polled,
+//! - issues 20 No-Op commands, Enable Slot, Disable Slot, and Disable Slot
+//!   for a slot that was never enabled (refused as Slot Not Enabled); every
+//!   completion must name the command TRB's own address, the command ring
+//!   wraps three times through its Link TRB and the event ring once,
+//! - finds the connected root hub ports, resets each USB 2 port with a
+//!   device and requires a Port Status Change event for that port and the
+//!   port enabled in U0 afterwards.
+//!
+//! It then stops and resets the controller again, checks the ring and array
+//! pointers read back cleared, turns bus mastering off, returns every frame
+//! and unmaps the pages.
+//!
+//! This is a proof flavor, not production binding: DMA goes to kernel frames
+//! without an IOMMU domain, so `driver_security::native_binding_available`
+//! stays false. Events are polled; no device is addressed or configured.
+
+use core::sync::atomic::{Ordering, fence};
+use limine::memmap::Entry;
+use x86_64::VirtAddr;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{OffsetPageTable, PageTable};
+
+use crate::ioapic_probe::{map_device_page, unmap_device_page};
+use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::qemu_pci_write::config_write_u16;
+use crate::xhci_layout::{
+    self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap, TRB_BYTES,
+    Trb,
+};
+use crate::{pmm, serial};
+
+/// Register, runtime and doorbell pages; distinct from every other proof slot.
+const REGISTER_SLOT: u64 = 0x0000_4000_001c_0000;
+const RUNTIME_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
+const DOORBELL_SLOT: u64 = REGISTER_SLOT + 2 * PAGE_BYTES as u64;
+const XHCI_CLASS: u32 = 0x0c_03_30;
+const PCI_COMMAND: u8 = 0x04;
+const COMMAND_MEMORY: u16 = 1 << 1;
+const COMMAND_BUS_MASTER: u16 = 1 << 2;
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+/// The largest register window this driver accepts the capability
+/// registers to describe.
+const WINDOW: usize = 0x1_0000;
+const COMMAND_ENTRIES: u16 = 8;
+const EVENT_ENTRIES: u16 = 16;
+const NOOPS: usize = 20;
+const MAX_SLOTS_WANTED: u8 = 8;
+/// A slot the proof never enables.
+const NOT_ENABLED_SLOT: u8 = 2;
+const MAX_RESET_PORTS: usize = 4;
+const WAIT_SPINS: u64 = 50_000_000;
+
+/// Frame roles.
+const DCBAA: usize = 0;
+const COMMANDS: usize = 1;
+const EVENTS: usize = 2;
+const ERST: usize = 3;
+const FRAMES: usize = 4;
+
+fn fail(reason: &str) -> bool {
+    serial::write_fmt(format_args!("WOLFOS_XHCI_ERROR reason={}\n", reason));
+    false
+}
+
+fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    let (cr3_frame, _) = Cr3::read();
+    let pml4_va = hhdm
+        .checked_add(cr3_frame.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())?;
+    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
+    // SAFETY: CR3 is the live root reachable through the HHDM; the BSP runs
+    // alone with interrupts disabled and is the only page-table writer.
+    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+}
+
+fn page_of(offset: usize) -> u64 {
+    (offset & !(PAGE_BYTES - 1)) as u64
+}
+
+/// The three mapped register pages, addressed by BAR offset.
+#[derive(Clone, Copy)]
+struct Regs {
+    cap_length: usize,
+    runtime: usize,
+    doorbell: usize,
+}
+
+impl Regs {
+    fn at(slot: u64, page_offset: usize) -> u64 {
+        slot + (page_offset % PAGE_BYTES) as u64
+    }
+
+    fn cap(offset: usize) -> u32 {
+        // SAFETY: the first register page stays mapped uncached for the
+        // whole proof and every offset read through here is below a page.
+        unsafe { (Self::at(REGISTER_SLOT, offset) as *const u32).read_volatile() }
+    }
+
+    fn cap_write(offset: usize, value: u32) {
+        // SAFETY: as in `cap`.
+        unsafe { (Self::at(REGISTER_SLOT, offset) as *mut u32).write_volatile(value) }
+    }
+
+    fn op(self, offset: usize) -> u32 {
+        Self::cap(self.cap_length + offset)
+    }
+
+    fn op_write(self, offset: usize, value: u32) {
+        Self::cap_write(self.cap_length + offset, value)
+    }
+
+    fn op_write64(self, offset: usize, value: u64) {
+        // Low half first: QEMU latches CRCR and the ring pointers on the
+        // high half.
+        self.op_write(offset, value as u32);
+        self.op_write(offset + 4, (value >> 32) as u32);
+    }
+
+    fn op_read64(self, offset: usize) -> u64 {
+        u64::from(self.op(offset)) | (u64::from(self.op(offset + 4)) << 32)
+    }
+
+    fn interrupter(self, offset: usize) -> u64 {
+        Self::at(
+            RUNTIME_SLOT,
+            self.runtime + layout::RT_INTERRUPTER0 + offset,
+        )
+    }
+
+    fn ir(self, offset: usize) -> u32 {
+        // SAFETY: interrupter 0 lies inside the mapped runtime page
+        // (checked before mapping).
+        unsafe { (self.interrupter(offset) as *const u32).read_volatile() }
+    }
+
+    fn ir_write(self, offset: usize, value: u32) {
+        // SAFETY: as in `ir`.
+        unsafe { (self.interrupter(offset) as *mut u32).write_volatile(value) }
+    }
+
+    fn ir_write64(self, offset: usize, value: u64) {
+        self.ir_write(offset, value as u32);
+        self.ir_write(offset + 4, (value >> 32) as u32);
+    }
+
+    fn ir_read64(self, offset: usize) -> u64 {
+        u64::from(self.ir(offset)) | (u64::from(self.ir(offset + 4)) << 32)
+    }
+
+    fn ring_command_doorbell(self) {
+        // Ring entries are ordinary stores to write-back memory; the fence
+        // keeps them ahead of the uncached doorbell store.
+        fence(Ordering::SeqCst);
+        // SAFETY: doorbell 0 lies inside the mapped doorbell page.
+        unsafe { (Self::at(DOORBELL_SLOT, self.doorbell) as *mut u32).write_volatile(0) }
+    }
+
+    fn usbsts(self) -> u32 {
+        self.op(layout::OP_USBSTS)
+    }
+
+    fn portsc(self, caps: &Capabilities, port: u8) -> u32 {
+        Self::cap(caps.port_register(port))
+    }
+
+    fn portsc_write(self, caps: &Capabilities, port: u8, value: u32) {
+        Self::cap_write(caps.port_register(port), value)
+    }
+}
+
+fn wait(done: impl Fn() -> bool) -> bool {
+    for _ in 0..WAIT_SPINS {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Kernel-owned frames for the array and rings, reached through the HHDM.
+struct Frames {
+    phys: [u64; FRAMES],
+    count: usize,
+    hhdm: u64,
+}
+
+impl Frames {
+    fn allocate(hhdm: u64) -> Option<Self> {
+        let mut frames = Self {
+            phys: [0; FRAMES],
+            count: 0,
+            hhdm,
+        };
+        while frames.count < FRAMES {
+            let Some(frame) = pmm::allocate_frame() else {
+                frames.release();
+                return None;
+            };
+            frames.phys[frames.count] = frame;
+            frames.count += 1;
+            frames.page(frames.count - 1).fill(0);
+        }
+        Some(frames)
+    }
+
+    fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
+        // SAFETY: the frame was allocated for this proof and is mapped by
+        // the HHDM; callers never hold two references to one role at once.
+        unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
+    }
+
+    fn trb_address(&self, role: usize, index: u16) -> u64 {
+        self.phys[role] + u64::from(index) * TRB_BYTES as u64
+    }
+
+    fn write_trb(&self, role: usize, index: u16, trb: Trb) {
+        let entry = (self.hhdm + self.trb_address(role, index)) as *mut u32;
+        let words = trb.words();
+        // Control (with the cycle bit) last, so the controller never sees a
+        // valid cycle bit over a half-written TRB.
+        for (word_index, word) in words.iter().enumerate().take(3) {
+            // SAFETY: the TRB lies inside this frame.
+            unsafe { entry.add(word_index).write_volatile(*word) };
+        }
+        fence(Ordering::Release);
+        // SAFETY: as above.
+        unsafe { entry.add(3).write_volatile(words[3]) };
+    }
+
+    fn read_trb(&self, role: usize, index: u16) -> Trb {
+        let entry = (self.hhdm + self.trb_address(role, index)) as *const u32;
+        let mut words = [0u32; 4];
+        // Control first: it carries the cycle bit that hands the TRB over.
+        // SAFETY: the TRB lies inside this frame.
+        words[3] = unsafe { entry.add(3).read_volatile() };
+        fence(Ordering::Acquire);
+        for (word_index, word) in words.iter_mut().enumerate().take(3) {
+            // SAFETY: as above.
+            *word = unsafe { entry.add(word_index).read_volatile() };
+        }
+        Trb::from_words(words)
+    }
+
+    fn release(&mut self) -> bool {
+        let mut released = true;
+        while self.count > 0 {
+            self.count -= 1;
+            released &= pmm::free_frame(self.phys[self.count]).is_ok();
+        }
+        released
+    }
+}
+
+struct Controller<'a> {
+    regs: Regs,
+    caps: Capabilities,
+    frames: &'a Frames,
+    commands: CommandRing,
+    events: EventRing,
+    port_events: [u8; MAX_RESET_PORTS],
+    port_event_count: usize,
+}
+
+impl Controller<'_> {
+    /// Wait for the next event, hand its entry back and acknowledge the
+    /// interrupter, which stays disabled: the driver polls.
+    fn next_event(&mut self) -> Result<Event, &'static str> {
+        let mut found = None;
+        let frames = self.frames;
+        let index = self.events.dequeue;
+        let events = self.events;
+        let seen = wait(|| {
+            let trb = frames.read_trb(EVENTS, index);
+            events.is_new(&trb)
+        });
+        if seen {
+            found = Some(frames.read_trb(EVENTS, index));
+        }
+        let Some(trb) = found else {
+            return Err(
+                if self.regs.usbsts() & (layout::USBSTS_HSE | layout::USBSTS_HCE) != 0 {
+                    "controller_error_status"
+                } else {
+                    "event_timeout"
+                },
+            );
+        };
+        let erdp = self.events.consume();
+        self.regs.ir_write64(layout::IR_ERDP, erdp);
+        self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        self.regs.op_write(layout::OP_USBSTS, layout::USBSTS_EINT);
+        Ok(layout::parse_event(&trb))
+    }
+
+    /// Place one command, ring doorbell 0 and wait for its completion,
+    /// which must name the command TRB itself.
+    fn execute(
+        &mut self,
+        build: impl FnOnce(bool) -> Result<Trb, &'static str>,
+    ) -> Result<(u8, u8), &'static str> {
+        let placement = self.commands.place();
+        if let Some((index, cycle)) = placement.link {
+            let target = self.frames.phys[COMMANDS];
+            let link = layout::link(target, cycle).map_err(|error| error.reason())?;
+            self.frames.write_trb(COMMANDS, index, link);
+        }
+        let trb = build(placement.cycle)?;
+        let address = self.frames.trb_address(COMMANDS, placement.index);
+        self.frames.write_trb(COMMANDS, placement.index, trb);
+        self.regs.ring_command_doorbell();
+        loop {
+            match self.next_event()? {
+                Event::CommandCompletion {
+                    command,
+                    code,
+                    slot,
+                } => {
+                    if command != address {
+                        return Err("completion_for_other_command");
+                    }
+                    return Ok((code, slot));
+                }
+                Event::PortStatusChange { port, .. } => self.note_port_event(port)?,
+                Event::Other { .. } => return Err("unexpected_event"),
+            }
+        }
+    }
+
+    fn note_port_event(&mut self, port: u8) -> Result<(), &'static str> {
+        if port == 0 || port > self.caps.ports || self.port_event_count == MAX_RESET_PORTS {
+            return Err("port_event_out_of_range");
+        }
+        self.port_events[self.port_event_count] = port;
+        self.port_event_count += 1;
+        Ok(())
+    }
+}
+
+struct PortEvidence {
+    port: u8,
+    major: u8,
+    speed: u32,
+    enabled_before: bool,
+    enabled_after: bool,
+    link_after: u32,
+    event_port: u8,
+}
+
+struct Evidence {
+    caps: Capabilities,
+    map: PortMap,
+    legacy_handoff: bool,
+    was_running: bool,
+    pagesize: u32,
+    max_slots: u32,
+    enabled_slot: u8,
+    enable_cc: u8,
+    disable_cc: u8,
+    not_enabled_cc: u8,
+    command_wraps: u32,
+    event_wraps: u32,
+    events: u64,
+    connected: usize,
+    ports: [Option<PortEvidence>; MAX_RESET_PORTS],
+    registers_cleared: bool,
+}
+
+fn stop_and_reset(regs: Regs) -> Result<(), &'static str> {
+    let command = regs.op(layout::OP_USBCMD);
+    regs.op_write(
+        layout::OP_USBCMD,
+        command & !(layout::USBCMD_RS | layout::USBCMD_INTE),
+    );
+    if !wait(|| regs.usbsts() & layout::USBSTS_HCH != 0) {
+        return Err("halt_timeout");
+    }
+    regs.op_write(layout::OP_USBCMD, layout::USBCMD_HCRST);
+    if !wait(|| {
+        regs.op(layout::OP_USBCMD) & layout::USBCMD_HCRST == 0
+            && regs.usbsts() & layout::USBSTS_CNR == 0
+    }) {
+        return Err("reset_timeout");
+    }
+    Ok(())
+}
+
+fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'static str> {
+    let error = |error: layout::LayoutError| error.reason();
+    caps.require_no_scratchpad().map_err(error)?;
+    let map =
+        layout::walk_protocols(caps.xecp, PAGE_BYTES, caps.ports, Regs::cap).map_err(error)?;
+    if !map.covers(caps.ports) {
+        return Err("ports_without_protocol");
+    }
+
+    // Take the controller from firmware first, if it says it can own it.
+    let mut legacy_handoff = false;
+    if let Some(at) = map.legacy_support {
+        Regs::cap_write(at, Regs::cap(at) | layout::LEGSUP_OS_OWNED);
+        if !wait(|| Regs::cap(at) & layout::LEGSUP_BIOS_OWNED == 0) {
+            return Err("bios_handoff_timeout");
+        }
+        legacy_handoff = true;
+    }
+
+    let was_running = regs.usbsts() & layout::USBSTS_HCH == 0;
+    stop_and_reset(regs)?;
+    if regs.usbsts() & layout::USBSTS_HCH == 0 {
+        return Err("not_halted_after_reset");
+    }
+    let pagesize = regs.op(layout::OP_PAGESIZE);
+    if pagesize & 1 == 0 {
+        return Err("4k_pages_unsupported");
+    }
+
+    let max_slots = layout::max_slots_enabled(caps.slots, MAX_SLOTS_WANTED);
+    regs.op_write(layout::OP_CONFIG, max_slots);
+    let dcbaa =
+        layout::dcbaap(caps.reachable(frames.phys[DCBAA]).map_err(error)?).map_err(error)?;
+    regs.op_write64(layout::OP_DCBAAP, dcbaa);
+    if regs.op_read64(layout::OP_DCBAAP) != dcbaa {
+        return Err("dcbaap_readback");
+    }
+    let commands = CommandRing::new(COMMAND_ENTRIES).map_err(error)?;
+    let command_base = caps.reachable(frames.phys[COMMANDS]).map_err(error)?;
+    regs.op_write64(
+        layout::OP_CRCR,
+        layout::crcr(command_base, commands.cycle).map_err(error)?,
+    );
+
+    let event_base = caps.reachable(frames.phys[EVENTS]).map_err(error)?;
+    let events = EventRing::new(event_base, EVENT_ENTRIES).map_err(error)?;
+    let entry = layout::erst_entry(event_base, EVENT_ENTRIES).map_err(error)?;
+    let erst = frames.page(ERST);
+    for (index, word) in entry.iter().enumerate() {
+        erst[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let erst_base = caps.reachable(frames.phys[ERST]).map_err(error)?;
+    // Interrupter 0 polled: IE stays clear. ERSTBA last, as the
+    // specification orders it.
+    regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+    regs.ir_write(layout::IR_ERSTSZ, 1);
+    regs.ir_write64(layout::IR_ERDP, events.erdp());
+    regs.ir_write64(layout::IR_ERSTBA, erst_base);
+    if regs.ir_read64(layout::IR_ERSTBA) != erst_base {
+        return Err("erstba_readback");
+    }
+
+    regs.op_write(layout::OP_USBCMD, layout::USBCMD_RS);
+    if !wait(|| regs.usbsts() & layout::USBSTS_HCH == 0) {
+        return Err("run_timeout");
+    }
+    if regs.usbsts() & (layout::USBSTS_HSE | layout::USBSTS_HCE) != 0 {
+        return Err("controller_error_status");
+    }
+    // Nothing may be on the event ring before the first command.
+    if events.is_new(&frames.read_trb(EVENTS, 0)) {
+        return Err("stray_event_before_commands");
+    }
+
+    let mut controller = Controller {
+        regs,
+        caps,
+        frames,
+        commands,
+        events,
+        port_events: [0; MAX_RESET_PORTS],
+        port_event_count: 0,
+    };
+    for _ in 0..NOOPS {
+        let (code, _) = controller.execute(|cycle| Ok(layout::noop_command(cycle)))?;
+        if code != layout::CC_SUCCESS {
+            return Err("noop_failed");
+        }
+    }
+    let (enable_cc, enabled_slot) = controller.execute(|cycle| Ok(layout::enable_slot(cycle)))?;
+    if enable_cc != layout::CC_SUCCESS || enabled_slot == 0 || u32::from(enabled_slot) > max_slots {
+        return Err("enable_slot_failed");
+    }
+    if enabled_slot == NOT_ENABLED_SLOT {
+        return Err("enabled_the_probe_slot");
+    }
+    let (disable_cc, _) = controller.execute(|cycle| {
+        layout::disable_slot(enabled_slot, cycle).map_err(|error| error.reason())
+    })?;
+    if disable_cc != layout::CC_SUCCESS {
+        return Err("disable_slot_failed");
+    }
+    let (not_enabled_cc, _) = controller.execute(|cycle| {
+        layout::disable_slot(NOT_ENABLED_SLOT, cycle).map_err(|error| error.reason())
+    })?;
+    if not_enabled_cc != layout::CC_SLOT_NOT_ENABLED {
+        return Err("disable_of_unenabled_slot_not_refused");
+    }
+    if controller.commands.wraps < 3 {
+        return Err("command_ring_did_not_wrap");
+    }
+    if controller.port_event_count != 0 {
+        return Err("port_event_before_port_reset");
+    }
+
+    // Root hub ports: reset every connected USB 2 port (USB 3 ports enable
+    // on connect) and require its Port Status Change event.
+    let mut connected = 0;
+    let mut ports: [Option<PortEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
+    for port in 1..=caps.ports {
+        let before = layout::port_status(regs.portsc(&caps, port));
+        if !before.powered {
+            return Err("port_not_powered");
+        }
+        if !before.connected {
+            continue;
+        }
+        if connected == MAX_RESET_PORTS {
+            return Err("too_many_connected_ports");
+        }
+        let major = map.major_of(port).ok_or("port_without_protocol")?;
+        if before.changes != 0 {
+            let value = layout::port_write(regs.portsc(&caps, port), before.changes);
+            regs.portsc_write(&caps, port, value);
+        }
+        let mut event_port = 0;
+        if major == 2 {
+            let value = layout::port_write(regs.portsc(&caps, port), layout::PORTSC_PR);
+            regs.portsc_write(&caps, port, value);
+            if !wait(|| {
+                let status = regs.portsc(&caps, port);
+                status & layout::PORTSC_PRC != 0 && status & layout::PORTSC_PR == 0
+            }) {
+                return Err("port_reset_timeout");
+            }
+            match controller.next_event()? {
+                Event::PortStatusChange {
+                    port: reported,
+                    code,
+                } => {
+                    if code != layout::CC_SUCCESS {
+                        return Err("port_event_failed");
+                    }
+                    event_port = reported;
+                }
+                _ => return Err("port_reset_without_port_event"),
+            }
+            if event_port != port {
+                return Err("port_event_for_other_port");
+            }
+            let value = layout::port_write(regs.portsc(&caps, port), layout::PORTSC_PRC);
+            regs.portsc_write(&caps, port, value);
+        }
+        let after = layout::port_status(regs.portsc(&caps, port));
+        if !after.connected || !after.enabled || after.link_state != layout::PLS_U0 {
+            return Err("port_not_enabled_after_reset");
+        }
+        if after.changes != 0 {
+            return Err("port_change_bits_left_set");
+        }
+        ports[connected] = Some(PortEvidence {
+            port,
+            major,
+            speed: after.speed,
+            enabled_before: before.enabled,
+            enabled_after: after.enabled,
+            link_after: after.link_state,
+            event_port,
+        });
+        connected += 1;
+    }
+    if connected == 0 {
+        return Err("no_connected_port");
+    }
+
+    let command_wraps = controller.commands.wraps;
+    let event_wraps = controller.events.wraps;
+    let events_consumed = controller.events.consumed;
+    if event_wraps < 1 {
+        return Err("event_ring_did_not_wrap");
+    }
+    // Nothing further may be pending.
+    if controller
+        .events
+        .is_new(&frames.read_trb(EVENTS, controller.events.dequeue))
+    {
+        return Err("stray_event_after_proof");
+    }
+
+    stop_and_reset(regs)?;
+    let registers_cleared = regs.op_read64(layout::OP_DCBAAP) == 0
+        && regs.op_read64(layout::OP_CRCR) == 0
+        && regs.ir_read64(layout::IR_ERSTBA) == 0
+        && regs.ir(layout::IR_ERSTSZ) == 0
+        && regs.op(layout::OP_USBCMD) & layout::USBCMD_RS == 0;
+    if !registers_cleared {
+        return Err("registers_not_cleared_by_reset");
+    }
+
+    Ok(Evidence {
+        caps,
+        map,
+        legacy_handoff,
+        was_running,
+        pagesize,
+        max_slots,
+        enabled_slot,
+        enable_cc,
+        disable_cc,
+        not_enabled_cc,
+        command_wraps,
+        event_wraps,
+        events: events_consumed,
+        connected,
+        ports,
+        registers_cleared,
+    })
+}
+
+/// Halt and reset the controller and stop it mastering the bus, whatever
+/// `run` reached.
+fn quiesce(function: PciAddress, original_command: u16, regs: Option<Regs>) -> bool {
+    let stopped = regs.is_none_or(|regs| stop_and_reset(regs).is_ok());
+    let command = original_command & !COMMAND_BUS_MASTER;
+    config_write_u16(function, PCI_COMMAND, command);
+    stopped && (config_read_u32(function, PCI_COMMAND) as u16) == command
+}
+
+fn range(map: &PortMap, major: u8, out: &mut [u8; 8]) -> usize {
+    let Some((first, last)) = map.range(major) else {
+        out[..4].copy_from_slice(b"none");
+        return 4;
+    };
+    let mut len = 0;
+    for value in [first, last] {
+        if len > 0 {
+            out[len] = b'-';
+            len += 1;
+        }
+        if value >= 10 {
+            out[len] = b'0' + value / 10 % 10;
+            len += 1;
+        }
+        out[len] = b'0' + value % 10;
+        len += 1;
+    }
+    len
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+    x86_64::instructions::interrupts::disable();
+    let Some(function) = pci::qemu_single_class_on_bus0(XHCI_CLASS) else {
+        return fail("no_single_xhci_function");
+    };
+    let config = config_snapshot(function);
+    let dword = |at: usize| {
+        u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]])
+    };
+    let (vendor, device) = (dword(0) as u16, (dword(0) >> 16) as u16);
+    let original_command = dword(4) as u16;
+    let bar_low = dword(0x10);
+    if bar_low & 0x7 != 0b100 {
+        return fail("bar0_not_64bit_memory");
+    }
+    let bar0 = u64::from(bar_low & !0xf) | (u64::from(dword(0x14)) << 32);
+    if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
+        return fail("bar0_not_assigned");
+    }
+    let Some(mut mapper) = mapper(hhdm) else {
+        return fail("invalid_cr3_or_hhdm");
+    };
+    // Memory decoding on (firmware normally leaves it on) before the first
+    // register read; bus mastering waits for the rings.
+    config_write_u16(
+        function,
+        PCI_COMMAND,
+        original_command | COMMAND_MEMORY | COMMAND_INTX_DISABLE,
+    );
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, REGISTER_SLOT, bar0) {
+        quiesce(function, original_command, None);
+        return fail(reason);
+    }
+    let mut words = [0u32; layout::CAP_WORDS];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = Regs::cap(4 * index);
+    }
+    let caps = match layout::decode_capabilities(words, WINDOW) {
+        Ok(caps) => caps,
+        Err(error) => {
+            let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+            quiesce(function, original_command, None);
+            return fail(error.reason());
+        }
+    };
+    // Operational and port registers on the first page; interrupter 0 and
+    // doorbell 0 each inside one page.
+    let in_one_page = |start: usize, len: usize| page_of(start) == page_of(start + len - 1);
+    if caps.port_register(caps.ports) + layout::PORT_STRIDE > PAGE_BYTES
+        || !in_one_page(
+            caps.runtime + layout::RT_INTERRUPTER0,
+            layout::INTERRUPTER_BYTES,
+        )
+    {
+        let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+        quiesce(function, original_command, None);
+        return fail("registers_span_pages");
+    }
+    let runtime_page = bar0 + page_of(caps.runtime + layout::RT_INTERRUPTER0);
+    let doorbell_page = bar0 + page_of(caps.doorbell);
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, RUNTIME_SLOT, runtime_page) {
+        let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+        quiesce(function, original_command, None);
+        return fail(reason);
+    }
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, DOORBELL_SLOT, doorbell_page) {
+        let _ = unmap_device_page(&mut mapper, RUNTIME_SLOT, runtime_page);
+        let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
+        quiesce(function, original_command, None);
+        return fail(reason);
+    }
+    let regs = Regs {
+        cap_length: caps.cap_length,
+        runtime: caps.runtime,
+        doorbell: caps.doorbell,
+    };
+    let unmap_all = |mapper: &mut OffsetPageTable<'static>| {
+        unmap_device_page(mapper, DOORBELL_SLOT, doorbell_page)
+            & unmap_device_page(mapper, RUNTIME_SLOT, runtime_page)
+            & unmap_device_page(mapper, REGISTER_SLOT, bar0)
+    };
+    let frames_before = pmm::statistics().allocated_frames;
+    let Some(mut frames) = Frames::allocate(hhdm) else {
+        quiesce(function, original_command, Some(regs));
+        unmap_all(&mut mapper);
+        return fail("frame_allocation_failed");
+    };
+
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_BEGIN bdf={:02x}:{:02x}.{} vendor={:#06x} device={:#06x} bar0={:#x} bus_master_was_on={}\n",
+        function.bus,
+        function.device,
+        function.function,
+        vendor,
+        device,
+        bar0,
+        u8::from(original_command & COMMAND_BUS_MASTER != 0),
+    ));
+
+    config_write_u16(
+        function,
+        PCI_COMMAND,
+        original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
+    );
+    let outcome = run(&frames, regs, caps);
+    let quiesced = quiesce(function, original_command, Some(regs));
+    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    let unmapped = unmap_all(&mut mapper);
+
+    let evidence = match outcome {
+        Ok(evidence) => evidence,
+        Err(reason) => return fail(reason),
+    };
+    if !quiesced {
+        return fail("controller_not_quiesced");
+    }
+    if !returned {
+        return fail("frames_not_returned");
+    }
+    if !unmapped {
+        return fail("unmap_failed");
+    }
+    let caps = evidence.caps;
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_CAPS version={:#06x} caplength={:#x} slots={} interrupters={} ports={} erst_max={} scratchpad={} ac64={} context_bytes={} runtime={:#x} doorbell={:#x}\n",
+        caps.version,
+        caps.cap_length,
+        caps.slots,
+        caps.interrupters,
+        caps.ports,
+        caps.erst_max,
+        caps.scratchpad,
+        u8::from(caps.ac64),
+        caps.context_bytes,
+        caps.runtime,
+        caps.doorbell,
+    ));
+    let (mut usb3, mut usb2) = ([0u8; 8], [0u8; 8]);
+    let usb3_len = range(&evidence.map, 3, &mut usb3);
+    let usb2_len = range(&evidence.map, 2, &mut usb2);
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_PROTOCOLS usb3={} usb2={} legacy_support={} bios_handoff={}\n",
+        core::str::from_utf8(&usb3[..usb3_len]).unwrap_or("?"),
+        core::str::from_utf8(&usb2[..usb2_len]).unwrap_or("?"),
+        u8::from(evidence.map.legacy_support.is_some()),
+        u8::from(evidence.legacy_handoff),
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_RESET was_running={} halted=1 reset=1 cnr=0 pagesize={} max_slots_enabled={}\n",
+        u8::from(evidence.was_running),
+        if evidence.pagesize & 1 != 0 { 4096 } else { 0 },
+        evidence.max_slots,
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_COMMANDS noop={} command_ring_entries={} command_wraps={} event_ring_entries={} event_wraps={} enabled_slot={} enable_slot_cc={} disable_slot_cc={} not_enabled_slot={} not_enabled_cc={}\n",
+        NOOPS,
+        COMMAND_ENTRIES,
+        evidence.command_wraps,
+        EVENT_ENTRIES,
+        evidence.event_wraps,
+        evidence.enabled_slot,
+        evidence.enable_cc,
+        evidence.disable_cc,
+        NOT_ENABLED_SLOT,
+        evidence.not_enabled_cc,
+    ));
+    for port in evidence.ports.iter().flatten() {
+        serial::write_fmt(format_args!(
+            "WOLFOS_XHCI_PORT port={} protocol=usb{} speed={} enabled_before={} reset={} event_port={} enabled_after={} link_after={}\n",
+            port.port,
+            port.major,
+            layout::speed_name(port.speed),
+            u8::from(port.enabled_before),
+            u8::from(port.major == 2),
+            port.event_port,
+            u8::from(port.enabled_after),
+            port.link_after,
+        ));
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_OK ports_connected={} events={} stopped=1 registers_cleared={} bus_master_left=0 frames_returned=1 unmapped=1\n",
+        evidence.connected,
+        evidence.events,
+        u8::from(evidence.registers_cleared),
+    ));
+    true
+}

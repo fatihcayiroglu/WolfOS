@@ -102,7 +102,7 @@ pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> 
 /// QEMU-only driver proofs: the single function on bus 0 whose class,
 /// subclass and programming interface are `class` (as the top 24 bits of
 /// configuration dword 0x08). None if absent or if more than one matches.
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke", feature = "xhci-smoke"))]
 pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
     let mut found = None;
     for device in 0..32u8 {
@@ -130,7 +130,7 @@ pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
 
 /// QEMU-only interrupt proofs: the function's whole legacy configuration
 /// header.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke", feature = "xhci-smoke"))]
 pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     let mut config = [0u8; 256];
     for offset in (0..256).step_by(4) {
@@ -141,7 +141,7 @@ pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
 }
 
 /// QEMU-only interrupt proofs: read one aligned dword of configuration space.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke", feature = "xhci-smoke"))]
 pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
 }

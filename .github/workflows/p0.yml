@@ -292,6 +292,8 @@ jobs:
         run: make nvme-msix-ap-smoke
       - name: NVMe driver behind an Intel VT-d domain with least-privilege mappings; DMA to unmapped RAM and to a revoked buffer refused with the controller's source-id
         run: make nvme-iommu-smoke
+      - name: Native xHCI driver core resets QEMU's USB controller, wraps its command and event rings, enables and disables a slot, and resets two USB 2 ports with Port Status Change events
+        run: make xhci-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
