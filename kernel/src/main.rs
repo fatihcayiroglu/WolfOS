@@ -237,7 +237,7 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke", feature = "xhci-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -271,6 +271,21 @@ mod nvme_layout;
 mod nvme_iommu_smoke;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
+// The xHCI proof owns the xHCI function, its bus mastering and three device
+// slots. Its DMA goes to physical frames, so no remapping unit may translate.
+#[cfg(all(
+    feature = "xhci-smoke",
+    any(
+        feature = "nvme-iommu-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings live at untranslated physical addresses");
+#[cfg(feature = "xhci-smoke")]
+mod xhci_layout;
+#[cfg(feature = "xhci-smoke")]
+mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
@@ -1500,6 +1515,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "nvme-iommu-smoke")]
     if !nvme_iommu_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "xhci-smoke")]
+    if !xhci_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_XHCI_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]
