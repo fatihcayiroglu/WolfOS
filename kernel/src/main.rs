@@ -225,6 +225,12 @@ mod compositor;
 // WolfDesktop input routing over the compositor; host-tested, no caller yet.
 #[allow(dead_code)]
 mod desktop_input;
+// Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
+#[allow(dead_code)]
+mod hid_keymap;
+// WolfTerminal as an editable desktop window; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal_window;
 #[cfg(feature = "qemu-stdvga-compositor-smoke")]
 mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]

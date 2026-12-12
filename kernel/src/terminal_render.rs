@@ -10,7 +10,7 @@
 
 #[cfg(test)]
 #[path = "terminal.rs"]
-mod terminal;
+pub mod terminal;
 #[cfg(not(test))]
 use crate::terminal;
 
