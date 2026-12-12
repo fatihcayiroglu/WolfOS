@@ -9,7 +9,8 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
         pagesize=4096, max_slots=8, noop=20, cmd_wraps=3, ev_wraps=1, slot=1, enable_cc=1,
         disable_cc=1, not_enabled_cc=11, ports=((5, 0, 5), (7, 0, 7)), protocol="2",
         speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False,
-        devices=None, wait="WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=3"):
+        devices=None, wait="WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=3",
+        type_wait="WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3"):
     caps = caps or ("version=0x0100 caplength=0x40 slots=64 interrupters=16 ports=8 erst_max=1 "
                     "scratchpad=0 ac64=1 context_bytes=32 runtime=0x1000 doorbell=0x2000")
     lines = [
@@ -39,6 +40,8 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
     )
     if swap:
         lines[2], lines[3] = lines[3], lines[2]
+    if type_wait:
+        lines.insert(2, type_wait)
     if wait:
         lines.insert(2, wait)
     if extra:
@@ -63,6 +66,16 @@ def keyboard(port=5, modifiers="0x00", keys="04", letters="a", press_length=8,
             f"press_modifiers={modifiers} press_keys={keys} press_letters={letters} "
             f"press_length={press_length} release_empty={release_empty} "
             f"release_length={release_length}")
+
+
+def typed(port=5, reports=14, rollovers=0, presses=7, backspaces=1, unmapped=0, entries=8,
+          trbs=None, wraps=None, text="help", command="help"):
+    trbs = 2 + reports if trbs is None else trbs
+    wraps = (trbs - 1) // (entries - 1) if wraps is None else wraps
+    return (f"WOLFOS_XHCI_TYPED port={port} reports={reports} rollovers={rollovers} "
+            f"presses={presses} backspaces={backspaces} unmapped={unmapped} "
+            f"ring_entries={entries} ring_trbs={trbs} ring_wraps={wraps} text={text} "
+            f"command={command}")
 
 
 def idle(port=7, idle_ms=4, length=6, report="000000000000"):
@@ -120,9 +133,10 @@ def tablet_descriptor(port=7, raw=TABLET_DESCRIPTOR, kind="pointer", input_bits=
     return report_descriptor(port, raw, kind, layout, input_bits, 0, 4, 2, length, report_ids)
 
 
-def kb_hid(report=None, cfg=None, layout=None):
+def kb_hid(report=None, cfg=None, layout=None, line=None):
     parts = [cfg or configured(), layout if layout is not None else kb_descriptor(),
-             report if report is not None else keyboard()]
+             report if report is not None else keyboard(),
+             line if line is not None else typed()]
     return "\n".join(part for part in parts if part)
 
 
@@ -306,7 +320,7 @@ class HidEvidenceTests(unittest.TestCase):
                     keyboard(port=7)):
             self.rejected(self.with_devices(keyboard_hid=kb_hid(bad)))
         self.rejected(self.with_devices(keyboard_hid=kb_hid("")))
-        self.rejected(self.with_devices(keyboard_hid=kb_hid() + "\n" + keyboard()))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(line="") + "\n" + keyboard()))
 
     def test_tablet_idle_report(self):
         for bad in (idle(report="010000000000"), idle(length=8, report="0000000000000000"),
@@ -358,6 +372,31 @@ class HidEvidenceTests(unittest.TestCase):
         self.assertIsNone(check_report_descriptor(layout, None, idle_line))
         wrong = REPORT_DESCRIPTOR.search(tablet_descriptor(idle_x=0x1235))
         self.assertIsNotNone(check_report_descriptor(wrong, None, idle_line))
+
+    def test_typed_line_must_read_help_through_a_wrapped_ring(self):
+        self.assertIsNone(check_evidence(self.with_devices(keyboard_hid=kb_hid(line=typed(reports=7)))))
+        for bad in (typed(text="helxp"), typed(text="hel"), typed(command="unknown"),
+                    typed(presses=6), typed(backspaces=0), typed(rollovers=1),
+                    typed(unmapped=1), typed(entries=32), typed(reports=6, presses=7),
+                    typed(reports=49), typed(trbs=15), typed(wraps=3), typed(reports=4,
+                    presses=4, wraps=None), typed(port=7)):
+            self.rejected(self.with_devices(keyboard_hid=kb_hid(line=bad)))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(line="")))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(line=typed() + "\n" + typed())))
+        # The typed line after the tablet, or its wait line missing, early
+        # or doubled.
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(line=""),
+                                        tablet_hid=tablet_hid() + "\n" + typed()))
+        self.rejected(self.with_devices(type_wait=""))
+        early = "WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3"
+        moved = self.with_devices(type_wait="").replace(
+            "WOLFOS_XHCI_HID_WAIT", early + "\nWOLFOS_XHCI_HID_WAIT", 1)
+        self.rejected(moved)
+        output = self.with_devices()
+        self.rejected(output.replace(early, early + "\n" + early, 1))
+        late = self.with_devices(type_wait="").replace(
+            "WOLFOS_XHCI_OK", early + "\nWOLFOS_XHCI_OK", 1)
+        self.rejected(late)
 
     def test_qemu_gets_a_monitor_only_when_asked(self):
         plain = " ".join(qemu_command(Path("/tmp/x.iso"), Path("/tmp/s.log")))

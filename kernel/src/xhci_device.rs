@@ -304,14 +304,16 @@ pub fn parse_transfer_event(words: [u32; 4]) -> Option<TransferEvent> {
     })
 }
 
-/// A producer's view of a single-segment transfer ring that is never
-/// wrapped: the last entry is kept for a Link TRB, so a ring that would
-/// need one reports `RingFull` instead.
+/// A producer's view of a single-segment transfer ring. The last entry is
+/// kept for a Link TRB: `reserve` never crosses it (a ring that would need
+/// it reports `RingFull`), while `next_wrapping` turns it into the Link TRB
+/// and starts the next lap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferRing {
     pub entries: u16,
     pub enqueue: u16,
     pub cycle: bool,
+    pub wraps: u32,
 }
 
 impl TransferRing {
@@ -320,7 +322,30 @@ impl TransferRing {
             entries,
             enqueue: 0,
             cycle: true,
+            wraps: 0,
         }
+    }
+
+    /// One entry on a ring that wraps. When only the last entry is left,
+    /// it becomes a Link TRB back to entry 0: the caller writes it with the
+    /// returned (old) cycle bit and the toggle flag, after the new entry 0,
+    /// which takes the flipped producer cycle. The consumer must have
+    /// finished with entry 0's previous lap; a caller that waits for each
+    /// TRB's completion before queueing the next always has.
+    pub fn next_wrapping(&mut self) -> Result<(u16, Option<(u16, bool)>), DeviceError> {
+        if self.entries < 2 || self.enqueue >= self.entries {
+            return Err(DeviceError::RingFull);
+        }
+        if self.enqueue == self.entries - 1 {
+            let link = (self.enqueue, self.cycle);
+            self.cycle = !self.cycle;
+            self.enqueue = 1;
+            self.wraps += 1;
+            return Ok((0, Some(link)));
+        }
+        let at = self.enqueue;
+        self.enqueue += 1;
+        Ok((at, None))
     }
 
     /// Reserve `count` consecutive entries; the first index is returned.
@@ -1226,5 +1251,37 @@ mod tests {
         assert_eq!(packet.value, 0x2200);
         assert_eq!(packet.index, 1);
         assert!(packet.device_to_host());
+    }
+
+    #[test]
+    fn wrapping_ring_links_back_and_flips_the_cycle() {
+        let mut ring = TransferRing::new(4);
+        assert_eq!(ring.next_wrapping(), Ok((0, None)));
+        assert_eq!(ring.next_wrapping(), Ok((1, None)));
+        assert_eq!(ring.next_wrapping(), Ok((2, None)));
+        assert!(ring.cycle);
+        // Entry 3 becomes the Link TRB, written with the old cycle.
+        assert_eq!(ring.next_wrapping(), Ok((0, Some((3, true)))));
+        assert!(!ring.cycle);
+        assert_eq!(ring.wraps, 1);
+        assert_eq!(ring.next_wrapping(), Ok((1, None)));
+        assert_eq!(ring.next_wrapping(), Ok((2, None)));
+        assert_eq!(ring.next_wrapping(), Ok((0, Some((3, false)))));
+        assert!(ring.cycle);
+        assert_eq!(ring.wraps, 2);
+        // n TRBs on a ring of e entries wrap (n - 1) / (e - 1) times.
+        let mut ring = TransferRing::new(8);
+        for _ in 0..16 {
+            ring.next_wrapping().unwrap();
+        }
+        assert_eq!(ring.wraps, (16 - 1) / 7);
+        assert_eq!(
+            TransferRing::new(1).next_wrapping(),
+            Err(DeviceError::RingFull)
+        );
+        // `reserve` still never crosses the Link entry.
+        let mut ring = TransferRing::new(4);
+        assert_eq!(ring.reserve(3), Ok(0));
+        assert_eq!(ring.reserve(1), Err(DeviceError::RingFull));
     }
 }

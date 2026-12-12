@@ -193,7 +193,7 @@ mod ps2_keyboard;
 mod ps2_graphics_demo;
 #[cfg(feature = "ps2-graphics-demo")]
 mod graphical_diagnostics;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod graphical_line_editor;
 #[cfg(feature = "ps2-graphics-irq-smoke")]
 mod ps2_scancode_queue;
@@ -286,6 +286,8 @@ compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings liv
 mod xhci_layout;
 #[cfg(feature = "xhci-smoke")]
 mod hid_report;
+#[cfg(feature = "xhci-smoke")]
+mod usb_keyboard;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_device;
 #[cfg(feature = "xhci-smoke")]
