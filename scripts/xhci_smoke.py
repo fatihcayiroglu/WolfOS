@@ -11,8 +11,8 @@ Enabled, wrap the command ring three times and the event ring once, then
 reset both connected USB 2 ports, see a Port Status Change event for each
 and find each enabled in U0. It then addresses each device in a slot of
 its own, reads its device descriptor (first eight bytes, then all of it)
-and its whole configuration descriptor over endpoint 0, and disables the
-slot again. Finally it stops and resets the controller,
+and its whole configuration descriptor over endpoint 0, keeping every slot
+enabled until all devices are done, then disables the slots. Finally it stops and resets the controller,
 checks that the reset cleared its ring and array pointers, turns bus
 mastering off and gives back its frames and mappings.
 

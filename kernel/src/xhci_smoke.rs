@@ -25,7 +25,8 @@
 //!   Device), checks the output context reads Addressed with endpoint 0
 //!   running, reads the device descriptor (its first eight bytes, then all
 //!   of it) and the whole configuration descriptor over endpoint 0 control
-//!   transfers, and disables the slot again.
+//!   transfers, keeps every device's slot while the others are
+//!   enumerated, and then disables the slots.
 //!
 //! It then stops and resets the controller again, checks the ring and array
 //! pointers read back cleared, turns bus mastering off, returns every frame
@@ -783,8 +784,9 @@ fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'st
 }
 
 /// Address every reset port's device in a slot of its own and read its
-/// device and configuration descriptors over endpoint 0, then disable the
-/// slot again. Nothing is configured: no SET_CONFIGURATION is sent.
+/// device and configuration descriptors over endpoint 0; once all are
+/// done, disable the slots. Nothing is configured: no SET_CONFIGURATION is
+/// sent.
 fn enumerate(
     controller: &mut Controller<'_>,
     ports: &[Option<PortEvidence>; MAX_RESET_PORTS],
@@ -893,12 +895,6 @@ fn enumerate(
         )?;
         let config = device::parse_configuration(whole).map_err(reason)?;
 
-        let (disable_cc, _) = controller
-            .execute(|cycle| layout::disable_slot(slot, cycle).map_err(|error| error.reason()))?;
-        if disable_cc != layout::CC_SUCCESS {
-            return Err("disable_device_slot_failed");
-        }
-        frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
         devices[index] = Some(DeviceEvidence {
             port: port.port,
             speed: port.speed,
@@ -909,6 +905,19 @@ fn enumerate(
             config,
             transfers: u32::from(ring.enqueue / 3),
         });
+    }
+    // Every device keeps its slot while the others are enumerated, as a
+    // driver serving them all would; only then are the slots disabled.
+    // QEMU hands out the lowest free slot, so disabling each slot before
+    // the next Enable Slot would give every device slot 1.
+    for device in devices.iter().flatten() {
+        let slot = device.slot;
+        let (disable_cc, _) = controller
+            .execute(|cycle| layout::disable_slot(slot, cycle).map_err(|error| error.reason()))?;
+        if disable_cc != layout::CC_SUCCESS {
+            return Err("disable_device_slot_failed");
+        }
+        frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
     }
     Ok(devices)
 }
