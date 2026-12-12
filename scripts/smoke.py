@@ -6,6 +6,10 @@ import subprocess
 import sys
 import tempfile
 from display_driver_evidence import validate_display_evidence
+from driver_admission_evidence import validate_admission_evidence
+
+# q35 host bridge and the -vga std adapter: both must reach the admission pass.
+ADMISSION_REQUIRED_IDS = ("8086:29c0", "1234:1111")
 
 MARKERS = (
     "WOLFOS: Rust kernel entered",
@@ -99,6 +103,10 @@ def main() -> int:
             return 1
         if not validate_display_evidence(output):
             print("FAIL: display policy evidence missing or invalid")
+            return 1
+        admission_problem = validate_admission_evidence(output, ADMISSION_REQUIRED_IDS)
+        if admission_problem:
+            print(f"FAIL: driver admission evidence: {admission_problem}")
             return 1
         if run.returncode != 33:
             print(f"FAIL: expected QEMU debug-exit 33, got {run.returncode}")

@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 #[path = "driver_release.rs"]
 pub(crate) mod driver_release;
+#[path = "driver_admission.rs"]
+pub(crate) mod driver_admission;
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;
