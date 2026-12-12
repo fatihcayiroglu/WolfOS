@@ -32,7 +32,7 @@ OK = re.compile(
     r"not_present_index=1 index_over_refused=1 index_over_reason=0x21 "
     r"index_over_index=256 fault_sid_matches=1 recovered=1 delivered=13 eoi=13 "
     r"spurious=0 invalidations=([0-9]+) waits=([0-9]+) queue_errors=0 ire=0 qie=0 "
-    r"lapic_idle=1 registers_restored=1 restored=1 frames_returned=1\r?$"
+    r"lapic_idle=1 registers_restored=1 iqa_latched=[01] restored=1 frames_returned=1\r?$"
 )
 # One global invalidation when the table is latched, one per entry update
 # that keeps the source-id, two per update that changes it (the entry is

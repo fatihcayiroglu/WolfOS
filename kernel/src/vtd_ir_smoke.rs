@@ -911,6 +911,9 @@ fn with_unit(
         invalidations: 0,
         waits: 0,
     };
+    // The IQA value the run writes before enabling QI; an address that
+    // cannot be encoded matches no read-back.
+    let programmed_iqa = layout::iqa(unit.queue, unit.width, IQ_SIZE_FIELD).unwrap_or(u64::MAX);
 
     serial::write_fmt(format_args!(
         "WOLFOS_VTD_IR_BEGIN bdf={:02x}:{:02x}.{} sid={:#06x} unit={:#x} version={:#x} ecap={:#x} scope={} dest={} vector_a={:#x} vector_b={:#x} table_entries={} queue_entries={} fault_records={}\n",
@@ -978,11 +981,22 @@ fn with_unit(
         && unit
             .read32(VTD_REG_GSTS)
             .is_ok_and(|status| status & (GSTS_QIES | GSTS_IRES) == 0);
-    let registers_restored = unit_off
+    // QEMU 8.2.2 reads IQA back from the address it latched when QI was
+    // enabled, so the saved value written now may read back as our queue.
+    // That is accepted and reported as iqa_latched=1; any other value fails.
+    let iqa_state = if unit_off
         && unit.write64(REG_IQT, saved_iqt).is_ok()
         && unit.write64(REG_IQA, saved_iqa).is_ok()
         && unit.write64(REG_IRTA, saved_irta).is_ok()
-        && unit.read64(REG_IQA).is_ok_and(|v| v == saved_iqa)
+    {
+        unit.read64(REG_IQA)
+            .map(|v| layout::iqa_readback(v, saved_iqa, programmed_iqa))
+            .unwrap_or(layout::IqaReadback::Foreign)
+    } else {
+        layout::IqaReadback::Foreign
+    };
+    let iqa_latched = iqa_state == layout::IqaReadback::LatchedOurs;
+    let registers_restored = iqa_state != layout::IqaReadback::Foreign
         && unit.read64(REG_IRTA).is_ok_and(|v| v == saved_irta)
         && unit.read64(REG_IQH).is_ok_and(|v| v == 0);
     let clean = unit.clean().unwrap_or(false);
@@ -1014,7 +1028,7 @@ fn with_unit(
         ));
         return false;
     }
-    report(function, source, &unit, &evidence)
+    report(function, source, &unit, &evidence, iqa_latched)
 }
 
 fn refusal_ok(refusal: &Refusal, reason: u8, index: u16, source: u16) -> bool {
@@ -1025,7 +1039,13 @@ fn refusal_ok(refusal: &Refusal, reason: u8, index: u16, source: u16) -> bool {
         && !refusal.overflow
 }
 
-fn report(function: PciAddress, source: u16, unit: &Unit<'_>, evidence: &Evidence) -> bool {
+fn report(
+    function: PciAddress,
+    source: u16,
+    unit: &Unit<'_>,
+    evidence: &Evidence,
+    iqa_latched: bool,
+) -> bool {
     let (a, b) = hits();
     let eois = EOIS.load(Ordering::Relaxed);
     let spurious = SPURIOUS.load(Ordering::Relaxed);
@@ -1087,7 +1107,7 @@ fn report(function: PciAddress, source: u16, unit: &Unit<'_>, evidence: &Evidenc
         return false;
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_VTD_IR_OK bdf={:02x}:{:02x}.{} sid={:#06x} vector_a={:#x} vector_b={:#x} handle={} remapped={} per_raise_exact=1 wrong_vector=0 retargeted={} stale_after_retarget=0 sid_mismatch_refused=1 sid_mismatch_reason={:#x} sid_mismatch_index={} not_present_refused=1 not_present_reason={:#x} not_present_index={} index_over_refused=1 index_over_reason={:#x} index_over_index={} fault_sid_matches=1 recovered=1 delivered={} eoi={} spurious=0 invalidations={} waits={} queue_errors=0 ire=0 qie=0 lapic_idle=1 registers_restored=1 restored=1 frames_returned=1\n",
+        "WOLFOS_VTD_IR_OK bdf={:02x}:{:02x}.{} sid={:#06x} vector_a={:#x} vector_b={:#x} handle={} remapped={} per_raise_exact=1 wrong_vector=0 retargeted={} stale_after_retarget=0 sid_mismatch_refused=1 sid_mismatch_reason={:#x} sid_mismatch_index={} not_present_refused=1 not_present_reason={:#x} not_present_index={} index_over_refused=1 index_over_reason={:#x} index_over_index={} fault_sid_matches=1 recovered=1 delivered={} eoi={} spurious=0 invalidations={} waits={} queue_errors=0 ire=0 qie=0 lapic_idle=1 registers_restored=1 iqa_latched={} restored=1 frames_returned=1\n",
         function.bus,
         function.device,
         function.function,
@@ -1107,6 +1127,7 @@ fn report(function: PciAddress, source: u16, unit: &Unit<'_>, evidence: &Evidenc
         eois,
         unit.invalidations,
         unit.waits,
+        u8::from(iqa_latched),
     ));
     true
 }

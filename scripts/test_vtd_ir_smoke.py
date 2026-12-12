@@ -18,7 +18,7 @@ def begin(bdf="00:03.0", sid="0x0018", ecap="0xf00f4a", records=1, dest=0):
 
 def ok(bdf="00:03.0", sid="0x0018", remapped=8, retargeted=4, stale=0, sid_reason="0x26",
        absent_reason="0x22", absent_index=1, over_index=256, delivered=13, eoi=13,
-       invalidations=7, waits=7, ire=0, frames=1):
+       invalidations=7, waits=7, ire=0, frames=1, latched=1):
     return (
         f"WOLFOS_VTD_IR_OK bdf={bdf} sid={sid} vector_a=0x46 vector_b=0x47 handle=0 "
         f"remapped={remapped} per_raise_exact=1 wrong_vector=0 retargeted={retargeted} "
@@ -27,7 +27,7 @@ def ok(bdf="00:03.0", sid="0x0018", remapped=8, retargeted=4, stale=0, sid_reaso
         f"not_present_index={absent_index} index_over_refused=1 index_over_reason=0x21 "
         f"index_over_index={over_index} fault_sid_matches=1 recovered=1 delivered={delivered} "
         f"eoi={eoi} spurious=0 invalidations={invalidations} waits={waits} queue_errors=0 "
-        f"ire={ire} qie=0 lapic_idle=1 registers_restored=1 restored=1 frames_returned={frames}"
+        f"ire={ire} qie=0 lapic_idle=1 registers_restored=1 iqa_latched={latched} restored=1 frames_returned={frames}"
     )
 
 
@@ -42,6 +42,10 @@ class VtdIrEvidenceTests(unittest.TestCase):
     def test_genuine_evidence_is_accepted(self):
         self.assertIsNone(check_evidence(GOOD, 1))
         self.assertIsNone(check_evidence(log(SMP) + GOOD, 4))
+        # A unit that reads IQA back exactly, not from a latch, also passes.
+        exact = GOOD.replace("iqa_latched=1", "iqa_latched=0")
+        self.assertNotEqual(exact, GOOD)
+        self.assertIsNone(check_evidence(exact, 1))
 
     def test_aps_must_be_online_before_the_proof(self):
         self.assertIsNotNone(check_evidence(GOOD, 4))
@@ -68,6 +72,7 @@ class VtdIrEvidenceTests(unittest.TestCase):
             ok(eoi=12),
             ok(ire=1),
             ok(frames=0),
+            ok(latched=2),
         ):
             self.assertIsNotNone(check_evidence(log(begin(), bad, "WOLFOS_BOOT_OK"), 1), bad)
 

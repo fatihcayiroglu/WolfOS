@@ -140,6 +140,34 @@ pub fn iqa(base: u64, address_width: u8, qs: u8) -> Result<u64, LayoutError> {
     Ok(base | u64::from(qs))
 }
 
+/// What an IQA read-back says after the saved value was written back with
+/// queued invalidation off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IqaReadback {
+    /// The register reads back exactly the saved value.
+    Exact,
+    /// The register still names the queue this run programmed, with the
+    /// saved low bits. QEMU 8.2.2 does this: it latches the queue address
+    /// when QI is enabled and reads that latch back, not the raw register.
+    /// The unit names no address but the saved one or ours.
+    LatchedOurs,
+    /// Anything else: a value neither the firmware nor this run wrote.
+    Foreign,
+}
+
+/// Classify an IQA read-back taken after writing `saved` back, where
+/// `programmed` is the IQA value this run wrote before enabling QI.
+pub const fn iqa_readback(readback: u64, saved: u64, programmed: u64) -> IqaReadback {
+    const LOW: u64 = 0xfff;
+    if readback == saved {
+        IqaReadback::Exact
+    } else if readback & LOW == saved & LOW && readback & !LOW == programmed & !LOW {
+        IqaReadback::LatchedOurs
+    } else {
+        IqaReadback::Foreign
+    }
+}
+
 /// IQT/IQH value for descriptor `index` (128-bit descriptors).
 pub const fn queue_offset(index: u32) -> u64 {
     (index as u64) << 4
@@ -307,6 +335,27 @@ pub const fn source_id(bus: u8, device: u8, function: u8) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iqa_readback_accepts_only_saved_or_our_latched_queue() {
+        let ours = iqa(0x1234_5000, 39, 0).unwrap();
+        assert_eq!(iqa_readback(0, 0, ours), IqaReadback::Exact);
+        assert_eq!(
+            iqa_readback(0x7000_0003, 0x7000_0003, ours),
+            IqaReadback::Exact
+        );
+        // QEMU 8.2.2: the latched queue address with the saved size field.
+        assert_eq!(iqa_readback(0x1234_5000, 0, ours), IqaReadback::LatchedOurs);
+        assert_eq!(
+            iqa_readback(0x1234_5002, 0x7000_0002, ours),
+            IqaReadback::LatchedOurs
+        );
+        // Low bits that are neither saved nor ours, or another address.
+        assert_eq!(iqa_readback(0x1234_5001, 0, ours), IqaReadback::Foreign);
+        assert_eq!(iqa_readback(0x1234_6000, 0, ours), IqaReadback::Foreign);
+        assert_eq!(iqa_readback(0x1_1234_5000, 0, ours), IqaReadback::Foreign);
+        assert_eq!(iqa_readback(0x1234_5800, 0, ours), IqaReadback::Foreign);
+    }
 
     #[test]
     fn table_and_queue_sizes() {
