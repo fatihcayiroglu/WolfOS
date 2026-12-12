@@ -136,6 +136,8 @@ mod terminal_render;
 mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
+#[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+mod desktop_terminal_smoke;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -935,6 +937,16 @@ pub extern "C" fn kmain() -> ! {
         #[cfg(feature = "qemu-stdvga-terminal-smoke")]
         if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
             serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+        if !desktop_terminal_smoke::prove(
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.address().cast::<u8>(),
+        ) {
+            serial::write_line("WOLFOS_DESKTOP_TERMINAL_TEST_FAILED");
             halt_forever();
         }
     }

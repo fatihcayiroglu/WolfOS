@@ -143,6 +143,246 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
     }
 }
 
+/// A fixed desktop session for the emulator smoke: a panel and a terminal
+/// window, a click away from the terminal and back, then a line typed on
+/// Turkish Q into a program that echoes it and answers. Every step is
+/// composed incrementally, the way a real desktop repaints.
+pub mod scene {
+    use super::TerminalWindow;
+    use super::compositor::{Compositor, Error};
+    use super::desktop_input::{Event, RouteError, Router};
+    use super::gfx_raster::{Surface, scene::Fnv};
+    use super::hid_keymap::Layout;
+
+    pub const WIDTH: u32 = 320;
+    pub const HEIGHT: u32 = 200;
+    pub const BACKGROUND: u32 = 0xff20_1c2c;
+    pub const SCREEN_PIXELS: usize = (WIDTH * HEIGHT) as usize;
+
+    pub const PANEL_ID: u32 = 1;
+    /// x, y, width, height.
+    pub const PANEL: (i32, i32, u32, u32) = (12, 14, 150, 90);
+    pub const PANEL_PIXELS: usize = (PANEL.2 * PANEL.3) as usize;
+
+    pub const TERMINAL_ID: u32 = 7;
+    pub const COLS: usize = 30;
+    pub const ROWS: usize = 10;
+    pub type Term = TerminalWindow<COLS, ROWS>;
+    pub const TERMINAL_AT: (i32, i32) = (110, 70);
+    pub const TERMINAL_PIXELS: usize = Term::PIXELS;
+
+    const MOVE_KEY: u32 = 0xe3;
+    const SHIFT: u32 = 0xe1;
+    const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:~$ ";
+    /// What the program says once it has read a line.
+    const ANSWER: &[u8] = b"merhaba, d\xc3\xbcnya\r\n";
+
+    /// Turkish Q: "İş çağı", a stray "x" rubbed out, then Enter.
+    const TYPED: [(u32, bool); 22] = [
+        (SHIFT, true),
+        (0x34, true),
+        (0x34, false),
+        (SHIFT, false),
+        (0x33, true),
+        (0x33, false),
+        (0x2c, true),
+        (0x2c, false),
+        (0x37, true),
+        (0x37, false),
+        (0x04, true),
+        (0x04, false),
+        (0x2f, true),
+        (0x2f, false),
+        (0x0c, true),
+        (0x0c, false),
+        (0x1b, true),
+        (0x1b, false),
+        (0x2a, true),
+        (0x2a, false),
+        (0x28, true),
+        (0x28, false),
+    ];
+
+    /// The bytes the program reads.
+    pub const READ: &[u8] = "İş çağıx\x7f\r".as_bytes();
+    /// The screen after the session, composed incrementally.
+    pub const FNV: u64 = 0xbbd8_6d71_ccf5_fa79;
+    /// Pixels written by every incremental repaint together, the first
+    /// full one included.
+    pub const WRITTEN: u64 = 148_600;
+    pub const REPAINTS: u32 = 13;
+
+    #[derive(Debug)]
+    pub enum SceneError {
+        Compositor(Error),
+        Route(RouteError),
+        /// The program read something other than `READ`.
+        Read,
+    }
+
+    impl From<Error> for SceneError {
+        fn from(error: Error) -> Self {
+            Self::Compositor(error)
+        }
+    }
+
+    impl From<RouteError> for SceneError {
+        fn from(error: RouteError) -> Self {
+            Self::Route(error)
+        }
+    }
+
+    pub struct Played {
+        pub read_len: u32,
+        pub read_fnv: u64,
+        /// The screen as the incremental repaints left it.
+        pub fnv: u64,
+        /// The same desktop repainted in full afterwards.
+        pub full_fnv: u64,
+        pub written: u64,
+        pub repaints: u32,
+    }
+
+    fn screen_fnv(screen: &[u32]) -> u64 {
+        let mut hash = Fnv::new();
+        for pixel in screen {
+            hash.bytes(&pixel.to_le_bytes());
+        }
+        hash.0
+    }
+
+    pub fn bytes_fnv(bytes: &[u8]) -> u64 {
+        let mut hash = Fnv::new();
+        hash.bytes(bytes);
+        hash.0
+    }
+
+    /// A panel with diagonal stripes, so a wrong offset shows.
+    fn paint_panel(pixels: &mut [u32]) {
+        let (w, h) = (PANEL.2, PANEL.3);
+        for y in 0..h {
+            for x in 0..w {
+                let stripe = if (x + y) / 6 % 2 == 0 { 0x30 } else { 0x00 };
+                pixels[(y * w + x) as usize] =
+                    0xff00_0000 | ((40 + x * 120 / w) << 16) | ((60 + stripe) << 8) | (90 + y);
+            }
+        }
+    }
+
+    /// Play the session. `screen` is WIDTH x HEIGHT with no padding.
+    pub fn play(
+        screen: &mut [u32],
+        panel: &mut [u32],
+        terminal: &mut [u32],
+    ) -> Result<Played, SceneError> {
+        if screen.len() < SCREEN_PIXELS || panel.len() < PANEL_PIXELS {
+            return Err(SceneError::Compositor(Error::InvalidImage));
+        }
+        paint_panel(panel);
+        let screen = &mut screen[..SCREEN_PIXELS];
+        let mut desktop = Compositor::<4>::new(WIDTH, HEIGHT, BACKGROUND)?;
+        let (x, y, w, h) = PANEL;
+        desktop.add(PANEL_ID, x, y, w, h, &panel[..PANEL_PIXELS], true)?;
+        let (tx, ty) = TERMINAL_AT;
+        let mut term = Term::open(
+            &mut desktop,
+            TERMINAL_ID,
+            tx,
+            ty,
+            terminal,
+            Layout::TurkishQ,
+        )?;
+        term.write(&mut desktop, PROMPT)?;
+
+        let (mut written, mut repaints) = (0u64, 0u32);
+        let mut compose = |desktop: &mut Compositor<'_, 4>, screen: &mut [u32]| {
+            let mut target = Surface {
+                width: WIDTH,
+                height: HEIGHT,
+                pitch: WIDTH,
+                color: screen,
+                depth: None,
+            };
+            if let Some(repaint) = desktop.compose(&mut target)? {
+                written += repaint.pixels_written;
+                repaints += 1;
+            }
+            Ok::<(), Error>(())
+        };
+        compose(&mut desktop, screen)?;
+
+        let mut router = Router::new(MOVE_KEY);
+        let click = |router: &mut Router, desktop: &mut Compositor<'_, 4>, x, y| {
+            router.handle(desktop, Event::PointerTo { x, y })?;
+            for down in [true, false] {
+                router.handle(desktop, Event::Button { button: 0, down })?;
+            }
+            Ok::<(), RouteError>(())
+        };
+        // The panel takes the focus; a key pressed now is the panel's.
+        click(&mut router, &mut desktop, x + 20, y + 20)?;
+        compose(&mut desktop, screen)?;
+        let mut read = [0u8; 32];
+        let mut len = 0;
+        for down in [true, false] {
+            let stray = router.handle(&mut desktop, Event::Key { code: 0x04, down })?;
+            if stray.and_then(|d| term.deliver(d)).is_some() {
+                return Err(SceneError::Read);
+            }
+        }
+        // Back to the terminal, where the panel doesn't cover it.
+        click(&mut router, &mut desktop, tx + 120, ty + 60)?;
+        compose(&mut desktop, screen)?;
+
+        for (code, down) in TYPED {
+            let delivery = router.handle(&mut desktop, Event::Key { code, down })?;
+            let Some(bytes) = delivery.and_then(|d| term.deliver(d)) else {
+                continue;
+            };
+            for &byte in bytes.as_bytes() {
+                *read.get_mut(len).ok_or(SceneError::Read)? = byte;
+                len += 1;
+                match byte {
+                    b'\r' => {
+                        term.write(&mut desktop, b"\r\n")?;
+                        term.write(&mut desktop, ANSWER)?;
+                        term.write(&mut desktop, PROMPT)?;
+                    }
+                    0x7f => term.write(&mut desktop, b"\x08 \x08")?,
+                    _ => {}
+                }
+            }
+            let bytes = bytes.as_bytes();
+            if bytes != b"\r" && bytes != b"\x7f" {
+                term.write(&mut desktop, bytes)?;
+            }
+            compose(&mut desktop, screen)?;
+        }
+        if &read[..len] != READ {
+            return Err(SceneError::Read);
+        }
+        let fnv = screen_fnv(screen);
+        // Then the same desktop repainted in full, which must agree.
+        desktop.damage_all();
+        let mut target = Surface {
+            width: WIDTH,
+            height: HEIGHT,
+            pitch: WIDTH,
+            color: screen,
+            depth: None,
+        };
+        desktop.compose(&mut target)?;
+        Ok(Played {
+            read_len: len as u32,
+            read_fnv: bytes_fnv(&read[..len]),
+            fnv,
+            full_fnv: screen_fnv(screen),
+            written,
+            repaints,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::desktop_input::{Event, Router};
@@ -341,6 +581,29 @@ mod tests {
         c.damage_all();
         compose(&mut c, &mut full);
         assert_eq!(screen, full);
+    }
+
+    #[test]
+    fn desktop_session_matches_the_published_constants() {
+        let mut screen = vec![0u32; scene::SCREEN_PIXELS];
+        let mut panel = vec![0u32; scene::PANEL_PIXELS];
+        let mut pixels = vec![0u32; scene::TERMINAL_PIXELS];
+        let played = scene::play(&mut screen, &mut panel, &mut pixels).unwrap();
+        assert_eq!(played.read_len as usize, scene::READ.len());
+        assert_eq!(played.read_fnv, scene::bytes_fnv(scene::READ));
+        assert_eq!(played.fnv, played.full_fnv, "incremental repaints add up");
+        assert_eq!(played.fnv, scene::FNV);
+        assert_eq!(played.written, scene::WRITTEN);
+        assert_eq!(played.repaints, scene::REPAINTS);
+        // Damage only: the steps together write under a quarter of what
+        // a full repaint each time would.
+        let full = u64::from(scene::WIDTH * scene::HEIGHT);
+        assert!(played.repaints > 10);
+        assert!(played.written < full * u64::from(played.repaints) / 4);
+        // Short buffers are refused.
+        assert!(scene::play(&mut screen[1..], &mut panel, &mut pixels).is_err());
+        assert!(scene::play(&mut screen, &mut panel[1..], &mut pixels).is_err());
+        assert!(scene::play(&mut screen, &mut panel, &mut pixels[1..]).is_err());
     }
 
     #[test]
