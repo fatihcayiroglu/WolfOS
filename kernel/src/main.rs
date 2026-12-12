@@ -205,6 +205,10 @@ mod qemu_vbe_mode_rollback_contract;
 #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 mod qemu_vbe_mode_rollback_smoke;
 mod gpu_sw_queue_contract;
+// WolfGFX software reference rasterizer; host-tested, no caller yet.
+mod gfx_raster;
+#[cfg(feature = "qemu-stdvga-raster-smoke")]
+mod gfx_raster_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
@@ -892,6 +896,11 @@ pub extern "C" fn kmain() -> ! {
             fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()
         ) {
             serial::write_line("WOLFOS_GPU_SW_QUEUE_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-raster-smoke")]
+        if !gfx_raster_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_GFX_RASTER_TEST_FAILED");
             halt_forever();
         }
     }
