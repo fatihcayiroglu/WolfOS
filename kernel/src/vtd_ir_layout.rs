@@ -267,6 +267,9 @@ pub fn remappable_handle(address: u32) -> Option<u16> {
     Some(((address >> 5) & 0x7fff) as u16 | (((address >> 2) & 1) as u16) << 15)
 }
 
+const DESC_IOTLB: u64 = 0x2;
+const IOTLB_DOMAIN_SELECTIVE: u64 = 2 << 4;
+
 /// A 128-bit invalidation descriptor, low and high quadwords.
 pub type Descriptor = [u64; 2];
 
@@ -283,6 +286,18 @@ pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
     }
     Ok([
         DESC_IEC | IEC_INDEX_SELECTIVE | u64::from(mask) << 27 | u64::from(index) << 32,
+        0,
+    ])
+}
+
+/// IOTLB invalidation of every entry tagged with `domain` (descriptor type
+/// 2, granularity 10). The drain bits stay clear; domain 0 is reserved.
+pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
+    if domain == 0 {
+        return Err(LayoutError::FieldOverflow);
+    }
+    Ok([
+        DESC_IOTLB | IOTLB_DOMAIN_SELECTIVE | u64::from(domain) << 16,
         0,
     ])
 }
@@ -455,6 +470,17 @@ mod tests {
         // Compatibility format and addresses outside the window are not handles.
         assert_eq!(remappable_handle(0xfee0_0000), None);
         assert_eq!(remappable_handle(0xfed0_0018), None);
+    }
+
+    #[test]
+    fn iotlb_domain_descriptor() {
+        let [low, high] = iotlb_domain(1).unwrap();
+        assert_eq!(low, 0x1_0022);
+        assert_eq!(high, 0);
+        assert_eq!(iotlb_domain(0xffff).unwrap()[0] >> 16, 0xffff);
+        // QEMU 8.2's reserved bits for this descriptor: low 63:32 and 15:8.
+        assert_eq!(low & 0xffff_ffff_0000_ff00, 0);
+        assert_eq!(iotlb_domain(0), Err(LayoutError::FieldOverflow));
     }
 
     #[test]
