@@ -141,7 +141,9 @@ def check_evidence(output: str) -> str | None:
     for port in ports:
         number = int(port.group(1))
         seen.append(number)
-        if port.group(2) != "2" or port.group(3) != "full":
+        # QEMU's usb-kbd and usb-tablet carry high-speed descriptors, so the
+        # xHCI USB 2 ports attach them at high speed (CI run 48944697174).
+        if port.group(2) != "2" or port.group(3) != "high":
             return f"port {number} reported as usb{port.group(2)} {port.group(3)}-speed"
         if port.group(4) != "0":
             return f"port {number} was enabled before its reset"

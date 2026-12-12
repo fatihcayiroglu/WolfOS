@@ -8,7 +8,7 @@ from pathlib import Path
 def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=0 bios_handoff=0",
         pagesize=4096, max_slots=8, noop=20, cmd_wraps=3, ev_wraps=1, slot=1, enable_cc=1,
         disable_cc=1, not_enabled_cc=11, ports=((5, 0, 5), (7, 0, 7)), protocol="2",
-        speed="full", link_after=0, connected=2, events=25, extra="", boot=True, swap=False):
+        speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False):
     caps = caps or ("version=0x0100 caplength=0x40 slots=64 interrupters=16 ports=8 erst_max=1 "
                     "scratchpad=0 ac64=1 context_bytes=32 runtime=0x1000 doorbell=0x2000")
     lines = [
@@ -80,7 +80,7 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(ports=((5, 0, 7), (7, 0, 5))))
         self.rejected(log(ports=((5, 0, 5), (7, 0, 0))))
         self.rejected(log(protocol="3"))
-        self.rejected(log(speed="high"))
+        self.rejected(log(speed="full"))
         self.rejected(log(link_after=7))
         self.rejected(log(connected=3))
 
