@@ -36,7 +36,8 @@
 //!   idle 0 and the BSP waits, after a `WOLFOS_XHCI_HID_WAIT` line, for a
 //!   report holding a pressed key and then one with every key up, then,
 //!   after a `WOLFOS_XHCI_TYPE_WAIT` line, decodes every report into key
-//!   presses (`usb_keyboard`) and feeds them to the console's line editor
+//!   presses (`usb_keyboard`), passes them through the device-independent
+//!   key queue (`input_event`) and feeds them to the console's line editor
 //!   until Enter, and parses the line as a shell command. The typed line's
 //!   reports arrive by interrupt: MSI-X entry 0 is aimed at the BSP's
 //!   LAPIC on `VECTOR`, interrupter 0 is enabled (IMOD 0, IMAN.IE,
@@ -70,6 +71,7 @@ use x86_64::structures::paging::{OffsetPageTable, PageTable};
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::graphical_line_editor::LineEditor;
 use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
+use crate::input_event::{self, Event as InputEvent, EventQueue, KeyEvent, Source};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::lapic_irq_layout;
 use crate::msi_layout::{
@@ -1681,9 +1683,25 @@ fn configure_hid(
     })
 }
 
+/// Decoded keys on their way from the report path to the line editor.
+/// One report holds at most six new presses, and each report's presses are
+/// taken before the next transfer is queued, so a loss here is a bug.
+static KEYS: EventQueue<16> = EventQueue::new();
+
+fn key_event(key: Key) -> KeyEvent {
+    KeyEvent {
+        source: Source::Usb,
+        key: match key {
+            Key::Character(byte) => input_event::Key::Character(byte),
+            Key::Enter => input_event::Key::Enter,
+            Key::Backspace => input_event::Key::Backspace,
+        },
+    }
+}
+
 /// Read keyboard reports until one presses Enter, decoding each into key
-/// presses and feeding them to the console's line editor, as the shell's
-/// own input path would.
+/// presses that go through the device-independent key queue to the
+/// console's line editor, as the shell's own input path would.
 fn type_line(
     controller: &mut Controller<'_>,
     slot: u8,
@@ -1735,16 +1753,29 @@ fn type_line(
             Outcome::Keys(presses) => presses,
         };
         for key in presses.as_slice() {
+            if !KEYS.push(key_event(*key)) {
+                return Err("key_queue_full");
+            }
+        }
+        while let Some(event) = KEYS.pop() {
+            let key = match event {
+                InputEvent::Key(KeyEvent {
+                    source: Source::Usb,
+                    key,
+                }) => key,
+                InputEvent::Key(_) => return Err("key_from_other_source"),
+                InputEvent::Lost(_) => return Err("keys_lost"),
+            };
             typed.presses += 1;
-            match *key {
-                Key::Character(byte) => {
+            match key {
+                input_event::Key::Character(byte) => {
                     editor.push(byte);
                 }
-                Key::Backspace => {
+                input_event::Key::Backspace => {
                     typed.backspaces += 1;
                     editor.backspace();
                 }
-                Key::Enter => {
+                input_event::Key::Enter => {
                     let text = editor.text();
                     typed.text[..text.len()].copy_from_slice(text);
                     typed.text_length = text.len();
@@ -1752,6 +1783,9 @@ fn type_line(
                     typed.unmapped = decoder.unmapped;
                     typed.ring_wraps = ring.wraps;
                     typed.ring_trbs = 2 + typed.reports;
+                    // Presses after Enter in the same report belong to no
+                    // line; leave the queue empty, as before.
+                    while KEYS.pop().is_some() {}
                     return Ok(typed);
                 }
             }
