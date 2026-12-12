@@ -866,6 +866,8 @@ test:
 	$(OUT)/gfx_raster_tests
 	rustc --edition=2024 --test kernel/src/compositor.rs -o $(OUT)/compositor_tests
 	$(OUT)/compositor_tests --skip gfx_raster::
+	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
+	$(OUT)/desktop_input_tests --skip compositor::
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
