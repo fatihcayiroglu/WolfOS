@@ -79,6 +79,88 @@ pub struct State {
     pub scissor: Rect,
     pub cull: Cull,
     pub depth: DepthTest,
+    pub blend: Blend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blend {
+    /// The fragment replaces the pixel.
+    Replace,
+    /// Premultiplied-alpha "over": `src + dst * (255 - src_alpha) / 255`
+    /// per channel, rounded to nearest. A channel that is not premultiplied
+    /// (larger than its alpha) saturates at 255.
+    SourceOver,
+}
+
+/// Wrap mode for texture coordinates outside the texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrap {
+    Clamp,
+    Repeat,
+}
+
+/// Fractional bits of a texture coordinate (1/256 texel).
+pub const UV_BITS: u32 = 8;
+/// Largest texture coordinate magnitude, in texels.
+pub const MAX_TEXELS: u32 = 1 << 16;
+const MAX_UV: i32 = (MAX_TEXELS as i32) << UV_BITS;
+
+/// 0xAARRGGBB texels, rows packed, nearest-texel sampling.
+#[derive(Clone, Copy, Debug)]
+pub struct Texture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub texels: &'a [u32],
+    pub wrap: Wrap,
+}
+
+impl Texture<'_> {
+    fn valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_PIXELS
+            && self.height <= MAX_PIXELS
+            && self.texels.len() >= self.width as usize * self.height as usize
+    }
+
+    /// The texel whose square holds `(u, v)`, in 1/256 texel units.
+    fn sample(&self, u: i64, v: i64) -> u32 {
+        let pick = |t: i64, size: u32| {
+            let texel = t.div_euclid(1 << UV_BITS);
+            match self.wrap {
+                Wrap::Repeat => texel.rem_euclid(size as i64),
+                Wrap::Clamp => texel.clamp(0, size as i64 - 1),
+            }
+        };
+        let (x, y) = (pick(u, self.width), pick(v, self.height));
+        self.texels[y as usize * self.width as usize + x as usize]
+    }
+}
+
+/// `round(t / 255)` for `t` in `0..=255 * 255`, without a division.
+pub fn div255(t: u32) -> u32 {
+    let t = t + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Multiply two colours channel by channel, as if each were in 0..=1.
+pub fn modulate(a: u32, b: u32) -> u32 {
+    let mut out = 0;
+    for shift in [0, 8, 16, 24] {
+        out |= div255(((a >> shift) & 0xff) * ((b >> shift) & 0xff)) << shift;
+    }
+    out
+}
+
+/// Premultiplied source over destination; see `Blend::SourceOver`.
+pub fn over(src: u32, dst: u32) -> u32 {
+    let keep = 255 - (src >> 24);
+    let mut out = 0;
+    for shift in [0, 8, 16, 24] {
+        let channel = ((src >> shift) & 0xff) + div255(((dst >> shift) & 0xff) * keep);
+        out |= channel.min(255) << shift;
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +172,9 @@ pub enum Error {
     ScissorOutside,
     CoordinateRange,
     IndexRange,
+    InvalidTexture,
+    /// Fewer texture coordinates than vertices, or one out of range.
+    UvRange,
 }
 
 /// Pixels whose centre a draw covered, and pixels it wrote.
@@ -184,7 +269,15 @@ fn channel(color: u32, shift: u32) -> i64 {
 
 /// Visit every pixel of `triangle` inside `scissor`, in row order. The
 /// caller has already checked that the scissor and vertices are in range.
-fn visit(triangle: &[Vertex; 3], scissor: Rect, cull: Cull, mut f: impl FnMut(Fragment)) {
+///
+/// `f` also gets the three barycentric weights, in the order the vertices
+/// were given, and their sum.
+fn visit(
+    triangle: &[Vertex; 3],
+    scissor: Rect,
+    cull: Cull,
+    mut f: impl FnMut(Fragment, [i64; 3], i64),
+) {
     let [mut a, mut b, c] = *triangle;
     let mut area = edge(&a, &b, c.x as i64, c.y as i64);
     match cull {
@@ -195,7 +288,8 @@ fn visit(triangle: &[Vertex; 3], scissor: Rect, cull: Cull, mut f: impl FnMut(Fr
     if area == 0 || scissor.width == 0 || scissor.height == 0 {
         return;
     }
-    if area < 0 {
+    let swapped = area < 0;
+    if swapped {
         core::mem::swap(&mut a, &mut b);
         area = -area;
     }
@@ -231,12 +325,21 @@ fn visit(triangle: &[Vertex; 3], scissor: Rect, cull: Cull, mut f: impl FnMut(Fr
             for (index, values) in channels.iter().enumerate() {
                 color |= (lerp(weights, area, *values) as u32) << (24 - 8 * index);
             }
-            f(Fragment {
-                x: x as u32,
-                y: y as u32,
-                z: lerp(weights, area, depth) as u16,
-                color,
-            });
+            let given = if swapped {
+                [weights[1], weights[0], weights[2]]
+            } else {
+                weights
+            };
+            f(
+                Fragment {
+                    x: x as u32,
+                    y: y as u32,
+                    z: lerp(weights, area, depth) as u16,
+                    color,
+                },
+                given,
+                area,
+            );
         }
     }
 }
@@ -249,7 +352,7 @@ pub fn fragments(
     scissor: Rect,
     cull: Cull,
     triangle: &[Vertex; 3],
-    f: impl FnMut(Fragment),
+    mut f: impl FnMut(Fragment),
 ) -> Result<(), Error> {
     let mut none: [u32; 0] = [];
     let surface = Surface {
@@ -263,6 +366,7 @@ pub fn fragments(
         scissor,
         cull,
         depth: DepthTest::Off,
+        blend: Blend::Replace,
     };
     match surface.check(&state) {
         Ok(()) | Err(Error::ShortColor) => {}
@@ -271,7 +375,7 @@ pub fn fragments(
     if !triangle.iter().all(in_range) {
         return Err(Error::CoordinateRange);
     }
-    visit(triangle, scissor, cull, f);
+    visit(triangle, scissor, cull, |fragment, _, _| f(fragment));
     Ok(())
 }
 
@@ -282,6 +386,55 @@ pub fn draw(
     state: &State,
     vertices: &[Vertex],
     triangles: &[[u16; 3]],
+) -> Result<Stats, Error> {
+    raster(surface, state, vertices, triangles, |_, fragment, _, _| {
+        fragment.color
+    })
+}
+
+/// Draw indexed triangles with a texture. `uv[i]` is vertex `i`'s texture
+/// coordinate in 1/256 texel (texel centres at +128). The texel is
+/// multiplied by the vertex colour, so white vertices show the texture
+/// as is. Interpolation is affine (no perspective). As with `draw`,
+/// everything is checked before the first write.
+pub fn draw_textured(
+    surface: &mut Surface<'_>,
+    state: &State,
+    vertices: &[Vertex],
+    uv: &[[i32; 2]],
+    texture: &Texture<'_>,
+    triangles: &[[u16; 3]],
+) -> Result<Stats, Error> {
+    if !texture.valid() {
+        return Err(Error::InvalidTexture);
+    }
+    let in_uv = |c: &[i32; 2]| c.iter().all(|t| (-MAX_UV..=MAX_UV).contains(t));
+    if uv.len() < vertices.len() || !uv[..vertices.len()].iter().all(in_uv) {
+        return Err(Error::UvRange);
+    }
+    raster(
+        surface,
+        state,
+        vertices,
+        triangles,
+        |corners, fragment, weights, area| {
+            let at = |k: usize| corners.map(|i| uv[i as usize][k] as i128);
+            let lerp = |values: [i128; 3]| {
+                let sum: i128 = (0..3).map(|i| weights[i] as i128 * values[i]).sum();
+                // Floor, so a coordinate exactly on a texel edge is stable.
+                sum.div_euclid(area as i128) as i64
+            };
+            modulate(texture.sample(lerp(at(0)), lerp(at(1))), fragment.color)
+        },
+    )
+}
+
+fn raster(
+    surface: &mut Surface<'_>,
+    state: &State,
+    vertices: &[Vertex],
+    triangles: &[[u16; 3]],
+    mut shade: impl FnMut([u16; 3], &Fragment, [i64; 3], i64) -> u32,
 ) -> Result<Stats, Error> {
     surface.check(state)?;
     for triangle in triangles {
@@ -296,27 +449,38 @@ pub fn draw(
     let pitch = surface.pitch as usize;
     for triangle in triangles {
         let corners = triangle.map(|index| vertices[index as usize]);
-        visit(&corners, state.scissor, state.cull, |fragment| {
-            stats.covered += 1;
-            let at = fragment.y as usize * pitch + fragment.x as usize;
-            let (pass, write) = match (state.depth, surface.depth.as_deref()) {
-                (DepthTest::Off, _) => (true, false),
-                (DepthTest::Less { write }, Some(depth)) => (fragment.z < depth[at], write),
-                (DepthTest::LessEqual { write }, Some(depth)) => (fragment.z <= depth[at], write),
-                // Checked before drawing.
-                (_, None) => (false, false),
-            };
-            if !pass {
-                return;
-            }
-            if write {
-                if let Some(depth) = surface.depth.as_deref_mut() {
-                    depth[at] = fragment.z;
+        visit(
+            &corners,
+            state.scissor,
+            state.cull,
+            |fragment, weights, area| {
+                stats.covered += 1;
+                let at = fragment.y as usize * pitch + fragment.x as usize;
+                let (pass, write) = match (state.depth, surface.depth.as_deref()) {
+                    (DepthTest::Off, _) => (true, false),
+                    (DepthTest::Less { write }, Some(depth)) => (fragment.z < depth[at], write),
+                    (DepthTest::LessEqual { write }, Some(depth)) => {
+                        (fragment.z <= depth[at], write)
+                    }
+                    // Checked before drawing.
+                    (_, None) => (false, false),
+                };
+                if !pass {
+                    return;
                 }
-            }
-            surface.color[at] = fragment.color;
-            stats.written += 1;
-        })
+                if write {
+                    if let Some(depth) = surface.depth.as_deref_mut() {
+                        depth[at] = fragment.z;
+                    }
+                }
+                let color = shade(*triangle, &fragment, weights, area);
+                surface.color[at] = match state.blend {
+                    Blend::Replace => color,
+                    Blend::SourceOver => over(color, surface.color[at]),
+                };
+                stats.written += 1;
+            },
+        )
     }
     Ok(stats)
 }
@@ -324,7 +488,7 @@ pub fn draw(
 /// A fixed scene used as cross-platform evidence: the host tests and the
 /// emulator smoke both render it and must both produce these checksums.
 pub mod scene {
-    use super::{Cull, DepthTest, Error, Rect, State, Stats, Surface, Vertex};
+    use super::{Blend, Cull, DepthTest, Error, Rect, State, Stats, Surface, Vertex};
 
     pub const WIDTH: u32 = 256;
     pub const HEIGHT: u32 = 160;
@@ -373,6 +537,7 @@ pub mod scene {
                 },
                 cull: Cull::None,
                 depth: DepthTest::Less { write: true },
+                blend: Blend::Replace,
             },
             &[[0, 1, 2], [3, 4, 5]],
         ),
@@ -386,6 +551,7 @@ pub mod scene {
                 },
                 cull: Cull::CounterClockwise,
                 depth: DepthTest::LessEqual { write: false },
+                blend: Blend::Replace,
             },
             &[[6, 7, 8], [9, 10, 11]],
         ),
@@ -466,6 +632,7 @@ mod tests {
             scissor: FULL,
             cull: Cull::None,
             depth,
+            blend: Blend::Replace,
         }
     }
 
@@ -901,6 +1068,7 @@ mod tests {
             },
             cull: Cull::None,
             depth: DepthTest::Less { write: true },
+            blend: Blend::Replace,
         };
         let mut surface = Surface {
             width: 8,
@@ -1059,5 +1227,277 @@ mod tests {
             scene::render(&mut color, &mut depth),
             Err(Error::ShortDepth)
         );
+    }
+
+    #[test]
+    fn div255_rounds_to_nearest_everywhere() {
+        for t in 0..=255 * 255 {
+            assert_eq!(div255(t), (2 * t + 255) / 510, "{t}");
+        }
+    }
+
+    #[test]
+    fn modulate_and_over_match_exact_arithmetic() {
+        let near = |num: u32, den: u32| (2 * num + den) / (2 * den);
+        for a in (0..=255).step_by(3) {
+            for b in (0..=255).step_by(5) {
+                let (pa, pb) = (a * 0x0101_0101u32, b * 0x0101_0101u32);
+                assert_eq!(modulate(pa, pb), near(a * b, 255) * 0x0101_0101);
+                // Premultiplied source: every channel at most its alpha.
+                for c in (0..=a).step_by(7) {
+                    let src = (a << 24) | (c << 16) | (c << 8) | c;
+                    let dst = (b << 24) | (b << 16) | (b << 8) | b;
+                    let out = over(src, dst);
+                    assert_eq!(out >> 24, a + near(b * (255 - a), 255));
+                    assert_eq!(out & 0xff, c + near(b * (255 - a), 255));
+                }
+            }
+        }
+        assert_eq!(over(0xff12_3456, 0xffab_cdef), 0xff12_3456);
+        assert_eq!(over(0, 0xffab_cdef), 0xffab_cdef);
+        // Not premultiplied: saturates instead of wrapping.
+        assert_eq!(over(0x00ff_ffff, 0xffff_ffff), 0xffff_ffff);
+    }
+
+    fn texture_pixels() -> [u32; 256] {
+        let mut rng = Rng(0x7e57_ab1e);
+        [0; 256].map(|_| rng.next() as u32)
+    }
+
+    fn textured_quad(
+        size: i32,
+        span: i32,
+        wrap: Wrap,
+        tint: u32,
+        blend: Blend,
+        color: &mut [u32; (W * H) as usize],
+    ) -> Stats {
+        let texels = texture_pixels();
+        let texture = Texture {
+            width: 16,
+            height: 16,
+            texels: &texels,
+            wrap,
+        };
+        let corner = |x: i32, y: i32| Vertex::at(x, y, 0, tint);
+        let vertices = [
+            corner(0, 0),
+            corner(size, 0),
+            corner(size, size),
+            corner(0, size),
+        ];
+        let s = span << UV_BITS;
+        let uv = [[0, 0], [s, 0], [s, s], [0, s]];
+        let mut surface = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color,
+            depth: None,
+        };
+        let st = State {
+            blend,
+            ..state(DepthTest::Off)
+        };
+        draw_textured(
+            &mut surface,
+            &st,
+            &vertices,
+            &uv,
+            &texture,
+            &[[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_texture_mapped_one_to_one_is_copied_exactly() {
+        let texels = texture_pixels();
+        let mut color = [0u32; (W * H) as usize];
+        let stats = textured_quad(16, 16, Wrap::Clamp, 0xffff_ffff, Blend::Replace, &mut color);
+        assert_eq!(stats.written, 256);
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let want = if x < 16 && y < 16 {
+                    texels[y * 16 + x]
+                } else {
+                    0
+                };
+                assert_eq!(color[y * W as usize + x], want, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn coordinates_past_the_edge_repeat_or_clamp() {
+        let texels = texture_pixels();
+        // 24 pixels showing 48 texels: every other texel, wrapping once.
+        for wrap in [Wrap::Repeat, Wrap::Clamp] {
+            let mut color = [0u32; (W * H) as usize];
+            textured_quad(24, 48, wrap, 0xffff_ffff, Blend::Replace, &mut color);
+            for y in 0..24usize {
+                for x in 0..24usize {
+                    let (u, v) = (2 * x + 1, 2 * y + 1);
+                    let (u, v) = match wrap {
+                        Wrap::Repeat => (u % 16, v % 16),
+                        Wrap::Clamp => (u.min(15), v.min(15)),
+                    };
+                    assert_eq!(
+                        color[y * W as usize + x],
+                        texels[v * 16 + u],
+                        "{wrap:?} {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_vertex_colour_tints_and_blending_composites() {
+        let texels = texture_pixels();
+        let mut tinted = [0u32; (W * H) as usize];
+        textured_quad(
+            16,
+            16,
+            Wrap::Clamp,
+            0x8080_8080,
+            Blend::Replace,
+            &mut tinted,
+        );
+        assert_eq!(
+            tinted[5 * W as usize + 7],
+            modulate(texels[5 * 16 + 7], 0x8080_8080)
+        );
+
+        let mut color = [0xff20_4060u32; (W * H) as usize];
+        textured_quad(
+            16,
+            16,
+            Wrap::Clamp,
+            0x8080_8080,
+            Blend::SourceOver,
+            &mut color,
+        );
+        for (i, &texel) in texels.iter().enumerate() {
+            let (x, y) = (i % 16, i / 16);
+            // Make the tinted texel premultiplied before comparing.
+            let src = modulate(texel, 0x8080_8080);
+            assert_eq!(color[y * W as usize + x], over(src, 0xff20_4060));
+        }
+        assert_eq!(color[20 * W as usize + 20], 0xff20_4060);
+    }
+
+    #[test]
+    fn a_bad_texture_or_uv_writes_nothing() {
+        let texels = texture_pixels();
+        let mut color = [0x5a5a_5a5au32; (W * H) as usize];
+        let vertices = [
+            Vertex::at(0, 0, 0, !0),
+            Vertex::at(8, 0, 0, !0),
+            Vertex::at(0, 8, 0, !0),
+        ];
+        let good = Texture {
+            width: 16,
+            height: 16,
+            texels: &texels,
+            wrap: Wrap::Clamp,
+        };
+        let mut surface = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: &mut color,
+            depth: None,
+        };
+        let st = state(DepthTest::Off);
+        let tri = [[0, 1, 2]];
+        let uv = [[0, 0], [256, 0], [0, 256]];
+        let short = Texture {
+            texels: &texels[..255],
+            ..good
+        };
+        let empty = Texture { width: 0, ..good };
+        assert_eq!(
+            draw_textured(&mut surface, &st, &vertices, &uv, &short, &tri),
+            Err(Error::InvalidTexture)
+        );
+        assert_eq!(
+            draw_textured(&mut surface, &st, &vertices, &uv, &empty, &tri),
+            Err(Error::InvalidTexture)
+        );
+        assert_eq!(
+            draw_textured(&mut surface, &st, &vertices, &uv[..2], &good, &tri),
+            Err(Error::UvRange)
+        );
+        let far = [[0, 0], [MAX_UV + 1, 0], [0, 256]];
+        assert_eq!(
+            draw_textured(&mut surface, &st, &vertices, &far, &good, &tri),
+            Err(Error::UvRange)
+        );
+        assert_eq!(
+            draw_textured(&mut surface, &st, &vertices, &uv, &good, &[[0, 1, 3]]),
+            Err(Error::IndexRange)
+        );
+        drop(surface);
+        assert!(color.iter().all(|&c| c == 0x5a5a_5a5a));
+    }
+
+    #[test]
+    fn the_largest_texture_coordinates_do_not_overflow() {
+        let texels = texture_pixels();
+        let texture = Texture {
+            width: 16,
+            height: 16,
+            texels: &texels,
+            wrap: Wrap::Repeat,
+        };
+        let far = MAX_COORD;
+        let vertices = [
+            Vertex {
+                x: -far,
+                y: -far,
+                z: 0,
+                color: !0,
+            },
+            Vertex {
+                x: far,
+                y: -far,
+                z: 0,
+                color: !0,
+            },
+            Vertex {
+                x: 0,
+                y: far,
+                z: 0,
+                color: !0,
+            },
+        ];
+        let uv = [[-MAX_UV, -MAX_UV], [MAX_UV, -MAX_UV], [0, MAX_UV]];
+        let mut color = [0u32; (W * H) as usize];
+        let mut surface = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: &mut color,
+            depth: None,
+        };
+        let stats = draw_textured(
+            &mut surface,
+            &state(DepthTest::Off),
+            &vertices,
+            &uv,
+            &texture,
+            &[[0, 1, 2]],
+        )
+        .unwrap();
+        assert_eq!(stats.written, (W * H) as u64);
+        // Vertices and coordinates scale alike: 4 texels per pixel, so
+        // pixel centre (x + 1/2) lands in texel 4x + 2, wrapped.
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let (u, v) = ((4 * x + 2) % 16, (4 * y + 2) % 16);
+                assert_eq!(color[y * W as usize + x], texels[v * 16 + u], "{x},{y}");
+            }
+        }
     }
 }
