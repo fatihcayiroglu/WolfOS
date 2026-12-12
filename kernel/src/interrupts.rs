@@ -398,6 +398,12 @@ pub fn initialize() {
         idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
             .set_handler_fn(crate::ioapic_irq_smoke::spurious);
     }
+    // The xHCI proof's MSI-X entry 0, aimed at the BSP while a line is typed.
+    #[cfg(feature = "xhci-smoke")]
+    {
+        idt[crate::xhci_smoke::VECTOR].set_handler_fn(crate::xhci_smoke::msi);
+        idt[crate::xhci_smoke::SPURIOUS_VECTOR].set_handler_fn(crate::xhci_smoke::spurious);
+    }
     // Only the isolated PCI MSI delivery proof owns this vector pair.
     #[cfg(feature = "edu-msi-smoke")]
     {

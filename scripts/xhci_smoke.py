@@ -25,6 +25,11 @@ Then, after a second wait line, the script types h, e, l, x, Backspace, p,
 Enter; the kernel decodes every report into key presses, feeds them to the
 console's line editor and must read back "help", parsed as the shell's help
 command, with the 8-entry interrupt ring wrapped through its Link TRB.
+Those reports arrive by interrupt: the wait line names the vector MSI-X
+entry 0 is aimed at on the BSP, and the kernel must have waited for one
+message per report, acknowledged each once, found IMAN.IP already clear
+on every wakeup (xHCI 4.17.5) and put the MSI-X entry, interrupter, SVR
+and 8259 masks back.
 The tablet gets a 4 ms idle period and must return its 6-byte report. Each
 slot stays enabled until every device is done; then the slots are disabled.
 Finally it stops and resets the controller,
@@ -89,6 +94,9 @@ TYPE_GAP_SECONDS = 0.3
 EXPECTED_TYPED = {"text": "help", "command": "help", "presses": "7", "backspaces": "1",
                   "rollovers": "0", "unmapped": "0", "ring_entries": "8"}
 TYPED_MAX_REPORTS = 48
+# The typed line's reports arrive by interrupt: interrupter 0 signals MSI-X
+# entry 0, aimed at the BSP on this vector, once per report.
+MSIX_VECTOR = "0x44"
 EXPECTED_KEYBOARD = {
     "modifiers": "0x00", "keys": "04", "letters": "a", "press_length": "8",
     "release_empty": "1", "release_length": "8",
@@ -177,7 +185,8 @@ HID_IDLE = re.compile(
     r"report=([0-9a-f]*)\r?$"
 )
 TYPE_WAIT = re.compile(
-    r"(?m)^WOLFOS_XHCI_TYPE_WAIT port=([0-9]+) slot=([0-9]+) dci=([0-9]+)\r?$"
+    r"(?m)^WOLFOS_XHCI_TYPE_WAIT port=([0-9]+) slot=([0-9]+) dci=([0-9]+) "
+    r"vector=(0x[0-9a-f]+)\r?$"
 )
 TYPED = re.compile(
     r"(?m)^WOLFOS_XHCI_TYPED port=(?P<port>[0-9]+) reports=(?P<reports>[0-9]+) "
@@ -185,6 +194,14 @@ TYPED = re.compile(
     r"backspaces=(?P<backspaces>[0-9]+) unmapped=(?P<unmapped>[0-9]+) "
     r"ring_entries=(?P<ring_entries>[0-9]+) ring_trbs=(?P<ring_trbs>[0-9]+) "
     r"ring_wraps=(?P<ring_wraps>[0-9]+) text=(?P<text>[ -~]*) command=(?P<command>[a-z_]+)\r?$"
+)
+MSIX = re.compile(
+    r"(?m)^WOLFOS_XHCI_MSIX port=(?P<port>[0-9]+) entry=(?P<entry>[0-9]+) "
+    r"table_size=(?P<table_size>[0-9]+) vector=(?P<vector>0x[0-9a-f]+) dest=(?P<dest>[0-9]+) "
+    r"reports=(?P<reports>[0-9]+) waits=(?P<waits>[0-9]+) exact=(?P<exact>[0-9]+) "
+    r"interrupts=(?P<interrupts>[0-9]+) eoi=(?P<eoi>[0-9]+) spurious=(?P<spurious>[0-9]+) "
+    r"ip_on_wake=(?P<ip_on_wake>[0-9]+) pending_after=(?P<pending_after>[01]) "
+    r"lapic_idle=(?P<lapic_idle>[01]) imod=(?P<imod>[0-9]+) restored=(?P<restored>[01])\r?$"
 )
 REPORT_DESCRIPTOR = re.compile(
     r"(?m)^WOLFOS_XHCI_REPORT_DESCRIPTOR port=(?P<port>[0-9]+) length=(?P<length>[0-9]+) "
@@ -381,7 +398,7 @@ def check_typed(output: str, wait, keyboard, caps, end) -> str | None:
         return problem
     if output.count("WOLFOS_XHCI_TYPE_WAIT") != 1:
         return "the typing wait line appears more than once"
-    if type_wait.groups() != (str(KEYBOARD_PORT), "1", "3"):
+    if type_wait.groups() != (str(KEYBOARD_PORT), "1", "3", MSIX_VECTOR):
         return f"typing wait line names {type_wait.groups()}"
     if not wait.start() < type_wait.start() < caps.start():
         return "the typing wait line was not printed live, after the key wait"
@@ -404,6 +421,32 @@ def check_typed(output: str, wait, keyboard, caps, end) -> str | None:
         return f"interrupt ring carried {trbs} TRBs, want {2 + reports}"
     if int(typed["ring_wraps"]) != (trbs - 1) // (entries - 1) or int(typed["ring_wraps"]) < 1:
         return f"interrupt ring wrapped {typed['ring_wraps']} times for {trbs} TRBs"
+    return check_msix(output, typed, caps, end)
+
+
+def check_msix(output: str, typed, caps, end) -> str | None:
+    """Every report of the typed line came after its own MSI-X message on
+    the BSP: one message per report, each acknowledged once, IMAN.IP
+    already clear on wakeup (xHCI 4.17.5), nothing spurious, pending or in
+    service afterwards, and the entry, MSI-X control, SVR and 8259 masks
+    put back."""
+    msix, problem = one(MSIX, output, "WOLFOS_XHCI_MSIX")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_MSIX") != 1:
+        return "more than one MSI-X line"
+    if not typed.start() < msix.start() < end:
+        return "MSI-X line out of place"
+    reports = typed["reports"]
+    expected = {
+        "port": str(KEYBOARD_PORT), "entry": "0", "table_size": caps.group(4),
+        "vector": MSIX_VECTOR, "reports": reports, "waits": reports, "exact": reports,
+        "interrupts": reports, "eoi": reports, "spurious": "0", "ip_on_wake": "0",
+        "pending_after": "0", "lapic_idle": "1", "imod": "0", "restored": "1",
+    }
+    for field, value in expected.items():
+        if msix[field] != value:
+            return f"MSI-X {field}={msix[field]}, want {value}"
     return None
 
 

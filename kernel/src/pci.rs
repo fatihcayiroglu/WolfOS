@@ -147,7 +147,7 @@ pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
 }
 
 /// QEMU-only interrupt proofs: the aligned 16-bit field at `offset`.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "xhci-smoke"))]
 pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
     (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }

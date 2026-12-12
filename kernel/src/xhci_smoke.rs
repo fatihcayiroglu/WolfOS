@@ -37,7 +37,14 @@
 //!   report holding a pressed key and then one with every key up, then,
 //!   after a `WOLFOS_XHCI_TYPE_WAIT` line, decodes every report into key
 //!   presses (`usb_keyboard`) and feeds them to the console's line editor
-//!   until Enter, and parses the line as a shell command; any other
+//!   until Enter, and parses the line as a shell command. The typed line's
+//!   reports arrive by interrupt: MSI-X entry 0 is aimed at the BSP's
+//!   LAPIC on `VECTOR`, interrupter 0 is enabled (IMOD 0, IMAN.IE,
+//!   USBCMD.INTE) with the 8259 masked, and for each report the BSP waits
+//!   with IF=1 for its message before it reads the event ring. Each report
+//!   must bring exactly one message, acknowledged with one EOI; afterwards
+//!   the entry, MSI-X control, interrupter, SVR and 8259 masks are put
+//!   back, nothing is pending in the PBA and the vector is idle; any other
 //!   HID interface gets a 4 ms idle period and its first report is read,
 //! - keeps every device's slot while the others are enumerated, and then
 //!   disables the slots.
@@ -48,19 +55,29 @@
 //!
 //! This is a proof flavor, not production binding: DMA goes to kernel frames
 //! without an IOMMU domain, so `driver_security::native_binding_available`
-//! stays false. Events are polled, and only for as long as this proof
-//! runs: no input driver keeps polling the keyboard after it.
+//! stays false. Everything before the typed line is polled, and input is
+//! read only for as long as this proof runs: no input driver keeps the
+//! keyboard after it.
 
-use core::sync::atomic::{Ordering, fence};
+use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 use limine::memmap::Entry;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3;
+use x86_64::structures::idt::InterruptStackFrame;
 use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
+use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::graphical_line_editor::LineEditor;
 use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
-use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::lapic_irq_layout;
+use crate::msi_layout::{
+    MSIX_ENTRY_ADDRESS_HIGH, MSIX_ENTRY_ADDRESS_LOW, MSIX_ENTRY_DATA, MSIX_ENTRY_VECTOR_CONTROL,
+    MSIX_VECTOR_MASKED, MsixCapability, find_msi, find_msix, msix_entry_field,
+    msix_pba_window_any_bar, msix_pending_bit, msix_table_window_any_bar, xapic_message,
+};
+use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::shell_command::Command;
 use crate::usb_keyboard::{BootKeyboardDecoder, Key, Outcome};
@@ -77,6 +94,23 @@ use crate::{pmm, serial};
 const REGISTER_SLOT: u64 = 0x0000_4000_001c_0000;
 const RUNTIME_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
 const DOORBELL_SLOT: u64 = REGISTER_SLOT + 2 * PAGE_BYTES as u64;
+/// The MSI-X table page and, when it has a page of its own, the PBA page.
+const TABLE_SLOT: u64 = REGISTER_SLOT + 3 * PAGE_BYTES as u64;
+const PBA_SLOT: u64 = REGISTER_SLOT + 4 * PAGE_BYTES as u64;
+/// Interrupter 0 signals through MSI-X entry 0, aimed at the BSP on this
+/// vector while a line is typed: priority class 4, outside both 8259 ranges
+/// and distinct from the spurious vector.
+pub const VECTOR: u8 = 0x44;
+pub const SPURIOUS_VECTOR: u8 = 0xff;
+const MSIX_ENTRY: u16 = 0;
+const PIC_MASTER_DATA: u16 = 0x21;
+const PIC_SLAVE_DATA: u16 = 0xa1;
+/// IF=1 spins after interrupter 0 is switched off, for a message already
+/// on its way to arrive (and be counted) before the entry is put back.
+const SETTLE_SPINS: u64 = 2_000_000;
+/// Spins a Transfer Event may take to be seen once its interrupt arrived:
+/// the controller writes the event before it signals.
+const EVENT_AFTER_IRQ_SPINS: u64 = 1_000_000;
 const XHCI_CLASS: u32 = 0x0c_03_30;
 const PCI_COMMAND: u8 = 0x04;
 const COMMAND_MEMORY: u16 = 1 << 1;
@@ -378,6 +412,286 @@ struct Controller<'a> {
     events: EventRing,
     port_events: [u8; MAX_RESET_PORTS],
     port_event_count: usize,
+    msix: MsixPath,
+    /// Interrupter 0 has IMAN.IE and USBCMD.INTE set: every acknowledgement
+    /// must keep IE.
+    interrupts: bool,
+}
+
+static MSIS: AtomicU64 = AtomicU64::new(0);
+static EOIS: AtomicU64 = AtomicU64::new(0);
+static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+
+/// Interrupter 0's message: counted and acknowledged at the BSP's LAPIC.
+/// The event ring is read by the BSP once it sees the count move.
+pub extern "x86-interrupt" fn msi(_frame: InterruptStackFrame) {
+    MSIS.fetch_add(1, Ordering::AcqRel);
+    let (offset, value) = lapic_irq_layout::eoi_write();
+    lapic_write(offset, value);
+    EOIS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Spurious LAPIC interrupts are counted and never acknowledged.
+pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
+    SPURIOUS.fetch_add(1, Ordering::AcqRel);
+}
+
+fn outb(port: u16, value: u8) {
+    // SAFETY: legacy PIC data ports on the BSP at CPL0, QEMU-only flavor.
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+}
+
+fn inb(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: as for `outb`; reading a PIC mask has no side effect.
+    unsafe {
+        asm!("in al, dx", in("dx") port, lateout("al") value,
+            options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn pic_masks() -> u16 {
+    u16::from(inb(PIC_MASTER_DATA)) | (u16::from(inb(PIC_SLAVE_DATA)) << 8)
+}
+
+fn set_pic_masks(masks: u16) {
+    outb(PIC_MASTER_DATA, masks as u8);
+    outb(PIC_SLAVE_DATA, (masks >> 8) as u8);
+}
+
+/// IF=1 until interrupter 0's message count passes `seen`, bounded.
+fn wait_interrupt(seen: u64) -> bool {
+    x86_64::instructions::interrupts::enable();
+    let arrived = wait_for(KEY_WAIT_SPINS, || MSIS.load(Ordering::Acquire) > seen);
+    x86_64::instructions::interrupts::disable();
+    arrived
+}
+
+/// The xHCI function's MSI-X entry 0 and pending bit, mapped UC, and the
+/// BSP it is aimed at.
+#[derive(Clone, Copy)]
+struct MsixPath {
+    function: PciAddress,
+    cap: MsixCapability,
+    table: u64,
+    pba: u64,
+    apic: u32,
+}
+
+const ENTRY_FIELDS: [u32; 4] = [
+    MSIX_ENTRY_ADDRESS_LOW,
+    MSIX_ENTRY_ADDRESS_HIGH,
+    MSIX_ENTRY_DATA,
+    MSIX_ENTRY_VECTOR_CONTROL,
+];
+
+impl MsixPath {
+    fn read(&self, field: u32) -> u32 {
+        let address = self.table + u64::from(msix_entry_field(MSIX_ENTRY, field));
+        // SAFETY: `msix_table_window_any_bar` proved entry 0 lies on the page
+        // mapped UC at TABLE_SLOT for the whole proof; entries take dwords.
+        unsafe { (address as *const u32).read_volatile() }
+    }
+    fn write(&self, field: u32, value: u32) {
+        let address = self.table + u64::from(msix_entry_field(MSIX_ENTRY, field));
+        // SAFETY: as for `read`.
+        unsafe { (address as *mut u32).write_volatile(value) }
+    }
+    fn pending(&self) -> bool {
+        let (offset, bit) = msix_pending_bit(MSIX_ENTRY);
+        // SAFETY: `msix_pba_window_any_bar` proved the dword lies on a mapped
+        // page; PBA reads have no side effects.
+        unsafe { ((self.pba + u64::from(offset)) as *const u32).read_volatile() & bit != 0 }
+    }
+    fn mask(&self, masked: bool) -> bool {
+        let value = if masked { MSIX_VECTOR_MASKED } else { 0 };
+        self.write(MSIX_ENTRY_VECTOR_CONTROL, value);
+        self.read(MSIX_ENTRY_VECTOR_CONTROL) & MSIX_VECTOR_MASKED == value
+    }
+    /// Aim the (masked) entry at the BSP on VECTOR; read back.
+    fn aim(&self) -> bool {
+        let Ok((low, high, data)) = xapic_message(VECTOR, self.apic) else {
+            return false;
+        };
+        self.write(MSIX_ENTRY_ADDRESS_LOW, low);
+        self.write(MSIX_ENTRY_ADDRESS_HIGH, high);
+        self.write(MSIX_ENTRY_DATA, u32::from(data));
+        self.read(MSIX_ENTRY_ADDRESS_LOW) == low
+            && self.read(MSIX_ENTRY_ADDRESS_HIGH) == high
+            && self.read(MSIX_ENTRY_DATA) == u32::from(data)
+    }
+    fn control(&self) -> u16 {
+        config_read_u16(self.function, self.cap.control_offset())
+    }
+    fn set_control(&self, value: u16) -> bool {
+        config_write_u16(self.function, self.cap.control_offset(), value);
+        self.control() == value
+    }
+    fn save(&self) -> [u32; 4] {
+        ENTRY_FIELDS.map(|field| self.read(field))
+    }
+    /// Put the entry back, masked while its message changes.
+    fn restore(&self, saved: &[u32; 4]) -> bool {
+        let mut restored = self.mask(true);
+        for (field, value) in ENTRY_FIELDS.iter().zip(saved).take(3) {
+            self.write(*field, *value);
+            restored &= self.read(*field) == *value;
+        }
+        self.write(MSIX_ENTRY_VECTOR_CONTROL, saved[3]);
+        restored && self.read(MSIX_ENTRY_VECTOR_CONTROL) == saved[3]
+    }
+}
+
+/// Everything `interrupts_on` changed, to be put back by `interrupts_off`.
+struct Session {
+    svr: u32,
+    pic: u16,
+    control: u16,
+    entry: [u32; 4],
+    imod: u32,
+}
+
+/// How a typed line's reports reached the driver.
+#[derive(Clone, Copy, Default)]
+struct MsixDelivery {
+    table_size: u16,
+    apic: u32,
+    enabled: bool,
+    reports: u32,
+    waits: u32,
+    exact: u32,
+    ip_on_wake: u32,
+    interrupts: u64,
+    eois: u64,
+    spurious: u64,
+    pending_after: bool,
+    lapic_idle: bool,
+    restored: bool,
+}
+
+impl MsixDelivery {
+    /// One message per report, each acknowledged once, nothing spurious,
+    /// nothing left pending or in service, and every register put back.
+    fn check(&self) -> Result<(), &'static str> {
+        if !self.restored {
+            return Err("msix_state_not_restored");
+        }
+        if !self.enabled {
+            return Err("msix_not_enabled");
+        }
+        if self.waits != self.reports || self.exact != self.reports {
+            return Err("report_without_its_own_interrupt");
+        }
+        if self.interrupts != u64::from(self.reports) {
+            return Err("interrupts_differ_from_reports");
+        }
+        if self.eois != self.interrupts {
+            return Err("interrupt_not_acknowledged");
+        }
+        if self.spurious != 0 || self.pending_after || !self.lapic_idle {
+            return Err("interrupt_state_left_behind");
+        }
+        Ok(())
+    }
+}
+
+impl Controller<'_> {
+    /// Aim MSI-X entry 0 at the BSP, enable MSI-X, the LAPIC and
+    /// interrupter 0 (IMOD 0, IMAN.IE, USBCMD.INTE), with the 8259 masked.
+    fn interrupts_on(&mut self) -> Result<Session, &'static str> {
+        let msix = self.msix;
+        if lapic::tpr_blocks(VECTOR) {
+            return Err("tpr_blocks_vector");
+        }
+        if !lapic::vector_idle(VECTOR) {
+            return Err("vector_busy_before_msix");
+        }
+        let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
+        let session = Session {
+            svr: lapic_read(svr_offset),
+            pic: pic_masks(),
+            control: msix.control(),
+            entry: msix.save(),
+            imod: self.regs.ir(layout::IR_IMOD),
+        };
+        let enabled_svr = lapic_irq_layout::enabled_svr(session.svr, SPURIOUS_VECTOR, VECTOR)
+            .map_err(|_| "invalid_svr")?;
+        set_pic_masks(0xffff);
+        lapic_write(svr_offset, enabled_svr);
+        MSIS.store(0, Ordering::Release);
+        EOIS.store(0, Ordering::Release);
+        SPURIOUS.store(0, Ordering::Release);
+        let programmed = msix.mask(true)
+            && msix.aim()
+            && msix.set_control(msix.cap.enabled_unmasked())
+            && msix.mask(false);
+        if !programmed {
+            self.interrupts_off(&session);
+            return Err("msix_programming_readback");
+        }
+        self.regs.ir_write(layout::IR_IMOD, 0);
+        self.regs
+            .ir_write(layout::IR_IMAN, layout::IMAN_IP | layout::IMAN_IE);
+        let usbcmd = self.regs.op(layout::OP_USBCMD);
+        self.regs
+            .op_write(layout::OP_USBCMD, usbcmd | layout::USBCMD_INTE);
+        self.interrupts = true;
+        let armed = self.regs.ir(layout::IR_IMAN) & layout::IMAN_IE != 0
+            && self.regs.op(layout::OP_USBCMD) & layout::USBCMD_INTE != 0
+            && self.regs.ir(layout::IR_IMOD) == 0;
+        if !armed {
+            self.interrupts_off(&session);
+            return Err("interrupter_not_armed");
+        }
+        Ok(session)
+    }
+
+    /// Switch interrupter 0 off, let any message in flight land, put the
+    /// entry, MSI-X control, SVR and 8259 masks back and report.
+    fn interrupts_off(&mut self, session: &Session) -> MsixDelivery {
+        let msix = self.msix;
+        let enabled = msix.control() == msix.cap.enabled_unmasked();
+        self.interrupts = false;
+        let usbcmd = self.regs.op(layout::OP_USBCMD);
+        self.regs
+            .op_write(layout::OP_USBCMD, usbcmd & !layout::USBCMD_INTE);
+        self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        self.regs.ir_write(layout::IR_IMOD, session.imod);
+        x86_64::instructions::interrupts::enable();
+        for _ in 0..SETTLE_SPINS {
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        let masked = msix.mask(true);
+        let pending_after = msix.pending();
+        let mut restored = masked && msix.restore(&session.entry);
+        restored &= msix.set_control(session.control);
+        let lapic_idle = lapic::vector_idle(VECTOR);
+        let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
+        lapic_write(svr_offset, session.svr);
+        set_pic_masks(session.pic);
+        restored &= lapic_read(svr_offset) == session.svr
+            && pic_masks() == session.pic
+            && self.regs.ir(layout::IR_IMAN) & layout::IMAN_IE == 0
+            && self.regs.op(layout::OP_USBCMD) & layout::USBCMD_INTE == 0
+            && self.regs.ir(layout::IR_IMOD) == session.imod;
+        MsixDelivery {
+            table_size: msix.cap.table_size(),
+            apic: msix.apic,
+            enabled,
+            interrupts: MSIS.load(Ordering::Acquire),
+            eois: EOIS.load(Ordering::Acquire),
+            spurious: SPURIOUS.load(Ordering::Acquire),
+            pending_after,
+            lapic_idle,
+            restored,
+            ..MsixDelivery::default()
+        }
+    }
 }
 
 impl Controller<'_> {
@@ -415,7 +729,9 @@ impl Controller<'_> {
         };
         let erdp = self.events.consume();
         self.regs.ir_write64(layout::IR_ERDP, erdp);
-        self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
+        let enable = if self.interrupts { layout::IMAN_IE } else { 0 };
+        self.regs
+            .ir_write(layout::IR_IMAN, layout::IMAN_IP | enable);
         self.regs.op_write(layout::OP_USBSTS, layout::USBSTS_EINT);
         Ok(trb)
     }
@@ -713,6 +1029,16 @@ struct TypedLine {
     /// two reports read before the line.
     ring_wraps: u32,
     ring_trbs: u32,
+    /// How the reports were delivered: MSI-X entry 0 on the BSP.
+    delivery: MsixDelivery,
+    /// Times an interrupt had arrived before its report was looked for,
+    /// one per report.
+    waits: u32,
+    /// Reports after which exactly one more message had arrived.
+    exact: u32,
+    /// Wakeups that found IMAN.IP still set (xHCI 4.17.5 clears it once
+    /// the message is written).
+    ip_on_wake: u32,
 }
 
 enum HidReports {
@@ -767,7 +1093,12 @@ fn stop_and_reset(regs: Regs) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'static str> {
+fn run(
+    frames: &Frames,
+    regs: Regs,
+    caps: Capabilities,
+    msix: MsixPath,
+) -> Result<Evidence, &'static str> {
     let error = |error: layout::LayoutError| error.reason();
     caps.require_no_scratchpad().map_err(error)?;
     let map =
@@ -849,6 +1180,8 @@ fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'st
         events,
         port_events: [0; MAX_RESET_PORTS],
         port_event_count: 0,
+        msix,
+        interrupts: false,
     };
     for _ in 0..NOOPS {
         let (code, _) = controller.execute(|cycle| Ok(layout::noop_command(cycle)))?;
@@ -1271,11 +1604,25 @@ fn configure_hid(
         if !release.is_empty() {
             return Err("key_not_released");
         }
+        // From here the keyboard's reports are taken by interrupt: interrupter
+        // 0 signals MSI-X entry 0 at the BSP, which waits for each message
+        // before it looks at the event ring.
+        let session = controller.interrupts_on()?;
         serial::write_fmt(format_args!(
-            "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={}\n",
-            port.port, slot, dci
+            "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={} vector={:#x}\n",
+            port.port, slot, dci, VECTOR
         ));
-        let typed = type_line(controller, slot, index, dci, &mut ring, length)?;
+        let typed = type_line(controller, slot, index, dci, &mut ring, length);
+        let delivery = controller.interrupts_off(&session);
+        let mut typed = typed?;
+        typed.delivery = delivery;
+        typed.delivery.reports = typed.reports;
+        typed.delivery.waits = typed.waits;
+        typed.delivery.exact = typed.exact;
+        typed.delivery.ip_on_wake = typed.ip_on_wake;
+        if let Err(reason) = typed.delivery.check() {
+            return Err(reason);
+        }
         HidReports::Keyboard {
             press,
             press_length,
@@ -1358,10 +1705,26 @@ fn type_line(
         command: Command::Empty,
         ring_wraps: 0,
         ring_trbs: 0,
+        delivery: MsixDelivery::default(),
+        waits: 0,
+        exact: 0,
+        ip_on_wake: 0,
     };
     while typed.reports < TYPED_MAX_REPORTS {
         let trb = controller.queue_interrupt_in(slot, index, dci, ring, length)?;
-        let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        let seen = MSIS.load(Ordering::Acquire);
+        if !wait_interrupt(seen) {
+            return Err("no_interrupt_for_report");
+        }
+        typed.waits += 1;
+        if controller.regs.ir(layout::IR_IMAN) & layout::IMAN_IP != 0 {
+            typed.ip_on_wake += 1;
+        }
+        let bytes =
+            controller.interrupt_report(slot, index, dci, trb, length, EVENT_AFTER_IRQ_SPINS)?;
+        if MSIS.load(Ordering::Acquire) == seen + 1 {
+            typed.exact += 1;
+        }
         typed.reports += 1;
         let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
         let presses = match decoder.feed(report.modifiers, report.keys) {
@@ -1522,6 +1885,25 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
                 core::str::from_utf8(&typed.text[..typed.text_length]).unwrap_or("?"),
                 command_name(typed.command),
             ));
+            let delivery = typed.delivery;
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_MSIX port={} entry={} table_size={} vector={:#x} dest={} reports={} waits={} exact={} interrupts={} eoi={} spurious={} ip_on_wake={} pending_after={} lapic_idle={} imod=0 restored={}\n",
+                device.port,
+                MSIX_ENTRY,
+                delivery.table_size,
+                VECTOR,
+                delivery.apic,
+                delivery.reports,
+                delivery.waits,
+                delivery.exact,
+                delivery.interrupts,
+                delivery.eois,
+                delivery.spurious,
+                delivery.ip_on_wake,
+                u8::from(delivery.pending_after),
+                u8::from(delivery.lapic_idle),
+                u8::from(delivery.restored),
+            ));
         }
         HidReports::Idle { report, length } => {
             let mut hex = [0u8; 48];
@@ -1606,7 +1988,7 @@ fn report_layout(device: &DeviceEvidence, hid: &HidEvidence) {
 }
 
 /// BSP only, interrupts disabled, after the APs park.
-pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
     let Some(function) = pci::qemu_single_class_on_bus0(XHCI_CLASS) else {
         return fail("no_single_xhci_function");
@@ -1624,6 +2006,22 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let bar0 = u64::from(bar_low & !0xf) | (u64::from(dword(0x14)) << 32);
     if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
         return fail("bar0_not_assigned");
+    }
+    // MSI-X entry 0 and its pending bit, on pages of their own: interrupter 0
+    // signals through it while a line is typed.
+    let msix_windows = find_msix(&config).and_then(|cap| {
+        Ok((
+            cap,
+            msix_table_window_any_bar(&config, cap, MSIX_ENTRY + 1)?,
+            msix_pba_window_any_bar(&config, cap, MSIX_ENTRY + 1)?,
+        ))
+    });
+    let (msix_cap, table, pba) = match msix_windows {
+        Ok(windows) => windows,
+        Err(error) => return fail(error.reason()),
+    };
+    if msix_cap.enabled() || find_msi(&config).is_ok_and(|msi| msi.enabled()) {
+        return fail("message_interrupts_already_enabled");
     }
     let Some(mut mapper) = mapper(hhdm) else {
         return fail("invalid_cr3_or_hhdm");
@@ -1682,10 +2080,56 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         runtime: caps.runtime,
         doorbell: caps.doorbell,
     };
-    let unmap_all = |mapper: &mut OffsetPageTable<'static>| {
+    let unmap_registers = |mapper: &mut OffsetPageTable<'static>| {
         unmap_device_page(mapper, DOORBELL_SLOT, doorbell_page)
             & unmap_device_page(mapper, RUNTIME_SLOT, runtime_page)
             & unmap_device_page(mapper, REGISTER_SLOT, bar0)
+    };
+    let register_pages = [bar0, runtime_page, doorbell_page];
+    if [table.page, pba.page]
+        .iter()
+        .any(|page| register_pages.contains(page))
+    {
+        quiesce(function, original_command, Some(regs));
+        unmap_registers(&mut mapper);
+        return fail("msix_shares_a_register_page");
+    }
+    let pba_own_page = pba.page != table.page;
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, TABLE_SLOT, table.page) {
+        quiesce(function, original_command, Some(regs));
+        unmap_registers(&mut mapper);
+        return fail(reason);
+    }
+    if pba_own_page {
+        if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, PBA_SLOT, pba.page) {
+            quiesce(function, original_command, Some(regs));
+            let _ = unmap_device_page(&mut mapper, TABLE_SLOT, table.page);
+            unmap_registers(&mut mapper);
+            return fail(reason);
+        }
+    }
+    let unmap_msix = |mapper: &mut OffsetPageTable<'static>| {
+        (!pba_own_page || unmap_device_page(mapper, PBA_SLOT, pba.page))
+            & unmap_device_page(mapper, TABLE_SLOT, table.page)
+    };
+    let lapic_base = match lapic::map(&mut mapper, hhdm, entries, bsp_lapic_id) {
+        Ok(base) => base,
+        Err(reason) => {
+            quiesce(function, original_command, Some(regs));
+            unmap_msix(&mut mapper);
+            unmap_registers(&mut mapper);
+            return fail(reason);
+        }
+    };
+    let unmap_all = |mapper: &mut OffsetPageTable<'static>| {
+        lapic::unmap(mapper, lapic_base) & unmap_msix(mapper) & unmap_registers(mapper)
+    };
+    let msix = MsixPath {
+        function,
+        cap: msix_cap,
+        table: TABLE_SLOT + u64::from(table.offset),
+        pba: if pba_own_page { PBA_SLOT } else { TABLE_SLOT } + u64::from(pba.offset),
+        apic: bsp_lapic_id,
     };
     let frames_before = pmm::statistics().allocated_frames;
     let Some(mut frames) = Frames::allocate(hhdm) else {
@@ -1710,7 +2154,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         PCI_COMMAND,
         original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
     );
-    let outcome = run(&frames, regs, caps);
+    let outcome = run(&frames, regs, caps, msix);
     let quiesced = quiesce(function, original_command, Some(regs));
     let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_all(&mut mapper);
