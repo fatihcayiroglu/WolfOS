@@ -173,7 +173,10 @@ mod virtio_gpu_scanout_contract;
 mod virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
 mod virtio_gpu_pci_bars;
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(
+    feature = "qemu-virtio-gpu-bar-size-smoke",
+    feature = "qemu-qxl-rom-smoke"
+))]
 mod virtio_gpu_bar_size_contract;
 #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
 mod virtio_gpu_mmio_contract;
@@ -714,6 +717,13 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     } else {
         serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK");
+    }
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    if pci_summary.qemu_qxl_count != 1 || pci_summary.qxl_rom_window.is_none() {
+        serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
+        halt_forever();
+    } else {
+        serial::write_line("WOLFOS_QXL_ROM_TEST_OK");
     }
     #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
     {

@@ -52,6 +52,8 @@ jobs:
         run: make qemu-amdvi-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
+      - name: QEMU-only QXL ROM BAR sizing with decode disabled, exact restore, no MMIO read
+        run: make qemu-qxl-rom-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO
         run: make qemu-virtio-gpu-bars-smoke
       - name: QEMU-only reversible VirtIO BAR sizing with decode disabled, exact restore, no MMIO

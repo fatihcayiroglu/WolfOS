@@ -71,6 +71,11 @@ pub struct PciSummary {
     pub notify_window: Option<QemuNotifyWindow>,
     #[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
     pub device_window: Option<QemuDeviceWindow>,
+    /// Count of exact QEMU QXL 1b36:0100 functions (ROM BAR stage).
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    pub qemu_qxl_count: usize,
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    pub qxl_rom_window: Option<QemuQxlRomWindow>,
 }
 
 /// Read an aligned u32 from a function's first 256 PCI config bytes.
@@ -94,7 +99,7 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -103,7 +108,7 @@ fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
         | (u32::from(offset) & 0xfc)
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     // Dedicated QEMU-only BAR-size test. Never exported to regular PCI
     // discovery or enabled for physical hardware.
@@ -116,7 +121,7 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     }
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn write_command_u16(bus:u8,slot:u8,function:u8,value:u16) {
     // A 16-bit write to COMMAND only; the upper PCI STATUS half-word
     // includes W1C bits and MUST NEVER be written back from a u32 read.
@@ -276,6 +281,108 @@ pub(crate) struct QemuDeviceWindow {
     pub is_memory: bool,
     pub device_offset: u32,
     pub device_length: u32,
+}
+
+/// QXL ROM BAR (index 2, per QEMU `hw/display/qxl.c` BAR registration
+/// order and the Linux QXL driver's `pci_resource_start(pdev, 2)`):
+/// a memory BAR whose aperture QEMU sizes to the ROM image (8192-byte
+/// cap, page-aligned). Sized here with the same decode-off/all-ones/
+/// restore transaction as the VirtIO proof; no MMIO read in this stage.
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QemuQxlRomWindow {
+    pub physical_base: u64,
+    pub aperture_bytes: u64,
+    pub is_memory_64: bool,
+}
+
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+fn prove_qemu_qxl_rom_bar(bus: u8, slot: u8, function: u8) -> Option<QemuQxlRomWindow> {
+    use crate::virtio_gpu_bar_size_contract::{BarKind, aperture_size};
+
+    // Type-0 header only: BAR layout differs for bridges, and the
+    // subsystem/ROM interpretation must never run on a bridge header.
+    // (Header byte at config 0x0E, multifunction bit masked off; the
+    // shared decoder lands with the typed-authorization stack.)
+    let header_type = ((read_u32(bus, slot, function, 0x0c) >> 16) as u8) & 0x7f;
+    if header_type != 0 {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL header_type");
+        return None;
+    }
+    let low_reg = 0x18u8; // BAR2
+    let original_low = read_u32(bus, slot, function, low_reg);
+    // QEMU registers the ROM as PCI_BASE_ADDRESS_SPACE_MEMORY (32-bit,
+    // no MEM_TYPE_64), capped at QXL_ROM_SZ=8192. A 64-bit or I/O BAR
+    // at index 2 is a different device/BAR and refuses before probing.
+    let kind = match original_low & 0x7 {
+        0 => BarKind::Memory32,
+        _ => {
+            serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL bar_kind");
+            return None;
+        }
+    };
+    let wide = false;
+    let hi_reg = low_reg + 4;
+    let original_high = if wide { read_u32(bus, slot, function, hi_reg) } else { 0 };
+    let original_command = read_u32(bus, slot, function, 0x04) as u16;
+    let disabled_command = original_command & !0x0007u16;
+
+    // Exactly one transaction with guaranteed program-flow rollback;
+    // decoder and bus mastering stay off while all-ones masks show.
+    write_command_u16(bus, slot, function, disabled_command);
+    if (read_u32(bus, slot, function, 0x04) as u16) != disabled_command {
+        write_command_u16(bus, slot, function, original_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL decode_not_disabled");
+        return None;
+    }
+    write_config_u32(bus, slot, function, low_reg, u32::MAX);
+    if wide { write_config_u32(bus, slot, function, hi_reg, u32::MAX); }
+    let mask_low = read_u32(bus, slot, function, low_reg);
+    let mask_high = if wide { read_u32(bus, slot, function, hi_reg) } else { 0 };
+    if wide { write_config_u32(bus, slot, function, hi_reg, original_high); }
+    write_config_u32(bus, slot, function, low_reg, original_low);
+    let bars_restored = read_u32(bus, slot, function, low_reg) == original_low
+        && (!wide || read_u32(bus, slot, function, hi_reg) == original_high)
+        && (read_u32(bus, slot, function, 0x04) as u16) == disabled_command;
+    if !bars_restored {
+        write_command_u16(bus, slot, function, disabled_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL restore_mismatch_decode_off");
+        return None;
+    }
+    write_command_u16(bus, slot, function, original_command);
+    let restored = (read_u32(bus, slot, function, 0x04) as u16) == original_command
+        && read_u32(bus, slot, function, low_reg) == original_low
+        && (!wide || read_u32(bus, slot, function, hi_reg) == original_high);
+    if !restored {
+        write_command_u16(bus, slot, function, disabled_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL restore_mismatch");
+        return None;
+    }
+    let Ok(bytes) = aperture_size(kind, mask_low, mask_high) else {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL invalid_mask");
+        return None;
+    };
+    let base = u64::from(original_low & !15);
+    // The measured aperture must be the ROM itself: page-aligned,
+    // at most the QXL_ROM_SZ cap, and naturally aligned for its size.
+    if bytes < 4096
+        || bytes > 8192
+        || crate::virtio_gpu_bar_size_contract::validate_window(base, bytes, 0, bytes as u32).is_err()
+    {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL bad_window");
+        return None;
+    }
+    let bar_writes = if wide { 4 } else { 2 };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QXL_ROM_BAR_OK kind={} bytes={} command_writes=2 bar_writes={} restored=1 decode_stopped=1 mmio=0 dma=0\n",
+        kind.label(), bytes, bar_writes,
+    ));
+    Some(QemuQxlRomWindow {
+        physical_base: base,
+        aperture_bytes: bytes,
+        is_memory_64: wide,
+    })
 }
 
 #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -567,6 +674,13 @@ fn record(
                 index,
                 u8::from(stored),
             ));
+            // QXL ROM BAR sizing (QEMU-only stage): exact 1b36:0100
+            // display function, sane restored probe, no MMIO yet.
+            #[cfg(feature = "qemu-qxl-rom-smoke")]
+            if vendor == 0x1b36 && device == 0x0100 {
+                summary.qemu_qxl_count += 1;
+                summary.qxl_rom_window = prove_qemu_qxl_rom_bar(bus, slot, function);
+            }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
             if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,
@@ -612,6 +726,10 @@ pub fn discover() -> PciSummary {
         notify_window: None,
         #[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
         device_window: None,
+        #[cfg(feature = "qemu-qxl-rom-smoke")]
+        qemu_qxl_count: 0,
+        #[cfg(feature = "qemu-qxl-rom-smoke")]
+        qxl_rom_window: None,
     };
     for bus in 0u16..=255 {
         for slot in 0u8..32 {
