@@ -12,7 +12,8 @@
 //! repainting the whole screen.
 //!
 //! This is a CPU reference for the desktop, not a GPU path or a window
-//! system: there is no input, focus or client protocol here.
+//! system: there is no client protocol here. Windows added with
+//! `add_editable` can be redrawn in place with `edit`.
 #![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
@@ -38,18 +39,35 @@ pub enum Error {
     DuplicateId,
     UnknownId,
     Full,
+    /// The window was added read-only.
+    NotEditable,
     WrongTarget,
     Draw(gfx_raster::Error),
 }
 
-#[derive(Clone, Copy)]
+/// A window's image: lent for the compositor's lifetime, either read-only
+/// or handed over so its owner can change it through [`Compositor::edit`].
+enum Pixels<'a> {
+    Shared(&'a [u32]),
+    Editable(&'a mut [u32]),
+}
+
+impl Pixels<'_> {
+    fn get(&self) -> &[u32] {
+        match self {
+            Pixels::Shared(pixels) => pixels,
+            Pixels::Editable(pixels) => pixels,
+        }
+    }
+}
+
 struct Window<'a> {
     id: u32,
     x: i32,
     y: i32,
     width: u32,
     height: u32,
-    pixels: &'a [u32],
+    pixels: Pixels<'a>,
     opaque: bool,
 }
 
@@ -147,7 +165,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
             width,
             height,
             background,
-            stack: [None; N],
+            stack: [const { None }; N],
             count: 0,
             focus: None,
             damage: Area {
@@ -172,12 +190,20 @@ impl<'a, const N: usize> Compositor<'a, N> {
 
     fn find(&self, id: u32) -> Result<usize, Error> {
         (0..self.count)
-            .find(|&i| self.stack[i].is_some_and(|w| w.id == id))
+            .find(|&i| self.stack[i].as_ref().is_some_and(|w| w.id == id))
             .ok_or(Error::UnknownId)
     }
 
-    fn window(&self, index: usize) -> Window<'a> {
-        self.stack[index].expect("entries below count are in use")
+    fn window(&self, index: usize) -> &Window<'a> {
+        self.stack[index]
+            .as_ref()
+            .expect("entries below count are in use")
+    }
+
+    fn window_mut(&mut self, index: usize) -> &mut Window<'a> {
+        self.stack[index]
+            .as_mut()
+            .expect("entries below count are in use")
     }
 
     fn damage(&mut self, area: Area) {
@@ -201,6 +227,35 @@ impl<'a, const N: usize> Compositor<'a, N> {
         pixels: &'a [u32],
         opaque: bool,
     ) -> Result<(), Error> {
+        self.insert(id, x, y, width, height, Pixels::Shared(pixels), opaque)
+    }
+
+    /// Like [`add`](Self::add), but the compositor holds the image
+    /// mutably, so the owner can change it later with
+    /// [`edit`](Self::edit) while the window is on screen.
+    pub fn add_editable(
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: &'a mut [u32],
+        opaque: bool,
+    ) -> Result<(), Error> {
+        self.insert(id, x, y, width, height, Pixels::Editable(pixels), opaque)
+    }
+
+    fn insert(
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: Pixels<'a>,
+        opaque: bool,
+    ) -> Result<(), Error> {
         if id == 0 {
             return Err(Error::ZeroId);
         }
@@ -214,9 +269,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
             && height > 0
             && width <= MAX_PIXELS / 2
             && height <= MAX_PIXELS / 2
-            && pixels.len() >= width as usize * height as usize
+            && pixels.get().len() >= width as usize * height as usize
             && (!opaque
-                || pixels[..width as usize * height as usize]
+                || pixels.get()[..width as usize * height as usize]
                     .iter()
                     .all(|p| p >> 24 == 0xff));
         if !image_ok {
@@ -232,41 +287,40 @@ impl<'a, const N: usize> Compositor<'a, N> {
             pixels,
             opaque,
         };
+        let area = Area::of(&window);
         self.stack[self.count] = Some(window);
         self.count += 1;
         self.focus = Some(id);
-        self.damage(Area::of(&window));
+        self.damage(area);
         Ok(())
     }
 
     pub fn remove(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;
-        let window = self.window(index);
-        for i in index..self.count - 1 {
-            self.stack[i] = self.stack[i + 1];
-        }
+        let area = Area::of(self.window(index));
+        self.stack[index..self.count].rotate_left(1);
         self.count -= 1;
         self.stack[self.count] = None;
         if self.focus == Some(id) {
             // Focus passes to the window now on top, if any.
             self.focus = self.count.checked_sub(1).map(|top| self.window(top).id);
         }
-        self.damage(Area::of(&window));
+        self.damage(area);
         Ok(())
     }
 
     pub fn move_to(&mut self, id: u32, x: i32, y: i32) -> Result<(), Error> {
         let index = self.find(id)?;
         check_position(x, y)?;
-        let mut window = self.window(index);
-        let old = Area::of(&window);
+        let window = self.window_mut(index);
+        let old = Area::of(window);
         window.x = x;
         window.y = y;
-        self.stack[index] = Some(window);
+        let new = Area::of(window);
         // Each part is clipped before they are joined, so a window coming
         // from far off screen doesn't stretch the damage across it.
         self.damage(old);
-        self.damage(Area::of(&window));
+        self.damage(new);
         Ok(())
     }
 
@@ -283,12 +337,9 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// Bring a window to the top.
     pub fn raise(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;
-        let window = self.window(index);
-        for i in index..self.count - 1 {
-            self.stack[i] = self.stack[i + 1];
-        }
-        self.stack[self.count - 1] = Some(window);
-        self.damage(Area::of(&window));
+        let area = Area::of(self.window(index));
+        self.stack[index..self.count].rotate_left(1);
+        self.damage(area);
         Ok(())
     }
 
@@ -301,8 +352,59 @@ impl<'a, const N: usize> Compositor<'a, N> {
             x1: window.x as i64 + part.x as i64 + part.width as i64,
             y1: window.y as i64 + part.y as i64 + part.height as i64,
         };
-        self.damage(area.intersect(Area::of(&window)));
+        self.damage(area.intersect(Area::of(window)));
         Ok(())
+    }
+
+    /// Change an editable window's image. `draw` gets the whole image
+    /// (`width` pixels per row) and returns the part it changed, in window
+    /// coordinates; only that part is repainted, so changes outside it stay
+    /// off screen until the window is next damaged. If the change left a
+    /// pixel inside that part translucent, the window stops counting as
+    /// opaque and is blended from then on.
+    pub fn edit(
+        &mut self,
+        id: u32,
+        draw: impl FnOnce(&mut [u32], u32) -> Option<Rect>,
+    ) -> Result<Option<Rect>, Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        let (width, height) = (window.width, window.height);
+        let Pixels::Editable(pixels) = &mut window.pixels else {
+            return Err(Error::NotEditable);
+        };
+        let size = width as usize * height as usize;
+        let Some(part) = draw(&mut pixels[..size], width) else {
+            return Ok(None);
+        };
+        // Keep only what lies inside the window.
+        let x0 = part.x.min(width);
+        let y0 = part.y.min(height);
+        let x1 = (part.x as u64 + part.width as u64).min(width as u64) as u32;
+        let y1 = (part.y as u64 + part.height as u64).min(height as u64) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(None);
+        }
+        let part = Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        };
+        if window.opaque {
+            let rows = y0 as usize..y1 as usize;
+            let translucent = rows.into_iter().any(|y| {
+                let row = y * width as usize;
+                pixels[row + x0 as usize..row + x1 as usize]
+                    .iter()
+                    .any(|p| p >> 24 != 0xff)
+            });
+            if translucent {
+                window.opaque = false;
+            }
+        }
+        self.changed(id, part)?;
+        Ok(Some(part))
     }
 
     /// The window that receives keyboard input.
@@ -328,7 +430,8 @@ impl<'a, const N: usize> Compositor<'a, N> {
                 let (dx, dy) = (x as i64 - window.x as i64, y as i64 - window.y as i64);
                 let inside = (0..window.width as i64).contains(&dx)
                     && (0..window.height as i64).contains(&dy);
-                let pixel = inside.then(|| window.pixels[(dy * window.width as i64 + dx) as usize]);
+                let pixel =
+                    inside.then(|| window.pixels.get()[(dy * window.width as i64 + dx) as usize]);
                 pixel.filter(|p| p >> 24 != 0).map(|_| window.id)
             })
     }
@@ -391,7 +494,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         }
         for index in 0..self.count {
             let window = self.window(index);
-            let visible = Area::of(&window).intersect(area);
+            let visible = Area::of(window).intersect(area);
             if visible.empty() {
                 continue;
             }
@@ -399,7 +502,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
                 repaint.windows_skipped += 1;
                 continue;
             }
-            let stats = draw_window(target, &window, visible.rect()).map_err(Error::Draw)?;
+            let stats = draw_window(target, window, visible.rect()).map_err(Error::Draw)?;
             repaint.windows_drawn += 1;
             repaint.pixels_written += stats.written;
         }
@@ -444,7 +547,7 @@ fn draw_window(
     let texture = Texture {
         width: window.width,
         height: window.height,
-        texels: window.pixels,
+        texels: window.pixels.get(),
         wrap: Wrap::Clamp,
     };
     let state = State {
@@ -731,7 +834,7 @@ mod tests {
                             window.y,
                             window.width,
                             window.height,
-                            window.pixels,
+                            window.pixels.get(),
                             window.opaque,
                         )
                         .unwrap();
@@ -742,6 +845,141 @@ mod tests {
         }
         // The hidden-window shortcut was taken, and changed nothing.
         assert!(skipped > 50, "{skipped}");
+    }
+
+    #[test]
+    fn edits_repaint_exactly_what_changed() {
+        let mut rng = Rng(0x0ed1_7000_0001);
+        let shared = image(41, 20 * 14, true);
+        for round in 0..120 {
+            let mut a = image(42 + 2 * round, 24 * 16, true);
+            let mut b = image(43 + 2 * round, 18 * 22, false);
+            let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+            c.add(1, 3, 4, 20, 14, &shared, true).unwrap();
+            c.add_editable(2, 10, 8, 24, 16, &mut a, true).unwrap();
+            c.add_editable(3, 30, 2, 18, 22, &mut b, false).unwrap();
+            let mut incremental = vec![0u32; (W * H) as usize];
+            compose_into(&mut c, &mut incremental);
+            for _ in 0..30 {
+                let id = rng.range(1, 4) as u32;
+                let (x, y) = (rng.range(-20, W as i32 + 5), rng.range(-20, H as i32 + 5));
+                let _ = match rng.range(0, 5) {
+                    0 => c.move_to(id, x, y),
+                    1 => c.raise(id),
+                    _ => {
+                        // An honest edit: change pixels only inside the part
+                        // it reports, which may hang off the window.
+                        let part = Rect {
+                            x: rng.range(0, 30) as u32,
+                            y: rng.range(0, 30) as u32,
+                            width: rng.range(0, 12) as u32,
+                            height: rng.range(0, 12) as u32,
+                        };
+                        let fill = image(rng.next(), 12 * 12, rng.range(0, 3) != 0);
+                        c.edit(id, |pixels, width| {
+                            let height = pixels.len() as u32 / width;
+                            for y in part.y..(part.y + part.height).min(height) {
+                                for x in part.x..(part.x + part.width).min(width) {
+                                    pixels[(y * width + x) as usize] =
+                                        fill[((y - part.y) * 12 + x - part.x) as usize];
+                                }
+                            }
+                            Some(part)
+                        })
+                        .map(|_| ())
+                    }
+                };
+                compose_into(&mut c, &mut incremental);
+                let mut fresh = Compositor::<6>::new(W, H, BG).unwrap();
+                let mut whole = vec![0u32; (W * H) as usize];
+                for index in 0..c.count {
+                    let window = c.window(index);
+                    fresh
+                        .add(
+                            window.id,
+                            window.x,
+                            window.y,
+                            window.width,
+                            window.height,
+                            window.pixels.get(),
+                            window.opaque,
+                        )
+                        .unwrap();
+                }
+                compose_into(&mut fresh, &mut whole);
+                assert_eq!(incremental, whole);
+            }
+        }
+    }
+
+    #[test]
+    fn edit_rules() {
+        let shared = image(51, 8 * 8, true);
+        let mut own = image(52, 8 * 8, true);
+        let under = image(53, 40 * 40, true);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        c.add(1, 0, 0, 40, 40, &under, true).unwrap();
+        c.add(2, 50, 50, 8, 8, &shared, true).unwrap();
+        c.add_editable(3, 10, 10, 8, 8, &mut own, true).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        compose_into(&mut c, &mut screen);
+        assert_eq!(c.edit(2, |_, _| None), Err(Error::NotEditable));
+        assert_eq!(c.edit(9, |_, _| None), Err(Error::UnknownId));
+        // Nothing changed: nothing to repaint.
+        assert_eq!(c.edit(3, |_, _| None), Ok(None));
+        assert!(compose_into(&mut c, &mut screen).is_none());
+        // A part hanging off the window is clipped to it.
+        let part = Rect {
+            x: 6,
+            y: 5,
+            width: 100,
+            height: 100,
+        };
+        let clipped = Rect {
+            x: 6,
+            y: 5,
+            width: 2,
+            height: 3,
+        };
+        assert_eq!(c.edit(3, |_, _| Some(part)), Ok(Some(clipped)));
+        let repaint = compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            repaint.area,
+            Rect {
+                x: 16,
+                y: 15,
+                width: 2,
+                height: 3
+            }
+        );
+        let outside = Rect {
+            x: 8,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        assert_eq!(c.edit(3, |_, _| Some(outside)), Ok(None));
+        // An edit that makes a pixel translucent lets the window under show
+        // through, and the window stops hiding what is under it.
+        let below = screen[(12 * W + 12) as usize];
+        c.edit(3, |pixels, width| {
+            // The hole is in the part's last row.
+            pixels[(2 * width + 2) as usize] = 0;
+            Some(Rect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            })
+        })
+        .unwrap();
+        compose_into(&mut c, &mut screen);
+        assert_eq!(screen[(12 * W + 12) as usize], under[12 * 40 + 12]);
+        assert_ne!(below, under[12 * 40 + 12]);
+        assert!(!c.window(c.find(3).unwrap()).opaque);
+        // The hole lets the pointer through, too.
+        assert_eq!(c.hit(12, 12), Some(1));
+        assert_eq!(c.hit(13, 12), Some(3));
     }
 
     #[test]
