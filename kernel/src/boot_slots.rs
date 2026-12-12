@@ -4,7 +4,9 @@
 //! at any byte.
 //!
 //! Policy:
-//! - An update is staged into the slot that is not active, as Pending with
+//! - Before an update's image is written, `clear_inactive` records the slot
+//!   that is not active as Empty, so no record names a half-written image.
+//! - An update is then staged into that slot, as Pending with
 //!   `DEFAULT_TRIES` tries, and becomes the active slot. Staging is refused
 //!   while the active slot is itself unconfirmed (that would overwrite the
 //!   only known-good fallback) and for any version below the floor.
@@ -254,6 +256,18 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
         record: Some(next),
         fallback_from,
     }
+}
+
+/// Before the inactive slot's image is overwritten: record it as Empty,
+/// so no record ever names an image that is half written. Write this
+/// record, then the image, then the one from `stage`.
+pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
+    if record.slot(record.active).state != SlotState::Good {
+        return Err(PolicyError::ActiveUnconfirmed);
+    }
+    let mut next = next_generation(record)?;
+    *next.slot_mut(record.active.other()) = EMPTY_SLOT;
+    Ok(next)
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
@@ -553,6 +567,38 @@ mod tests {
         );
         // Reinstalling the same version is allowed.
         assert!(stage(&Record::install(manifest(5)), manifest(5)).is_ok());
+    }
+
+    #[test]
+    fn the_slot_being_overwritten_is_recorded_empty_first() {
+        let confirmed = confirm(
+            &boot(
+                &stage(&Record::install(manifest(1)), manifest(2)).unwrap(),
+                &ALL,
+            )
+            .1,
+            Slot::B,
+        )
+        .unwrap();
+        assert_eq!(confirmed.slot(Slot::A).state, SlotState::Good);
+        let cleared = clear_inactive(&confirmed).unwrap();
+        assert_eq!(*cleared.slot(Slot::A), EMPTY_SLOT);
+        assert_eq!(cleared.active, Slot::B);
+        assert_eq!(decode(&encode(&cleared)), Ok(cleared));
+        // Power lost while the image is written: B still starts, A is
+        // simply empty.
+        assert_eq!(
+            decide(&cleared, &ALL),
+            Decision::Boot {
+                slot: Slot::B,
+                record: None,
+                fallback_from: None
+            }
+        );
+        let staged = stage(&cleared, manifest(3)).unwrap();
+        assert_eq!(staged.active, Slot::A);
+        // Never while the active slot is unconfirmed.
+        assert_eq!(clear_inactive(&staged), Err(PolicyError::ActiveUnconfirmed));
     }
 
     #[test]
