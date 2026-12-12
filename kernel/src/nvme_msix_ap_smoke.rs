@@ -342,6 +342,18 @@ fn messages() -> u64 {
     total(&ADMIN_HITS) + total(&IO_HITS)
 }
 
+/// Wait until the admin vector has taken `expected` messages, or more
+/// (an extra one is caught by the final evidence check).
+fn wait_admin_messages(expected: u64) -> bool {
+    for _ in 0..WAIT_SPINS {
+        if total(&ADMIN_HITS) >= expected {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Wait until every message counted so far has been acknowledged.
 fn wait_acknowledged() -> bool {
     for _ in 0..WAIT_SPINS {
@@ -795,6 +807,13 @@ fn run(
     }
 
     core_driver::delete_io_and_shut_down(&mut admin, regs)?;
+    // The admin completions are polled, so the last ones (delete SQ and
+    // CQ) can be seen before their messages reach the admin AP. Wait for
+    // one message per admin command before counting acknowledgements;
+    // `wait_acknowledged` alone only covers messages already taken.
+    if !wait_admin_messages(admin.commands) {
+        return Err("teardown_admin_message_missing");
+    }
     if !wait_acknowledged() {
         return Err("teardown_eoi_missing");
     }
