@@ -75,14 +75,19 @@ OK = re.compile(
 # the order: remapping table, unit translating, interrupt remapping, group
 # isolated, domain attached, mappings validated. While translating with
 # interrupt remapping off, that must be the one property missing; with
-# interrupt remapping on as well (an empty table, two global interrupt-entry
-# invalidations: one on enable, one draining before the queue turns off)
-# every property must hold and the gate must permit DMA. Afterwards the root
-# table may still be latched but nothing else may hold.
+# interrupt remapping on as well (an empty table) every property must hold
+# and the gate must permit DMA. Remapping stays on through the I/O run.
+# Queued invalidation is on from before translation until after it, so every
+# IOTLB invalidation is queued: one when translation goes on and one per
+# revoked frame (the second read buffer mid-run, then the other seven), none
+# through the register, plus two global interrupt-entry invalidations (on
+# enable and draining before the queue turns off). Afterwards the root table
+# may still be latched but nothing else may hold.
 ISOLATION = re.compile(
     r"(?m)^WOLFOS_NVME_IOMMU_ISOLATION bdf=00:([0-9a-f]{2})\.([0-7]) before=000000 "
     r"live=110111 live_permits=0 live_missing=interrupt_remapping_enabled "
-    r"gate=111111 gate_permits=1 gate_missing=none remap_invalidations=2 remapping_off=1 "
+    r"gate=111111 gate_permits=1 gate_missing=none remapping_through_io=1 "
+    r"iotlb_queued=9 iotlb_register=0 iec_queued=2 remapping_off=1 "
     r"iqa_latched=[01] after=[01]00000 after_permits=0\r?$"
 )
 
