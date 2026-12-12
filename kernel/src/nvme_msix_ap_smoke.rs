@@ -513,7 +513,7 @@ impl IoQueue {
     ) -> Result<(), &'static str> {
         frames.page(role).fill(MARK);
         self.require(what, |cid| {
-            layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[role], lba, blocks)
+            layout::transfer(layout::NVM_READ, cid, NSID, frames.dma[role], lba, blocks)
         })?;
         core_driver::check_pattern(frames, role, lba, tag, what)
     }
@@ -572,7 +572,7 @@ fn run(
     CQ_HEAD.store(0, Ordering::Release);
     CQ_PHASE.store(true, Ordering::Release);
     STRIDE.store(regs.stride, Ordering::Release);
-    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
+    let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
     admin.require(regs, "create_io_cq_failed", |cid| {
         layout::create_io_cq(
             cid,
@@ -621,7 +621,7 @@ fn run(
             layout::NVM_WRITE,
             cid,
             NSID,
-            frames.phys[DATA_C],
+            frames.dma[DATA_C],
             write_lba,
             blocks,
         )
@@ -646,12 +646,12 @@ fn run(
         let cid = io.queue.cid();
         RESULTS[usize::from(cid) % RESULT_SLOTS].store(0, Ordering::Release);
         let command = match index {
-            0 => layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[DATA_A], 0, blocks),
+            0 => layout::transfer(layout::NVM_READ, cid, NSID, frames.dma[DATA_A], 0, blocks),
             1 => layout::transfer(
                 layout::NVM_READ,
                 cid,
                 NSID,
-                frames.phys[DATA_B],
+                frames.dma[DATA_B],
                 tail_lba,
                 blocks,
             ),
@@ -660,7 +660,7 @@ fn run(
                 layout::NVM_READ,
                 cid,
                 NSID,
-                frames.phys[DATA_C],
+                frames.dma[DATA_C],
                 write_lba,
                 blocks,
             ),
@@ -711,7 +711,7 @@ fn run(
     let hits_before = total(&IO_HITS);
     frames.page(DATA_A).fill(MARK);
     let cid = io.submit(|cid| {
-        layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[DATA_A], 0, blocks)
+        layout::transfer(layout::NVM_READ, cid, NSID, frames.dma[DATA_A], 0, blocks)
     })?;
     let mut pending_seen = false;
     for spin in 0..WAIT_SPINS {
@@ -794,7 +794,7 @@ fn run(
             layout::NVM_READ,
             cid,
             NSID,
-            frames.phys[DATA_C],
+            frames.dma[DATA_C],
             namespace.size_blocks,
             blocks,
         )
