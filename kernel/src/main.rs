@@ -125,6 +125,17 @@ mod ramfs_smoke;
 mod pci;
 mod display_driver_policy;
 mod display_mode_policy;
+// WolfTerminal core; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal;
+#[allow(dead_code)]
+mod terminal_render;
+// Keyboard encoding for the terminal: key presses to the bytes a program
+// reads. Host-tested; used once the terminal has a live keyboard.
+#[allow(dead_code)]
+mod terminal_keys;
+#[cfg(feature = "qemu-stdvga-terminal-smoke")]
+mod terminal_smoke;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -913,6 +924,11 @@ pub extern "C" fn kmain() -> ! {
         #[cfg(feature = "qemu-stdvga-compositor-smoke")]
         if !compositor_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
             serial::write_line("WOLFOS_COMPOSITOR_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-terminal-smoke")]
+        if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
             halt_forever();
         }
     }
