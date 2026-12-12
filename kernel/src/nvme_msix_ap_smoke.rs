@@ -961,15 +961,28 @@ fn map_and_run(hhdm: u64, entries: &[&Entry], homes: Homes) -> Option<Outcome> {
         } else {
             run(&device, &frames, homes, &mut controller_was_enabled)
         };
+        // Name a failed phase now: each teardown step below may itself wait
+        // out its full bound, and a host timeout must not swallow the cause.
+        if let Err(reason) = result {
+            fail(reason);
+        }
         // Disable the controller and its bus mastering before anything it
         // could write to is given back.
-        cleanup &= core_driver::quiesce(function, original_command);
-        cleanup &= device.restore_entries(&saved_entries);
-        cleanup &= device.set_control(saved_control);
-        cleanup &= wait_acknowledged();
-        cleanup &= close_io_path();
-        if !cleanup {
-            fail("teardown_incomplete");
+        let teardown = [
+            (
+                core_driver::quiesce(function, original_command),
+                "teardown_quiesce",
+            ),
+            (device.restore_entries(&saved_entries), "teardown_entries"),
+            (device.set_control(saved_control), "teardown_control"),
+            (wait_acknowledged(), "teardown_unacknowledged"),
+            (close_io_path(), "teardown_io_path"),
+        ];
+        for (done, reason) in teardown {
+            if !done {
+                cleanup = false;
+                fail(reason);
+            }
         }
         cleanup &= frames.release();
         if pmm::statistics().allocated_frames != frames_before {
@@ -985,9 +998,8 @@ fn map_and_run(hhdm: u64, entries: &[&Entry], homes: Homes) -> Option<Outcome> {
                     controller_was_enabled,
                 })
             }
-            Err(reason) => {
-                fail(reason);
-            }
+            // Already reported before teardown.
+            Err(_) => {}
         }
     } else {
         fail("frame_allocation_failed");
