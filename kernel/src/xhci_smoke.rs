@@ -35,15 +35,16 @@
 //!   goes to boot protocol with
 //!   idle 0 and the BSP waits, after a `WOLFOS_XHCI_HID_WAIT` line, for a
 //!   report holding a pressed key and then one with every key up, then,
-//!   after a `WOLFOS_XHCI_TYPE_WAIT` line, decodes every report into key
-//!   presses (`usb_keyboard`), passes them through the device-independent
-//!   key queue (`input_event`) and feeds them to the console's line editor
-//!   until Enter, and parses the line as a shell command. The typed line's
-//!   reports arrive by interrupt: MSI-X entry 0 is aimed at the BSP's
-//!   LAPIC on `VECTOR`, interrupter 0 is enabled (IMOD 0, IMAN.IE,
-//!   USBCMD.INTE) with the 8259 masked, and for each report the BSP waits
-//!   with IF=1 for its message before it reads the event ring. Each report
-//!   must bring exactly one message, acknowledged with one EOI; afterwards
+//!   after a `WOLFOS_XHCI_TYPE_WAIT` line, types a line through the
+//!   keyboard service: MSI-X entry 0 is aimed at the BSP's LAPIC on
+//!   `VECTOR`, interrupter 0 is enabled (IMOD 0, IMAN.IE, USBCMD.INTE)
+//!   with the 8259 masked, and the interrupt handler itself takes each
+//!   report from the event ring, decodes it into key presses
+//!   (`usb_keyboard`), pushes them into the device-independent key queue
+//!   (`input_event`) and queues the next transfer. The foreground only
+//!   waits with IF=1, takes the keys into the console's line editor until
+//!   Enter, and parses the line as a shell command. Each report must bring
+//!   exactly one message, acknowledged with one EOI; afterwards
 //!   the entry, MSI-X control, interrupter, SVR and 8259 masks are put
 //!   back, nothing is pending in the PBA and the vector is idle; any other
 //!   HID interface gets a 4 ms idle period and its first report is read,
@@ -61,7 +62,8 @@
 //! keyboard after it.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 use limine::memmap::Entry;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3;
@@ -424,10 +426,21 @@ static MSIS: AtomicU64 = AtomicU64::new(0);
 static EOIS: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
-/// Interrupter 0's message: counted and acknowledged at the BSP's LAPIC.
-/// The event ring is read by the BSP once it sees the count move.
+/// Interrupter 0's message: counted, served and acknowledged at the BSP's
+/// LAPIC. While the keyboard service is armed, the handler itself takes
+/// the event ring's new events, decodes the keyboard's reports into keys
+/// for `KEYS` and queues the next transfer.
 pub extern "x86-interrupt" fn msi(_frame: InterruptStackFrame) {
     MSIS.fetch_add(1, Ordering::AcqRel);
+    let service = SERVICE.load(Ordering::Acquire);
+    if !service.is_null() {
+        // SAFETY: `type_line` publishes a pointer to its own live
+        // `KeyboardService` with IF=0, touches it only with IF=0 while it
+        // is published, and withdraws it with IF=0 before it goes out of
+        // scope. This vector is taken only on the BSP, where IF=1 holds
+        // only inside `wait_interrupt`, so the handler has the only access.
+        unsafe { (*service.cast::<KeyboardService<'static, 'static>>()).serve() };
+    }
     let (offset, value) = lapic_irq_layout::eoi_write();
     lapic_write(offset, value);
     EOIS.fetch_add(1, Ordering::AcqRel);
@@ -951,6 +964,17 @@ impl Controller<'_> {
         spins: u64,
     ) -> Result<&'static [u8], &'static str> {
         let event = self.transfer_event(slot, dci, trb, spins)?;
+        self.report_bytes(index, length, event)
+    }
+
+    /// The bytes a successful or short interrupt transfer of device
+    /// `index` left in its buffer.
+    fn report_bytes(
+        &self,
+        index: usize,
+        length: u16,
+        event: device::TransferEvent,
+    ) -> Result<&'static [u8], &'static str> {
         let got = device::transferred(length, event.code, event.residual)
             .ok_or("interrupt_transfer_failed")?;
         fence(Ordering::Acquire);
@@ -1033,12 +1057,11 @@ struct TypedLine {
     ring_trbs: u32,
     /// How the reports were delivered: MSI-X entry 0 on the BSP.
     delivery: MsixDelivery,
-    /// Times an interrupt had arrived before its report was looked for,
-    /// one per report.
+    /// Messages the handler served while typing, one per report.
     waits: u32,
-    /// Reports after which exactly one more message had arrived.
+    /// Messages that carried exactly one event, a report.
     exact: u32,
-    /// Wakeups that found IMAN.IP still set (xHCI 4.17.5 clears it once
+    /// Messages that found IMAN.IP still set (xHCI 4.17.5 clears it once
     /// the message is written).
     ip_on_wake: u32,
 }
@@ -1683,10 +1706,13 @@ fn configure_hid(
     })
 }
 
-/// Decoded keys on their way from the report path to the line editor.
-/// One report holds at most six new presses, and each report's presses are
-/// taken before the next transfer is queued, so a loss here is a bug.
+/// Decoded keys on their way from the interrupt handler to the line editor.
+/// The typed line holds 7 presses, well under the queue's 16 slots; a loss
+/// would still be reported, and fails the proof.
 static KEYS: EventQueue<16> = EventQueue::new();
+
+/// The keyboard service the MSI-X handler runs, while one is published.
+static SERVICE: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
 fn key_event(key: Key) -> KeyEvent {
     KeyEvent {
@@ -1699,9 +1725,122 @@ fn key_event(key: Key) -> KeyEvent {
     }
 }
 
-/// Read keyboard reports until one presses Enter, decoding each into key
-/// presses that go through the device-independent key queue to the
-/// console's line editor, as the shell's own input path would.
+/// The keyboard's interrupt IN endpoint as the MSI-X handler serves it:
+/// one Normal TRB outstanding at a time, each completed report decoded
+/// into `KEYS` and replaced by the next transfer. The proof's service stops
+/// queueing after the report that presses Enter, so no transfer is left
+/// outstanding when the line is done.
+struct KeyboardService<'c, 'f> {
+    controller: &'c mut Controller<'f>,
+    ring: &'c mut TransferRing,
+    slot: u8,
+    index: usize,
+    dci: u8,
+    length: u16,
+    /// The outstanding Normal TRB, if any.
+    pending: Option<u64>,
+    decoder: BootKeyboardDecoder,
+    reports: u32,
+    rollovers: u32,
+    /// Messages served.
+    messages: u32,
+    /// Messages that carried exactly one event, a report.
+    exact: u32,
+    /// Messages that found IMAN.IP still set (xHCI 4.17.5 clears it once
+    /// the message is written).
+    ip_on_wake: u32,
+    error: Option<&'static str>,
+}
+
+impl KeyboardService<'_, '_> {
+    /// One message: take every new event, then queue the next transfer.
+    fn serve(&mut self) {
+        self.messages += 1;
+        if self.controller.regs.ir(layout::IR_IMAN) & layout::IMAN_IP != 0 {
+            self.ip_on_wake += 1;
+        }
+        let mut events = 0u32;
+        while self.error.is_none() {
+            // The event is written before the message, so it is normally
+            // there at once; later ones in the same message must already be.
+            let spins = if events == 0 {
+                EVENT_AFTER_IRQ_SPINS
+            } else {
+                1
+            };
+            match self.controller.next_trb_within(spins) {
+                Ok(trb) => {
+                    events += 1;
+                    if let Err(reason) = self.take(&trb) {
+                        self.fail(reason);
+                    }
+                }
+                Err("event_timeout") => break,
+                Err(reason) => self.fail(reason),
+            }
+        }
+        if events == 1 {
+            self.exact += 1;
+        }
+    }
+
+    fn fail(&mut self, reason: &'static str) {
+        if self.error.is_none() {
+            self.error = Some(reason);
+        }
+        self.pending = None;
+    }
+
+    fn take(&mut self, trb: &layout::Trb) -> Result<(), &'static str> {
+        let Some(transfer) = device::parse_transfer_event(trb.words()) else {
+            return Err("unexpected_event_during_typing");
+        };
+        let pending = self.pending.take().ok_or("event_without_transfer")?;
+        if transfer.slot != self.slot || transfer.endpoint != self.dci {
+            return Err("transfer_event_for_other_endpoint");
+        }
+        if transfer.trb != pending || transfer.event_data {
+            return Err("transfer_event_mismatch");
+        }
+        let bytes = self
+            .controller
+            .report_bytes(self.index, self.length, transfer)?;
+        self.reports += 1;
+        let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
+        let mut enter = false;
+        match self.decoder.feed(report.modifiers, report.keys) {
+            Outcome::RollOver => self.rollovers += 1,
+            Outcome::Keys(presses) => {
+                for key in presses.as_slice() {
+                    enter |= *key == Key::Enter;
+                    if !KEYS.push(key_event(*key)) {
+                        return Err("key_queue_full");
+                    }
+                }
+            }
+        }
+        if !enter && self.reports < TYPED_MAX_REPORTS {
+            self.queue()?;
+        }
+        Ok(())
+    }
+
+    fn queue(&mut self) -> Result<(), &'static str> {
+        let trb = self.controller.queue_interrupt_in(
+            self.slot,
+            self.index,
+            self.dci,
+            self.ring,
+            self.length,
+        )?;
+        self.pending = Some(trb);
+        Ok(())
+    }
+}
+
+/// Serve the keyboard from the MSI-X handler until a report presses Enter,
+/// and feed the keys it queues, through the device-independent key queue,
+/// to the console's line editor, as the shell's own input path would.
 fn type_line(
     controller: &mut Controller<'_>,
     slot: u8,
@@ -1710,7 +1849,56 @@ fn type_line(
     ring: &mut TransferRing,
     length: u16,
 ) -> Result<TypedLine, &'static str> {
-    let mut decoder = BootKeyboardDecoder::new();
+    if x86_64::instructions::interrupts::are_enabled() || KEYS.pop().is_some() {
+        return Err("typing_preconditions");
+    }
+    let mut service = KeyboardService {
+        controller,
+        ring,
+        slot,
+        index,
+        dci,
+        length,
+        pending: None,
+        decoder: BootKeyboardDecoder::new(),
+        reports: 0,
+        rollovers: 0,
+        messages: 0,
+        exact: 0,
+        ip_on_wake: 0,
+        error: None,
+    };
+    service.queue()?;
+    let raw: *mut KeyboardService<'_, '_> = &mut service;
+    SERVICE.store(raw.cast(), Ordering::Release);
+    // SAFETY: from here until the pointer is withdrawn, `service` is
+    // reached only through `raw`, and only with IF=0 (see `msi`).
+    let typed = unsafe { edit_line(raw) };
+    SERVICE.store(ptr::null_mut(), Ordering::Release);
+    // Presses after Enter in the same report belong to no line.
+    while KEYS.pop().is_some() {}
+    let mut typed = typed?;
+    typed.unmapped = service.decoder.unmapped;
+    typed.ring_wraps = service.ring.wraps;
+    typed.reports = service.reports;
+    typed.rollovers = service.rollovers;
+    typed.ring_trbs = 2 + service.reports;
+    typed.waits = service.messages;
+    typed.exact = service.exact;
+    typed.ip_on_wake = service.ip_on_wake;
+    if service.pending.is_some() {
+        return Err("transfer_left_outstanding");
+    }
+    Ok(typed)
+}
+
+/// The foreground half: with IF=0 take the queued keys into the editor,
+/// and with IF=1 wait for the next message. Ends at Enter.
+///
+/// # Safety
+/// `service` is published in `SERVICE` and otherwise unused until this
+/// returns; IF=0 on entry.
+unsafe fn edit_line(service: *mut KeyboardService<'_, '_>) -> Result<TypedLine, &'static str> {
     let mut editor = LineEditor::<TYPED_LINE_CAP>::new();
     let mut typed = TypedLine {
         reports: 0,
@@ -1728,35 +1916,7 @@ fn type_line(
         exact: 0,
         ip_on_wake: 0,
     };
-    while typed.reports < TYPED_MAX_REPORTS {
-        let trb = controller.queue_interrupt_in(slot, index, dci, ring, length)?;
-        let seen = MSIS.load(Ordering::Acquire);
-        if !wait_interrupt(seen) {
-            return Err("no_interrupt_for_report");
-        }
-        typed.waits += 1;
-        if controller.regs.ir(layout::IR_IMAN) & layout::IMAN_IP != 0 {
-            typed.ip_on_wake += 1;
-        }
-        let bytes =
-            controller.interrupt_report(slot, index, dci, trb, length, EVENT_AFTER_IRQ_SPINS)?;
-        if MSIS.load(Ordering::Acquire) == seen + 1 {
-            typed.exact += 1;
-        }
-        typed.reports += 1;
-        let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
-        let presses = match decoder.feed(report.modifiers, report.keys) {
-            Outcome::RollOver => {
-                typed.rollovers += 1;
-                continue;
-            }
-            Outcome::Keys(presses) => presses,
-        };
-        for key in presses.as_slice() {
-            if !KEYS.push(key_event(*key)) {
-                return Err("key_queue_full");
-            }
-        }
+    loop {
         while let Some(event) = KEYS.pop() {
             let key = match event {
                 InputEvent::Key(KeyEvent {
@@ -1780,18 +1940,23 @@ fn type_line(
                     typed.text[..text.len()].copy_from_slice(text);
                     typed.text_length = text.len();
                     typed.command = editor.submit();
-                    typed.unmapped = decoder.unmapped;
-                    typed.ring_wraps = ring.wraps;
-                    typed.ring_trbs = 2 + typed.reports;
-                    // Presses after Enter in the same report belong to no
-                    // line; leave the queue empty, as before.
-                    while KEYS.pop().is_some() {}
                     return Ok(typed);
                 }
             }
         }
+        // SAFETY: IF=0, so the handler is not running (see `msi`).
+        let (error, pending) = unsafe { ((*service).error, (*service).pending) };
+        if let Some(reason) = error {
+            return Err(reason);
+        }
+        if pending.is_none() {
+            return Err("typed_line_without_enter");
+        }
+        let seen = MSIS.load(Ordering::Acquire);
+        if !wait_interrupt(seen) {
+            return Err("no_interrupt_for_report");
+        }
     }
-    Err("typed_line_without_enter")
 }
 
 fn command_name(command: Command) -> &'static str {
