@@ -3,8 +3,9 @@
 //! shell and line-oriented programs use.
 //!
 //! Pure and allocation-free; rendering and input live elsewhere. The grid
-//! keeps one byte per cell: UTF-8 is decoded and every code point outside
-//! printable ASCII is shown as `?`, one cell per code point.
+//! keeps one byte per cell, in ISO-8859-9 (Latin-5, which covers Turkish):
+//! UTF-8 is decoded, and every code point Latin-5 lacks, and every invalid
+//! or cut-short sequence, is shown as `?`, one cell per code point.
 //!
 //! Supported:
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
@@ -82,8 +83,28 @@ pub struct Terminal<const COLS: usize, const ROWS: usize> {
     private: bool,
     /// UTF-8 continuation bytes still expected.
     utf8_left: u8,
+    /// The code point so far, and its sequence length less one.
+    utf8_value: u32,
+    utf8_len: u8,
     /// One bit per row that changed since `take_dirty`.
     dirty: u64,
+}
+
+/// The ISO-8859-9 (Latin-5) byte for a printable code point: ASCII, and
+/// Latin-1 with Ğ İ Ş ğ ı ş in place of Ð Ý Þ ð ý þ.
+pub fn latin5(code_point: u32) -> Option<u8> {
+    match code_point {
+        0x20..=0x7e => Some(code_point as u8),
+        0x11e => Some(0xd0),
+        0x130 => Some(0xdd),
+        0x15e => Some(0xde),
+        0x11f => Some(0xf0),
+        0x131 => Some(0xfd),
+        0x15f => Some(0xfe),
+        0xd0 | 0xdd | 0xde | 0xf0 | 0xfd | 0xfe => None,
+        0xa0..=0xff => Some(code_point as u8),
+        _ => None,
+    }
 }
 
 impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
@@ -116,6 +137,8 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             count: 0,
             private: false,
             utf8_left: 0,
+            utf8_value: 0,
+            utf8_len: 0,
             dirty: Self::all_rows(),
         }
     }
@@ -132,6 +155,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         self.cells[row][col]
     }
 
+    /// A row's characters as ISO-8859-9 bytes.
     pub fn row_text(&self, row: usize) -> [u8; COLS] {
         let mut text = [0u8; COLS];
         for (out, cell) in text.iter_mut().zip(self.cells[row].iter()) {
@@ -179,7 +203,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         // A C0 control acts anywhere, also inside a sequence (ECMA-48 5.6),
         // except that CAN and SUB cancel the sequence and ESC restarts it.
         if byte < 0x20 || byte == 0x7f {
-            self.utf8_left = 0;
+            self.abandon_code_point();
             match byte {
                 0x18 | 0x1a => self.state = State::Ground,
                 0x1b => {
@@ -206,28 +230,49 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     fn ground(&mut self, byte: u8) {
         if byte < 0x80 {
-            self.utf8_left = 0;
+            self.abandon_code_point();
             return self.print(byte);
         }
         match byte {
             0x80..=0xbf if self.utf8_left > 0 => {
-                // The rest of a code point already shown.
+                self.utf8_value = self.utf8_value << 6 | u32::from(byte & 0x3f);
                 self.utf8_left -= 1;
+                if self.utf8_left == 0 {
+                    // Overlong forms are not the character they spell.
+                    const MIN: [u32; 4] = [0, 0x80, 0x800, 0x1_0000];
+                    let value = self.utf8_value;
+                    let ch = if value < MIN[usize::from(self.utf8_len)] {
+                        None
+                    } else {
+                        latin5(value)
+                    };
+                    self.print(ch.unwrap_or(b'?'));
+                }
             }
-            0xc2..=0xdf => self.start_code_point(1),
-            0xe0..=0xef => self.start_code_point(2),
-            0xf0..=0xf4 => self.start_code_point(3),
+            0xc2..=0xdf => self.start_code_point(1, byte & 0x1f),
+            0xe0..=0xef => self.start_code_point(2, byte & 0x0f),
+            0xf0..=0xf4 => self.start_code_point(3, byte & 0x07),
             // A stray continuation byte or one never valid in UTF-8.
             _ => {
-                self.utf8_left = 0;
+                self.abandon_code_point();
                 self.print(b'?');
             }
         }
     }
 
-    fn start_code_point(&mut self, continuation: u8) {
+    fn start_code_point(&mut self, continuation: u8, bits: u8) {
+        self.abandon_code_point();
         self.utf8_left = continuation;
-        self.print(b'?');
+        self.utf8_len = continuation;
+        self.utf8_value = u32::from(bits);
+    }
+
+    /// A code point cut short still takes its one cell.
+    fn abandon_code_point(&mut self) {
+        if self.utf8_left > 0 {
+            self.utf8_left = 0;
+            self.print(b'?');
+        }
     }
 
     fn print(&mut self, ch: u8) {
@@ -686,11 +731,35 @@ mod tests {
     #[test]
     fn utf8_shows_one_replacement_per_code_point() {
         let t = term("a\u{e9}b\u{20ac}c\u{1f600}d");
-        assert_eq!(rows(&t)[0], "a?b?c?d   ");
+        assert_eq!(t.row_text(0), *b"a\xe9b?c?d   ");
         // Invalid and stray bytes each count once.
         let mut t = T::new();
         t.feed(&[0x80, b'x', 0xc0, 0xff, 0xe2, 0x82, b'y']);
         assert_eq!(rows(&t)[0], "?x???y    ");
+    }
+
+    #[test]
+    fn turkish_text_is_kept_in_latin5() {
+        let t = term("Işık ĞÜŞ");
+        assert_eq!(t.row_text(0), *b"I\xfe\xfdk \xd0\xdc\xde  ");
+        let t = term("İÖÇğüşöç");
+        assert_eq!(t.row_text(0), *b"\xdd\xd6\xc7\xf0\xfc\xfe\xf6\xe7  ");
+        // Latin-1 letters Latin-5 replaced, C1 controls, and code points far
+        // outside it each take one '?'.
+        let t = term("\u{d0}\u{fd}\u{fe}\u{85}\u{a0}\u{a3}\u{2028}\u{10ffff}");
+        assert_eq!(t.row_text(0), *b"????\xa0\xa3??  ");
+        let mut t = T::new();
+        // Overlong é, then an out-of-range 4-byte form.
+        t.feed(&[0xe0, 0x83, 0xa9, b'|', 0xf4, 0x90, 0x80, 0x80, b'|']);
+        assert_eq!(t.row_text(0), *b"?|?|      ");
+        // Cut short by text, by a control and by another lead byte.
+        let mut t = T::new();
+        t.feed(&[0xc5, b'x', 0xc5, b'\r']);
+        assert_eq!(t.row_text(0), *b"?x?       ");
+        assert_eq!(t.cursor(), (0, 0));
+        let mut t = T::new();
+        t.feed(&[0xc5, 0xc5, 0x9f, 0xe2, 0x82, 0x1b, b'[', b'C', b'.']);
+        assert_eq!(t.row_text(0), *b"?\xfe? .     ");
     }
 
     #[test]
@@ -770,7 +839,8 @@ mod tests {
                 assert!(t.count <= MAX_PARAMS + 1);
                 for row in 0..3 {
                     for cell in t.row_text(row) {
-                        assert!((0x20..0x7f).contains(&cell));
+                        // Printable ASCII or printable Latin-5; never a control.
+                        assert!((0x20..0x7f).contains(&cell) || cell >= 0xa0);
                     }
                 }
             }

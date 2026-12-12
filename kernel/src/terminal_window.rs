@@ -326,9 +326,12 @@ mod tests {
             compose(&mut c, &mut screen);
         }
         assert_eq!(read, "Işık lss\x7f\r".as_bytes());
-        // The program read UTF-8; the screen shows one '?' per letter the
-        // font doesn't have yet.
-        assert_eq!(term.terminal().row_text(0).trim_ascii_end(), b"$ I??k ls");
+        // The program read UTF-8; the terminal keeps Latin-5 and draws the
+        // Turkish letters.
+        assert_eq!(
+            term.terminal().row_text(0).trim_ascii_end(),
+            b"$ I\xfe\xfdk ls"
+        );
         assert_eq!(term.terminal().cursor(), (1, 0));
         // What the screen shows is the terminal's own rendering, unchanged
         // by the trip through the compositor.

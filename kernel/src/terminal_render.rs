@@ -140,12 +140,34 @@ pub const GLYPHS: [[u8; GLYPH_ROWS]; 95] = [
     [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00, 0x00], // '~'
 ];
 
-/// The glyph for one byte; anything outside printable ASCII is `?`.
+/// Latin-5 letters beyond ASCII that have a glyph, sorted by byte.
+pub const LATIN5_GLYPHS: [(u8, [u8; GLYPH_ROWS]); 14] = [
+    (0xa3, [0x06, 0x09, 0x08, 0x1c, 0x08, 0x09, 0x1e, 0x00, 0x00]), // '£'
+    (0xc7, [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e, 0x04, 0x08]), // 'Ç'
+    (0xd0, [0x11, 0x0e, 0x10, 0x17, 0x11, 0x11, 0x0f, 0x00, 0x00]), // 'Ğ'
+    (0xd6, [0x0a, 0x0e, 0x11, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00]), // 'Ö'
+    (0xdc, [0x0a, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00]), // 'Ü'
+    (0xdd, [0x04, 0x0e, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00]), // 'İ'
+    (0xde, [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e, 0x04, 0x08]), // 'Ş'
+    (0xe7, [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e, 0x04, 0x08]), // 'ç'
+    (0xe9, [0x02, 0x04, 0x0e, 0x11, 0x1f, 0x10, 0x0e, 0x00, 0x00]), // 'é'
+    (0xf0, [0x11, 0x0e, 0x0f, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e]), // 'ğ'
+    (0xf6, [0x0a, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00, 0x00]), // 'ö'
+    (0xfc, [0x0a, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d, 0x00, 0x00]), // 'ü'
+    (0xfd, [0x00, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e, 0x00, 0x00]), // 'ı'
+    (0xfe, [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e, 0x04, 0x08]), // 'ş'
+];
+
+/// The glyph for one ISO-8859-9 byte. No-break space is a space; anything
+/// else without a glyph is `?`.
 pub fn glyph(ch: u8) -> &'static [u8; GLYPH_ROWS] {
-    let index = if (0x20..0x7f).contains(&ch) {
-        ch - 0x20
-    } else {
-        b'?' - 0x20
+    let index = match ch {
+        0x20..0x7f => ch - 0x20,
+        0xa0 => 0,
+        _ => match LATIN5_GLYPHS.binary_search_by_key(&ch, |&(byte, _)| byte) {
+            Ok(i) => return &LATIN5_GLYPHS[i].1,
+            Err(_) => b'?' - 0x20,
+        },
     };
     &GLYPHS[usize::from(index)]
 }
@@ -275,7 +297,7 @@ pub mod scene {
         b"\x1b[?25h_",
     ];
 
-    pub const FNV: u64 = 0x66f0_0088_7e39_6e5f;
+    pub const FNV: u64 = 0x1fd1_db4b_1995_69d5;
     pub const FRAMES: u32 = 9;
     pub const CELLS: u32 = 1280;
 
@@ -381,6 +403,45 @@ mod tests {
         assert_eq!(glyph(b' '), &[0; GLYPH_ROWS]);
         for ch in [0u8, 0x1f, 0x7f, 0x80, 0xff] {
             assert_eq!(glyph(ch), glyph(b'?'));
+        }
+    }
+
+    #[test]
+    fn turkish_letters_have_their_own_glyphs() {
+        let ascii: Vec<_> = (0x20u8..0x7f).map(|c| *glyph(c)).collect();
+        let mut seen = std::collections::HashSet::new();
+        for &(byte, rows) in &LATIN5_GLYPHS {
+            assert_eq!(glyph(byte), &rows);
+            assert!(rows.iter().all(|row| *row < 0x20), "{byte:#x}");
+            assert!(!ascii.contains(&rows), "{byte:#x} repeats an ASCII glyph");
+            assert!(seen.insert(rows), "{byte:#x} repeats a glyph");
+            let descends = rows[7] != 0 || rows[8] != 0;
+            // Cedillas on Ç Ş ç ş, and the tail of ğ.
+            assert_eq!(
+                descends,
+                [0xc7, 0xde, 0xe7, 0xfe, 0xf0].contains(&byte),
+                "{byte:#x}"
+            );
+        }
+        assert!(LATIN5_GLYPHS.windows(2).all(|w| w[0].0 < w[1].0));
+        // Every Turkish letter is there.
+        for byte in [
+            0xc7, 0xd0, 0xd6, 0xdc, 0xdd, 0xde, 0xe7, 0xf0, 0xf6, 0xfc, 0xfd, 0xfe,
+        ] {
+            assert_ne!(glyph(byte), glyph(b'?'), "{byte:#x}");
+        }
+        // Dotless and dotted i differ only in the dot.
+        let (i, dotless) = (glyph(b'i'), glyph(0xfd));
+        assert_ne!(i[0], 0);
+        assert_eq!(dotless[0], 0);
+        assert_eq!(i[1..], dotless[1..]);
+        // Accented capitals keep their accent above the letter's body.
+        for byte in [0xd0, 0xd6, 0xdc, 0xdd] {
+            assert_ne!(glyph(byte)[0], 0, "{byte:#x}");
+        }
+        assert_eq!(glyph(0xa0), glyph(b' '));
+        for byte in [0x80, 0x9f, 0xa1, 0xbd, 0xff] {
+            assert_eq!(glyph(byte), glyph(b'?'), "{byte:#x}");
         }
     }
 
