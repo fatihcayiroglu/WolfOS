@@ -251,6 +251,77 @@ fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor
     }
 }
 
+/// A fixed terminal session rendered frame by frame, published here so the
+/// emulator smoke and the host tests check the same image.
+pub mod scene {
+    use super::{CELL_H, CELL_W, Frame, Renderer, Target, Terminal};
+
+    pub const COLS: usize = 40;
+    pub const ROWS: usize = 12;
+    pub const WIDTH: usize = COLS * CELL_W;
+    pub const HEIGHT: usize = ROWS * CELL_H;
+    pub const PIXELS: usize = WIDTH * HEIGHT;
+
+    /// Each chunk is fed, then one frame is drawn.
+    pub const SESSION: [&[u8]; 9] = [
+        b"\x1b[1;36mWolfOS\x1b[m terminal \x1b[33mv0\x1b[m\r\n",
+        b"$ ls /system\r\nboot  drivers  shield  recovery\r\n",
+        b"$ echo \xc3\xa7a\xc4\x9f \xe2\x82\xac\r\n",
+        b"\x1b[7m inverse \x1b[27m \x1b[4munderline\x1b[24m \x1b[1;31mbold red\x1b[m\r\n",
+        b"0123456789012345678901234567890123456789wrapped line\r\n",
+        b"\x1b[8;30H\x1b[35mx\x1b[m\x1b[3;1H\x1b[2Kcleared row 3",
+        b"\x1b[2;3r\x1b[3;1H\n\x1b[r\x1b[9;1Hone\r\ntwo\r\nthree\r\n",
+        b"\x1b[12;1H\x1b[42m$ \x1b[m\x1b[?25l",
+        b"\x1b[?25h_",
+    ];
+
+    pub const FNV: u64 = 0x66f0_0088_7e39_6e5f;
+    pub const FRAMES: u32 = 9;
+    pub const CELLS: u32 = 1280;
+
+    pub struct Fnv(pub u64);
+
+    impl Fnv {
+        pub fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+
+        pub fn pixels(&mut self, pixels: &[u32]) {
+            for pixel in pixels {
+                for byte in pixel.to_le_bytes() {
+                    self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+    }
+
+    /// Play the session into `pixels` (WIDTH x HEIGHT, no padding).
+    pub fn render(pixels: &mut [u32]) -> Result<(u32, u32), super::Error> {
+        let mut term = Terminal::<COLS, ROWS>::new();
+        let mut renderer = Renderer::new();
+        let mut target = Target {
+            width: WIDTH,
+            height: HEIGHT,
+            pitch: WIDTH,
+            pixels,
+        };
+        let (mut frames, mut cells) = (0u32, 0u32);
+        for chunk in SESSION {
+            term.feed(chunk);
+            let Frame { cells: drawn, .. } = renderer.frame(&mut term, &mut target)?;
+            frames += 1;
+            cells += drawn;
+        }
+        Ok((frames, cells))
+    }
+
+    pub fn fnv(pixels: &[u32]) -> u64 {
+        let mut fnv = Fnv::new();
+        fnv.pixels(pixels);
+        fnv.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +552,31 @@ mod tests {
         // Nothing was drawn and the dirty rows are still pending.
         assert!(pixels.iter().all(|p| *p == CANARY));
         assert_eq!(term.take_dirty(), 0b111);
+    }
+
+    #[test]
+    fn the_published_session_renders_to_the_published_image() {
+        let mut pixels = vec![0u32; scene::PIXELS];
+        let (frames, cells) = scene::render(&mut pixels).unwrap();
+        let fnv = scene::fnv(&pixels);
+        assert_eq!(
+            (fnv, frames, cells),
+            (scene::FNV, scene::FRAMES, scene::CELLS)
+        );
+        // Incremental frames drew fewer cells than nine full redraws.
+        assert!(cells < scene::FRAMES * (scene::COLS * scene::ROWS) as u32);
+        // Some text in several colours reached the image.
+        let mut colours: Vec<u32> = pixels.clone();
+        colours.sort_unstable();
+        colours.dedup();
+        assert!(colours.len() >= 6, "{colours:x?}");
+        // The FNV-1a vector for "a" as one little-endian pixel.
+        let mut f = scene::Fnv::new();
+        f.pixels(&[0x61]);
+        let mut expect = 0xcbf2_9ce4_8422_2325u64;
+        for byte in [0x61u8, 0, 0, 0] {
+            expect = (expect ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(f.0, expect);
     }
 }
