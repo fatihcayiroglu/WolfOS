@@ -71,6 +71,8 @@ else ifeq ($(FLAVOR),qemu-stdvga-software-queue)
 FEATURES := --features qemu-stdvga-software-queue-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-raster)
 FEATURES := --features qemu-stdvga-raster-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-compositor)
+FEATURES := --features qemu-stdvga-compositor-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
@@ -554,6 +556,11 @@ qemu-stdvga-raster-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-raster
 	python3 scripts/qemu_gfx_raster_smoke.py $(OUT)/wolfos-qemu-stdvga-raster.iso
 
+.PHONY: qemu-stdvga-compositor-smoke
+qemu-stdvga-compositor-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-compositor
+	python3 scripts/qemu_compositor_smoke.py $(OUT)/wolfos-qemu-stdvga-compositor.iso
+
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=address-space-retirement
@@ -890,6 +897,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_mode_rollback_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gpu_sw_queue_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gfx_raster_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v

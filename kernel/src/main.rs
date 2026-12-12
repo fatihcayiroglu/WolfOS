@@ -211,6 +211,8 @@ mod gfx_raster;
 mod gfx_raster_smoke;
 // WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
 mod compositor;
+#[cfg(feature = "qemu-stdvga-compositor-smoke")]
+mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
@@ -903,6 +905,11 @@ pub extern "C" fn kmain() -> ! {
         #[cfg(feature = "qemu-stdvga-raster-smoke")]
         if !gfx_raster_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
             serial::write_line("WOLFOS_GFX_RASTER_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-compositor-smoke")]
+        if !compositor_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_COMPOSITOR_TEST_FAILED");
             halt_forever();
         }
     }

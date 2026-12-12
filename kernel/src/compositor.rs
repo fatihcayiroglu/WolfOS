@@ -413,6 +413,110 @@ fn draw_window(
     )
 }
 
+/// A fixed desktop used as cross-platform evidence: the host tests and the
+/// emulator smoke both compose it and must both produce these numbers.
+pub mod scene {
+    use super::{Compositor, Error, Repaint, gfx_raster};
+    use gfx_raster::Surface;
+    use gfx_raster::scene::Fnv;
+
+    pub const WIDTH: u32 = 320;
+    pub const HEIGHT: u32 = 200;
+    pub const BACKGROUND: u32 = 0xff18_2430;
+
+    /// id, x, y, width, height, opaque, seed. Bottom to top. The last one
+    /// hangs off the right edge.
+    pub const WINDOWS: [(u32, i32, i32, u32, u32, bool, u32); 4] = [
+        (1, 12, 10, 150, 110, true, 0x1111),
+        (2, 90, 50, 140, 100, false, 0x2222),
+        (3, 200, 20, 90, 150, true, 0x3333),
+        (4, 250, 120, 100, 60, false, 0x4444),
+    ];
+    pub const IMAGE_PIXELS: usize = 150 * 110 + 140 * 100 + 90 * 150 + 100 * 60;
+
+    /// After the first full repaint.
+    pub const FIRST_FNV: u64 = 0x22d3_abdb_820e_071c;
+    pub const FIRST_WRITTEN: u64 = 112_200;
+    /// After moving window 2 and raising window 1, repainting only damage.
+    pub const SECOND_FNV: u64 = 0x72e8_606c_5a01_82dc;
+    pub const SECOND_WRITTEN: u64 = 72_060;
+    pub const SECOND_DRAWN: u64 = 3;
+    pub const SECOND_SKIPPED: u64 = 0;
+    pub const SECOND_X: u64 = 12;
+    pub const SECOND_Y: u64 = 10;
+    pub const SECOND_W: u64 = 218;
+    pub const SECOND_H: u64 = 170;
+
+    fn mix(mut v: u32) -> u32 {
+        v ^= v >> 16;
+        v = v.wrapping_mul(0x7feb_352d);
+        v ^= v >> 15;
+        v = v.wrapping_mul(0x846c_a68b);
+        v ^ (v >> 16)
+    }
+
+    /// Fill `images` with every window's premultiplied pixels, packed in
+    /// `WINDOWS` order.
+    pub fn paint(images: &mut [u32]) -> Result<(), Error> {
+        if images.len() < IMAGE_PIXELS {
+            return Err(Error::InvalidImage);
+        }
+        let mut at = 0;
+        for (_, _, _, w, h, opaque, seed) in WINDOWS {
+            for y in 0..h {
+                for x in 0..w {
+                    let raw = mix(seed ^ (y << 12) ^ x);
+                    // Smooth bands so the picture is easy to read on screen.
+                    let base =
+                        0xff00_0000 | ((x * 255 / w) << 16) | ((y * 255 / h) << 8) | (raw & 0x3f);
+                    let alpha = if opaque { 255 } else { 96 + (raw >> 24) % 128 };
+                    let premul =
+                        |shift: u32| gfx_raster::div255(((base >> shift) & 0xff) * alpha) << shift;
+                    images[at] = (alpha << 24) | premul(16) | premul(8) | premul(0);
+                    at += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The desktop in its first state.
+    pub fn build(images: &[u32]) -> Result<Compositor<'_, 4>, Error> {
+        let mut compositor = Compositor::new(WIDTH, HEIGHT, BACKGROUND)?;
+        let mut at = 0;
+        for (id, x, y, w, h, opaque, _) in WINDOWS {
+            let len = (w * h) as usize;
+            compositor.add(id, x, y, w, h, &images[at..at + len], opaque)?;
+            at += len;
+        }
+        Ok(compositor)
+    }
+
+    /// The change between the two checkpoints.
+    pub fn step(compositor: &mut Compositor<'_, 4>) -> Result<(), Error> {
+        compositor.move_to(2, 40, 80)?;
+        compositor.raise(1)
+    }
+
+    /// Both checkpoints, composed into `target`.
+    pub fn run(images: &[u32], target: &mut Surface<'_>) -> Result<(Repaint, Repaint), Error> {
+        let mut compositor = build(images)?;
+        let first = compositor.compose(target)?.ok_or(Error::WrongTarget)?;
+        step(&mut compositor)?;
+        let second = compositor.compose(target)?.ok_or(Error::WrongTarget)?;
+        Ok((first, second))
+    }
+
+    /// FNV-1a 64 of the `WIDTH` x `HEIGHT` image in `rows`, row by row.
+    pub fn fnv(mut row: impl FnMut(u32, &mut Fnv)) -> u64 {
+        let mut hash = Fnv::new();
+        for y in 0..HEIGHT {
+            row(y, &mut hash);
+        }
+        hash.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +808,111 @@ mod tests {
             screen[(H as usize - 1) * W as usize + W as usize - 1],
             pixels[2 * 16 + 3]
         );
+    }
+
+    fn pack_fnv(screen: &[u32]) -> u64 {
+        scene::fnv(|y, hash| {
+            let row = &screen[(y * scene::WIDTH) as usize..((y + 1) * scene::WIDTH) as usize];
+            row.iter().for_each(|p| hash.bytes(&p.to_le_bytes()));
+        })
+    }
+
+    #[test]
+    fn the_reference_desktop_has_its_published_numbers() {
+        let mut images = vec![0u32; scene::IMAGE_PIXELS];
+        scene::paint(&mut images).unwrap();
+        let pixels = (scene::WIDTH * scene::HEIGHT) as usize;
+        let mut screen = vec![0x0bad_f00du32; pixels];
+        let mut target = Surface {
+            width: scene::WIDTH,
+            height: scene::HEIGHT,
+            pitch: scene::WIDTH,
+            color: &mut screen,
+            depth: None,
+        };
+        let mut c = scene::build(&images).unwrap();
+        let first = c.compose(&mut target).unwrap().unwrap();
+        let first_fnv = pack_fnv(target.color);
+        scene::step(&mut c).unwrap();
+        let second = c.compose(&mut target).unwrap().unwrap();
+        let second_fnv = pack_fnv(target.color);
+        println!("first {first:?} {first_fnv:#018x}");
+        println!("second {second:?} {second_fnv:#018x}");
+
+        assert_eq!(
+            (first_fnv, first.pixels_written),
+            (scene::FIRST_FNV, scene::FIRST_WRITTEN)
+        );
+        let area = second.area;
+        assert_eq!(
+            [area.x, area.y, area.width, area.height].map(u64::from),
+            [
+                scene::SECOND_X,
+                scene::SECOND_Y,
+                scene::SECOND_W,
+                scene::SECOND_H
+            ]
+        );
+        assert_eq!(
+            (
+                second_fnv,
+                second.pixels_written,
+                second.windows_drawn as u64,
+                second.windows_skipped as u64
+            ),
+            (
+                scene::SECOND_FNV,
+                scene::SECOND_WRITTEN,
+                scene::SECOND_DRAWN,
+                scene::SECOND_SKIPPED
+            )
+        );
+        // The second checkpoint is the full picture of the final state.
+        let mut fresh = vec![0u32; pixels];
+        let mut whole = Surface {
+            width: scene::WIDTH,
+            height: scene::HEIGHT,
+            pitch: scene::WIDTH,
+            color: &mut fresh,
+            depth: None,
+        };
+        let mut again = scene::build(&images).unwrap();
+        scene::step(&mut again).unwrap();
+        again.compose(&mut whole).unwrap().unwrap();
+        assert_eq!(fresh, screen);
+        // And run() gives the same, into a padded pitch.
+        let pitch = scene::WIDTH + 7;
+        let mut padded = vec![0x5555_5555u32; (pitch * scene::HEIGHT) as usize];
+        let mut wide = Surface {
+            width: scene::WIDTH,
+            height: scene::HEIGHT,
+            pitch,
+            color: &mut padded,
+            depth: None,
+        };
+        assert_eq!(scene::run(&images, &mut wide).unwrap(), (first, second));
+        let wide_fnv = scene::fnv(|y, hash| {
+            let start = (y * pitch) as usize;
+            padded[start..start + scene::WIDTH as usize]
+                .iter()
+                .for_each(|p| hash.bytes(&p.to_le_bytes()));
+        });
+        assert_eq!(wide_fnv, scene::SECOND_FNV);
+        assert!((0..scene::HEIGHT).all(|y| {
+            padded[(y * pitch + scene::WIDTH) as usize..((y + 1) * pitch) as usize]
+                .iter()
+                .all(|&p| p == 0x5555_5555)
+        }));
+        // Window 4 is translucent and blends over opaque window 3.
+        let (third, fourth) = (150 * 110 + 140 * 100, 150 * 110 + 140 * 100 + 90 * 150);
+        assert_eq!(
+            screen[(130 * scene::WIDTH + 260) as usize],
+            gfx_raster::over(
+                images[fourth + 10 * 100 + 10],
+                images[third + 110 * 90 + 60]
+            )
+        );
+        assert_ne!(images[fourth + 10 * 100 + 10] >> 24, 0xff);
+        assert!(scene::paint(&mut images[..scene::IMAGE_PIXELS - 1]).is_err());
     }
 }
