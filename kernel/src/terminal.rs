@@ -10,7 +10,8 @@
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
 //! - ESC: `7`/`8` save/restore cursor, `D` index, `M` reverse index,
 //!   `E` next line, `c` full reset, `[` CSI. Anything else is dropped.
-//! - CSI: `A B C D E F G H f d J K S T L M P @ X m r s u` and `?25h/l`.
+//! - CSI: `A B C D E F G H f d J K S T L M P @ X m r s u`, `?1h/l`
+//!   (application cursor keys) and `?25h/l`.
 //!   Up to `MAX_PARAMS` parameters, each clamped to `PARAM_MAX`;
 //!   sequences with intermediates or unknown finals are consumed and
 //!   ignored.
@@ -73,6 +74,8 @@ pub struct Terminal<const COLS: usize, const ROWS: usize> {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    /// DECCKM: cursor keys send `ESC O` instead of `ESC [`.
+    application_cursor: bool,
     state: State,
     params: [u16; MAX_PARAMS],
     count: usize,
@@ -107,6 +110,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             top: 0,
             bottom: ROWS - 1,
             cursor_visible: true,
+            application_cursor: false,
             state: State::Ground,
             params: [0; MAX_PARAMS],
             count: 0,
@@ -143,6 +147,11 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     pub fn cursor_visible(&self) -> bool {
         self.cursor_visible
+    }
+
+    /// Whether the program asked for application cursor keys (`CSI ? 1 h`).
+    pub fn application_cursor(&self) -> bool {
+        self.application_cursor
     }
 
     /// Rows changed since the last call, one bit per row.
@@ -376,9 +385,15 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     fn dispatch(&mut self, last: u8) {
         if self.private {
-            if self.count == 1 && self.params[0] == 25 && matches!(last, b'h' | b'l') {
-                self.cursor_visible = last == b'h';
-                self.touch(self.cursor.row);
+            if self.count == 1 && matches!(last, b'h' | b'l') {
+                match self.params[0] {
+                    1 => self.application_cursor = last == b'h',
+                    25 => {
+                        self.cursor_visible = last == b'h';
+                        self.touch(self.cursor.row);
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -702,6 +717,13 @@ mod tests {
         assert!(!t.cursor_visible());
         t.feed(b"\x1b[?25h\x1b[?1049h");
         assert!(t.cursor_visible());
+        assert!(!t.application_cursor());
+        t.feed(b"\x1b[?1h");
+        assert!(t.application_cursor());
+        t.feed(b"\x1b[?1;25l\x1b[1l");
+        assert!(t.application_cursor(), "only a lone private 1 changes it");
+        t.feed(b"\x1b[?1l");
+        assert!(!t.application_cursor());
         t.feed(b"\x1bc");
         assert_eq!((rows(&t)[1].as_str(), t.cursor()), ("          ", (0, 0)));
     }
