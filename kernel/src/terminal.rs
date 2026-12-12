@@ -1,0 +1,781 @@
+//! WolfTerminal core (P5): a fixed-size character grid driven by a byte
+//! stream, with the common subset of ECMA-48 / VT100 control functions a
+//! shell and line-oriented programs use.
+//!
+//! Pure and allocation-free; rendering and input live elsewhere. The grid
+//! keeps one byte per cell: UTF-8 is decoded and every code point outside
+//! printable ASCII is shown as `?`, one cell per code point.
+//!
+//! Supported:
+//! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
+//! - ESC: `7`/`8` save/restore cursor, `D` index, `M` reverse index,
+//!   `E` next line, `c` full reset, `[` CSI. Anything else is dropped.
+//! - CSI: `A B C D E F G H f d J K S T L M P @ X m r s u`, `?1h/l`
+//!   (application cursor keys) and `?25h/l`.
+//!   Up to `MAX_PARAMS` parameters, each clamped to `PARAM_MAX`;
+//!   sequences with intermediates or unknown finals are consumed and
+//!   ignored.
+//!
+//! Writing in the last column leaves the cursor there with a pending wrap,
+//! as xterm does: the next printable character wraps first.
+
+pub const MAX_PARAMS: usize = 8;
+pub const PARAM_MAX: u16 = 9999;
+pub const TAB_STOP: usize = 8;
+
+pub const BOLD: u8 = 1;
+pub const UNDERLINE: u8 = 2;
+pub const INVERSE: u8 = 4;
+
+pub const DEFAULT_FG: u8 = 7;
+pub const DEFAULT_BG: u8 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: u8,
+    /// Palette indices 0..16.
+    pub fg: u8,
+    pub bg: u8,
+    pub attrs: u8,
+}
+
+pub const BLANK: Cell = Cell {
+    ch: b' ',
+    fg: DEFAULT_FG,
+    bg: DEFAULT_BG,
+    attrs: 0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Ground,
+    Escape,
+    /// After an escape intermediate: the final byte is dropped.
+    EscapeIgnore,
+    /// Inside a CSI sequence. `ignore` marks one that will be dropped.
+    Csi {
+        ignore: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Cursor {
+    row: usize,
+    col: usize,
+    pen: Cell,
+    pending_wrap: bool,
+}
+
+pub struct Terminal<const COLS: usize, const ROWS: usize> {
+    cells: [[Cell; COLS]; ROWS],
+    cursor: Cursor,
+    saved: Cursor,
+    /// Scroll region, inclusive.
+    top: usize,
+    bottom: usize,
+    cursor_visible: bool,
+    /// DECCKM: cursor keys send `ESC O` instead of `ESC [`.
+    application_cursor: bool,
+    state: State,
+    params: [u16; MAX_PARAMS],
+    count: usize,
+    private: bool,
+    /// UTF-8 continuation bytes still expected.
+    utf8_left: u8,
+    /// One bit per row that changed since `take_dirty`.
+    dirty: u64,
+}
+
+impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
+    const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 64);
+
+    pub fn new() -> Self {
+        let () = Self::VALID;
+        let cursor = Cursor {
+            row: 0,
+            col: 0,
+            pen: BLANK,
+            pending_wrap: false,
+        };
+        Self {
+            cells: [[BLANK; COLS]; ROWS],
+            cursor,
+            saved: cursor,
+            top: 0,
+            bottom: ROWS - 1,
+            cursor_visible: true,
+            application_cursor: false,
+            state: State::Ground,
+            params: [0; MAX_PARAMS],
+            count: 0,
+            private: false,
+            utf8_left: 0,
+            dirty: Self::all_rows(),
+        }
+    }
+
+    fn all_rows() -> u64 {
+        if ROWS == 64 {
+            u64::MAX
+        } else {
+            (1u64 << ROWS) - 1
+        }
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> Cell {
+        self.cells[row][col]
+    }
+
+    pub fn row_text(&self, row: usize) -> [u8; COLS] {
+        let mut text = [0u8; COLS];
+        for (out, cell) in text.iter_mut().zip(self.cells[row].iter()) {
+            *out = cell.ch;
+        }
+        text
+    }
+
+    /// Row and column of the cursor.
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.cursor.row, self.cursor.col)
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    /// Whether the program asked for application cursor keys (`CSI ? 1 h`).
+    pub fn application_cursor(&self) -> bool {
+        self.application_cursor
+    }
+
+    /// Rows changed since the last call, one bit per row.
+    pub fn take_dirty(&mut self) -> u64 {
+        core::mem::take(&mut self.dirty)
+    }
+
+    fn touch(&mut self, row: usize) {
+        self.dirty |= 1 << row;
+    }
+
+    fn touch_rows(&mut self, from: usize, to: usize) {
+        for row in from..=to {
+            self.touch(row);
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.byte(byte);
+        }
+    }
+
+    fn byte(&mut self, byte: u8) {
+        // A C0 control acts anywhere, also inside a sequence (ECMA-48 5.6),
+        // except that CAN and SUB cancel the sequence and ESC restarts it.
+        if byte < 0x20 || byte == 0x7f {
+            self.utf8_left = 0;
+            match byte {
+                0x18 | 0x1a => self.state = State::Ground,
+                0x1b => {
+                    self.state = State::Escape;
+                    self.count = 0;
+                    self.params = [0; MAX_PARAMS];
+                    self.private = false;
+                }
+                _ => self.control(byte),
+            }
+            return;
+        }
+        match self.state {
+            State::Ground => self.ground(byte),
+            State::Escape => self.escape(byte),
+            State::EscapeIgnore => {
+                if !(0x20..=0x2f).contains(&byte) {
+                    self.state = State::Ground;
+                }
+            }
+            State::Csi { ignore } => self.csi(byte, ignore),
+        }
+    }
+
+    fn ground(&mut self, byte: u8) {
+        if byte < 0x80 {
+            self.utf8_left = 0;
+            return self.print(byte);
+        }
+        match byte {
+            0x80..=0xbf if self.utf8_left > 0 => {
+                // The rest of a code point already shown.
+                self.utf8_left -= 1;
+            }
+            0xc2..=0xdf => self.start_code_point(1),
+            0xe0..=0xef => self.start_code_point(2),
+            0xf0..=0xf4 => self.start_code_point(3),
+            // A stray continuation byte or one never valid in UTF-8.
+            _ => {
+                self.utf8_left = 0;
+                self.print(b'?');
+            }
+        }
+    }
+
+    fn start_code_point(&mut self, continuation: u8) {
+        self.utf8_left = continuation;
+        self.print(b'?');
+    }
+
+    fn print(&mut self, ch: u8) {
+        if self.cursor.pending_wrap {
+            self.cursor.col = 0;
+            self.line_feed();
+        }
+        let Cursor { row, col, pen, .. } = self.cursor;
+        self.cells[row][col] = Cell { ch, ..pen };
+        self.touch(row);
+        if col + 1 < COLS {
+            self.cursor.col += 1;
+        } else {
+            self.cursor.pending_wrap = true;
+        }
+    }
+
+    fn control(&mut self, byte: u8) {
+        match byte {
+            0x08 => {
+                self.cursor.col = self.cursor.col.saturating_sub(1);
+                self.cursor.pending_wrap = false;
+            }
+            0x09 => {
+                let next = (self.cursor.col / TAB_STOP + 1) * TAB_STOP;
+                self.cursor.col = next.min(COLS - 1);
+                self.cursor.pending_wrap = false;
+            }
+            0x0a..=0x0c => self.line_feed(),
+            0x0d => {
+                self.cursor.col = 0;
+                self.cursor.pending_wrap = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Down one row, scrolling the region when at its bottom.
+    fn line_feed(&mut self) {
+        self.cursor.pending_wrap = false;
+        if self.cursor.row == self.bottom {
+            self.scroll_up(1);
+        } else if self.cursor.row + 1 < ROWS {
+            self.cursor.row += 1;
+        }
+    }
+
+    fn reverse_index(&mut self) {
+        self.cursor.pending_wrap = false;
+        if self.cursor.row == self.top {
+            self.scroll_down(1);
+        } else {
+            self.cursor.row = self.cursor.row.saturating_sub(1);
+        }
+    }
+
+    fn blank(&self) -> Cell {
+        // Erased cells take the pen's background, as in xterm.
+        Cell {
+            bg: self.cursor.pen.bg,
+            ..BLANK
+        }
+    }
+
+    fn scroll_up(&mut self, n: usize) {
+        self.shift_rows(self.top, self.bottom, n, true);
+    }
+
+    fn scroll_down(&mut self, n: usize) {
+        self.shift_rows(self.top, self.bottom, n, false);
+    }
+
+    /// Move rows `from..=to` up (or down) by `n`, filling with blanks.
+    fn shift_rows(&mut self, from: usize, to: usize, n: usize, up: bool) {
+        let span = to - from + 1;
+        let n = n.min(span);
+        let blank = [self.blank(); COLS];
+        if up {
+            self.cells.copy_within(from + n..=to, from);
+            self.cells[to + 1 - n..=to].fill(blank);
+        } else {
+            self.cells.copy_within(from..=to - n, from + n);
+            self.cells[from..from + n].fill(blank);
+        }
+        self.touch_rows(from, to);
+    }
+
+    fn escape(&mut self, byte: u8) {
+        self.state = State::Ground;
+        match byte {
+            b'[' => self.state = State::Csi { ignore: false },
+            b'7' => self.saved = self.cursor,
+            b'8' => self.restore(),
+            b'D' => self.line_feed(),
+            b'M' => self.reverse_index(),
+            b'E' => {
+                self.cursor.col = 0;
+                self.line_feed();
+            }
+            b'c' => *self = Self::new(),
+            // An intermediate byte: wait for the final one, then drop both.
+            0x20..=0x2f => self.state = State::EscapeIgnore,
+            _ => {}
+        }
+    }
+
+    fn restore(&mut self) {
+        self.cursor = self.saved;
+        self.cursor.row = self.cursor.row.min(ROWS - 1);
+        self.cursor.col = self.cursor.col.min(COLS - 1);
+    }
+
+    fn csi(&mut self, byte: u8, ignore: bool) {
+        match byte {
+            b'0'..=b'9' => {
+                if self.count == 0 {
+                    self.count = 1;
+                }
+                if let Some(param) = self.params.get_mut(self.count - 1) {
+                    let value = u32::from(*param) * 10 + u32::from(byte - b'0');
+                    *param = value.min(u32::from(PARAM_MAX)) as u16;
+                }
+            }
+            b';' => {
+                // An empty first parameter still counts.
+                self.count = (self.count.max(1) + 1).min(MAX_PARAMS + 1);
+            }
+            b'?' if self.count == 0 && !self.private => self.private = true,
+            // Other parameter bytes and intermediates make the sequence one
+            // we don't implement.
+            0x3a..=0x3f | 0x20..=0x2f => self.state = State::Csi { ignore: true },
+            0x40..=0x7e => {
+                self.state = State::Ground;
+                if !ignore && self.count <= MAX_PARAMS {
+                    self.dispatch(byte);
+                }
+            }
+            // Bytes 0x80 and up inside a sequence are dropped.
+            _ => {}
+        }
+    }
+
+    /// Parameter `i`, with 0 or missing meaning `default`.
+    fn param(&self, i: usize, default: u16) -> usize {
+        match self.params.get(i).copied() {
+            Some(value) if i < self.count && value != 0 => usize::from(value),
+            _ => usize::from(default),
+        }
+    }
+
+    /// Parameter `i` as given, 0 when missing.
+    fn raw(&self, i: usize) -> u16 {
+        if i < self.count { self.params[i] } else { 0 }
+    }
+
+    fn dispatch(&mut self, last: u8) {
+        if self.private {
+            if self.count == 1 && matches!(last, b'h' | b'l') {
+                match self.params[0] {
+                    1 => self.application_cursor = last == b'h',
+                    25 => {
+                        self.cursor_visible = last == b'h';
+                        self.touch(self.cursor.row);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let n = self.param(0, 1);
+        let (row, col) = (self.cursor.row, self.cursor.col);
+        self.cursor.pending_wrap = false;
+        match last {
+            b'A' => {
+                self.cursor.row =
+                    row.saturating_sub(n)
+                        .max(if row >= self.top { self.top } else { 0 })
+            }
+            b'B' => {
+                self.cursor.row = (row + n).min(if row <= self.bottom {
+                    self.bottom
+                } else {
+                    ROWS - 1
+                })
+            }
+            b'C' => self.cursor.col = (col + n).min(COLS - 1),
+            b'D' => self.cursor.col = col.saturating_sub(n),
+            b'E' | b'F' => {
+                self.cursor.col = 0;
+                self.cursor.row = if last == b'E' {
+                    (row + n).min(ROWS - 1)
+                } else {
+                    row.saturating_sub(n)
+                };
+            }
+            b'G' => self.cursor.col = (n - 1).min(COLS - 1),
+            b'd' => self.cursor.row = (n - 1).min(ROWS - 1),
+            b'H' | b'f' => {
+                self.cursor.row = (n - 1).min(ROWS - 1);
+                self.cursor.col = (self.param(1, 1) - 1).min(COLS - 1);
+            }
+            b'J' => match self.raw(0) {
+                0 => {
+                    self.erase(row, col, COLS);
+                    for r in row + 1..ROWS {
+                        self.erase(r, 0, COLS);
+                    }
+                }
+                1 => {
+                    for r in 0..row {
+                        self.erase(r, 0, COLS);
+                    }
+                    self.erase(row, 0, col + 1);
+                }
+                2 | 3 => {
+                    for r in 0..ROWS {
+                        self.erase(r, 0, COLS);
+                    }
+                }
+                _ => {}
+            },
+            b'K' => match self.raw(0) {
+                0 => self.erase(row, col, COLS),
+                1 => self.erase(row, 0, col + 1),
+                2 => self.erase(row, 0, COLS),
+                _ => {}
+            },
+            b'X' => self.erase(row, col, (col + n).min(COLS)),
+            b'P' | b'@' => {
+                let blank = self.blank();
+                let line = &mut self.cells[row];
+                let n = n.min(COLS - col);
+                if last == b'P' {
+                    line.copy_within(col + n.., col);
+                    line[COLS - n..].fill(blank);
+                } else {
+                    line.copy_within(col..COLS - n, col + n);
+                    line[col..col + n].fill(blank);
+                }
+                self.touch(row);
+            }
+            b'S' => self.scroll_up(n),
+            b'T' => self.scroll_down(n),
+            b'L' | b'M' if (self.top..=self.bottom).contains(&row) => {
+                self.shift_rows(row, self.bottom, n, last == b'M');
+                self.cursor.col = 0;
+            }
+            b'r' => {
+                let top = self.param(0, 1) - 1;
+                let bottom = (self.param(1, ROWS as u16) - 1).min(ROWS - 1);
+                if top < bottom {
+                    (self.top, self.bottom) = (top, bottom);
+                    self.cursor.row = 0;
+                    self.cursor.col = 0;
+                }
+            }
+            b's' => self.saved = self.cursor,
+            b'u' => self.restore(),
+            b'm' => self.sgr(),
+            _ => {}
+        }
+    }
+
+    fn erase(&mut self, row: usize, from: usize, to: usize) {
+        let blank = self.blank();
+        self.cells[row][from..to].fill(blank);
+        self.touch(row);
+    }
+
+    fn sgr(&mut self) {
+        let pen = &mut self.cursor.pen;
+        for i in 0..self.count.max(1) {
+            let p = if i < self.count { self.params[i] } else { 0 };
+            match p {
+                0 => *pen = BLANK,
+                1 => pen.attrs |= BOLD,
+                4 => pen.attrs |= UNDERLINE,
+                7 => pen.attrs |= INVERSE,
+                22 => pen.attrs &= !BOLD,
+                24 => pen.attrs &= !UNDERLINE,
+                27 => pen.attrs &= !INVERSE,
+                30..=37 => pen.fg = (p - 30) as u8,
+                39 => pen.fg = DEFAULT_FG,
+                40..=47 => pen.bg = (p - 40) as u8,
+                49 => pen.bg = DEFAULT_BG,
+                90..=97 => pen.fg = (p - 90 + 8) as u8,
+                100..=107 => pen.bg = (p - 100 + 8) as u8,
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type T = Terminal<10, 4>;
+
+    fn rows<const C: usize, const R: usize>(t: &Terminal<C, R>) -> Vec<String> {
+        (0..R)
+            .map(|r| String::from_utf8(t.row_text(r).to_vec()).unwrap())
+            .collect()
+    }
+
+    fn term(input: &str) -> T {
+        let mut t = T::new();
+        t.feed(input.as_bytes());
+        t
+    }
+
+    #[test]
+    fn text_wraps_at_the_last_column_only_when_more_follows() {
+        let mut t = term("0123456789");
+        assert_eq!(t.cursor(), (0, 9), "pending wrap keeps the cursor");
+        t.feed(b"\r\n");
+        assert_eq!(
+            t.cursor(),
+            (1, 0),
+            "no blank line from CR LF after a full row"
+        );
+        t.feed(b"abcdefghijKL");
+        assert_eq!(
+            rows(&t),
+            ["0123456789", "abcdefghij", "KL        ", "          "]
+        );
+        // Backspace cancels a pending wrap.
+        let mut t = term("0123456789\x08X");
+        assert_eq!((rows(&t)[0].as_str(), t.cursor()), ("01234567X9", (0, 9)));
+        // A tab at the last column stays there.
+        t.feed(b"\tYZ");
+        assert_eq!(rows(&t)[..2], ["01234567XY", "Z         "]);
+    }
+
+    #[test]
+    fn line_feeds_scroll_and_the_region_limits_scrolling() {
+        let t = term("a\r\nb\r\nc\r\nd\r\ne");
+        assert_eq!(
+            rows(&t),
+            ["b         ", "c         ", "d         ", "e         "]
+        );
+        // Region rows 2..3: row 1 stays.
+        let mut t = term("A\r\nB\r\nC\r\nD\x1b[2;3r");
+        assert_eq!(t.cursor(), (0, 0));
+        t.feed(b"\x1b[3;1H\nX\r\nY");
+        assert_eq!(
+            rows(&t),
+            ["A         ", "X         ", "Y         ", "D         "]
+        );
+        // Reverse index at the region top scrolls down inside it.
+        t.feed(b"\x1b[2;1H\x1bMZ");
+        assert_eq!(
+            rows(&t),
+            ["A         ", "Z         ", "X         ", "D         "]
+        );
+        // An invalid region is ignored.
+        t.feed(b"\x1b[3;2r\x1b[4;1H\n");
+        assert_eq!(rows(&t)[3], "D         ");
+    }
+
+    #[test]
+    fn cursor_movement_is_clamped() {
+        let mut t = term("\x1b[99;99H");
+        assert_eq!(t.cursor(), (3, 9));
+        t.feed(b"\x1b[2A\x1b[3D");
+        assert_eq!(t.cursor(), (1, 6));
+        t.feed(b"\x1b[A\x1b[A\x1b[C");
+        assert_eq!(t.cursor(), (0, 7));
+        t.feed(b"\x1b[0;0H");
+        assert_eq!(t.cursor(), (0, 0), "zero means one");
+        t.feed(b"\x1b[;5H");
+        assert_eq!(t.cursor(), (0, 4), "an empty row parameter");
+        t.feed(b"\x1b[3G\x1b[2d");
+        assert_eq!(t.cursor(), (1, 2));
+        t.feed(b"\x1b[E\x1b[2F");
+        assert_eq!(t.cursor(), (0, 0));
+        t.feed(b"\x1b[99999999999B");
+        assert_eq!(t.cursor(), (3, 0), "huge parameters clamp");
+        t.feed(b"\t\t\t");
+        assert_eq!(t.cursor(), (3, 9), "tabs stop at the last column");
+    }
+
+    #[test]
+    fn erasing_inserting_and_deleting() {
+        let mut t = term("0123456789\r\nabcdefghij\r\nABCDEFGHIJ\x1b[2;4H");
+        t.feed(b"\x1b[K");
+        assert_eq!(rows(&t)[1], "abc       ");
+        t.feed(b"\x1b[1K");
+        assert_eq!(rows(&t)[1], "          ");
+        t.feed(b"\x1b[3;3H\x1b[2P");
+        assert_eq!(rows(&t)[2], "ABEFGHIJ  ");
+        t.feed(b"\x1b[3@");
+        assert_eq!(rows(&t)[2], "AB   EFGHI");
+        t.feed(b"\x1b[99@");
+        assert_eq!(rows(&t)[2], "AB        ");
+        t.feed(b"\x1b[1;5H\x1b[2X");
+        assert_eq!(rows(&t)[0], "0123  6789");
+        t.feed(b"\x1b[1J");
+        assert_eq!(rows(&t)[0], "      6789");
+        t.feed(b"\x1b[2J");
+        assert!(rows(&t).iter().all(|r| r == "          "));
+        let mut t = term("a\r\nb\r\nc\r\nd\x1b[2;1H\x1b[L");
+        assert_eq!(
+            rows(&t),
+            ["a         ", "          ", "b         ", "c         "]
+        );
+        t.feed(b"\x1b[2M");
+        assert_eq!(
+            rows(&t),
+            ["a         ", "c         ", "          ", "          "]
+        );
+        t.feed(b"\x1b[S");
+        assert_eq!(rows(&t)[0], "c         ");
+        t.feed(b"\x1b[2T");
+        assert_eq!(rows(&t)[2], "c         ");
+    }
+
+    #[test]
+    fn colours_and_attributes_follow_the_pen() {
+        let t =
+            term("\x1b[1;31;44mA\x1b[7;92;103mB\x1b[22;27;39;49mC\x1b[4mD\x1b[mE\x1b[45m\x1b[K");
+        let cell = |c| t.cell(0, c);
+        assert_eq!(
+            cell(0),
+            Cell {
+                ch: b'A',
+                fg: 1,
+                bg: 4,
+                attrs: BOLD
+            }
+        );
+        assert_eq!(
+            cell(1),
+            Cell {
+                ch: b'B',
+                fg: 10,
+                bg: 11,
+                attrs: BOLD | INVERSE
+            }
+        );
+        assert_eq!(
+            cell(2),
+            Cell {
+                ch: b'C',
+                fg: DEFAULT_FG,
+                bg: DEFAULT_BG,
+                attrs: 0
+            }
+        );
+        assert_eq!(cell(3).attrs, UNDERLINE);
+        assert_eq!(cell(4), Cell { ch: b'E', ..BLANK });
+        // Erased cells take the pen's background only.
+        assert_eq!(cell(5), Cell { bg: 5, ..BLANK });
+    }
+
+    #[test]
+    fn utf8_shows_one_replacement_per_code_point() {
+        let t = term("a\u{e9}b\u{20ac}c\u{1f600}d");
+        assert_eq!(rows(&t)[0], "a?b?c?d   ");
+        // Invalid and stray bytes each count once.
+        let mut t = T::new();
+        t.feed(&[0x80, b'x', 0xc0, 0xff, 0xe2, 0x82, b'y']);
+        assert_eq!(rows(&t)[0], "?x???y    ");
+    }
+
+    #[test]
+    fn sequences_we_dont_implement_are_consumed_whole() {
+        let t = term("a\x1b[>1cb\x1b(Dc\x1b[1:2md\x1b[1 qe\x1bZf\x1b]x");
+        assert_eq!(rows(&t)[0], "abcdefx   ");
+        // CAN cancels, ESC restarts, controls act inside a sequence.
+        let t = term("\x1b[3\x18A\x1b[2\x1b[CB\x1b[1\r;5HC");
+        assert_eq!(rows(&t)[0], "A B C     ");
+        // Too many parameters drop the sequence.
+        let t = term("\x1b[1;1;1;1;1;1;1;1;1;31mX");
+        assert_eq!(t.cell(0, 0).fg, DEFAULT_FG);
+        let t = term("\x1b[1;1;1;1;1;1;1;31mX");
+        assert_eq!(t.cell(0, 0).fg, 1);
+    }
+
+    #[test]
+    fn save_restore_cursor_visibility_and_reset() {
+        let mut t = term("\x1b[2;3H\x1b[31m\x1b7\x1b[H\x1b[mX\x1b8Y");
+        assert_eq!((t.cell(1, 2).ch, t.cell(1, 2).fg), (b'Y', 1));
+        t.feed(b"\x1b[s\x1b[4;4H\x1b[uZ");
+        assert_eq!(t.cell(1, 3).ch, b'Z');
+        t.feed(b"\x1b[?25l");
+        assert!(!t.cursor_visible());
+        t.feed(b"\x1b[?25h\x1b[?1049h");
+        assert!(t.cursor_visible());
+        assert!(!t.application_cursor());
+        t.feed(b"\x1b[?1h");
+        assert!(t.application_cursor());
+        t.feed(b"\x1b[?1;25l\x1b[1l");
+        assert!(t.application_cursor(), "only a lone private 1 changes it");
+        t.feed(b"\x1b[?1l");
+        assert!(!t.application_cursor());
+        t.feed(b"\x1bc");
+        assert_eq!((rows(&t)[1].as_str(), t.cursor()), ("          ", (0, 0)));
+    }
+
+    #[test]
+    fn only_changed_rows_are_reported() {
+        let mut t = T::new();
+        assert_eq!(t.take_dirty(), 0b1111);
+        assert_eq!(t.take_dirty(), 0);
+        t.feed(b"\x1b[3;1Hx");
+        assert_eq!(t.take_dirty(), 0b0100);
+        t.feed(b"\x1b[H\x1b[5C");
+        assert_eq!(t.take_dirty(), 0, "moving the cursor changes no cell");
+        t.feed(b"\x1b[4;1H\n");
+        assert_eq!(t.take_dirty(), 0b1111);
+    }
+
+    #[test]
+    fn random_bytes_never_break_the_invariants() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Bytes biased toward the interesting ones.
+        let alphabet = b"\x1b[;?0123456789ABCDEFGHJKLMPSTXdfmrsu@78cDE\r\n\x08\t\x18 ax\xc3\xa9\xe2\x82\xac\x80\xff";
+        let mut big = Terminal::<80, 25>::new();
+        for _ in 0..300 {
+            let mut t = Terminal::<7, 3>::new();
+            for _ in 0..500 {
+                let n = next();
+                let byte = if n & 3 == 0 {
+                    (n >> 8) as u8
+                } else {
+                    alphabet[(n >> 8) as usize % alphabet.len()]
+                };
+                t.feed(&[byte]);
+                big.feed(&[byte]);
+                let (r, c) = t.cursor();
+                assert!(r < 3 && c < 7);
+                assert!(t.top < t.bottom && t.bottom < 3);
+                assert!(t.count <= MAX_PARAMS + 1);
+                for row in 0..3 {
+                    for cell in t.row_text(row) {
+                        assert!((0x20..0x7f).contains(&cell));
+                    }
+                }
+            }
+        }
+        let (r, c) = big.cursor();
+        assert!(r < 25 && c < 80);
+    }
+}

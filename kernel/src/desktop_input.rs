@@ -15,7 +15,7 @@
 
 #[cfg(test)]
 #[path = "compositor.rs"]
-mod compositor;
+pub mod compositor;
 #[cfg(not(test))]
 use crate::compositor;
 

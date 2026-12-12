@@ -18,7 +18,7 @@
 
 #[cfg(test)]
 #[path = "gfx_raster.rs"]
-mod gfx_raster;
+pub mod gfx_raster;
 #[cfg(not(test))]
 use crate::gfx_raster;
 
