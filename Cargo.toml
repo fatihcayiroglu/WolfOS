@@ -86,6 +86,9 @@ qemu-stdvga-full-state-smoke = ["qemu-stdvga-enable-tx-smoke"]
 qemu-stdvga-mode-rollback-smoke = ["qemu-stdvga-full-state-smoke"]
 # CPU reference graphics command queue on real QEMU mapped framebuffer; no native GPU DMA.
 qemu-stdvga-software-queue-smoke = ["qemu-stdvga-mode-rollback-smoke"]
+# WolfTerminal session rendered in the kernel and shown in the QEMU framebuffer,
+# checked against the host-published checksum.
+qemu-stdvga-terminal-smoke = ["qemu-stdvga-software-queue-smoke"]
 # Opt-in BSP polling diagnostics; does not write disks or launch applications.
 serial-shell = []
 # QEMU-only polling of PS/2 set-1 keyboard into bounded framebuffer cells.

@@ -130,6 +130,8 @@ mod display_mode_policy;
 mod terminal;
 #[allow(dead_code)]
 mod terminal_render;
+#[cfg(feature = "qemu-stdvga-terminal-smoke")]
+mod terminal_smoke;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -897,6 +899,11 @@ pub extern "C" fn kmain() -> ! {
             fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()
         ) {
             serial::write_line("WOLFOS_GPU_SW_QUEUE_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-terminal-smoke")]
+        if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
             halt_forever();
         }
     }
