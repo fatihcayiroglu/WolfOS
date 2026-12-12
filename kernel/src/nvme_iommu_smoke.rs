@@ -12,6 +12,14 @@
 //! The kernel's DMA policy ledger (`dma_protection::DmaDomain`) holds the
 //! same mappings, and every translation is checked against it.
 //!
+//! Before the controller may master the bus, the driver binding gate reads
+//! its isolation evidence back from the unit (`vtd_isolation_probe`): with
+//! translation alone, interrupt remapping must be the one missing property;
+//! then queued invalidation and interrupt remapping (an empty table) go on,
+//! every property must hold and `permits_dma` must be true, and both go off
+//! again, because this proof revokes with register-based IOTLB invalidation,
+//! which VT-d forbids while queued invalidation is on.
+//!
 //! With translation on, the unchanged driver proof runs on those addresses:
 //! reset, identify, polled I/O queue, reads, a write the host later finds in
 //! the disk image, flush, a batch, an out-of-range read and two completion
@@ -59,6 +67,10 @@ use crate::nvme_driver_smoke::{
 use crate::nvme_layout::{self as layout, PAGE_BYTES};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+use crate::vtd_ir_layout::{
+    self as ir, Descriptor, FSTS_ICE, FSTS_IQE, FSTS_ITE, GCMD_IRE, GCMD_QIE, GCMD_SIRTP, GCMD_TE,
+    GSTS_IRES, GSTS_IRTPS, GSTS_QIES, GSTS_TES, REG_IQA, REG_IQH, REG_IQT, REG_IRTA,
+};
 use crate::vtd_isolation_probe as probe;
 use crate::{pmm, serial};
 
@@ -74,7 +86,6 @@ const SECOND_LEVEL_PAGES: usize = 4;
 const CANARY: u8 = 0x5a;
 const MAX_POLLS: usize = 1_000_000;
 
-const GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
 const GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 const GSTS_ROOT_TABLE_POINTER: u32 = 1 << 30;
 const CCMD_INVALIDATE: u64 = 1 << 63;
@@ -285,9 +296,20 @@ impl Unitregs<'_> {
         Ok(())
     }
 
+    /// One GCMD write that keeps every persistent enable the unit reports,
+    /// so switching one feature never switches another off.
+    fn command(&mut self, enable: u32, disable: u32, status_bit: u32) -> Result<(), &'static str> {
+        let status = self.read32(VTD_REG_GSTS)?;
+        self.write32(VTD_REG_GCMD, ir::command(status, enable, disable))?;
+        self.wait32(VTD_REG_GSTS, status_bit, enable & status_bit != 0)
+    }
+
     fn set_translation(&mut self, on: bool) -> Result<(), &'static str> {
-        self.write32(VTD_REG_GCMD, if on { GCMD_TRANSLATION_ENABLE } else { 0 })?;
-        self.wait32(VTD_REG_GSTS, GCMD_TRANSLATION_ENABLE, on)
+        if on {
+            self.command(GCMD_TE, 0, GSTS_TES)
+        } else {
+            self.command(0, GCMD_TE, GSTS_TES)
+        }
     }
 
     /// Every fault record that is present, with nothing else pending.
@@ -367,15 +389,154 @@ struct Probes {
     revoke_overflow: bool,
     /// Live isolation evidence before the unit is set up, while the
     /// domain is attached and translating, and after translation is off.
-    isolation: [Option<DmaIsolationEvidence>; 3],
+    isolation: [Option<DmaIsolationEvidence>; 4],
+    /// Global interrupt-entry invalidations the gate window completed.
+    remap_invalidations: u32,
+    /// IQA read back as the queue the gate window programmed, not the saved
+    /// value: QEMU 8.2.2 reads IQA from the address latched at QI enable.
+    iqa_latched: bool,
 }
 
 /// What the binding gate must see at each point: nothing before; table,
 /// unit, group, domain and mappings while translating, with interrupt
-/// remapping (off in this proof) the one missing property; and neither a
-/// translating unit nor an attached domain after.
+/// remapping the one missing property; every property once interrupt
+/// remapping is on as well; and neither a translating unit, interrupt
+/// remapping nor an attached domain after.
 const ISOLATION_BEFORE: [bool; 6] = [false; 6];
 const ISOLATION_LIVE: [bool; 6] = [true, true, false, true, true, true];
+const ISOLATION_GATE: [bool; 6] = [true; 6];
+/// The gate window's interrupt remapping table: 256 entries, one page, all
+/// not present, so every remappable interrupt is refused. Its invalidation
+/// queue: 256 descriptors, one page.
+const IRT_SIZE_FIELD: u8 = 7;
+const IQ_SIZE_FIELD: u8 = 0;
+
+/// Queued invalidation and interrupt remapping, on only while the binding
+/// gate reads the unit with translation live. This proof revokes mappings
+/// with register-based IOTLB invalidation, which VT-d forbids while queued
+/// invalidation is on, so both are off again before the device masters the
+/// bus. No interrupt is used: the driver core polls.
+struct Remapping {
+    hhdm: u64,
+    width: u8,
+    queue: u64,
+    table: u64,
+    status: u64,
+    tail: u32,
+    sequence: u32,
+    invalidations: u32,
+    iqa_latched: bool,
+}
+
+impl Remapping {
+    fn status_word(&self) -> u32 {
+        // SAFETY: the status frame was allocated for this proof and is
+        // reached through the HHDM; the unit writes it by DMA.
+        unsafe { ((self.hhdm + self.status) as *const u32).read_volatile() }
+    }
+
+    fn put(&mut self, descriptor: Descriptor) {
+        let at = self.hhdm + self.queue + ir::queue_offset(self.tail);
+        // SAFETY: `at` is inside the queue frame (tail < 256 entries of 16
+        // bytes); the unit only reads descriptors at or after its head.
+        unsafe {
+            (at as *mut u64).write_volatile(descriptor[0]);
+            ((at + 8) as *mut u64).write_volatile(descriptor[1]);
+        }
+        self.tail = (self.tail + 1) % ir::iq_entries(IQ_SIZE_FIELD);
+    }
+
+    /// Global interrupt-entry invalidation and a wait, completed.
+    fn invalidate_all(&mut self, unit: &mut Unitregs<'_>) -> Result<(), &'static str> {
+        let errors = FSTS_IQE | FSTS_ICE | FSTS_ITE;
+        if unit.read32(VTD_REG_FSTS)? & errors != 0 {
+            return Err("queue_error_before_submit");
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let wait = ir::wait(self.sequence, self.status, self.width).map_err(|e| e.reason())?;
+        self.put(ir::iec_global());
+        self.put(wait);
+        unit.write64(REG_IQT, ir::queue_offset(self.tail))?;
+        let mut done = false;
+        for _ in 0..MAX_POLLS {
+            if self.status_word() == self.sequence {
+                done = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !done {
+            return Err("queue_wait_timeout");
+        }
+        if unit.read32(VTD_REG_FSTS)? & errors != 0 {
+            return Err("queue_error_after_wait");
+        }
+        if unit.read64(REG_IQH)? != ir::queue_offset(self.tail) {
+            return Err("queue_not_drained");
+        }
+        self.invalidations += 1;
+        Ok(())
+    }
+
+    fn enable(&mut self, unit: &mut Unitregs<'_>) -> Result<(), &'static str> {
+        let iqa = ir::iqa(self.queue, self.width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
+        let irta =
+            ir::irta(self.table, self.width, IRT_SIZE_FIELD, false).map_err(|e| e.reason())?;
+        unit.write64(REG_IQT, 0)?;
+        unit.write64(REG_IQA, iqa)?;
+        unit.command(GCMD_QIE, 0, GSTS_QIES)?;
+        if unit.read64(REG_IQH)? != 0 {
+            return Err("queue_head_not_zero");
+        }
+        unit.write64(REG_IRTA, irta)?;
+        unit.command(GCMD_SIRTP, 0, GSTS_IRTPS)?;
+        self.invalidate_all(unit)?;
+        unit.command(GCMD_IRE, 0, GSTS_IRES)?;
+        if !unit.clean()? {
+            return Err("fault_after_remapping_enable");
+        }
+        Ok(())
+    }
+
+    /// Remapping off, the queue drained and off, the registers as they were.
+    fn disable(
+        &mut self,
+        unit: &mut Unitregs<'_>,
+        iqa: u64,
+        irta: u64,
+    ) -> Result<(), &'static str> {
+        let status = unit.read32(VTD_REG_GSTS)?;
+        if status & GSTS_IRES != 0 {
+            unit.command(0, GCMD_IRE, GSTS_IRES)?;
+        }
+        if status & GSTS_QIES != 0 {
+            self.invalidate_all(unit)?;
+            unit.command(0, GCMD_QIE, GSTS_QIES)?;
+        }
+        if unit.read32(VTD_REG_GSTS)? & (GSTS_QIES | GSTS_IRES) != 0 {
+            return Err("remapping_still_on");
+        }
+        unit.write64(REG_IQT, 0)?;
+        unit.write64(REG_IQA, iqa)?;
+        unit.write64(REG_IRTA, irta)?;
+        // QEMU 8.2.2 reads IQA back from the address it latched when QI was
+        // enabled, so the saved value may read back as this window's queue
+        // (reported as iqa_latched=1). Any other value fails.
+        let programmed = ir::iqa(self.queue, self.width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
+        let readback = ir::iqa_readback(unit.read64(REG_IQA)?, iqa, programmed);
+        if readback == ir::IqaReadback::Foreign
+            || unit.read64(REG_IRTA)? != irta
+            || unit.read64(REG_IQH)? != 0
+        {
+            return Err("remapping_registers_not_restored");
+        }
+        self.iqa_latched = readback == ir::IqaReadback::LatchedOurs;
+        if !unit.clean()? {
+            return Err("fault_after_remapping_disable");
+        }
+        Ok(())
+    }
+}
 
 fn table_page<'a>(hhdm: u64, physical: u64) -> &'a mut IommuTablePage {
     // SAFETY: the frame was allocated for this proof, is mapped by the HHDM
@@ -496,6 +657,7 @@ fn translated(
     original_command: u16,
     frames: &mut Frames,
     tables_phys: &[u64; 2 + SECOND_LEVEL_PAGES],
+    remap_phys: [u64; 3],
     canary: u64,
     te_on: &mut bool,
     bme_on: &mut bool,
@@ -538,10 +700,10 @@ fn translated(
     }
 
     let status = unit.read32(VTD_REG_GSTS)?;
-    if status & (GCMD_TRANSLATION_ENABLE | GSTS_ROOT_TABLE_POINTER) != 0 {
+    if status & (GSTS_TES | GSTS_ROOT_TABLE_POINTER | GSTS_QIES | GSTS_IRES) != 0 {
         return Err("unit_already_active");
     }
-    let mut isolation = [None; 3];
+    let mut isolation = [None; 4];
     let observe = |unit: &mut Unitregs<'_>, kernel| -> Result<_, &'static str> {
         Ok(Some(probe::observe(
             unit.read32(VTD_REG_GSTS)?,
@@ -627,6 +789,42 @@ fn translated(
         return Err("isolation_evidence_while_translating");
     }
 
+    // The point a loader would bind: translation live and interrupts
+    // remapped. Every property must now hold, read from the unit.
+    let [queue, table, status] = remap_phys;
+    let mut remapping = Remapping {
+        hhdm,
+        width: unit_info.width,
+        queue,
+        table,
+        status,
+        tail: 0,
+        sequence: 0,
+        invalidations: 0,
+        iqa_latched: false,
+    };
+    let saved_iqa = unit.read64(REG_IQA)?;
+    let saved_irta = unit.read64(REG_IRTA)?;
+    let gate = remapping.enable(unit).and_then(|()| {
+        observe(
+            unit,
+            Some(KernelDomain {
+                domain_id: DOMAIN,
+                root: tables.root_address(),
+                address_width_code: 2,
+                mappings_validated: true,
+            }),
+        )
+    });
+    let off = remapping.disable(unit, saved_iqa, saved_irta);
+    isolation[2] = gate?;
+    off?;
+    if isolation[2].map(DmaIsolationEvidence::flags) != Some(ISOLATION_GATE)
+        || !isolation[2].is_some_and(DmaIsolationEvidence::permits_dma)
+    {
+        return Err("isolation_evidence_at_the_gate");
+    }
+
     *bme_on = true;
     config_write_u16(
         function,
@@ -635,6 +833,8 @@ fn translated(
     );
     let mut probes = Probes {
         isolation,
+        remap_invalidations: remapping.invalidations,
+        iqa_latched: remapping.iqa_latched,
         ..Probes::default()
     };
     let evidence = driver::run_with(
@@ -732,8 +932,8 @@ fn translated(
     }
     unit.set_translation(false)?;
     *te_on = false;
-    probes.isolation[2] = observe(unit, None)?;
-    if probes.isolation[2].is_none_or(|after| {
+    probes.isolation[3] = observe(unit, None)?;
+    if probes.isolation[3].is_none_or(|after| {
         let [_, unit_on, ir, group, attached, mappings] = after.flags();
         unit_on || ir || group || attached || mappings || after.permits_dma()
     }) {
@@ -865,7 +1065,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         unmap_all(&mut mapper);
         return fail("frame_allocation_failed");
     };
-    let mut extra = [0u64; 3 + SECOND_LEVEL_PAGES];
+    let mut extra = [0u64; 6 + SECOND_LEVEL_PAGES];
     let mut allocated = 0;
     while allocated < extra.len() {
         let Some(frame) = pmm::allocate_frame() else {
@@ -891,6 +1091,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     }
     let canary = extra[0];
     let tables_phys: [u64; 2 + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| extra[index + 1]);
+    let remap_phys: [u64; 3] = core::array::from_fn(|index| extra[index + 3 + SECOND_LEVEL_PAGES]);
 
     serial::write_fmt(format_args!(
         "WOLFOS_NVME_IOMMU_BEGIN bdf={:02x}:{:02x}.{} unit={:#x} version={:#x} cap={:#x} ecap={:#x} mgaw={} scope={} domain={} iova_base={:#x} other_bus_masters_stopped={} fault_records={}\n",
@@ -922,6 +1123,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         original_command,
         &mut frames,
         &tables_phys,
+        remap_phys,
         canary,
         &mut te_on,
         &mut bme_on,
@@ -936,7 +1138,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         && unit_off
         && unit
             .read32(VTD_REG_GSTS)
-            .is_ok_and(|status| status & GCMD_TRANSLATION_ENABLE == 0);
+            .is_ok_and(|status| status & (GSTS_TES | GSTS_QIES | GSTS_IRES) == 0);
     let returned = restored
         && frames.release()
         && release_extra(extra.len())
@@ -998,11 +1200,11 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         u8::from(probes.revoke_overflow),
         FRAMES,
     ));
-    let [before, live, after] = probes
+    let [before, live, gate, after] = probes
         .isolation
         .map(|evidence| evidence.unwrap_or(DmaIsolationEvidence::denies_all()));
     serial::write_fmt(format_args!(
-        "WOLFOS_NVME_IOMMU_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} after={} after_permits={}\n",
+        "WOLFOS_NVME_IOMMU_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} gate={} gate_permits={} gate_missing={} remap_invalidations={} remapping_off=1 iqa_latched={} after={} after_permits={}\n",
         function.bus,
         function.device,
         function.function,
@@ -1010,6 +1212,11 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         probe::text(&probe::digits(live)),
         u8::from(live.permits_dma()),
         live.first_missing().unwrap_or("none"),
+        probe::text(&probe::digits(gate)),
+        u8::from(gate.permits_dma()),
+        gate.first_missing().unwrap_or("none"),
+        probes.remap_invalidations,
+        u8::from(probes.iqa_latched),
         probe::text(&probe::digits(after)),
         u8::from(after.permits_dma()),
     ));
