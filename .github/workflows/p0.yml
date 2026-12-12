@@ -110,6 +110,8 @@ jobs:
         run: make qemu-stdvga-mode-rollback-smoke
       - name: CPU software GPU command queue and synchronous fences on real QEMU framebuffer
         run: make qemu-stdvga-software-queue-smoke
+      - name: WolfGFX software reference rasterizer image in the real QEMU framebuffer matches host checksums
+        run: make qemu-stdvga-raster-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
       - name: Real PS/2 keyboard input to Rust framebuffer text (QEMU HMP sendkey)

@@ -321,6 +321,133 @@ pub fn draw(
     Ok(stats)
 }
 
+/// A fixed scene used as cross-platform evidence: the host tests and the
+/// emulator smoke both render it and must both produce these checksums.
+pub mod scene {
+    use super::{Cull, DepthTest, Error, Rect, State, Stats, Surface, Vertex};
+
+    pub const WIDTH: u32 = 256;
+    pub const HEIGHT: u32 = 160;
+    pub const PIXELS: usize = (WIDTH * HEIGHT) as usize;
+    pub const CLEAR_COLOR: u32 = 0xff10_1820;
+    /// FNV-1a 64 of the colour buffer: row-major, little-endian pixels.
+    pub const COLOR_FNV: u64 = 0x73f2_d32d_4391_e05c;
+    /// FNV-1a 64 of the depth buffer: row-major, little-endian values.
+    pub const DEPTH_FNV: u64 = 0x0cab_2ba4_4925_c7fd;
+    pub const COVERED: u64 = 31_884;
+    pub const WRITTEN: u64 = 26_596;
+
+    /// Coordinates in 1/16 pixel, deliberately off the pixel grid.
+    const fn v(x: i32, y: i32, z: u16, color: u32) -> Vertex {
+        Vertex { x, y, z, color }
+    }
+
+    pub const VERTICES: [Vertex; 12] = [
+        // Gouraud triangle sloping away from the viewer.
+        v(83, 77, 1_000, 0xffff_2010),
+        v(3_901, 403, 40_000, 0xff10_ff30),
+        v(1_237, 2_461, 20_000, 0xff20_40ff),
+        // Crosses the first in depth, so where they meet comes from
+        // interpolated depth, not from draw order.
+        v(331, 2_203, 2_000, 0xfff0_e040),
+        v(3_777, 2_350, 30_000, 0xff80_30c0),
+        v(2_500, 150, 45_000, 0xfff0_f0f0),
+        // Thin sliver, a few pixels high.
+        v(200, 1_300, 500, 0xff00_ffff),
+        v(4_000, 1_340, 500, 0xff00_ffff),
+        v(4_010, 1_395, 500, 0xffff_00ff),
+        // Counter-clockwise on screen: removed by the second pass's cull.
+        v(1_600, 300, 100, 0xffff_ffff),
+        v(1_500, 1_800, 100, 0xffff_ffff),
+        v(3_000, 1_000, 100, 0xffff_ffff),
+    ];
+
+    const PASSES: [(State, &[[u16; 3]]); 2] = [
+        (
+            State {
+                scissor: Rect {
+                    x: 0,
+                    y: 0,
+                    width: WIDTH,
+                    height: HEIGHT,
+                },
+                cull: Cull::None,
+                depth: DepthTest::Less { write: true },
+            },
+            &[[0, 1, 2], [3, 4, 5]],
+        ),
+        (
+            State {
+                scissor: Rect {
+                    x: 8,
+                    y: 8,
+                    width: WIDTH - 16,
+                    height: HEIGHT - 16,
+                },
+                cull: Cull::CounterClockwise,
+                depth: DepthTest::LessEqual { write: false },
+            },
+            &[[6, 7, 8], [9, 10, 11]],
+        ),
+    ];
+
+    /// Clear `color` and `depth` (each at least `PIXELS` long, pitch
+    /// `WIDTH`) and draw the scene.
+    pub fn render(color: &mut [u32], depth: &mut [u16]) -> Result<Stats, Error> {
+        if color.len() < PIXELS {
+            return Err(Error::ShortColor);
+        }
+        if depth.len() < PIXELS {
+            return Err(Error::ShortDepth);
+        }
+        color[..PIXELS].fill(CLEAR_COLOR);
+        depth[..PIXELS].fill(u16::MAX);
+        let mut surface = Surface {
+            width: WIDTH,
+            height: HEIGHT,
+            pitch: WIDTH,
+            color,
+            depth: Some(depth),
+        };
+        let mut total = Stats::default();
+        for (state, triangles) in PASSES {
+            let stats = super::draw(&mut surface, &state, &VERTICES, triangles)?;
+            total.covered += stats.covered;
+            total.written += stats.written;
+        }
+        Ok(total)
+    }
+
+    /// FNV-1a 64 over little-endian words, fed one at a time.
+    #[derive(Clone, Copy)]
+    pub struct Fnv(pub u64);
+
+    impl Fnv {
+        pub const fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+        pub fn bytes(&mut self, bytes: &[u8]) {
+            for &byte in bytes {
+                self.0 = (self.0 ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+
+    pub fn color_fnv(color: &[u32]) -> u64 {
+        let mut hash = Fnv::new();
+        color
+            .iter()
+            .for_each(|pixel| hash.bytes(&pixel.to_le_bytes()));
+        hash.0
+    }
+
+    pub fn depth_fnv(depth: &[u16]) -> u64 {
+        let mut hash = Fnv::new();
+        depth.iter().for_each(|z| hash.bytes(&z.to_le_bytes()));
+        hash.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,5 +952,112 @@ mod tests {
             }
         }
         assert!(hits.iter().flatten().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn fnv_matches_published_vectors() {
+        let mut hash = scene::Fnv::new();
+        assert_eq!(hash.0, 0xcbf2_9ce4_8422_2325);
+        hash.bytes(b"a");
+        assert_eq!(hash.0, 0xaf63_dc4c_8601_ec8c);
+        let mut hash = scene::Fnv::new();
+        hash.bytes(b"foobar");
+        assert_eq!(hash.0, 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn the_reference_scene_has_its_published_checksums() {
+        let mut color = [0u32; scene::PIXELS];
+        let mut depth = [0u16; scene::PIXELS];
+        let stats = scene::render(&mut color, &mut depth).unwrap();
+        let (c, d) = (scene::color_fnv(&color), scene::depth_fnv(&depth));
+        println!(
+            "covered={} written={} color={c:#018x} depth={d:#018x}",
+            stats.covered, stats.written
+        );
+        assert_eq!(
+            (stats.covered, stats.written),
+            (scene::COVERED, scene::WRITTEN)
+        );
+        assert_eq!((c, d), (scene::COLOR_FNV, scene::DEPTH_FNV));
+        // Rendering again, over dirty buffers, gives the same image.
+        color.fill(0x1234_5678);
+        depth.fill(7);
+        assert_eq!(scene::render(&mut color, &mut depth), Ok(stats));
+        assert_eq!((scene::color_fnv(&color), scene::depth_fnv(&depth)), (c, d));
+        // The clear colour shows around the triangles, and the culled
+        // triangle's pure white appears nowhere.
+        assert!(color.contains(&scene::CLEAR_COLOR));
+        assert!(!color.contains(&0xffff_ffff));
+        // The two large triangles meet along a line set by depth: where
+        // both cover a pixel, each wins somewhere.
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: scene::WIDTH,
+            height: scene::HEIGHT,
+        };
+        let tri = |i: usize| [0, 1, 2].map(|k| scene::VERTICES[3 * i + k]);
+        let mut first = [None; scene::PIXELS];
+        fragments(
+            scene::WIDTH,
+            scene::HEIGHT,
+            full,
+            Cull::None,
+            &tri(0),
+            |f| first[(f.y * scene::WIDTH + f.x) as usize] = Some(f.z),
+        )
+        .unwrap();
+        let (mut first_wins, mut second_wins) = (0, 0);
+        fragments(
+            scene::WIDTH,
+            scene::HEIGHT,
+            full,
+            Cull::None,
+            &tri(1),
+            |f| {
+                let at = (f.y * scene::WIDTH + f.x) as usize;
+                if let Some(z) = first[at] {
+                    if depth[at] == z && z <= f.z {
+                        first_wins += 1;
+                    } else if depth[at] == f.z {
+                        second_wins += 1;
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            first_wins > 100 && second_wins > 100,
+            "{first_wins} {second_wins}"
+        );
+        // Without the cull, the fourth triangle would have drawn.
+        let mut culled = 0;
+        fragments(
+            scene::WIDTH,
+            scene::HEIGHT,
+            full,
+            Cull::None,
+            &tri(3),
+            |_| culled += 1,
+        )
+        .unwrap();
+        assert!(culled > 1000);
+    }
+
+    #[test]
+    fn the_reference_scene_refuses_short_buffers() {
+        let mut color = [0u32; scene::PIXELS - 1];
+        let mut depth = [0u16; scene::PIXELS];
+        assert_eq!(
+            scene::render(&mut color, &mut depth),
+            Err(Error::ShortColor)
+        );
+        let mut color = [0u32; scene::PIXELS];
+        let mut depth = [0u16; scene::PIXELS - 1];
+        assert_eq!(
+            scene::render(&mut color, &mut depth),
+            Err(Error::ShortDepth)
+        );
     }
 }
