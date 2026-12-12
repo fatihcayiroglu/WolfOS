@@ -9,7 +9,7 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
         pagesize=4096, max_slots=8, noop=20, cmd_wraps=3, ev_wraps=1, slot=1, enable_cc=1,
         disable_cc=1, not_enabled_cc=11, ports=((5, 0, 5), (7, 0, 7)), protocol="2",
         speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False,
-        devices=None):
+        devices=None, wait="WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=3"):
     caps = caps or ("version=0x0100 caplength=0x40 slots=64 interrupters=16 ports=8 erst_max=1 "
                     "scratchpad=0 ac64=1 context_bytes=32 runtime=0x1000 doorbell=0x2000")
     lines = [
@@ -39,6 +39,8 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
     )
     if swap:
         lines[2], lines[3] = lines[3], lines[2]
+    if wait:
+        lines.insert(2, wait)
     if extra:
         lines.append(extra)
     if boot:
@@ -46,7 +48,28 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
     return "\n".join(lines) + "\n"
 
 
-def device(port=5, slot=1, address=1, subclass="0x01", protocol="0x01", **fields):
+def configured(port=5, slot=1, entries=3, dci=3, interval=None, config=1, requests=None,
+               slot_state="configured", ep_state="running"):
+    interval = interval if interval is not None else (6 if port == 5 else 3)
+    requests = requests if requests is not None else (3 if port == 5 else 2)
+    return (f"WOLFOS_XHCI_CONFIGURED port={port} slot={slot} slot_state={slot_state} "
+            f"context_entries={entries} dci={dci} ep_state={ep_state} "
+            f"interval_field={interval} set_configuration={config} requests={requests}")
+
+
+def keyboard(port=5, modifiers="0x00", keys="04", letters="a", press_length=8,
+             release_empty=1, release_length=8):
+    return (f"WOLFOS_XHCI_KEYBOARD port={port} protocol=boot idle=0 "
+            f"press_modifiers={modifiers} press_keys={keys} press_letters={letters} "
+            f"press_length={press_length} release_empty={release_empty} "
+            f"release_length={release_length}")
+
+
+def idle(port=7, idle_ms=4, length=6, report="000000000000"):
+    return f"WOLFOS_XHCI_HID_IDLE port={port} idle_ms={idle_ms} length={length} report={report}"
+
+
+def device(port=5, slot=1, address=1, subclass="0x01", protocol="0x01", hid=None, **fields):
     # QEMU 8.2.2's high-speed descriptors: the keyboard polls every 2^(7-1)
     # microframes, the tablet every 2^(4-1).
     values = {
@@ -67,7 +90,19 @@ def device(port=5, slot=1, address=1, subclass="0x01", protocol="0x01", **fields
         f"if_subclass={subclass} if_protocol={protocol} hid={v['hid']} "
         f"endpoint={v['endpoint']} type={v['type']} ep_max_packet={v['ep_max_packet']} "
         f"interval={v['interval']} transfers={v['transfers']} disabled=1"
-    )
+    ) + hid_lines(port, slot, hid)
+
+
+def hid_lines(port, slot, hid):
+    """The CONFIGURED and report lines that follow a DEVICE line; `hid`
+    replaces them (a string), drops them (False) or picks the port's own
+    (None)."""
+    if hid is False:
+        return ""
+    if hid is None:
+        hid = (configured(port, slot) + "\n"
+               + (keyboard(port) if port == 5 else idle(port)))
+    return "\n" + hid
 
 
 TABLET = device(7, 2, 2, "0x00", "0x00")
@@ -170,6 +205,68 @@ class DeviceEvidenceTests(unittest.TestCase):
         early = output.replace(moved[0] + "\n", "", 1).replace(
             "WOLFOS_XHCI_COMMANDS", moved[0] + "\nWOLFOS_XHCI_COMMANDS", 1)
         self.assertIsNotNone(check_evidence(early))
+
+
+class HidEvidenceTests(unittest.TestCase):
+    def rejected(self, output):
+        self.assertIsNotNone(check_evidence(output))
+
+    def with_devices(self, keyboard_hid=None, tablet_hid=None, **kwargs):
+        return log(devices=(device(hid=keyboard_hid),
+                            device(7, 2, 2, "0x00", "0x00", hid=tablet_hid)), **kwargs)
+
+    def test_good_hid_lines(self):
+        self.assertIsNone(check_evidence(self.with_devices()))
+
+    def test_the_key_wait_must_be_live_and_single(self):
+        self.rejected(log(wait=""))
+        self.rejected(log(wait="WOLFOS_XHCI_HID_WAIT port=7 slot=2 dci=3"))
+        self.rejected(log(wait="WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=2"))
+        output = log()
+        wait = "WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=3\n"
+        late = output.replace(wait, "", 1).replace("WOLFOS_XHCI_OK", wait + "WOLFOS_XHCI_OK")
+        self.rejected(late)
+        self.rejected(output.replace(wait, wait + wait, 1))
+
+    def test_configuration_must_reach_configured_and_running(self):
+        for bad in (configured(slot_state="addressed"), configured(ep_state="stopped"),
+                    configured(entries=1), configured(dci=2), configured(interval=7),
+                    configured(config=0), configured(requests=2), configured(slot=2)):
+            self.rejected(self.with_devices(keyboard_hid=bad + "\n" + keyboard()))
+        self.rejected(self.with_devices(keyboard_hid=keyboard()))
+        self.rejected(self.with_devices(tablet_hid=configured(7, 2, interval=6) + "\n" + idle()))
+        self.rejected(self.with_devices(tablet_hid=configured(7, 2, requests=3) + "\n" + idle()))
+
+    def test_keyboard_report_must_hold_the_pressed_key_then_its_release(self):
+        for bad in (keyboard(keys="05", letters="b"), keyboard(keys="04,05", letters="ab"),
+                    keyboard(modifiers="0x02"), keyboard(press_length=6),
+                    keyboard(release_empty=0), keyboard(release_length=0),
+                    keyboard(port=7)):
+            self.rejected(self.with_devices(keyboard_hid=configured() + "\n" + bad))
+        self.rejected(self.with_devices(keyboard_hid=configured()))
+        self.rejected(self.with_devices(
+            keyboard_hid=configured() + "\n" + keyboard() + "\n" + keyboard()))
+
+    def test_tablet_idle_report(self):
+        for bad in (idle(report="010000000000"), idle(length=8, report="0000000000000000"),
+                    idle(idle_ms=0), idle(port=5)):
+            self.rejected(self.with_devices(tablet_hid=configured(7, 2) + "\n" + bad))
+        self.rejected(self.with_devices(tablet_hid=configured(7, 2)))
+
+    def test_report_lines_must_follow_their_own_device(self):
+        swapped = self.with_devices(keyboard_hid=configured() + "\n" + idle(),
+                                    tablet_hid=configured(7, 2) + "\n" + keyboard())
+        self.rejected(swapped)
+        early = self.with_devices(keyboard_hid=False)
+        early = early.replace("WOLFOS_XHCI_COMMANDS",
+                              configured() + "\n" + keyboard() + "\nWOLFOS_XHCI_COMMANDS", 1)
+        self.rejected(early)
+
+    def test_qemu_gets_a_monitor_only_when_asked(self):
+        plain = " ".join(qemu_command(Path("/tmp/x.iso"), Path("/tmp/s.log")))
+        self.assertNotIn("-monitor", plain)
+        with_monitor = qemu_command(Path("/tmp/x.iso"), Path("/tmp/s.log"), Path("/tmp/m.sock"))
+        self.assertIn("unix:/tmp/m.sock,server,nowait", with_monitor)
 
 
 if __name__ == "__main__":

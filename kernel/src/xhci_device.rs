@@ -13,7 +13,9 @@
 pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;
 pub const TRB_STATUS_STAGE: u32 = 4;
+pub const TRB_NORMAL: u32 = 1;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
+pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
 const TRB_CYCLE: u32 = 1 << 0;
@@ -42,6 +44,12 @@ const SPEED_LOW: u32 = 2;
 const SPEED_HIGH: u32 = 3;
 const SPEED_SUPER: u32 = 4;
 const EP_TYPE_CONTROL: u32 = 4;
+const EP_TYPE_INTERRUPT_OUT: u32 = 3;
+const EP_TYPE_INTERRUPT_IN: u32 = 7;
+/// Highest Device Context Index (endpoint 15 IN).
+pub const MAX_DCI: u8 = 31;
+/// Input context dwords for a Configure Endpoint that may add any DCI.
+pub const CONFIGURE_DWORDS: usize = (MAX_DCI as usize + 2) * CONTEXT_BYTES / 4;
 const CERR_MAX: u32 = 3;
 
 pub const SLOT_STATE_DISABLED_OR_ENABLED: u32 = 0;
@@ -56,6 +64,15 @@ pub const DESCRIPTOR_INTERFACE: u8 = 4;
 pub const DESCRIPTOR_ENDPOINT: u8 = 5;
 pub const DESCRIPTOR_HID: u8 = 0x21;
 pub const REQUEST_GET_DESCRIPTOR: u8 = 6;
+pub const REQUEST_SET_CONFIGURATION: u8 = 9;
+/// HID class requests (HID 1.11, 7.2).
+pub const HID_SET_IDLE: u8 = 0x0a;
+pub const HID_SET_PROTOCOL: u8 = 0x0b;
+pub const HID_CLASS: u8 = 3;
+pub const HID_SUBCLASS_BOOT: u8 = 1;
+pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
+/// A boot-protocol keyboard report (HID 1.11, appendix B.1).
+pub const BOOT_KEYBOARD_REPORT_BYTES: usize = 8;
 pub const DEVICE_DESCRIPTOR_BYTES: u16 = 18;
 pub const CONFIG_HEADER_BYTES: u16 = 9;
 
@@ -74,6 +91,10 @@ pub enum DeviceError {
     InterfaceCountMismatch,
     NoInterface,
     NoEndpoint,
+    NotInterruptEndpoint,
+    EndpointZero,
+    IntervalOutOfRange,
+    ReportTooShort,
 }
 
 impl DeviceError {
@@ -92,6 +113,10 @@ impl DeviceError {
             Self::InterfaceCountMismatch => "interface_count_mismatch",
             Self::NoInterface => "no_interface",
             Self::NoEndpoint => "no_endpoint",
+            Self::NotInterruptEndpoint => "not_interrupt_endpoint",
+            Self::EndpointZero => "endpoint_zero",
+            Self::IntervalOutOfRange => "interval_out_of_range",
+            Self::ReportTooShort => "report_too_short",
         }
     }
 }
@@ -398,6 +423,7 @@ pub struct ConfigSummary {
     pub value: u8,
     pub attributes: u8,
     pub max_power_ma: u16,
+    pub interface_number: u8,
     pub interface_class: u8,
     pub interface_subclass: u8,
     pub interface_protocol: u8,
@@ -406,6 +432,8 @@ pub struct ConfigSummary {
     pub endpoint_address: u8,
     pub endpoint_attributes: u8,
     pub endpoint_max_packet: u16,
+    /// Additional transactions per microframe (wMaxPacketSize bits 12:11).
+    pub endpoint_burst: u8,
     pub endpoint_interval: u8,
 }
 
@@ -423,6 +451,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         value: bytes[5],
         attributes: bytes[7],
         max_power_ma: u16::from(bytes[8]) * 2,
+        interface_number: 0,
         interface_class: 0,
         interface_subclass: 0,
         interface_protocol: 0,
@@ -431,6 +460,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         endpoint_address: 0,
         endpoint_attributes: 0,
         endpoint_max_packet: 0,
+        endpoint_burst: 0,
         endpoint_interval: 0,
     };
     let mut interfaces = 0u8;
@@ -451,6 +481,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                 }
                 interfaces = interfaces.saturating_add(1);
                 if interfaces == 1 {
+                    summary.interface_number = descriptor[2];
                     summary.interface_class = descriptor[5];
                     summary.interface_subclass = descriptor[6];
                     summary.interface_protocol = descriptor[7];
@@ -469,6 +500,7 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
                         summary.endpoint_address = descriptor[2];
                         summary.endpoint_attributes = descriptor[3];
                         summary.endpoint_max_packet = le16(descriptor, 4) & 0x7ff;
+                        summary.endpoint_burst = ((le16(descriptor, 4) >> 11) & 0x3) as u8;
                         summary.endpoint_interval = descriptor[6];
                     }
                 }
@@ -488,6 +520,202 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)
+}
+
+/// SET_CONFIGURATION to `value`, standard, to the device; no data stage.
+pub fn set_configuration(value: u8) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x00,
+        request: REQUEST_SET_CONFIGURATION,
+        value: u16::from(value),
+        index: 0,
+        length: 0,
+    }
+}
+
+/// HID SET_IDLE for every report of `interface`: `duration` in 4 ms units,
+/// 0 meaning report only on change.
+pub fn hid_set_idle(interface: u8, duration: u8) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x21,
+        request: HID_SET_IDLE,
+        value: u16::from(duration) << 8,
+        index: u16::from(interface),
+        length: 0,
+    }
+}
+
+/// HID SET_PROTOCOL: boot (0) or report (1) protocol on `interface`.
+pub fn hid_set_protocol(interface: u8, boot: bool) -> SetupPacket {
+    SetupPacket {
+        request_type: 0x21,
+        request: HID_SET_PROTOCOL,
+        value: u16::from(!boot),
+        index: u16::from(interface),
+        length: 0,
+    }
+}
+
+/// Device Context Index of a non-zero endpoint address (xHCI 4.5.1).
+pub fn endpoint_dci(address: u8) -> Result<u8, DeviceError> {
+    let number = address & 0x0f;
+    if number == 0 {
+        return Err(DeviceError::EndpointZero);
+    }
+    Ok(2 * number + u8::from(address & 0x80 != 0))
+}
+
+/// The endpoint context Interval field for an interrupt endpoint: the
+/// service period as 2^Interval x 125 us (xHCI 6.2.3.6). High and
+/// SuperSpeed bInterval is already an exponent plus one (1..16); full and
+/// low speed bInterval counts frames (1..255), rounded down to a power of
+/// two of microframes, at least 8 (one frame).
+pub fn interrupt_interval(speed: u32, interval: u8) -> Result<u32, DeviceError> {
+    match speed {
+        SPEED_HIGH | SPEED_SUPER => {
+            if !(1..=16).contains(&interval) {
+                return Err(DeviceError::IntervalOutOfRange);
+            }
+            Ok(u32::from(interval) - 1)
+        }
+        SPEED_FULL | SPEED_LOW => {
+            if interval == 0 {
+                return Err(DeviceError::IntervalOutOfRange);
+            }
+            let microframes = u32::from(interval) * 8;
+            Ok((31 - microframes.leading_zeros()).clamp(3, 10))
+        }
+        _ => Err(DeviceError::UnknownSpeed),
+    }
+}
+
+/// Input context for Configure Endpoint adding one interrupt endpoint of
+/// the device on root-hub `port`: add flags A0 (slot) and the endpoint's
+/// DCI, Context Entries raised to that DCI, the endpoint context with its
+/// type, packet size, burst, interval and transfer ring `ring` with
+/// dequeue cycle state `dcs`. Endpoint 0 is left as it is (A1 clear).
+pub fn configure_interrupt_input(
+    port: u8,
+    speed: u32,
+    config: &ConfigSummary,
+    ring: u64,
+    dcs: bool,
+) -> Result<([u32; CONFIGURE_DWORDS], u8), DeviceError> {
+    if port == 0 {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    if ring % 16 != 0 {
+        return Err(DeviceError::MisalignedAddress);
+    }
+    if config.endpoint_attributes & 0x3 != 3 {
+        return Err(DeviceError::NotInterruptEndpoint);
+    }
+    let dci = endpoint_dci(config.endpoint_address)?;
+    let interval = interrupt_interval(speed, config.endpoint_interval)?;
+    let mps = u32::from(config.endpoint_max_packet);
+    let burst = u32::from(config.endpoint_burst);
+    let payload = mps * (burst + 1);
+    let kind = if config.endpoint_address & 0x80 != 0 {
+        EP_TYPE_INTERRUPT_IN
+    } else {
+        EP_TYPE_INTERRUPT_OUT
+    };
+    let mut context = [0u32; CONFIGURE_DWORDS];
+    context[1] = 1 | (1 << dci);
+    let slot = CONTEXT_BYTES / 4;
+    context[slot] = (speed << 20) | (u32::from(dci) << 27);
+    context[slot + 1] = u32::from(port) << 16;
+    let ep = (usize::from(dci) + 1) * CONTEXT_BYTES / 4;
+    context[ep] = interval << 16;
+    context[ep + 1] = (CERR_MAX << 1) | (kind << 3) | (burst << 8) | (mps << 16);
+    context[ep + 2] = ring as u32 | u32::from(dcs);
+    context[ep + 3] = (ring >> 32) as u32;
+    context[ep + 4] = payload | (payload << 16);
+    Ok((context, dci))
+}
+
+/// Configure Endpoint for `slot` with the input context at `input`.
+pub fn configure_endpoint(input: u64, slot: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    if slot == 0 {
+        return Err(DeviceError::SlotOutOfRange);
+    }
+    if input % 64 != 0 {
+        return Err(DeviceError::MisalignedAddress);
+    }
+    Ok(words(
+        input,
+        0,
+        control(TRB_CONFIGURE_ENDPOINT, cycle) | (u32::from(slot) << 24),
+    ))
+}
+
+/// Normal TRB reading up to `length` bytes into `buffer`; a short packet
+/// and completion both raise an event (ISP, IOC), so each TRB yields one.
+pub fn normal_trb(buffer: u64, length: u16, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    if length == 0 {
+        return Err(DeviceError::TransferTooLong);
+    }
+    Ok(words(
+        buffer,
+        u32::from(length),
+        control(TRB_NORMAL, cycle) | TRB_ISP | TRB_IOC,
+    ))
+}
+
+/// Bytes a completed single-TRB transfer of `requested` bytes moved, from
+/// its event's completion code and residue.
+pub fn transferred(requested: u16, code: u8, residual: u32) -> Option<u16> {
+    match code {
+        CC_SUCCESS if residual == 0 => Some(requested),
+        CC_SHORT_PACKET if residual > 0 && residual <= u32::from(requested) => {
+            Some(requested - residual as u16)
+        }
+        _ => None,
+    }
+}
+
+/// A boot-protocol keyboard report: modifier bits and up to six key usages
+/// (HID 1.11, appendix B.1; usages from the HID Usage Tables, page 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootKeyboardReport {
+    pub modifiers: u8,
+    pub keys: [u8; 6],
+}
+
+impl BootKeyboardReport {
+    /// Keys held, in report order; 0 entries are empty slots.
+    pub fn pressed(&self) -> impl Iterator<Item = u8> + '_ {
+        self.keys.iter().copied().filter(|key| *key != 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.modifiers == 0 && self.pressed().next().is_none()
+    }
+
+    /// Phantom state: every slot reports ErrorRollOver (usage 1).
+    pub fn rollover(&self) -> bool {
+        self.keys.iter().all(|key| *key == 1)
+    }
+}
+
+pub fn parse_boot_keyboard(report: &[u8]) -> Result<BootKeyboardReport, DeviceError> {
+    if report.len() < BOOT_KEYBOARD_REPORT_BYTES {
+        return Err(DeviceError::ReportTooShort);
+    }
+    let mut keys = [0u8; 6];
+    keys.copy_from_slice(&report[2..8]);
+    Ok(BootKeyboardReport {
+        modifiers: report[0],
+        keys,
+    })
+}
+
+/// A lower-case letter for usages 0x04..=0x1d (a..z), the only ones this
+/// layer names.
+pub fn usage_letter(usage: u8) -> Option<char> {
+    (0x04..=0x1d)
+        .contains(&usage)
+        .then(|| (b'a' + (usage - 0x04)) as char)
 }
 
 pub fn endpoint_type_name(attributes: u8) -> &'static str {
@@ -758,5 +986,182 @@ mod tests {
         no_if[9..].copy_from_slice(&KEYBOARD_CONFIG[27..]);
         no_if[2] = 16;
         assert_eq!(parse_configuration(&no_if), Err(DeviceError::NoInterface));
+    }
+
+    #[test]
+    fn class_and_standard_requests_without_data() {
+        let config = set_configuration(1);
+        assert_eq!(config.bytes(), 0x0000_0000_0001_0900);
+        assert!(!config.device_to_host());
+        let setup = setup_stage(&config, true);
+        assert_eq!((setup[3] >> 16) & 3, TRT_NO_DATA);
+        assert_eq!(hid_set_idle(0, 0).bytes(), 0x0000_0000_0000_0a21);
+        assert_eq!(hid_set_idle(2, 1).bytes(), 0x0000_0002_0100_0a21);
+        assert_eq!(hid_set_protocol(0, true).bytes(), 0x0000_0000_0000_0b21);
+        assert_eq!(hid_set_protocol(1, false).bytes(), 0x0000_0001_0001_0b21);
+        // A request with no data stage ends in an IN status stage.
+        assert_eq!(status_stage(None, false)[3] & TRB_DIR_IN, TRB_DIR_IN);
+    }
+
+    #[test]
+    fn endpoint_addresses_map_to_device_context_indexes() {
+        assert_eq!(endpoint_dci(0x81), Ok(3));
+        assert_eq!(endpoint_dci(0x01), Ok(2));
+        assert_eq!(endpoint_dci(0x8f), Ok(31));
+        assert_eq!(endpoint_dci(0x80), Err(DeviceError::EndpointZero));
+        assert_eq!(endpoint_dci(0x00), Err(DeviceError::EndpointZero));
+    }
+
+    #[test]
+    fn interrupt_intervals_follow_the_speed() {
+        // High speed: the exponent, minus one.
+        assert_eq!(interrupt_interval(SPEED_HIGH, 7), Ok(6));
+        assert_eq!(interrupt_interval(SPEED_HIGH, 4), Ok(3));
+        assert_eq!(interrupt_interval(SPEED_HIGH, 1), Ok(0));
+        assert_eq!(interrupt_interval(SPEED_SUPER, 16), Ok(15));
+        assert_eq!(
+            interrupt_interval(SPEED_HIGH, 0),
+            Err(DeviceError::IntervalOutOfRange)
+        );
+        assert_eq!(
+            interrupt_interval(SPEED_HIGH, 17),
+            Err(DeviceError::IntervalOutOfRange)
+        );
+        // Full and low speed: frames, rounded down to 2^n microframes.
+        assert_eq!(interrupt_interval(SPEED_FULL, 1), Ok(3));
+        assert_eq!(interrupt_interval(SPEED_FULL, 10), Ok(6));
+        assert_eq!(interrupt_interval(SPEED_LOW, 8), Ok(6));
+        assert_eq!(interrupt_interval(SPEED_FULL, 255), Ok(10));
+        assert_eq!(
+            interrupt_interval(SPEED_FULL, 0),
+            Err(DeviceError::IntervalOutOfRange)
+        );
+        assert_eq!(interrupt_interval(0, 1), Err(DeviceError::UnknownSpeed));
+    }
+
+    #[test]
+    fn configure_input_adds_only_the_interrupt_endpoint() {
+        let config = parse_configuration(&KEYBOARD_CONFIG).unwrap();
+        assert_eq!(config.interface_number, 0);
+        assert_eq!(config.endpoint_burst, 0);
+        let ring = 0x2_0000_1000;
+        let (context, dci) = configure_interrupt_input(5, SPEED_FULL, &config, ring, true).unwrap();
+        assert_eq!(dci, 3);
+        assert_eq!(context[0], 0, "nothing dropped");
+        assert_eq!(context[1], 0b1001, "A0 and A3; A1 clear");
+        assert_eq!(context[8], (SPEED_FULL << 20) | (3 << 27));
+        assert_eq!(context[9], 5 << 16);
+        let ep = 4 * 8;
+        assert_eq!(context[ep], 6 << 16, "10 ms rounds down to 8 ms");
+        assert_eq!(context[ep + 1], (3 << 1) | (7 << 3) | (8 << 16));
+        assert_eq!(context[ep + 2], 0x1001);
+        assert_eq!(context[ep + 3], 2);
+        assert_eq!(context[ep + 4], 8 | (8 << 16));
+        // Endpoint 0 and every other context stay zero.
+        assert!(context[16..32].iter().all(|word| *word == 0));
+        assert!(context[40..].iter().all(|word| *word == 0));
+
+        let mut high = KEYBOARD_CONFIG;
+        high[33] = 7; // bInterval, high speed
+        high[31] = 8;
+        high[32] = 0x08; // wMaxPacketSize 8 with one extra transaction
+        let config = parse_configuration(&high).unwrap();
+        assert_eq!(config.endpoint_burst, 1);
+        assert_eq!(config.endpoint_max_packet, 8);
+        let (context, _) = configure_interrupt_input(5, SPEED_HIGH, &config, ring, false).unwrap();
+        assert_eq!(context[ep], 6 << 16);
+        assert_eq!(context[ep + 1], (3 << 1) | (7 << 3) | (1 << 8) | (8 << 16));
+        assert_eq!(context[ep + 2], 0x1000);
+        assert_eq!(context[ep + 4], 16 | (16 << 16));
+    }
+
+    #[test]
+    fn configure_input_refuses_what_it_cannot_describe() {
+        let config = parse_configuration(&KEYBOARD_CONFIG).unwrap();
+        assert_eq!(
+            configure_interrupt_input(0, SPEED_FULL, &config, 0x1000, true),
+            Err(DeviceError::PortOutOfRange)
+        );
+        assert_eq!(
+            configure_interrupt_input(5, SPEED_FULL, &config, 0x1008, true),
+            Err(DeviceError::MisalignedAddress)
+        );
+        let bulk = ConfigSummary {
+            endpoint_attributes: 2,
+            ..config
+        };
+        assert_eq!(
+            configure_interrupt_input(5, SPEED_FULL, &bulk, 0x1000, true),
+            Err(DeviceError::NotInterruptEndpoint)
+        );
+        let zero = ConfigSummary {
+            endpoint_address: 0x80,
+            ..config
+        };
+        assert_eq!(
+            configure_interrupt_input(5, SPEED_FULL, &zero, 0x1000, true),
+            Err(DeviceError::EndpointZero)
+        );
+        let out = ConfigSummary {
+            endpoint_address: 0x02,
+            ..config
+        };
+        let (context, dci) = configure_interrupt_input(5, SPEED_FULL, &out, 0x1000, true).unwrap();
+        assert_eq!(dci, 4);
+        assert_eq!((context[5 * 8 + 1] >> 3) & 7, 3, "interrupt OUT");
+    }
+
+    #[test]
+    fn configure_endpoint_and_normal_trbs() {
+        let trb = configure_endpoint(0x3000, 2, true).unwrap();
+        assert_eq!(trb, [0x3000, 0, 0, (2 << 24) | (12 << 10) | 1]);
+        assert_eq!(
+            configure_endpoint(0x3020, 2, true),
+            Err(DeviceError::MisalignedAddress)
+        );
+        assert_eq!(
+            configure_endpoint(0x3000, 0, true),
+            Err(DeviceError::SlotOutOfRange)
+        );
+        let normal = normal_trb(0x1_0000_4000, 8, false).unwrap();
+        assert_eq!(normal, [0x4000, 1, 8, (1 << 10) | TRB_ISP | TRB_IOC]);
+        assert_eq!(
+            normal_trb(0x4000, 0, true),
+            Err(DeviceError::TransferTooLong)
+        );
+    }
+
+    #[test]
+    fn transferred_bytes_from_completion() {
+        assert_eq!(transferred(8, CC_SUCCESS, 0), Some(8));
+        assert_eq!(transferred(8, CC_SHORT_PACKET, 2), Some(6));
+        assert_eq!(transferred(8, CC_SUCCESS, 2), None);
+        assert_eq!(transferred(8, CC_SHORT_PACKET, 0), None);
+        assert_eq!(transferred(8, CC_SHORT_PACKET, 9), None);
+        assert_eq!(transferred(8, 4, 0), None, "USB transaction error");
+    }
+
+    #[test]
+    fn boot_keyboard_reports() {
+        let press = parse_boot_keyboard(&[0x02, 0, 0x04, 0x05, 0, 0, 0, 0]).unwrap();
+        assert_eq!(press.modifiers, 0x02);
+        assert_eq!(press.pressed().collect::<Vec<_>>(), vec![0x04, 0x05]);
+        assert!(!press.is_empty());
+        assert!(!press.rollover());
+        let release = parse_boot_keyboard(&[0; 8]).unwrap();
+        assert!(release.is_empty());
+        assert!(
+            parse_boot_keyboard(&[0, 0, 1, 1, 1, 1, 1, 1])
+                .unwrap()
+                .rollover()
+        );
+        assert_eq!(
+            parse_boot_keyboard(&[0; 7]),
+            Err(DeviceError::ReportTooShort)
+        );
+        assert_eq!(usage_letter(0x04), Some('a'));
+        assert_eq!(usage_letter(0x1d), Some('z'));
+        assert_eq!(usage_letter(0x1e), None);
+        assert_eq!(usage_letter(0x03), None);
     }
 }
