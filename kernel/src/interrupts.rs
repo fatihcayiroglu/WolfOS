@@ -405,6 +405,14 @@ pub fn initialize() {
         idt[crate::edu_msi_smoke::SPURIOUS_VECTOR]
             .set_handler_fn(crate::edu_msi_smoke::spurious);
     }
+    // Only the isolated VT-d interrupt-remapping proof owns these vectors.
+    #[cfg(feature = "vtd-ir-smoke")]
+    {
+        idt[crate::vtd_ir_smoke::VECTOR_A].set_handler_fn(crate::vtd_ir_smoke::vector_a);
+        idt[crate::vtd_ir_smoke::VECTOR_B].set_handler_fn(crate::vtd_ir_smoke::vector_b);
+        idt[crate::vtd_ir_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::vtd_ir_smoke::spurious);
+    }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {
         idt.double_fault.set_handler_fn(double_fault)

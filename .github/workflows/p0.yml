@@ -292,6 +292,8 @@ jobs:
         run: make nvme-msix-ap-smoke
       - name: NVMe driver behind an Intel VT-d domain with least-privilege mappings; DMA to unmapped RAM and to a revoked buffer refused with the controller's source-id
         run: make nvme-iommu-smoke
+      - name: VT-d interrupt remapping steers, retargets and refuses an EDU MSI with source-id, not-present and index faults (1 and 4 vCPUs)
+        run: make vtd-ir-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)

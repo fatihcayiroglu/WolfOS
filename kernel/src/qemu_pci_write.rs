@@ -20,7 +20,7 @@ fn function_select(address: PciAddress, offset: u8) -> u32 {
 
 /// QEMU-only MSI proof: write one aligned dword. Never used on
 /// COMMAND/STATUS, whose upper half holds write-one-to-clear bits.
-#[cfg(feature = "edu-msi-smoke")]
+#[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
 pub(crate) fn config_write_u32(address: PciAddress, offset: u8, value: u32) {
     let select = function_select(address, offset);
     // SAFETY: the BSP with interrupts disabled owns CF8/CFC while a
