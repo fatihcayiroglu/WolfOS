@@ -125,6 +125,9 @@ mod ramfs_smoke;
 mod pci;
 mod display_driver_policy;
 mod display_mode_policy;
+// WolfTerminal core; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
