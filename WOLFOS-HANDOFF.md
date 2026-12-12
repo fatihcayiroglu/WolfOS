@@ -106,3 +106,63 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   built the ELF. [Rust tracking issue](https://github.com/rust-lang/rust/issues/117938)
 - Integration preparation preserves the original branch history. Exact-head
   checks and human review remain prerequisites for integration.
+
+## FCC exact-PCI selection, multi-scanout, typed authorization (PRs #390/#391 + stacked)
+
+- Draft PR #390 (`feat/fcc-exact-pci-driver-selection`, base
+  `integration/evren-convergence` @ `357ffaf`): captures the complete PCI
+  identity tuple and adds fail-closed `select_driver` /
+  `authorize_selected_driver` + `DisplayIdentitySlots`; ADR-0114. P0 CI
+  passed on `e4ee09e`, run 48842999067.
+- Draft PR #391 (`feat/fcc-virtio-multi-scanout-contract`, stacked on
+  #390): all-sixteen-scanout `validate_all`/`validate_index_fenced_all`
+  for the VirtIO-GPU display-info contract (host-tested; live path still
+  scanout 0 pending QEMU proof). P0 passed on `915c857`, run 48851634523.
+- Branch `feat/fcc-typed-driver-authorization` (based on `e4ee09e`):
+  replaces #390's boolean authorization parameters with typed evidence
+  bound to package/device/BDF/domain/release — `DeviceBinding` over a
+  `DiscoveredDevice` discovery record, `ReleaseAuthorization` with
+  anchor-generation freshness, ledger-instance-stamped leases, full
+  registry-manifest equality, `DmaProofBundle` domain backed by a live
+  `DmaDomain` lease. `iommu_detect::detect` returns counters;
+  `from_detection_facts` yields denying evidence + first missing gate
+  from real detection state (firmware-enabled never counts). PCI header
+  type (`pci_header_type`, host-tested) gates subsystem 0x2C reads;
+  non-type-0 functions count as skipped. ADR-0115 (0114 on #390 branch).
+  Host: 92/92 driver-security tests. ECC rust+security reviews: no
+  Critical/High on final tree; the proof-bundle producer seam is
+  caller-counted until the hardware validator stage exists — do not
+  wire a loader to bundles from any other source. Human review gates all.
+  Follow-up (2026-12-12): construction sealed — `DmaProofBundle` now
+  lives in the private `dma_proof` submodule with `pub(super)` gate
+  tokens; domain/segment/ledger-instance/lease-generation are derived
+  from a live ledger claim at collect time and re-verified live at
+  authorization (stale bundles die on domain re-claim). ECC rust +
+  security re-reviews on the sealing diff: no Critical/High (one HIGH
+  claim on `from_validated_runtime` triaged as not a bypass —
+  `AuthorizationEvidence` fields are private with no constructor).
+
+## Local toolchain findings (2026-12-11, this machine)
+
+- The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
+  (`Do not know how to split the result of this operator!`) reproduces in
+  codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
+  `522d96a57` and stable 1.100.1 (supersedes the "still needs triage"
+  note above: crash report captured locally). Target-feature flags do
+  not select the backend; dalek's build script defaults x86_64-64 to
+  `simd` and honors env `CARGO_CFG_CURVE25519_DALEK_BACKEND=serial|fiat`.
+  Verified workaround: `cargo clean -p curve25519-dalek` first (build
+  script declares no rerun-if-env-changed, stale cfg survives otherwise)
+  then build with `CARGO_CFG_CURVE25519_DALEK_BACKEND=serial` — full
+  kernel binary builds/links on this nightly. CI's older Linux rustc
+  builds simd fine; no repo config changed for this local workaround.
+- `rust-analyzer` is not shipped in the nightly toolchain (rustup proxy
+  errors `Unknown binary 'rust-analyzer.exe'`). Installed via rustup:
+  `rustup toolchain install stable --profile minimal` +
+  `rustup component add --toolchain stable rust-analyzer` → RA 1.100.1
+  at `~/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rust-analyzer.exe`;
+  invoke as `rustup run stable rust-analyzer`. `rust-src` is installed
+  for nightly; repo `rust-toolchain.toml` pins nightly for cargo. RA
+  still needs a per-machine host-target override for the std test bin
+  (`.cargo/config.toml` pins `x86_64-unknown-none`); prefer user-level
+  `rust-analyzer.cargo.target` over committing a machine-specific value.
