@@ -818,6 +818,8 @@ p3-ring3-four-live-smoke:
 
 test:
 	mkdir -p $(OUT)
+	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
+	$(OUT)/boot_slots_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
 	$(OUT)/virtio_gpu_pci_caps_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests
