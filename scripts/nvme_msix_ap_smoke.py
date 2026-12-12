@@ -68,6 +68,15 @@ def one(regex: re.Pattern, output: str, name: str):
     return found[0], None
 
 
+PHASE = re.compile(r"(?m)^WOLFOS_NVME_MSIX_PHASE name=([a-z_]+)\r?$")
+
+
+def last_phase(output: str) -> str | None:
+    """The last phase the proof announced, to name where a timed-out run stopped."""
+    phases = PHASE.findall(output)
+    return phases[-1] if phases else None
+
+
 def check_evidence(output: str, cpus: int) -> str | None:
     for marker in FORBIDDEN:
         if marker in output:
@@ -149,9 +158,12 @@ def run_once(iso: Path, cpus: int) -> bool:
         try:
             result = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
         except subprocess.TimeoutExpired:
-            print(f"FAIL: NVMe MSI-X smoke timed out with {cpus} vCPUs")
-            if serial.exists():
-                print(serial.read_text(errors="replace"))
+            output = serial.read_text(errors="replace") if serial.exists() else ""
+            print(
+                f"FAIL: NVMe MSI-X smoke timed out with {cpus} vCPUs; "
+                f"last phase: {last_phase(output) or 'none'}"
+            )
+            print(output)
             return False
         except FileNotFoundError:
             print("FAIL: qemu-system-x86_64 missing")

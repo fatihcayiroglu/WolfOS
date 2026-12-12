@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 import unittest
 
-from nvme_msix_ap_smoke import check_evidence
+from nvme_msix_ap_smoke import check_evidence, last_phase
+
+PHASES = ("enable", "bring_up", "affinity", "batch", "migration", "out_of_range",
+          "shut_down", "teardown")
 
 
 def log(cpus=3, admin_cpu=1, io_cpu=2, moved_cpu=None, admin=6, admin_messages=6,
         before=13, after=41, completions=None, messages=None, empty=0, wraps=None,
         tail=2040, write=8, eoi=None, table_bir=0, table_size=65, begin_bdf="04.0",
-        extra="", boot=True):
+        extra="", boot=True, phases=PHASES):
     if moved_cpu is None:
         moved_cpu = admin_cpu if cpus == 3 else 3
     if completions is None:
@@ -23,6 +26,7 @@ def log(cpus=3, admin_cpu=1, io_cpu=2, moved_cpu=None, admin=6, admin_messages=6
         f"WOLFOS_NVME_MSIX_BEGIN bdf=00:{begin_bdf} cap=0x80 table_size={table_size} "
         f"table_bir={table_bir} pba_bir=0 admin_cpu={admin_cpu} io_cpu={io_cpu} "
         f"moved_cpu={moved_cpu}",
+        *(f"WOLFOS_NVME_MSIX_PHASE name={name}" for name in phases),
         f"WOLFOS_NVME_MSIX_OK bdf=00:04.0 cap=0x80 cpus={cpus} aps={cpus - 1} "
         f"controller_was_enabled=1 admin_cpu={admin_cpu} io_cpu={io_cpu} moved_cpu={moved_cpu} "
         f"admin_commands={admin} admin_messages={admin_messages} io_completions={completions} "
@@ -88,6 +92,18 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(table_bir=4))
         self.rejected(log(table_size=1))
         self.rejected(log(begin_bdf="05.0"))
+
+
+class PhaseTests(unittest.TestCase):
+    def test_phase_lines_neither_pass_nor_fail_a_run(self):
+        self.assertIsNone(check_evidence(log(phases=()), 3))
+        self.assertIsNone(check_evidence(log(), 3))
+
+    def test_last_phase_names_where_a_cut_short_run_stopped(self):
+        cut = log().split("WOLFOS_NVME_MSIX_PHASE name=batch")[0]
+        cut += "WOLFOS_NVME_MSIX_PHASE name=batch\n"
+        self.assertEqual(last_phase(cut), "batch")
+        self.assertIsNone(last_phase("WOLFOS_NVME_MSIX_BEGIN bdf=00:03.0\n"))
 
 
 if __name__ == "__main__":

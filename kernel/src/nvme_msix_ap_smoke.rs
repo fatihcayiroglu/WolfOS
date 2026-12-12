@@ -275,6 +275,13 @@ pub fn secondary_run(index: usize) -> bool {
     true
 }
 
+/// Name the phase about to start, so a run cut short by the host's timeout
+/// still shows where it stopped. Informational only: pass criteria are the
+/// final OK line and the absence of errors.
+fn phase(name: &str) {
+    serial::write_fmt(format_args!("WOLFOS_NVME_MSIX_PHASE name={}\n", name));
+}
+
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_NVME_MSIX_ERROR reason={}\n", reason));
     false
@@ -538,6 +545,7 @@ fn run(
     homes: Homes,
     controller_was_enabled: &mut bool,
 ) -> Result<Evidence, &'static str> {
+    phase("enable");
     // MSI-X on with the function masked while both entries are aimed, then
     // the function and both entries unmasked before the controller starts.
     if !device.set_control(device.cap.enabled_function_masked()) {
@@ -559,6 +567,7 @@ fn run(
         return Err("msix_unmask_readback");
     }
 
+    phase("bring_up");
     let Controller {
         regs,
         mut admin,
@@ -593,6 +602,7 @@ fn run(
         completed: 0,
     };
 
+    phase("affinity");
     // Affinity: everything completes on the I/O home AP.
     let per_page = u64::from(blocks);
     let tail_lba = namespace.size_blocks - per_page;
@@ -636,6 +646,7 @@ fn run(
         "write_readback_mismatch",
     )?;
 
+    phase("batch");
     // Four commands behind one doorbell write.
     for role in [DATA_A, DATA_B, DATA_C] {
         frames.page(role).fill(MARK);
@@ -704,6 +715,7 @@ fn run(
         return Err("affinity_completions_not_on_home");
     }
 
+    phase("migration");
     // Migration: a completion while masked stays pending and reaches no CPU.
     if !device.mask(IO_ENTRY, true) {
         return Err("io_mask_readback");
@@ -787,6 +799,7 @@ fn run(
         return Err("io_ring_did_not_wrap");
     }
 
+    phase("out_of_range");
     // Past the end: refused through the interrupt path, no data moved.
     frames.page(DATA_C).fill(MARK);
     let refused = io.submit(|cid| {
@@ -806,6 +819,7 @@ fn run(
         return Err("out_of_range_transferred_data");
     }
 
+    phase("shut_down");
     core_driver::delete_io_and_shut_down(&mut admin, regs)?;
     // The admin completions are polled, so the last ones (delete SQ and
     // CQ) can be seen before their messages reach the admin AP. Wait for
@@ -966,6 +980,7 @@ fn map_and_run(hhdm: u64, entries: &[&Entry], homes: Homes) -> Option<Outcome> {
         if let Err(reason) = result {
             fail(reason);
         }
+        phase("teardown");
         // Disable the controller and its bus mastering before anything it
         // could write to is given back.
         let teardown = [
