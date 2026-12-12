@@ -21,6 +21,10 @@ script to the tablet's own report, gives the values the kernel decoded.
 The boot keyboard goes to boot protocol with idle 0 and its first
 report must hold the one key this script presses through QEMU's monitor
 (`sendkey a`, after the kernel says it is waiting), its second all keys up.
+Then, after a second wait line, the script types h, e, l, x, Backspace, p,
+Enter; the kernel decodes every report into key presses, feeds them to the
+console's line editor and must read back "help", parsed as the shell's help
+command, with the 8-entry interrupt ring wrapped through its Link TRB.
 The tablet gets a 4 ms idle period and must return its 6-byte report. Each
 slot stays enabled until every device is done; then the slots are disabled.
 Finally it stops and resets the controller,
@@ -77,6 +81,14 @@ KEYBOARD_PORT = 5
 TABLET_PORT = 7
 # HMP sendkey a: usage 0x04 down, then every key up.
 KEY = "a"
+# Then a line typed key by key, with a typo fixed by Backspace; decoded
+# into the console's line editor it must read "help" and parse as the
+# shell's help command.
+TYPE_KEYS = ("h", "e", "l", "x", "backspace", "p", "ret")
+TYPE_GAP_SECONDS = 0.3
+EXPECTED_TYPED = {"text": "help", "command": "help", "presses": "7", "backspaces": "1",
+                  "rollovers": "0", "unmapped": "0", "ring_entries": "8"}
+TYPED_MAX_REPORTS = 48
 EXPECTED_KEYBOARD = {
     "modifiers": "0x00", "keys": "04", "letters": "a", "press_length": "8",
     "release_empty": "1", "release_length": "8",
@@ -163,6 +175,16 @@ KEYBOARD = re.compile(
 HID_IDLE = re.compile(
     r"(?m)^WOLFOS_XHCI_HID_IDLE port=([0-9]+) idle_ms=([0-9]+) length=([0-9]+) "
     r"report=([0-9a-f]*)\r?$"
+)
+TYPE_WAIT = re.compile(
+    r"(?m)^WOLFOS_XHCI_TYPE_WAIT port=([0-9]+) slot=([0-9]+) dci=([0-9]+)\r?$"
+)
+TYPED = re.compile(
+    r"(?m)^WOLFOS_XHCI_TYPED port=(?P<port>[0-9]+) reports=(?P<reports>[0-9]+) "
+    r"rollovers=(?P<rollovers>[0-9]+) presses=(?P<presses>[0-9]+) "
+    r"backspaces=(?P<backspaces>[0-9]+) unmapped=(?P<unmapped>[0-9]+) "
+    r"ring_entries=(?P<ring_entries>[0-9]+) ring_trbs=(?P<ring_trbs>[0-9]+) "
+    r"ring_wraps=(?P<ring_wraps>[0-9]+) text=(?P<text>[ -~]*) command=(?P<command>[a-z_]+)\r?$"
 )
 REPORT_DESCRIPTOR = re.compile(
     r"(?m)^WOLFOS_XHCI_REPORT_DESCRIPTOR port=(?P<port>[0-9]+) length=(?P<length>[0-9]+) "
@@ -339,7 +361,9 @@ def check_hid(output: str, begin, caps, devices, ok) -> str | None:
         problem = check_report_descriptor(layout, keyboard, idle)
         if problem:
             return problem
-    return None
+    keyboard_end = next(end for found, end in zip(devices, ends)
+                        if int(found["port"]) == KEYBOARD_PORT)
+    return check_typed(output, wait, keyboard, caps, keyboard_end)
 
 
 def bits(report: bytes, offset: int, width: int, signed: bool = False) -> int:
@@ -347,6 +371,40 @@ def bits(report: bytes, offset: int, width: int, signed: bool = False) -> int:
     if signed and value >> (width - 1):
         value -= 1 << width
     return value
+
+
+def check_typed(output: str, wait, keyboard, caps, end) -> str | None:
+    """The typed line: its wait line printed live after the key wait, and
+    its result after the keyboard line, before the next device."""
+    type_wait, problem = one(TYPE_WAIT, output, "WOLFOS_XHCI_TYPE_WAIT")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_TYPE_WAIT") != 1:
+        return "the typing wait line appears more than once"
+    if type_wait.groups() != (str(KEYBOARD_PORT), "1", "3"):
+        return f"typing wait line names {type_wait.groups()}"
+    if not wait.start() < type_wait.start() < caps.start():
+        return "the typing wait line was not printed live, after the key wait"
+    typed, problem = one(TYPED, output, "WOLFOS_XHCI_TYPED")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_TYPED") != 1:
+        return "more than one typed line"
+    if int(typed["port"]) != KEYBOARD_PORT or not keyboard.start() < typed.start() < end:
+        return "typed line out of place"
+    for field, value in EXPECTED_TYPED.items():
+        if typed[field] != value:
+            return f"typed {field}={typed[field]}, want {value}"
+    reports = int(typed["reports"])
+    if not int(typed["presses"]) <= reports <= TYPED_MAX_REPORTS:
+        return f"{reports} keyboard reports for {typed['presses']} presses"
+    trbs = int(typed["ring_trbs"])
+    entries = int(typed["ring_entries"])
+    if trbs != 2 + reports:
+        return f"interrupt ring carried {trbs} TRBs, want {2 + reports}"
+    if int(typed["ring_wraps"]) != (trbs - 1) // (entries - 1) or int(typed["ring_wraps"]) < 1:
+        return f"interrupt ring wrapped {typed['ring_wraps']} times for {trbs} TRBs"
+    return None
 
 
 def check_report_descriptor(line, keyboard, idle) -> str | None:
@@ -426,20 +484,26 @@ def qemu_command(iso: Path, serial: Path, monitor: Path | None = None) -> list[s
     return cmd
 
 
-def press_key_when_waiting(proc: subprocess.Popen, serial: Path, monitor: Path,
-                           deadline: float) -> str | None:
-    """Wait for the kernel's keyboard wait line, then press KEY once through
-    QEMU's human monitor; the key reaches the guest only as a USB HID
-    report from QEMU's usb-kbd."""
-    marker = b"WOLFOS_XHCI_HID_WAIT "
+def wait_for_line(proc: subprocess.Popen, serial: Path, marker: bytes,
+                  deadline: float) -> str | None:
     while time.monotonic() < deadline:
         if serial.exists() and marker in serial.read_bytes():
-            break
+            return None
         if proc.poll() is not None:
-            return "QEMU exited before the keyboard wait line"
+            return f"QEMU exited before {marker.decode().strip()}"
         time.sleep(0.05)
-    else:
-        return "keyboard wait line never appeared"
+    return f"{marker.decode().strip()} never appeared"
+
+
+def press_key_when_waiting(proc: subprocess.Popen, serial: Path, monitor: Path,
+                           deadline: float) -> str | None:
+    """Wait for the kernel's keyboard wait line, press KEY once through
+    QEMU's human monitor, then wait for the typing wait line and type
+    TYPE_KEYS one by one. Every key reaches the guest only as USB HID
+    reports from QEMU's usb-kbd."""
+    problem = wait_for_line(proc, serial, b"WOLFOS_XHCI_HID_WAIT ", deadline)
+    if problem:
+        return problem
     while time.monotonic() < deadline:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -452,6 +516,12 @@ def press_key_when_waiting(proc: subprocess.Popen, serial: Path, monitor: Path,
             sock.settimeout(3)
             sock.sendall(f"sendkey {KEY}\n".encode("ascii"))
             time.sleep(0.5)
+            problem = wait_for_line(proc, serial, b"WOLFOS_XHCI_TYPE_WAIT ", deadline)
+            if problem:
+                return problem
+            for key in TYPE_KEYS:
+                sock.sendall(f"sendkey {key}\n".encode("ascii"))
+                time.sleep(TYPE_GAP_SECONDS)
         return None
     return "QEMU monitor never accepted a connection"
 
@@ -494,7 +564,9 @@ def run(iso: Path) -> bool:
             "refused, reset both connected USB 2 ports with a Port Status Change event each, "
             "addressed the keyboard and the tablet and read their device and configuration "
             "descriptors over endpoint 0, configured both, read the pressed key and its "
-            "release from the keyboard and an idle report from the tablet, and stopped the "
+            "release from the keyboard, decoded a typed line with a corrected typo into the "
+            "console's line editor as the help command, read an idle report from the tablet "
+            "and decoded it through its own report descriptor, and stopped the "
             "controller with its pointers cleared"
         )
         return True

@@ -34,7 +34,10 @@
 //!   buttons, X, Y and wheel are decoded from its report; a boot keyboard
 //!   goes to boot protocol with
 //!   idle 0 and the BSP waits, after a `WOLFOS_XHCI_HID_WAIT` line, for a
-//!   report holding a pressed key and then one with every key up; any other
+//!   report holding a pressed key and then one with every key up, then,
+//!   after a `WOLFOS_XHCI_TYPE_WAIT` line, decodes every report into key
+//!   presses (`usb_keyboard`) and feeds them to the console's line editor
+//!   until Enter, and parses the line as a shell command; any other
 //!   HID interface gets a 4 ms idle period and its first report is read,
 //! - keeps every device's slot while the others are enumerated, and then
 //!   disables the slots.
@@ -45,9 +48,8 @@
 //!
 //! This is a proof flavor, not production binding: DMA goes to kernel frames
 //! without an IOMMU domain, so `driver_security::native_binding_available`
-//! stays false. Events are polled, and the reports are read once by this
-//! proof: no input driver keeps polling the keyboard or feeds its keys to
-//! the console yet.
+//! stays false. Events are polled, and only for as long as this proof
+//! runs: no input driver keeps polling the keyboard after it.
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
@@ -55,10 +57,13 @@ use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
+use crate::graphical_line_editor::LineEditor;
 use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+use crate::shell_command::Command;
+use crate::usb_keyboard::{BootKeyboardDecoder, Key, Outcome};
 use crate::xhci_device::{
     self as device, BootKeyboardReport, ConfigSummary, DeviceDescriptor, TransferRing,
 };
@@ -115,6 +120,13 @@ const KEY_WAIT_SPINS: u64 = 40 * WAIT_SPINS;
 const IDLE_DURATION: u8 = 1;
 /// Longest configuration this proof reads whole.
 const CONFIG_MAX: u16 = 256;
+/// The typed line's capacity, and the most keyboard reports read while
+/// waiting for its Enter.
+const TYPED_LINE_CAP: usize = 16;
+const TYPED_MAX_REPORTS: u32 = 48;
+/// Entries in each interrupt IN ring: small, so that the keyboard's
+/// reports wrap it through its Link TRB several times.
+const INTERRUPT_ENTRIES: u16 = 8;
 /// Longest HID report descriptor this proof reads whole.
 const REPORT_DESCRIPTOR_MAX: usize = 256;
 
@@ -591,12 +603,20 @@ impl Controller<'_> {
             .caps
             .reachable(self.frames.phys[buffer_role])
             .map_err(|error| error.reason())?;
-        let at = ring.reserve(1).map_err(reason)?;
+        let ring_base = self
+            .caps
+            .reachable(self.frames.phys[ring_role])
+            .map_err(|error| error.reason())?;
+        let (at, link) = ring.next_wrapping().map_err(reason)?;
         self.frames.write_words(
             ring_role,
             at,
             device::normal_trb(buffer, length, ring.cycle).map_err(reason)?,
         );
+        if let Some((link_at, link_cycle)) = link {
+            let trb = layout::link(ring_base, link_cycle).map_err(|error| error.reason())?;
+            self.frames.write_trb(ring_role, link_at, trb);
+        }
         self.regs.ring_doorbell(slot, dci);
         Ok(self.frames.trb_address(ring_role, at))
     }
@@ -678,6 +698,23 @@ enum HidLayout {
     Pointer(PointerLayout, PointerState),
 }
 
+/// A line typed on the USB keyboard, decoded report by report into the
+/// console's line editor until Enter.
+struct TypedLine {
+    reports: u32,
+    rollovers: u32,
+    presses: u32,
+    backspaces: u32,
+    unmapped: u32,
+    text: [u8; TYPED_LINE_CAP],
+    text_length: usize,
+    command: Command,
+    /// Times the interrupt ring wrapped through its Link TRB, counting the
+    /// two reports read before the line.
+    ring_wraps: u32,
+    ring_trbs: u32,
+}
+
 enum HidReports {
     /// A boot keyboard in boot protocol with idle 0: one key down, then up.
     Keyboard {
@@ -685,6 +722,7 @@ enum HidReports {
         press_length: usize,
         release: BootKeyboardReport,
         release_length: usize,
+        typed: TypedLine,
     },
     /// Any other HID interface, given an idle period: its first report.
     Idle { report: [u8; 16], length: usize },
@@ -1206,7 +1244,7 @@ fn configure_hid(
         parsed.uses_report_ids,
     );
     let pointer_bytes = pointer_layout.map(|p| parsed.input_bytes(p.report_id));
-    let mut ring = TransferRing::new(TRANSFER_ENTRIES);
+    let mut ring = TransferRing::new(INTERRUPT_ENTRIES);
     let length = config.endpoint_max_packet;
     let reports = if keyboard {
         controller.control_no_data(slot, index, ep0, device::hid_set_protocol(interface, true))?;
@@ -1233,11 +1271,17 @@ fn configure_hid(
         if !release.is_empty() {
             return Err("key_not_released");
         }
+        serial::write_fmt(format_args!(
+            "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={}\n",
+            port.port, slot, dci
+        ));
+        let typed = type_line(controller, slot, index, dci, &mut ring, length)?;
         HidReports::Keyboard {
             press,
             press_length,
             release,
             release_length,
+            typed,
         }
     } else {
         controller.control_no_data(
@@ -1288,6 +1332,84 @@ fn configure_hid(
         layout,
         reports,
     })
+}
+
+/// Read keyboard reports until one presses Enter, decoding each into key
+/// presses and feeding them to the console's line editor, as the shell's
+/// own input path would.
+fn type_line(
+    controller: &mut Controller<'_>,
+    slot: u8,
+    index: usize,
+    dci: u8,
+    ring: &mut TransferRing,
+    length: u16,
+) -> Result<TypedLine, &'static str> {
+    let mut decoder = BootKeyboardDecoder::new();
+    let mut editor = LineEditor::<TYPED_LINE_CAP>::new();
+    let mut typed = TypedLine {
+        reports: 0,
+        rollovers: 0,
+        presses: 0,
+        backspaces: 0,
+        unmapped: 0,
+        text: [0; TYPED_LINE_CAP],
+        text_length: 0,
+        command: Command::Empty,
+        ring_wraps: 0,
+        ring_trbs: 0,
+    };
+    while typed.reports < TYPED_MAX_REPORTS {
+        let trb = controller.queue_interrupt_in(slot, index, dci, ring, length)?;
+        let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        typed.reports += 1;
+        let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
+        let presses = match decoder.feed(report.modifiers, report.keys) {
+            Outcome::RollOver => {
+                typed.rollovers += 1;
+                continue;
+            }
+            Outcome::Keys(presses) => presses,
+        };
+        for key in presses.as_slice() {
+            typed.presses += 1;
+            match *key {
+                Key::Character(byte) => {
+                    editor.push(byte);
+                }
+                Key::Backspace => {
+                    typed.backspaces += 1;
+                    editor.backspace();
+                }
+                Key::Enter => {
+                    let text = editor.text();
+                    typed.text[..text.len()].copy_from_slice(text);
+                    typed.text_length = text.len();
+                    typed.command = editor.submit();
+                    typed.unmapped = decoder.unmapped;
+                    typed.ring_wraps = ring.wraps;
+                    typed.ring_trbs = 2 + typed.reports;
+                    return Ok(typed);
+                }
+            }
+        }
+    }
+    Err("typed_line_without_enter")
+}
+
+fn command_name(command: Command) -> &'static str {
+    match command {
+        Command::Empty => "empty",
+        Command::Help => "help",
+        Command::About => "about",
+        Command::Cpu => "cpu",
+        Command::Pci => "pci",
+        Command::Memory => "mem",
+        Command::Clear => "clear",
+        Command::Halt => "halt",
+        Command::Unknown => "unknown",
+        Command::TooLong => "too_long",
+    }
 }
 
 /// Halt and reset the controller and stop it mastering the bus, whatever
@@ -1359,6 +1481,7 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
             press_length,
             release,
             release_length,
+            typed,
         } => {
             let (mut keys, mut letters) = ([0u8; 48], [0u8; 6]);
             let mut keys_len = 0;
@@ -1384,6 +1507,20 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
                 press_length,
                 u8::from(release.is_empty()),
                 release_length,
+            ));
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_TYPED port={} reports={} rollovers={} presses={} backspaces={} unmapped={} ring_entries={} ring_trbs={} ring_wraps={} text={} command={}\n",
+                device.port,
+                typed.reports,
+                typed.rollovers,
+                typed.presses,
+                typed.backspaces,
+                typed.unmapped,
+                INTERRUPT_ENTRIES,
+                typed.ring_trbs,
+                typed.ring_wraps,
+                core::str::from_utf8(&typed.text[..typed.text_length]).unwrap_or("?"),
+                command_name(typed.command),
             ));
         }
         HidReports::Idle { report, length } => {
