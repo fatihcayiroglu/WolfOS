@@ -152,6 +152,7 @@ mod display_driver_policy;
 mod driver_security;
 mod display_mode_policy;
 mod display_mode_catalog;
+mod qxl_rom_contract;
 mod display_mode_transaction;
 mod hpet_clock;
 mod virtio_gpu_desktop_wire;
