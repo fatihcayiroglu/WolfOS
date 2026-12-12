@@ -128,6 +128,8 @@ mod display_mode_policy;
 // WolfTerminal core; host-tested, no caller yet.
 #[allow(dead_code)]
 mod terminal;
+#[allow(dead_code)]
+mod terminal_render;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
