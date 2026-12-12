@@ -1,0 +1,708 @@
+//! WolfDisplay reference compositor.
+//!
+//! Stacks up to `N` windows, bottom to top, over a background colour and
+//! repaints only what changed. Each window is a premultiplied 0xAARRGGBB
+//! image drawn 1:1 through the WolfGFX reference rasterizer: opaque
+//! windows replace what is under them, the others are blended with
+//! source-over. A window that is opaque and covers the whole repaint area
+//! hides everything under it, so those windows are skipped.
+//!
+//! The contract the tests hold it to: after any sequence of changes,
+//! repainting only the damaged area gives exactly the same pixels as
+//! repainting the whole screen.
+//!
+//! This is a CPU reference for the desktop, not a GPU path or a window
+//! system: there is no input, focus or client protocol here.
+#![cfg_attr(not(test), allow(dead_code))]
+
+#[cfg(test)]
+#[path = "gfx_raster.rs"]
+mod gfx_raster;
+#[cfg(not(test))]
+use crate::gfx_raster;
+
+use gfx_raster::{
+    Blend, Cull, DepthTest, MAX_PIXELS, Rect, State, Surface, Texture, UV_BITS, Vertex, Wrap,
+};
+
+/// Window positions stay within this many pixels of the screen origin, so
+/// every corner is a valid rasterizer vertex.
+pub const MAX_OFFSET: i32 = (MAX_PIXELS / 2) as i32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidScreen,
+    InvalidImage,
+    Position,
+    ZeroId,
+    DuplicateId,
+    UnknownId,
+    Full,
+    WrongTarget,
+    Draw(gfx_raster::Error),
+}
+
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    pixels: &'a [u32],
+    opaque: bool,
+}
+
+/// Screen-space area, which may hang off any edge of the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Area {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+impl Area {
+    fn of(window: &Window<'_>) -> Self {
+        Self {
+            x0: window.x as i64,
+            y0: window.y as i64,
+            x1: window.x as i64 + window.width as i64,
+            y1: window.y as i64 + window.height as i64,
+        }
+    }
+
+    fn empty(self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        if self.empty() {
+            return other;
+        }
+        if other.empty() {
+            return self;
+        }
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+
+    fn contains(self, other: Self) -> bool {
+        self.x0 <= other.x0 && self.y0 <= other.y0 && self.x1 >= other.x1 && self.y1 >= other.y1
+    }
+
+    fn rect(self) -> Rect {
+        Rect {
+            x: self.x0 as u32,
+            y: self.y0 as u32,
+            width: (self.x1 - self.x0) as u32,
+            height: (self.y1 - self.y0) as u32,
+        }
+    }
+}
+
+/// What one repaint did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repaint {
+    /// The repainted area: the one to send on to scanout.
+    pub area: Rect,
+    pub windows_drawn: u32,
+    /// Windows inside the area that an opaque window above hid entirely.
+    pub windows_skipped: u32,
+    pub pixels_written: u64,
+}
+
+pub struct Compositor<'a, const N: usize> {
+    width: u32,
+    height: u32,
+    background: u32,
+    /// Bottom to top; the first `count` entries are in use.
+    stack: [Option<Window<'a>>; N],
+    count: usize,
+    damage: Area,
+}
+
+impl<'a, const N: usize> Compositor<'a, N> {
+    /// An empty desktop. The whole screen starts damaged.
+    pub fn new(width: u32, height: u32, background: u32) -> Result<Self, Error> {
+        if width == 0 || height == 0 || width > MAX_PIXELS || height > MAX_PIXELS {
+            return Err(Error::InvalidScreen);
+        }
+        let mut compositor = Self {
+            width,
+            height,
+            background,
+            stack: [None; N],
+            count: 0,
+            damage: Area {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+        };
+        compositor.damage = compositor.screen();
+        Ok(compositor)
+    }
+
+    fn screen(&self) -> Area {
+        Area {
+            x0: 0,
+            y0: 0,
+            x1: self.width as i64,
+            y1: self.height as i64,
+        }
+    }
+
+    fn find(&self, id: u32) -> Result<usize, Error> {
+        (0..self.count)
+            .find(|&i| self.stack[i].is_some_and(|w| w.id == id))
+            .ok_or(Error::UnknownId)
+    }
+
+    fn window(&self, index: usize) -> Window<'a> {
+        self.stack[index].expect("entries below count are in use")
+    }
+
+    fn damage(&mut self, area: Area) {
+        self.damage = self.damage.union(area.intersect(self.screen()));
+    }
+
+    /// Window ids from bottom to top.
+    pub fn order(&self) -> impl Iterator<Item = u32> + '_ {
+        (0..self.count).map(|i| self.window(i).id)
+    }
+
+    /// Put a new window on top. `pixels` holds `width * height` packed
+    /// premultiplied pixels; `opaque` says every alpha is 255.
+    pub fn add(
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        pixels: &'a [u32],
+        opaque: bool,
+    ) -> Result<(), Error> {
+        if id == 0 {
+            return Err(Error::ZeroId);
+        }
+        if self.find(id).is_ok() {
+            return Err(Error::DuplicateId);
+        }
+        if self.count == N {
+            return Err(Error::Full);
+        }
+        let image_ok = width > 0
+            && height > 0
+            && width <= MAX_PIXELS / 2
+            && height <= MAX_PIXELS / 2
+            && pixels.len() >= width as usize * height as usize
+            && (!opaque
+                || pixels[..width as usize * height as usize]
+                    .iter()
+                    .all(|p| p >> 24 == 0xff));
+        if !image_ok {
+            return Err(Error::InvalidImage);
+        }
+        check_position(x, y)?;
+        let window = Window {
+            id,
+            x,
+            y,
+            width,
+            height,
+            pixels,
+            opaque,
+        };
+        self.stack[self.count] = Some(window);
+        self.count += 1;
+        self.damage(Area::of(&window));
+        Ok(())
+    }
+
+    pub fn remove(&mut self, id: u32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window(index);
+        for i in index..self.count - 1 {
+            self.stack[i] = self.stack[i + 1];
+        }
+        self.count -= 1;
+        self.stack[self.count] = None;
+        self.damage(Area::of(&window));
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, id: u32, x: i32, y: i32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        check_position(x, y)?;
+        let mut window = self.window(index);
+        let old = Area::of(&window);
+        window.x = x;
+        window.y = y;
+        self.stack[index] = Some(window);
+        // Each part is clipped before they are joined, so a window coming
+        // from far off screen doesn't stretch the damage across it.
+        self.damage(old);
+        self.damage(Area::of(&window));
+        Ok(())
+    }
+
+    /// Bring a window to the top.
+    pub fn raise(&mut self, id: u32) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window(index);
+        for i in index..self.count - 1 {
+            self.stack[i] = self.stack[i + 1];
+        }
+        self.stack[self.count - 1] = Some(window);
+        self.damage(Area::of(&window));
+        Ok(())
+    }
+
+    /// The window's pixels in `part` (window coordinates) have changed.
+    pub fn changed(&mut self, id: u32, part: Rect) -> Result<(), Error> {
+        let window = self.window(self.find(id)?);
+        let area = Area {
+            x0: window.x as i64 + part.x as i64,
+            y0: window.y as i64 + part.y as i64,
+            x1: window.x as i64 + part.x as i64 + part.width as i64,
+            y1: window.y as i64 + part.y as i64 + part.height as i64,
+        };
+        self.damage(area.intersect(Area::of(&window)));
+        Ok(())
+    }
+
+    /// Mark the whole screen for repainting.
+    pub fn damage_all(&mut self) {
+        self.damage = self.screen();
+    }
+
+    /// Repaint the damaged area of `target` and clear the damage. `None`
+    /// when nothing had changed.
+    pub fn compose(&mut self, target: &mut Surface<'_>) -> Result<Option<Repaint>, Error> {
+        if target.width != self.width || target.height != self.height {
+            return Err(Error::WrongTarget);
+        }
+        let area = self.damage.intersect(self.screen());
+        if area.empty() {
+            return Ok(None);
+        }
+        let needed = target.pitch as usize * (self.height as usize - 1) + self.width as usize;
+        if target.pitch < self.width || target.color.len() < needed {
+            return Err(Error::WrongTarget);
+        }
+
+        // The lowest window still visible: everything under an opaque
+        // window that covers the whole area is hidden.
+        let cover = (0..self.count).rev().find(|&i| {
+            let window = self.window(i);
+            window.opaque && Area::of(&window).contains(area)
+        });
+        let lowest = cover.unwrap_or(0);
+        let mut repaint = Repaint {
+            area: area.rect(),
+            windows_drawn: 0,
+            windows_skipped: 0,
+            pixels_written: 0,
+        };
+        if cover.is_none() {
+            let pitch = target.pitch as usize;
+            for y in area.y0 as usize..area.y1 as usize {
+                target.color[y * pitch + area.x0 as usize..y * pitch + area.x1 as usize]
+                    .fill(self.background);
+            }
+            repaint.pixels_written += ((area.x1 - area.x0) * (area.y1 - area.y0)) as u64;
+        }
+        for index in 0..self.count {
+            let window = self.window(index);
+            let visible = Area::of(&window).intersect(area);
+            if visible.empty() {
+                continue;
+            }
+            if index < lowest {
+                repaint.windows_skipped += 1;
+                continue;
+            }
+            let stats = draw_window(target, &window, visible.rect()).map_err(Error::Draw)?;
+            repaint.windows_drawn += 1;
+            repaint.pixels_written += stats.written;
+        }
+        self.damage = Area {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        };
+        Ok(Some(repaint))
+    }
+}
+
+fn check_position(x: i32, y: i32) -> Result<(), Error> {
+    if (-MAX_OFFSET..=MAX_OFFSET).contains(&x) && (-MAX_OFFSET..=MAX_OFFSET).contains(&y) {
+        Ok(())
+    } else {
+        Err(Error::Position)
+    }
+}
+
+/// Draw one window 1:1, as two textured triangles clipped to `scissor`.
+fn draw_window(
+    target: &mut Surface<'_>,
+    window: &Window<'_>,
+    scissor: Rect,
+) -> Result<gfx_raster::Stats, gfx_raster::Error> {
+    let (x0, y0) = (window.x, window.y);
+    let (x1, y1) = (x0 + window.width as i32, y0 + window.height as i32);
+    let white = 0xffff_ffff;
+    let vertices = [
+        Vertex::at(x0, y0, 0, white),
+        Vertex::at(x1, y0, 0, white),
+        Vertex::at(x1, y1, 0, white),
+        Vertex::at(x0, y1, 0, white),
+    ];
+    let (u, v) = (
+        (window.width as i32) << UV_BITS,
+        (window.height as i32) << UV_BITS,
+    );
+    let uv = [[0, 0], [u, 0], [u, v], [0, v]];
+    let texture = Texture {
+        width: window.width,
+        height: window.height,
+        texels: window.pixels,
+        wrap: Wrap::Clamp,
+    };
+    let state = State {
+        scissor,
+        cull: Cull::None,
+        depth: DepthTest::Off,
+        blend: if window.opaque {
+            Blend::Replace
+        } else {
+            Blend::SourceOver
+        },
+    };
+    let mut surface = Surface {
+        width: target.width,
+        height: target.height,
+        pitch: target.pitch,
+        color: &mut *target.color,
+        depth: None,
+    };
+    gfx_raster::draw_textured(
+        &mut surface,
+        &state,
+        &vertices,
+        &uv,
+        &texture,
+        &[[0, 1, 2], [0, 2, 3]],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfx_raster::over;
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+    const BG: u32 = 0xff20_3040;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn range(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next() % (hi - lo + 1) as u64) as i32
+        }
+    }
+
+    /// Premultiplied pixels: alpha 255 when `opaque`, otherwise anything.
+    fn image(seed: u64, len: usize, opaque: bool) -> Vec<u32> {
+        let mut rng = Rng(seed | 1);
+        (0..len)
+            .map(|_| {
+                let raw = rng.next() as u32;
+                let alpha = if opaque { 255 } else { raw >> 24 };
+                let premul =
+                    |shift: u32| gfx_raster::div255(((raw >> shift) & 0xff) * alpha) << shift;
+                (alpha << 24) | premul(16) | premul(8) | premul(0)
+            })
+            .collect()
+    }
+
+    fn compose_into(c: &mut Compositor<'_, 6>, buffer: &mut [u32]) -> Option<Repaint> {
+        let mut target = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: buffer,
+            depth: None,
+        };
+        c.compose(&mut target).unwrap()
+    }
+
+    #[test]
+    fn one_opaque_window_is_copied_over_the_background() {
+        let pixels = image(7, 10 * 6, true);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        c.add(1, 5, 9, 10, 6, &pixels, true).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        let repaint = compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            repaint.area,
+            Rect {
+                x: 0,
+                y: 0,
+                width: W,
+                height: H
+            }
+        );
+        for y in 0..H as usize {
+            for x in 0..W as usize {
+                let inside = (5..15).contains(&x) && (9..15).contains(&y);
+                let want = if inside {
+                    pixels[(y - 9) * 10 + x - 5]
+                } else {
+                    BG
+                };
+                assert_eq!(screen[y * W as usize + x], want, "{x},{y}");
+            }
+        }
+        // Nothing changed since: nothing to do.
+        assert_eq!(compose_into(&mut c, &mut screen), None);
+    }
+
+    #[test]
+    fn translucent_windows_blend_in_stacking_order() {
+        let low = image(11, 20 * 20, false);
+        let high = image(12, 20 * 20, false);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        c.add(1, 0, 0, 20, 20, &low, false).unwrap();
+        c.add(2, 10, 10, 20, 20, &high, false).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        compose_into(&mut c, &mut screen).unwrap();
+        let at = |screen: &[u32], x: usize, y: usize| screen[y * W as usize + x];
+        assert_eq!(at(&screen, 3, 4), over(low[4 * 20 + 3], BG));
+        assert_eq!(
+            at(&screen, 15, 12),
+            over(high[2 * 20 + 5], over(low[12 * 20 + 15], BG))
+        );
+        assert_eq!(at(&screen, 25, 25), over(high[15 * 20 + 15], BG));
+        assert_eq!(at(&screen, 40, 40), BG);
+        c.raise(1).unwrap();
+        compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            at(&screen, 15, 12),
+            over(low[12 * 20 + 15], over(high[2 * 20 + 5], BG))
+        );
+        assert_eq!(c.order().collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn repainting_only_damage_matches_repainting_everything() {
+        let images: Vec<(Vec<u32>, u32, u32, bool)> = (0..8)
+            .map(|i| {
+                let (w, h) = (6 + 3 * i as u32, 30 - 2 * i as u32);
+                let opaque = i % 3 == 0;
+                (image(100 + i, (w * h) as usize, opaque), w, h, opaque)
+            })
+            .collect();
+        let mut rng = Rng(0xc0ff_ee00_1234);
+        let mut skipped = 0;
+        for _ in 0..150 {
+            let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+            let mut incremental = vec![0u32; (W * H) as usize];
+            compose_into(&mut c, &mut incremental);
+            for _ in 0..25 {
+                let id = rng.range(1, 8) as u32;
+                let (pixels, w, h, opaque) = &images[id as usize - 1];
+                let (x, y) = (rng.range(-20, W as i32 + 5), rng.range(-20, H as i32 + 5));
+                // Refused operations are part of the sequence too.
+                let _ = match rng.range(0, 4) {
+                    0 => c.add(id, x, y, *w, *h, pixels, *opaque),
+                    1 => c.move_to(id, x, y),
+                    2 => c.raise(id),
+                    3 => c.remove(id),
+                    _ => c.changed(
+                        id,
+                        Rect {
+                            x: 1,
+                            y: 2,
+                            width: 3,
+                            height: 4,
+                        },
+                    ),
+                };
+                if let Some(repaint) = compose_into(&mut c, &mut incremental) {
+                    skipped += repaint.windows_skipped;
+                }
+                let mut fresh = Compositor::<6>::new(W, H, BG).unwrap();
+                let mut whole = vec![0u32; (W * H) as usize];
+                for index in 0..c.count {
+                    let window = c.window(index);
+                    fresh
+                        .add(
+                            window.id,
+                            window.x,
+                            window.y,
+                            window.width,
+                            window.height,
+                            window.pixels,
+                            window.opaque,
+                        )
+                        .unwrap();
+                }
+                compose_into(&mut fresh, &mut whole);
+                assert_eq!(incremental, whole);
+            }
+        }
+        // The hidden-window shortcut was taken, and changed nothing.
+        assert!(skipped > 50, "{skipped}");
+    }
+
+    #[test]
+    fn a_covering_opaque_window_hides_what_is_under_it() {
+        let under = image(21, 10 * 10, false);
+        let cover = image(22, 30 * 30, true);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        c.add(1, 10, 10, 10, 10, &under, false).unwrap();
+        c.add(2, 5, 5, 30, 30, &cover, true).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        compose_into(&mut c, &mut screen);
+        c.changed(
+            2,
+            Rect {
+                x: 6,
+                y: 6,
+                width: 12,
+                height: 12,
+            },
+        )
+        .unwrap();
+        let repaint = compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            repaint.area,
+            Rect {
+                x: 11,
+                y: 11,
+                width: 12,
+                height: 12
+            }
+        );
+        assert_eq!((repaint.windows_drawn, repaint.windows_skipped), (1, 1));
+        assert_eq!(repaint.pixels_written, 144);
+    }
+
+    #[test]
+    fn refused_changes_leave_the_desktop_as_it_was() {
+        let pixels = image(31, 8 * 8, false);
+        let opaque = image(32, 8 * 8, true);
+        let mut c = Compositor::<2>::new(W, H, BG).unwrap();
+        c.add(1, 0, 0, 8, 8, &pixels, false).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        let mut target = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: &mut screen,
+            depth: None,
+        };
+        c.compose(&mut target).unwrap();
+
+        assert_eq!(c.add(0, 0, 0, 8, 8, &pixels, false), Err(Error::ZeroId));
+        assert_eq!(
+            c.add(1, 0, 0, 8, 8, &pixels, false),
+            Err(Error::DuplicateId)
+        );
+        assert_eq!(
+            c.add(2, 0, 0, 8, 9, &pixels, false),
+            Err(Error::InvalidImage)
+        );
+        assert_eq!(
+            c.add(2, 0, 0, 0, 8, &pixels, false),
+            Err(Error::InvalidImage)
+        );
+        // Claimed opaque, but has translucent pixels.
+        assert_eq!(
+            c.add(2, 0, 0, 8, 8, &pixels, true),
+            Err(Error::InvalidImage)
+        );
+        assert_eq!(
+            c.add(2, MAX_OFFSET + 1, 0, 8, 8, &opaque, true),
+            Err(Error::Position)
+        );
+        assert_eq!(c.move_to(1, 0, -MAX_OFFSET - 1), Err(Error::Position));
+        assert_eq!(c.move_to(9, 0, 0), Err(Error::UnknownId));
+        assert_eq!(c.raise(9), Err(Error::UnknownId));
+        assert_eq!(c.remove(9), Err(Error::UnknownId));
+        c.add(2, 0, 0, 8, 8, &opaque, true).unwrap();
+        assert_eq!(c.add(3, 0, 0, 8, 8, &opaque, true), Err(Error::Full));
+        assert_eq!(c.order().collect::<Vec<_>>(), [1, 2]);
+
+        let mut short = vec![0u32; (W * H - 1) as usize];
+        let mut bad = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: &mut short,
+            depth: None,
+        };
+        assert_eq!(c.compose(&mut bad), Err(Error::WrongTarget));
+        let mut other = vec![0u32; (W * H) as usize];
+        let mut small = Surface {
+            width: W - 1,
+            height: H,
+            pitch: W,
+            color: &mut other,
+            depth: None,
+        };
+        assert_eq!(c.compose(&mut small), Err(Error::WrongTarget));
+        assert!(short.iter().chain(other.iter()).all(|&p| p == 0));
+        assert!(Compositor::<2>::new(0, H, BG).is_err());
+        assert!(Compositor::<2>::new(W, MAX_PIXELS + 1, BG).is_err());
+    }
+
+    #[test]
+    fn windows_off_screen_damage_only_what_is_visible() {
+        let pixels = image(41, 16 * 16, true);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        compose_into(&mut c, &mut screen);
+        c.add(1, -100, -100, 16, 16, &pixels, true).unwrap();
+        assert_eq!(compose_into(&mut c, &mut screen), None);
+        c.move_to(1, W as i32 - 4, H as i32 - 3).unwrap();
+        let repaint = compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            repaint.area,
+            Rect {
+                x: W - 4,
+                y: H - 3,
+                width: 4,
+                height: 3
+            }
+        );
+        assert_eq!(
+            screen[(H as usize - 1) * W as usize + W as usize - 1],
+            pixels[2 * 16 + 3]
+        );
+    }
+}

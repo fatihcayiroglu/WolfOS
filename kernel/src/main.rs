@@ -209,6 +209,8 @@ mod gpu_sw_queue_contract;
 mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-raster-smoke")]
 mod gfx_raster_smoke;
+// WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
+mod compositor;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
