@@ -133,6 +133,8 @@ pub struct Compositor<'a, const N: usize> {
     stack: [Option<Window<'a>>; N],
     count: usize,
     damage: Area,
+    /// The window that receives keyboard input.
+    focus: Option<u32>,
 }
 
 impl<'a, const N: usize> Compositor<'a, N> {
@@ -147,6 +149,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
             background,
             stack: [None; N],
             count: 0,
+            focus: None,
             damage: Area {
                 x0: 0,
                 y0: 0,
@@ -231,6 +234,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         };
         self.stack[self.count] = Some(window);
         self.count += 1;
+        self.focus = Some(id);
         self.damage(Area::of(&window));
         Ok(())
     }
@@ -243,6 +247,10 @@ impl<'a, const N: usize> Compositor<'a, N> {
         }
         self.count -= 1;
         self.stack[self.count] = None;
+        if self.focus == Some(id) {
+            // Focus passes to the window now on top, if any.
+            self.focus = self.count.checked_sub(1).map(|top| self.window(top).id);
+        }
         self.damage(Area::of(&window));
         Ok(())
     }
@@ -285,6 +293,49 @@ impl<'a, const N: usize> Compositor<'a, N> {
         };
         self.damage(area.intersect(Area::of(&window)));
         Ok(())
+    }
+
+    /// The window that receives keyboard input.
+    pub fn focused(&self) -> Option<u32> {
+        self.focus
+    }
+
+    /// Give a window the keyboard and bring it to the top.
+    pub fn focus(&mut self, id: u32) -> Result<(), Error> {
+        self.raise(id)?;
+        self.focus = Some(id);
+        Ok(())
+    }
+
+    /// The top window whose pixel at screen point `(x, y)` is not fully
+    /// transparent. Fully transparent pixels let the pointer through to
+    /// what is under them.
+    pub fn hit(&self, x: i32, y: i32) -> Option<u32> {
+        (0..self.count)
+            .rev()
+            .map(|i| self.window(i))
+            .find_map(|window| {
+                let (dx, dy) = (x as i64 - window.x as i64, y as i64 - window.y as i64);
+                let inside = (0..window.width as i64).contains(&dx)
+                    && (0..window.height as i64).contains(&dy);
+                let pixel = inside.then(|| window.pixels[(dy * window.width as i64 + dx) as usize]);
+                pixel.filter(|p| p >> 24 != 0).map(|_| window.id)
+            })
+    }
+
+    /// A press at screen point `(x, y)`: the window hit gets the keyboard
+    /// and comes to the top. A press on the background clears the focus.
+    pub fn press(&mut self, x: i32, y: i32) -> Option<u32> {
+        match self.hit(x, y) {
+            Some(id) => {
+                self.focus(id).expect("a window that was hit exists");
+                Some(id)
+            }
+            None => {
+                self.focus = None;
+                None
+            }
+        }
     }
 
     /// Mark the whole screen for repainting.
@@ -914,5 +965,71 @@ mod tests {
         );
         assert_ne!(images[fourth + 10 * 100 + 10] >> 24, 0xff);
         assert!(scene::paint(&mut images[..scene::IMAGE_PIXELS - 1]).is_err());
+    }
+
+    #[test]
+    fn the_pointer_hits_the_top_visible_pixel() {
+        let mut low = image(51, 20 * 20, true);
+        let mut high = image(52, 20 * 20, false);
+        // A fully transparent hole in the upper window at its (2, 3).
+        high[3 * 20 + 2] = 0;
+        low[0] = 0xff00_0000;
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        c.add(1, 0, 0, 20, 20, &low, true).unwrap();
+        c.add(2, 10, 10, 20, 20, &high, false).unwrap();
+        assert_eq!(c.hit(5, 5), Some(1));
+        assert_eq!(c.hit(15, 15), Some(2));
+        assert_eq!(c.hit(12, 13), Some(1), "through the hole");
+        assert_eq!(c.hit(25, 25), Some(2));
+        assert_eq!(c.hit(40, 40), None);
+        assert_eq!(c.hit(-1, 0), None);
+        assert_eq!(c.hit(i32::MIN, i32::MAX), None);
+        // Partly transparent still counts as a hit.
+        assert_ne!(high[5 * 20 + 5] >> 24, 0xff);
+        assert_eq!(c.hit(15, 15), Some(2));
+    }
+
+    #[test]
+    fn a_press_focuses_and_raises_and_focus_follows_removal() {
+        let a = image(61, 10 * 10, true);
+        let b = image(62, 10 * 10, true);
+        let d = image(63, 10 * 10, true);
+        let mut c = Compositor::<6>::new(W, H, BG).unwrap();
+        let mut screen = vec![0u32; (W * H) as usize];
+        c.add(1, 0, 0, 10, 10, &a, true).unwrap();
+        c.add(2, 5, 5, 10, 10, &b, true).unwrap();
+        c.add(3, 40, 30, 10, 10, &d, true).unwrap();
+        assert_eq!(c.focused(), Some(3));
+        compose_into(&mut c, &mut screen);
+
+        assert_eq!(c.press(2, 2), Some(1));
+        assert_eq!(
+            (c.focused(), c.order().collect::<Vec<_>>()),
+            (Some(1), vec![2, 3, 1])
+        );
+        // Raising repaints window 1, which now covers window 2's corner.
+        let repaint = compose_into(&mut c, &mut screen).unwrap();
+        assert_eq!(
+            repaint.area,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10
+            }
+        );
+        assert_eq!(screen[(7 * W + 7) as usize], a[7 * 10 + 7]);
+
+        assert_eq!(c.press(60, 2), None);
+        assert_eq!(c.focused(), None);
+        c.focus(2).unwrap();
+        assert_eq!(c.focus(9), Err(Error::UnknownId));
+        assert_eq!(c.focused(), Some(2));
+        c.remove(2).unwrap();
+        assert_eq!(c.focused(), Some(1));
+        c.remove(3).unwrap();
+        assert_eq!(c.focused(), Some(1));
+        c.remove(1).unwrap();
+        assert_eq!(c.focused(), None);
     }
 }
