@@ -8,7 +8,8 @@ from pathlib import Path
 def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=0 bios_handoff=0",
         pagesize=4096, max_slots=8, noop=20, cmd_wraps=3, ev_wraps=1, slot=1, enable_cc=1,
         disable_cc=1, not_enabled_cc=11, ports=((5, 0, 5), (7, 0, 7)), protocol="2",
-        speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False):
+        speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False,
+        devices=None):
     caps = caps or ("version=0x0100 caplength=0x40 slots=64 interrupters=16 ports=8 erst_max=1 "
                     "scratchpad=0 ac64=1 context_bytes=32 runtime=0x1000 doorbell=0x2000")
     lines = [
@@ -30,6 +31,8 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
             f"enabled_before={before} reset=1 event_port={event} enabled_after=1 "
             f"link_after={link_after}"
         )
+    for line in (devices if devices is not None else (device(), device(7, 2, 2, "0x00", "0x00"))):
+        lines.append(line)
     lines.append(
         f"WOLFOS_XHCI_OK ports_connected={connected} events={events} stopped=1 "
         "registers_cleared=1 bus_master_left=0 frames_returned=1 unmapped=1"
@@ -41,6 +44,33 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
     if boot:
         lines.append("WOLFOS_BOOT_OK")
     return "\n".join(lines) + "\n"
+
+
+def device(port=5, slot=1, address=1, subclass="0x01", protocol="0x01", **fields):
+    # QEMU 8.2.2's high-speed descriptors: the keyboard polls every 2^(7-1)
+    # microframes, the tablet every 2^(4-1).
+    values = {
+        "speed": "high", "max_packet0": "64", "usb": "0x0200", "class": "0x00",
+        "vendor": "0x0627", "product": "0x0001", "release": "0x0000", "configurations": "1",
+        "config": "1", "interfaces": "1", "total": "34", "hid": "1", "endpoint": "0x81",
+        "type": "interrupt", "ep_max_packet": "8", "interval": "7" if port == 5 else "4",
+        "transfers": "4",
+    }
+    values.update(fields)
+    v = values
+    return (
+        f"WOLFOS_XHCI_DEVICE port={port} slot={slot} address={address} slot_state=addressed "
+        f"ep0=running speed={v['speed']} max_packet0={v['max_packet0']} usb={v['usb']} "
+        f"class={v['class']} vendor={v['vendor']} product={v['product']} "
+        f"release={v['release']} configurations={v['configurations']} config={v['config']} "
+        f"interfaces={v['interfaces']} total={v['total']} if_class=0x03 "
+        f"if_subclass={subclass} if_protocol={protocol} hid={v['hid']} "
+        f"endpoint={v['endpoint']} type={v['type']} ep_max_packet={v['ep_max_packet']} "
+        f"interval={v['interval']} transfers={v['transfers']} disabled=1"
+    )
+
+
+TABLET = device(7, 2, 2, "0x00", "0x00")
 
 
 class EvidenceTests(unittest.TestCase):
@@ -100,6 +130,46 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("-device usb-kbd,bus=xhci.0,port=1", joined)
         self.assertIn("-device usb-tablet,bus=xhci.0,port=3", joined)
         self.assertNotIn("intel-iommu", joined)
+
+
+
+
+class DeviceEvidenceTests(unittest.TestCase):
+    def rejected(self, devices):
+        self.assertIsNotNone(check_evidence(log(devices=devices)))
+
+    def test_both_devices_identified(self):
+        self.assertIsNone(check_evidence(log(devices=(device(), TABLET))))
+
+    def test_missing_duplicate_or_misordered_devices(self):
+        self.rejected(())
+        self.rejected((device(),))
+        self.rejected((TABLET, device()))
+        self.rejected((device(), TABLET, TABLET))
+        self.rejected((device(), TABLET, "WOLFOS_XHCI_DEVICE port=9"))
+        self.rejected((device(), device(7, 2, 2)))
+
+    def test_wrong_slot_address_or_descriptor_fields(self):
+        self.rejected((device(slot=2), TABLET))
+        self.rejected((device(address=0), TABLET))
+        self.rejected((device(), device(7, 1, 1, "0x00", "0x00")))
+        for field, value in (
+            ("speed", "full"), ("max_packet0", "8"), ("usb", "0x0100"), ("class", "0x09"),
+            ("vendor", "0x1234"), ("product", "0x0002"), ("release", "0x0001"),
+            ("configurations", "2"), ("config", "0"), ("interfaces", "2"), ("total", "33"),
+            ("hid", "0"), ("endpoint", "0x01"), ("type", "bulk"), ("ep_max_packet", "64"),
+            ("interval", "4"), ("interval", "10"), ("transfers", "3"),
+        ):
+            self.rejected((device(**{field: value}), TABLET))
+        self.rejected((device(), device(7, 2, 2, "0x00", "0x00", interval="7")))
+
+    def test_devices_must_follow_ports_and_precede_ok(self):
+        output = log()
+        first = output.index("WOLFOS_XHCI_DEVICE")
+        moved = output[first:].split("\n", 1)
+        early = output.replace(moved[0] + "\n", "", 1).replace(
+            "WOLFOS_XHCI_COMMANDS", moved[0] + "\nWOLFOS_XHCI_COMMANDS", 1)
+        self.assertIsNotNone(check_evidence(early))
 
 
 if __name__ == "__main__":
