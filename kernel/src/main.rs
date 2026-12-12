@@ -143,6 +143,40 @@ compile_error!("ap-steal-smoke must be built alone: it owns the AP time after bo
     )
 ))]
 compile_error!("hpet-ap-timer-smoke must be built alone: it owns vector 0x61, the HPET slot and comparator, and the AP wait loop");
+// The NVMe MSI-X proof owns vectors 0x55 and 0x56, the NVMe function and its
+// four device slots, and the AP time after boot through the same continuation.
+#[cfg(all(
+    feature = "nvme-msix-ap-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "hpet-ap-timer-smoke",
+        feature = "ap-steal-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "ioapic-ap-irq-smoke",
+        feature = "ioapic-irq-smoke",
+        feature = "edu-msi-smoke",
+        feature = "ps2-graphics-ioapic-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke",
+        feature = "ap-ipi-smoke",
+        feature = "tlb-shootdown-hardware-smoke",
+        feature = "smp-retirement-ipi-hardware-smoke",
+        feature = "user-elf-smp-ipi-retire-smoke",
+        feature = "ap-local-timer-smoke",
+        feature = "ap-smp-preempt-smoke",
+        feature = "ap-remote-work-smoke",
+        feature = "ap-handoff-smoke",
+        feature = "ap-stack-migrate-smoke",
+        feature = "ap-irq-migrate-smoke",
+        feature = "ap-runqueue-smoke",
+        feature = "ap-ring3-hardware-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "timer-smoke",
+        feature = "ps2-graphics-irq-smoke",
+        feature = "qemu-virtio-gpu-desktop-scanout-smoke"
+    )
+))]
+compile_error!("nvme-msix-ap-smoke must be built alone: it owns vectors 0x55 and 0x56, the NVMe function and the AP wait loop");
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -200,10 +234,10 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -215,10 +249,12 @@ mod qemu_pci_write;
     )
 ))]
 compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
-#[cfg(feature = "nvme-driver-smoke")]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
 mod nvme_driver_smoke;
-#[cfg(feature = "nvme-driver-smoke")]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
 mod nvme_layout;
+#[cfg(feature = "nvme-msix-ap-smoke")]
+mod nvme_msix_ap_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
@@ -471,12 +507,12 @@ mod ap_ring3_hardware_smoke;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
 mod ipi_layout;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
 mod ap_ipi_smoke;
 #[cfg(feature = "tlb-shootdown-hardware-smoke")]
 mod tlb_shootdown_hardware_smoke;
@@ -538,7 +574,7 @@ mod lapic_timer_plan;
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1305,7 +1341,7 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
     if !ap_ipi_smoke::prepare_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
         serial::write_line("WOLFOS_AP_IPI_ERROR cannot_prepare_xapic");
         halt_forever();
@@ -1337,6 +1373,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "ap-steal-smoke")]
     if !ap_steal_smoke::verify_bsp(mp.bsp_lapic_id, mp.cpus()) {
         serial::write_line("WOLFOS_AP_STEAL_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-msix-ap-smoke")]
+    if !nvme_msix_ap_smoke::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
+        serial::write_line("WOLFOS_NVME_MSIX_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "hpet-ap-timer-smoke")]
