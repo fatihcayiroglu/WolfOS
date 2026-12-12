@@ -49,6 +49,9 @@ class EvidenceTests(unittest.TestCase):
         # The batch may share messages, and QEMU may notify for entries a
         # running handler already took.
         self.assertIsNone(check_evidence(log(messages=51 + 2, empty=2), 3))
+        # A draining handler took a lone command's completion before its
+        # own message came, as in CI run 48945373707.
+        self.assertIsNone(check_evidence(log(messages=51, empty=1), 3))
 
     def test_rejects_failures_and_missing_boot(self):
         self.rejected(log(extra="WOLFOS_NVME_MSIX_ERROR reason=interrupt_completion_timeout"))
@@ -73,6 +76,8 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(completions=53))
         # Fewer working messages than the batch can explain.
         self.rejected(log(messages=50))
+        self.rejected(log(messages=50, empty=1))
+        self.rejected(log(messages=54, empty=54))
         self.rejected(log(messages=55))
 
     def test_rejects_wrong_wraps_eoi_lbas_and_layout(self):

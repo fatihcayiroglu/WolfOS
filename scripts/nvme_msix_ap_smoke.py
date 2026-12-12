@@ -103,9 +103,17 @@ def check_evidence(output: str, cpus: int) -> str | None:
         return f"I/O completions {before}+{after}={completions}, want {IO_BEFORE_MOVE}+{IO_AFTER_MOVE}"
     messages, empty = int(ok.group(15)), int(ok.group(16))
     working = messages - empty
-    # Each working message reaps at least one completion; the batch may
-    # share messages, every other command was alone in flight.
-    if not completions - (BATCH - 1) <= working <= completions:
+    # Every command but the batch was alone in flight, so QEMU sent it a
+    # message of its own; the batch's completions may share messages. A
+    # handler still draining can take the next lone command's completion
+    # before that command's own message arrives; the message then finds
+    # nothing and counts as empty (CI run 48945373707: 51 messages, one
+    # empty, for 54 completions). So the messages, empty ones included,
+    # cover every completion outside the batch, and no working message
+    # reaps less than one completion.
+    if messages < completions - (BATCH - 1):
+        return f"{messages} I/O messages for {completions} completions"
+    if not 1 <= working <= completions:
         return f"{working} I/O messages reaped {completions} completions"
     if empty > messages:
         return "more empty I/O messages than messages"
