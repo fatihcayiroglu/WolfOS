@@ -25,11 +25,12 @@ Then, after a second wait line, the script types h, e, l, x, Backspace, p,
 Enter; the kernel decodes every report into key presses, feeds them to the
 console's line editor and must read back "help", parsed as the shell's help
 command, with the 8-entry interrupt ring wrapped through its Link TRB.
-Those reports arrive by interrupt: the wait line names the vector MSI-X
-entry 0 is aimed at on the BSP, and the kernel must have waited for one
-message per report, acknowledged each once, found IMAN.IP already clear
-on every wakeup (xHCI 4.17.5) and put the MSI-X entry, interrupter, SVR
-and 8259 masks back.
+Those reports are taken by the interrupt handler itself: the wait line
+names the vector MSI-X entry 0 is aimed at on the BSP, and the handler
+must have served one message per report, each carrying exactly that one
+event, acknowledged each once, found IMAN.IP already clear on every
+message (xHCI 4.17.5), and the kernel must have put the MSI-X entry,
+interrupter, SVR and 8259 masks back.
 The tablet gets a 4 ms idle period and must return its 6-byte report. Each
 slot stays enabled until every device is done; then the slots are disabled.
 Finally it stops and resets the controller,
