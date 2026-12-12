@@ -234,10 +234,10 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -269,11 +269,45 @@ mod nvme_driver_smoke;
 mod nvme_layout;
 #[cfg(feature = "nvme-iommu-smoke")]
 mod nvme_iommu_smoke;
+// The interrupt-remapping proof owns vectors 0x46, 0x47 and 0xff, the EDU
+// function, two device slots, the xAPIC slot and the VT-d unit's queue and
+// remapping table.
+#[cfg(all(
+    feature = "vtd-ir-smoke",
+    any(
+        feature = "edu-msi-smoke",
+        feature = "ioapic-irq-smoke",
+        feature = "ioapic-ap-irq-smoke",
+        feature = "ps2-graphics-ioapic-smoke",
+        feature = "ps2-graphics-irq-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "hpet-ap-timer-smoke",
+        feature = "ap-steal-smoke",
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke",
+        feature = "apic-timer-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "apic-calibration-smoke",
+        feature = "apic-preempt-smoke",
+        feature = "timer-smoke"
+    )
+))]
+compile_error!("vtd-ir-smoke must be built without the other PCI, IOMMU and interrupt proofs: it owns vectors 0x46, 0x47 and 0xff, the EDU function and the VT-d unit");
+#[cfg(feature = "vtd-ir-smoke")]
+mod vtd_ir_smoke;
+// Pure encoding library; the proof uses only the xAPIC, source-checked subset.
+#[cfg(feature = "vtd-ir-smoke")]
+#[allow(dead_code)]
+mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
-#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke"))]
 mod bsp_lapic_slot;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
@@ -591,7 +625,7 @@ mod lapic_timer_plan;
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1500,6 +1534,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "nvme-iommu-smoke")]
     if !nvme_iommu_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "vtd-ir-smoke")]
+    if !vtd_ir_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+        serial::write_line("WOLFOS_VTD_IR_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]

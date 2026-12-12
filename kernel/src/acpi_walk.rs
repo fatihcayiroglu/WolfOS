@@ -314,6 +314,47 @@ fn discover_inner(
                             named,
                         );
                     }
+                    // The interrupt-remapping proof needs one unit whose
+                    // scope covers the EDU function, named or through
+                    // INCLUDE_PCI_ALL.
+                    #[cfg(feature = "vtd-ir-smoke")]
+                    if unit_index == 0 {
+                        if summary.remapping_units != 1 {
+                            serial::write_line("WOLFOS_VTD_IR_ERROR reason=expected_single_dmar_unit");
+                            return false;
+                        }
+                        let Some(edu) = crate::pci::qemu_edu_on_bus0() else {
+                            serial::write_line("WOLFOS_VTD_IR_ERROR reason=no_single_edu_function");
+                            return false;
+                        };
+                        let mut named = false;
+                        for scope in unit.scopes() {
+                            let Ok(scope) = scope else {
+                                serial::write_line("WOLFOS_VTD_IR_ERROR reason=invalid_scope");
+                                return false;
+                            };
+                            if scope.scope_type == 1
+                                && scope.start_bus == edu.bus
+                                && scope.path_length == 1
+                                && scope.path[0].device == edu.device
+                                && scope.path[0].function == edu.function
+                            {
+                                named = true;
+                                break;
+                            }
+                        }
+                        if !named && !unit.include_all_pci_devices {
+                            serial::write_line("WOLFOS_VTD_IR_ERROR reason=edu_not_in_unit_scope");
+                            return false;
+                        }
+                        crate::vtd_ir_smoke::record_unit(
+                            unit.register_base,
+                            summary.host_address_width.saturating_add(1),
+                            unit.segment,
+                            edu,
+                            named,
+                        );
+                    }
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_DMAR_UNIT index={} segment={} base={:#x} include_all={} scopes={} iommu_enabled=0 dma=0\n",
