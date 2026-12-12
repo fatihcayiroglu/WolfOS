@@ -205,6 +205,8 @@ mod qemu_vbe_mode_rollback_contract;
 #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 mod qemu_vbe_mode_rollback_smoke;
 mod gpu_sw_queue_contract;
+// WolfGFX software reference rasterizer; host-tested, no caller yet.
+mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
