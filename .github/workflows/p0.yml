@@ -116,6 +116,8 @@ jobs:
         run: make qemu-stdvga-compositor-smoke
       - name: WolfTerminal session rendered in the kernel matches the host checksum in the real QEMU framebuffer
         run: make qemu-stdvga-terminal-smoke
+      - name: Desktop terminal typed on Turkish Q, damage-only repaints, matches the host checksum in the real QEMU framebuffer
+        run: make qemu-stdvga-desktop-terminal-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
       - name: Real PS/2 keyboard input to Rust framebuffer text (QEMU HMP sendkey)

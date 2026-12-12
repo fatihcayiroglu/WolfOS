@@ -75,6 +75,8 @@ else ifeq ($(FLAVOR),qemu-stdvga-compositor)
 FEATURES := --features qemu-stdvga-compositor-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-terminal)
 FEATURES := --features qemu-stdvga-terminal-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-desktop-terminal)
+FEATURES := --features qemu-stdvga-desktop-terminal-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
@@ -568,6 +570,11 @@ qemu-stdvga-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
 	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
 
+.PHONY: qemu-stdvga-desktop-terminal-smoke
+qemu-stdvga-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
+
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=address-space-retirement
@@ -918,6 +925,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gfx_raster_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v
