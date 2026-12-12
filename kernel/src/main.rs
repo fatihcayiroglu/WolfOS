@@ -153,6 +153,8 @@ mod driver_security;
 mod display_mode_policy;
 mod display_mode_catalog;
 mod qxl_rom_contract;
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+mod qxl_rom_live;
 mod display_mode_transaction;
 mod hpet_clock;
 mod virtio_gpu_desktop_wire;
@@ -719,11 +721,19 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK");
     }
     #[cfg(feature = "qemu-qxl-rom-smoke")]
-    if pci_summary.qemu_qxl_count != 1 || pci_summary.qxl_rom_window.is_none() {
-        serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
-        halt_forever();
-    } else {
-        serial::write_line("WOLFOS_QXL_ROM_TEST_OK");
+    {
+        let Some(qxl_window) = pci_summary.qxl_rom_window else {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
+            halt_forever();
+        };
+        if pci_summary.qemu_qxl_count != 1
+            || !crate::qxl_rom_live::verify(hhdm.offset, entries, qxl_window)
+        {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
+            halt_forever();
+        } else {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_OK");
+        }
     }
     #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
     {
