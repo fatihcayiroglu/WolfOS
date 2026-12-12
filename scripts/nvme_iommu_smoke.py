@@ -73,15 +73,18 @@ OK = re.compile(
 
 # Binding-gate evidence read back from the unit and the tables it walks, in
 # the order: remapping table, unit translating, interrupt remapping, group
-# isolated, domain attached, mappings validated. Interrupt remapping is off in
-# this proof, so it must be the one property missing while translating;
-# afterwards the root table may still be latched but nothing else may hold.
+# isolated, domain attached, mappings validated. While translating with
+# interrupt remapping off, that must be the one property missing; with
+# interrupt remapping on as well (an empty table, two global interrupt-entry
+# invalidations: one on enable, one draining before the queue turns off)
+# every property must hold and the gate must permit DMA. Afterwards the root
+# table may still be latched but nothing else may hold.
 ISOLATION = re.compile(
     r"(?m)^WOLFOS_NVME_IOMMU_ISOLATION bdf=00:([0-9a-f]{2})\.([0-7]) before=000000 "
     r"live=110111 live_permits=0 live_missing=interrupt_remapping_enabled "
+    r"gate=111111 gate_permits=1 gate_missing=none remap_invalidations=2 remapping_off=1 "
     r"after=[01]00000 after_permits=0\r?$"
 )
-
 
 def one(regex: re.Pattern, output: str, name: str):
     found = list(regex.finditer(output))

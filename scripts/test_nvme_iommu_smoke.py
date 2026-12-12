@@ -9,7 +9,8 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
         admin=6, io=48, mapped=8, ro=2, wo=5, rw=1, canary="0x1234000", reason=5,
         revoked="0x4000006000", revoked_count=8, extra="", boot=True, iso_bdf=None,
         before="000000", live="110111", permits=0,
-        missing="interrupt_remapping_enabled", after="100000", isolation=True):
+        missing="interrupt_remapping_enabled", gate="111111", gate_permits=1,
+        gate_missing="none", remaps=2, after="100000", isolation=True):
     ok_bdf = ok_bdf or bdf
     lines = [
         f"WOLFOS_NVME_IOMMU_BEGIN bdf=00:{bdf} unit=0xfed90000 version=0x10 cap=0xd2008c22260462 "
@@ -30,7 +31,9 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
     if isolation:
         lines.append(
             f"WOLFOS_NVME_IOMMU_ISOLATION bdf=00:{iso_bdf or bdf} before={before} live={live} "
-            f"live_permits={permits} live_missing={missing} after={after} after_permits=0"
+            f"live_permits={permits} live_missing={missing} gate={gate} "
+            f"gate_permits={gate_permits} gate_missing={gate_missing} "
+            f"remap_invalidations={remaps} remapping_off=1 after={after} after_permits=0"
         )
     if extra:
         lines.append(extra)
@@ -56,7 +59,14 @@ class EvidenceTests(unittest.TestCase):
             self.rejected(log(live=live))
         self.rejected(log(permits=1))
         self.rejected(log(missing="none"))
+        for gate in ("110111", "011111", "111011", "111110", "111101", "111111x"):
+            self.rejected(log(gate=gate))
+        self.rejected(log(gate_permits=0))
+        self.rejected(log(gate_missing="interrupt_remapping_enabled"))
+        self.rejected(log(remaps=1))
+        self.rejected(log(remaps=3))
         self.rejected(log(after="110000"))
+        self.rejected(log(after="101000"))
         self.rejected(log(after="100100"))
         self.rejected(log(extra=log().splitlines()[3]))
 
