@@ -122,3 +122,15 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   VirtIO-GPU display-info contract (host-tested; live path still consumes
   scanout 0 pending QEMU multi-scanout proof). Do not duplicate either
   slice; coordinate through the remote branches.
+- PR #400 QXL ROM contract: producer-semantics fixes landed (`ab0256b`:
+  offset-4 is channel id not revision, current mode resolves by index,
+  x_mili are truncated-mm sizes); CI passed on that head, run 48902541532.
+- PR #402 (`feat/fcc-qxl-rom-bar`, base #400): live ROM BAR2 sizing
+  stage (mem32, 4096..8192 pinned, exact restore) + QEMU smoke/CI step.
+  Next QXL stage: transient-map ROM BAR (follow
+  `virtio_gpu_common_mmio::verify` mapping pattern, do NOT assume HHDM
+  covers the MMIO aperture), copy bounded bytes, run
+  `qxl_rom_contract::parse_rom_modes`, log enumerated modes; only then
+  consider mode application on a later stage.
+- PR #401 multi-connector manager (`186b11b` incl. scanout-binding fix):
+  P0 passed, run 48896527585.

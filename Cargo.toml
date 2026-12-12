@@ -34,6 +34,8 @@ pmm-high-memory-smoke = ["smoke-exit"]
 qemu-stdvga-dispi-smoke = ["smoke-exit"]
 # QEMU virtio-vga only: read PCI config capabilities without BAR/MMIO/DMA writes.
 qemu-virtio-gpu-pci-smoke = ["smoke-exit"]
+# QEMU-only QXL ROM BAR sizing (decode-off probe, exact restore); no MMIO read yet.
+qemu-qxl-rom-smoke = ["smoke-exit"]
 # A separate QEMU gate proves only read-only PCI BAR register assignment.
 qemu-virtio-gpu-bars-smoke = ["qemu-virtio-gpu-pci-smoke"]
 # QEMU-only reversible BAR sizing, no physical PCI config writes.
