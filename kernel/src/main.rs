@@ -130,6 +130,10 @@ mod display_mode_policy;
 mod terminal;
 #[allow(dead_code)]
 mod terminal_render;
+// Keyboard encoding for the terminal: key presses to the bytes a program
+// reads. Host-tested; used once the terminal has a live keyboard.
+#[allow(dead_code)]
+mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
 mod display_mode_catalog;
