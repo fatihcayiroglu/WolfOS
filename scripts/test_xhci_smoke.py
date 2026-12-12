@@ -10,7 +10,7 @@ def log(vendor="0x000d", caps=None, protocols="usb3=1-4 usb2=5-8 legacy_support=
         disable_cc=1, not_enabled_cc=11, ports=((5, 0, 5), (7, 0, 7)), protocol="2",
         speed="high", link_after=0, connected=2, events=25, extra="", boot=True, swap=False,
         devices=None, wait="WOLFOS_XHCI_HID_WAIT port=5 slot=1 dci=3",
-        type_wait="WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3"):
+        type_wait="WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3 vector=0x44"):
     caps = caps or ("version=0x0100 caplength=0x40 slots=64 interrupters=16 ports=8 erst_max=1 "
                     "scratchpad=0 ac64=1 context_bytes=32 runtime=0x1000 doorbell=0x2000")
     lines = [
@@ -68,14 +68,31 @@ def keyboard(port=5, modifiers="0x00", keys="04", letters="a", press_length=8,
             f"release_length={release_length}")
 
 
+def msix(port=5, entry=0, table_size=16, vector="0x44", dest=0, reports=14, waits=None,
+         exact=None, interrupts=None, eoi=None, spurious=0, ip_on_wake=0, pending_after=0,
+         lapic_idle=1, imod=0, restored=1):
+    waits, exact, interrupts = (reports if value is None else value
+                                for value in (waits, exact, interrupts))
+    eoi = interrupts if eoi is None else eoi
+    return (f"WOLFOS_XHCI_MSIX port={port} entry={entry} table_size={table_size} "
+            f"vector={vector} dest={dest} reports={reports} waits={waits} exact={exact} "
+            f"interrupts={interrupts} eoi={eoi} spurious={spurious} ip_on_wake={ip_on_wake} "
+            f"pending_after={pending_after} lapic_idle={lapic_idle} imod={imod} "
+            f"restored={restored}")
+
+
 def typed(port=5, reports=14, rollovers=0, presses=7, backspaces=1, unmapped=0, entries=8,
-          trbs=None, wraps=None, text="help", command="help"):
+          trbs=None, wraps=None, text="help", command="help", msix_line=None):
+    """The typed line and, unless `msix_line` replaces it ("" drops it),
+    its MSI-X delivery line."""
     trbs = 2 + reports if trbs is None else trbs
     wraps = (trbs - 1) // (entries - 1) if wraps is None else wraps
-    return (f"WOLFOS_XHCI_TYPED port={port} reports={reports} rollovers={rollovers} "
+    line = (f"WOLFOS_XHCI_TYPED port={port} reports={reports} rollovers={rollovers} "
             f"presses={presses} backspaces={backspaces} unmapped={unmapped} "
             f"ring_entries={entries} ring_trbs={trbs} ring_wraps={wraps} text={text} "
             f"command={command}")
+    delivery = msix(reports=reports) if msix_line is None else msix_line
+    return line + ("\n" + delivery if delivery else "")
 
 
 def idle(port=7, idle_ms=4, length=6, report="000000000000"):
@@ -388,7 +405,7 @@ class HidEvidenceTests(unittest.TestCase):
         self.rejected(self.with_devices(keyboard_hid=kb_hid(line=""),
                                         tablet_hid=tablet_hid() + "\n" + typed()))
         self.rejected(self.with_devices(type_wait=""))
-        early = "WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3"
+        early = "WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3 vector=0x44"
         moved = self.with_devices(type_wait="").replace(
             "WOLFOS_XHCI_HID_WAIT", early + "\nWOLFOS_XHCI_HID_WAIT", 1)
         self.rejected(moved)
@@ -397,6 +414,24 @@ class HidEvidenceTests(unittest.TestCase):
         late = self.with_devices(type_wait="").replace(
             "WOLFOS_XHCI_OK", early + "\nWOLFOS_XHCI_OK", 1)
         self.rejected(late)
+        # The wait line must name the vector the reports arrive on.
+        self.rejected(output.replace(early, "WOLFOS_XHCI_TYPE_WAIT port=5 slot=1 dci=3", 1))
+        self.rejected(output.replace(early, early.replace("0x44", "0x42"), 1))
+
+    def test_typed_reports_each_arrive_by_their_own_msix_message(self):
+        self.assertIsNone(check_evidence(self.with_devices(
+            keyboard_hid=kb_hid(line=typed(reports=9, msix_line=msix(reports=9))))))
+        for bad in (msix(port=7), msix(entry=1), msix(table_size=8), msix(vector="0x42"),
+                    msix(reports=13), msix(waits=13), msix(exact=13), msix(interrupts=15),
+                    msix(interrupts=13), msix(eoi=13), msix(spurious=1), msix(ip_on_wake=1),
+                    msix(pending_after=1), msix(lapic_idle=0), msix(imod=4000),
+                    msix(restored=0), ""):
+            self.rejected(self.with_devices(keyboard_hid=kb_hid(line=typed(msix_line=bad))))
+        # Doubled, or printed after the tablet instead of after the line.
+        self.rejected(self.with_devices(
+            keyboard_hid=kb_hid(line=typed(msix_line=msix() + "\n" + msix()))))
+        self.rejected(self.with_devices(keyboard_hid=kb_hid(line=typed(msix_line="")),
+                                        tablet_hid=tablet_hid() + "\n" + msix()))
 
     def test_qemu_gets_a_monitor_only_when_asked(self):
         plain = " ".join(qemu_command(Path("/tmp/x.iso"), Path("/tmp/s.log")))
