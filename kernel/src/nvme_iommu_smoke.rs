@@ -392,6 +392,9 @@ struct Probes {
     isolation: [Option<DmaIsolationEvidence>; 4],
     /// Global interrupt-entry invalidations the gate window completed.
     remap_invalidations: u32,
+    /// IQA read back as the queue the gate window programmed, not the saved
+    /// value: QEMU 8.2.2 reads IQA from the address latched at QI enable.
+    iqa_latched: bool,
 }
 
 /// What the binding gate must see at each point: nothing before; table,
@@ -422,6 +425,7 @@ struct Remapping {
     tail: u32,
     sequence: u32,
     invalidations: u32,
+    iqa_latched: bool,
 }
 
 impl Remapping {
@@ -515,12 +519,18 @@ impl Remapping {
         unit.write64(REG_IQT, 0)?;
         unit.write64(REG_IQA, iqa)?;
         unit.write64(REG_IRTA, irta)?;
-        if unit.read64(REG_IQA)? != iqa
+        // QEMU 8.2.2 reads IQA back from the address it latched when QI was
+        // enabled, so the saved value may read back as this window's queue
+        // (reported as iqa_latched=1). Any other value fails.
+        let programmed = ir::iqa(self.queue, self.width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
+        let readback = ir::iqa_readback(unit.read64(REG_IQA)?, iqa, programmed);
+        if readback == ir::IqaReadback::Foreign
             || unit.read64(REG_IRTA)? != irta
             || unit.read64(REG_IQH)? != 0
         {
             return Err("remapping_registers_not_restored");
         }
+        self.iqa_latched = readback == ir::IqaReadback::LatchedOurs;
         if !unit.clean()? {
             return Err("fault_after_remapping_disable");
         }
@@ -791,6 +801,7 @@ fn translated(
         tail: 0,
         sequence: 0,
         invalidations: 0,
+        iqa_latched: false,
     };
     let saved_iqa = unit.read64(REG_IQA)?;
     let saved_irta = unit.read64(REG_IRTA)?;
@@ -823,6 +834,7 @@ fn translated(
     let mut probes = Probes {
         isolation,
         remap_invalidations: remapping.invalidations,
+        iqa_latched: remapping.iqa_latched,
         ..Probes::default()
     };
     let evidence = driver::run_with(
@@ -1192,7 +1204,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         .isolation
         .map(|evidence| evidence.unwrap_or(DmaIsolationEvidence::denies_all()));
     serial::write_fmt(format_args!(
-        "WOLFOS_NVME_IOMMU_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} gate={} gate_permits={} gate_missing={} remap_invalidations={} remapping_off=1 after={} after_permits={}\n",
+        "WOLFOS_NVME_IOMMU_ISOLATION bdf={:02x}:{:02x}.{} before={} live={} live_permits={} live_missing={} gate={} gate_permits={} gate_missing={} remap_invalidations={} remapping_off=1 iqa_latched={} after={} after_permits={}\n",
         function.bus,
         function.device,
         function.function,
@@ -1204,6 +1216,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         u8::from(gate.permits_dma()),
         gate.first_missing().unwrap_or("none"),
         probes.remap_invalidations,
+        u8::from(probes.iqa_latched),
         probe::text(&probe::digits(after)),
         u8::from(after.permits_dma()),
     ));

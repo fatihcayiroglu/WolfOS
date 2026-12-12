@@ -83,7 +83,7 @@ ISOLATION = re.compile(
     r"(?m)^WOLFOS_NVME_IOMMU_ISOLATION bdf=00:([0-9a-f]{2})\.([0-7]) before=000000 "
     r"live=110111 live_permits=0 live_missing=interrupt_remapping_enabled "
     r"gate=111111 gate_permits=1 gate_missing=none remap_invalidations=2 remapping_off=1 "
-    r"after=[01]00000 after_permits=0\r?$"
+    r"iqa_latched=[01] after=[01]00000 after_permits=0\r?$"
 )
 
 def one(regex: re.Pattern, output: str, name: str):

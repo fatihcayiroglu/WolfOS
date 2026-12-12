@@ -10,7 +10,7 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
         revoked="0x4000006000", revoked_count=8, extra="", boot=True, iso_bdf=None,
         before="000000", live="110111", permits=0,
         missing="interrupt_remapping_enabled", gate="111111", gate_permits=1,
-        gate_missing="none", remaps=2, after="100000", isolation=True):
+        gate_missing="none", remaps=2, after="100000", isolation=True, latched=1):
     ok_bdf = ok_bdf or bdf
     lines = [
         f"WOLFOS_NVME_IOMMU_BEGIN bdf=00:{bdf} unit=0xfed90000 version=0x10 cap=0xd2008c22260462 "
@@ -33,7 +33,8 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
             f"WOLFOS_NVME_IOMMU_ISOLATION bdf=00:{iso_bdf or bdf} before={before} live={live} "
             f"live_permits={permits} live_missing={missing} gate={gate} "
             f"gate_permits={gate_permits} gate_missing={gate_missing} "
-            f"remap_invalidations={remaps} remapping_off=1 after={after} after_permits=0"
+            f"remap_invalidations={remaps} remapping_off=1 iqa_latched={latched} after={after} "
+            "after_permits=0"
         )
     if extra:
         lines.append(extra)
@@ -52,6 +53,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_isolation_evidence_must_match_the_live_unit(self):
         self.assertIsNone(check_evidence(log(after="000000")))
+        self.assertIsNone(check_evidence(log(latched=0)))
         self.rejected(log(isolation=False))
         self.rejected(log(iso_bdf="03.0"))
         self.rejected(log(before="100000"))
@@ -65,6 +67,7 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(gate_missing="interrupt_remapping_enabled"))
         self.rejected(log(remaps=1))
         self.rejected(log(remaps=3))
+        self.rejected(log(latched=2))
         self.rejected(log(after="110000"))
         self.rejected(log(after="101000"))
         self.rejected(log(after="100100"))
