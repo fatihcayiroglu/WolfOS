@@ -11,8 +11,15 @@ Enabled, wrap the command ring three times and the event ring once, then
 reset both connected USB 2 ports, see a Port Status Change event for each
 and find each enabled in U0. It then addresses each device in a slot of
 its own, reads its device descriptor (first eight bytes, then all of it)
-and its whole configuration descriptor over endpoint 0, keeping every slot
-enabled until all devices are done, then disables the slots. Finally it stops and resets the controller,
+and its whole configuration descriptor over endpoint 0. Each HID device is
+then configured: Configure Endpoint for its interrupt IN endpoint must leave
+the slot Configured and the endpoint Running, and SET_CONFIGURATION must
+complete. The boot keyboard goes to boot protocol with idle 0 and its first
+report must hold the one key this script presses through QEMU's monitor
+(`sendkey a`, after the kernel says it is waiting), its second all keys up.
+The tablet gets a 4 ms idle period and must return its 6-byte report. Each
+slot stays enabled until every device is done; then the slots are disabled.
+Finally it stops and resets the controller,
 checks that the reset cleared its ring and array pointers, turns bus
 mastering off and gives back its frames and mappings.
 
@@ -23,9 +30,11 @@ the kernel prints.
 """
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 PAGE = 4096
 NOOPS = 20
@@ -53,6 +62,24 @@ EXPECTED_DESCRIPTOR = {
     "type": "interrupt", "ep_max_packet": "8", "transfers": "4",
 }
 EXPECTED_PORTS = tuple(4 + usb2_port for _, usb2_port in DEVICES)
+# Endpoint 0x81 is DCI 3; the Interval field is bInterval - 1 at high speed.
+# Requests: SET_CONFIGURATION, then SET_PROTOCOL and SET_IDLE for the
+# keyboard, SET_IDLE alone for the tablet.
+EXPECTED_CONFIGURED = {
+    5: ("1", "3", "3", "6", "1", "3"),
+    7: ("2", "3", "3", "3", "1", "2"),
+}
+KEYBOARD_PORT = 5
+TABLET_PORT = 7
+# HMP sendkey a: usage 0x04 down, then every key up.
+KEY = "a"
+EXPECTED_KEYBOARD = {
+    "modifiers": "0x00", "keys": "04", "letters": "a", "press_length": "8",
+    "release_empty": "1", "release_length": "8",
+}
+# QEMU's tablet report: buttons, x and y (16 bits each), wheel; nothing has
+# moved the pointer, so it reads all zero.
+EXPECTED_IDLE = ("4", "6", "000000000000")
 CC_SUCCESS = 1
 CC_SLOT_NOT_ENABLED = 11
 
@@ -109,6 +136,25 @@ DEVICE = re.compile(
     r"endpoint=(?P<endpoint>0x[0-9a-f]{2}) type=(?P<type>[a-z]+) "
     r"ep_max_packet=(?P<ep_max_packet>[0-9]+) interval=(?P<interval>[0-9]+) "
     r"transfers=(?P<transfers>[0-9]+) disabled=1\r?$"
+)
+HID_WAIT = re.compile(
+    r"(?m)^WOLFOS_XHCI_HID_WAIT port=([0-9]+) slot=([0-9]+) dci=([0-9]+)\r?$"
+)
+CONFIGURED = re.compile(
+    r"(?m)^WOLFOS_XHCI_CONFIGURED port=(?P<port>[0-9]+) slot=(?P<slot>[0-9]+) "
+    r"slot_state=configured context_entries=(?P<entries>[0-9]+) dci=(?P<dci>[0-9]+) "
+    r"ep_state=running interval_field=(?P<interval>[0-9]+) "
+    r"set_configuration=(?P<config>[0-9]+) requests=(?P<requests>[0-9]+)\r?$"
+)
+KEYBOARD = re.compile(
+    r"(?m)^WOLFOS_XHCI_KEYBOARD port=(?P<port>[0-9]+) protocol=boot idle=0 "
+    r"press_modifiers=(?P<modifiers>0x[0-9a-f]{2}) press_keys=(?P<keys>[0-9a-f,]+) "
+    r"press_letters=(?P<letters>[a-z?]+) press_length=(?P<press_length>[0-9]+) "
+    r"release_empty=(?P<release_empty>[01]) release_length=(?P<release_length>[0-9]+)\r?$"
+)
+HID_IDLE = re.compile(
+    r"(?m)^WOLFOS_XHCI_HID_IDLE port=([0-9]+) idle_ms=([0-9]+) length=([0-9]+) "
+    r"report=([0-9a-f]*)\r?$"
 )
 OK = re.compile(
     r"(?m)^WOLFOS_XHCI_OK ports_connected=([0-9]+) events=([0-9]+) stopped=1 "
@@ -208,6 +254,9 @@ def check_evidence(output: str) -> str | None:
                 return f"port {port} {field}={found[field]}, want {value}"
     if tuple(addressed) != EXPECTED_PORTS:
         return f"devices addressed on ports {addressed}, want {list(EXPECTED_PORTS)}"
+    problem = check_hid(output, begin, caps, devices, ok)
+    if problem is not None:
+        return problem
     order = [m.start() for m in (begin, caps, protocols, reset, commands, ports[0], ports[-1],
                                  devices[0], devices[-1], ok)]
     boot = output.find("WOLFOS_BOOT_OK")
@@ -216,7 +265,58 @@ def check_evidence(output: str) -> str | None:
     return None
 
 
-def qemu_command(iso: Path, serial: Path) -> list[str]:
+def check_hid(output: str, begin, caps, devices, ok) -> str | None:
+    """The HID lines: one wait line printed live, then per device its
+    CONFIGURED line and its report line, between its DEVICE line and the
+    next device's (or OK)."""
+    wait, problem = one(HID_WAIT, output, "WOLFOS_XHCI_HID_WAIT")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_HID_WAIT") != 1:
+        return "the keyboard wait line appears more than once"
+    if wait.groups() != (str(KEYBOARD_PORT), "1", "3"):
+        return f"keyboard wait line names {wait.groups()}"
+    if not begin.start() < wait.start() < caps.start():
+        return "the keyboard wait line was not printed live, before the summary"
+    configured = list(CONFIGURED.finditer(output))
+    if len(configured) != len(DEVICES) or output.count("WOLFOS_XHCI_CONFIGURED") != len(DEVICES):
+        return f"{len(configured)} well-formed CONFIGURED lines, want {len(DEVICES)}"
+    keyboard, problem = one(KEYBOARD, output, "WOLFOS_XHCI_KEYBOARD")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_KEYBOARD") != 1:
+        return "more than one keyboard line"
+    idle, problem = one(HID_IDLE, output, "WOLFOS_XHCI_HID_IDLE")
+    if problem:
+        return problem
+    if output.count("WOLFOS_XHCI_HID_IDLE") != 1:
+        return "more than one idle report line"
+    ends = [found.start() for found in devices[1:]] + [ok.start()]
+    reports = {KEYBOARD_PORT: keyboard, TABLET_PORT: idle}
+    for found, end in zip(devices, ends):
+        port = int(found["port"])
+        line = next((c for c in configured if int(c["port"]) == port), None)
+        if line is None:
+            return f"port {port} has no CONFIGURED line"
+        got = (line["slot"], line["entries"], line["dci"], line["interval"], line["config"],
+               line["requests"])
+        if got != EXPECTED_CONFIGURED[port]:
+            return (f"port {port} slot/entries/dci/interval/config/requests {got}, "
+                    f"want {EXPECTED_CONFIGURED[port]}")
+        report = reports[port]
+        if not found.start() < line.start() < report.start() < end:
+            return f"port {port} configuration or report out of order"
+    if int(keyboard["port"]) != KEYBOARD_PORT:
+        return f"keyboard line for port {keyboard['port']}"
+    for field, value in EXPECTED_KEYBOARD.items():
+        if keyboard[field] != value:
+            return f"keyboard {field}={keyboard[field]}, want {value}"
+    if int(idle.group(1)) != TABLET_PORT or idle.groups()[1:] != EXPECTED_IDLE:
+        return f"tablet idle report {idle.groups()}, want port {TABLET_PORT} {EXPECTED_IDLE}"
+    return None
+
+
+def qemu_command(iso: Path, serial: Path, monitor: Path | None = None) -> list[str]:
     cmd = [
         "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
         "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
@@ -226,37 +326,81 @@ def qemu_command(iso: Path, serial: Path) -> list[str]:
     ]
     for device, port in DEVICES:
         cmd += ["-device", f"{device},bus=xhci.0,port={port}"]
+    if monitor is not None:
+        cmd += ["-monitor", f"unix:{monitor},server,nowait"]
     return cmd
+
+
+def press_key_when_waiting(proc: subprocess.Popen, serial: Path, monitor: Path,
+                           deadline: float) -> str | None:
+    """Wait for the kernel's keyboard wait line, then press KEY once through
+    QEMU's human monitor; the key reaches the guest only as a USB HID
+    report from QEMU's usb-kbd."""
+    marker = b"WOLFOS_XHCI_HID_WAIT "
+    while time.monotonic() < deadline:
+        if serial.exists() and marker in serial.read_bytes():
+            break
+        if proc.poll() is not None:
+            return "QEMU exited before the keyboard wait line"
+        time.sleep(0.05)
+    else:
+        return "keyboard wait line never appeared"
+    while time.monotonic() < deadline:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(str(monitor))
+        except (FileNotFoundError, ConnectionRefusedError):
+            sock.close()
+            time.sleep(0.05)
+            continue
+        with sock:
+            sock.settimeout(3)
+            sock.sendall(f"sendkey {KEY}\n".encode("ascii"))
+            time.sleep(0.5)
+        return None
+    return "QEMU monitor never accepted a connection"
 
 
 def run(iso: Path) -> bool:
     with tempfile.TemporaryDirectory(prefix="wolfos-xhci-") as tmp:
         serial = Path(tmp) / "serial.log"
+        monitor = Path(tmp) / "monitor.sock"
+        deadline = time.monotonic() + 90
         try:
-            result = subprocess.run(qemu_command(iso, serial), capture_output=True, timeout=90, check=False)
+            proc = subprocess.Popen(qemu_command(iso, serial, monitor), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            print("FAIL: qemu-system-x86_64 missing")
+            return False
+        key_problem = press_key_when_waiting(proc, serial, monitor, deadline)
+        try:
+            _, stderr = proc.communicate(timeout=max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
             print("FAIL: xHCI driver smoke timed out")
             if serial.exists():
                 print(serial.read_text(errors="replace"))
             return False
-        except FileNotFoundError:
-            print("FAIL: qemu-system-x86_64 missing")
-            return False
         output = serial.read_text(errors="replace") if serial.exists() else ""
         print(output)
         problem = check_evidence(output)
-        if problem is None and result.returncode != 33:
-            problem = f"QEMU exit {result.returncode}, expected 33"
+        if problem is None and key_problem is not None:
+            problem = key_problem
+        if problem is None and proc.returncode != 33:
+            problem = f"QEMU exit {proc.returncode}, expected 33"
         if problem is not None:
             print(f"FAIL: {problem}")
-            print(result.stderr.decode(errors="replace"))
+            print(stderr.decode(errors="replace"))
             return False
         print(
             "PASS: native xHCI driver reset QEMU's controller, ran its command and event rings "
             "through three and one wraps, enabled and disabled a slot, had a never-enabled slot "
             "refused, reset both connected USB 2 ports with a Port Status Change event each, "
             "addressed the keyboard and the tablet and read their device and configuration "
-            "descriptors over endpoint 0, and stopped the controller with its pointers cleared"
+            "descriptors over endpoint 0, configured both, read the pressed key and its "
+            "release from the keyboard and an idle report from the tablet, and stopped the "
+            "controller with its pointers cleared"
         )
         return True
 

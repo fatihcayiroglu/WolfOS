@@ -25,8 +25,15 @@
 //!   Device), checks the output context reads Addressed with endpoint 0
 //!   running, reads the device descriptor (its first eight bytes, then all
 //!   of it) and the whole configuration descriptor over endpoint 0 control
-//!   transfers, keeps every device's slot while the others are
-//!   enumerated, and then disables the slots.
+//!   transfers,
+//! - configures each HID device: Configure Endpoint adds its interrupt IN
+//!   endpoint (the slot must read Configured and the endpoint Running),
+//!   then SET_CONFIGURATION; a boot keyboard goes to boot protocol with
+//!   idle 0 and the BSP waits, after a `WOLFOS_XHCI_HID_WAIT` line, for a
+//!   report holding a pressed key and then one with every key up; any other
+//!   HID interface gets a 4 ms idle period and its first report is read,
+//! - keeps every device's slot while the others are enumerated, and then
+//!   disables the slots.
 //!
 //! It then stops and resets the controller again, checks the ring and array
 //! pointers read back cleared, turns bus mastering off, returns every frame
@@ -34,8 +41,9 @@
 //!
 //! This is a proof flavor, not production binding: DMA goes to kernel frames
 //! without an IOMMU domain, so `driver_security::native_binding_available`
-//! stays false. Events are polled; devices are addressed and identified but
-//! never configured (no SET_CONFIGURATION), so no class driver binds.
+//! stays false. Events are polled, and the reports are read once by this
+//! proof: no input driver keeps polling the keyboard or feeds its keys to
+//! the console yet.
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
@@ -46,7 +54,9 @@ use x86_64::structures::paging::{OffsetPageTable, PageTable};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
-use crate::xhci_device::{self as device, ConfigSummary, DeviceDescriptor, TransferRing};
+use crate::xhci_device::{
+    self as device, BootKeyboardReport, ConfigSummary, DeviceDescriptor, TransferRing,
+};
 use crate::xhci_layout::{
     self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap, TRB_BYTES,
     Trb,
@@ -80,16 +90,24 @@ const COMMANDS: usize = 1;
 const EVENTS: usize = 2;
 const ERST: usize = 3;
 /// Per addressed device: input context, output device context, endpoint 0
-/// transfer ring and a descriptor buffer.
-const DEVICE_FRAMES: usize = 4;
+/// transfer ring, a descriptor and report buffer, and the interrupt IN
+/// endpoint's transfer ring.
+const DEVICE_FRAMES: usize = 5;
 const INPUT: usize = 0;
 const OUTPUT: usize = 1;
 const RING: usize = 2;
 const BUFFER: usize = 3;
+const INTERRUPT_RING: usize = 4;
 const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
-/// Entries in each endpoint 0 transfer ring; four control transfers of
-/// three TRBs fit without a Link TRB.
-const TRANSFER_ENTRIES: u16 = 16;
+/// Entries in each transfer ring; four descriptor reads of three TRBs and
+/// three requests of two fit in endpoint 0's without a Link TRB.
+const TRANSFER_ENTRIES: u16 = 32;
+/// Spins to wait for a key: the report arrives only once QEMU's monitor
+/// presses one, after the WOLFOS_XHCI_HID_WAIT line reaches the host.
+const KEY_WAIT_SPINS: u64 = 40 * WAIT_SPINS;
+/// SET_IDLE duration, in 4 ms units, for a HID device that is not a boot
+/// keyboard: its report then arrives without any input.
+const IDLE_DURATION: u8 = 1;
 /// Longest configuration this proof reads whole.
 const CONFIG_MAX: u16 = 256;
 
@@ -219,7 +237,11 @@ impl Regs {
 }
 
 fn wait(done: impl Fn() -> bool) -> bool {
-    for _ in 0..WAIT_SPINS {
+    wait_for(WAIT_SPINS, done)
+}
+
+fn wait_for(spins: u64, done: impl Fn() -> bool) -> bool {
+    for _ in 0..spins {
         if done() {
             return true;
         }
@@ -348,11 +370,15 @@ impl Controller<'_> {
 
     /// The next event TRB itself, handed back as `next_event` describes.
     fn next_trb(&mut self) -> Result<Trb, &'static str> {
+        self.next_trb_within(WAIT_SPINS)
+    }
+
+    fn next_trb_within(&mut self, spins: u64) -> Result<Trb, &'static str> {
         let mut found = None;
         let frames = self.frames;
         let index = self.events.dequeue;
         let events = self.events;
-        let seen = wait(|| {
+        let seen = wait_for(spins, || {
             let trb = frames.read_trb(EVENTS, index);
             events.is_new(&trb)
         });
@@ -477,6 +503,116 @@ impl Controller<'_> {
         Ok(&page[..length])
     }
 
+    /// Wait for the Transfer Event that completes `trb` on `slot`/`target`,
+    /// noting port changes on the way; any other event is an error.
+    fn transfer_event(
+        &mut self,
+        slot: u8,
+        target: u8,
+        trb: u64,
+        spins: u64,
+    ) -> Result<device::TransferEvent, &'static str> {
+        loop {
+            let event = self.next_trb_within(spins)?;
+            let Some(transfer) = device::parse_transfer_event(event.words()) else {
+                match layout::parse_event(&event) {
+                    Event::PortStatusChange { port, .. } => {
+                        self.note_port_event(port)?;
+                        continue;
+                    }
+                    _ => return Err("unexpected_event_during_transfer"),
+                }
+            };
+            if transfer.slot != slot || transfer.endpoint != target {
+                return Err("transfer_event_for_other_endpoint");
+            }
+            if transfer.trb != trb || transfer.event_data {
+                return Err("transfer_event_mismatch");
+            }
+            return Ok(transfer);
+        }
+    }
+
+    /// One control request with no data stage on endpoint 0 of `slot`:
+    /// Setup and an IN Status stage, completed with success.
+    fn control_no_data(
+        &mut self,
+        slot: u8,
+        index: usize,
+        ring: &mut TransferRing,
+        packet: device::SetupPacket,
+    ) -> Result<(), &'static str> {
+        let reason = |error: device::DeviceError| error.reason();
+        if packet.length != 0 || packet.device_to_host() {
+            return Err("unsupported_control_transfer");
+        }
+        let ring_role = device_role(index, RING);
+        let first = ring.reserve(2).map_err(reason)?;
+        let cycle = ring.cycle;
+        self.frames
+            .write_words(ring_role, first, device::setup_stage(&packet, cycle));
+        self.frames
+            .write_words(ring_role, first + 1, device::status_stage(None, cycle));
+        let status_address = self.frames.trb_address(ring_role, first + 1);
+        self.regs.ring_doorbell(slot, device::EP0_DCI);
+        let event = self.transfer_event(slot, device::EP0_DCI, status_address, WAIT_SPINS)?;
+        if event.code != device::CC_SUCCESS || event.residual != 0 {
+            return Err("control_request_failed");
+        }
+        Ok(())
+    }
+
+    /// Queue one Normal TRB for `length` bytes on the interrupt IN ring of
+    /// device `index` and ring its doorbell; the address of the TRB is
+    /// returned for `interrupt_report`.
+    fn queue_interrupt_in(
+        &mut self,
+        slot: u8,
+        index: usize,
+        dci: u8,
+        ring: &mut TransferRing,
+        length: u16,
+    ) -> Result<u64, &'static str> {
+        let reason = |error: device::DeviceError| error.reason();
+        let ring_role = device_role(index, INTERRUPT_RING);
+        let buffer_role = device_role(index, BUFFER);
+        if usize::from(length) > PAGE_BYTES {
+            return Err("report_too_long");
+        }
+        self.frames.page(buffer_role).fill(0);
+        let buffer = self
+            .caps
+            .reachable(self.frames.phys[buffer_role])
+            .map_err(|error| error.reason())?;
+        let at = ring.reserve(1).map_err(reason)?;
+        self.frames.write_words(
+            ring_role,
+            at,
+            device::normal_trb(buffer, length, ring.cycle).map_err(reason)?,
+        );
+        self.regs.ring_doorbell(slot, dci);
+        Ok(self.frames.trb_address(ring_role, at))
+    }
+
+    /// The report that completed the Normal TRB at `trb`, success or a
+    /// short packet; anything else is an error.
+    fn interrupt_report(
+        &mut self,
+        slot: u8,
+        index: usize,
+        dci: u8,
+        trb: u64,
+        length: u16,
+        spins: u64,
+    ) -> Result<&'static [u8], &'static str> {
+        let event = self.transfer_event(slot, dci, trb, spins)?;
+        let got = device::transferred(length, event.code, event.residual)
+            .ok_or("interrupt_transfer_failed")?;
+        fence(Ordering::Acquire);
+        let page: &'static [u8; PAGE_BYTES] = self.frames.page(device_role(index, BUFFER));
+        Ok(&page[..usize::from(got)])
+    }
+
     fn note_port_event(&mut self, port: u8) -> Result<(), &'static str> {
         if port == 0 || port > self.caps.ports || self.port_event_count == MAX_RESET_PORTS {
             return Err("port_event_out_of_range");
@@ -506,6 +642,30 @@ struct DeviceEvidence {
     descriptor: DeviceDescriptor,
     config: ConfigSummary,
     transfers: u32,
+    hid: Option<HidEvidence>,
+}
+
+/// A HID device taken from Addressed to Configured and read from.
+struct HidEvidence {
+    slot_state: u32,
+    context_entries: u32,
+    dci: u8,
+    ep_state: u32,
+    interval_field: u32,
+    requests: u32,
+    reports: HidReports,
+}
+
+enum HidReports {
+    /// A boot keyboard in boot protocol with idle 0: one key down, then up.
+    Keyboard {
+        press: BootKeyboardReport,
+        press_length: usize,
+        release: BootKeyboardReport,
+        release_length: usize,
+    },
+    /// Any other HID interface, given an idle period: its first report.
+    Idle { report: [u8; 16], length: usize },
 }
 
 struct Evidence {
@@ -783,10 +943,9 @@ fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'st
     })
 }
 
-/// Address every reset port's device in a slot of its own and read its
-/// device and configuration descriptors over endpoint 0; once all are
-/// done, disable the slots. Nothing is configured: no SET_CONFIGURATION is
-/// sent.
+/// Address every reset port's device in a slot of its own, read its device
+/// and configuration descriptors over endpoint 0, configure a HID device
+/// and read its reports; once all are done, disable the slots.
 fn enumerate(
     controller: &mut Controller<'_>,
     ports: &[Option<PortEvidence>; MAX_RESET_PORTS],
@@ -894,6 +1053,14 @@ fn enumerate(
             device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total),
         )?;
         let config = device::parse_configuration(whole).map_err(reason)?;
+        let descriptor_reads = u32::from(ring.enqueue / 3);
+        let hid = if config.interface_class == device::HID_CLASS {
+            Some(configure_hid(
+                controller, index, slot, port, &config, &mut ring,
+            )?)
+        } else {
+            None
+        };
 
         devices[index] = Some(DeviceEvidence {
             port: port.port,
@@ -903,7 +1070,8 @@ fn enumerate(
             max_packet0,
             descriptor,
             config,
-            transfers: u32::from(ring.enqueue / 3),
+            transfers: descriptor_reads,
+            hid,
         });
     }
     // Every device keeps its slot while the others are enumerated, as a
@@ -920,6 +1088,132 @@ fn enumerate(
         frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
     }
     Ok(devices)
+}
+
+/// Take a HID device from Addressed to Configured and read reports from its
+/// interrupt IN endpoint: Configure Endpoint for that endpoint alone (xHCI
+/// 4.3.5 orders it before the request), SET_CONFIGURATION, then for a boot
+/// keyboard SET_PROTOCOL(boot) and SET_IDLE(0) and two reports, one key
+/// down and all keys up, and for any other HID interface SET_IDLE with a
+/// period and the report that period produces.
+fn configure_hid(
+    controller: &mut Controller<'_>,
+    index: usize,
+    slot: u8,
+    port: &PortEvidence,
+    config: &ConfigSummary,
+    ep0: &mut TransferRing,
+) -> Result<HidEvidence, &'static str> {
+    let reason = |error: device::DeviceError| error.reason();
+    let frames = controller.frames;
+    let caps = controller.caps;
+    let ring_base = caps
+        .reachable(frames.phys[device_role(index, INTERRUPT_RING)])
+        .map_err(|error| error.reason())?;
+    let input = caps
+        .reachable(frames.phys[device_role(index, INPUT)])
+        .map_err(|error| error.reason())?;
+    let (context, dci) =
+        device::configure_interrupt_input(port.port, port.speed, config, ring_base, true)
+            .map_err(reason)?;
+    if config.endpoint_address & 0x80 == 0 {
+        return Err("hid_endpoint_not_in");
+    }
+    let interval_field = (context[(usize::from(dci) + 1) * device::CONTEXT_BYTES / 4] >> 16) & 0xff;
+    frames.write_u32s(device_role(index, INPUT), &context);
+    let (configure_cc, configured) = controller.execute(|cycle| {
+        device::configure_endpoint(input, slot, cycle)
+            .map(Trb::from_words)
+            .map_err(reason)
+    })?;
+    if configure_cc != layout::CC_SUCCESS || configured != slot {
+        return Err("configure_endpoint_failed");
+    }
+    fence(Ordering::Acquire);
+    let output = device_role(index, OUTPUT);
+    let (slot_state, _) = device::slot_output(frames.read_u32(output, 3));
+    let context_entries = frames.read_u32(output, 0) >> 27;
+    let ep_state = device::endpoint_state(
+        frames.read_u32(output, usize::from(dci) * device::CONTEXT_BYTES / 4),
+    );
+    if slot_state != device::SLOT_STATE_CONFIGURED {
+        return Err("slot_not_configured");
+    }
+    if context_entries != u32::from(dci) {
+        return Err("context_entries_not_raised");
+    }
+    if ep_state != device::EP_STATE_RUNNING {
+        return Err("interrupt_endpoint_not_running");
+    }
+
+    let interface = config.interface_number;
+    let mut requests = 0;
+    controller.control_no_data(slot, index, ep0, device::set_configuration(config.value))?;
+    requests += 1;
+    let keyboard = config.interface_subclass == device::HID_SUBCLASS_BOOT
+        && config.interface_protocol == device::HID_PROTOCOL_KEYBOARD;
+    let mut ring = TransferRing::new(TRANSFER_ENTRIES);
+    let length = config.endpoint_max_packet;
+    let reports = if keyboard {
+        controller.control_no_data(slot, index, ep0, device::hid_set_protocol(interface, true))?;
+        controller.control_no_data(slot, index, ep0, device::hid_set_idle(interface, 0))?;
+        requests += 2;
+        if usize::from(length) < device::BOOT_KEYBOARD_REPORT_BYTES {
+            return Err("boot_keyboard_endpoint_too_small");
+        }
+        let trb = controller.queue_interrupt_in(slot, index, dci, &mut ring, length)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_XHCI_HID_WAIT port={} slot={} dci={}\n",
+            port.port, slot, dci
+        ));
+        let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        let press_length = bytes.len();
+        let press = device::parse_boot_keyboard(bytes).map_err(reason)?;
+        if press.is_empty() || press.rollover() {
+            return Err("key_report_without_a_key");
+        }
+        let trb = controller.queue_interrupt_in(slot, index, dci, &mut ring, length)?;
+        let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        let release_length = bytes.len();
+        let release = device::parse_boot_keyboard(bytes).map_err(reason)?;
+        if !release.is_empty() {
+            return Err("key_not_released");
+        }
+        HidReports::Keyboard {
+            press,
+            press_length,
+            release,
+            release_length,
+        }
+    } else {
+        controller.control_no_data(
+            slot,
+            index,
+            ep0,
+            device::hid_set_idle(interface, IDLE_DURATION),
+        )?;
+        requests += 1;
+        let trb = controller.queue_interrupt_in(slot, index, dci, &mut ring, length)?;
+        let bytes = controller.interrupt_report(slot, index, dci, trb, length, WAIT_SPINS)?;
+        let mut report = [0u8; 16];
+        if bytes.is_empty() || bytes.len() > report.len() {
+            return Err("idle_report_length");
+        }
+        report[..bytes.len()].copy_from_slice(bytes);
+        HidReports::Idle {
+            report,
+            length: bytes.len(),
+        }
+    };
+    Ok(HidEvidence {
+        slot_state,
+        context_entries,
+        dci,
+        ep_state,
+        interval_field,
+        requests,
+        reports,
+    })
 }
 
 /// Halt and reset the controller and stop it mastering the bus, whatever
@@ -950,6 +1244,85 @@ fn range(map: &PortMap, major: u8, out: &mut [u8; 8]) -> usize {
         len += 1;
     }
     len
+}
+
+fn hex_bytes(bytes: &[u8], out: &mut [u8; 48]) -> usize {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut len = 0;
+    for byte in bytes.iter().take(out.len() / 2) {
+        out[len] = DIGITS[usize::from(byte >> 4)];
+        out[len + 1] = DIGITS[usize::from(byte & 0xf)];
+        len += 2;
+    }
+    len
+}
+
+fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_CONFIGURED port={} slot={} slot_state={} context_entries={} dci={} ep_state={} interval_field={} set_configuration={} requests={}\n",
+        device.port,
+        device.slot,
+        if hid.slot_state == device::SLOT_STATE_CONFIGURED {
+            "configured"
+        } else {
+            "other"
+        },
+        hid.context_entries,
+        hid.dci,
+        if hid.ep_state == device::EP_STATE_RUNNING {
+            "running"
+        } else {
+            "other"
+        },
+        hid.interval_field,
+        device.config.value,
+        hid.requests,
+    ));
+    match &hid.reports {
+        HidReports::Keyboard {
+            press,
+            press_length,
+            release,
+            release_length,
+        } => {
+            let (mut keys, mut letters) = ([0u8; 48], [0u8; 6]);
+            let mut keys_len = 0;
+            let mut letters_len = 0;
+            for key in press.pressed() {
+                if keys_len > 0 {
+                    keys[keys_len] = b',';
+                    keys_len += 1;
+                }
+                let mut pair = [0u8; 48];
+                let n = hex_bytes(&[key], &mut pair);
+                keys[keys_len..keys_len + n].copy_from_slice(&pair[..n]);
+                keys_len += n;
+                letters[letters_len] = device::usage_letter(key).map_or(b'?', |c| c as u8);
+                letters_len += 1;
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_KEYBOARD port={} protocol=boot idle=0 press_modifiers={:#04x} press_keys={} press_letters={} press_length={} release_empty={} release_length={}\n",
+                device.port,
+                press.modifiers,
+                core::str::from_utf8(&keys[..keys_len]).unwrap_or("?"),
+                core::str::from_utf8(&letters[..letters_len]).unwrap_or("?"),
+                press_length,
+                u8::from(release.is_empty()),
+                release_length,
+            ));
+        }
+        HidReports::Idle { report, length } => {
+            let mut hex = [0u8; 48];
+            let len = hex_bytes(&report[..*length], &mut hex);
+            serial::write_fmt(format_args!(
+                "WOLFOS_XHCI_HID_IDLE port={} idle_ms={} length={} report={}\n",
+                device.port,
+                u32::from(IDLE_DURATION) * 4,
+                length,
+                core::str::from_utf8(&hex[..len]).unwrap_or("?"),
+            ));
+        }
+    }
 }
 
 /// BSP only, interrupts disabled, after the APs park.
@@ -1161,6 +1534,9 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             config.endpoint_interval,
             device.transfers,
         ));
+        if let Some(hid) = &device.hid {
+            report_hid(device, hid);
+        }
     }
     serial::write_fmt(format_args!(
         "WOLFOS_XHCI_OK ports_connected={} events={} stopped=1 registers_cleared={} bus_master_left=0 frames_returned=1 unmapped=1\n",
