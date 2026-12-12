@@ -26,7 +26,12 @@ pub const ROM_MAGIC: [u8; 4] = *b"QXRO";
 /// this parser reads. Producers write the full `sizeof(QXLRom)` there;
 /// only the fields this parser consumes are gated here.
 pub const ROM_PREFIX_BYTES: usize = 28;
-pub const MAX_MODES: usize = 64;
+/// QEMU's producer table holds 37 mode groups × 4 variants (16/32bpp ×
+/// 2 orientations) = 148 entries before VRAM-size filtering; the
+/// default 16 MiB VRAM still enumerates ~120. The storage bound must
+/// cover the producer maximum or real ROMs refuse wholesale (proven
+/// by exact-head CI: mode_count_excessive at the 64 cap).
+pub const MAX_MODES: usize = 160;
 pub const MODE_BYTES: usize = 32;
 
 const OFF_ID: usize = 4;

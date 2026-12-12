@@ -76,7 +76,7 @@ def validate(output: str, exit_code: int) -> bool:
     _channel, modes_txt, current_txt, max_w, max_h, pages_txt = modes[0][1].groups()
     if int(pages_txt) != int(rom[0][1].group(1)) // 4096:
         return False
-    if int(modes_txt) > 64 or int(current_txt) >= int(modes_txt):
+    if int(modes_txt) > 160 or int(current_txt) >= int(modes_txt):
         return False
     if not (0 < int(max_w) <= 16384 and 0 < int(max_h) <= 16384):
         return False

@@ -68,7 +68,11 @@ class QxlRomSmokeTest(unittest.TestCase):
         self.assertTrue(validate(good2p, 33))
 
     def test_modes_above_kernel_cap_fails(self):
-        self.assertFalse(validate(GOOD.replace("modes=6", "modes=65"), 33))
+        self.assertFalse(validate(GOOD.replace("modes=6", "modes=161"), 33))
+
+    def test_producer_scale_mode_count_passes(self):
+        # QEMU's default 16 MiB VRAM enumerates ~120 modes (cap 160).
+        self.assertTrue(validate(GOOD.replace("modes=6", "modes=120"), 33))
 
     def test_duplicate_modes_line_fails(self):
         line = [s for s in GOOD.splitlines()
