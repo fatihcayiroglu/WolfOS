@@ -19,7 +19,14 @@
 //!   wraps three times through its Link TRB and the event ring once,
 //! - finds the connected root hub ports, resets each USB 2 port with a
 //!   device and requires a Port Status Change event for that port and the
-//!   port enabled in U0 afterwards.
+//!   port enabled in U0 afterwards,
+//! - addresses each such device in a slot of its own (Enable Slot, a
+//!   Device Context Base Address Array entry, an input context and Address
+//!   Device), checks the output context reads Addressed with endpoint 0
+//!   running, reads the device descriptor (its first eight bytes, then all
+//!   of it) and the whole configuration descriptor over endpoint 0 control
+//!   transfers, keeps every device's slot while the others are
+//!   enumerated, and then disables the slots.
 //!
 //! It then stops and resets the controller again, checks the ring and array
 //! pointers read back cleared, turns bus mastering off, returns every frame
@@ -27,7 +34,8 @@
 //!
 //! This is a proof flavor, not production binding: DMA goes to kernel frames
 //! without an IOMMU domain, so `driver_security::native_binding_available`
-//! stays false. Events are polled; no device is addressed or configured.
+//! stays false. Events are polled; devices are addressed and identified but
+//! never configured (no SET_CONFIGURATION), so no class driver binds.
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
@@ -38,6 +46,7 @@ use x86_64::structures::paging::{OffsetPageTable, PageTable};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+use crate::xhci_device::{self as device, ConfigSummary, DeviceDescriptor, TransferRing};
 use crate::xhci_layout::{
     self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap, TRB_BYTES,
     Trb,
@@ -70,7 +79,23 @@ const DCBAA: usize = 0;
 const COMMANDS: usize = 1;
 const EVENTS: usize = 2;
 const ERST: usize = 3;
-const FRAMES: usize = 4;
+/// Per addressed device: input context, output device context, endpoint 0
+/// transfer ring and a descriptor buffer.
+const DEVICE_FRAMES: usize = 4;
+const INPUT: usize = 0;
+const OUTPUT: usize = 1;
+const RING: usize = 2;
+const BUFFER: usize = 3;
+const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
+/// Entries in each endpoint 0 transfer ring; four control transfers of
+/// three TRBs fit without a Link TRB.
+const TRANSFER_ENTRIES: u16 = 16;
+/// Longest configuration this proof reads whole.
+const CONFIG_MAX: u16 = 256;
+
+fn device_role(device: usize, frame: usize) -> usize {
+    4 + device * DEVICE_FRAMES + frame
+}
 
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_XHCI_ERROR reason={}\n", reason));
@@ -171,6 +196,15 @@ impl Regs {
         unsafe { (Self::at(DOORBELL_SLOT, self.doorbell) as *mut u32).write_volatile(0) }
     }
 
+    /// Ring the doorbell of `slot` for endpoint `target` (DCI).
+    fn ring_doorbell(self, slot: u8, target: u8) {
+        fence(Ordering::SeqCst);
+        let at = Self::at(DOORBELL_SLOT, self.doorbell + 4 * usize::from(slot));
+        // SAFETY: `run` checked every enabled slot's doorbell lies inside
+        // the mapped doorbell page.
+        unsafe { (at as *mut u32).write_volatile(u32::from(target)) }
+    }
+
     fn usbsts(self) -> u32 {
         self.op(layout::OP_USBSTS)
     }
@@ -258,6 +292,33 @@ impl Frames {
         Trb::from_words(words)
     }
 
+    fn write_words(&self, role: usize, index: u16, words: [u32; 4]) {
+        self.write_trb(role, index, Trb::from_words(words));
+    }
+
+    fn write_u64(&self, role: usize, offset: usize, value: u64) {
+        // SAFETY: the offset lies inside this frame (callers pass a slot
+        // index below 256, so at most 2 KiB).
+        unsafe { ((self.hhdm + self.phys[role] + offset as u64) as *mut u64).write_volatile(value) }
+    }
+
+    fn read_u32(&self, role: usize, index: usize) -> u32 {
+        // SAFETY: callers read context dwords inside this frame.
+        unsafe {
+            ((self.hhdm + self.phys[role]) as *const u32)
+                .add(index)
+                .read_volatile()
+        }
+    }
+
+    fn write_u32s(&self, role: usize, words: &[u32]) {
+        let base = (self.hhdm + self.phys[role]) as *mut u32;
+        for (index, word) in words.iter().enumerate() {
+            // SAFETY: the input context is far smaller than a frame.
+            unsafe { base.add(index).write_volatile(*word) };
+        }
+    }
+
     fn release(&mut self) -> bool {
         let mut released = true;
         while self.count > 0 {
@@ -282,6 +343,11 @@ impl Controller<'_> {
     /// Wait for the next event, hand its entry back and acknowledge the
     /// interrupter, which stays disabled: the driver polls.
     fn next_event(&mut self) -> Result<Event, &'static str> {
+        Ok(layout::parse_event(&self.next_trb()?))
+    }
+
+    /// The next event TRB itself, handed back as `next_event` describes.
+    fn next_trb(&mut self) -> Result<Trb, &'static str> {
         let mut found = None;
         let frames = self.frames;
         let index = self.events.dequeue;
@@ -306,7 +372,7 @@ impl Controller<'_> {
         self.regs.ir_write64(layout::IR_ERDP, erdp);
         self.regs.ir_write(layout::IR_IMAN, layout::IMAN_IP);
         self.regs.op_write(layout::OP_USBSTS, layout::USBSTS_EINT);
-        Ok(layout::parse_event(&trb))
+        Ok(trb)
     }
 
     /// Place one command, ring doorbell 0 and wait for its completion,
@@ -343,6 +409,74 @@ impl Controller<'_> {
         }
     }
 
+    /// One IN control transfer on endpoint 0 of `slot`: Setup, Data and
+    /// Status stages, the doorbell, and exactly one Transfer Event naming
+    /// the Status stage with no residue. A short packet is an error.
+    fn control_in(
+        &mut self,
+        slot: u8,
+        index: usize,
+        ring: &mut TransferRing,
+        packet: device::SetupPacket,
+    ) -> Result<&'static [u8], &'static str> {
+        let reason = |error: device::DeviceError| error.reason();
+        let ring_role = device_role(index, RING);
+        let buffer_role = device_role(index, BUFFER);
+        let length = usize::from(packet.length);
+        if length == 0 || length > PAGE_BYTES || !packet.device_to_host() {
+            return Err("unsupported_control_transfer");
+        }
+        self.frames.page(buffer_role).fill(0);
+        let buffer = self
+            .caps
+            .reachable(self.frames.phys[buffer_role])
+            .map_err(|error| error.reason())?;
+        let first = ring.reserve(3).map_err(reason)?;
+        let cycle = ring.cycle;
+        self.frames
+            .write_words(ring_role, first, device::setup_stage(&packet, cycle));
+        self.frames.write_words(
+            ring_role,
+            first + 1,
+            device::data_stage(buffer, packet.length, true, cycle).map_err(reason)?,
+        );
+        self.frames.write_words(
+            ring_role,
+            first + 2,
+            device::status_stage(Some(true), cycle),
+        );
+        let status_address = self.frames.trb_address(ring_role, first + 2);
+        self.regs.ring_doorbell(slot, device::EP0_DCI);
+        loop {
+            let trb = self.next_trb()?;
+            let Some(event) = device::parse_transfer_event(trb.words()) else {
+                match layout::parse_event(&trb) {
+                    Event::PortStatusChange { port, .. } => {
+                        self.note_port_event(port)?;
+                        continue;
+                    }
+                    _ => return Err("unexpected_event_during_transfer"),
+                }
+            };
+            if event.slot != slot || event.endpoint != device::EP0_DCI {
+                return Err("transfer_event_for_other_endpoint");
+            }
+            if event.code == device::CC_SHORT_PACKET {
+                return Err("short_descriptor");
+            }
+            if event.code != device::CC_SUCCESS {
+                return Err("control_transfer_failed");
+            }
+            if event.trb != status_address || event.event_data || event.residual != 0 {
+                return Err("transfer_event_mismatch");
+            }
+            break;
+        }
+        fence(Ordering::Acquire);
+        let page: &'static [u8; PAGE_BYTES] = self.frames.page(buffer_role);
+        Ok(&page[..length])
+    }
+
     fn note_port_event(&mut self, port: u8) -> Result<(), &'static str> {
         if port == 0 || port > self.caps.ports || self.port_event_count == MAX_RESET_PORTS {
             return Err("port_event_out_of_range");
@@ -363,6 +497,17 @@ struct PortEvidence {
     event_port: u8,
 }
 
+struct DeviceEvidence {
+    port: u8,
+    speed: u32,
+    slot: u8,
+    address: u8,
+    max_packet0: u8,
+    descriptor: DeviceDescriptor,
+    config: ConfigSummary,
+    transfers: u32,
+}
+
 struct Evidence {
     caps: Capabilities,
     map: PortMap,
@@ -379,6 +524,7 @@ struct Evidence {
     events: u64,
     connected: usize,
     ports: [Option<PortEvidence>; MAX_RESET_PORTS],
+    devices: [Option<DeviceEvidence>; MAX_RESET_PORTS],
     registers_cleared: bool,
 }
 
@@ -592,6 +738,12 @@ fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'st
     if event_wraps < 1 {
         return Err("event_ring_did_not_wrap");
     }
+    // The counters above describe the controller proof; enumeration adds
+    // its own commands, transfers and events after them.
+    let devices = enumerate(&mut controller, &ports, max_slots)?;
+    if controller.port_event_count != 0 {
+        return Err("port_event_during_enumeration");
+    }
     // Nothing further may be pending.
     if controller
         .events
@@ -626,8 +778,148 @@ fn run(frames: &Frames, regs: Regs, caps: Capabilities) -> Result<Evidence, &'st
         events: events_consumed,
         connected,
         ports,
+        devices,
         registers_cleared,
     })
+}
+
+/// Address every reset port's device in a slot of its own and read its
+/// device and configuration descriptors over endpoint 0; once all are
+/// done, disable the slots. Nothing is configured: no SET_CONFIGURATION is
+/// sent.
+fn enumerate(
+    controller: &mut Controller<'_>,
+    ports: &[Option<PortEvidence>; MAX_RESET_PORTS],
+    max_slots: u32,
+) -> Result<[Option<DeviceEvidence>; MAX_RESET_PORTS], &'static str> {
+    let error = |error: layout::LayoutError| error.reason();
+    let reason = |error: device::DeviceError| error.reason();
+    let frames = controller.frames;
+    let caps = controller.caps;
+    let regs = controller.regs;
+    if caps.context_bytes != device::CONTEXT_BYTES {
+        return Err("64_byte_contexts_unsupported");
+    }
+    let mut devices: [Option<DeviceEvidence>; MAX_RESET_PORTS] = [None, None, None, None];
+    for (index, port) in ports.iter().enumerate() {
+        let Some(port) = port else { continue };
+        let (enable_cc, slot) = controller.execute(|cycle| Ok(layout::enable_slot(cycle)))?;
+        if enable_cc != layout::CC_SUCCESS || slot == 0 || u32::from(slot) > max_slots {
+            return Err("enable_slot_for_device_failed");
+        }
+        if devices.iter().flatten().any(|device| device.slot == slot) {
+            return Err("slot_reused_while_enabled");
+        }
+        if page_of(regs.doorbell + 4 * usize::from(slot)) != page_of(regs.doorbell) {
+            return Err("doorbell_outside_page");
+        }
+        let output = caps
+            .reachable(frames.phys[device_role(index, OUTPUT)])
+            .map_err(error)?;
+        let input = caps
+            .reachable(frames.phys[device_role(index, INPUT)])
+            .map_err(error)?;
+        let ring_base = caps
+            .reachable(frames.phys[device_role(index, RING)])
+            .map_err(error)?;
+        frames.write_u64(DCBAA, 8 * usize::from(slot), output);
+        let context =
+            device::input_context(port.port, port.speed, ring_base, true).map_err(reason)?;
+        frames.write_u32s(device_role(index, INPUT), &context);
+        let (address_cc, addressed) = controller.execute(|cycle| {
+            device::address_device(input, slot, false, cycle)
+                .map(Trb::from_words)
+                .map_err(reason)
+        })?;
+        if address_cc != layout::CC_SUCCESS || addressed != slot {
+            return Err("address_device_failed");
+        }
+        fence(Ordering::Acquire);
+        let (state, address) = device::slot_output(frames.read_u32(device_role(index, OUTPUT), 3));
+        let ep0_state = device::endpoint_state(
+            frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4),
+        );
+        if state != device::SLOT_STATE_ADDRESSED || address == 0 {
+            return Err("slot_not_addressed");
+        }
+        if ep0_state != device::EP_STATE_RUNNING {
+            return Err("endpoint0_not_running");
+        }
+
+        let mut ring = TransferRing::new(TRANSFER_ENTRIES);
+        let prefix = controller.control_in(
+            slot,
+            index,
+            &mut ring,
+            device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, 8),
+        )?;
+        let max_packet0 = device::max_packet0_from_prefix(prefix).map_err(reason)?;
+        // Evaluate Context is not implemented: a device whose endpoint 0
+        // differs from the speed's default is refused, not guessed at.
+        if u16::from(max_packet0) != device::default_max_packet0(port.speed).map_err(reason)? {
+            return Err("max_packet0_differs_from_default");
+        }
+        let bytes = controller.control_in(
+            slot,
+            index,
+            &mut ring,
+            device::get_descriptor(
+                device::DESCRIPTOR_DEVICE,
+                0,
+                device::DEVICE_DESCRIPTOR_BYTES,
+            ),
+        )?;
+        let descriptor = device::parse_device_descriptor(bytes).map_err(reason)?;
+        if descriptor.max_packet0 != max_packet0 || descriptor.configurations == 0 {
+            return Err("device_descriptor_inconsistent");
+        }
+        let header = controller.control_in(
+            slot,
+            index,
+            &mut ring,
+            device::get_descriptor(
+                device::DESCRIPTOR_CONFIGURATION,
+                0,
+                device::CONFIG_HEADER_BYTES,
+            ),
+        )?;
+        let total = device::config_total_length(header).map_err(reason)?;
+        if total > CONFIG_MAX {
+            return Err("configuration_too_long");
+        }
+        let whole = controller.control_in(
+            slot,
+            index,
+            &mut ring,
+            device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total),
+        )?;
+        let config = device::parse_configuration(whole).map_err(reason)?;
+
+        devices[index] = Some(DeviceEvidence {
+            port: port.port,
+            speed: port.speed,
+            slot,
+            address,
+            max_packet0,
+            descriptor,
+            config,
+            transfers: u32::from(ring.enqueue / 3),
+        });
+    }
+    // Every device keeps its slot while the others are enumerated, as a
+    // driver serving them all would; only then are the slots disabled.
+    // QEMU hands out the lowest free slot, so disabling each slot before
+    // the next Enable Slot would give every device slot 1.
+    for device in devices.iter().flatten() {
+        let slot = device.slot;
+        let (disable_cc, _) = controller
+            .execute(|cycle| layout::disable_slot(slot, cycle).map_err(|error| error.reason()))?;
+        if disable_cc != layout::CC_SUCCESS {
+            return Err("disable_device_slot_failed");
+        }
+        frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
+    }
+    Ok(devices)
 }
 
 /// Halt and reset the controller and stop it mastering the bus, whatever
@@ -838,6 +1130,36 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             port.event_port,
             u8::from(port.enabled_after),
             port.link_after,
+        ));
+    }
+    for device in evidence.devices.iter().flatten() {
+        let descriptor = device.descriptor;
+        let config = device.config;
+        serial::write_fmt(format_args!(
+            "WOLFOS_XHCI_DEVICE port={} slot={} address={} slot_state=addressed ep0=running speed={} max_packet0={} usb={:#06x} class={:#04x} vendor={:#06x} product={:#06x} release={:#06x} configurations={} config={} interfaces={} total={} if_class={:#04x} if_subclass={:#04x} if_protocol={:#04x} hid={} endpoint={:#04x} type={} ep_max_packet={} interval={} transfers={} disabled=1\n",
+            device.port,
+            device.slot,
+            device.address,
+            layout::speed_name(device.speed),
+            device.max_packet0,
+            descriptor.usb,
+            descriptor.class,
+            descriptor.vendor,
+            descriptor.product,
+            descriptor.device,
+            descriptor.configurations,
+            config.value,
+            config.interfaces,
+            config.total,
+            config.interface_class,
+            config.interface_subclass,
+            config.interface_protocol,
+            config.hid_descriptors,
+            config.endpoint_address,
+            device::endpoint_type_name(config.endpoint_attributes),
+            config.endpoint_max_packet,
+            config.endpoint_interval,
+            device.transfers,
         ));
     }
     serial::write_fmt(format_args!(

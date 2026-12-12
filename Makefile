@@ -1092,6 +1092,8 @@ test:
 	$(OUT)/nvme_layout_tests
 	rustc --edition=2024 --test kernel/src/xhci_layout.rs -o $(OUT)/xhci_layout_tests
 	$(OUT)/xhci_layout_tests
+	rustc --edition=2024 --test kernel/src/xhci_device.rs -o $(OUT)/xhci_device_tests
+	$(OUT)/xhci_device_tests
 	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
 	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests

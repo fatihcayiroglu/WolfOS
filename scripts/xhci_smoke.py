@@ -9,12 +9,17 @@ kernel frames, run it, complete 20 No-Op commands, Enable Slot and Disable
 Slot, have Disable Slot for a never-enabled slot refused as Slot Not
 Enabled, wrap the command ring three times and the event ring once, then
 reset both connected USB 2 ports, see a Port Status Change event for each
-and find each enabled in U0. Finally it stops and resets the controller,
+and find each enabled in U0. It then addresses each device in a slot of
+its own, reads its device descriptor (first eight bytes, then all of it)
+and its whole configuration descriptor over endpoint 0, keeping every slot
+enabled until all devices are done, then disables the slots. Finally it stops and resets the controller,
 checks that the reset cleared its ring and array pointers, turns bus
 mastering off and gives back its frames and mappings.
 
 The expected port numbers, capability values and protocol ranges come from
-QEMU 8.2.2's hcd-xhci model, not from anything the kernel prints.
+QEMU 8.2.2's hcd-xhci model, and the descriptors from its dev-hid and desc
+models (high-speed descriptors, msos-desc on, so bcdUSB reads 0x0200), not from anything
+the kernel prints.
 """
 from pathlib import Path
 import re
@@ -30,6 +35,23 @@ EVENT_ENTRIES = 16
 COMMANDS = NOOPS + 3
 # QEMU: usb3 ports 1-4 come first, so USB 2 port n is root hub port 4 + n.
 DEVICES = (("usb-kbd", 1), ("usb-tablet", 3))
+# Per device, in port order: slot (QEMU hands out the lowest free slot and
+# the address it sets is the slot number), and interface class, subclass
+# and protocol (HID boot keyboard; HID tablet, no boot protocol).
+# slot, address, interface class/subclass/protocol and bInterval per port:
+# the boot keyboard polls every 2^(7-1) microframes, the tablet every 2^(4-1).
+EXPECTED_DEVICES = {
+    5: ("1", "1", "0x03", "0x01", "0x01", "7"),
+    7: ("2", "2", "0x03", "0x00", "0x00", "4"),
+}
+# Shared by both QEMU HID devices, which QEMU attaches at high speed with its
+# high-speed descriptors (CI run 48944697174 reported speed=high).
+EXPECTED_DESCRIPTOR = {
+    "speed": "high", "max_packet0": "64", "usb": "0x0200", "class": "0x00",
+    "vendor": "0x0627", "product": "0x0001", "release": "0x0000", "configurations": "1",
+    "config": "1", "interfaces": "1", "total": "34", "hid": "1", "endpoint": "0x81",
+    "type": "interrupt", "ep_max_packet": "8", "transfers": "4",
+}
 EXPECTED_PORTS = tuple(4 + usb2_port for _, usb2_port in DEVICES)
 CC_SUCCESS = 1
 CC_SLOT_NOT_ENABLED = 11
@@ -73,6 +95,20 @@ PORT = re.compile(
     r"(?m)^WOLFOS_XHCI_PORT port=([0-9]+) protocol=usb([23]) speed=([a-z]+) "
     r"enabled_before=([01]) reset=([01]) event_port=([0-9]+) enabled_after=([01]) "
     r"link_after=([0-9]+)\r?$"
+)
+DEVICE = re.compile(
+    r"(?m)^WOLFOS_XHCI_DEVICE port=(?P<port>[0-9]+) slot=(?P<slot>[0-9]+) "
+    r"address=(?P<address>[0-9]+) slot_state=addressed ep0=running speed=(?P<speed>[a-z]+) "
+    r"max_packet0=(?P<max_packet0>[0-9]+) usb=(?P<usb>0x[0-9a-f]{4}) "
+    r"class=(?P<class>0x[0-9a-f]{2}) vendor=(?P<vendor>0x[0-9a-f]{4}) "
+    r"product=(?P<product>0x[0-9a-f]{4}) release=(?P<release>0x[0-9a-f]{4}) "
+    r"configurations=(?P<configurations>[0-9]+) config=(?P<config>[0-9]+) "
+    r"interfaces=(?P<interfaces>[0-9]+) total=(?P<total>[0-9]+) "
+    r"if_class=(?P<if_class>0x[0-9a-f]{2}) if_subclass=(?P<if_subclass>0x[0-9a-f]{2}) "
+    r"if_protocol=(?P<if_protocol>0x[0-9a-f]{2}) hid=(?P<hid>[0-9]+) "
+    r"endpoint=(?P<endpoint>0x[0-9a-f]{2}) type=(?P<type>[a-z]+) "
+    r"ep_max_packet=(?P<ep_max_packet>[0-9]+) interval=(?P<interval>[0-9]+) "
+    r"transfers=(?P<transfers>[0-9]+) disabled=1\r?$"
 )
 OK = re.compile(
     r"(?m)^WOLFOS_XHCI_OK ports_connected=([0-9]+) events=([0-9]+) stopped=1 "
@@ -153,7 +189,27 @@ def check_evidence(output: str) -> str | None:
             return f"port {number} not enabled in U0 after reset"
     if tuple(seen) != EXPECTED_PORTS:
         return f"connected ports {seen}, want {list(EXPECTED_PORTS)}"
-    order = [m.start() for m in (begin, caps, protocols, reset, commands, ports[0], ports[-1], ok)]
+    devices = list(DEVICE.finditer(output))
+    if len(devices) != len(DEVICES) or output.count("WOLFOS_XHCI_DEVICE") != len(DEVICES):
+        return f"{len(devices)} well-formed DEVICE lines, want {len(DEVICES)}"
+    addressed = []
+    for found in devices:
+        port = int(found["port"])
+        addressed.append(port)
+        want = EXPECTED_DEVICES.get(port)
+        if want is None:
+            return f"device addressed on unexpected port {port}"
+        got = (found["slot"], found["address"], found["if_class"], found["if_subclass"],
+               found["if_protocol"], found["interval"])
+        if got != want:
+            return f"port {port} slot/address/interface/interval {got}, want {want}"
+        for field, value in EXPECTED_DESCRIPTOR.items():
+            if found[field] != value:
+                return f"port {port} {field}={found[field]}, want {value}"
+    if tuple(addressed) != EXPECTED_PORTS:
+        return f"devices addressed on ports {addressed}, want {list(EXPECTED_PORTS)}"
+    order = [m.start() for m in (begin, caps, protocols, reset, commands, ports[0], ports[-1],
+                                 devices[0], devices[-1], ok)]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
@@ -198,8 +254,9 @@ def run(iso: Path) -> bool:
         print(
             "PASS: native xHCI driver reset QEMU's controller, ran its command and event rings "
             "through three and one wraps, enabled and disabled a slot, had a never-enabled slot "
-            "refused, reset both connected USB 2 ports with a Port Status Change event each and "
-            "stopped the controller with its pointers cleared"
+            "refused, reset both connected USB 2 ports with a Port Status Change event each, "
+            "addressed the keyboard and the tablet and read their device and configuration "
+            "descriptors over endpoint 0, and stopped the controller with its pointers cleared"
         )
         return True
 
