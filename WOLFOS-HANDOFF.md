@@ -133,6 +133,14 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   Critical/High on final tree; the proof-bundle producer seam is
   caller-counted until the hardware validator stage exists — do not
   wire a loader to bundles from any other source. Human review gates all.
+  Follow-up (2026-12-12): construction sealed — `DmaProofBundle` now
+  lives in the private `dma_proof` submodule with `pub(super)` gate
+  tokens; domain/segment/ledger-instance/lease-generation are derived
+  from a live ledger claim at collect time and re-verified live at
+  authorization (stale bundles die on domain re-claim). ECC rust +
+  security re-reviews on the sealing diff: no Critical/High (one HIGH
+  claim on `from_validated_runtime` triaged as not a bypass —
+  `AuthorizationEvidence` fields are private with no constructor).
 
 ## Local toolchain findings (2026-12-11, this machine)
 

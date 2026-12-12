@@ -37,20 +37,40 @@ production yet, so DMA stays denied and nothing binds.
   `permits_dma=0 dma=0`.
 - The only path to permitting DMA evidence is
   `DmaIsolationEvidence::from_validated_runtime` over a `DmaProofBundle`:
-  private-field runtime counts collected for one PCI location (tables
+  per-gate proof tokens collected for one PCI location (tables
   examined/required, units enabled/declared, interrupt-remapping
-  enabled/required, group devices isolated/checked, domains attached,
+  enabled/required, group devices isolated/checked for the segment,
   mappings validated/required), refused unless every pair covers fully
-  and non-zero (re-validated again in `from_validated_runtime`).
+  and non-zero (re-validated again in `from_validated_runtime`); the
+  domain attachment itself is proven structurally by the live ledger
+  claim the bundle was collected from, not by a count. Note
+  `from_validated_runtime` alone checks only those immutable counts —
+  the live ledger/generation/domain recheck happens in
+  `authorize_selected_driver`, which is the only sanctioned gate.
+  That is not a bypass: permitting evidence must be wrapped in an
+  `AuthorizationEvidence`, whose fields are private with no
+  constructor, so no code outside `driver_security` can feed
+  `authorize_native_driver` a permitting value (independent security
+  review, 2026-12-12).
   Authorization additionally requires the bundle location to equal the
   bound device location AND a live `DmaDomain` lease for the bound
   segment with the bundle's domain, owned by the bound location — a
   bundle minted for one domain cannot authorize a device attached to
-  another. Known pre-wiring limitation (independent security review):
-  `DmaProofBundle::collect` is the designated producer seam and has no
-  production caller; its counts are caller-supplied until the hardware
-  validator stage wires real runtime actions into it. Do not wire a
-  loader to bundles from any other source.
+  another. Construction is sealed: `DmaProofBundle` lives in the
+  private `dma_proof` child module of `driver_security` (only the
+  bundle type is re-exported `pub(crate)` for inspection), its
+  per-gate proof tokens and `collect` are `pub(super)` (visible only
+  inside the `driver_security` subtree, the future
+  hardware-validator home), and
+  domain/segment/ledger-instance/lease-generation are derived from a
+  live ledger claim at collect time — never caller-chosen.
+  Authorization re-verifies ledger instance and lease generation
+  live, so stale bundles die when a domain is re-claimed and foreign
+  bundles die across ledgers. Remaining producer contract: subtree
+  validators must mint gate tokens only after performing the real
+  VT-d/AMD-Vi runtime operations; no production caller exists yet,
+  so DMA stays denied. Do not wire a loader to bundles from any
+  other source.
 - PCI header-type validation precedes subsystem interpretation: only
   type-0 headers carry subsystem vendor/device at config offset 0x2C.
   Discovery masks the multifunction bit, skips identity capture for

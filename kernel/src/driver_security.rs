@@ -514,14 +514,19 @@ pub fn authorize_selected_driver<const N: usize>(
     // detection-only state carries no proof bundle and never passes.
     // The bundle's domain must additionally be backed by a live
     // DmaDomain lease for the bound segment owned by the bound
-    // location, so a bundle minted for one domain cannot authorize a
-    // device attached to (or detached from) another.
+    // location, from the same ledger instance and at the same lease
+    // generation the bundle captured — so a bundle minted for one
+    // domain, one ledger, or a since-replaced attachment cannot
+    // authorize a device attached to (or detached from) another, and
+    // stale bundles die when the domain is re-claimed.
     let Some(bundle) = dma_proof else {
         return Err(DriverError::IsolationUnavailable);
     };
     if bundle.location() != binding.location
+        || bundle.ledger_id() != ledger.id
         || !leases.iter().any(|lease| {
-            ledger.owns_domain(*lease, binding.location.segment, bundle.domain())
+            lease.generation() == bundle.domain_generation()
+                && ledger.owns_domain(*lease, binding.location.segment, bundle.domain())
         })
     {
         return Err(DriverError::IsolationUnavailable);
@@ -769,6 +774,14 @@ impl DmaIsolationEvidence {
     /// defense in depth; `None` if any pair is incomplete. See
     /// [`DmaProofBundle::collect`] for the producer contract and its
     /// current no-production-caller limitation.
+    ///
+    /// This conversion checks only the bundle's immutable counts —
+    /// location, ledger instance and live-domain re-verification
+    /// happen in `authorize_selected_driver`, the only sanctioned
+    /// gate. That is not a bypass: permitting evidence must be
+    /// wrapped in an `AuthorizationEvidence`, whose fields are
+    /// private with no constructor, so no code outside this module
+    /// can feed `authorize_native_driver` a permitting value.
     pub const fn from_validated_runtime(bundle: &DmaProofBundle) -> Option<Self> {
         if !bundle.counts_complete() {
             return None;
@@ -814,114 +827,196 @@ pub struct DmaEvidenceReport {
     pub first_missing_gate: &'static str,
 }
 
-/// Counts of runtime actions a future isolation stage performed for one
-/// PCI location, each paired with the total it must cover. Fields are
-/// private; the only constructor is [`Self::collect`], which refuses
-/// partial or zero coverage for any gate and any segment/location
-/// mismatch. Constructing a bundle is the act of having run those
-/// validators against live hardware state; a bundle for one location
-/// is rejected for another at authorization time.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DmaProofBundle {
-    location: PciLocation,
-    domain: u16,
-    tables_examined: u32,
-    tables_required: u32,
-    units_enabled: u32,
-    units_declared: u32,
-    int_remap_enabled: u32,
-    int_remap_required: u32,
-    group_devices_isolated: u32,
-    group_devices_checked: u32,
-    domains_attached: u32,
-    mappings_validated: u32,
-    mappings_required: u32,
-}
+/// Sealed construction of DMA proof bundles.
+///
+/// `DmaProofBundle` values are minted only inside this subtree: the
+/// module itself is private to `driver_security`, only the bundle
+/// type is re-exported `pub(crate)` for inspection, and its per-gate
+/// proof tokens and `collect` are `pub(super)`-visible, so code
+/// outside `driver_security` (the future loader, PCI/IOMMU
+/// detection callers) cannot fabricate counts that merely look valid.
+/// Each gate token is minted by a `validate` constructor in this
+/// module that a future hardware-validator stage must call *after*
+/// performing the corresponding VT-d/AMD-Vi runtime operation and
+/// counting its results; there is deliberately no production caller
+/// yet, so production DMA evidence remains denied. The bundle's
+/// domain, segment, ledger instance and lease generation are not
+/// caller-chosen at all: they are derived at collect time from a live
+/// ledger DmaDomain claim, and authorization re-verifies them live.
+mod dma_proof {
+    use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 
-impl DmaProofBundle {
-    /// Structured runtime counts (not booleans): every `*_checked /
-    /// *_examined / *_enabled / *_isolated / *_attached / *_validated`
-    /// count must equal its required/declared counterpart and be
-    /// non-zero, and `location.segment` is the segment the counts were
-    /// gathered for. Any mismatch is `IsolationUnavailable`.
-    ///
-    /// Producer contract (pre-wiring blocker, recorded in ADR-0115):
-    /// this constructor is the designated seam for a future hardware
-    /// validator stage, and it has NO production caller yet. Counts
-    /// passed here are caller-supplied; nothing in this function reads
-    /// hardware. It must only be called by code that just performed the
-    /// corresponding VT-d/AMD-Vi runtime actions and counted them. Do
-    /// not wire a loader to bundles from any other source.
-    #[allow(clippy::too_many_arguments)]
-    pub const fn collect(
-        location: PciLocation,
-        domain: u16,
-        tables_examined: u32,
-        tables_required: u32,
-        units_enabled: u32,
-        units_declared: u32,
-        int_remap_enabled: u32,
-        int_remap_required: u32,
-        group_devices_isolated: u32,
-        group_devices_checked: u32,
-        domains_attached: u32,
-        mappings_validated: u32,
-        mappings_required: u32,
-    ) -> Result<Self, DriverError> {
-        if location.device >= 32
-            || location.function >= 8
-            || !Self::count_complete(tables_examined, tables_required)
-            || !Self::count_complete(units_enabled, units_declared)
-            || !Self::count_complete(int_remap_enabled, int_remap_required)
-            || !Self::count_complete(group_devices_isolated, group_devices_checked)
-            || domains_attached != 1
-            || !Self::count_complete(mappings_validated, mappings_required)
-        {
-            return Err(DriverError::IsolationUnavailable);
-        }
-        Ok(Self {
-            location,
-            domain,
-            tables_examined,
-            tables_required,
-            units_enabled,
-            units_declared,
-            int_remap_enabled,
-            int_remap_required,
-            group_devices_isolated,
-            group_devices_checked,
-            domains_attached,
-            mappings_validated,
-            mappings_required,
-        })
-    }
-
-    const fn count_complete(done: u32, required: u32) -> bool {
+    const fn complete(done: u32, required: u32) -> bool {
         done == required && required > 0
     }
 
-    /// Defense-in-depth re-validation of every count pair.
-    pub const fn counts_complete(&self) -> bool {
-        Self::count_complete(self.tables_examined, self.tables_required)
-            && Self::count_complete(self.units_enabled, self.units_declared)
-            && Self::count_complete(self.int_remap_enabled, self.int_remap_required)
-            && Self::count_complete(
-                self.group_devices_isolated,
-                self.group_devices_checked,
-            )
-            && self.domains_attached == 1
-            && Self::count_complete(self.mappings_validated, self.mappings_required)
+    macro_rules! gate_token {
+        ($name:ident, $done:ident, $doc:expr) => {
+            #[doc = $doc]
+            #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+            pub(super) struct $name {
+                $done: u32,
+                required: u32,
+            }
+            impl $name {
+                /// Mint after the runtime operation was performed and
+                /// its results counted; refuses partial/zero coverage.
+                pub(super) const fn validate(
+                    done: u32,
+                    required: u32,
+                ) -> Result<Self, DriverError> {
+                    if !complete(done, required) {
+                        return Err(DriverError::IsolationUnavailable);
+                    }
+                    Ok(Self { $done: done, required })
+                }
+                const fn is_complete(&self) -> bool {
+                    complete(self.$done, self.required)
+                }
+            }
+        };
     }
 
-    pub const fn location(&self) -> PciLocation {
-        self.location
+    gate_token!(
+        TablesValidated,
+        examined,
+        "Remapping/root tables were examined against hardware state."
+    );
+    gate_token!(
+        UnitEnableProof,
+        enabled,
+        "IOMMU units were enabled by this OS (firmware state never counts)."
+    );
+    gate_token!(
+        InterruptRemapProof,
+        enabled,
+        "Interrupt remapping was enabled on every required unit."
+    );
+    gate_token!(
+        MappingsValidated,
+        validated,
+        "Every required DMA mapping was validated in the tables."
+    );
+
+    /// Isolation-group proof bound to one segment: every device in the
+    /// group was checked to be isolated in that segment's IOMMU.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct GroupIsolationProof {
+        segment: u16,
+        isolated: u32,
+        checked: u32,
     }
 
-    pub const fn domain(&self) -> u16 {
-        self.domain
+    impl GroupIsolationProof {
+        pub(super) const fn validate(
+            segment: u16,
+            isolated: u32,
+            checked: u32,
+        ) -> Result<Self, DriverError> {
+            if !complete(isolated, checked) {
+                return Err(DriverError::IsolationUnavailable);
+            }
+            Ok(Self { segment, isolated, checked })
+        }
+
+        const fn is_complete(&self) -> bool {
+            complete(self.isolated, self.checked)
+        }
+    }
+
+    /// Proof bundle for one bound device: gate tokens plus the domain
+    /// attachment derived from a live ledger claim (location = lease
+    /// owner, segment/domain from the claim, ledger instance and lease
+    /// generation captured for stale/replay rejection at authorize
+    /// time). Fields are private; `collect` is the only constructor.
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DmaProofBundle {
+        location: PciLocation,
+        domain: u16,
+        ledger_id: u64,
+        domain_generation: u64,
+        tables: TablesValidated,
+        units: UnitEnableProof,
+        int_remap: InterruptRemapProof,
+        group: GroupIsolationProof,
+        mappings: MappingsValidated,
+    }
+
+    impl DmaProofBundle {
+        /// Collect a bundle from validated gate tokens plus a live
+        /// DmaDomain lease. The ledger is the authority for the
+        /// domain: segment/domain, ledger instance and generation are
+        /// read back from the claim, never supplied by the caller.
+        /// Visible only within the `driver_security` subtree (the
+        /// future hardware-validator home); no production caller
+        /// exists yet, which is exactly why DMA stays denied.
+        pub(super) fn collect<const N: usize>(
+            ledger: &ResourceLedger<N>,
+            domain_lease: ResourceLease,
+            tables: TablesValidated,
+            units: UnitEnableProof,
+            int_remap: InterruptRemapProof,
+            group: GroupIsolationProof,
+            mappings: MappingsValidated,
+        ) -> Result<Self, DriverError> {
+            let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
+                return Err(DriverError::IsolationUnavailable);
+            };
+            let location = domain_lease.owner();
+            if location.segment != segment
+                || location.device >= 32
+                || location.function >= 8
+                || group.segment != segment
+                || !tables.is_complete()
+                || !units.is_complete()
+                || !int_remap.is_complete()
+                || !group.is_complete()
+                || !mappings.is_complete()
+            {
+                return Err(DriverError::IsolationUnavailable);
+            }
+            Ok(Self {
+                location,
+                domain,
+                ledger_id: domain_lease.ledger_id(),
+                domain_generation: domain_lease.generation(),
+                tables,
+                units,
+                int_remap,
+                group,
+                mappings,
+            })
+        }
+
+        /// Defense-in-depth re-validation of every gate token.
+        pub const fn counts_complete(&self) -> bool {
+            self.tables.is_complete()
+                && self.units.is_complete()
+                && self.int_remap.is_complete()
+                && self.group.is_complete()
+                && self.mappings.is_complete()
+        }
+
+        pub const fn location(&self) -> PciLocation {
+            self.location
+        }
+
+        pub const fn domain(&self) -> u16 {
+            self.domain
+        }
+
+        pub const fn ledger_id(&self) -> u64 {
+            self.ledger_id
+        }
+
+        pub const fn domain_generation(&self) -> u64 {
+            self.domain_generation
+        }
     }
 }
+
+pub(crate) use dma_proof::DmaProofBundle;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {
@@ -1043,6 +1138,14 @@ impl ResourceLease {
     pub const fn owner(&self) -> PciLocation {
         self.owner
     }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub const fn ledger_id(&self) -> u64 {
+        self.ledger_id
+    }
 }
 
 /// Fixed-capacity ownership ledger. The caller must serialize access; the
@@ -1056,6 +1159,8 @@ pub struct ResourceLedger<const N: usize> {
     id: u64,
 }
 
+// Relaxed is sufficient: only uniqueness of ledger IDs matters, no
+// happens-before synchronization is derived from the counter.
 static NEXT_LEDGER_ID: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(1);
 
@@ -1123,6 +1228,30 @@ impl<const N: usize> ResourceLedger<N> {
                     if claim.owner == lease.owner
                         && claim.generation == lease.generation
             )
+    }
+
+    /// The `(segment, domain)` this live lease actually claims, read
+    /// back from the ledger claim itself. `None` for stale, foreign or
+    /// non-domain leases. This is how a DMA proof bundle derives its
+    /// domain instead of trusting a caller-supplied number.
+    pub(crate) fn domain_of(&self, lease: ResourceLease) -> Option<(u16, u16)> {
+        if lease.ledger_id != self.id {
+            return None;
+        }
+        match self.claims.get(lease.slot) {
+            Some(Some(claim))
+                if claim.owner == lease.owner
+                    && claim.generation == lease.generation =>
+            {
+                match claim.resource {
+                    HardwareResource::DmaDomain { segment, domain } => {
+                        Some((segment, domain))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// True only while this live lease claims exactly the DMA domain
@@ -1765,9 +1894,24 @@ mod tests {
         }
     }
 
-    fn full_proof_bundle(location: PciLocation) -> DmaProofBundle {
-        DmaProofBundle::collect(location, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1)
-            .unwrap()
+    fn full_proof_bundle<const N: usize>(
+        ledger: &ResourceLedger<N>,
+        domain_lease: ResourceLease,
+    ) -> DmaProofBundle {
+        use dma_proof::{
+            GroupIsolationProof, InterruptRemapProof, MappingsValidated, TablesValidated,
+            UnitEnableProof,
+        };
+        DmaProofBundle::collect(
+            ledger,
+            domain_lease,
+            TablesValidated::validate(1, 1).unwrap(),
+            UnitEnableProof::validate(1, 1).unwrap(),
+            InterruptRemapProof::validate(1, 1).unwrap(),
+            GroupIsolationProof::validate(domain_lease.owner().segment, 1, 1).unwrap(),
+            MappingsValidated::validate(1, 1).unwrap(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1817,7 +1961,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let bundle = full_proof_bundle(DEVICE_A);
+        let bundle = full_proof_bundle(&ledger, domain_lease);
         let authorized = authorize_selected_driver(
             &[trusted], &binding, &verified, &token, &mut store, &ledger,
             &[lease, domain_lease],
@@ -1985,7 +2129,18 @@ mod tests {
             ),
             Err(DriverError::IsolationUnavailable),
         );
-        let foreign = full_proof_bundle(DEVICE_B);
+        let foreign_lease = ledger
+            .claim(
+                DEVICE_B,
+                HardwareResource::DmaDomain {
+                    segment: DEVICE_B.segment,
+                    domain: 4,
+                },
+            )
+            .unwrap();
+        let foreign = full_proof_bundle(&ledger, foreign_lease);
+        assert_eq!(foreign.location(), DEVICE_B);
+        assert_eq!(foreign.domain(), 4);
         assert_eq!(
             authorize_selected_driver(
                 &[trusted], &binding, &verified, &token, &mut store, &ledger, &[lease],
@@ -1993,20 +2148,35 @@ mod tests {
             ),
             Err(DriverError::IsolationUnavailable),
         );
-        // Right location and complete counts, but the bundle's domain (4)
-        // has no matching live DmaDomain lease (the ledger holds domain 3).
-        let wrong_domain = DmaProofBundle::collect(
-            DEVICE_A, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        )
-        .unwrap();
+        // Stale bundle: the domain lease it captured was released and
+        // re-claimed (generation bumped), so the old bundle no longer
+        // matches any live attachment even though a domain-3 lease is
+        // again present. A fresh bundle from the new lease passes.
+        ledger.release(domain_lease).unwrap();
+        let reclaimed = ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain {
+                    segment: DEVICE_A.segment,
+                    domain: 3,
+                },
+            )
+            .unwrap();
         assert_eq!(
             authorize_selected_driver(
                 &[trusted], &binding, &verified, &token, &mut store, &ledger,
-                &[lease, domain_lease],
-                Some(&wrong_domain),
+                &[lease, reclaimed],
+                Some(&bundle),
             ),
             Err(DriverError::IsolationUnavailable),
         );
+        let fresh_bundle = full_proof_bundle(&ledger, reclaimed);
+        assert!(authorize_selected_driver(
+            &[trusted], &binding, &verified, &token, &mut store, &ledger,
+            &[lease, reclaimed],
+            Some(&fresh_bundle),
+        )
+        .is_ok());
 
         // Ambiguous or absent registry selection can never authorize,
         // whatever typed evidence accompanies it.
@@ -2067,25 +2237,90 @@ mod tests {
             "units_incomplete",
         );
 
-        // Proof bundle: every count pair must cover its requirement.
-        for bad in [
-            DmaProofBundle::collect(DEVICE_A, 3, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1),
-            DmaProofBundle::collect(DEVICE_A, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2),
+        // Gate tokens: every mint requires full, non-zero coverage.
+        // Mismatched or zero coverage refuses at mint time, so no
+        // bundle can ever carry incomplete counts.
+        use dma_proof::{
+            GroupIsolationProof, InterruptRemapProof, MappingsValidated, TablesValidated,
+            UnitEnableProof,
+        };
+        assert!(TablesValidated::validate(0, 1).is_err());
+        assert!(TablesValidated::validate(1, 2).is_err());
+        assert!(UnitEnableProof::validate(0, 1).is_err());
+        assert!(UnitEnableProof::validate(1, 0).is_err());
+        assert!(InterruptRemapProof::validate(2, 1).is_err());
+        assert!(MappingsValidated::validate(1, 2).is_err());
+        assert!(GroupIsolationProof::validate(0, 0, 1).is_err());
+        assert!(GroupIsolationProof::validate(0, 1, 2).is_err());
+
+        // Collect derives domain/ledger/generation from a live claim:
+        // a foreign-ledger lease, a released lease, a mem-only lease,
+        // or a group proof for the wrong segment all refuse.
+        let mut proof_ledger = ResourceLedger::<4>::new();
+        let proof_lease = proof_ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain {
+                    segment: DEVICE_A.segment,
+                    domain: 3,
+                },
+            )
+            .unwrap();
+        let valid_tokens = || {
+            (
+                TablesValidated::validate(1, 1).unwrap(),
+                UnitEnableProof::validate(1, 1).unwrap(),
+                InterruptRemapProof::validate(1, 1).unwrap(),
+                GroupIsolationProof::validate(DEVICE_A.segment, 1, 1).unwrap(),
+                MappingsValidated::validate(1, 1).unwrap(),
+            )
+        };
+        let (t, u, i, g, m) = valid_tokens();
+        let mut foreign_ledger = ResourceLedger::<2>::new();
+        let foreign_lease = foreign_ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::DmaDomain {
+                    segment: DEVICE_A.segment,
+                    domain: 3,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            DmaProofBundle::collect(&proof_ledger, foreign_lease, t, u, i, g, m),
+            Err(DriverError::IsolationUnavailable),
+        );
+        let (t, u, i, g, m) = valid_tokens();
+        let mem_lease = proof_ledger
+            .claim(
+                DEVICE_A,
+                HardwareResource::Memory { base: 0x2000, length: 0x1000 },
+            )
+            .unwrap();
+        assert_eq!(
+            DmaProofBundle::collect(&proof_ledger, mem_lease, t, u, i, g, m),
+            Err(DriverError::IsolationUnavailable),
+        );
+        let (t, u, i, _g, m) = valid_tokens();
+        assert_eq!(
             DmaProofBundle::collect(
-                PciLocation { device: 32, ..DEVICE_A },
-                3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                &proof_ledger,
+                proof_lease,
+                t,
+                u,
+                i,
+                GroupIsolationProof::validate(DEVICE_A.segment + 1, 1, 1).unwrap(),
+                m,
             ),
-        ] {
-            assert_eq!(bad, Err(DriverError::IsolationUnavailable));
-        }
-        let bundle = full_proof_bundle(DEVICE_A);
+            Err(DriverError::IsolationUnavailable),
+        );
+
+        let bundle = full_proof_bundle(&proof_ledger, proof_lease);
         assert_eq!(bundle.location(), DEVICE_A);
         assert_eq!(bundle.domain(), 3);
+        assert_eq!(bundle.ledger_id(), proof_lease.ledger_id());
+        assert_eq!(bundle.domain_generation(), proof_lease.generation());
+        assert!(bundle.counts_complete());
         assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
             .map(|evidence| evidence.permits_dma())
             .unwrap_or(false));
