@@ -299,6 +299,8 @@ mod nvme_iommu_smoke;
 compile_error!("vtd-ir-smoke must be built without the other PCI, IOMMU and interrupt proofs: it owns vectors 0x46, 0x47 and 0xff, the EDU function and the VT-d unit");
 #[cfg(feature = "vtd-ir-smoke")]
 mod vtd_ir_smoke;
+#[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
+mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
 #[cfg(feature = "vtd-ir-smoke")]
 #[allow(dead_code)]

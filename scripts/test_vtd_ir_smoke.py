@@ -31,11 +31,19 @@ def ok(bdf="00:03.0", sid="0x0018", remapped=8, retargeted=4, stale=0, sid_reaso
     )
 
 
+def isolation(bdf="00:03.0", before="000000", live="001000", permits=0,
+              missing="remapping_table_valid", after="000000"):
+    return (
+        f"WOLFOS_VTD_IR_ISOLATION bdf={bdf} before={before} live={live} live_permits={permits} "
+        f"live_missing={missing} after={after} after_permits=0"
+    )
+
+
 def log(*lines):
     return "\n".join(lines) + "\n"
 
 
-GOOD = log("WOLFOS_EXCEPTION_BP vector=3", begin(), ok(), "WOLFOS_BOOT_OK")
+GOOD = log("WOLFOS_EXCEPTION_BP vector=3", begin(), ok(), isolation(), "WOLFOS_BOOT_OK")
 
 
 class VtdIrEvidenceTests(unittest.TestCase):
@@ -52,7 +60,7 @@ class VtdIrEvidenceTests(unittest.TestCase):
         self.assertIsNotNone(check_evidence(GOOD + SMP + "\n", 4))
 
     def test_missing_duplicate_or_misordered_lines_are_rejected(self):
-        self.assertIsNotNone(check_evidence(log(ok(), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(ok(), isolation(), "WOLFOS_BOOT_OK"), 1))
         self.assertIsNotNone(check_evidence(log(begin(), "WOLFOS_BOOT_OK"), 1))
         self.assertIsNotNone(check_evidence(log(begin(), ok()), 1))
         self.assertIsNotNone(check_evidence(log(ok(), begin(), "WOLFOS_BOOT_OK"), 1))
@@ -74,27 +82,27 @@ class VtdIrEvidenceTests(unittest.TestCase):
             ok(frames=0),
             ok(latched=2),
         ):
-            self.assertIsNotNone(check_evidence(log(begin(), bad, "WOLFOS_BOOT_OK"), 1), bad)
+            self.assertIsNotNone(check_evidence(log(begin(), bad, isolation(), "WOLFOS_BOOT_OK"), 1), bad)
 
     def test_every_invalidation_must_be_completed_by_a_wait(self):
-        self.assertIsNotNone(check_evidence(log(begin(), ok(waits=6), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(begin(), ok(waits=6), isolation(), "WOLFOS_BOOT_OK"), 1))
         self.assertIsNotNone(
-            check_evidence(log(begin(), ok(invalidations=5, waits=5), "WOLFOS_BOOT_OK"), 1)
+            check_evidence(log(begin(), ok(invalidations=5, waits=5), isolation(), "WOLFOS_BOOT_OK"), 1)
         )
 
     def test_source_id_must_be_the_functions_own(self):
         self.assertIsNotNone(
-            check_evidence(log(begin(sid="0x0010"), ok(sid="0x0010"), "WOLFOS_BOOT_OK"), 1)
+            check_evidence(log(begin(sid="0x0010"), ok(sid="0x0010"), isolation(), "WOLFOS_BOOT_OK"), 1)
         )
-        self.assertIsNotNone(check_evidence(log(begin(), ok(sid="0x0010"), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(begin(), ok(sid="0x0010"), isolation(), "WOLFOS_BOOT_OK"), 1))
         self.assertIsNotNone(
-            check_evidence(log(begin(), ok(bdf="00:04.0", sid="0x0020"), "WOLFOS_BOOT_OK"), 1)
+            check_evidence(log(begin(), ok(bdf="00:04.0", sid="0x0020"), isolation(), "WOLFOS_BOOT_OK"), 1)
         )
 
     def test_unit_must_report_queued_invalidation_and_remapping(self):
-        self.assertIsNotNone(check_evidence(log(begin(ecap="0xf00f40"), ok(), "WOLFOS_BOOT_OK"), 1))
-        self.assertIsNotNone(check_evidence(log(begin(ecap="0xf00f42"), ok(), "WOLFOS_BOOT_OK"), 1))
-        self.assertIsNotNone(check_evidence(log(begin(records=0), ok(), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(begin(ecap="0xf00f40"), ok(), isolation(), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(begin(ecap="0xf00f42"), ok(), isolation(), "WOLFOS_BOOT_OK"), 1))
+        self.assertIsNotNone(check_evidence(log(begin(records=0), ok(), isolation(), "WOLFOS_BOOT_OK"), 1))
 
     def test_errors_and_faults_are_rejected(self):
         for marker in (
@@ -104,6 +112,28 @@ class VtdIrEvidenceTests(unittest.TestCase):
             "WOLFOS_PANIC",
         ):
             self.assertIsNotNone(check_evidence(GOOD + marker + "\n", 1))
+
+    def test_isolation_evidence_must_show_remapping_alone(self):
+        def with_isolation(line):
+            return log(begin(), ok(), line, "WOLFOS_BOOT_OK")
+
+        self.assertIsNone(check_evidence(with_isolation(isolation()), 1))
+        self.assertIsNotNone(check_evidence(log(begin(), ok(), "WOLFOS_BOOT_OK"), 1))
+        for bad in (
+            isolation(bdf="00:04.0"),
+            isolation(before="001000"),
+            isolation(live="000000"),
+            isolation(live="011000"),
+            isolation(live="101000"),
+            isolation(permits=1),
+            isolation(missing="none"),
+            isolation(after="001000"),
+        ):
+            self.assertIsNotNone(check_evidence(with_isolation(bad), 1), bad)
+        self.assertIsNotNone(
+            check_evidence(log(begin(), isolation(), ok(), "WOLFOS_BOOT_OK"), 1)
+        )
+        self.assertIsNotNone(check_evidence(GOOD + isolation() + "\n", 1))
 
     def test_boot_must_finish_after_the_proof(self):
         self.assertIsNotNone(check_evidence(log("WOLFOS_BOOT_OK", begin(), ok()), 1))

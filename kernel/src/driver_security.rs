@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 pub(crate) mod driver_release;
 #[path = "driver_admission.rs"]
 pub(crate) mod driver_admission;
+// Read only by the VT-d proofs today; no production path observes a unit.
+#[cfg_attr(not(test), allow(dead_code))]
+#[path = "vtd_isolation.rs"]
+pub(crate) mod vtd_isolation;
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;
@@ -334,6 +338,43 @@ impl DmaIsolationEvidence {
             && self.device_group_isolated
             && self.device_domain_attached
             && self.mappings_validated
+    }
+
+    // Reported by the VT-d proofs only; the binding gate uses permits_dma.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The properties in a fixed order: remapping table, unit, interrupt
+    /// remapping, group isolation, domain attached, mappings validated.
+    pub const fn flags(self) -> [bool; 6] {
+        [
+            self.remapping_table_valid,
+            self.iommu_unit_enabled,
+            self.interrupt_remapping_enabled,
+            self.device_group_isolated,
+            self.device_domain_attached,
+            self.mappings_validated,
+        ]
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The first property, in `flags` order, that is missing.
+    pub const fn first_missing(self) -> Option<&'static str> {
+        const NAMES: [&str; 6] = [
+            "remapping_table_valid",
+            "iommu_unit_enabled",
+            "interrupt_remapping_enabled",
+            "device_group_isolated",
+            "device_domain_attached",
+            "mappings_validated",
+        ];
+        let flags = self.flags();
+        let mut index = 0;
+        while index < flags.len() {
+            if !flags[index] {
+                return Some(NAMES[index]);
+            }
+            index += 1;
+        }
+        None
     }
 }
 
