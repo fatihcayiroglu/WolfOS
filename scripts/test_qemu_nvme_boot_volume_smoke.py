@@ -1,0 +1,137 @@
+import hashlib
+import struct
+import unittest
+import zlib
+
+import qemu_nvme_boot_volume_smoke as smoke
+
+
+def good_output() -> str:
+    a = hashlib.sha256(smoke.image(7, smoke.A_LEN)).hexdigest()
+    b = hashlib.sha256(smoke.image(8, smoke.B_LEN)).hexdigest()
+    return "\n".join([
+        "WOLFOS_BOOT_START",
+        "WOLFOS_NVME_BEGIN bdf=00:03.0 vendor=0x1b36 device=0x0010 bar0=0xfebd0000 bus_master_was_on=0",
+        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=512 blocks=2048 record=40-41 a=64-1023 b=1024-1983",
+        "WOLFOS_BOOT_VOLUME_RECORD generation=2 active=b floor=7 loaded_from=1 a=good:0:7 b=pending:3:8",
+        f"WOLFOS_BOOT_VOLUME_SLOT slot=a len=100000 sha256={a} manifest_version=7 key_id=1",
+        f"WOLFOS_BOOT_VOLUME_SLOT slot=b len=200000 sha256={b} manifest_version=8 key_id=1",
+        "WOLFOS_BOOT_VOLUME_OK decision=recovery refusals=image_rejected,image_rejected unread=0 "
+        f"trusted_keys=0 writes=0 reads={smoke.expected_reads()}",
+        "WOLFOS_BOOT_OK",
+        "",
+    ])
+
+
+class DiskTests(unittest.TestCase):
+    def setUp(self):
+        self.disk = smoke.make_disk()
+
+    def block(self, lba: int) -> bytes:
+        return self.disk[lba * smoke.BLOCK:(lba + 1) * smoke.BLOCK]
+
+    def test_both_gpt_headers_and_arrays_carry_valid_crcs(self):
+        self.assertEqual(len(self.disk), smoke.DISK_BYTES)
+        self.assertEqual(self.disk[510:512], b"\x55\xaa")
+        self.assertEqual(self.disk[446 + 4], 0xEE)
+        for at in (1, smoke.BLOCKS - 1):
+            header = bytearray(self.block(at)[:92])
+            self.assertEqual(header[:8], b"EFI PART")
+            stored = struct.unpack_from("<I", header, 16)[0]
+            header[16:20] = bytes(4)
+            self.assertEqual(zlib.crc32(bytes(header)), stored)
+            self.assertEqual(struct.unpack_from("<Q", header, 24)[0], at)
+            entries_lba, count, size, crc = struct.unpack_from("<QIII", header, 72)
+            array = self.disk[entries_lba * smoke.BLOCK:entries_lba * smoke.BLOCK + count * size]
+            self.assertEqual(zlib.crc32(array), crc)
+            self.assertLess(entries_lba + len(array) // smoke.BLOCK - 1, smoke.BLOCKS)
+
+    def test_partitions_are_the_wolfos_types_inside_the_usable_range(self):
+        array = self.disk[2 * smoke.BLOCK:2 * smoke.BLOCK + 3 * 128]
+        types = [array[i * 128:i * 128 + 16] for i in range(3)]
+        self.assertEqual(types, [smoke.RECORD_TYPE, smoke.SLOT_A_TYPE, smoke.SLOT_B_TYPE])
+        # Mixed-endian on disk, as boot_volume::guid stores it.
+        self.assertEqual(smoke.SLOT_A_TYPE.hex(), "701e3c5a2d9b614f8e471d0c6a2b9f31")
+        for first, last in (smoke.RECORD, smoke.SLOT_A, smoke.SLOT_B):
+            self.assertGreaterEqual(first, smoke.FIRST_USABLE)
+            self.assertLessEqual(last, smoke.LAST_USABLE)
+
+    def test_record_copies_decode_with_their_crc(self):
+        for lba, generation in ((40, 0), (41, 2)):
+            copy = self.block(lba)[:128]
+            self.assertEqual(copy[:4], b"WBSR")
+            self.assertEqual(struct.unpack_from("<I", copy, 8)[0], generation)
+            self.assertEqual(zlib.crc32(copy[:124]), struct.unpack_from("<I", copy, 124)[0])
+
+    def test_slot_headers_hold_the_manifest_and_no_signature(self):
+        for (first, _), version, length in (
+            (smoke.SLOT_A, 7, smoke.A_LEN), (smoke.SLOT_B, 8, smoke.B_LEN)
+        ):
+            head = self.block(first)
+            data = self.disk[(first + 1) * smoke.BLOCK:(first + 1) * smoke.BLOCK + length]
+            self.assertEqual(head[:8], b"WSIS\x01\x00\x00\x00")
+            self.assertEqual(head[8:65], smoke.manifest(version, data))
+            self.assertEqual(head[65:], bytes(smoke.BLOCK - 65))
+            self.assertEqual(hashlib.sha256(data).digest(), head[29:61])
+
+    def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
+        self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_good_output_passes(self):
+        self.assertIsNone(smoke.check_evidence(good_output()))
+
+    def replaced(self, old: str, new: str) -> str:
+        text = good_output()
+        self.assertIn(old, text)
+        return text.replace(old, new, 1)
+
+    def test_every_measured_value_must_match(self):
+        for old, new in (
+            ("len=100000", "len=99999"),
+            ("sha256=41a1", "sha256=41a2"),
+            ("manifest_version=8", "manifest_version=9"),
+            ("key_id=1\nWOLFOS_BOOT_VOLUME_SLOT", "key_id=2\nWOLFOS_BOOT_VOLUME_SLOT"),
+            ("a=64-1023", "a=64-1022"),
+            ("blocks=2048", "blocks=4096"),
+            ("generation=2", "generation=0"),
+            ("loaded_from=1", "loaded_from=0"),
+            ("b=pending:3:8", "b=pending:2:8"),
+            (f"reads={smoke.expected_reads()}", f"reads={smoke.expected_reads() - 1}"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_any_boot_write_key_or_unread_slot_fails(self):
+        for old, new in (
+            ("decision=recovery refusals=image_rejected,image_rejected",
+             "decision=boot slot=b"),
+            ("refusals=image_rejected,image_rejected", "refusals=image_rejected,empty"),
+            ("writes=0", "writes=1"),
+            ("trusted_keys=0", "trusted_keys=1"),
+            ("unread=0", "unread=1"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_a_read_error_line_in_place_of_a_measurement_fails(self):
+        text = good_output().split("\n")
+        text[5] = "WOLFOS_BOOT_VOLUME_SLOT slot=b read_error=io"
+        self.assertIsNotNone(smoke.check_evidence("\n".join(text)))
+
+    def test_order_duplicates_and_failure_markers(self):
+        lines = good_output().split("\n")
+        swapped = lines[:]
+        swapped[2], swapped[3] = swapped[3], swapped[2]
+        self.assertIsNotNone(smoke.check_evidence("\n".join(swapped)))
+        self.assertIsNotNone(smoke.check_evidence(good_output().replace("WOLFOS_BOOT_OK", "")))
+        self.assertIsNotNone(smoke.check_evidence(good_output() + lines[6] + "\n"))
+        self.assertIsNotNone(smoke.check_evidence(good_output() + "WOLFOS_NVME_ERROR reason=x\n"))
+        self.assertIsNotNone(
+            smoke.check_evidence(good_output().replace("vendor=0x1b36", "vendor=0x8086"))
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

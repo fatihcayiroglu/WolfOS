@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Require the A/B boot decision to run on a disk QEMU emulates.
+
+The validator writes a 1 MiB GPT disk with the three WolfOS partitions:
+the slot record (two copies, A confirmed at version 7, B staged at version
+8 and active), slot A with a 100000-byte image and slot B with a
+200000-byte image. Each slot header carries the image's manifest and 64
+zero bytes in place of a signature: no signing key exists, and none is
+used. It boots the nvme-boot-volume-smoke kernel with the disk attached as
+an NVMe namespace.
+
+The kernel must find the partitions, load the newer record copy, measure
+both images (length and SHA-256), and, with no provisioned keys, refuse
+both images and decide Recovery without writing anything. The validator
+compares every printed value with what it wrote, checks that the number
+of blocks read is exactly what reading the GPT, the record and both whole
+images twice takes, and after QEMU exits checks that the disk image did
+not change. This is emulator evidence only, and it is not a signed boot.
+"""
+from pathlib import Path
+import hashlib
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+BLOCK = 512
+BLOCKS = 2048
+DISK_BYTES = BLOCK * BLOCKS
+ENTRIES = 128
+ENTRY_BYTES = 128
+ARRAY_BLOCKS = ENTRIES * ENTRY_BYTES // BLOCK
+FIRST_USABLE = 2 + ARRAY_BLOCKS
+LAST_USABLE = BLOCKS - 2 - ARRAY_BLOCKS
+SERIAL = "wolfos-boot0"
+
+RECORD = (40, 41)
+SLOT_A = (64, 1023)
+SLOT_B = (1024, 1983)
+A_VERSION, A_LEN = 7, 100_000
+B_VERSION, B_LEN = 8, 200_000
+KEY_ID = 1
+
+
+def guid(a: int, b: int, c: int, d: bytes) -> bytes:
+    return struct.pack("<IHH", a, b, c) + d
+
+
+RECORD_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f30"))
+SLOT_A_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f31"))
+SLOT_B_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f32"))
+
+FORBIDDEN = (
+    "WOLFOS_NVME_ERROR",
+    "WOLFOS_BOOT_VOLUME_TEST_FAILED",
+    "WOLFOS_SMP_TEST_FAILED",
+    "WOLFOS_EXCEPTION_DE",
+    "WOLFOS_EXCEPTION_UD",
+    "WOLFOS_EXCEPTION_DF",
+    "WOLFOS_EXCEPTION_GP",
+    "WOLFOS_EXCEPTION_PF",
+    "WOLFOS_PANIC",
+)
+BEGIN = re.compile(r"(?m)^WOLFOS_NVME_BEGIN bdf=00:[0-9a-f]{2}\.[0-7] vendor=0x1b36 device=0x0010 ")
+LAYOUT = re.compile(
+    r"(?m)^WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=([0-9]+) blocks=([0-9]+) "
+    r"record=([0-9]+)-([0-9]+) a=([0-9]+)-([0-9]+) b=([0-9]+)-([0-9]+)\r?$"
+)
+RECORD_LINE = re.compile(
+    r"(?m)^WOLFOS_BOOT_VOLUME_RECORD generation=([0-9]+) active=([ab]) floor=([0-9]+) "
+    r"loaded_from=([01]) a=([a-z]+):([0-9]+):([0-9]+) b=([a-z]+):([0-9]+):([0-9]+)\r?$"
+)
+SLOT = re.compile(
+    r"(?m)^WOLFOS_BOOT_VOLUME_SLOT slot=([ab]) len=([0-9]+) sha256=([0-9a-f]{64}) "
+    r"manifest_version=([0-9]+) key_id=([0-9]+)\r?$"
+)
+SLOT_ANY = re.compile(r"(?m)^WOLFOS_BOOT_VOLUME_SLOT ")
+OK = re.compile(
+    r"(?m)^WOLFOS_BOOT_VOLUME_OK decision=([a-z]+) (.*?)\r?$"
+)
+OK_RECOVERY = re.compile(
+    r"^refusals=image_rejected,image_rejected unread=0 trusted_keys=0 writes=0 reads=([0-9]+)$"
+)
+
+
+def image(version: int, length: int) -> bytes:
+    """Same stream for both sides of the check; any bytes would do."""
+    out = bytearray(length)
+    state = 0x9E3779B9 ^ version
+    for i in range(length):
+        state ^= (state << 13) & 0xFFFFFFFF
+        state ^= state >> 17
+        state ^= (state << 5) & 0xFFFFFFFF
+        out[i] = state & 0xFF
+    return bytes(out)
+
+
+def manifest(version: int, data: bytes) -> bytes:
+    """boot_image_check::SystemImageManifest::canonical_bytes."""
+    return (
+        b"WSIM" + bytes([1]) + struct.pack("<QQ", version, len(data))
+        + hashlib.sha256(data).digest() + struct.pack("<I", KEY_ID)
+    )
+
+
+def slot_header(version: int, data: bytes) -> bytes:
+    """boot_volume slot block 0: magic, format, padding, manifest, signature."""
+    head = b"WSIS" + bytes([1, 0, 0, 0]) + manifest(version, data) + bytes(64)
+    assert len(head) == 8 + 57 + 64
+    return head + bytes(BLOCK - len(head))
+
+
+def record(generation: int, active: int, floor: int, slots) -> bytes:
+    """boot_slots::encode. slots: (state, tries, version, digest) each."""
+    out = bytearray(128)
+    out[0:4] = b"WBSR"
+    out[4] = 1
+    out[5] = active
+    out[8:12] = struct.pack("<I", generation)
+    out[12:20] = struct.pack("<Q", floor)
+    for index, (state, tries, version, digest) in enumerate(slots):
+        at = 20 + 42 * index
+        out[at] = state
+        out[at + 1] = tries
+        out[at + 2:at + 10] = struct.pack("<Q", version)
+        out[at + 10:at + 42] = digest
+    out[124:128] = struct.pack("<I", zlib.crc32(bytes(out[:124])))
+    return bytes(out)
+
+
+def entry(type_guid: bytes, unique: int, first: int, last: int, name: str) -> bytes:
+    unique_guid = guid(0x77F0_0000 + unique, 0x2026, 0x4C12, bytes.fromhex("a1b2c3d4e5f60718"))
+    out = type_guid + unique_guid + struct.pack("<QQQ", first, last, 0)
+    label = name.encode("utf-16-le")
+    return out + label + bytes(72 - len(label))
+
+
+def header(at: int, alternate: int, entries_lba: int, entries_crc: int) -> bytes:
+    disk_guid = guid(0x2C1E_0FA5, 0x1234, 0x4ABC, bytes.fromhex("9a8b7c6d5e4f3021"))
+    fields = (
+        b"EFI PART" + struct.pack("<IIII", 0x0001_0000, 92, 0, 0)
+        + struct.pack("<QQQQ", at, alternate, FIRST_USABLE, LAST_USABLE)
+        + disk_guid + struct.pack("<QIII", entries_lba, ENTRIES, ENTRY_BYTES, entries_crc)
+    )
+    assert len(fields) == 92
+    crc = zlib.crc32(fields)
+    fields = fields[:16] + struct.pack("<I", crc) + fields[20:]
+    return fields + bytes(BLOCK - 92)
+
+
+def make_disk() -> bytes:
+    disk = bytearray(DISK_BYTES)
+    mbr = bytearray(BLOCK)
+    mbr[446 + 4] = 0xEE
+    mbr[446 + 8:446 + 16] = struct.pack("<II", 1, BLOCKS - 1)
+    mbr[510:512] = b"\x55\xaa"
+    disk[0:BLOCK] = mbr
+    array = b"".join([
+        entry(RECORD_TYPE, 0, *RECORD, "wolfos-record"),
+        entry(SLOT_A_TYPE, 1, *SLOT_A, "wolfos-a"),
+        entry(SLOT_B_TYPE, 2, *SLOT_B, "wolfos-b"),
+    ])
+    array += bytes(ENTRIES * ENTRY_BYTES - len(array))
+    crc = zlib.crc32(array)
+    disk[2 * BLOCK:2 * BLOCK + len(array)] = array
+    disk[BLOCK:2 * BLOCK] = header(1, BLOCKS - 1, 2, crc)
+    backup_array = LAST_USABLE + 1
+    disk[backup_array * BLOCK:backup_array * BLOCK + len(array)] = array
+    disk[(BLOCKS - 1) * BLOCK:] = header(BLOCKS - 1, 1, backup_array, crc)
+
+    a, b = image(A_VERSION, A_LEN), image(B_VERSION, B_LEN)
+    for (first, _), version, data in ((SLOT_A, A_VERSION, a), (SLOT_B, B_VERSION, b)):
+        disk[first * BLOCK:(first + 1) * BLOCK] = slot_header(version, data)
+        disk[(first + 1) * BLOCK:(first + 1) * BLOCK + len(data)] = data
+    a_digest, b_digest = hashlib.sha256(a).digest(), hashlib.sha256(b).digest()
+    # As boot_slots leaves them: install (gen 0), clear B (gen 1), stage B
+    # (gen 2) with 3 tries. Copy 0 keeps the install, copy 1 the staged one.
+    installed = record(0, 0, A_VERSION, [(2, 0, A_VERSION, a_digest), (0, 0, 0, bytes(32))])
+    staged = record(2, 1, A_VERSION, [(2, 0, A_VERSION, a_digest), (1, 3, B_VERSION, b_digest)])
+    disk[RECORD[0] * BLOCK:RECORD[0] * BLOCK + 128] = installed
+    disk[RECORD[1] * BLOCK:RECORD[1] * BLOCK + 128] = staged
+    return bytes(disk)
+
+
+def expected_reads() -> int:
+    """find_layout (MBR, header, array) + both record copies, then both
+    slots (header + image blocks), each done once by the proof and once
+    by prepare_boot."""
+    gpt = 1 + 1 + ARRAY_BLOCKS
+    slots = sum(1 + -(-length // BLOCK) for length in (A_LEN, B_LEN))
+    return 2 * (gpt + 2 + slots)
+
+
+def one(regex: re.Pattern, output: str, name: str):
+    found = list(regex.finditer(output))
+    if len(found) != 1:
+        return None, f"want exactly one {name} line, found {len(found)}"
+    return found[0], None
+
+
+def check_evidence(output: str) -> str | None:
+    for marker in FORBIDDEN:
+        if marker in output:
+            return f"forbidden marker {marker}"
+    begin, problem = one(BEGIN, output, "NVMe BEGIN (QEMU 1b36:0010)")
+    if problem:
+        return problem
+    layout, problem = one(LAYOUT, output, "LAYOUT")
+    if problem:
+        return problem
+    rec, problem = one(RECORD_LINE, output, "RECORD")
+    if problem:
+        return problem
+    ok, problem = one(OK, output, "OK")
+    if problem:
+        return problem
+    if len(SLOT_ANY.findall(output)) != 2:
+        return "want exactly two SLOT lines, each with a measurement"
+    slots = {m.group(1): m for m in SLOT.finditer(output)}
+    if set(slots) != {"a", "b"}:
+        return "a slot was not measured"
+
+    got = tuple(int(layout.group(i)) for i in range(1, 9))
+    want = (BLOCK, BLOCKS, *RECORD, *SLOT_A, *SLOT_B)
+    if got != want:
+        return f"layout {got}, wrote {want}"
+    got = (int(rec.group(1)), rec.group(2), int(rec.group(3)), int(rec.group(4)),
+           rec.group(5), int(rec.group(6)), int(rec.group(7)),
+           rec.group(8), int(rec.group(9)), int(rec.group(10)))
+    want = (2, "b", A_VERSION, 1, "good", 0, A_VERSION, "pending", 3, B_VERSION)
+    if got != want:
+        return f"record {got}, wrote {want}"
+    for name, version, length in (("a", A_VERSION, A_LEN), ("b", B_VERSION, B_LEN)):
+        m = slots[name]
+        digest = hashlib.sha256(image(version, length)).hexdigest()
+        if int(m.group(2)) != length:
+            return f"slot {name} measured {m.group(2)} bytes, wrote {length}"
+        if m.group(3) != digest:
+            return f"slot {name} SHA-256 {m.group(3)}, host computed {digest}"
+        if (int(m.group(4)), int(m.group(5))) != (version, KEY_ID):
+            return f"slot {name} manifest version/key {m.group(4)}/{m.group(5)}"
+    if ok.group(1) != "recovery":
+        return f"decision {ok.group(1)}: with no provisioned keys every image must be refused"
+    tail = OK_RECOVERY.match(ok.group(2))
+    if tail is None:
+        return f"OK line {ok.group(2)!r} is not two image refusals with nothing written"
+    if int(tail.group(1)) != expected_reads():
+        return f"{tail.group(1)} blocks read, want {expected_reads()}"
+    order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok)]
+    boot = output.find("WOLFOS_BOOT_OK")
+    if order != sorted(order) or boot < order[-1]:
+        return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
+    return None
+
+
+def run(iso: Path) -> bool:
+    with tempfile.TemporaryDirectory(prefix="wolfos-boot-volume-") as tmp:
+        serial = Path(tmp) / "serial.log"
+        disk = Path(tmp) / "boot.img"
+        before = make_disk()
+        disk.write_bytes(before)
+        cmd = [
+            "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
+            "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
+            "-serial", f"file:{serial}", "-display", "none", "-no-reboot",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-drive", f"file={disk},if=none,id=nvm,format=raw",
+            "-device", f"nvme,serial={SERIAL},drive=nvm",
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
+        except subprocess.TimeoutExpired:
+            print("FAIL: boot volume smoke timed out")
+            if serial.exists():
+                print(serial.read_text(errors="replace"))
+            return False
+        except FileNotFoundError:
+            print("FAIL: qemu-system-x86_64 missing")
+            return False
+        output = serial.read_text(errors="replace") if serial.exists() else ""
+        print(output)
+        problem = check_evidence(output)
+        if problem is None and result.returncode != 33:
+            problem = f"QEMU exit {result.returncode}, expected 33"
+        if problem is None and disk.read_bytes() != before:
+            problem = "the disk image changed"
+        if problem is not None:
+            print(f"FAIL: {problem}")
+            print(result.stderr.decode(errors="replace"))
+            return False
+        print(
+            "PASS: the native NVMe driver read the GPT boot volume; the kernel found the "
+            "WolfOS partitions, loaded the staged record, measured both images to the host's "
+            "SHA-256 and length, refused both with no provisioned keys and chose Recovery, "
+            "and the disk is unchanged"
+        )
+        return True
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: qemu_nvme_boot_volume_smoke.py ISO")
+        return 2
+    return 0 if run(Path(sys.argv[1])) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

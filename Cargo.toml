@@ -144,6 +144,9 @@ msix-affinity-smoke = ["smoke-exit"]
 ap-steal-smoke = ["smoke-exit"]
 hpet-ap-timer-smoke = ["smoke-exit"]
 nvme-driver-smoke = ["smoke-exit"]
+# QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
+# measures both A/B images and, with no provisioned keys, decides Recovery.
+nvme-boot-volume-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

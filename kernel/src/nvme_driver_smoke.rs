@@ -79,6 +79,11 @@ fn fail(reason: &str) -> bool {
     false
 }
 
+fn none<T>(reason: &str) -> Option<T> {
+    fail(reason);
+    None
+}
+
 fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
     let (cr3_frame, _) = Cr3::read();
     let pml4_va = hhdm
@@ -93,7 +98,7 @@ fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
 
 /// The controller's register page and doorbell page.
 #[derive(Clone, Copy)]
-struct Regs {
+pub(crate) struct Regs {
     stride: usize,
 }
 
@@ -165,7 +170,7 @@ fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
 }
 
 /// Kernel-owned frames for queues and buffers, reached through the HHDM.
-struct Frames {
+pub(crate) struct Frames {
     phys: [u64; FRAMES],
     count: usize,
     hhdm: u64,
@@ -207,7 +212,7 @@ impl Frames {
 }
 
 /// One submission/completion queue pair in its two frames.
-struct Queue {
+pub(crate) struct Queue {
     qid: u16,
     sq: u64,
     cq: u64,
@@ -364,7 +369,21 @@ fn check_pattern(
     }
 }
 
-fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
+/// A reset, enabled and identified controller with one polled I/O queue.
+pub(crate) struct Controller {
+    regs: Regs,
+    version: u32,
+    controller: ControllerIdentity,
+    namespace: NamespaceIdentity,
+    blocks: u32,
+    admin: Queue,
+    io: Queue,
+}
+
+pub(crate) fn bring_up(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+) -> Result<Controller, &'static str> {
     let caps = layout::decode_capabilities(Regs::read64(layout::REG_CAP));
     caps.check(u32::from(IO_ENTRIES), IO_QID)
         .map_err(layout_error)?;
@@ -415,13 +434,52 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
     admin.require(regs, "create_io_sq_failed", |cid| {
         layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
     })?;
-    let mut io = Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES);
+    let io = Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES);
+    Ok(Controller {
+        regs,
+        version,
+        controller,
+        namespace,
+        blocks,
+        admin,
+        io,
+    })
+}
+
+impl Controller {
+    /// Delete the I/O queues and perform a normal shutdown.
+    pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
+        let (regs, admin) = (self.regs, &mut self.admin);
+        admin.require(regs, "delete_io_sq_failed", |cid| {
+            layout::delete_io_sq(cid, IO_QID)
+        })?;
+        admin.require(regs, "delete_io_cq_failed", |cid| {
+            layout::delete_io_cq(cid, IO_QID)
+        })?;
+
+        Regs::write32(
+            layout::REG_CC,
+            layout::enable_configuration() | layout::CC_SHN_NORMAL,
+        );
+        let shutdown = wait_status(layout::shutdown_complete).is_some();
+        if !shutdown {
+            return Err("shutdown_timeout");
+        }
+        Ok(())
+    }
+}
+
+fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
+    let mut c = bring_up(frames, controller_was_enabled)?;
+    let (regs, version, controller, namespace, blocks) =
+        (c.regs, c.version, c.controller, c.namespace, c.blocks);
+    let io = &mut c.io;
 
     let per_page = u64::from(blocks);
     let tail_lba = namespace.size_blocks - per_page;
     let write_lba = per_page;
     read_and_check(
-        &mut io,
+        io,
         regs,
         frames,
         DATA_A,
@@ -431,7 +489,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         "first_page_mismatch",
     )?;
     read_and_check(
-        &mut io,
+        io,
         regs,
         frames,
         DATA_B,
@@ -455,7 +513,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
     })?;
     io.require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
     read_and_check(
-        &mut io,
+        io,
         regs,
         frames,
         DATA_A,
@@ -566,7 +624,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 
     for _ in 0..RING_READS {
         read_and_check(
-            &mut io,
+            io,
             regs,
             frames,
             DATA_A,
@@ -580,21 +638,8 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         return Err("io_ring_did_not_wrap");
     }
 
-    admin.require(regs, "delete_io_sq_failed", |cid| {
-        layout::delete_io_sq(cid, IO_QID)
-    })?;
-    admin.require(regs, "delete_io_cq_failed", |cid| {
-        layout::delete_io_cq(cid, IO_QID)
-    })?;
-
-    Regs::write32(
-        layout::REG_CC,
-        layout::enable_configuration() | layout::CC_SHN_NORMAL,
-    );
-    let shutdown = wait_status(layout::shutdown_complete).is_some();
-    if !shutdown {
-        return Err("shutdown_timeout");
-    }
+    c.shut_down()?;
+    let shutdown = true;
     Ok(Evidence {
         version,
         controller,
@@ -603,9 +648,9 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         tail_lba,
         write_lba,
         out_of_range_status: refused.status,
-        admin_commands: admin.commands,
-        io_commands: io.commands,
-        io_wraps: io.pair.wraps,
+        admin_commands: c.admin.commands,
+        io_commands: c.io.commands,
+        io_wraps: c.io.pair.wraps,
         shutdown,
     })
 }
@@ -625,11 +670,21 @@ fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     core::str::from_utf8(&out[..len]).unwrap_or("?")
 }
 
+/// Find, map and enable QEMU's single NVMe function, run `body` with the
+/// controller's frames, then disable it, clear bus mastering, return the
+/// frames and unmap the pages whatever `body` reached. Returns what `body`
+/// produced and whether firmware had left the controller enabled, or None
+/// after printing why.
+///
 /// BSP only, interrupts disabled, after the APs park.
-pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+pub(crate) fn session<T>(
+    hhdm: u64,
+    entries: &[&Entry],
+    body: impl FnOnce(&Frames, &mut bool) -> Result<T, &'static str>,
+) -> Option<(T, bool)> {
     x86_64::instructions::interrupts::disable();
     let Some(function) = pci::qemu_single_class_on_bus0(NVME_CLASS) else {
-        return fail("no_single_nvme_function");
+        return none("no_single_nvme_function");
     };
     let config = config_snapshot(function);
     let dword = |at: usize| {
@@ -640,17 +695,17 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let bar_low = dword(0x10);
     // A 64-bit memory BAR, assigned and page aligned.
     if bar_low & 0x7 != 0b100 {
-        return fail("bar0_not_64bit_memory");
+        return none("bar0_not_64bit_memory");
     }
     let bar0 = u64::from(bar_low & !0xf) | (u64::from(dword(0x14)) << 32);
     if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
-        return fail("bar0_not_assigned");
+        return none("bar0_not_assigned");
     }
     let Some(mut mapper) = mapper(hhdm) else {
-        return fail("invalid_cr3_or_hhdm");
+        return none("invalid_cr3_or_hhdm");
     };
     if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, REGISTER_SLOT, bar0) {
-        return fail(reason);
+        return none(reason);
     }
     if let Err(reason) = map_device_page(
         &mut mapper,
@@ -660,13 +715,13 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         bar0 + PAGE_BYTES as u64,
     ) {
         let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
-        return fail(reason);
+        return none(reason);
     }
     let frames_before = pmm::statistics().allocated_frames;
     let Some(mut frames) = Frames::allocate(hhdm) else {
         let _ = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64);
         let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
-        return fail("frame_allocation_failed");
+        return none("frame_allocation_failed");
     };
 
     serial::write_fmt(format_args!(
@@ -687,7 +742,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
     );
     let mut controller_was_enabled = false;
-    let outcome = run(&frames, &mut controller_was_enabled);
+    let outcome = body(&frames, &mut controller_was_enabled);
     let quiesced = quiesce(function, original_command);
     let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64)
@@ -695,17 +750,25 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
 
     let evidence = match outcome {
         Ok(evidence) => evidence,
-        Err(reason) => return fail(reason),
+        Err(reason) => return none(reason),
     };
     if !quiesced {
-        return fail("controller_not_quiesced");
+        return none("controller_not_quiesced");
     }
     if !returned {
-        return fail("frames_not_returned");
+        return none("frames_not_returned");
     }
     if !unmapped {
-        return fail("unmap_failed");
+        return none("unmap_failed");
     }
+    Some((evidence, controller_was_enabled))
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+    let Some((evidence, controller_was_enabled)) = session(hhdm, entries, run) else {
+        return false;
+    };
     let (mut model, mut serial_number, mut firmware) = ([0u8; 40], [0u8; 40], [0u8; 40]);
     serial::write_fmt(format_args!(
         "WOLFOS_NVME_IDENTIFY version={:#010x} pci_vendor={:#06x} subsystem_vendor={:#06x} serial=\"{}\" model=\"{}\" firmware=\"{}\" namespaces={} mdts={}\n",
@@ -739,4 +802,71 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         u8::from(evidence.shutdown),
     ));
     true
+}
+
+/// The namespace as a block device for the boot volume proof: one polled
+/// read per block into a kernel frame. Writes are refused and counted, so
+/// the proof shows that nothing tried to change the disk.
+#[cfg(feature = "nvme-boot-volume-smoke")]
+pub(crate) struct Volume<'a> {
+    controller: &'a mut Controller,
+    frames: &'a Frames,
+    pub(crate) reads: u64,
+    pub(crate) writes_refused: u64,
+}
+
+#[cfg(feature = "nvme-boot-volume-smoke")]
+impl<'a> Volume<'a> {
+    pub(crate) fn new(controller: &'a mut Controller, frames: &'a Frames) -> Self {
+        Self {
+            controller,
+            frames,
+            reads: 0,
+            writes_refused: 0,
+        }
+    }
+}
+
+#[cfg(feature = "nvme-boot-volume-smoke")]
+impl Frames {
+    /// A page the device never transfers into, for the caller's scratch.
+    pub(crate) fn scratch(&self) -> &'static mut [u8; PAGE_BYTES] {
+        self.page(DATA_B)
+    }
+}
+
+#[cfg(feature = "nvme-boot-volume-smoke")]
+impl crate::boot_volume::BlockDevice for Volume<'_> {
+    fn block_size(&self) -> usize {
+        self.controller.namespace.block_bytes as usize
+    }
+
+    fn blocks(&self) -> u64 {
+        self.controller.namespace.size_blocks
+    }
+
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::boot_volume::IoError> {
+        use crate::boot_volume::IoError;
+        let size = self.block_size();
+        if block.len() != size || size > PAGE_BYTES || lba >= self.blocks() {
+            return Err(IoError);
+        }
+        let page = self.frames.page(DATA_A);
+        page.fill(MARK);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        self.controller
+            .io
+            .require(regs, "read_failed", |cid| {
+                layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
+            })
+            .map_err(|_| IoError)?;
+        block.copy_from_slice(&page[..size]);
+        self.reads += 1;
+        Ok(())
+    }
+
+    fn write(&mut self, _lba: u64, _block: &[u8]) -> Result<(), crate::boot_volume::IoError> {
+        self.writes_refused += 1;
+        Err(crate::boot_volume::IoError)
+    }
 }

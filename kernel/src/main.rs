@@ -207,7 +207,12 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke"))]
+#[cfg(any(
+    feature = "edu-msi-smoke",
+    feature = "msix-affinity-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-boot-volume-smoke"
+))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -219,10 +224,25 @@ mod qemu_pci_write;
     )
 ))]
 compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
-#[cfg(feature = "nvme-driver-smoke")]
+#[cfg(all(
+    feature = "nvme-boot-volume-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-boot-volume-smoke must be built without the NVMe driver proof and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-boot-volume-smoke"))]
+#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_driver_smoke;
-#[cfg(feature = "nvme-driver-smoke")]
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-boot-volume-smoke"))]
+#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
+#[cfg(feature = "nvme-boot-volume-smoke")]
+mod nvme_boot_volume_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
@@ -1440,6 +1460,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "nvme-driver-smoke")]
     if !nvme_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-boot-volume-smoke")]
+    if !nvme_boot_volume_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_BOOT_VOLUME_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]
