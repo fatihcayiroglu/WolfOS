@@ -166,19 +166,20 @@ fn local_tpr_blocks(vector: u8) -> bool {
 /// IDT with IF=0 (interrupt gate).
 fn on_message(entry: usize) {
     let mut first_in_round = false;
-    match ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) {
+    let slot = match ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) {
         Some(index) if index < MAX_BOOT_CPUS => {
             if EXPECT[entry].load(Ordering::Acquire) != index {
                 WRONG_CPU.fetch_add(1, Ordering::Relaxed);
             }
-            HITS[entry][index].fetch_add(1, Ordering::Release);
             let round = HOLD_ROUND.load(Ordering::Acquire);
             first_in_round = round != 0 && HELD_ROUND[index].swap(round, Ordering::AcqRel) != round;
+            Some(index)
         }
         _ => {
             UNKNOWN_CPU.fetch_add(1, Ordering::Relaxed);
+            None
         }
-    }
+    };
     // Interrupt gates clear IF and nothing here re-enables it, so a CPU
     // is inside at most one handler: INSIDE counts CPUs.
     let inside = INSIDE.fetch_add(1, Ordering::AcqRel) + 1;
@@ -187,6 +188,13 @@ fn on_message(entry: usize) {
     // other first handler has already been counted inside with it.
     if first_in_round {
         ROUND_ARRIVED.fetch_add(1, Ordering::AcqRel);
+    }
+    // The hit is counted last. The BSP ends the hold once every watched
+    // entry has a hit, so counting it before INSIDE let the BSP release
+    // the holders while the last CPU was between its hit and INSIDE: one
+    // run on 5 vCPUs measured overlap=3 for want=4 that way.
+    if let Some(index) = slot {
+        HITS[entry][index].fetch_add(1, Ordering::Release);
     }
     if first_in_round && HOLD.load(Ordering::Acquire) {
         let target = HOLD_TARGET.load(Ordering::Acquire);
