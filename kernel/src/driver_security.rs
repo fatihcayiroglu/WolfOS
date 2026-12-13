@@ -1018,6 +1018,13 @@ mod dma_proof {
 
 pub(crate) use dma_proof::DmaProofBundle;
 
+/// In-subtree DMA validator: mints proof bundles from audit
+/// readbacks over live translation tables. Staged API — no
+/// production caller exists yet, so DMA stays denied.
+#[allow(dead_code)]
+#[path = "driver_security/dma_validator.rs"]
+mod dma_validator;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {
     exact_registry_match: bool,

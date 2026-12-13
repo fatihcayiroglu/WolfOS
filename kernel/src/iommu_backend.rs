@@ -1437,6 +1437,14 @@ impl<'a> DmaPageTables<'a> {
         self.device
     }
 
+    /// The hardware encoding these tables were built with. Backend
+    /// validators must bind this to their backend: a VT-d context
+    /// pointing at AMD-mode tables audits cleanly in AMD encoding
+    /// but proves nothing about Intel translation, and vice versa.
+    pub const fn format(&self) -> DmaTableFormat {
+        self.format
+    }
+
     pub const fn root_address(&self) -> u64 {
         self.physical_pages[0]
     }

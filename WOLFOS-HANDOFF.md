@@ -151,6 +151,15 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   bin tests; both smoke feature builds check clean; live QEMU
   evidence pending slice-PR CI. Still deferred: OS unit/int-remap
   enablement readbacks, group isolation audit, in-subtree validator.
+  Follow-up (2026-12-13, stacked on audit slice): in-subtree
+  validator `driver_security::dma_validator` —
+  `validate_vtd`/`validate_amdvi` audit root→context binding,
+  context/DTE entry and every claimed mapping over live table
+  structures and mint sealed tokens from the readbacks (tables
+  2/2 VT-d, 1/1 AMD-Vi; mappings = audited count); unit/int-remap/
+  group arrive as caller `GateCounts` (residual contract, no honest
+  producer yet). Host: 96/96; kernel default + both smoke feature
+  checks clean, no new warnings. No production caller; DMA denied.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

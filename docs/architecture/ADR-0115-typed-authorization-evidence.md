@@ -105,6 +105,15 @@ production yet, so DMA stays denied and nothing binds.
   Still deferred: OS unit/interrupt-remapping enablement readbacks,
   isolation-group audit, and the in-subtree validator that converts
   audits into gate tokens. No production caller exists; DMA denied.
+  Status 2026-12-13 (later): the in-subtree validator now exists —
+  `driver_security::dma_validator::{validate_vtd, validate_amdvi}`
+  audits the root→context binding, context/DTE entry and every
+  claimed mapping over live table structures and mints tokens from
+  those readbacks (host-tested incl. unmap-refusal). Remaining
+  deferred: honest `GateCounts` producers (OS unit/int-remap
+  register readbacks, isolation-group audit from ACPI scopes plus
+  hardware reads) and boot-path wiring. No production caller;
+  DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.
 - Producer-discipline limits (independent review): `DiscoveredDevice::new`
