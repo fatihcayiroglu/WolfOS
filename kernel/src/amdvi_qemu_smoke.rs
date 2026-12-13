@@ -32,6 +32,7 @@ use crate::iommu_backend::{
     AmdViEvent, AmdViEventLog, AmdViEventPage, DeclaredUnit, DmaPageTables, DmaPermissions,
     DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
     enable_amdvi_unit_os_after_bases_verified, publish_and_verify_amdvi_bases,
+    revoke_amdvi_bases_verified,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
@@ -510,8 +511,14 @@ fn prove_dma_revocation(
     // Once a frame address can be visible to the IOMMU, keep every frame
     // allocated until the unit is stopped and the original registers verified.
     let frames = ManuallyDrop::new(frames);
+    let unit = DeclaredUnit {
+        segment: device.segment,
+        register_base: window.physical_base(),
+        physical_address_width: 52,
+    };
     let bases = publish_and_verify_amdvi_bases(
         window,
+        unit,
         device_table_base,
         command_buffer_base,
         event_log_base,
@@ -531,11 +538,7 @@ fn prove_dma_revocation(
     let enable = match &bases {
         Ok(verified) => enable_amdvi_unit_os_after_bases_verified(
             window,
-            DeclaredUnit {
-                segment: device.segment,
-                register_base: window.physical_base(),
-                physical_address_width: 52,
-            },
+            unit,
             AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
             MAX_REGISTER_POLLS,
             *verified,
@@ -665,6 +668,9 @@ fn prove_dma_revocation(
         || (pci::qemu_edu_write_command(edu_address, edu_command)
             && pci::qemu_edu_config(edu_address)
                 .is_ok_and(|current| current.command == edu_command));
+    // Token dies at teardown even on the early-return path
+    // below (frames then stay retained, fail-closed).
+    revoke_amdvi_bases_verified(unit);
     if !quiesced {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL bus_master_still_enabled iommu_left_enabled=1 frames_retained={PROBE_FRAME_COUNT}\n"

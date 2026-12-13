@@ -218,6 +218,23 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   cleanup now bounded-polls STATUS running bits clear before
   declaring the unit stopped. Parent PR #457 CI SUCCESS; this
   correction's exact-head CI pending at commit time.
+  Follow-up (2026-12-13, stacked on ordering correction):
+  AMD-Vi bases-token binding — `AmdViBasesVerified` now binds
+  register_base + segment + publication generation (per-unit
+  generation slots; supersede/revoke via
+  `revoke_amdvi_bases_verified`), publish refuses while the unit
+  translates or its command/event engines run (quiescence from
+  the publish snapshot), and the gated enable rejects cross-unit,
+  stale, and revoked tokens with zero CONTROL writes. Host
+  regression scenarios cover each refusal. Parent PR #458 CI
+  SUCCESS.
+  Follow-up (2026-12-13): ADR-0116 records QEMU-header-verified
+  VT-d IR definitions (IRTA fixed 0xB8; GCMD IRE/SIRTP bits
+  25/24; GSTS IRES/IRTPS bits 25/24; ECAP IR bit 3; no ECAP IRTA
+  offset field) with spec references. The earlier 0xF00 candidate
+  is rejected — no speculative register writes. IRTE layout and
+  IRTA size semantics remain pending spec extraction; AMD IR
+  definitions unverified (EFR `0x29d3` recorded as data only).
 
 ## Local toolchain findings (2026-12-11, this machine)
 
