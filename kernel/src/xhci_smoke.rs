@@ -1682,6 +1682,19 @@ fn configure_hid(
         if pointer_bytes != Some(bytes.len() as u32) {
             return Err("pointer_report_length_differs_from_descriptor");
         }
+        // The live desktop serves the tablet from the MSI-X handler along
+        // with the keyboard: SET_IDLE(0) makes it report only on a change,
+        // and the endpoint, its ring and the decoded layout are kept for
+        // the desktop, with no transfer outstanding.
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        {
+            controller.control_no_data(slot, index, ep0, device::hid_set_idle(interface, 0))?;
+            requests += 1;
+            let pointer = pointer_layout.ok_or("hid_report_not_a_pointer")?;
+            desktop::keep_tablet(desktop::Tablet::new(
+                port.port, slot, index, dci, length, ring, pointer,
+            ))?;
+        }
         HidReports::Idle {
             report,
             length: bytes.len(),
@@ -1759,6 +1772,9 @@ struct KeyboardService<'c, 'f> {
     /// the message is written).
     ip_on_wake: u32,
     error: Option<&'static str>,
+    /// The tablet, served by the same handler, in the pointer proof.
+    #[cfg(feature = "usb-desktop-pointer-smoke")]
+    tablet: Option<desktop::Tablet>,
 }
 
 impl KeyboardService<'_, '_> {
@@ -1804,6 +1820,12 @@ impl KeyboardService<'_, '_> {
         let Some(transfer) = device::parse_transfer_event(trb.words()) else {
             return Err("unexpected_event_during_typing");
         };
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        if let Some(tablet) = self.tablet.as_mut() {
+            if transfer.slot == tablet.slot && transfer.endpoint == tablet.dci {
+                return tablet.take(self.controller, transfer);
+            }
+        }
         let pending = self.pending.take().ok_or("event_without_transfer")?;
         if transfer.slot != self.slot || transfer.endpoint != self.dci {
             return Err("transfer_event_for_other_endpoint");
@@ -1890,6 +1912,8 @@ fn type_line(
         exact: 0,
         ip_on_wake: 0,
         error: None,
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        tablet: None,
     };
     service.queue()?;
     let raw: *mut KeyboardService<'_, '_> = &mut service;
@@ -1996,7 +2020,9 @@ pub mod desktop {
         BootKeyboardDecoder, Controller, EOIS, KeyboardService, MSIS, SERVICE, TransferRing,
         VECTOR, wait_interrupt,
     };
-    use crate::desktop_terminal_live::{Desk, Evidence, Step};
+    #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
+    use crate::desktop_terminal_live::Evidence;
+    use crate::desktop_terminal_live::{Desk, Step};
     use crate::serial;
     use crate::usb_boot_hid::{BootDiff, Outcome};
     use crate::xhci_device::BootKeyboardReport;
@@ -2006,6 +2032,7 @@ pub mod desktop {
     pub const MAX_REPORTS: u32 = 64;
     const QUEUE: usize = 32;
     /// The key pressed after the line, `sendkey a`.
+    #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
     const KEPT_USAGE: u16 = 0x04;
 
     /// Reports from the handler to the foreground, packed as
@@ -2062,6 +2089,9 @@ pub mod desktop {
         keys.copy_from_slice(&bytes[2..]);
         (bytes[0], keys)
     }
+
+    #[cfg(feature = "usb-desktop-pointer-smoke")]
+    pub use pointer::{Tablet, keep_tablet};
 
     static mut DESK: Option<Desk> = None;
 
@@ -2140,9 +2170,17 @@ pub mod desktop {
             exact: 0,
             ip_on_wake: 0,
             error: None,
+            #[cfg(feature = "usb-desktop-pointer-smoke")]
+            tablet: pointer::take_tablet(),
         };
         if let Err(reason) = service.queue() {
             fail(reason);
+        }
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        if let Some(tablet) = service.tablet.as_mut() {
+            if let Err(reason) = tablet.queue(service.controller) {
+                fail(reason);
+            }
         }
         let raw: *mut KeyboardService<'_, '_> = &mut service;
         SERVICE.store(raw.cast(), Ordering::Release);
@@ -2152,6 +2190,8 @@ pub mod desktop {
             "WOLFOS_DESKTOP_USB_READY port={} slot={} dci={} vector={:#x} layout=tr-q focus=terminal\n",
             port, slot, dci, VECTOR
         ));
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        pointer::ready(raw);
         let mut diff = BootDiff::new();
         let mut line = false;
         while !line {
@@ -2165,6 +2205,22 @@ pub mod desktop {
                 }
             }
         }
+        #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
+        keep(desk, raw, diff, msis, eois);
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        pointer::run(desk, raw, diff, msis, eois);
+    }
+
+    /// After the line: the keyboard proof's check that the same service,
+    /// never withdrawn or re-armed, delivers the next key.
+    #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
+    fn keep(
+        desk: Desk,
+        raw: *mut KeyboardService<'_, '_>,
+        mut diff: BootDiff,
+        msis: u64,
+        eois: u64,
+    ) -> ! {
         let irqs = MSIS.load(Ordering::Acquire) - msis;
         desk.finish(&Evidence {
             keyboard: "usb-xhci-msix",
@@ -2216,6 +2272,330 @@ pub mod desktop {
             wraps,
         ));
         serial::qemu_exit_success()
+    }
+
+    /// The tablet on the live desktop (`usb-desktop-pointer-smoke`): its
+    /// reports come through the same MSI-X handler as the keyboard's,
+    /// become pointer moves and clicks on the desktop, and move the keys
+    /// between the panel and the terminal.
+    #[cfg(feature = "usb-desktop-pointer-smoke")]
+    pub mod pointer {
+        use core::sync::atomic::Ordering;
+
+        use super::super::{Controller, EOIS, KeyboardService, MSIS, TransferRing, device, wait_interrupt};
+        use super::{REPORTS, Reports, check, fail, unpack};
+        use crate::desktop_terminal_live::{
+            Desk, Evidence, POINTER, Step, scale,
+        };
+        use crate::hid_report::{self, PointerLayout};
+        use crate::serial;
+        use crate::terminal_window::scene;
+        use crate::usb_boot_hid::{BootDiff, Outcome};
+
+        /// Pointer reports the service takes in this proof: two clicks of
+        /// three reports each, and room for more.
+        const MAX_REPORTS: u32 = 16;
+        /// `sendkey a` while the panel has the keys, `sendkey b` after the
+        /// click back into the terminal.
+        const PANEL_USAGE: u16 = 0x04;
+        const TERMINAL_USAGE: u16 = 0x05;
+
+        /// A configured tablet's interrupt IN endpoint.
+        pub struct Tablet {
+            port: u8,
+            pub(in super::super) slot: u8,
+            index: usize,
+            pub(in super::super) dci: u8,
+            length: u16,
+            ring: TransferRing,
+            layout: PointerLayout,
+            pending: Option<u64>,
+            reports: u32,
+        }
+
+        impl Tablet {
+            pub fn new(
+                port: u8,
+                slot: u8,
+                index: usize,
+                dci: u8,
+                length: u16,
+                ring: TransferRing,
+                layout: PointerLayout,
+            ) -> Self {
+                Self { port, slot, index, dci, length, ring, layout, pending: None, reports: 0 }
+            }
+
+            pub(in super::super) fn queue(&mut self, controller: &mut Controller<'_>) -> Result<(), &'static str> {
+                if self.pending.is_some() {
+                    return Err("pointer_transfer_already_outstanding");
+                }
+                let trb = controller.queue_interrupt_in(
+                    self.slot,
+                    self.index,
+                    self.dci,
+                    &mut self.ring,
+                    self.length,
+                )?;
+                self.pending = Some(trb);
+                Ok(())
+            }
+
+            /// One completed transfer: decode the report, hand it to the
+            /// desktop, queue the next one.
+            pub(in super::super) fn take(
+                &mut self,
+                controller: &mut Controller<'_>,
+                transfer: device::TransferEvent,
+            ) -> Result<(), &'static str> {
+                let pending = self.pending.take().ok_or("pointer_event_without_transfer")?;
+                if transfer.trb != pending || transfer.event_data {
+                    return Err("pointer_transfer_mismatch");
+                }
+                let bytes = controller.report_bytes(self.index, self.length, transfer)?;
+                let state = hid_report::decode_pointer(&self.layout, bytes)
+                    .ok_or("pointer_report_undecodable")?;
+                self.reports += 1;
+                let x = u16::try_from(state.x).map_err(|_| "pointer_x_out_of_range")?;
+                let y = u16::try_from(state.y).map_err(|_| "pointer_y_out_of_range")?;
+                let buttons = u16::try_from(state.buttons).map_err(|_| "pointer_buttons")?;
+                let packed = u64::from(buttons) | u64::from(x) << 16 | u64::from(y) << 32;
+                if !POINTERS.push(packed) {
+                    return Err("pointer_queue_full");
+                }
+                if self.reports < MAX_REPORTS {
+                    self.queue(controller)?;
+                }
+                Ok(())
+            }
+        }
+
+        static mut TABLET: Option<Tablet> = None;
+        pub static POINTERS: Reports = Reports::new();
+
+        /// Keep the configured tablet for the desktop. BSP only, IF=0,
+        /// during enumeration and before the keyboard is served.
+        pub fn keep_tablet(tablet: Tablet) -> Result<(), &'static str> {
+            if !tablet.layout.absolute {
+                return Err("pointer_not_absolute");
+            }
+            // SAFETY: BSP only, with IF=0; the handler never names TABLET.
+            let kept = unsafe { &mut *(&raw mut TABLET) };
+            if kept.is_some() {
+                return Err("second_pointer_device");
+            }
+            *kept = Some(tablet);
+            Ok(())
+        }
+
+        pub(super) fn take_tablet() -> Option<Tablet> {
+            // SAFETY: as in `keep_tablet`.
+            let tablet = unsafe { (*(&raw mut TABLET)).take() };
+            if tablet.is_none() {
+                fail("no_tablet");
+            }
+            tablet
+        }
+
+        /// The tablet as served, read with IF=0.
+        fn tablet(service: *mut KeyboardService<'_, '_>) -> &'static Tablet {
+            // SAFETY: IF=0, so the handler is not running, and the service
+            // stays published and alive for good (see `super::run`).
+            match unsafe { (*service).tablet.as_ref() } {
+                Some(tablet) => unsafe { &*(tablet as *const Tablet) },
+                None => fail("no_tablet"),
+            }
+        }
+
+        pub(super) fn ready(service: *mut KeyboardService<'_, '_>) {
+            let tablet = tablet(service);
+            let (x, _) = tablet.layout.x;
+            let (y, _) = tablet.layout.y;
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_POINTER_READY port={} slot={} dci={} absolute=1 x_max={:#x} y_max={:#x} buttons={} outstanding={}\n",
+                tablet.port,
+                tablet.slot,
+                tablet.dci,
+                x.logical_max,
+                y.logical_max,
+                tablet.layout.button_count(),
+                u8::from(tablet.pending.is_some()),
+            ));
+        }
+
+        enum Input {
+            Pointer { buttons: u32, x: i32, y: i32 },
+            Keys(u8, [u8; 6]),
+        }
+
+        /// The next pointer or keyboard report, pointer reports first,
+        /// waiting for the handler with IF=1 if neither is queued.
+        fn next(service: *mut KeyboardService<'_, '_>) -> Input {
+            loop {
+                if let Some(packed) = POINTERS.pop() {
+                    return Input::Pointer {
+                        buttons: (packed & 0xffff) as u32,
+                        x: (packed >> 16 & 0xffff) as i32,
+                        y: (packed >> 32 & 0xffff) as i32,
+                    };
+                }
+                if let Some(report) = REPORTS.pop() {
+                    let (modifiers, keys) = unpack(report);
+                    return Input::Keys(modifiers, keys);
+                }
+                check(service);
+                if tablet(service).pending.is_none() {
+                    fail("no_pointer_transfer_outstanding");
+                }
+                let seen = MSIS.load(Ordering::Acquire);
+                if !wait_interrupt(seen) {
+                    fail("no_interrupt_for_pointer_or_key");
+                }
+            }
+        }
+
+        fn focus_name(focus: Option<u32>) -> &'static str {
+            match focus {
+                Some(scene::PANEL_ID) => "panel",
+                Some(scene::TERMINAL_ID) => "terminal",
+                Some(_) => "other",
+                None => "none",
+            }
+        }
+
+        /// After the line: click the panel, press a key it keeps from the
+        /// terminal, click back into the terminal, press a key the program
+        /// reads; then compare the screen with the host's. Every step is
+        /// a real report from QEMU's usb-tablet or usb-kbd.
+        pub(super) fn run(
+            mut desk: Desk,
+            raw: *mut KeyboardService<'_, '_>,
+            mut diff: BootDiff,
+            msis: u64,
+            eois: u64,
+        ) -> ! {
+            // SAFETY: IF=0, as in `check`.
+            let line_reports = unsafe { (*raw).reports };
+            let line_messages = MSIS.load(Ordering::Acquire) - msis;
+            if tablet(raw).reports != 0 || POINTERS.pop().is_some() {
+                fail("pointer_report_before_line");
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_POINTER_WAIT reports={} messages={} focus=terminal\n",
+                line_reports, line_messages
+            ));
+            let (x_max, y_max) = {
+                let layout = &tablet(raw).layout;
+                (layout.x.0.logical_max, layout.y.0.logical_max)
+            };
+            let line_reads = desk.reads();
+            // 0: click on the panel; 1: its key; 2: click on the terminal;
+            // 3: its key; 4: done.
+            let (mut stage, mut pressed, mut clicks) = (0u32, false, 0u32);
+            let mut pointer_reports = 0u32;
+            while stage < 4 {
+                match next(raw) {
+                    Input::Pointer { buttons, x, y } => {
+                        pointer_reports += 1;
+                        let (Some(sx), Some(sy)) = (
+                            scale(x, x_max, scene::WIDTH),
+                            scale(y, y_max, scene::HEIGHT),
+                        ) else {
+                            fail("pointer_outside_range");
+                        };
+                        let focus = desk.pointer(buttons, sx, sy);
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_DESKTOP_POINTER report={} buttons={} x={} y={} at={},{} focus={}\n",
+                            pointer_reports, buttons, x, y, sx, sy, focus_name(focus)
+                        ));
+                        let target = match stage {
+                            0 => scene::PANEL_ID,
+                            2 => scene::TERMINAL_ID,
+                            _ => fail("pointer_report_out_of_turn"),
+                        };
+                        if buttons & 1 != 0 {
+                            if focus != Some(target) {
+                                fail("click_missed_its_window");
+                            }
+                            pressed = true;
+                        } else if pressed && buttons == 0 {
+                            pressed = false;
+                            clicks += 1;
+                            stage += 1;
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_DESKTOP_POINTER_CLICK n={} focus={}\n",
+                                clicks,
+                                focus_name(focus)
+                            ));
+                        }
+                    }
+                    Input::Keys(modifiers, keys) => {
+                        let Outcome::Changes(changes) = diff.feed(modifiers, keys) else {
+                            fail("key_rollover_after_line");
+                        };
+                        for event in changes.as_slice() {
+                            let step = desk.hid(event.usage, event.down);
+                            let reads = desk.reads();
+                            match (stage, event.usage, event.down, step) {
+                                (1, PANEL_USAGE, true, Step::Nothing) => pressed = true,
+                                (1, PANEL_USAGE, false, Step::Nothing) if pressed => {
+                                    pressed = false;
+                                    stage = 2;
+                                    serial::write_fmt(format_args!(
+                                        "WOLFOS_DESKTOP_POINTER_KEY usage={:#04x} focus=panel read=0 reads={}\n",
+                                        PANEL_USAGE, reads
+                                    ));
+                                }
+                                (3, TERMINAL_USAGE, true, Step::Read(n)) if n == line_reads + 1 => {
+                                    pressed = true
+                                }
+                                (3, TERMINAL_USAGE, false, Step::Nothing) if pressed => {
+                                    pressed = false;
+                                    stage = 4;
+                                }
+                                // Releases of the line's last keys may come
+                                // late; they reach no program.
+                                (_, _, false, Step::Nothing) if !pressed => {}
+                                _ => fail("unexpected_key_after_line"),
+                            }
+                        }
+                    }
+                }
+            }
+            let irqs = MSIS.load(Ordering::Acquire) - msis;
+            desk.finish_with(
+                &Evidence {
+                    keyboard: "usb-xhci-msix",
+                    irqs: irqs as usize,
+                    eois: (EOIS.load(Ordering::Acquire) - eois) as usize,
+                    dropped: 0,
+                    poisoned: false,
+                },
+                &POINTER,
+            );
+            // SAFETY: IF=0, as in `check`.
+            let (reports, messages, exact) =
+                unsafe { ((*raw).reports, (*raw).messages, (*raw).exact) };
+            let tablet = tablet(raw);
+            if !diff.idle() || messages as u64 != irqs || tablet.reports != pointer_reports {
+                fail("pointer_proof_state");
+            }
+            check(raw);
+            if tablet.pending.is_none() {
+                fail("no_pointer_transfer_outstanding");
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_POINTER_OK clicks={} pointer_reports={} key_reports={} after_line={} messages={} exact={} pointer_ring_wraps={} focus=terminal panel_key_read=0 published=1 withdrawn=0 outstanding=2\n",
+                clicks,
+                pointer_reports,
+                reports,
+                reports - line_reports,
+                messages,
+                exact,
+                tablet.ring.wraps,
+            ));
+            serial::qemu_exit_success()
+        }
     }
 }
 

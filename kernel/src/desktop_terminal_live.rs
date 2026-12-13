@@ -50,6 +50,67 @@ pub const LIVE_FNV: u64 = 0x772c_8724_8c3d_e0c7;
 pub const LIVE_WRITTEN: u64 = 150_400;
 pub const LIVE_REPAINTS: u32 = 14;
 
+/// What the finished session must show: the program's reads and the
+/// screen, composed incrementally.
+#[allow(dead_code)]
+pub struct Expected {
+    pub read: &'static [u8],
+    pub fnv: u64,
+    pub written: u64,
+    pub repaints: u32,
+}
+
+/// The line typed on a keyboard alone.
+#[allow(dead_code)]
+pub const LIVE: Expected = Expected {
+    read: LIVE_READ,
+    fnv: LIVE_FNV,
+    written: LIVE_WRITTEN,
+    repaints: LIVE_REPAINTS,
+};
+
+/// The pointer proof, after the line: a USB tablet moves to a point on the
+/// panel and clicks, `sendkey a` is pressed while the panel has the keys
+/// (the program reads nothing), the tablet moves to a point on the
+/// terminal and clicks, and `sendkey b` is read. Positions are the tablet's
+/// absolute values, 0..=POINTER_MAX on each axis, spread over the desktop
+/// (`scale`). Read by the emulator harness and the host tests.
+#[allow(dead_code)]
+pub const POINTER_MAX: i32 = 0x7fff;
+#[allow(dead_code)]
+pub const POINTER_PANEL: (i32, i32) = (4096, 6554);
+#[allow(dead_code)]
+pub const POINTER_TERMINAL: (i32, i32) = (23552, 21300);
+#[allow(dead_code)]
+pub const POINTER_PANEL_KEY: &str = "a";
+#[allow(dead_code)]
+pub const POINTER_TERMINAL_KEY: &str = "b";
+/// The bytes the program reads: the line, then the key typed after the
+/// click back into the terminal.
+pub const POINTER_READ: &[u8] = "İş günü@x\x7f\rb".as_bytes();
+/// The screen once the second key is read, composed incrementally.
+pub const POINTER_FNV: u64 = 0x9055_d2fb_1f59_7d5b;
+pub const POINTER_WRITTEN: u64 = 183_700;
+pub const POINTER_REPAINTS: u32 = 17;
+
+#[allow(dead_code)]
+pub const POINTER: Expected = Expected {
+    read: POINTER_READ,
+    fnv: POINTER_FNV,
+    written: POINTER_WRITTEN,
+    repaints: POINTER_REPAINTS,
+};
+
+/// An absolute pointer value, `0..=max`, as a coordinate on a desktop axis
+/// `span` pixels long: the device's whole range covers the desktop.
+#[allow(dead_code)]
+pub fn scale(value: i32, max: i32, span: u32) -> Option<i32> {
+    if max <= 0 || value < 0 || value > max || span == 0 {
+        return None;
+    }
+    Some((i64::from(value) * i64::from(span) / (i64::from(max) + 1)) as i32)
+}
+
 /// What one keyboard byte did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -65,6 +126,9 @@ pub struct Live<'a> {
     set1: Set1,
     session: Session<'a>,
     reads: u32,
+    /// The pointer's buttons and position as last reported.
+    buttons: u32,
+    at: Option<(i32, i32)>,
 }
 
 impl<'a> Live<'a> {
@@ -81,7 +145,45 @@ impl<'a> Live<'a> {
             set1: Set1::new(),
             session,
             reads: 0,
+            buttons: 0,
+            at: None,
         })
+    }
+
+    /// One report from an absolute pointer, in desktop coordinates: a move
+    /// if the position changed, then a press or release for each button
+    /// that changed, lowest first. Buttons are bits 0..8. Returns the
+    /// window that has the keys afterwards.
+    #[allow(dead_code)]
+    pub fn pointer(
+        &mut self,
+        buttons: u32,
+        x: i32,
+        y: i32,
+        screen: &mut [u32],
+    ) -> Result<Option<u32>, SceneError> {
+        if buttons >> 8 != 0 {
+            return Err(SceneError::Read);
+        }
+        if self.at != Some((x, y)) {
+            self.session.pointer_to(x, y, screen)?;
+            self.at = Some((x, y));
+        }
+        let changed = self.buttons ^ buttons;
+        for button in 0..8u8 {
+            let bit = 1u32 << button;
+            if changed & bit != 0 {
+                self.session.button(button, buttons & bit != 0, screen)?;
+            }
+        }
+        self.buttons = buttons;
+        Ok(self.session.focused())
+    }
+
+    /// Incremental repaints so far.
+    #[allow(dead_code)]
+    pub fn repaints(&self) -> u32 {
+        self.session.repaints()
     }
 
     /// One byte from the PS/2 keyboard.
@@ -126,7 +228,7 @@ pub use kernel::run;
 
 #[cfg(not(test))]
 mod kernel {
-    use super::{LIVE_FNV, LIVE_READ, LIVE_REPAINTS, LIVE_WRITTEN, Live, Step};
+    use super::{Expected, LIVE, Live, Step};
     use crate::{serial, terminal_window::scene};
 
     /// Top-left pixel of the region the desktop is shown in.
@@ -245,11 +347,40 @@ mod kernel {
             }
         }
 
+        /// One report from an absolute pointer, in desktop coordinates;
+        /// shown if anything was repainted. Returns the window that has the
+        /// keys.
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        pub fn pointer(&mut self, buttons: u32, x: i32, y: i32) -> Option<u32> {
+            let before = self.live.repaints();
+            match self.live.pointer(buttons, x, y, self.screen) {
+                Ok(focus) => {
+                    if self.live.repaints() != before {
+                        self.out.show(self.screen);
+                    }
+                    focus
+                }
+                Err(_) => fail("pointer"),
+            }
+        }
+
+        /// Reads so far.
+        #[cfg_attr(not(feature = "usb-desktop-pointer-smoke"), allow(dead_code))]
+        pub fn reads(&self) -> u32 {
+            self.reads
+        }
+
         /// The line is done: compare with the host's result, scanout memory
         /// included, put back what was on the screen, and print the
         /// evidence line. Halts on any difference.
+        #[cfg_attr(feature = "usb-desktop-pointer-smoke", allow(dead_code))]
         pub fn finish(self, input: &Evidence) {
-            let read_ok = self.live.read() == LIVE_READ;
+            self.finish_with(input, &LIVE)
+        }
+
+        /// As `finish`, against another published session.
+        pub fn finish_with(self, input: &Evidence, expected: &Expected) {
+            let read_ok = self.live.read() == expected.read;
             // Read the region back from scanout memory before the full repaint.
             let mut hash = crate::gfx_raster::scene::Fnv::new();
             for row in 0..ROWS {
@@ -271,11 +402,11 @@ mod kernel {
                 }
             }
             let matched = read_ok
-                && played.fnv == LIVE_FNV
-                && played.full_fnv == LIVE_FNV
-                && scanout_fnv == LIVE_FNV
-                && played.written == LIVE_WRITTEN
-                && played.repaints == LIVE_REPAINTS;
+                && played.fnv == expected.fnv
+                && played.full_fnv == expected.fnv
+                && scanout_fnv == expected.fnv
+                && played.written == expected.written
+                && played.repaints == expected.repaints;
             if !matched || !restored || input.eois != input.irqs || input.dropped != 0 || input.poisoned {
                 serial::write_fmt(format_args!(
                     "WOLFOS_DESKTOP_LIVE_FAIL stage=compare reads={} read_len={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} written={} repaints={} irqs={} eois={} dropped={}\n",
@@ -605,6 +736,141 @@ mod tests {
             (played.fnv, played.full_fnv, played.written, played.repaints),
             (LIVE_FNV, LIVE_FNV, LIVE_WRITTEN, LIVE_REPAINTS)
         );
+    }
+
+    /// The HID usage of a one-letter QEMU key name.
+    fn letter(name: &str) -> u16 {
+        let byte = name.as_bytes();
+        assert!(byte.len() == 1 && byte[0].is_ascii_lowercase());
+        0x04 + u16::from(byte[0] - b'a')
+    }
+
+    /// The line from QEMU's USB keyboard, every press and release fed in.
+    fn usb_line(live: &mut Live<'_>, screen: &mut [u32]) {
+        let mut diff = usb_boot_hid::BootDiff::new();
+        for (modifiers, keys) in usb_reports(&LIVE_KEYS) {
+            let usb_boot_hid::Outcome::Changes(changes) = diff.feed(modifiers, keys) else {
+                panic!("rollover");
+            };
+            for event in changes.as_slice() {
+                live.hid(event.usage, event.down, screen).unwrap();
+            }
+        }
+        assert_eq!(live.read(), LIVE_READ);
+    }
+
+    /// The tablet's three reports for one click at an absolute position:
+    /// the move, the press, the release. Returns the focus after each.
+    fn click(live: &mut Live<'_>, at: (i32, i32), screen: &mut [u32]) -> [Option<u32>; 3] {
+        let x = scale(at.0, POINTER_MAX, scene::WIDTH).unwrap();
+        let y = scale(at.1, POINTER_MAX, scene::HEIGHT).unwrap();
+        [0, 1, 0].map(|buttons| live.pointer(buttons, x, y, screen).unwrap())
+    }
+
+    fn key(live: &mut Live<'_>, name: &str, screen: &mut [u32]) -> [Step; 2] {
+        let usage = letter(name);
+        [true, false].map(|down| live.hid(usage, down, screen).unwrap())
+    }
+
+    #[test]
+    fn the_published_tablet_points_land_on_the_panel_and_the_terminal() {
+        let panel = (
+            scale(POINTER_PANEL.0, POINTER_MAX, scene::WIDTH).unwrap(),
+            scale(POINTER_PANEL.1, POINTER_MAX, scene::HEIGHT).unwrap(),
+        );
+        let terminal = (
+            scale(POINTER_TERMINAL.0, POINTER_MAX, scene::WIDTH).unwrap(),
+            scale(POINTER_TERMINAL.1, POINTER_MAX, scene::HEIGHT).unwrap(),
+        );
+        assert_eq!((panel, terminal), ((40, 40), (230, 130)));
+        let (px, py, pw, ph) = scene::PANEL;
+        assert!(px <= panel.0 && panel.0 < px + pw as i32 && py <= panel.1 && panel.1 < py + ph as i32);
+        // Away from the terminal, which starts at TERMINAL_AT.
+        assert!(panel.0 < scene::TERMINAL_AT.0 && panel.1 < scene::TERMINAL_AT.1);
+        assert!(terminal.0 >= px + pw as i32 || terminal.1 >= py + ph as i32);
+    }
+
+    #[test]
+    fn scaling_covers_the_desktop_and_refuses_values_out_of_range() {
+        assert_eq!(scale(0, POINTER_MAX, 320), Some(0));
+        assert_eq!(scale(POINTER_MAX, POINTER_MAX, 320), Some(319));
+        assert_eq!(scale(POINTER_MAX, POINTER_MAX, 200), Some(199));
+        assert_eq!(scale(POINTER_MAX + 1, POINTER_MAX, 320), None);
+        assert_eq!(scale(-1, POINTER_MAX, 320), None);
+        assert_eq!(scale(0, 0, 320), None);
+        assert_eq!(scale(5, 10, 0), None);
+    }
+
+    #[test]
+    fn a_click_on_the_panel_takes_the_keys_and_a_click_back_returns_them() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        usb_line(&mut live, &mut b.screen);
+        let terminal = Some(scene::TERMINAL_ID);
+        let panel = Some(scene::PANEL_ID);
+        assert_eq!(click(&mut live, POINTER_PANEL, &mut b.screen), [terminal, panel, panel]);
+        assert_eq!(key(&mut live, POINTER_PANEL_KEY, &mut b.screen), [Step::Nothing; 2]);
+        assert_eq!(click(&mut live, POINTER_TERMINAL, &mut b.screen), [panel, terminal, terminal]);
+        let reads = LIVE_KEYS.len() as u32 + 1;
+        assert_eq!(key(&mut live, POINTER_TERMINAL_KEY, &mut b.screen), [Step::Read(reads), Step::Nothing]);
+        assert_eq!(live.read(), POINTER_READ);
+        let played = live.finish(&mut b.screen).unwrap();
+        println!(
+            "pointer fnv={:#018x} full={:#018x} written={} repaints={}",
+            played.fnv, played.full_fnv, played.written, played.repaints
+        );
+        assert_eq!(
+            (played.fnv, played.full_fnv, played.written, played.repaints),
+            (POINTER_FNV, POINTER_FNV, POINTER_WRITTEN, POINTER_REPAINTS)
+        );
+        assert_ne!(POINTER_FNV, LIVE_FNV);
+    }
+
+    #[test]
+    fn without_the_panel_click_the_first_key_is_read() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        usb_line(&mut live, &mut b.screen);
+        // A click on the terminal itself leaves the keys with it.
+        click(&mut live, POINTER_TERMINAL, &mut b.screen);
+        let reads = LIVE_KEYS.len() as u32 + 1;
+        assert_eq!(key(&mut live, POINTER_PANEL_KEY, &mut b.screen)[0], Step::Read(reads));
+        // A move alone, with no press, gives the panel nothing either.
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        usb_line(&mut live, &mut b.screen);
+        let x = scale(POINTER_PANEL.0, POINTER_MAX, scene::WIDTH).unwrap();
+        let y = scale(POINTER_PANEL.1, POINTER_MAX, scene::HEIGHT).unwrap();
+        assert_eq!(live.pointer(0, x, y, &mut b.screen).unwrap(), Some(scene::TERMINAL_ID));
+        assert_eq!(key(&mut live, POINTER_PANEL_KEY, &mut b.screen)[0], Step::Read(reads));
+    }
+
+    #[test]
+    fn the_panel_click_and_the_click_back_repaint_and_a_bare_move_does_not() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        usb_line(&mut live, &mut b.screen);
+        let line_screen = b.screen.clone();
+        let before = live.repaints();
+        let x = scale(POINTER_PANEL.0, POINTER_MAX, scene::WIDTH).unwrap();
+        let y = scale(POINTER_PANEL.1, POINTER_MAX, scene::HEIGHT).unwrap();
+        live.pointer(0, x, y, &mut b.screen).unwrap();
+        assert_eq!(live.repaints(), before);
+        live.pointer(1, x, y, &mut b.screen).unwrap();
+        assert_eq!(live.repaints(), before + 1);
+        assert_ne!(b.screen, line_screen, "the raised panel covers part of the terminal");
+        live.pointer(0, x, y, &mut b.screen).unwrap();
+        assert_eq!(live.repaints(), before + 1);
+        click(&mut live, POINTER_TERMINAL, &mut b.screen);
+        assert_eq!(live.repaints(), before + 2);
+        assert_eq!(b.screen, line_screen, "raising the terminal again restores the screen");
+    }
+
+    #[test]
+    fn buttons_past_the_eighth_are_refused() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        assert!(live.pointer(1 << 8, 10, 10, &mut b.screen).is_err());
     }
 
     #[test]

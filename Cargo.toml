@@ -157,6 +157,10 @@ xhci-smoke = ["smoke-exit"]
 # QEMU-only: the desktop terminal typed on the USB keyboard, served for good
 # from xHCI MSI-X (no teardown of the keyboard service).
 usb-desktop-terminal-smoke = ["xhci-smoke"]
+# The live desktop also on QEMU's USB tablet: its absolute reports, served
+# by the same xHCI MSI-X handler as the keyboard, click the panel and the
+# terminal and move the keys between them.
+usb-desktop-pointer-smoke = ["usb-desktop-terminal-smoke"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

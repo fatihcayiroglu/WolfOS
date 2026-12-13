@@ -137,6 +137,8 @@ else ifeq ($(FLAVOR),xhci)
 FEATURES := --features xhci-smoke
 else ifeq ($(FLAVOR),usb-desktop-terminal)
 FEATURES := --features usb-desktop-terminal-smoke
+else ifeq ($(FLAVOR),usb-desktop-pointer)
+FEATURES := --features usb-desktop-pointer-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -717,6 +719,11 @@ usb-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=usb-desktop-terminal
 	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
 
+.PHONY: usb-desktop-pointer-smoke
+usb-desktop-pointer-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-pointer
+	python3 scripts/qemu_usb_desktop_pointer_smoke.py $(OUT)/wolfos-usb-desktop-pointer.iso
+
 edu-msi-smoke:
 	$(MAKE) iso FLAVOR=edu-msi
 	python3 scripts/edu_msi_smoke.py $(OUT)/wolfos-edu-msi.iso
@@ -1096,6 +1103,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v

@@ -306,6 +306,8 @@ jobs:
         run: make xhci-smoke
       - name: Desktop terminal typed on QEMU's USB keyboard through the xHCI MSI-X handler on Turkish Q, same screen checksum as PS/2, keyboard still served after the line
         run: make usb-desktop-terminal-smoke
+      - name: Live desktop on QEMU's USB tablet and keyboard through one xHCI MSI-X handler; tablet clicks move the keys to the panel and back, published screen checksum
+        run: make usb-desktop-pointer-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)

@@ -339,6 +339,38 @@ pub mod scene {
             Ok(())
         }
 
+        /// Move the pointer to `(x, y)`, repainting whatever that changes.
+        #[allow(dead_code)]
+        pub fn pointer_to(&mut self, x: i32, y: i32, screen: &mut [u32]) -> Result<(), SceneError> {
+            self.router
+                .handle(&mut self.desktop, Event::PointerTo { x, y })?;
+            self.compose(screen)?;
+            Ok(())
+        }
+
+        /// Press or release pointer button `button` (0 is the primary) where
+        /// the pointer is, repainting whatever that changes: a press on a
+        /// window raises and focuses it.
+        #[allow(dead_code)]
+        pub fn button(&mut self, button: u8, down: bool, screen: &mut [u32]) -> Result<(), SceneError> {
+            self.router
+                .handle(&mut self.desktop, Event::Button { button, down })?;
+            self.compose(screen)?;
+            Ok(())
+        }
+
+        /// The window that keys go to.
+        #[allow(dead_code)]
+        pub fn focused(&self) -> Option<u32> {
+            self.desktop.focused()
+        }
+
+        /// Incremental repaints so far.
+        #[allow(dead_code)]
+        pub fn repaints(&self) -> u32 {
+            self.repaints
+        }
+
         /// Click the panel, check that a key pressed then is not the
         /// terminal's, and click back into the terminal.
         pub fn focus_terminal(&mut self, screen: &mut [u32]) -> Result<(), SceneError> {
