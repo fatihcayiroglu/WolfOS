@@ -21,6 +21,10 @@ path = "kernel/src/boot_image_check.rs"
 name = "boot-volume-tests"
 path = "kernel/src/boot_volume.rs"
 
+[[bin]]
+name = "recovery-tests"
+path = "kernel/src/recovery.rs"
+
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
