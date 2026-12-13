@@ -102,6 +102,9 @@ pub enum IommuError {
     /// Caller asked a runtime enable to set CONTROL bits outside
     /// the allowlisted enable-class mask.
     InvalidControlBits,
+    /// AMD-Vi base registers did not read back equal to the
+    /// published words (at publish time or at enable re-check).
+    BasesVerificationFailed,
 }
 
 /// Backend family advertised by structurally validated ACPI tables.
@@ -962,6 +965,91 @@ pub fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
     let required_bits = AMDVI_CONTROL_IOMMU_ENABLE | extra_control_bits;
     regs.write64(AMDVI_REG_CONTROL, control | required_bits)?;
     poll_amdvi_enabled(regs, unit, before, control, required_bits, max_polls)
+}
+
+/// Sealed proof that the AMD-Vi device-table, command-buffer and
+/// event-log base registers were published by this OS and read
+/// back equal to the encoded words. Fields are private and the
+/// only constructor is [`publish_and_verify_amdvi_bases`], so the
+/// proof cannot be asserted by a caller-supplied flag; the gated
+/// enable re-reads the bases and refuses
+/// (`BasesVerificationFailed`, zero CONTROL writes) if they no
+/// longer match.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViBasesVerified {
+    device_table_base: u64,
+    command_buffer_base: u64,
+    event_log_base: u64,
+}
+
+/// Publish the three AMD-Vi base registers and read each back;
+/// mints [`AmdViBasesVerified`] only when every write succeeded
+/// and every readback equals the encoded word. On failure the
+/// bases may be partially written — the caller must restore the
+/// originals before any reuse and must not enable (the QEMU
+/// smoke restores them only after quiesce/stopped verification;
+/// on failure its frames stay retained — fail-closed).
+#[allow(dead_code)]
+pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
+    regs: &mut R,
+    device_table_base: u64,
+    command_buffer_base: u64,
+    event_log_base: u64,
+) -> Result<AmdViBasesVerified, IommuError> {
+    let verified = regs
+        .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
+        .is_ok()
+        && regs
+            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, command_buffer_base)
+            .is_ok()
+        && regs
+            .write64(AMDVI_REG_EVENT_LOG_BASE, event_log_base)
+            .is_ok()
+        && regs.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(device_table_base)
+        && regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(command_buffer_base)
+        && regs.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(event_log_base);
+    if !verified {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(AmdViBasesVerified {
+        device_table_base,
+        command_buffer_base,
+        event_log_base,
+    })
+}
+
+/// [`enable_amdvi_unit_os`] gated on sealed base verification.
+/// Argument validation runs first (zero accesses on invalid
+/// budget/bits, matching the unguarded op); then the three base
+/// registers are re-read and any mismatch refuses with
+/// `BasesVerificationFailed` (zero CONTROL writes), then
+/// delegates. For this token-gated path the fail-closed ordering
+/// — never enable translation against unverified bases — is
+/// enforced by the API rather than caller-side short-circuit
+/// discipline or a forgeable flag. The unguarded operations
+/// remain trusted-caller preconditions until boot wiring threads
+/// sealed tokens through every producer.
+#[allow(dead_code)]
+pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+    extra_control_bits: u64,
+    max_polls: usize,
+    bases: AmdViBasesVerified,
+) -> Result<AmdViUnitState, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if extra_control_bits & !AMDVI_EXTRA_CONTROL_BITS_MASK != 0 {
+        return Err(IommuError::InvalidControlBits);
+    }
+    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE) != Ok(bases.device_table_base)
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE) != Ok(bases.command_buffer_base)
+        || regs.read64(AMDVI_REG_EVENT_LOG_BASE) != Ok(bases.event_log_base)
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    enable_amdvi_unit_os(regs, unit, extra_control_bits, max_polls)
 }
 
 /// Sealed result of a runtime enable producer: the
@@ -2713,6 +2801,9 @@ mod tests {
         control_reads: usize,
         control_clear_after_reads: Option<(usize, u64)>,
         gsts_mutation: Option<(usize, u32)>,
+        base_registers: [u64; 3],
+        corrupt_base_readback: bool,
+        accesses: usize,
     }
 
     impl FakeUnitRegisters {
@@ -2740,6 +2831,9 @@ mod tests {
                 control_reads: 0,
                 control_clear_after_reads: None,
                 gsts_mutation: None,
+                base_registers: [0; 3],
+                corrupt_base_readback: false,
+                accesses: 0,
             }
         }
 
@@ -2767,6 +2861,18 @@ mod tests {
                 control_reads: 0,
                 control_clear_after_reads: None,
                 gsts_mutation: None,
+                base_registers: [0; 3],
+                corrupt_base_readback: false,
+                accesses: 0,
+            }
+        }
+
+        fn base_read(&self, index: usize) -> u64 {
+            let value = self.base_registers[index];
+            if self.corrupt_base_readback {
+                value ^ 1
+            } else {
+                value
             }
         }
     }
@@ -2777,6 +2883,7 @@ mod tests {
         }
 
         fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+            self.accesses += 1;
             match offset {
                 VTD_REG_GSTS => {
                     self.gsts_reads += 1;
@@ -2815,6 +2922,7 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+            self.accesses += 1;
             match offset {
                 VTD_REG_GCMD => {
                     self.gcmd_writes += 1;
@@ -2829,7 +2937,11 @@ mod tests {
         }
 
         fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            self.accesses += 1;
             match offset {
+                AMDVI_REG_DEVICE_TABLE_BASE => Ok(self.base_read(0)),
+                AMDVI_REG_COMMAND_BUFFER_BASE => Ok(self.base_read(1)),
+                AMDVI_REG_EVENT_LOG_BASE => Ok(self.base_read(2)),
                 AMDVI_REG_CONTROL => {
                     self.control_reads += 1;
                     if let Some(remaining) = self.en_pending {
@@ -2856,7 +2968,20 @@ mod tests {
         }
 
         fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+            self.accesses += 1;
             match offset {
+                AMDVI_REG_DEVICE_TABLE_BASE => {
+                    self.base_registers[0] = value;
+                    Ok(())
+                }
+                AMDVI_REG_COMMAND_BUFFER_BASE => {
+                    self.base_registers[1] = value;
+                    Ok(())
+                }
+                AMDVI_REG_EVENT_LOG_BASE => {
+                    self.base_registers[2] = value;
+                    Ok(())
+                }
                 AMDVI_REG_CONTROL => {
                     self.control_writes += 1;
                     self.control_last = value;
@@ -3144,6 +3269,91 @@ mod tests {
             enable_amdvi_unit_os(&mut fake, unit, 1 << 63, 8),
             Err(IommuError::InvalidControlBits)
         );
+        assert_eq!(fake.control_writes, 0);
+    }
+
+    #[test]
+    fn runtime_amdvi_bases_verified_token_gates_enable() {
+        let unit = declared_amdvi(0xfed8_0000);
+
+        // Publish + readback mints the sealed token; the gated
+        // enable then proceeds exactly like the unguarded op.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let verified =
+            publish_and_verify_amdvi_bases(&mut fake, 0x1000, 0x2000, 0x3000).unwrap();
+        let after =
+            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified).unwrap();
+        assert!(after.firmware_enabled);
+        assert_eq!(fake.control_writes, 1);
+
+        // Corrupted readback during publish: no token is minted
+        // and no CONTROL access has happened.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        fake.corrupt_base_readback = true;
+        assert_eq!(
+            publish_and_verify_amdvi_bases(&mut fake, 0x1000, 0x2000, 0x3000),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_reads, 0);
+        assert_eq!(fake.control_writes, 0);
+
+        // Bases changed after minting: the gated enable refuses
+        // before any CONTROL access. The device-table re-read
+        // matches; the command-buffer re-read mismatches and
+        // short-circuits before the event-log re-read.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let verified =
+            publish_and_verify_amdvi_bases(&mut fake, 0x1000, 0x2000, 0x3000).unwrap();
+        fake.base_registers[1] = 0x9000;
+        let accesses_before = fake.accesses;
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_reads, 0);
+        assert_eq!(fake.control_writes, 0);
+        assert_eq!(fake.accesses, accesses_before + 2);
+
+        // First-base mismatch short-circuits after a single
+        // re-read; invalid arguments refuse before any access.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let verified =
+            publish_and_verify_amdvi_bases(&mut fake, 0x1000, 0x2000, 0x3000).unwrap();
+        let accesses_before = fake.accesses;
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 0, verified),
+            Err(IommuError::InvalidPollBudget)
+        );
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 1 << 63, 8, verified),
+            Err(IommuError::InvalidControlBits)
+        );
+        assert_eq!(fake.accesses, accesses_before);
+        fake.base_registers[0] = 0x9000;
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.accesses, accesses_before + 1);
+        assert_eq!(fake.control_writes, 0);
+
+        // A token minted for this aperture does not transfer to a
+        // different declared unit: identity refuses after the
+        // base re-reads, still with zero CONTROL writes.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let verified =
+            publish_and_verify_amdvi_bases(&mut fake, 0x1000, 0x2000, 0x3000).unwrap();
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(
+                &mut fake,
+                declared_amdvi(0xfed8_1000),
+                0,
+                8,
+                verified,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.control_reads, 0);
         assert_eq!(fake.control_writes, 0);
     }
 

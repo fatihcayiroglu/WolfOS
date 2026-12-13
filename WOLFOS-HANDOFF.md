@@ -207,6 +207,17 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   Remaining deferred: interrupt-remapping enable readback,
   per-member group hardware audits, boot-path wiring. No
   production caller; DMA denied. PR #456 CI SUCCESS.
+  Follow-up (2026-12-13, stacked on runtime enable): AMD-Vi smoke
+  ordering correction — the enable previously ran before the
+  base-verification result was evaluated (regression from the
+  producer wiring); bases are now published and verified by
+  `publish_and_verify_amdvi_bases` into a sealed token, and
+  `enable_amdvi_unit_os_after_bases_verified` re-reads them and
+  refuses with zero CONTROL writes on any mismatch, with a host
+  regression test asserting zero CONTROL reads/writes. Smoke
+  cleanup now bounded-polls STATUS running bits clear before
+  declaring the unit stopped. Parent PR #457 CI SUCCESS; this
+  correction's exact-head CI pending at commit time.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
