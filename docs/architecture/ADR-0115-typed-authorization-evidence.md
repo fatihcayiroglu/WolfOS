@@ -130,6 +130,12 @@ production yet, so DMA stays denied and nothing binds.
   flag, host-tested. ACPI membership is not isolation proof:
   per-member hardware context audits remain the deferred producer
   half.
+  Status 2026-12-13 (IVRS): `acpi_tables::ivrs_isolation_group`
+  is the AMD equivalent — per-segment Specific > All precedence
+  over a shared entry scan (`contains_device` refactored onto it
+  with identical behavior), cross-block contradictions return
+  `AmbiguousIvrsClaim`, specifically listed requesters enumerated
+  with the same completeness discipline. No production caller;
   DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.

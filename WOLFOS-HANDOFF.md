@@ -176,6 +176,13 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   binds the winner only) with a `group_complete` flag.
   Host: 100/100. ACPI membership only — per-member hardware
   audits remain the deferred `GateCounts` half. PR #453 CI SUCCESS.
+  Follow-up (2026-12-13, stacked on DMAR): IVRS isolation group —
+  `acpi_tables::ivrs_isolation_group` (per-segment Specific > All,
+  cross-block contradictions return new `AmbiguousIvrsClaim`,
+  malformed entries fail closed anywhere, winning enumeration
+  cap 64 with completeness flag) over a shared entry scan;
+  `contains_device` refactored onto it unchanged in behavior.
+  Host: 102/102. PR #454 (DMAR) CI pending at checkpoint.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
