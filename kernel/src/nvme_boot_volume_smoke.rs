@@ -13,6 +13,11 @@
 //! to make one, and none is needed to show that the read path, the
 //! measurement and the fail-closed decision work on hardware QEMU emulates.
 //! This is not a signed boot.
+//!
+//! When the decision is Recovery, the kernel also prints the plain
+//! explanation Recovery shows (`recovery::explain`), one
+//! `WOLFOS_RECOVERY_SAY` line per sentence, so the validator can check the
+//! exact words a person would read for the cause the disk produced.
 
 use limine::memmap::Entry;
 
@@ -20,6 +25,8 @@ use crate::boot_image_check::{SlotEvidence, SystemImageManifest, TRUSTED_IMAGE_K
 use crate::boot_slots::{Decision, Record, Refusal, Slot, SlotState};
 use crate::boot_volume::{self, Extent, GptError, Layout, Prepared, SlotReadError, VolumeError};
 use crate::nvme_driver_smoke::{self, Frames, Volume};
+use crate::prefixed_lines::PrefixedLines;
+use crate::recovery;
 use crate::serial;
 
 struct Evidence {
@@ -237,6 +244,18 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             evidence.writes_refused,
             evidence.reads,
         )),
+    }
+    // What a person would read on the Recovery screen for this disk.
+    if let Some(cause) = recovery::cause(&Ok(evidence.prepared)) {
+        let mut say = PrefixedLines::<160, _>::new("WOLFOS_RECOVERY_SAY ", |text| {
+            serial::write_fmt(format_args!("{text}"));
+        });
+        let explained = recovery::explain(&cause, TRUSTED_IMAGE_KEYS.len(), &mut say);
+        if explained.is_err() || !say.finished() {
+            serial::write_line("WOLFOS_RECOVERY_SAY_ERROR reason=explain");
+            return false;
+        }
+        serial::write_fmt(format_args!("WOLFOS_RECOVERY_SAY_END lines={}\n", say.lines));
     }
     true
 }

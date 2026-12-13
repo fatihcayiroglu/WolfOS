@@ -62,6 +62,7 @@ FORBIDDEN = (
     "WOLFOS_EXCEPTION_GP",
     "WOLFOS_EXCEPTION_PF",
     "WOLFOS_PANIC",
+    "WOLFOS_RECOVERY_SAY_ERROR",
 )
 BEGIN = re.compile(r"(?m)^WOLFOS_NVME_BEGIN bdf=00:[0-9a-f]{2}\.[0-7] vendor=0x1b36 device=0x0010 ")
 LAYOUT = re.compile(
@@ -80,6 +81,17 @@ SLOT_ANY = re.compile(r"(?m)^WOLFOS_BOOT_VOLUME_SLOT ")
 OK = re.compile(
     r"(?m)^WOLFOS_BOOT_VOLUME_OK decision=([a-z]+) (.*?)\r?$"
 )
+# The exact words Recovery shows a person for this disk: no keys are
+# provisioned, so both readable images are refused.
+RECOVERY_WORDS = (
+    "WolfOS Recovery: no system was started.",
+    "System slot A is not signed by a trusted key or does not match its boot record.",
+    "System slot B is not signed by a trusted key or does not match its boot record.",
+    "This build has no trusted system image keys, so no system image can start.",
+    "Type help to see what you can do.",
+)
+SAY = re.compile(r"(?m)^WOLFOS_RECOVERY_SAY (.*?)\r?$")
+SAY_END = re.compile(r"(?m)^WOLFOS_RECOVERY_SAY_END lines=([0-9]+)\r?$")
 OK_RECOVERY = re.compile(
     r"^refusals=image_rejected,image_rejected unread=0 trusted_keys=0 writes=0 reads=([0-9]+)$"
 )
@@ -248,7 +260,15 @@ def check_evidence(output: str) -> str | None:
         return f"OK line {ok.group(2)!r} is not two image refusals with nothing written"
     if int(tail.group(1)) != expected_reads():
         return f"{tail.group(1)} blocks read, want {expected_reads()}"
-    order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok)]
+    said = list(SAY.finditer(output))
+    if [m.group(1) for m in said] != list(RECOVERY_WORDS):
+        return f"Recovery said {[m.group(1) for m in said]!r}, want {list(RECOVERY_WORDS)!r}"
+    end, problem = one(SAY_END, output, "RECOVERY_SAY_END")
+    if problem:
+        return problem
+    if int(end.group(1)) != len(RECOVERY_WORDS):
+        return f"Recovery counted {end.group(1)} lines, want {len(RECOVERY_WORDS)}"
+    order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok, *said, end)]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
@@ -294,7 +314,7 @@ def run(iso: Path) -> bool:
             "PASS: the native NVMe driver read the GPT boot volume; the kernel found the "
             "WolfOS partitions, loaded the staged record, measured both images to the host's "
             "SHA-256 and length, refused both with no provisioned keys and chose Recovery, "
-            "and the disk is unchanged"
+            "the disk is unchanged, and Recovery explained it in the exact expected words"
         )
         return True
 

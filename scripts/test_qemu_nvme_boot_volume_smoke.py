@@ -18,6 +18,8 @@ def good_output() -> str:
         f"WOLFOS_BOOT_VOLUME_SLOT slot=b len=200000 sha256={b} manifest_version=8 key_id=1",
         "WOLFOS_BOOT_VOLUME_OK decision=recovery refusals=image_rejected,image_rejected unread=0 "
         f"trusted_keys=0 writes=0 reads={smoke.expected_reads()}",
+        *(f"WOLFOS_RECOVERY_SAY {line}" for line in smoke.RECOVERY_WORDS),
+        f"WOLFOS_RECOVERY_SAY_END lines={len(smoke.RECOVERY_WORDS)}",
         "WOLFOS_BOOT_OK",
         "",
     ])
@@ -131,6 +133,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNotNone(
             smoke.check_evidence(good_output().replace("vendor=0x1b36", "vendor=0x8086"))
         )
+
+    def test_recovery_must_say_exactly_the_expected_words(self):
+        for old, new in (
+            ("System slot B is not signed", "System slot B is signed"),
+            ("WOLFOS_RECOVERY_SAY Type help to see what you can do.\n", ""),
+            ("WOLFOS_RECOVERY_SAY This build has no trusted system image keys, "
+             "so no system image can start.\n", ""),
+            ("SAY_END lines=5", "SAY_END lines=4"),
+            ("WOLFOS_RECOVERY_SAY_END lines=5\n", ""),
+            ("WOLFOS_RECOVERY_SAY WolfOS", "WOLFOS_RECOVERY_SAY_ERROR reason=explain\nWOLFOS_RECOVERY_SAY WolfOS"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_recovery_words_come_after_the_decision_and_in_order(self):
+        lines = good_output().split("\n")
+        say = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_RECOVERY_SAY ")]
+        swapped = lines[:]
+        swapped[say[1]], swapped[say[2]] = swapped[say[2]], swapped[say[1]]
+        self.assertIsNotNone(smoke.check_evidence("\n".join(swapped)))
+        early = lines[:]
+        moved = early.pop(say[0])
+        early.insert(2, moved)
+        self.assertIsNotNone(smoke.check_evidence("\n".join(early)))
+        self.assertIsNotNone(smoke.check_evidence(good_output() + lines[say[0]] + "\n"))
 
 
 if __name__ == "__main__":
