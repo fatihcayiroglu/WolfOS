@@ -223,8 +223,9 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   register_base + segment + publication generation (per-unit
   generation slots; supersede/revoke via
   `revoke_amdvi_bases_verified`), publish refuses while the unit
-  translates or its command/event engines run (quiescence from
-  the publish snapshot), and the gated enable rejects cross-unit,
+  translates or its command/event engines run (quiescence checked
+  before and after the base writes, heads/tails zero), and the
+  gated enable rejects cross-unit,
   stale, and revoked tokens with zero CONTROL writes. Host
   regression scenarios cover each refusal. Parent PR #458 CI
   SUCCESS.
