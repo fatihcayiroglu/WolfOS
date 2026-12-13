@@ -79,6 +79,8 @@ else ifeq ($(FLAVOR),qemu-stdvga-desktop-terminal)
 FEATURES := --features qemu-stdvga-desktop-terminal-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
+else ifeq ($(FLAVOR),ps2-desktop-terminal)
+FEATURES := --features ps2-desktop-terminal-smoke
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
@@ -282,6 +284,11 @@ ps2-graphics-info-smoke:
 ps2-graphics-edit-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-edit
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-edit.iso --edit-mode
+
+.PHONY: ps2-desktop-terminal-smoke
+ps2-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
 
 .PHONY: ps2-graphics-irq-smoke
 ps2-graphics-irq-smoke:
@@ -894,6 +901,8 @@ test:
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
+	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
+	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window::
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
@@ -928,6 +937,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v

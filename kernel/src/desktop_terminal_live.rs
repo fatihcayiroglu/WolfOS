@@ -1,0 +1,476 @@
+//! The desktop terminal on a live PS/2 keyboard (P5). Bytes from the
+//! keyboard's IRQ1 queue (scan code set 1) become USB HID key presses and
+//! releases, go through the desktop's router to the focused terminal
+//! window on the Turkish Q layout, and reach a program that echoes what it
+//! reads. Every key is repainted by damage only and shown at once.
+//!
+//! The pure part, [`Live`], is host-tested against the byte stream QEMU's
+//! `sendkey` produces for [`LIVE_KEYS`]. The kernel part, `run`, exists
+//! only in the `ps2-desktop-terminal-smoke` flavor: BSP only, PIC IRQ1
+//! only, CPU rendering, no GPU command submission, no DMA.
+
+#[cfg(test)]
+#[path = "ps2_set1_hid.rs"]
+mod ps2_set1_hid;
+#[cfg(test)]
+#[path = "terminal_window.rs"]
+mod terminal_window;
+
+#[cfg(not(test))]
+use crate::{ps2_set1_hid, terminal_window};
+use ps2_set1_hid::Set1;
+use terminal_window::scene::{Played, SceneError, Session};
+
+/// The keys the emulator smoke presses, as QEMU `sendkey` names, one
+/// `sendkey` each, on a US-positioned keyboard read as Turkish Q:
+/// "İş günü@", a stray "x" rubbed out, then Enter. Read by the emulator
+/// harness and the host tests, not by the kernel.
+#[allow(dead_code)]
+pub const LIVE_KEYS: [&str; 11] = [
+    "shift-apostrophe",
+    "semicolon",
+    "spc",
+    "g",
+    "bracket_right",
+    "n",
+    "bracket_right",
+    "alt_r-q",
+    "x",
+    "backspace",
+    "ret",
+];
+/// The bytes the program reads.
+pub const LIVE_READ: &[u8] = "İş günü@x\x7f\r".as_bytes();
+/// The screen once the line is read, composed incrementally.
+pub const LIVE_FNV: u64 = 0x772c_8724_8c3d_e0c7;
+/// Pixels written by every incremental repaint together.
+pub const LIVE_WRITTEN: u64 = 150_400;
+pub const LIVE_REPAINTS: u32 = 14;
+
+/// What one keyboard byte did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing the program reads (a release, a modifier, a prefix byte).
+    Nothing,
+    /// The program read something; this many reads so far.
+    Read(u32),
+    /// The program read Enter: the line is complete.
+    Line(u32),
+}
+
+pub struct Live<'a> {
+    set1: Set1,
+    session: Session<'a>,
+    reads: u32,
+}
+
+impl<'a> Live<'a> {
+    /// The desktop, composed, with the terminal focused.
+    pub fn open(
+        panel: &'a mut [u32],
+        terminal: &'a mut [u32],
+        screen: &mut [u32],
+    ) -> Result<Self, SceneError> {
+        let mut session = Session::open(panel, terminal)?;
+        session.compose(screen)?;
+        session.focus_terminal(screen)?;
+        Ok(Self {
+            set1: Set1::new(),
+            session,
+            reads: 0,
+        })
+    }
+
+    /// One byte from the keyboard.
+    pub fn byte(&mut self, byte: u8, screen: &mut [u32]) -> Result<Step, SceneError> {
+        let mut step = Step::Nothing;
+        for event in self.set1.feed(byte).as_slice() {
+            if self
+                .session
+                .key(u32::from(event.usage), event.down, screen)?
+                > 0
+            {
+                self.reads += 1;
+                step = if self.session.read().last() == Some(&b'\r') {
+                    Step::Line(self.reads)
+                } else {
+                    Step::Read(self.reads)
+                };
+            }
+        }
+        Ok(step)
+    }
+
+    pub fn read(&self) -> &[u8] {
+        self.session.read()
+    }
+
+    pub fn finish(self, screen: &mut [u32]) -> Result<Played, SceneError> {
+        self.session.finish(screen)
+    }
+}
+
+#[cfg(not(test))]
+pub use kernel::run;
+
+#[cfg(not(test))]
+mod kernel {
+    use super::{LIVE_FNV, LIVE_READ, LIVE_REPAINTS, LIVE_WRITTEN, Live, Step};
+    use crate::{serial, terminal_window::scene};
+
+    /// Top-left pixel of the region the desktop is shown in.
+    const X0: usize = 640;
+    const Y0: usize = 96;
+    const ROWS: usize = scene::HEIGHT as usize;
+    const COLS: usize = scene::WIDTH as usize;
+
+    struct Buffers {
+        screen: [u32; scene::SCREEN_PIXELS],
+        saved: [u32; scene::SCREEN_PIXELS],
+        panel: [u32; scene::PANEL_PIXELS],
+        terminal: [u32; scene::TERMINAL_PIXELS],
+    }
+
+    static mut BUFFERS: Buffers = Buffers {
+        screen: [0; scene::SCREEN_PIXELS],
+        saved: [0; scene::SCREEN_PIXELS],
+        panel: [0; scene::PANEL_PIXELS],
+        terminal: [0; scene::TERMINAL_PIXELS],
+    };
+
+    fn fail(stage: &str) -> ! {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_LIVE_FAIL stage={}\n", stage));
+        crate::halt_forever()
+    }
+
+    /// Copy the screen to the framebuffer region. `stride` is in pixels.
+    ///
+    /// # Safety
+    /// `framebuffer` is aligned and maps the region at stride `stride`.
+    unsafe fn show(framebuffer: *mut u32, stride: usize, screen: &[u32]) {
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                // SAFETY: the caller's contract; the region was bounds-checked.
+                unsafe {
+                    framebuffer
+                        .add((Y0 + row) * stride + X0 + col)
+                        .write_volatile(screen[row * COLS + col]);
+                }
+            }
+        }
+    }
+
+    /// Wait for the next keyboard byte without missing a wake-up: the
+    /// queue is checked with interrupts off, then `sti; hlt` together.
+    fn next_byte() -> u8 {
+        loop {
+            x86_64::instructions::interrupts::disable();
+            match crate::ps2_irq::take() {
+                Ok(Some(byte)) => {
+                    x86_64::instructions::interrupts::enable();
+                    return byte;
+                }
+                Ok(None) => x86_64::instructions::interrupts::enable_and_hlt(),
+                Err(()) => {
+                    x86_64::instructions::interrupts::enable();
+                    fail("input_lost")
+                }
+            }
+        }
+    }
+
+    pub fn run(width: u64, height: u64, pitch: u64, shifts: (u8, u8, u8), pointer: *mut u8) -> ! {
+        // The scene's pixels are 0xAARRGGBB, so the framebuffer must be
+        // 32 bpp x8r8g8b8 (the caller checked 32 bpp and 8-bit masks).
+        if shifts != (16, 8, 0)
+            || width < (X0 + COLS) as u64
+            || height < (Y0 + ROWS) as u64
+            || pitch % 4 != 0
+            || pitch / 4 < width
+            || pointer.is_null()
+            || (pointer as usize) % 4 != 0
+        {
+            fail("layout");
+        }
+        let stride = pitch as usize / 4;
+        let framebuffer = pointer.cast::<u32>();
+        // SAFETY: BSP only, called once; no other reference to BUFFERS.
+        let buffers = unsafe { &mut *(&raw mut BUFFERS) };
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                // SAFETY: inside the checked framebuffer, aligned.
+                buffers.saved[row * COLS + col] = unsafe {
+                    framebuffer
+                        .add((Y0 + row) * stride + X0 + col)
+                        .read_volatile()
+                };
+            }
+        }
+        let screen = &mut buffers.screen;
+        let mut live = match Live::open(&mut buffers.panel, &mut buffers.terminal, screen) {
+            Ok(live) => live,
+            Err(_) => fail("open"),
+        };
+        // SAFETY: region bounds-checked above.
+        unsafe { show(framebuffer, stride, screen) };
+
+        crate::ps2_irq::start();
+        serial::write_line("WOLFOS_DESKTOP_LIVE_READY vector=33 layout=tr-q focus=terminal");
+        let lines = loop {
+            match live.byte(next_byte(), screen) {
+                Ok(Step::Nothing) => {}
+                Ok(Step::Read(reads)) => {
+                    // SAFETY: as above.
+                    unsafe { show(framebuffer, stride, screen) };
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_TYPED reads={}\n", reads));
+                }
+                Ok(Step::Line(reads)) => {
+                    // SAFETY: as above.
+                    unsafe { show(framebuffer, stride, screen) };
+                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_TYPED reads={}\n", reads));
+                    break reads;
+                }
+                Err(_) => fail("key"),
+            }
+        };
+        x86_64::instructions::interrupts::disable();
+        let read_ok = live.read() == LIVE_READ;
+        // Read the region back from scanout memory before the full repaint.
+        let mut hash = crate::gfx_raster::scene::Fnv::new();
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                // SAFETY: as above.
+                let pixel = unsafe {
+                    framebuffer
+                        .add((Y0 + row) * stride + X0 + col)
+                        .read_volatile()
+                };
+                hash.bytes(&pixel.to_le_bytes());
+            }
+        }
+        let scanout_fnv = hash.0;
+        let played = match live.finish(screen) {
+            Ok(played) => played,
+            Err(_) => fail("finish"),
+        };
+        // Restore what was on the screen.
+        // SAFETY: as above.
+        unsafe { show(framebuffer, stride, &buffers.saved) };
+        let mut restored = true;
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                // SAFETY: as above.
+                let pixel = unsafe {
+                    framebuffer
+                        .add((Y0 + row) * stride + X0 + col)
+                        .read_volatile()
+                };
+                restored &= pixel == buffers.saved[row * COLS + col];
+            }
+        }
+        let (irqs, eois, dropped, poisoned) = crate::ps2_irq::evidence();
+        let matched = read_ok
+            && played.fnv == LIVE_FNV
+            && played.full_fnv == LIVE_FNV
+            && scanout_fnv == LIVE_FNV
+            && played.written == LIVE_WRITTEN
+            && played.repaints == LIVE_REPAINTS;
+        if !matched || !restored || eois != irqs || dropped != 0 || poisoned {
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_LIVE_FAIL stage=compare reads={} read_len={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} written={} repaints={} irqs={} eois={} dropped={}\n",
+                lines,
+                played.read_len,
+                played.fnv,
+                played.full_fnv,
+                scanout_fnv,
+                played.written,
+                played.repaints,
+                irqs,
+                eois,
+                dropped,
+            ));
+            crate::halt_forever();
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_LIVE_OK keyboard=ps2-irq1 layout=tr-q reads={} read={} read_fnv={:#018x} irqs={} eois={} dropped=0 repaints={} written={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} match=1 restored=1 native_accel=0\n",
+            lines,
+            played.read_len,
+            played.read_fnv,
+            irqs,
+            eois,
+            played.repaints,
+            played.written,
+            played.fnv,
+            played.full_fnv,
+            scanout_fnv,
+        ));
+        crate::halt_forever()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_window::scene::{self, PANEL_PIXELS, SCREEN_PIXELS, TERMINAL_PIXELS};
+    use super::*;
+
+    /// Set-1 make codes for the QEMU key names used here (US positions).
+    fn make(name: &str) -> &'static [u8] {
+        match name {
+            "shift" => &[0x2a],
+            "alt_r" => &[0xe0, 0x38],
+            "apostrophe" => &[0x28],
+            "semicolon" => &[0x27],
+            "spc" => &[0x39],
+            "g" => &[0x22],
+            "bracket_right" => &[0x1b],
+            "n" => &[0x31],
+            "q" => &[0x10],
+            "x" => &[0x2d],
+            "backspace" => &[0x0e],
+            "ret" => &[0x1c],
+            _ => panic!("no set-1 code for {name}"),
+        }
+    }
+
+    fn brk(name: &str) -> Vec<u8> {
+        let mut bytes = make(name).to_vec();
+        *bytes.last_mut().unwrap() |= 0x80;
+        bytes
+    }
+
+    /// The bytes one `sendkey` produces: every key pressed in order, then
+    /// released in reverse order.
+    fn sendkey(combo: &str) -> Vec<u8> {
+        let names: Vec<&str> = combo.split('-').collect();
+        let mut bytes = Vec::new();
+        for name in &names {
+            bytes.extend_from_slice(make(name));
+        }
+        for name in names.iter().rev() {
+            bytes.extend(brk(name));
+        }
+        bytes
+    }
+
+    struct Bufs {
+        screen: Vec<u32>,
+        panel: Vec<u32>,
+        terminal: Vec<u32>,
+    }
+
+    fn bufs() -> Bufs {
+        Bufs {
+            screen: vec![0; SCREEN_PIXELS],
+            panel: vec![0; PANEL_PIXELS],
+            terminal: vec![0; TERMINAL_PIXELS],
+        }
+    }
+
+    /// Play the keys; the steps each `sendkey` ended on, and the result.
+    fn play(keys: &[&str]) -> (Vec<Step>, Vec<u8>, Played) {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        let mut steps = Vec::new();
+        for key in keys {
+            let mut last = Step::Nothing;
+            for byte in sendkey(key) {
+                let step = live.byte(byte, &mut b.screen).unwrap();
+                if step != Step::Nothing {
+                    assert_eq!(last, Step::Nothing, "{key} read twice");
+                    last = step;
+                }
+            }
+            steps.push(last);
+        }
+        let read = live.read().to_vec();
+        let played = live.finish(&mut b.screen).unwrap();
+        (steps, read, played)
+    }
+
+    #[test]
+    fn the_qemu_keys_type_the_published_line() {
+        let (steps, read, played) = play(&LIVE_KEYS);
+        // One read per key, the last one completing the line.
+        let want: Vec<Step> = (1..=LIVE_KEYS.len() as u32)
+            .map(|n| {
+                if n == LIVE_KEYS.len() as u32 {
+                    Step::Line(n)
+                } else {
+                    Step::Read(n)
+                }
+            })
+            .collect();
+        assert_eq!(steps, want);
+        assert_eq!(read, LIVE_READ);
+        assert_eq!(std::str::from_utf8(&read).unwrap(), "İş günü@x\u{7f}\r");
+        assert_eq!(played.read_len as usize, LIVE_READ.len());
+        assert_eq!(played.read_fnv, scene::bytes_fnv(LIVE_READ));
+        assert_eq!(
+            (played.fnv, played.full_fnv, played.written, played.repaints),
+            (LIVE_FNV, LIVE_FNV, LIVE_WRITTEN, LIVE_REPAINTS),
+            "{:#018x} {:#018x} {} {}",
+            played.fnv,
+            played.full_fnv,
+            played.written,
+            played.repaints
+        );
+        // Damage only: well under a full repaint per step.
+        let full = u64::from(scene::WIDTH * scene::HEIGHT);
+        assert!(played.repaints > 10);
+        assert!(played.written < full * u64::from(played.repaints) / 4);
+    }
+
+    #[test]
+    fn the_live_screen_differs_from_the_scripted_one() {
+        let (_, _, played) = play(&LIVE_KEYS);
+        assert_ne!(played.fnv, scene::FNV);
+    }
+
+    #[test]
+    fn a_dropped_release_or_extra_prefix_changes_the_result() {
+        // Without the Enter key the line never completes.
+        let (steps, read, _) = play(&LIVE_KEYS[..10]);
+        assert!(!steps.iter().any(|s| matches!(s, Step::Line(_))));
+        assert_eq!(read, &LIVE_READ[..LIVE_READ.len() - 1]);
+        // Left Alt is not AltGr: "alt-q" types nothing on Turkish Q.
+        let mut keys = LIVE_KEYS.to_vec();
+        keys[7] = "alt-q";
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        for key in &keys {
+            let bytes = if *key == "alt-q" {
+                // Left Alt is 38 / B8 without a prefix.
+                vec![0x38, 0x10, 0x90, 0xb8]
+            } else {
+                sendkey(key)
+            };
+            for byte in bytes {
+                live.byte(byte, &mut b.screen).unwrap();
+            }
+        }
+        assert!(!live.read().contains(&b'@'));
+    }
+
+    #[test]
+    fn noise_and_controller_replies_are_ignored() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        for byte in [0xfa, 0xfe, 0xee, 0x00, 0xff] {
+            assert_eq!(live.byte(byte, &mut b.screen).unwrap(), Step::Nothing);
+        }
+        for byte in sendkey("g") {
+            live.byte(byte, &mut b.screen).unwrap();
+        }
+        assert_eq!(live.read(), b"g");
+    }
+
+    #[test]
+    fn short_buffers_are_refused() {
+        let mut b = bufs();
+        let mut short = vec![0u32; PANEL_PIXELS - 1];
+        assert!(Live::open(&mut short, &mut b.terminal, &mut b.screen).is_err());
+        let mut b = bufs();
+        let mut screen = vec![0u32; SCREEN_PIXELS - 1];
+        assert!(Live::open(&mut b.panel, &mut b.terminal, &mut screen).is_err());
+    }
+}
