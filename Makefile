@@ -961,6 +961,8 @@ test:
 	$(OUT)/boot_slots_tests
 	rustc --edition=2024 --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
+	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
+	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
 	$(OUT)/virtio_gpu_pci_caps_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests

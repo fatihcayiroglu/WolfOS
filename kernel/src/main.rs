@@ -160,6 +160,8 @@ mod boot_volume;
 mod recovery;
 // WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
 mod wolffs;
+// The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
+mod vfs_data;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
