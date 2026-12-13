@@ -158,6 +158,8 @@ mod boot_image_check;
 mod boot_slots;
 mod boot_volume;
 mod recovery;
+// WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
+mod wolffs;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]

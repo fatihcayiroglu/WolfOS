@@ -1,0 +1,1019 @@
+//! WolfFS v0: a small crash-consistent file store on a block device (P2).
+//!
+//! Every change is one transaction that never writes over committed data:
+//! the new file contents and a new directory go to free blocks first, and
+//! the change takes effect only when a new superblock is written into the
+//! slot that does not hold the committed one. Power lost at any write leaves
+//! the volume mounting as exactly the state before the change or, once the
+//! superblock write is complete, exactly the state after it.
+//!
+//! Layout, little-endian, in blocks of the device's size (512..=4096):
+//! - blocks 0 and 1: superblock slots. Magic, generation, geometry, the
+//!   directory's block and its CRC-32, and the superblock's own CRC-32.
+//!   Mount takes the newest slot whose own CRC holds.
+//! - one directory block: 64-byte entries (name, size, first block, block
+//!   count, CRC-32 of the contents). Each file is one contiguous extent.
+//! - everything else is data. Free space is whatever the committed
+//!   directory does not use, so there is no allocation map to keep in step.
+//!
+//! What is checked, not assumed: the newest superblock's directory must match
+//! its CRC and describe extents that stay inside the volume and do not
+//! overlap; a file's contents must match their CRC when read. A mismatch is
+//! reported as corruption, never repaired or skipped silently.
+//!
+//! Because a change writes only blocks that the previous commit does not
+//! use, that previous commit also stays whole on disk until the next change
+//! commits. Mount reports the generation it found.
+//!
+//! Not yet: more than one directory block, subdirectories, fragmentation
+//! (a file needs one free run), concurrent access. No allocation, no unsafe.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+pub const MAGIC: [u8; 8] = *b"WOLFFS01";
+pub const ENTRY_BYTES: usize = 64;
+pub const NAME_BYTES: usize = 32;
+/// Entries in the largest supported directory block (4096 bytes).
+pub const MAX_FILES: usize = 4096 / ENTRY_BYTES;
+const SLOTS: u64 = 2;
+const SUPER_BYTES: usize = 48;
+
+pub trait Disk {
+    /// Bytes per block: a power of two from 512 to 4096.
+    fn block_size(&self) -> usize;
+    fn blocks(&self) -> u64;
+    /// Read exactly one block.
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
+    /// Write exactly one block.
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Io,
+    /// Block size unsupported, scratch the wrong size, or too few blocks.
+    Geometry,
+    /// Neither superblock slot holds a valid superblock.
+    NotFormatted,
+    /// A checksum or a directory rule does not hold.
+    Corrupt,
+    BadName,
+    NotFound,
+    /// No free directory entry.
+    DirectoryFull,
+    /// No free run of blocks long enough.
+    NoSpace,
+    /// The caller's buffer is smaller than the file.
+    BufferTooSmall,
+    /// The generation counter cannot advance; nothing may change.
+    GenerationExhausted,
+    /// A superblock write failed, so the change may or may not have taken
+    /// effect on disk: mount again to learn which.
+    Remount,
+}
+
+impl From<IoError> for Error {
+    fn from(_: IoError) -> Self {
+        Self::Io
+    }
+}
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]))
+}
+
+/// A file name: 1..=32 printable ASCII bytes, no `/`.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_BYTES
+        && name.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'/')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    name: [u8; NAME_BYTES],
+    name_len: u8,
+    pub size: u64,
+    pub first: u64,
+    pub count: u64,
+    pub crc: u32,
+}
+
+impl Entry {
+    const EMPTY: Self = Self {
+        name: [0; NAME_BYTES],
+        name_len: 0,
+        size: 0,
+        first: 0,
+        count: 0,
+        crc: 0,
+    };
+
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or("")
+    }
+
+    fn used(&self) -> bool {
+        self.name_len != 0
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        out[..ENTRY_BYTES].fill(0);
+        out[..NAME_BYTES].copy_from_slice(&self.name);
+        out[32..40].copy_from_slice(&self.size.to_le_bytes());
+        out[40..48].copy_from_slice(&self.first.to_le_bytes());
+        out[48..56].copy_from_slice(&self.count.to_le_bytes());
+        out[56..60].copy_from_slice(&self.crc.to_le_bytes());
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes[60..64] != [0; 4] {
+            return Err(Error::Corrupt);
+        }
+        let mut name = [0u8; NAME_BYTES];
+        name.copy_from_slice(&bytes[..NAME_BYTES]);
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
+        let entry = Self {
+            name,
+            name_len: name_len as u8,
+            size: u64_at(bytes, 32),
+            first: u64_at(bytes, 40),
+            count: u64_at(bytes, 48),
+            crc: u32_at(bytes, 56),
+        };
+        if name_len == 0 {
+            // An empty entry is all zeros.
+            return if bytes[..ENTRY_BYTES].iter().all(|&b| b == 0) {
+                Ok(Self::EMPTY)
+            } else {
+                Err(Error::Corrupt)
+            };
+        }
+        let text = core::str::from_utf8(&name[..name_len]).map_err(|_| Error::Corrupt)?;
+        if !valid_name(text) || name[name_len..].iter().any(|&b| b != 0) {
+            return Err(Error::Corrupt);
+        }
+        Ok(entry)
+    }
+}
+
+/// The blocks a file of `size` bytes takes.
+fn blocks_for(size: u64, block_size: usize) -> u64 {
+    size.div_ceil(block_size as u64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Super {
+    generation: u64,
+    block_size: u32,
+    blocks: u64,
+    directory: u64,
+    directory_crc: u32,
+    files: u32,
+}
+
+impl Super {
+    fn encode(&self, out: &mut [u8]) {
+        out.fill(0);
+        out[..8].copy_from_slice(&MAGIC);
+        out[8..16].copy_from_slice(&self.generation.to_le_bytes());
+        out[16..20].copy_from_slice(&self.block_size.to_le_bytes());
+        out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
+        out[32..40].copy_from_slice(&self.directory.to_le_bytes());
+        out[40..44].copy_from_slice(&self.directory_crc.to_le_bytes());
+        out[44..48].copy_from_slice(&self.files.to_le_bytes());
+        let crc = crc32(&out[..SUPER_BYTES]);
+        out[SUPER_BYTES..SUPER_BYTES + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// A slot's superblock if its own checksum and geometry hold.
+    fn decode(bytes: &[u8], block_size: usize, blocks: u64) -> Option<Self> {
+        if bytes[..8] != MAGIC
+            || u32_at(bytes, SUPER_BYTES) != crc32(&bytes[..SUPER_BYTES])
+            || bytes[20..24] != [0; 4]
+            || bytes[SUPER_BYTES + 4..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        let found = Self {
+            generation: u64_at(bytes, 8),
+            block_size: u32_at(bytes, 16),
+            blocks: u64_at(bytes, 24),
+            directory: u64_at(bytes, 32),
+            directory_crc: u32_at(bytes, 40),
+            files: u32_at(bytes, 44),
+        };
+        let fits = found.block_size as usize == block_size
+            && found.blocks >= SLOTS + 1
+            && found.blocks <= blocks
+            && (SLOTS..found.blocks).contains(&found.directory)
+            && found.generation != 0;
+        fits.then_some(found)
+    }
+}
+
+/// A mounted volume: the committed directory, held in memory. An error
+/// before the superblock write leaves both the disk and this value at the
+/// committed state. An error at the superblock write leaves the disk at the
+/// old or the new state, and this value refuses further use with
+/// `Error::Remount` instead of guessing which.
+pub struct Volume {
+    block_size: usize,
+    blocks: u64,
+    generation: u64,
+    /// The slot holding the committed superblock.
+    slot: u64,
+    directory: u64,
+    entries: [Entry; MAX_FILES],
+    capacity: usize,
+    stale: bool,
+}
+
+fn check_geometry(dev: &impl Disk, scratch: &[u8]) -> Result<(usize, u64), Error> {
+    let size = dev.block_size();
+    if !size.is_power_of_two() || !(512..=4096).contains(&size) || scratch.len() != size {
+        return Err(Error::Geometry);
+    }
+    // Two slots, a directory block and room to grow by one directory.
+    if dev.blocks() < SLOTS + 2 {
+        return Err(Error::Geometry);
+    }
+    Ok((size, dev.blocks()))
+}
+
+/// Write an empty volume: its directory, an invalid second slot, then the
+/// first superblock. Anything on the device is lost.
+pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
+    let (size, blocks) = check_geometry(dev, scratch)?;
+    scratch.fill(0);
+    let empty_crc = crc32(scratch);
+    dev.write(SLOTS, scratch)?;
+    dev.write(1, scratch)?;
+    Super {
+        generation: 1,
+        block_size: size as u32,
+        blocks,
+        directory: SLOTS,
+        directory_crc: empty_crc,
+        files: 0,
+    }
+    .encode(scratch);
+    dev.write(0, scratch)?;
+    Ok(())
+}
+
+impl Volume {
+    pub fn mount(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<Self, Error> {
+        let (size, blocks) = check_geometry(dev, scratch)?;
+        let mut newest: Option<(Super, u64)> = None;
+        for slot in 0..SLOTS {
+            dev.read(slot, scratch)?;
+            if let Some(found) = Super::decode(scratch, size, blocks)
+                && newest.is_none_or(|(best, _)| found.generation > best.generation)
+            {
+                newest = Some((found, slot));
+            }
+        }
+        let (sb, slot) = newest.ok_or(Error::NotFormatted)?;
+        dev.read(sb.directory, scratch)?;
+        if crc32(scratch) != sb.directory_crc {
+            return Err(Error::Corrupt);
+        }
+        let capacity = (size / ENTRY_BYTES).min(MAX_FILES);
+        let mut entries = [Entry::EMPTY; MAX_FILES];
+        let mut files = 0u32;
+        for (index, entry) in entries[..capacity].iter_mut().enumerate() {
+            *entry = Entry::decode(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES])?;
+            files += u32::from(entry.used());
+        }
+        let volume = Self {
+            block_size: size,
+            blocks: sb.blocks,
+            generation: sb.generation,
+            slot,
+            directory: sb.directory,
+            entries,
+            capacity,
+            stale: false,
+        };
+        if files != sb.files || !volume.consistent() {
+            return Err(Error::Corrupt);
+        }
+        Ok(volume)
+    }
+
+    /// Every extent inside the data area, sized for its file, and no block
+    /// used twice; names unique.
+    fn consistent(&self) -> bool {
+        let used = &self.entries[..self.capacity];
+        for (i, a) in used.iter().enumerate().filter(|(_, e)| e.used()) {
+            let fits = if a.count == 0 {
+                a.size == 0 && a.first == 0
+            } else {
+                a.count == blocks_for(a.size, self.block_size)
+                    && a.first >= SLOTS
+                    && a.first.checked_add(a.count).is_some_and(|end| end <= self.blocks)
+                    && !(a.first..a.first + a.count).contains(&self.directory)
+            };
+            if !fits {
+                return false;
+            }
+            for b in used[i + 1..].iter().filter(|e| e.used()) {
+                let overlap = a.count != 0
+                    && b.count != 0
+                    && a.first < b.first + b.count
+                    && b.first < a.first + a.count;
+                if overlap || a.name() == b.name() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &Entry> {
+        self.entries[..self.capacity].iter().filter(|e| e.used())
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Entry> {
+        self.files().find(|e| e.name() == name)
+    }
+
+    /// Blocks not used by the committed state.
+    pub fn free_blocks(&self) -> u64 {
+        let used: u64 = self.files().map(|e| e.count).sum();
+        self.blocks - SLOTS - 1 - used
+    }
+
+    /// Read a whole file into `out`; its length is returned.
+    pub fn read(
+        &self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        name: &str,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let entry = *self.find(name).ok_or(Error::NotFound)?;
+        let size = usize::try_from(entry.size).map_err(|_| Error::BufferTooSmall)?;
+        let out = out.get_mut(..size).ok_or(Error::BufferTooSmall)?;
+        for (index, chunk) in out.chunks_mut(self.block_size).enumerate() {
+            dev.read(entry.first + index as u64, scratch)?;
+            chunk.copy_from_slice(&scratch[..chunk.len()]);
+        }
+        if crc32(out) != entry.crc {
+            return Err(Error::Corrupt);
+        }
+        Ok(size)
+    }
+
+    /// Whether `[first, first + count)` is free in the committed state.
+    fn run_free(&self, first: u64, count: u64) -> bool {
+        first >= SLOTS
+            && first + count <= self.blocks
+            && !(first..first + count).contains(&self.directory)
+            && self
+                .files()
+                .all(|e| e.count == 0 || first + count <= e.first || e.first + e.count <= first)
+    }
+
+    /// The lowest free run of `count` blocks, skipping `avoid`.
+    fn allocate(&self, count: u64, avoid: Option<(u64, u64)>) -> Option<u64> {
+        let mut first = SLOTS;
+        while first + count <= self.blocks {
+            let clear = avoid.is_none_or(|(a, n)| first + count <= a || a + n <= first);
+            if clear && self.run_free(first, count) {
+                return Some(first);
+            }
+            first += 1;
+        }
+        None
+    }
+
+    /// Write `entries` to `block`, then commit them with a new superblock
+    /// in the other slot. Only then does this volume take the new state.
+    fn commit(
+        &mut self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        entries: &[Entry; MAX_FILES],
+        block: u64,
+    ) -> Result<(), Error> {
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(Error::GenerationExhausted)?;
+        scratch.fill(0);
+        let mut files = 0u32;
+        for (index, entry) in entries[..self.capacity].iter().enumerate() {
+            entry.encode(&mut scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES]);
+            files += u32::from(entry.used());
+        }
+        let directory_crc = crc32(scratch);
+        dev.write(block, scratch)?;
+        let slot = 1 - self.slot;
+        Super {
+            generation,
+            block_size: self.block_size as u32,
+            blocks: self.blocks,
+            directory: block,
+            directory_crc,
+            files,
+        }
+        .encode(scratch);
+        if dev.write(slot, scratch).is_err() {
+            self.stale = true;
+            return Err(Error::Remount);
+        }
+        self.generation = generation;
+        self.slot = slot;
+        self.directory = block;
+        self.entries = *entries;
+        Ok(())
+    }
+
+    /// Create `name`, or replace its contents, in one transaction.
+    pub fn write(
+        &mut self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        name: &str,
+        data: &[u8],
+    ) -> Result<(), Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        if !valid_name(name) {
+            return Err(Error::BadName);
+        }
+        if self.generation == u64::MAX {
+            return Err(Error::GenerationExhausted);
+        }
+        let mut entries = self.entries;
+        let index = match entries[..self.capacity].iter().position(|e| e.used() && e.name() == name) {
+            Some(index) => index,
+            None => entries[..self.capacity]
+                .iter()
+                .position(|e| !e.used())
+                .ok_or(Error::DirectoryFull)?,
+        };
+        let count = blocks_for(data.len() as u64, self.block_size);
+        let first = if count == 0 {
+            0
+        } else {
+            self.allocate(count, None).ok_or(Error::NoSpace)?
+        };
+        let directory = self
+            .allocate(1, (count != 0).then_some((first, count)))
+            .ok_or(Error::NoSpace)?;
+        for (index, chunk) in data.chunks(self.block_size).enumerate() {
+            scratch.fill(0);
+            scratch[..chunk.len()].copy_from_slice(chunk);
+            dev.write(first + index as u64, scratch)?;
+        }
+        let mut name_bytes = [0u8; NAME_BYTES];
+        name_bytes[..name.len()].copy_from_slice(name.as_bytes());
+        entries[index] = Entry {
+            name: name_bytes,
+            name_len: name.len() as u8,
+            size: data.len() as u64,
+            first,
+            count,
+            crc: crc32(data),
+        };
+        self.commit(dev, scratch, &entries, directory)
+    }
+
+    /// Remove `name` in one transaction.
+    pub fn remove(&mut self, dev: &mut impl Disk, scratch: &mut [u8], name: &str) -> Result<(), Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let mut entries = self.entries;
+        let index = entries[..self.capacity]
+            .iter()
+            .position(|e| e.used() && e.name() == name)
+            .ok_or(Error::NotFound)?;
+        entries[index] = Entry::EMPTY;
+        let directory = self.allocate(1, None).ok_or(Error::NoSpace)?;
+        self.commit(dev, scratch, &entries, directory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BS: usize = 512;
+
+    #[derive(Clone)]
+    struct Mem {
+        bytes: Vec<u8>,
+        size: usize,
+        /// Writes that may still complete; the next one is torn and every
+        /// later one fails.
+        writes_left: Option<usize>,
+        tear: Tear,
+        writes: Vec<u64>,
+        fail_read: Option<u64>,
+    }
+
+    impl Mem {
+        fn new(blocks: u64, size: usize) -> Self {
+            Self {
+                bytes: vec![0; blocks as usize * size],
+                size,
+                writes_left: None,
+                tear: Tear::FirstHalf,
+                writes: Vec::new(),
+                fail_read: None,
+            }
+        }
+        fn block(&mut self, lba: u64) -> &mut [u8] {
+            let at = lba as usize * self.size;
+            &mut self.bytes[at..at + self.size]
+        }
+    }
+
+    impl Disk for Mem {
+        fn block_size(&self) -> usize {
+            self.size
+        }
+        fn blocks(&self) -> u64 {
+            (self.bytes.len() / self.size) as u64
+        }
+        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+            if self.fail_read == Some(lba) || lba >= self.blocks() || block.len() != self.size {
+                return Err(IoError);
+            }
+            block.copy_from_slice(self.block(lba));
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+            assert!(lba < self.blocks() && block.len() == self.size);
+            match self.writes_left {
+                Some(0) => {
+                    // The power goes during this write.
+                    let half = self.size / 2;
+                    match self.tear {
+                        Tear::Nothing => {}
+                        Tear::FirstHalf => self.block(lba)[..half].copy_from_slice(&block[..half]),
+                        Tear::SecondHalf => self.block(lba)[half..].copy_from_slice(&block[half..]),
+                        Tear::Garbage => self.block(lba).fill(0xa5),
+                    }
+                    self.writes_left = None;
+                    self.fail_read = Some(u64::MAX);
+                    return Err(IoError);
+                }
+                Some(n) => self.writes_left = Some(n - 1),
+                None if self.fail_read == Some(u64::MAX) => return Err(IoError),
+                None => {}
+            }
+            self.writes.push(lba);
+            self.block(lba).copy_from_slice(block);
+            Ok(())
+        }
+    }
+
+    impl Mem {
+        /// After a power cut: the same bytes, working again.
+        fn restarted(&self) -> Self {
+            Self {
+                bytes: self.bytes.clone(),
+                size: self.size,
+                writes_left: None,
+                tear: self.tear,
+                writes: Vec::new(),
+                fail_read: None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Tear {
+        /// Nothing of the interrupted write lands.
+        Nothing,
+        FirstHalf,
+        SecondHalf,
+        Garbage,
+    }
+
+    fn fresh(blocks: u64) -> (Mem, Volume, Vec<u8>) {
+        let mut dev = Mem::new(blocks, BS);
+        let mut scratch = vec![0u8; BS];
+        format(&mut dev, &mut scratch).unwrap();
+        let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+        (dev, volume, scratch)
+    }
+
+    /// Every file and its contents, sorted by name.
+    fn snapshot(dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
+        let mut scratch = vec![0u8; dev.size];
+        let volume = Volume::mount(dev, &mut scratch).expect("mounts");
+        let mut files: Vec<(String, Vec<u8>)> = volume
+            .files()
+            .map(|e| e.name().to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|name| {
+                let mut out = vec![0u8; 8192];
+                let n = volume.read(dev, &mut scratch, &name, &mut out).expect("reads");
+                out.truncate(n);
+                (name, out)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn format_mount_write_read_remove() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        assert_eq!(volume.generation(), 1);
+        assert_eq!(volume.files().count(), 0);
+        assert_eq!(volume.free_blocks(), 64 - 3);
+        let hello = b"Merhaba, WolfOS!".to_vec();
+        volume.write(&mut dev, &mut scratch, "hello.txt", &hello).unwrap();
+        let big = pattern(1300, 7);
+        volume.write(&mut dev, &mut scratch, "big.bin", &big).unwrap();
+        volume.write(&mut dev, &mut scratch, "empty", &[]).unwrap();
+        assert_eq!(volume.free_blocks(), 64 - 3 - 1 - 3);
+        assert_eq!(
+            snapshot(&mut dev),
+            vec![
+                ("big.bin".into(), big.clone()),
+                ("empty".into(), vec![]),
+                ("hello.txt".into(), hello.clone())
+            ]
+        );
+        // Replace, then remove.
+        volume.write(&mut dev, &mut scratch, "hello.txt", b"bye").unwrap();
+        volume.remove(&mut dev, &mut scratch, "big.bin").unwrap();
+        assert_eq!(
+            snapshot(&mut dev),
+            vec![("empty".into(), vec![]), ("hello.txt".into(), b"bye".to_vec())]
+        );
+        assert_eq!(volume.generation(), 6);
+        let again = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(again.generation(), 6);
+        assert_eq!(again.free_blocks(), 64 - 3 - 1);
+        assert_eq!(volume.remove(&mut dev, &mut scratch, "big.bin"), Err(Error::NotFound));
+        let mut out = [0u8; 2];
+        assert_eq!(
+            volume.read(&mut dev, &mut scratch, "hello.txt", &mut out),
+            Err(Error::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn a_change_never_writes_over_committed_blocks() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(1000, 1)).unwrap();
+        let committed: Vec<u64> = {
+            let a = *volume.find("a").unwrap();
+            let mut blocks: Vec<u64> = (a.first..a.first + a.count).collect();
+            blocks.push(volume.directory);
+            blocks.push(volume.slot);
+            blocks
+        };
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, "a", &pattern(700, 2)).unwrap();
+        assert!(dev.writes.iter().all(|lba| !committed.contains(lba)), "{:?}", dev.writes);
+        // The superblock is written last, into the other slot.
+        assert_eq!(dev.writes.last(), Some(&(1 - committed[committed.len() - 1])));
+    }
+
+    /// Run `change` with the power cut at every write it makes, torn writes
+    /// included; the volume must mount as exactly the old or the new state.
+    fn power_cut_everywhere(
+        setup: impl Fn(&mut Mem, &mut Volume, &mut [u8]),
+        change: impl Fn(&mut Mem, &mut Volume, &mut [u8]) -> Result<(), Error>,
+    ) -> usize {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        setup(&mut dev, &mut volume, &mut scratch);
+        let before = snapshot(&mut dev);
+        let mut done = dev.clone();
+        let mut done_volume = Volume::mount(&mut done, &mut scratch).unwrap();
+        done.writes.clear();
+        change(&mut done, &mut done_volume, &mut scratch).unwrap();
+        let writes = done.writes.len();
+        let after = snapshot(&mut done);
+        assert_ne!(before, after);
+        let mut committed_by_torn_superblock = 0;
+        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage] {
+            for cut in 0..=writes {
+                let mut dev = dev.clone();
+                dev.tear = tear;
+                let mut volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+                let generation = volume.generation();
+                dev.writes_left = Some(cut);
+                let result = change(&mut dev, &mut volume, &mut scratch);
+                let mut back = dev.restarted();
+                let state = snapshot(&mut back);
+                let remounted = Volume::mount(&mut back, &mut scratch).unwrap();
+                if cut + 1 < writes {
+                    // Before the superblock: nothing changed anywhere.
+                    assert_eq!(result, Err(Error::Io), "{tear:?} cut at {cut}");
+                    assert_eq!(volume.generation(), generation);
+                    assert_eq!(remounted.generation(), generation);
+                    assert_eq!(state, before, "{tear:?} cut at {cut} of {writes}");
+                } else if cut + 1 == writes {
+                    // At the superblock: old or new, and the volume asks
+                    // to be mounted again.
+                    assert_eq!(result, Err(Error::Remount), "{tear:?}");
+                    let mut out = [0u8; 4];
+                    assert_eq!(volume.read(&mut back, &mut scratch, "x", &mut out), Err(Error::Remount));
+                    if state == after {
+                        assert_eq!(remounted.generation(), generation + 1);
+                        committed_by_torn_superblock += 1;
+                    } else {
+                        assert_eq!(state, before, "{tear:?}");
+                        assert_eq!(remounted.generation(), generation);
+                    }
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(state, after);
+                    assert_eq!(remounted.generation(), generation + 1);
+                }
+            }
+        }
+        // Only a torn write that carries the whole superblock record (its
+        // first half) commits; nothing, a second half or garbage does not.
+        assert_eq!(committed_by_torn_superblock, 1);
+        writes
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_a_create() {
+        let writes = power_cut_everywhere(
+            |_, _, _| {},
+            |dev, v, s| v.write(dev, s, "new.txt", &pattern(1100, 3)),
+        );
+        // 3 data blocks, the directory, the superblock.
+        assert_eq!(writes, 5);
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_a_replace_and_a_remove() {
+        let setup = |dev: &mut Mem, v: &mut Volume, s: &mut [u8]| {
+            v.write(dev, s, "keep", &pattern(600, 9)).unwrap();
+            v.write(dev, s, "doc", &pattern(900, 4)).unwrap();
+        };
+        assert_eq!(
+            power_cut_everywhere(setup, |dev, v, s| v.write(dev, s, "doc", &pattern(1500, 5))),
+            5
+        );
+        assert_eq!(
+            power_cut_everywhere(setup, |dev, v, s| v.remove(dev, s, "doc")),
+            2
+        );
+        assert_eq!(
+            power_cut_everywhere(setup, |dev, v, s| v.write(dev, s, "doc", &[])),
+            2
+        );
+    }
+
+    #[test]
+    fn corruption_is_reported_not_repaired() {
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        volume.write(&mut dev, &mut scratch, "f", &pattern(800, 1)).unwrap();
+        let f = *volume.find("f").unwrap();
+        // A flipped data byte: the file read fails, the rest mounts.
+        let mut bad = dev.clone();
+        bad.block(f.first + 1)[5] ^= 1;
+        let mounted = Volume::mount(&mut bad, &mut scratch).unwrap();
+        let mut out = vec![0u8; 1024];
+        assert_eq!(mounted.read(&mut bad, &mut scratch, "f", &mut out), Err(Error::Corrupt));
+        // A flipped directory byte.
+        let mut bad = dev.clone();
+        bad.block(volume.directory)[33] ^= 1;
+        assert_eq!(Volume::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
+        // A flipped byte in the newest superblock: its CRC fails and the
+        // other slot is taken. That is the previous commit, still whole,
+        // because a change writes only blocks that the previous commit does
+        // not use. The generation says it is the older state.
+        volume.write(&mut dev, &mut scratch, "g", b"x").unwrap();
+        let previous = snapshot(&mut dev);
+        volume.write(&mut dev, &mut scratch, "h", b"y").unwrap();
+        let mut bad = dev.clone();
+        bad.block(volume.slot)[9] ^= 1;
+        let older = Volume::mount(&mut bad, &mut scratch).unwrap();
+        assert_eq!(older.generation(), volume.generation() - 1);
+        assert_eq!(snapshot(&mut bad), previous);
+        // Neither slot valid.
+        let mut blank = Mem::new(32, BS);
+        assert_eq!(Volume::mount(&mut blank, &mut scratch).err(), Some(Error::NotFormatted));
+    }
+
+    #[test]
+    fn a_directory_that_breaks_the_rules_is_corrupt() {
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(600, 1)).unwrap();
+        volume.write(&mut dev, &mut scratch, "b", &pattern(600, 2)).unwrap();
+        // Rewrite the directory with b's extent moved onto a's, fixing the
+        // checksums so only the rule can catch it.
+        let tamper = |dev: &mut Mem, edit: &dyn Fn(&mut [Entry; MAX_FILES])| {
+            let mut scratch = vec![0u8; BS];
+            let mut volume = Volume::mount(dev, &mut scratch).unwrap();
+            let mut entries = volume.entries;
+            edit(&mut entries);
+            let block = volume.allocate(1, None).unwrap();
+            volume.commit(dev, &mut scratch, &entries, block).unwrap();
+            Volume::mount(dev, &mut scratch).err()
+        };
+        let a = *volume.find("a").unwrap();
+        let mut bad = dev.clone();
+        assert_eq!(
+            tamper(&mut bad, &|e| e[1].first = a.first + 1),
+            Some(Error::Corrupt)
+        );
+        // The same extent named twice, away from the directory block.
+        let mut bad = dev.clone();
+        assert_eq!(tamper(&mut bad, &|e| e[1].first = a.first), Some(Error::Corrupt));
+        let mut bad = dev.clone();
+        assert_eq!(tamper(&mut bad, &|e| e[1].count = 3), Some(Error::Corrupt));
+        let mut bad = dev.clone();
+        assert_eq!(tamper(&mut bad, &|e| e[1].first = 31), Some(Error::Corrupt));
+        let mut bad = dev.clone();
+        assert_eq!(tamper(&mut bad, &|e| e[1].name = e[0].name), Some(Error::Corrupt));
+        let mut bad = dev.clone();
+        assert_eq!(tamper(&mut bad, &|e| e[1].first = 0), Some(Error::Corrupt));
+        let mut good = dev.clone();
+        assert_eq!(tamper(&mut good, &|_| {}), None);
+    }
+
+    #[test]
+    fn names_space_and_directory_limits() {
+        let (mut dev, mut volume, mut scratch) = fresh(16);
+        for bad in ["", "a/b", "tab\t", "ç", &"x".repeat(33)] {
+            assert_eq!(volume.write(&mut dev, &mut scratch, bad, b"1"), Err(Error::BadName), "{bad:?}");
+        }
+        assert!(valid_name(&"x".repeat(32)));
+        // 16 blocks: 2 slots, a directory, and 13 data blocks; a change
+        // needs room for its new directory too.
+        assert_eq!(
+            volume.write(&mut dev, &mut scratch, "huge", &pattern(13 * BS, 1)),
+            Err(Error::NoSpace)
+        );
+        volume.write(&mut dev, &mut scratch, "fits", &pattern(12 * BS, 1)).unwrap();
+        assert_eq!(volume.free_blocks(), 1);
+        // The replacement cannot fit beside the committed copy.
+        assert_eq!(
+            volume.write(&mut dev, &mut scratch, "fits", &pattern(12 * BS, 2)),
+            Err(Error::NoSpace)
+        );
+        volume.remove(&mut dev, &mut scratch, "fits").unwrap();
+        // 512-byte blocks hold 8 entries.
+        for n in 0..8 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[]).unwrap();
+        }
+        assert_eq!(volume.write(&mut dev, &mut scratch, "f8", &[]), Err(Error::DirectoryFull));
+        // Replacing an existing name needs no new entry.
+        volume.write(&mut dev, &mut scratch, "f3", b"z").unwrap();
+        assert_eq!(snapshot(&mut dev).len(), 8);
+    }
+
+    #[test]
+    fn geometry_and_generation_limits() {
+        let mut scratch = vec![0u8; BS];
+        assert_eq!(format(&mut Mem::new(3, BS), &mut scratch), Err(Error::Geometry));
+        assert_eq!(format(&mut Mem::new(16, 256), &mut vec![0u8; 256]), Err(Error::Geometry));
+        assert_eq!(format(&mut Mem::new(16, BS), &mut vec![0u8; 256]), Err(Error::Geometry));
+        // 4096-byte blocks hold 64 entries.
+        let mut dev = Mem::new(8, 4096);
+        let mut big = vec![0u8; 4096];
+        format(&mut dev, &mut big).unwrap();
+        let mut volume = Volume::mount(&mut dev, &mut big).unwrap();
+        assert_eq!(volume.capacity, 64);
+        volume.write(&mut dev, &mut big, "a", &pattern(5000, 1)).unwrap();
+        assert_eq!(snapshot(&mut dev), vec![("a".into(), pattern(5000, 1))]);
+        // A volume mounted on a smaller device is refused.
+        let mut small = dev.clone();
+        small.bytes.truncate(6 * 4096);
+        assert_eq!(Volume::mount(&mut small, &mut big).err(), Some(Error::NotFormatted));
+        // The last generation changes nothing.
+        let (mut dev, mut volume, mut scratch) = fresh(16);
+        volume.generation = u64::MAX;
+        assert_eq!(
+            volume.write(&mut dev, &mut scratch, "a", b"1"),
+            Err(Error::GenerationExhausted)
+        );
+        volume.write(&mut dev, &mut scratch, "a", b"1").unwrap_err();
+        assert_eq!(snapshot(&mut dev), vec![]);
+    }
+
+    /// A long mixed run of creates, replaces and removes, with the power cut
+    /// at every write of every change and each kind of tear: each cut mounts
+    /// as the state just before that change, or just after it.
+    #[test]
+    fn a_long_run_survives_a_power_cut_anywhere() {
+        let (mut dev, mut volume, mut scratch) = fresh(40);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let names = ["a", "bb", "ccc", "notes.txt", "k"];
+        let (mut changes, mut cuts) = (0, 0);
+        for step in 0..60 {
+            let name = names[next(names.len() as u64) as usize];
+            let data = pattern(next(2000) as usize, step as u8);
+            let remove = volume.find(name).is_some() && next(3) == 0;
+            let before = snapshot(&mut dev);
+            let mut trial = dev.clone();
+            let mut trial_volume = Volume::mount(&mut trial, &mut scratch).unwrap();
+            trial.writes.clear();
+            let outcome = if remove {
+                trial_volume.remove(&mut trial, &mut scratch, name)
+            } else {
+                trial_volume.write(&mut trial, &mut scratch, name, &data)
+            };
+            match outcome {
+                Ok(()) => {}
+                Err(Error::NoSpace) => {
+                    assert!(trial.writes.is_empty());
+                    continue;
+                }
+                Err(other) => panic!("step {step}: {other:?}"),
+            }
+            let after = snapshot(&mut trial);
+            for cut in 0..trial.writes.len() {
+                for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage] {
+                    let mut cut_dev = dev.clone();
+                    cut_dev.tear = tear;
+                    let mut cut_volume = Volume::mount(&mut cut_dev, &mut scratch).unwrap();
+                    cut_dev.writes_left = Some(cut);
+                    let result = if remove {
+                        cut_volume.remove(&mut cut_dev, &mut scratch, name)
+                    } else {
+                        cut_volume.write(&mut cut_dev, &mut scratch, name, &data)
+                    };
+                    assert!(result.is_err());
+                    let state = snapshot(&mut cut_dev.restarted());
+                    assert!(state == before || state == after, "step {step} cut {cut} {tear:?}");
+                    if cut + 1 < trial.writes.len() {
+                        assert!(state == before, "step {step} cut {cut} {tear:?}");
+                    }
+                    cuts += 1;
+                }
+            }
+            dev = trial.restarted();
+            volume = trial_volume;
+            changes += 1;
+        }
+        assert!(changes >= 40, "{changes}");
+        assert!(cuts > 600, "{cuts}");
+    }
+
+    #[test]
+    fn a_read_error_is_an_io_error() {
+        let (mut dev, mut volume, mut scratch) = fresh(16);
+        volume.write(&mut dev, &mut scratch, "a", b"abc").unwrap();
+        let first = volume.find("a").unwrap().first;
+        dev.fail_read = Some(first);
+        let mut out = [0u8; 8];
+        assert_eq!(volume.read(&mut dev, &mut scratch, "a", &mut out), Err(Error::Io));
+        dev.fail_read = Some(0);
+        assert_eq!(Volume::mount(&mut dev, &mut scratch).err(), Some(Error::Io));
+    }
+}
