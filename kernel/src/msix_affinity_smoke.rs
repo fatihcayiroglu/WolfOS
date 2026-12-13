@@ -80,7 +80,7 @@ use crate::msi_layout::{
     memory_bar32, msix_entry_field, msix_pba_window, msix_pending_bit, msix_table_window,
     xapic_message,
 };
-use crate::irq_affinity::{Accept, Cleanup, Route};
+use crate::irq_affinity::{self, Accept, Cleanup, Route};
 use crate::msix_affinity_plan::{
     self as plan, ALL_CAUSES, CAUSES, EITR_SLOWEST, QUEUES, REG_ICR, REG_ICS, REG_IMC, REG_IMS,
     REG_IVAR,
@@ -151,15 +151,20 @@ static DONE: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MA
 static FAILED: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 static IDLE: [AtomicBool; MAX_BOOT_CPUS] = [const { AtomicBool::new(false) }; MAX_BOOT_CPUS];
 /// Live migration phase: entry 0's handler classifies each arrival
-/// through `ROUTE0` instead of `EXPECT[0]`.
-static LIVE: AtomicBool = AtomicBool::new(false);
-static ROUTE0: Route = Route::new();
+/// through `ROUTES[0]` instead of `EXPECT[0]`; in the balance phase every
+/// entry does.
+static LIVE: [AtomicBool; QUEUES] = [const { AtomicBool::new(false) }; QUEUES];
+static ROUTES: [Route; QUEUES] = [const { Route::new() }; QUEUES];
 static LIVE_DRAINING: AtomicU64 = AtomicU64::new(0);
 static LIVE_STRAY: AtomicU64 = AtomicU64::new(0);
 /// Each AP's cleanup slot, polled from its wait loop.
 static CLEANUP: [Cleanup; MAX_BOOT_CPUS] = [const { Cleanup::new() }; MAX_BOOT_CPUS];
 /// Live moves: 2 * aps, so every AP is both a source and a target.
 const LIVE_ROUNDS_PER_AP: usize = 2;
+/// Balance phase: raises per entry in each epoch, an uneven load that all
+/// starts on one AP, and the most epochs allowed before it must settle.
+const BALANCE_WEIGHTS: [usize; QUEUES] = [4, 3, 2, 1];
+const BALANCE_EPOCHS: usize = 8;
 
 /// Neither in service nor requested at the calling CPU's own local APIC.
 fn local_vector_idle(vector: u8) -> bool {
@@ -189,8 +194,8 @@ fn on_message(entry: usize) {
     let mut first_in_round = false;
     let slot = match ap_ipi_smoke::ap_slot(ap_ipi_smoke::local_id()) {
         Some(index) if index < MAX_BOOT_CPUS => {
-            if entry == 0 && LIVE.load(Ordering::Acquire) {
-                match ROUTE0.accept(index) {
+            if LIVE[entry].load(Ordering::Acquire) {
+                match ROUTES[entry].accept(index) {
                     Accept::Current => {}
                     Accept::Draining => {
                         LIVE_DRAINING.fetch_add(1, Ordering::Relaxed);
@@ -452,7 +457,7 @@ pub fn verify_bsp(bsp_id: u32, hhdm: u64, entries: &[&Entry], cpus: &[&MpInfo]) 
         return false;
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_MSIX_AFFINITY_OK bdf={:02x}:{:02x}.{} cap={:#x} table_bir={} pba_bir={} cpus={} aps={} entries={} distinct_cpus={} per_raise={} raises={} rounds={} messages={} eoi={} concurrent_min={} migrated=1 pending_seen=1 stale_after_migrate=0 after_mask=0 wrong_cpu=0 unknown_cpu=0 spurious=0 unexpected_ipi=0 bsp_if=0 bsp_lapic_idle=1 ap_lapic_idle=1 restored=1 pit=mode3_65536 live_moves={} live_stray=0\n",
+        "WOLFOS_MSIX_AFFINITY_OK bdf={:02x}:{:02x}.{} cap={:#x} table_bir={} pba_bir={} cpus={} aps={} entries={} distinct_cpus={} per_raise={} raises={} rounds={} messages={} eoi={} concurrent_min={} migrated=1 pending_seen=1 stale_after_migrate=0 after_mask=0 wrong_cpu=0 unknown_cpu=0 spurious=0 unexpected_ipi=0 bsp_if=0 bsp_lapic_idle=1 ap_lapic_idle=1 restored=1 pit=mode3_65536 live_moves={} live_stray=0 balance_moves={}\n",
         summary.function.bus,
         summary.function.device,
         summary.function.function,
@@ -470,6 +475,7 @@ pub fn verify_bsp(bsp_id: u32, hhdm: u64, entries: &[&Entry], cpus: &[&MpInfo]) 
         summary.eois,
         summary.concurrent_min,
         summary.live_moves,
+        summary.balance_moves,
     ));
     true
 }
@@ -483,6 +489,7 @@ struct Summary {
     eois: u64,
     concurrent_min: usize,
     live_moves: usize,
+    balance_moves: usize,
 }
 
 /// Find and check the function, map its three pages, run, unmap.
@@ -713,6 +720,14 @@ struct Evidence {
     per_raise: u64,
     concurrent_min: usize,
     live: Live,
+    balance: Balance,
+}
+
+/// What the balance phase measured.
+struct Balance {
+    /// Each entry's messages per CPU during the phase.
+    per_cpu: [[u64; MAX_BOOT_CPUS]; QUEUES],
+    moves: usize,
 }
 
 /// What the live migration phase measured.
@@ -919,6 +934,7 @@ fn run(device: &Device, aps: &[Ap]) -> Option<Summary> {
         eois,
         concurrent_min: evidence.concurrent_min,
         live_moves: evidence.live.moves,
+        balance_moves: evidence.balance.moves,
     })
 }
 
@@ -938,6 +954,9 @@ fn check_totals(aps: &[Ap], evidence: &Evidence) -> Option<(u64, u64)> {
             for (cpu, count) in evidence.live.per_cpu.iter().enumerate() {
                 expected[cpu] += count;
             }
+        }
+        for (cpu, count) in evidence.balance.per_cpu[entry].iter().enumerate() {
+            expected[cpu] += count;
         }
         for (cpu, count) in HITS[entry].iter().enumerate() {
             exact &= count.load(Ordering::Acquire) == expected[cpu];
@@ -1125,10 +1144,12 @@ fn phases(device: &Device, aps: &[Ap]) -> Option<Evidence> {
         return None;
     }
     let live = live_phase(device, aps, per_raise)?;
+    let balance = balance_phase(device, aps)?;
     Some(Evidence {
         per_raise,
         concurrent_min,
         live,
+        balance,
     })
 }
 
@@ -1140,8 +1161,8 @@ fn snapshot0() -> [u64; MAX_BOOT_CPUS] {
 fn end_live(device: &Device, last: usize) -> bool {
     let masked = device.mask(0, true);
     EXPECT[0].store(last, Ordering::Release);
-    LIVE.store(false, Ordering::Release);
-    let _ = ROUTE0.unroute();
+    LIVE[0].store(false, Ordering::Release);
+    let _ = ROUTES[0].unroute();
     masked
 }
 
@@ -1151,18 +1172,18 @@ fn live_fail(device: &Device, last: usize, reason: &str) -> Option<Live> {
     None
 }
 
-/// Steps 1-5 of `irq_affinity` for entry 0, from AP `from` to AP `to`.
-fn move_entry0(device: &Device, from: Ap, to: Ap) -> Result<(), &'static str> {
-    let moving = ROUTE0
+/// Steps 1-5 of `irq_affinity` for `entry`, from AP `from` to AP `to`.
+fn move_entry(device: &Device, entry: usize, from: Ap, to: Ap) -> Result<(), &'static str> {
+    let moving = ROUTES[entry]
         .begin_move(to.index)
         .map_err(|_| "live_begin_refused")?;
     if moving.from != from.index {
         return Err("live_route_out_of_step");
     }
-    if !(device.mask(0, true) && device.aim(0, to.apic)) {
+    if !(device.mask(entry, true) && device.aim(entry, to.apic)) {
         return Err("live_reaim_readback_mismatch");
     }
-    let ticket = moving.cleanup_ticket(VECTORS[0]);
+    let ticket = moving.cleanup_ticket(VECTORS[entry]);
     let slot = &CLEANUP[from.index];
     if !slot.request(ticket) {
         return Err("live_cleanup_busy");
@@ -1171,8 +1192,10 @@ fn move_entry0(device: &Device, from: Ap, to: Ap) -> Result<(), &'static str> {
         let _ = slot.withdraw(ticket);
         return Err("live_cleanup_timeout");
     }
-    ROUTE0.release(moving).map_err(|_| "live_release_refused")?;
-    if !device.mask(0, false) {
+    ROUTES[entry]
+        .release(moving)
+        .map_err(|_| "live_release_refused")?;
+    if !device.mask(entry, false) {
         return Err("unmask_readback_mismatch");
     }
     Ok(())
@@ -1187,11 +1210,11 @@ fn live_phase(device: &Device, aps: &[Ap], per_raise: u64) -> Option<Live> {
     LIVE_DRAINING.store(0, Ordering::Release);
     LIVE_STRAY.store(0, Ordering::Release);
     // Entry 0 is masked and aimed at this AP since the migration phase.
-    if ROUTE0.route(aps[position].index).is_err() {
+    if ROUTES[0].route(aps[position].index).is_err() {
         fail("live_route_refused");
         return None;
     }
-    LIVE.store(true, Ordering::Release);
+    LIVE[0].store(true, Ordering::Release);
     if !device.mask(0, false) {
         return live_fail(device, aps[position].index, "unmask_readback_mismatch");
     }
@@ -1205,7 +1228,7 @@ fn live_phase(device: &Device, aps: &[Ap], per_raise: u64) -> Option<Live> {
         let draining_before = LIVE_DRAINING.load(Ordering::Acquire);
         let before_total: u64 = before.iter().sum();
         device.reg_write(REG_ICS, CAUSES[0]);
-        if let Err(reason) = move_entry0(device, from, to) {
+        if let Err(reason) = move_entry(device, 0, from, to) {
             device.reg_write(REG_ICR, CAUSES[0]);
             return live_fail(device, to.index, reason);
         }
@@ -1255,4 +1278,137 @@ fn live_phase(device: &Device, aps: &[Ap], per_raise: u64) -> Option<Live> {
         VECTORS[0], moves, per_raise, messages, on_old, on_new, draining, moves,
     ));
     Some(Live { moves, per_cpu })
+}
+
+fn snapshot_all() -> [[u64; MAX_BOOT_CPUS]; QUEUES] {
+    core::array::from_fn(|entry| {
+        core::array::from_fn(|cpu| HITS[entry][cpu].load(Ordering::Acquire))
+    })
+}
+
+/// Leave the balance phase: every entry masked and unrouted.
+fn end_balance(device: &Device, aps: &[Ap], positions: &[usize; QUEUES]) -> bool {
+    let mut masked = true;
+    for entry in 0..QUEUES {
+        masked &= device.mask(entry, true);
+        EXPECT[entry].store(aps[positions[entry]].index, Ordering::Release);
+        LIVE[entry].store(false, Ordering::Release);
+        let _ = ROUTES[entry].unroute();
+    }
+    masked
+}
+
+fn balance_fail(
+    device: &Device,
+    aps: &[Ap],
+    positions: &[usize; QUEUES],
+    reason: &str,
+) -> Option<Balance> {
+    let _ = end_balance(device, aps, positions);
+    fail(reason);
+    None
+}
+
+/// All four entries start on the first AP with uneven load. Each epoch
+/// raises entry `e` `BALANCE_WEIGHTS[e]` times, measures what each entry
+/// delivered, and asks `irq_affinity::plan_rebalance` for one move, which
+/// is made live with the cleanup handshake. Ends when the planner finds
+/// nothing to improve; it must within `BALANCE_EPOCHS`.
+fn balance_phase(device: &Device, aps: &[Ap]) -> Option<Balance> {
+    let ap_count = aps.len();
+    let mut positions = [0usize; QUEUES];
+    let start = snapshot_all();
+    let stray_before = LIVE_STRAY.load(Ordering::Acquire);
+    for entry in 0..QUEUES {
+        if !device.aim(entry, aps[0].apic) {
+            return balance_fail(device, aps, &positions, "balance_aim_readback_mismatch");
+        }
+        if ROUTES[entry].route(aps[0].index).is_err() {
+            return balance_fail(device, aps, &positions, "balance_route_refused");
+        }
+        LIVE[entry].store(true, Ordering::Release);
+    }
+    for entry in 0..QUEUES {
+        if !device.mask(entry, false) {
+            return balance_fail(device, aps, &positions, "unmask_readback_mismatch");
+        }
+    }
+    let mut moves = 0;
+    let mut first_peak = 0;
+    let mut last_peak = 0;
+    let mut settled = false;
+    let mut epochs = 0;
+    while epochs < BALANCE_EPOCHS {
+        let mut counts = [0u64; QUEUES];
+        for entry in 0..QUEUES {
+            for _ in 0..BALANCE_WEIGHTS[entry] {
+                let Some(delta) = raise_and_count(device, CAUSES[entry], &[entry]) else {
+                    return balance_fail(device, aps, &positions, "balance_message_missing");
+                };
+                if delta.iter().enumerate().any(|(other, n)| other != entry && *n != 0) {
+                    return balance_fail(device, aps, &positions, "balance_other_entry_fired");
+                }
+                counts[entry] += delta[entry];
+            }
+        }
+        let mut loads = [0u64; MAX_BOOT_CPUS];
+        irq_affinity::cpu_loads(&counts, &positions, &mut loads[..ap_count]);
+        let peak = loads[..ap_count].iter().copied().max().unwrap_or(0);
+        if epochs == 0 {
+            first_peak = peak;
+        }
+        last_peak = peak;
+        let plan = irq_affinity::plan_rebalance(&counts, &positions, &loads[..ap_count]);
+        serial::write_fmt(format_args!(
+            "WOLFOS_MSIX_BALANCE_EPOCH epoch={} counts={},{},{},{} loads=",
+            epochs, counts[0], counts[1], counts[2], counts[3],
+        ));
+        for (position, load) in loads[..ap_count].iter().enumerate() {
+            let separator = if position + 1 == ap_count { "" } else { "," };
+            serial::write_fmt(format_args!("{}{}", load, separator));
+        }
+        epochs += 1;
+        let Some((entry, to)) = plan else {
+            serial::write_fmt(format_args!(" peak={} move=none\n", peak));
+            settled = true;
+            break;
+        };
+        let from = aps[positions[entry]];
+        serial::write_fmt(format_args!(
+            " peak={} move={}:{}->{}\n",
+            peak, entry, from.apic, aps[to].apic,
+        ));
+        if let Err(reason) = move_entry(device, entry, from, aps[to]) {
+            return balance_fail(device, aps, &positions, reason);
+        }
+        positions[entry] = to;
+        moves += 1;
+    }
+    if !settled {
+        return balance_fail(device, aps, &positions, "balance_not_settled");
+    }
+    let remasked = end_balance(device, aps, &positions);
+    let baseline = all_hits();
+    let quiet = pit::wait_periods(SETTLE_PERIODS) && all_hits() == baseline && remasked;
+    let end = snapshot_all();
+    let per_cpu: [[u64; MAX_BOOT_CPUS]; QUEUES] = core::array::from_fn(|entry| {
+        core::array::from_fn(|cpu| end[entry][cpu] - start[entry][cpu])
+    });
+    let stray = LIVE_STRAY.load(Ordering::Acquire) - stray_before;
+    if !quiet || stray != 0 || moves == 0 || last_peak >= first_peak {
+        serial::write_fmt(format_args!(
+            "WOLFOS_MSIX_AFFINITY_ERROR reason=balance_evidence quiet={} stray={} moves={} first_peak={} last_peak={}\n",
+            u8::from(quiet),
+            stray,
+            moves,
+            first_peak,
+            last_peak,
+        ));
+        return None;
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_MSIX_BALANCE_OK epochs={} moves={} first_peak={} last_peak={} stray=0 after_mask=0\n",
+        epochs, moves, first_peak, last_peak,
+    ));
+    Some(Balance { per_cpu, moves })
 }

@@ -2,7 +2,7 @@
 """Adversarial checks: the MSI-X affinity proof must never be fake-green."""
 import unittest
 
-from msix_affinity_smoke import check_evidence
+from msix_affinity_smoke import check_evidence, cpu_loads, plan_rebalance
 
 
 def smp(cpus=4):
@@ -92,8 +92,52 @@ def live_ok(aps, per_raise=2, moves=None, messages=None, old=None, new=None,
     )
 
 
+WEIGHTS = (4, 3, 2, 1)
+
+
+def balance_epochs(aps, per_raise=2):
+    """The epoch lines a correct run prints: all entries start on AP 1."""
+    positions = [0] * 4
+    counts = [weight * per_raise for weight in WEIGHTS]
+    lines = []
+    for epoch in range(8):
+        loads = cpu_loads(counts, positions, aps)
+        plan = plan_rebalance(counts, positions, loads)
+        if plan is None:
+            move = "none"
+        else:
+            entry, to = plan
+            move = f"{entry}:{positions[entry] + 1}->{to + 1}"
+        lines.append(
+            f"WOLFOS_MSIX_BALANCE_EPOCH epoch={epoch} "
+            f"counts={','.join(map(str, counts))} "
+            f"loads={','.join(map(str, loads))} peak={max(loads)} move={move}"
+        )
+        if plan is None:
+            break
+        positions[plan[0]] = plan[1]
+    return lines
+
+
+def balance_ok(aps, per_raise=2, epochs=None, moves=None, first=None, last=None):
+    lines = balance_epochs(aps, per_raise)
+    epochs = len(lines) if epochs is None else epochs
+    moves = len(lines) - 1 if moves is None else moves
+    first = 10 * per_raise if first is None else first
+    last = int(lines[-1].split("peak=")[1].split()[0]) if last is None else last
+    return (
+        f"WOLFOS_MSIX_BALANCE_OK epochs={epochs} moves={moves} first_peak={first} "
+        f"last_peak={last} stray=0 after_mask=0"
+    )
+
+
+def balance_messages(entry, aps, per_raise=2):
+    return len(balance_epochs(aps, per_raise)) * WEIGHTS[entry] * per_raise
+
+
 def entry_line(entry, aps, per_raise=2, messages=None, eoi=None, cpu=None):
     expected = 8 * per_raise + (1 + 2 * aps * per_raise if entry == 0 else 0)
+    expected += balance_messages(entry, aps, per_raise)
     messages = expected if messages is None else messages
     eoi = messages if eoi is None else eoi
     dest = home(entry, aps)
@@ -105,12 +149,16 @@ def entry_line(entry, aps, per_raise=2, messages=None, eoi=None, cpu=None):
 
 
 def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, restored=1,
-       moves=None):
+       moves=None, balance_moves=None):
     aps = cpus - 1
     distinct = min(aps, 4)
     overlap = distinct if overlap is None else overlap
     moves = 2 * aps if moves is None else moves
-    messages = 32 * per_raise + 1 + 2 * aps * per_raise if messages is None else messages
+    balance = len(balance_epochs(aps, per_raise))
+    if balance_moves is None:
+        balance_moves = balance - 1
+    if messages is None:
+        messages = 32 * per_raise + 1 + 2 * aps * per_raise + balance * 10 * per_raise
     eoi = messages if eoi is None else eoi
     return (
         f"WOLFOS_MSIX_AFFINITY_OK bdf=00:02.0 cap=0xa0 table_bir=3 pba_bir=3 "
@@ -119,7 +167,7 @@ def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, rest
         f"concurrent_min={overlap} migrated=1 pending_seen=1 stale_after_migrate=0 "
         f"after_mask=0 wrong_cpu={wrong} unknown_cpu=0 spurious=0 unexpected_ipi=0 "
         f"bsp_if=0 bsp_lapic_idle=1 ap_lapic_idle=1 restored={restored} "
-        f"pit=mode3_65536 live_moves={moves} live_stray=0"
+        f"pit=mode3_65536 live_moves={moves} live_stray=0 balance_moves={balance_moves}"
     )
 
 
@@ -138,6 +186,8 @@ def good(cpus=4, per_raise=2):
         migrate(aps),
         *live_moves(aps, per_raise),
         live_ok(aps, per_raise),
+        *balance_epochs(aps, per_raise),
+        balance_ok(aps, per_raise),
         *[entry_line(entry, aps, per_raise) for entry in range(4)],
         ok(cpus, per_raise),
         "WOLFOS_BOOT_OK",
@@ -274,6 +324,45 @@ class MsixAffinityEvidenceTests(unittest.TestCase):
         moved = text.replace(live_ok(3) + "\n", "")
         moved = moved.replace(migrate(3) + "\n", migrate(3) + "\n" + live_ok(3) + "\n")
         self.assertIn("order", check_evidence(moved, 4))
+
+    def test_balance_plan_matches_a_hand_worked_three_ap_run(self):
+        # Loads 20/0/0 on three APs; the planner moves entries 3, 2, 1 off
+        # AP 1 and stops at 8/8/4. Worked out by hand, not by the mirror.
+        lines = balance_epochs(3)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("loads=20,0,0 peak=20 move=3:1->2", lines[0])
+        self.assertIn("loads=18,2,0 peak=18 move=2:1->3", lines[1])
+        self.assertIn("loads=14,2,4 peak=14 move=1:1->2", lines[2])
+        self.assertIn("loads=8,8,4 peak=8 move=none", lines[3])
+
+    def test_balance_moves_must_follow_the_planner(self):
+        lines = balance_epochs(3)
+        for old, new in (("move=3:1->2", "move=2:1->2"), ("move=3:1->2", "move=3:1->3"),
+                         ("move=2:1->3", "move=none")):
+            target = next(line for line in lines if old in line)
+            bad = good().replace(target, target.replace(old, new))
+            self.assertIsNotNone(check_evidence(bad, 4), new)
+
+    def test_balance_counts_and_loads_must_be_exact(self):
+        line = balance_epochs(3)[1]
+        for old, new in (("counts=8,6,4,2", "counts=8,6,4,1"), ("loads=18,2,0", "loads=18,0,2"),
+                         ("peak=18", "peak=17")):
+            bad = good().replace(line, line.replace(old, new))
+            self.assertIn("balance epoch 1", check_evidence(bad, 4), new)
+
+    def test_balance_must_settle_and_summarise_truthfully(self):
+        last = balance_epochs(3)[-1]
+        self.assertIsNotNone(check_evidence(good().replace(last + "\n", ""), 4))
+        for line in (balance_ok(3, epochs=3), balance_ok(3, moves=2), balance_ok(3, first=18),
+                     balance_ok(3, last=20)):
+            self.assertIsNotNone(check_evidence(good().replace(balance_ok(3), line), 4), line)
+        self.assertIsNotNone(check_evidence(good().replace(ok(), ok(balance_moves=2)), 4))
+        extra = good().replace(last, last + "\n" + last.replace("epoch=3", "epoch=4"))
+        self.assertIsNotNone(check_evidence(extra, 4))
+
+    def test_balance_totals_feed_the_entry_lines(self):
+        bad = good().replace(entry_line(3, 3), entry_line(3, 3, messages=16))
+        self.assertIn("messages", check_evidence(bad, 4))
 
     def test_out_of_order_evidence_is_refused(self):
         text = good()

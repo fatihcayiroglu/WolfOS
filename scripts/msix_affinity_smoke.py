@@ -3,7 +3,10 @@
 APs to handle their vectors at the same time, a vector moved while
 masked to lose nothing and reach only its new AP, and a vector moved while
 the device keeps raising it (live migration with a cleanup handshake on
-the old AP) to lose nothing and never reach an AP after its release.
+the old AP) to lose nothing and never reach an AP after its release. A
+balance phase then starts all four entries on one AP with uneven load and
+must move them, live, exactly as irq_affinity::plan_rebalance decides
+(recomputed here from the reported counts) until nothing improves.
 
 The kernel borrows QEMU's e1000e: four MSI-X entries (vectors 0x51..0x54)
 are aimed round-robin at the APs and IVAR sends the four queue causes to
@@ -51,6 +54,17 @@ LIVE_OK = re.compile(
     r"per_raise=([0-9]+) messages=([0-9]+) on_old=([0-9]+) on_new=([0-9]+) "
     r"draining=([0-9]+) stray=0 cleanups=([0-9]+) after_mask=0\r?$"
 )
+BALANCE_EPOCH = re.compile(
+    r"(?m)^WOLFOS_MSIX_BALANCE_EPOCH epoch=([0-9]+) "
+    r"counts=([0-9]+),([0-9]+),([0-9]+),([0-9]+) loads=([0-9,]+) peak=([0-9]+) "
+    r"move=(none|[0-3]:[0-9]+->[0-9]+)\r?$"
+)
+BALANCE_OK = re.compile(
+    r"(?m)^WOLFOS_MSIX_BALANCE_OK epochs=([0-9]+) moves=([0-9]+) "
+    r"first_peak=([0-9]+) last_peak=([0-9]+) stray=0 after_mask=0\r?$"
+)
+BALANCE_WEIGHTS = (4, 3, 2, 1)
+BALANCE_EPOCHS = 8
 ENTRY = re.compile(
     r"(?m)^WOLFOS_MSIX_AFFINITY_ENTRY entry=([0-9]+) vector=(0x[0-9a-f]+) "
     r"home=([0-9]+) dest=([0-9]+) messages=([0-9]+) eoi=([0-9]+)\r?$"
@@ -63,7 +77,7 @@ OK = re.compile(
     r"pending_seen=1 stale_after_migrate=0 after_mask=0 wrong_cpu=0 "
     r"unknown_cpu=0 spurious=0 unexpected_ipi=0 bsp_if=0 bsp_lapic_idle=1 "
     r"ap_lapic_idle=1 restored=1 pit=mode3_65536 live_moves=([0-9]+) "
-    r"live_stray=0\r?$"
+    r"live_stray=0 balance_moves=([0-9]+)\r?$"
 )
 FORBIDDEN = (
     "WOLFOS_MSIX_AFFINITY_ERROR",
@@ -85,6 +99,81 @@ def home(entry: int, aps: int) -> int:
     return entry % aps + 1
 
 
+def cpu_loads(counts, targets, cpus):
+    loads = [0] * cpus
+    for count, target in zip(counts, targets):
+        if target < cpus:
+            loads[target] += count
+    return loads
+
+
+def plan_rebalance(counts, targets, loads):
+    """Mirror of irq_affinity::plan_rebalance."""
+    if len(counts) != len(targets) or len(loads) < 2:
+        return None
+    busiest = idlest = 0
+    for cpu, load in enumerate(loads):
+        if load > loads[busiest]:
+            busiest = cpu
+        if load < loads[idlest]:
+            idlest = cpu
+    if busiest == idlest:
+        return None
+    best = None
+    for vector, (count, target) in enumerate(zip(counts, targets)):
+        if target != busiest or count == 0:
+            continue
+        if loads[idlest] + count >= loads[busiest]:
+            continue
+        if best is None or count < counts[best]:
+            best = vector
+    return None if best is None else (best, idlest)
+
+
+def check_balance(lines, summary, aps, per_raise):
+    """Replay the balance phase; return (error, per-entry messages, moves)."""
+    positions = [0] * ENTRIES
+    counts_want = [weight * per_raise for weight in BALANCE_WEIGHTS]
+    peaks = []
+    moves = 0
+    for number, line in enumerate(lines):
+        epoch = int(line.group(1))
+        counts = [int(line.group(k)) for k in range(2, 6)]
+        loads = [int(value) for value in line.group(6).split(",") if value != ""]
+        peak = int(line.group(7))
+        move = line.group(8)
+        if epoch != number:
+            return f"balance epoch line {number} is numbered {epoch}", None, 0
+        if counts != counts_want:
+            return f"balance epoch {number} counts {counts}, want {counts_want}", None, 0
+        want_loads = cpu_loads(counts, positions, aps)
+        if loads != want_loads or peak != max(want_loads):
+            return f"balance epoch {number} loads {loads}, want {want_loads}", None, 0
+        peaks.append(peak)
+        plan = plan_rebalance(counts, positions, want_loads)
+        if plan is None:
+            if move != "none" or number != len(lines) - 1:
+                return f"balance epoch {number} moved with nothing to improve", None, 0
+            continue
+        entry, to = plan
+        want_move = f"{entry}:{positions[entry] + 1}->{to + 1}"
+        if move != want_move:
+            return f"balance epoch {number} made {move}, planner says {want_move}", None, 0
+        positions[entry] = to
+        moves += 1
+    if not lines or lines[-1].group(8) != "none":
+        return "balance phase did not settle", None, 0
+    if len(lines) > BALANCE_EPOCHS:
+        return f"balance phase took {len(lines)} epochs", None, 0
+    epochs, ok_moves, first, last = map(int, summary.groups())
+    if (epochs, ok_moves, first, last) != (len(lines), moves, peaks[0], peaks[-1]):
+        return "balance summary differs from the epoch lines", None, 0
+    if moves == 0 or last >= first:
+        return f"balance phase did not lower the peak ({first} -> {last})", None, 0
+    messages = [len(lines) * weight * per_raise for weight in BALANCE_WEIGHTS]
+    return None, messages, moves
+
+
 def live_moves(aps: int) -> int:
     """Each AP is twice a source and twice a target."""
     return 2 * aps
@@ -102,12 +191,17 @@ def check_evidence(output: str, cpus: int) -> str | None:
         ("begin", BEGIN, "WOLFOS_MSIX_AFFINITY_BEGIN"),
         ("migrate", MIGRATE, "WOLFOS_MSIX_AFFINITY_MIGRATE"),
         ("live summary", LIVE_OK, "WOLFOS_MSIX_LIVE_OK"),
+        ("balance summary", BALANCE_OK, "WOLFOS_MSIX_BALANCE_OK"),
         ("ok", OK, "WOLFOS_MSIX_AFFINITY_OK"),
     ):
         # Count bare markers too, so an extra malformed copy cannot hide.
         if output.count(marker) != 1 or pattern.search(output) is None:
             return f"expected exactly one well-formed {name} line"
     groups = {}
+    epochs = list(BALANCE_EPOCH.finditer(output))
+    if output.count("WOLFOS_MSIX_BALANCE_EPOCH") != len(epochs) or not epochs:
+        return "expected well-formed balance epoch lines"
+    groups["balance epoch"] = epochs
     for name, pattern, marker, count in (
         ("placed", PLACED, "WOLFOS_MSIX_AFFINITY_PLACED", ENTRIES),
         ("round", ROUND, "WOLFOS_MSIX_AFFINITY_ROUND", ROUNDS),
@@ -121,6 +215,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
     begin = BEGIN.search(output)
     migrate = MIGRATE.search(output)
     live = LIVE_OK.search(output)
+    balanced = BALANCE_OK.search(output)
     ok = OK.search(output)
     smp_marker = f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic={BSP} "
     if output.count("WOLFOS_SMP_APS_OK") != 1 or output.count(smp_marker) != 1:
@@ -132,6 +227,8 @@ def check_evidence(output: str, cpus: int) -> str | None:
         + [migrate.start()]
         + [line.start() for line in groups["live move"]]
         + [live.start()]
+        + [line.start() for line in groups["balance epoch"]]
+        + [balanced.start()]
         + [line.start() for line in groups["entry"]]
         + [ok.start()]
     )
@@ -193,10 +290,16 @@ def check_evidence(output: str, cpus: int) -> str | None:
         return f"live summary {l_moves} moves, {l_cleanups} cleanups; want {moves}"
     if (l_messages, l_old, l_new, l_drain) != (moves * per_raise, on_old, on_new, draining):
         return "live summary differs from the move lines"
+    problem, balance_messages, balance_moves = check_balance(
+        groups["balance epoch"], balanced, aps, per_raise
+    )
+    if problem is not None:
+        return problem
     total = 0
     for entry, line in enumerate(groups["entry"]):
         index, vector, cpu, dest, messages, eoi = line.groups()
         expected = (RAISES + ROUNDS) * per_raise + (1 + moves * per_raise if entry == 0 else 0)
+        expected += balance_messages[entry]
         if int(index) != entry or int(vector, 16) != VECTORS[entry]:
             return f"total line {entry} names entry {index} vector {vector}"
         if int(cpu) != int(dest) or int(dest) != home(entry, aps):
@@ -204,11 +307,13 @@ def check_evidence(output: str, cpus: int) -> str | None:
         if int(messages) != expected or int(eoi) != int(messages):
             return f"entry {entry} took {messages} messages, {eoi} EOIs; want {expected}"
         total += expected
-    (ok_cpus, ok_aps, ok_distinct, _, messages, eoi, overlap, ok_moves) = map(
-        int, ok.group(3, 4, 5, 6, 7, 8, 9, 10)
+    (ok_cpus, ok_aps, ok_distinct, _, messages, eoi, overlap, ok_moves, ok_balance) = map(
+        int, ok.group(3, 4, 5, 6, 7, 8, 9, 10, 11)
     )
     if ok_moves != moves:
         return f"summary names {ok_moves} live moves, want {moves}"
+    if ok_balance != balance_moves:
+        return f"summary names {ok_balance} balance moves, want {balance_moves}"
     if ok_cpus != cpus or ok_aps != aps:
         return "summary CPU or AP count mismatch"
     if ok_distinct != distinct or overlap != distinct:
@@ -253,7 +358,8 @@ def run_once(iso: Path, cpus: int) -> bool:
             f"PASS ({cpus} vCPUs): e1000e MSI-X entries 0..3 each reached only their "
             f"chosen AP, {min(cpus - 1, ENTRIES)} APs handled them at once, and a masked "
             "entry moved to another AP delivered its pending message there only, and "
-            f"{live_moves(cpus - 1)} live moves lost nothing and never reached a released AP"
+            f"{live_moves(cpus - 1)} live moves lost nothing and never reached a released AP; "
+            "load rebalancing settled as planned"
         )
         return True
 
