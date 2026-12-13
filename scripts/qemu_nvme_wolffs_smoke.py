@@ -17,7 +17,16 @@ state it predicts: the old state for every cut, except where the
 interrupted write carried the whole superblock record (all of it, or its
 first half), which commits the change. Where the cut falls in the first
 change of a boot, it also requires that no block of the committed state
-changed. The last boot has no cut and must end in the final state.
+changed. The sixth boot has no cut and must end in the final state.
+
+A seventh boot asks for a /data/ session: with the list finished, kernel
+processes use the volume through the VFS /data/ mount (vfs_data.rs). One
+holds readme.txt open to read while another appends to it and syncs; a
+third is refused a second writer; the reader still sees its snapshot; the
+file cannot be removed while open; a process that exits without closing
+leaves no journal behind; photo.raw is stamped and log removed. The
+validator predicts every block read, written and flushed, and reads the
+resulting files from the image itself.
 
 It checks every printed count against what it predicts: blocks read,
 written and flushed, the writes made before each cut, and the change's
@@ -66,7 +75,28 @@ PLANS = [
     (3, 6, "whole"),        # change 3's superblock lands whole: committed
     (5, 1, "first_half"),   # change 4 whole, change 5's superblock half: committed
     (0, 0, "nothing"),      # finish the list
+    (0, 0, "nothing"),      # the /data/ session (DATA_BOOT)
 ]
+
+DATA_BOOT = 7
+
+
+def blocks(length: int) -> int:
+    return -(-length // BLOCK)
+
+
+# What the /data/ session leaves, and the blocks it alone touches: mount
+# (2 slots, the directory); readme.txt read by the reader and the writer;
+# its sync (data, directory, superblock); photo.raw read and stored; log's
+# removal (directory, superblock); readme.txt and photo.raw read back.
+DATA_APPENDED = bytes(((i * 31) + 9) & 0xFF for i in range(200))
+DATA_PHOTO = b"WOLF" + bytes(((i * 31) + 7) & 0xFF for i in range(2560))[4:]
+DATA_README = bytes(((i * 31) + 6) & 0xFF for i in range(300)) + DATA_APPENDED
+DATA_FINAL = {"readme.txt": DATA_README, "photo.raw": DATA_PHOTO}
+DATA_GENERATION = len(CHANGES) + 1 + 3
+DATA_READS = 3 + 2 * blocks(300) + blocks(2560) + blocks(len(DATA_README)) + blocks(2560)
+DATA_WRITES = (blocks(len(DATA_README)) + 2) + (blocks(2560) + 2) + 2
+DATA_FLUSHES = 3 * 2
 
 
 def pattern(length: int, seed: int) -> bytes:
@@ -97,7 +127,8 @@ def superblock_write(change: int) -> int:
 
 
 def plan_block(boot: int, cut_change: int, cut_write: int, tear: str) -> bytes:
-    head = PLAN_MAGIC + struct.pack("<5I", boot, cut_change, cut_write, TEARS.index(tear), 0)
+    data = int(boot == DATA_BOOT)
+    head = PLAN_MAGIC + struct.pack("<5I", boot, cut_change, cut_write, TEARS.index(tear), data)
     head += struct.pack("<I", zlib.crc32(head))
     return head + bytes(BLOCK - len(head))
 
@@ -258,9 +289,34 @@ def check_boot(boot: int, plan, output: str, generation_before: int,
             "writes": str(writes), "flushes": str(flushes)}
     if got != want:
         raise Corrupt(f"disk {got}, expected {want}")
-    for bad in ("WOLFOS_WOLFFS_TEST_FAILED", "WOLFOS_NVME_FAIL", "panicked"):
+    for bad in ("WOLFOS_WOLFFS_TEST_FAILED", "WOLFOS_NVME_FAIL", "WOLFOS_VFS_DATA_FAIL", "panicked"):
         if bad in output:
             raise Corrupt(f"{bad} in the output")
+    if boot == DATA_BOOT:
+        got = one(r"^WOLFOS_VFS_DATA_OK (.*)$", output, "VFS_DATA_OK")
+        want = {"boot": str(boot), "mounted_generation": str(expected_generation),
+                "generation": str(DATA_GENERATION), "files": str(len(DATA_FINAL)),
+                "bytes": str(sum(map(len, DATA_FINAL.values()))), "writer_busy": "1",
+                "snapshot_ok": "1", "unlink_busy": "1", "exit_closed": "1",
+                "exit_dropped": "1", "journal_absent": "1", "contents_ok": "1",
+                "reads": str(DATA_READS), "writes": str(DATA_WRITES),
+                "flushes": str(DATA_FLUSHES)}
+        if got != want:
+            raise Corrupt(f"vfs data {got}, expected {want}")
+        if output.index("WOLFOS_WOLFFS_OK ") > output.index("WOLFOS_VFS_DATA_OK "):
+            raise Corrupt("the /data/ session ran before the list was finished")
+        generation, _, files_now, _ = read_volume(after)
+        if generation != DATA_GENERATION or files_now != DATA_FINAL:
+            raise Corrupt(f"after /data/ the disk holds generation {generation} "
+                          f"and {sorted(files_now)}, expected {DATA_GENERATION} "
+                          f"and {sorted(DATA_FINAL)}")
+        if after[VOLUME_BLOCKS * BLOCK:] != before[VOLUME_BLOCKS * BLOCK:]:
+            raise Corrupt("the plan block changed")
+        return DATA_GENERATION, (
+            f"boot {boot}: /data/ session, generation {expected_generation} -> "
+            f"{DATA_GENERATION}, {len(files_now)} files on disk")
+    if "WOLFOS_VFS_DATA" in output:
+        raise Corrupt("a /data/ session the plan did not ask for")
 
     generation, _, files_now, _ = read_volume(after)
     if generation != expected_generation:
@@ -320,7 +376,10 @@ def run(iso: Path) -> bool:
             "cuts in a data block, the directory and the superblock (garbage, half and whole "
             "writes), committed exactly when the whole superblock record landed, never touched "
             "a committed block during a cut change, and finished at generation 8 with the "
-            "predicted files, read back by the host from the disk image"
+            "predicted files; then kernel processes used the volume through the VFS /data/ "
+            "mount (snapshot reader, one writer, no removal while open, nothing left by a "
+            "process that exited without closing) and the host read generation 11 with the "
+            "predicted files from the disk image"
         )
         return True
 

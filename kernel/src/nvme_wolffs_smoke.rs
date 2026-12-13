@@ -18,6 +18,11 @@
 //! interrupted write carried the whole superblock. The last boot has no cut:
 //! it finishes the list and prints the final state.
 //!
+//! A plan may also ask for a `/data/` session (boot 7 in the validator):
+//! after the list is finished, processes open, write, sync, close and
+//! unlink files through the VFS `/data/` mount (`vfs_data.rs`) on the same
+//! volume, and the validator reads the resulting files from the image.
+//!
 //! QEMU's NVMe device keeps no volatile write cache, so writes that complete
 //! but are lost before a flush are covered by the host tests only. This is
 //! emulator evidence: DMA goes to kernel frames without an IOMMU domain, as
@@ -27,6 +32,7 @@ use limine::memmap::Entry;
 
 use crate::nvme_driver_smoke::{self, Frames, Writable};
 use crate::serial;
+use crate::vfs_data::{DataError, DataMount, Mode};
 use crate::wolffs::{self, Disk, Error, IoError, Volume};
 
 const PLAN_MAGIC: [u8; 8] = *b"WOLFCTL1";
@@ -125,6 +131,8 @@ struct Plan {
     /// The write of that change (0-based) the power interrupts.
     cut_write: u32,
     tear: Tear,
+    /// Run the `/data/` session once the list is finished.
+    data: bool,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -143,11 +151,13 @@ fn parse_plan(block: &[u8]) -> Result<Plan, &'static str> {
         cut_change: u32_at(block, 12),
         cut_write: u32_at(block, 16),
         tear: Tear::from(u32_at(block, 20)).ok_or("plan_tear")?,
+        data: u32_at(block, 24) == 1,
     };
     if !(1..=16).contains(&plan.boot)
         || plan.cut_change as usize > CHANGES.len()
         || plan.cut_write >= 64
-        || u32_at(block, 24) != 0
+        || u32_at(block, 24) > 1
+        || (plan.data && (plan.cut_change != 0 || plan.boot == 1))
     {
         return Err("plan_range");
     }
@@ -296,6 +306,134 @@ fn apply(
     }
 }
 
+/// What the `/data/` session saw. Counts are blocks the session alone read,
+/// wrote and flushed.
+struct DataEvidence {
+    mounted: u64,
+    generation: u64,
+    files: usize,
+    bytes: u64,
+    writer_busy: bool,
+    snapshot_ok: bool,
+    unlink_busy: bool,
+    exit_closed: usize,
+    exit_dropped: usize,
+    journal_absent: bool,
+    contents_ok: bool,
+    reads: u64,
+    writes: u64,
+    flushes: u64,
+}
+
+const APPEND: usize = 200;
+const APPEND_SEED: u8 = 9;
+const JOURNAL: usize = 1000;
+const JOURNAL_SEED: u8 = 10;
+const STAMP: &[u8; 4] = b"WOLF";
+
+type Mount = DataMount<4, MAX_FILE>;
+
+static mut MOUNT: Mount = Mount::new();
+
+const fn data_error(error: DataError) -> &'static str {
+    match error {
+        DataError::InvalidPid => "data_invalid_pid",
+        DataError::InvalidPath => "data_invalid_path",
+        DataError::Full => "data_full",
+        DataError::StaleDescriptor => "data_stale_descriptor",
+        DataError::PermissionDenied => "data_permission_denied",
+        DataError::Busy => "data_busy",
+        DataError::InvalidSeek => "data_invalid_seek",
+        DataError::TooLarge => "data_too_large",
+        DataError::NotMounted => "data_not_mounted",
+        DataError::GenerationExhausted => "data_generation_exhausted",
+        DataError::Fs(error) => error_name(error),
+    }
+}
+
+fn fill(out: &mut [u8], seed: u8) {
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = pattern_byte(index, seed);
+    }
+}
+
+fn matches(bytes: &[u8], seed: u8) -> bool {
+    bytes.iter().enumerate().all(|(i, &b)| b == pattern_byte(i, seed))
+}
+
+/// Processes 1 to 5 use the finished volume through `/data/`:
+/// - 1 holds readme.txt open to read while 2 appends to it and syncs;
+///   3 is then refused a second writer, and 1 still reads its snapshot;
+/// - readme.txt cannot be removed while it is open;
+/// - 3 creates a journal, writes it and exits without closing: dropped;
+/// - 4 stamps photo.raw and closes it; log is removed;
+/// - everything is read back through the mount, and the journal is absent.
+fn data_session(disk: &mut Cut<'_>, mount: &mut Mount) -> Result<DataEvidence, DataError> {
+    let (reads, writes, flushes) = (disk.dev.reads, disk.dev.writes, disk.dev.flushes);
+    let readme = "/data/readme.txt";
+    let mounted = mount.mount(disk)?;
+    let mut buf = [0u8; MAX_FILE];
+
+    let reader = mount.open(disk, 1, readme, Mode::Read)?;
+    let writer = mount.open(disk, 2, readme, Mode::ReadWrite)?;
+    let old = mount.size(2, writer)?;
+    mount.seek(2, writer, old)?;
+    fill(&mut buf[..APPEND], APPEND_SEED);
+    mount.write(2, writer, &buf[..APPEND])?;
+    mount.sync(disk, 2, writer)?;
+    let writer_busy = mount.open(disk, 3, readme, Mode::ReadWrite) == Err(DataError::Busy);
+    let n = mount.read(1, reader, &mut buf)?;
+    let snapshot_ok = n == old && old == 300 && matches(&buf[..n], 6);
+    let unlink_busy = mount.unlink(disk, readme) == Err(DataError::Busy);
+
+    let journal = mount.open(disk, 3, "/data/journal", Mode::Create)?;
+    fill(&mut buf[..JOURNAL], JOURNAL_SEED);
+    mount.write(3, journal, &buf[..JOURNAL])?;
+    let (exit_closed, exit_dropped) = mount.close_all(3)?;
+    mount.close(disk, 2, writer)?;
+    mount.close(disk, 1, reader)?;
+
+    let photo = mount.open(disk, 4, "/data/photo.raw", Mode::ReadWrite)?;
+    mount.write(4, photo, STAMP)?;
+    mount.close(disk, 4, photo)?;
+    mount.unlink(disk, "/data/log")?;
+
+    let check = mount.open(disk, 5, readme, Mode::Read)?;
+    let n = mount.read(5, check, &mut buf)?;
+    let mut contents_ok = n == 300 + APPEND
+        && matches(&buf[..300], 6)
+        && matches(&buf[300..n], APPEND_SEED);
+    mount.close(disk, 5, check)?;
+    let check = mount.open(disk, 5, "/data/photo.raw", Mode::Read)?;
+    let n = mount.read(5, check, &mut buf)?;
+    contents_ok &= n == 2560
+        && buf[..4] == *STAMP
+        && buf[4..n].iter().enumerate().all(|(i, &b)| b == pattern_byte(i + 4, 7));
+    mount.close(disk, 5, check)?;
+    let journal_absent = mount.open(disk, 5, "/data/journal", Mode::Read)
+        == Err(DataError::Fs(Error::NotFound));
+
+    let mut bytes = 0;
+    let files = mount.each(|_, size| bytes += size)?;
+    contents_ok &= mount.open_count() == 0;
+    Ok(DataEvidence {
+        mounted,
+        generation: mount.generation().unwrap_or(0),
+        files,
+        bytes,
+        writer_busy,
+        snapshot_ok,
+        unlink_busy,
+        exit_closed,
+        exit_dropped,
+        journal_absent,
+        contents_ok,
+        reads: disk.dev.reads - reads,
+        writes: disk.dev.writes - writes,
+        flushes: disk.dev.flushes - flushes,
+    })
+}
+
 struct Evidence {
     plan: Plan,
     block_bytes: usize,
@@ -312,6 +450,7 @@ struct Evidence {
     reads: u64,
     writes: u64,
     flushes: u64,
+    data: Option<DataEvidence>,
 }
 
 fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
@@ -395,6 +534,19 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
         } else {
             (0, 0)
         };
+        let (reads, writes, flushes) = (disk.dev.reads, disk.dev.writes, disk.dev.flushes);
+        let data = if plan.data {
+            // SAFETY: BSP only, interrupts disabled, the one session of
+            // this boot; no other reference to MOUNT exists.
+            let mount = unsafe { &mut *(&raw mut MOUNT) };
+            let data = data_session(&mut disk, mount).map_err(data_error)?;
+            if let Some(error) = disk.error {
+                return Err(error);
+            }
+            Some(data)
+        } else {
+            None
+        };
         Ok(Evidence {
             plan,
             block_bytes,
@@ -407,9 +559,10 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             final_generation: volume.generation(),
             final_files,
             final_bytes,
-            reads: disk.dev.reads,
-            writes: disk.dev.writes,
-            flushes: disk.dev.flushes,
+            reads,
+            writes,
+            flushes,
+            data,
         })
     })();
     let shut_down = controller.shut_down();
@@ -451,5 +604,34 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             e.bytes,
         )),
     }
-    true
+    let Some(d) = e.data else {
+        return true;
+    };
+    let passed = d.writer_busy
+        && d.snapshot_ok
+        && d.unlink_busy
+        && d.exit_closed == 1
+        && d.exit_dropped == 1
+        && d.journal_absent
+        && d.contents_ok;
+    serial::write_fmt(format_args!(
+        "{} boot={} mounted_generation={} generation={} files={} bytes={} writer_busy={} snapshot_ok={} unlink_busy={} exit_closed={} exit_dropped={} journal_absent={} contents_ok={} reads={} writes={} flushes={}\n",
+        if passed { "WOLFOS_VFS_DATA_OK" } else { "WOLFOS_VFS_DATA_FAIL" },
+        e.plan.boot,
+        d.mounted,
+        d.generation,
+        d.files,
+        d.bytes,
+        u8::from(d.writer_busy),
+        u8::from(d.snapshot_ok),
+        u8::from(d.unlink_busy),
+        d.exit_closed,
+        d.exit_dropped,
+        u8::from(d.journal_absent),
+        u8::from(d.contents_ok),
+        d.reads,
+        d.writes,
+        d.flushes,
+    ));
+    passed
 }

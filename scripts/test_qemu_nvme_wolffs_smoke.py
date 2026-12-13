@@ -21,7 +21,9 @@ class PowerCut(Exception):
 class Kernel:
     """The nvme-wolffs-smoke kernel's behaviour, block for block."""
 
-    def __init__(self, disk: bytearray, *, same_slot=False, no_tear_read=False):
+    def __init__(self, disk: bytearray, *, same_slot=False, no_tear_read=False,
+                 keep_journal=False, writer_not_refused=False, stamp=b"WOLF",
+                 extra_commit=False):
         self.disk = disk
         self.reads = self.writes = self.flushes = 0
         self.armed = None
@@ -30,6 +32,10 @@ class Kernel:
         self.torn = None
         self.same_slot = same_slot
         self.no_tear_read = no_tear_read
+        self.keep_journal = keep_journal
+        self.writer_not_refused = writer_not_refused
+        self.stamp = stamp
+        self.extra_commit = extra_commit
         self.lines = []
 
     def rd(self, lba):
@@ -142,15 +148,24 @@ class Kernel:
 
     def change(self, number):
         name, length, seed = v.CHANGES[number - 1]
+        if length is None:
+            return self.remove_file(name)
+        return self.write_file(name, v.pattern(length, seed))
+
+    def remove_file(self, name):
         self.change_writes = 0
         entries = list(self.vol["entries"])
+        index = next(i for i, e in enumerate(entries) if e and e[0] == name)
+        entries[index] = None
+        return self.commit(entries, self.allocate(1))
+
+    def write_file(self, name, data):
+        self.change_writes = 0
+        length = len(data)
+        entries = list(self.vol["entries"])
         index = next((i for i, e in enumerate(entries) if e and e[0] == name), None)
-        if length is None:
-            entries[index] = None
-            return self.commit(entries, self.allocate(1))
         if index is None:
             index = entries.index(None)
-        data = v.pattern(length, seed)
         count = -(-length // BLOCK)
         first = self.allocate(count) if count else 0
         directory = self.allocate(1, (first, count) if count else None)
@@ -161,6 +176,38 @@ class Kernel:
             return "io"
         entries[index] = (name, length, first, count, zlib.crc32(data))
         return self.commit(entries, directory)
+
+    def read_file(self, name):
+        e = next(e for e in self.vol["entries"] if e and e[0] == name)
+        return b"".join(self.rd(b) for b in range(e[2], e[2] + e[3]))[:e[1]]
+
+    def data_session(self, number):
+        """The kernel's /data/ session, in the kernel's order."""
+        r, w, f = self.reads, self.writes, self.flushes
+        self.mount()
+        mounted = self.vol["gen"]
+        snapshot = self.read_file("readme.txt")          # process 1 opens to read
+        copy = self.read_file("readme.txt")              # process 2 opens to write
+        assert self.write_file("readme.txt", copy + v.pattern(200, 9)) is None
+        journal = v.pattern(1000, 10)
+        if self.keep_journal:                            # the exit wrongly stored it
+            assert self.write_file("journal", journal) is None
+        photo = self.read_file("photo.raw")
+        assert self.write_file("photo.raw", self.stamp + photo[4:]) is None
+        if self.extra_commit:
+            assert self.write_file("photo.raw", self.stamp + photo[4:]) is None
+        assert self.remove_file("log") is None
+        readme, photo = self.read_file("readme.txt"), self.read_file("photo.raw")
+        ok = (readme == v.DATA_README and photo == v.DATA_PHOTO
+              and snapshot == v.pattern(300, 6))
+        files = [e for e in self.vol["entries"] if e]
+        busy = int(not self.writer_not_refused)
+        self.lines.append(
+            f"WOLFOS_VFS_DATA_OK boot={number} mounted_generation={mounted} "
+            f"generation={self.vol['gen']} files={len(files)} bytes={sum(e[1] for e in files)} "
+            f"writer_busy={busy} snapshot_ok=1 unlink_busy=1 exit_closed=1 exit_dropped=1 "
+            f"journal_absent={int(not self.keep_journal)} contents_ok={int(ok)} "
+            f"reads={self.reads - r} writes={self.writes - w} flushes={self.flushes - f}")
 
     def check_files(self):
         for e in self.vol["entries"]:
@@ -197,6 +244,10 @@ class Kernel:
         else:
             f, b = self.check_files()
             self.lines.append(f"WOLFOS_WOLFFS_OK boot={number} mounted_generation={mounted} generation={self.vol['gen']} files={f} bytes={b} formatted={formatted} mounted_files={files} mounted_bytes={size}")
+            reads = self.reads
+            if number == v.DATA_BOOT:
+                self.data_session(number)
+            self.lines = [line.replace("{reads}", str(reads)) for line in self.lines]
         return "\n".join(self.lines).replace("{reads}", str(self.reads)) + "\nWOLFOS_BOOT_OK\n"
 
 
@@ -216,7 +267,8 @@ def run_all(**bugs):
 class Validator(unittest.TestCase):
     def test_the_model_kernel_passes_every_boot(self):
         generation, summaries = run_all()
-        self.assertEqual(generation, 8)
+        self.assertEqual(generation, 11)
+        self.assertEqual(summaries[6], "boot 7: /data/ session, generation 8 -> 11, 2 files on disk")
         self.assertEqual(summaries[0], "boot 1: generation 1 -> 3, 2 files on disk")
         self.assertEqual(summaries[3], "boot 4: generation 3 -> 4, 2 files on disk")
         self.assertEqual(summaries[4], "boot 5: generation 4 -> 6, 2 files on disk")
@@ -284,6 +336,72 @@ class Validator(unittest.TestCase):
                     v.check_boot(number, plan, output, generation, before, bytes(after))
                 return
             generation, _ = v.check_boot(number, plan, output, generation, before, bytes(after))
+
+    def data_boot(self, **bugs):
+        """Boots 1-6 with the model, then boot 7's inputs and output."""
+        disk = bytearray(BLOCK * v.BLOCKS)
+        generation = 0
+        for number, plan in enumerate(v.PLANS, start=1):
+            disk[v.VOLUME_BLOCKS * BLOCK:] = v.plan_block(number, *plan)
+            before = bytes(disk)
+            output = Kernel(disk, **(bugs if number == v.DATA_BOOT else {})).boot(number, plan)
+            if number == v.DATA_BOOT:
+                return plan, output, generation, before, bytes(disk)
+            generation, _ = v.check_boot(number, plan, output, generation, before, bytes(disk))
+        raise AssertionError("no data boot")
+
+    def test_the_data_session_counts_and_files(self):
+        self.assertEqual((v.DATA_READS, v.DATA_WRITES, v.DATA_FLUSHES), (16, 12, 6))
+        self.assertEqual(v.DATA_GENERATION, 11)
+        self.assertEqual(sum(map(len, v.DATA_FINAL.values())), 3060)
+        self.assertEqual(v.DATA_README[:300], v.pattern(300, 6))
+        self.assertEqual(v.DATA_PHOTO[4:], v.pattern(2560, 7)[4:])
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(7, 0, 0, "nothing"), 24)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(6, 0, 0, "nothing"), 24)[0], 0)
+
+    def test_a_kept_journal_or_a_second_writer_is_caught(self):
+        for bug in ("keep_journal", "writer_not_refused"):
+            plan, output, generation, before, after = self.data_boot(**{bug: True})
+            with self.subTest(bug), self.assertRaises(v.Corrupt):
+                v.check_boot(v.DATA_BOOT, plan, output, generation, before, after)
+
+    def test_wrong_data_lines_and_disks_are_caught(self):
+        plan, output, generation, before, after = self.data_boot()
+        v.check_boot(v.DATA_BOOT, plan, output, generation, before, after)
+        for old, new in [("snapshot_ok=1", "snapshot_ok=0"), ("unlink_busy=1", "unlink_busy=0"),
+                         ("exit_dropped=1", "exit_dropped=0"), ("contents_ok=1", "contents_ok=0"),
+                         (" reads=16", " reads=17"), ("writes=12", "writes=11"),
+                         ("generation=11", "generation=10"), ("WOLFOS_VFS_DATA_OK", "WOLFOS_VFS_DATA_FAIL"),
+                         ("journal_absent=1", "journal_absent=0"), ("writer_busy=1", "writer_busy=0")]:
+            with self.subTest(old), self.assertRaises(v.Corrupt):
+                v.check_boot(v.DATA_BOOT, plan, output.replace(old, new, 1), generation, before, after)
+        lines = output.splitlines()
+        data = next(l for l in lines if l.startswith("WOLFOS_VFS_DATA_OK"))
+        moved = "\n".join([data] + [l for l in lines if l != data])
+        with self.assertRaisesRegex(v.Corrupt, "before the list"):
+            v.check_boot(v.DATA_BOOT, plan, moved, generation, before, after)
+        with self.assertRaisesRegex(v.Corrupt, "after /data/"):
+            v.check_boot(v.DATA_BOOT, plan, output, generation, before, before)
+        with self.assertRaisesRegex(v.Corrupt, "VFS_DATA_FAIL"):
+            v.check_boot(v.DATA_BOOT, plan, output + "WOLFOS_VFS_DATA_FAIL stage=x\n",
+                         generation, before, after)
+        # A disk that differs only in its files, or only in its generation,
+        # behind lines that claim the right session.
+        for bug in ({"stamp": b"WOLX"}, {"extra_commit": True}):
+            _, _, _, _, wrong = self.data_boot(**bug)
+            with self.subTest(bug), self.assertRaisesRegex(v.Corrupt, "after /data/"):
+                v.check_boot(v.DATA_BOOT, plan, output, generation, before, wrong)
+        # Boot 6 must not run a session.
+        disk = bytearray(BLOCK * v.BLOCKS)
+        generation = 0
+        for number, plan in enumerate(v.PLANS[:6], start=1):
+            disk[v.VOLUME_BLOCKS * BLOCK:] = v.plan_block(number, *plan)
+            before = bytes(disk)
+            output6 = Kernel(disk).boot(number, plan)
+            if number == 6:
+                with self.assertRaisesRegex(v.Corrupt, "did not ask"):
+                    v.check_boot(6, plan, output6 + data + "\n", generation, before, bytes(disk))
+            generation, _ = v.check_boot(number, plan, output6, generation, before, bytes(disk))
 
     def test_the_reader_refuses_bad_volumes(self):
         with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
