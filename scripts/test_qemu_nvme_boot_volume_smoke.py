@@ -1,4 +1,5 @@
 import hashlib
+import io
 import struct
 import unittest
 import zlib
@@ -195,6 +196,13 @@ class EvidenceTests(unittest.TestCase):
         moved = good_output().replace("WOLFOS_BOOT_OK\n", "")
         moved = moved.replace("WOLFOS_RECOVERY_CONSOLE_READY", "WOLFOS_BOOT_OK\nWOLFOS_RECOVERY_CONSOLE_READY")
         self.assertIsNotNone(smoke.check_evidence(moved))
+
+
+    def test_pump_keeps_every_byte_the_serial_stream_yields(self):
+        data = b"WOLFOS_BOOT_START\r\n" + bytes(range(256)) * 40
+        received = bytearray()
+        smoke.pump(io.BytesIO(data), received)
+        self.assertEqual(bytes(received), data)
 
 
 if __name__ == "__main__":

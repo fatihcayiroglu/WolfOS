@@ -330,6 +330,12 @@ def check_evidence(output: str) -> str | None:
     return None
 
 
+def pump(stream, into: bytearray) -> None:
+    """Append everything `stream` yields to `into` until it closes."""
+    for chunk in iter(lambda: stream.read(4096), b""):
+        into.extend(chunk)
+
+
 def run(iso: Path) -> bool:
     with tempfile.TemporaryDirectory(prefix="wolfos-boot-volume-") as tmp:
         disk = Path(tmp) / "boot.img"
@@ -352,10 +358,7 @@ def run(iso: Path) -> bool:
             print("FAIL: qemu-system-x86_64 missing")
             return False
         received = bytearray()
-        reader = threading.Thread(
-            target=lambda: received.extend(iter(lambda: proc.stdout.read(4096), b"")),
-            daemon=True,
-        )
+        reader = threading.Thread(target=pump, args=(proc.stdout, received), daemon=True)
         reader.start()
         deadline = time.monotonic() + 120
         typed = False
