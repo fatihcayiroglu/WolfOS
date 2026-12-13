@@ -19,17 +19,27 @@
 //!   disk with `Remount` until `remount` reads the disk again.
 //!
 //! Paths are `/data/NAME`, with NAME a WolfFS name (1..=32 printable ASCII
-//! bytes, no `/`). No subdirectories, no heap, no unsafe. Not yet routed
-//! through `vfs::Vfs`'s descriptor table, and not in boot.
+//! bytes, no `/`). No subdirectories, no heap, no unsafe. User processes
+//! reach it through `data_file_io.rs`, which routes `/data/` beside
+//! `vfs::Vfs`. Not in boot.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(not(test))]
-use crate::wolffs::{self, Disk, Volume};
+use crate::wolffs::{self, Volume};
 #[cfg(test)]
-use wolffs::{Disk, Volume};
+use wolffs::Volume;
+/// The disk and error types of the WolfFS this mount uses, for callers
+/// such as `data_file_io.rs` that also build without the kernel.
+#[cfg(not(test))]
+pub use crate::wolffs::Disk;
+#[cfg(test)]
+pub use wolffs::Disk;
+pub type FsError = wolffs::Error;
 
 pub const PREFIX: &str = "/data/";
+/// The longest path: the prefix and a WolfFS name.
+pub const PATH_BYTES: usize = PREFIX.len() + wolffs::NAME_BYTES;
 const SCRATCH: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,8 +90,9 @@ struct Open<const CAP: usize> {
     owner: u64,
     writable: bool,
     dirty: bool,
-    name: [u8; wolffs::NAME_BYTES],
-    name_len: usize,
+    /// The whole path, `/data/NAME`.
+    path: [u8; PATH_BYTES],
+    path_len: usize,
     cursor: usize,
     len: usize,
     bytes: [u8; CAP],
@@ -94,15 +105,19 @@ impl<const CAP: usize> Open<CAP> {
         owner: 0,
         writable: false,
         dirty: false,
-        name: [0; wolffs::NAME_BYTES],
-        name_len: 0,
+        path: [0; PATH_BYTES],
+        path_len: 0,
         cursor: 0,
         len: 0,
         bytes: [0; CAP],
     };
 
+    fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.path_len]).unwrap_or("")
+    }
+
     fn name(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("")
+        self.path().get(PREFIX.len()..).unwrap_or("")
     }
 
     fn release(&mut self) {
@@ -241,9 +256,10 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         open.writable = writable;
         // A file created by opening it exists once it is synced.
         open.dirty = entry.is_none();
-        open.name = [0; wolffs::NAME_BYTES];
-        open.name[..name.len()].copy_from_slice(name.as_bytes());
-        open.name_len = name.len();
+        open.path = [0; PATH_BYTES];
+        open.path[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+        open.path[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name.as_bytes());
+        open.path_len = PREFIX.len() + name.len();
         open.cursor = 0;
         open.len = len;
         Ok(Descriptor { slot, generation })
@@ -261,6 +277,13 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
             return Err(DataError::PermissionDenied);
         }
         Ok(token.slot)
+    }
+
+    /// The path a live descriptor of `pid` has open, `/data/NAME`, for a
+    /// policy check on every read.
+    pub fn descriptor_path(&self, pid: u64, token: Descriptor) -> Result<&str, DataError> {
+        let slot = self.check(pid, token)?;
+        Ok(self.open[slot].path())
     }
 
     pub fn size(&self, pid: u64, token: Descriptor) -> Result<usize, DataError> {
@@ -339,8 +362,8 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         }
         let volume = self.volume.as_mut().ok_or(DataError::NotMounted)?;
         let open = &self.open[slot];
-        let name_bytes = open.name;
-        let name = core::str::from_utf8(&name_bytes[..open.name_len]).unwrap_or("");
+        let path_bytes = open.path;
+        let name = core::str::from_utf8(&path_bytes[PREFIX.len()..open.path_len]).unwrap_or("");
         let result = volume.write(dev, &mut self.scratch[..size], name, &open.bytes[..open.len]);
         self.note(result)?;
         self.open[slot].dirty = false;
@@ -392,7 +415,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
     /// Visit each committed file's path and size.
     pub fn each(&self, mut visit: impl FnMut(&str, u64)) -> Result<usize, DataError> {
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
-        let mut path = [0u8; PREFIX.len() + wolffs::NAME_BYTES];
+        let mut path = [0u8; PATH_BYTES];
         path[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
         let mut count = 0;
         for entry in volume.files() {
@@ -410,7 +433,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
 
 #[cfg(test)]
 #[path = "wolffs.rs"]
-mod wolffs;
+pub mod wolffs;
 
 #[cfg(test)]
 mod tests {
@@ -503,6 +526,32 @@ mod tests {
         mount.truncate(pid, fd, 0).unwrap();
         mount.write(pid, fd, bytes).unwrap();
         mount.close(dev, pid, fd).unwrap();
+    }
+
+    #[test]
+    fn descriptor_path_names_the_open_file_to_its_owner_only() {
+        let mut dev = Mem::formatted(512, 40);
+        let mut mount = mounted(&mut dev);
+        let longest = "a".repeat(wolffs::NAME_BYTES);
+        for name in ["x", "notes.txt", longest.as_str()] {
+            let path = format!("/data/{name}");
+            put(&mut mount, &mut dev, 1, &path, name.as_bytes());
+            let fd = mount.open(&mut dev, 2, &path, Mode::Read).unwrap();
+            assert_eq!(mount.descriptor_path(2, fd), Ok(path.as_str()));
+            assert_eq!(mount.descriptor_path(3, fd), Err(DataError::PermissionDenied));
+            assert_eq!(mount.descriptor_path(0, fd), Err(DataError::InvalidPid));
+            let mut out = [0u8; 64];
+            let n = mount.read(2, fd, &mut out).unwrap();
+            assert_eq!(&out[..n], name.as_bytes());
+            mount.close(&mut dev, 2, fd).unwrap();
+            assert_eq!(mount.descriptor_path(2, fd), Err(DataError::StaleDescriptor));
+        }
+        // A writer's later sync stores under the same name it opened.
+        let fd = mount.open(&mut dev, 4, "/data/x", Mode::ReadWrite).unwrap();
+        mount.write(4, fd, b"y").unwrap();
+        assert_eq!(mount.descriptor_path(4, fd), Ok("/data/x"));
+        mount.close(&mut dev, 4, fd).unwrap();
+        assert_eq!(contents(&mut dev, "/data/x").as_deref(), Some(&b"y"[..]));
     }
 
     #[test]
