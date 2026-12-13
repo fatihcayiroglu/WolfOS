@@ -154,6 +154,7 @@ mod framebuffer_text;
 mod framebuffer_console;
 mod shell_command;
 // WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
+mod boot_image_check;
 mod boot_slots;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
