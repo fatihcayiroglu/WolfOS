@@ -165,6 +165,13 @@ const LIVE_ROUNDS_PER_AP: usize = 2;
 /// starts on one AP, and the most epochs allowed before it must settle.
 const BALANCE_WEIGHTS: [usize; QUEUES] = [4, 3, 2, 1];
 const BALANCE_EPOCHS: usize = 8;
+/// Each entry's per-CPU message counts when the balance phase started and
+/// ended. Kept in statics: with `MAX_BOOT_CPUS` = 256 one snapshot is
+/// 8 KiB, and copies of it on the BSP's 64 KiB boot stack overflowed it.
+static BALANCE_START: [[AtomicU64; MAX_BOOT_CPUS]; QUEUES] =
+    [const { [const { AtomicU64::new(0) }; MAX_BOOT_CPUS] }; QUEUES];
+static BALANCE_END: [[AtomicU64; MAX_BOOT_CPUS]; QUEUES] =
+    [const { [const { AtomicU64::new(0) }; MAX_BOOT_CPUS] }; QUEUES];
 
 /// Neither in service nor requested at the calling CPU's own local APIC.
 fn local_vector_idle(vector: u8) -> bool {
@@ -723,11 +730,16 @@ struct Evidence {
     balance: Balance,
 }
 
-/// What the balance phase measured.
+/// What the balance phase measured; per-CPU counts are in
+/// `BALANCE_START` and `BALANCE_END`.
 struct Balance {
-    /// Each entry's messages per CPU during the phase.
-    per_cpu: [[u64; MAX_BOOT_CPUS]; QUEUES],
     moves: usize,
+}
+
+/// Entry `entry`'s messages on `cpu` during the balance phase.
+fn balance_delta(entry: usize, cpu: usize) -> u64 {
+    BALANCE_END[entry][cpu].load(Ordering::Acquire)
+        - BALANCE_START[entry][cpu].load(Ordering::Acquire)
 }
 
 /// What the live migration phase measured.
@@ -955,8 +967,8 @@ fn check_totals(aps: &[Ap], evidence: &Evidence) -> Option<(u64, u64)> {
                 expected[cpu] += count;
             }
         }
-        for (cpu, count) in evidence.balance.per_cpu[entry].iter().enumerate() {
-            expected[cpu] += count;
+        for (cpu, count) in expected.iter_mut().enumerate() {
+            *count += balance_delta(entry, cpu);
         }
         for (cpu, count) in HITS[entry].iter().enumerate() {
             exact &= count.load(Ordering::Acquire) == expected[cpu];
@@ -1280,10 +1292,12 @@ fn live_phase(device: &Device, aps: &[Ap], per_raise: u64) -> Option<Live> {
     Some(Live { moves, per_cpu })
 }
 
-fn snapshot_all() -> [[u64; MAX_BOOT_CPUS]; QUEUES] {
-    core::array::from_fn(|entry| {
-        core::array::from_fn(|cpu| HITS[entry][cpu].load(Ordering::Acquire))
-    })
+fn snapshot_all(into: &[[AtomicU64; MAX_BOOT_CPUS]; QUEUES]) {
+    for (entry, row) in into.iter().enumerate() {
+        for (cpu, slot) in row.iter().enumerate() {
+            slot.store(HITS[entry][cpu].load(Ordering::Acquire), Ordering::Release);
+        }
+    }
 }
 
 /// Leave the balance phase: every entry masked and unrouted.
@@ -1317,7 +1331,7 @@ fn balance_fail(
 fn balance_phase(device: &Device, aps: &[Ap]) -> Option<Balance> {
     let ap_count = aps.len();
     let mut positions = [0usize; QUEUES];
-    let start = snapshot_all();
+    snapshot_all(&BALANCE_START);
     let stray_before = LIVE_STRAY.load(Ordering::Acquire);
     for entry in 0..QUEUES {
         if !device.aim(entry, aps[0].apic) {
@@ -1390,10 +1404,7 @@ fn balance_phase(device: &Device, aps: &[Ap]) -> Option<Balance> {
     let remasked = end_balance(device, aps, &positions);
     let baseline = all_hits();
     let quiet = pit::wait_periods(SETTLE_PERIODS) && all_hits() == baseline && remasked;
-    let end = snapshot_all();
-    let per_cpu: [[u64; MAX_BOOT_CPUS]; QUEUES] = core::array::from_fn(|entry| {
-        core::array::from_fn(|cpu| end[entry][cpu] - start[entry][cpu])
-    });
+    snapshot_all(&BALANCE_END);
     let stray = LIVE_STRAY.load(Ordering::Acquire) - stray_before;
     if !quiet || stray != 0 || moves == 0 || last_peak >= first_peak {
         serial::write_fmt(format_args!(
@@ -1410,5 +1421,5 @@ fn balance_phase(device: &Device, aps: &[Ap]) -> Option<Balance> {
         "WOLFOS_MSIX_BALANCE_OK epochs={} moves={} first_peak={} last_peak={} stray=0 after_mask=0\n",
         epochs, moves, first_peak, last_peak,
     ));
-    Some(Balance { per_cpu, moves })
+    Some(Balance { moves })
 }
