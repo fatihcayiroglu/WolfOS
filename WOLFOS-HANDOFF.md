@@ -141,6 +141,16 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   security re-reviews on the sealing diff: no Critical/High (one HIGH
   claim on `from_validated_runtime` triaged as not a bypass —
   `AuthorizationEvidence` fields are private with no constructor).
+  Follow-up (2026-12-13, stacked on #394): exact-encoding audit
+  readbacks in `iommu_backend` — `contains_second_level` (VT-d
+  context), `contains_translation` (AMD-Vi DTE, promoted from
+  cfg(test) with alignment/domain guards after a host test caught
+  unaligned-root aliasing through the DTE_VALID bit),
+  `contains_mapping` (both DMA table formats) — wired into both
+  QEMU IOMMU smokes before hardware use. Host: 94/94 driver-security
+  bin tests; both smoke feature builds check clean; live QEMU
+  evidence pending slice-PR CI. Still deferred: OS unit/int-remap
+  enablement readbacks, group isolation audit, in-subtree validator.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

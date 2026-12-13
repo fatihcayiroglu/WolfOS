@@ -326,6 +326,12 @@ fn verify_mapping_revocation(
         )?;
         complete_test_invalidation(&mut domain, publish, || {
             tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+            // Audit readback before translation is enabled: the walk
+            // must end at exactly the leaf map_page just wrote.
+            if !tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)
+            {
+                return Err(SetupError::Register(IommuError::CorruptTable));
+            }
             window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
             wait_register32(
                 window,
@@ -737,6 +743,11 @@ fn program_root_and_invalidate(
             VtdRootTable::new(root_page, root.physical, device.segment, width)?;
         root_table.install_context_table(device.bus, &context_table)?;
         if !root_table.contains_context_table(device.bus, context.physical) {
+            return Err(SetupError::Register(IommuError::CorruptTable));
+        }
+        // Audit readback: the installed context entry must exactly
+        // match the second-level encoding for this device/domain.
+        if !context_table.contains_second_level(device, TEST_DOMAIN, tables.root_address()) {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
         drop(root_table);

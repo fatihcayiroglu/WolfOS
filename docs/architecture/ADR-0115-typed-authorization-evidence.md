@@ -96,6 +96,15 @@ production yet, so DMA stays denied and nothing binds.
 - Production proof-bundle producers (table validation, unit/interrupt
   remapping enablement, isolation-group proof from ACPI scopes plus
   hardware reads, domain attach, mapping validation) per backend.
+  Status 2026-12-13: exact-encoding audit readbacks exist in
+  `iommu_backend` (`VtdContextTable::contains_second_level`,
+  `AmdViDeviceTable::contains_translation`,
+  `DmaPageTables::contains_mapping`, host-tested including tamper
+  refusal) and are wired into both QEMU smokes before hardware use,
+  so table/mapping programming is verified by readback, not assumed.
+  Still deferred: OS unit/interrupt-remapping enablement readbacks,
+  isolation-group audit, and the in-subtree validator that converts
+  audits into gate tokens. No production caller exists; DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.
 - Producer-discipline limits (independent review): `DiscoveredDevice::new`

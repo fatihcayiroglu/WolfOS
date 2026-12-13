@@ -442,6 +442,13 @@ fn prove_dma_revocation(
     .and_then(|mut tables| {
         tables.map_page(device, REVOKED_IOVA, target_phys, read_write)?;
         tables.map_page(device, OBSERVER_IOVA, target_phys, read_write)?;
+        // Audit readbacks: both walks must end at exactly the leaves
+        // map_page just wrote.
+        if !tables.contains_mapping(device, REVOKED_IOVA, target_phys, read_write)
+            || !tables.contains_mapping(device, OBSERVER_IOVA, target_phys, read_write)
+        {
+            return Err(IommuError::CorruptTable);
+        }
         Ok(tables)
     }) {
         Ok(tables) => tables,
@@ -458,6 +465,12 @@ fn prove_dma_revocation(
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL dte_prepare={error:?}\n"
         ));
+        return false;
+    }
+    // Audit readback: the installed DTE must exactly match the
+    // encoding for this device, domain, root and permissions.
+    if !device_table.contains_translation(device, DOMAIN_ID, tables.root_address(), read_write) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL dte_prepare=CorruptTable");
         return false;
     }
 

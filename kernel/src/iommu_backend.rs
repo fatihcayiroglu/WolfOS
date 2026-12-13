@@ -761,14 +761,34 @@ impl<'a> AmdViDeviceTable<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn contains_translation(
+    /// Audit readback: the device-table entry for `device` exactly
+    /// matches the encoding `install_translation` would have written
+    /// for this domain, root and permissions. The installer's
+    /// preconditions are mirrored first — canonical device, segment
+    /// match, non-zero domain, non-empty permissions, aligned root —
+    /// so an out-of-range identity cannot alias another device's
+    /// slot through the packed index arithmetic. Any field drift —
+    /// address, flags, domain or reserved words — refuses.
+    pub fn contains_translation(
         &self,
         device: PciFunction,
         domain_id: u16,
         root_address: u64,
         permissions: DmaPermissions,
     ) -> bool {
+        // Mirror install_translation's preconditions: an unaligned
+        // root must not alias the installed entry through the flag
+        // bits OR-ed into the expected word, and an invalid or
+        // wrong-segment device must not alias another slot through
+        // the packed device-id arithmetic.
+        if domain_id == 0
+            || device.validate().is_err()
+            || device.segment != self.segment
+            || (!permissions.device_read && !permissions.device_write)
+            || validate_table_page(root_address, self.physical_width).is_err()
+        {
+            return false;
+        }
         let device_id = (usize::from(device.bus) << 8)
             | (usize::from(device.device) << 3)
             | usize::from(device.function);
@@ -1256,6 +1276,35 @@ impl<'a> VtdContextTable<'a> {
         self.page.entries[slot] |= ENTRY_PRESENT;
         Ok(())
     }
+
+    /// Audit readback: the context entry for `device` exactly matches
+    /// the encoding `install_second_level` would have written for
+    /// this domain and second-level root. Any field drift — address,
+    /// DID, AW, TT or present bit — refuses.
+    ///
+    /// Precondition: a context table is one bus's page and this audit
+    /// is bus-agnostic (mirroring the installer); it proves an entry
+    /// for dev/fn within this page only. Callers claiming evidence
+    /// for a specific device must pair it with the root→context
+    /// binding (`VtdRootTable::contains_context_table`) for that
+    /// device's bus, as the VT-d smoke does.
+    pub fn contains_second_level(
+        &self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+    ) -> bool {
+        if device.validate().is_err()
+            || device.segment != self.segment
+            || domain_id == 0
+            || validate_table_page(root_address, self.physical_width).is_err()
+        {
+            return false;
+        }
+        let slot = (usize::from(device.device) * 8 + usize::from(device.function)) * 2;
+        self.page.entries[slot] == (root_address & ADDRESS_MASK) | ENTRY_PRESENT
+            && self.page.entries[slot + 1] == 2 | (u64::from(domain_id) << 8)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1528,6 +1577,31 @@ impl<'a> DmaPageTables<'a> {
         *leaf = 0;
         fence(Ordering::Release);
         Ok(())
+    }
+
+    /// Audit readback: the complete walk for `iova` ends at exactly
+    /// the leaf `map_page` would have written for this physical page
+    /// and permissions. A missing path, corrupt directory entry, or
+    /// differing leaf refuses.
+    pub fn contains_mapping(
+        &self,
+        device: PciFunction,
+        iova: u64,
+        physical: u64,
+        permissions: DmaPermissions,
+    ) -> bool {
+        let Ok(expected) = self.leaf_value(device, iova, physical, permissions) else {
+            return false;
+        };
+        let indices = Self::indices(iova);
+        let mut table = 0;
+        for (depth, index) in indices[..3].iter().enumerate() {
+            match self.next_table(self.pages[table].entries[*index], depth) {
+                Ok(Some(next)) => table = next,
+                _ => return false,
+            }
+        }
+        self.pages[table].entries[indices[3]] == expected
     }
 
     #[cfg(test)]
@@ -1939,6 +2013,58 @@ mod tests {
         assert_eq!(table.pages[0].entries[entry + 1], 17);
         assert_eq!(table.pages[0].entries[entry + 2], 0);
         assert_eq!(table.pages[0].entries[entry + 3], 0);
+        // Audit readback refuses any field drift, including reserved
+        // words and a permission bit the install never granted.
+        table.pages[0].entries[entry + 2] = 1;
+        assert!(!table.contains_translation(amd_device, 17, 0x30_000, permissions));
+        table.pages[0].entries[entry + 2] = 0;
+        table.pages[0].entries[entry] ^= AMDVI_DTE_WRITE;
+        assert!(!table.contains_translation(amd_device, 17, 0x30_000, permissions));
+        table.pages[0].entries[entry] ^= AMDVI_DTE_WRITE;
+        assert!(table.contains_translation(amd_device, 17, 0x30_000, permissions));
+        assert!(!table.contains_translation(amd_device, 18, 0x30_000, permissions));
+        assert!(!table.contains_translation(amd_device, 17, 0x30_001, permissions));
+        // Installer preconditions are mirrored: a wrong-segment or
+        // non-canonical device must not alias this device's slot
+        // (dev2/fn9 packs to the same id as dev3/fn1), and a
+        // permissionless query never audits true.
+        assert!(!table.contains_translation(
+            PciFunction {
+                segment: 3,
+                ..amd_device
+            },
+            17,
+            0x30_000,
+            permissions,
+        ));
+        assert!(!table.contains_translation(
+            PciFunction {
+                device: 2,
+                function: 9,
+                ..amd_device
+            },
+            17,
+            0x30_000,
+            permissions,
+        ));
+        assert!(!table.contains_translation(
+            PciFunction {
+                device: 32,
+                ..amd_device
+            },
+            17,
+            0x30_000,
+            permissions,
+        ));
+        let no_permissions = DmaPermissions {
+            device_read: false,
+            device_write: false,
+        };
+        assert!(!table.contains_translation(amd_device, 17, 0x30_000, no_permissions));
+        table.pages[0].entries[entry] &= !AMDVI_DTE_READ;
+        assert!(!table.contains_translation(amd_device, 17, 0x30_000, no_permissions));
+        table.pages[0].entries[entry] |= AMDVI_DTE_READ;
+        assert!(table.contains_translation(amd_device, 17, 0x30_000, permissions));
         assert_eq!(
             table.install_translation(amd_device, 17, 0x30_000, permissions),
             Err(IommuError::EntryAlreadyPresent),
@@ -2229,6 +2355,115 @@ mod tests {
             ),
             Err(IommuError::DeviceMismatch),
         );
+    }
+
+    #[test]
+    fn context_audit_matches_installed_encoding_and_rejects_tampering() {
+        let mut context_storage = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_storage, 0x2000, 2, 48).unwrap();
+        // Nothing installed yet: every audit refuses.
+        assert!(!context.contains_second_level(DEVICE, 7, 0x3000));
+        context.install_second_level(DEVICE, 7, 0x3000).unwrap();
+        assert!(context.contains_second_level(DEVICE, 7, 0x3000));
+        // Wrong domain, root, device or an unaligned root all refuse;
+        // an unaligned root must not alias the installed page address.
+        assert!(!context.contains_second_level(DEVICE, 8, 0x3000));
+        assert!(!context.contains_second_level(DEVICE, 0, 0x3000));
+        assert!(!context.contains_second_level(DEVICE, 7, 0x4000));
+        assert!(!context.contains_second_level(DEVICE, 7, 0x3001));
+        assert!(!context.contains_second_level(
+            PciFunction {
+                function: 2,
+                ..DEVICE
+            },
+            7,
+            0x3000,
+        ));
+        assert!(!context.contains_second_level(
+            PciFunction {
+                segment: 3,
+                ..DEVICE
+            },
+            7,
+            0x3000,
+        ));
+        // Any encoded-field drift refuses: DID, AW, or the address.
+        let slot = (usize::from(DEVICE.device) * 8 + usize::from(DEVICE.function)) * 2;
+        context.page.entries[slot + 1] ^= 1 << 8;
+        assert!(!context.contains_second_level(DEVICE, 7, 0x3000));
+        context.page.entries[slot + 1] ^= 1 << 8;
+        context.page.entries[slot + 1] ^= 1;
+        assert!(!context.contains_second_level(DEVICE, 7, 0x3000));
+        context.page.entries[slot + 1] ^= 1;
+        assert!(context.contains_second_level(DEVICE, 7, 0x3000));
+        context.page.entries[slot] = 0x3000;
+        assert!(!context.contains_second_level(DEVICE, 7, 0x3000));
+    }
+
+    #[test]
+    fn mapping_audit_matches_map_page_and_rejects_tampering() {
+        let read_write = DmaPermissions {
+            device_read: true,
+            device_write: true,
+        };
+        let read_only = DmaPermissions {
+            device_read: true,
+            device_write: false,
+        };
+
+        // VT-d second-level format.
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only));
+        tables
+            .map_page(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only)
+            .unwrap();
+        assert!(tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only));
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_write));
+        // Unaligned queries cannot alias the installed leaf through
+        // flag bits, and a flipped directory entry refuses the walk.
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_001, 0x8_7654_000, read_only));
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_001, read_only));
+        tables.pages[0].entries[0] ^= 1;
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only));
+        tables.pages[0].entries[0] ^= 1;
+        assert!(tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only));
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x9_0000_000, read_only));
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2346_000, 0x8_7654_000, read_only));
+        assert!(!tables.contains_mapping(
+            PciFunction {
+                function: 2,
+                ..DEVICE
+            },
+            0x1_2345_000,
+            0x8_7654_000,
+            read_only,
+        ));
+        tables
+            .unmap_page(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only)
+            .unwrap();
+        assert!(!tables.contains_mapping(DEVICE, 0x1_2345_000, 0x8_7654_000, read_only));
+
+        // AMD-Vi mode-4 format.
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4,
+            DEVICE,
+            &mut frames,
+            &physical,
+            48,
+        )
+        .unwrap();
+        let iova = 0x80_4020_3000;
+        tables
+            .map_page(DEVICE, iova, 0x8765_4000, read_write)
+            .unwrap();
+        assert!(tables.contains_mapping(DEVICE, iova, 0x8765_4000, read_write));
+        assert!(!tables.contains_mapping(DEVICE, iova, 0x8765_4000, read_only));
+        assert!(!tables.contains_mapping(DEVICE, iova, 0x8765_5000, read_write));
     }
 
     #[test]
