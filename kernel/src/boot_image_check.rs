@@ -230,8 +230,13 @@ impl<'a> SignatureCheck<'a> {
         }
     }
 
-    #[cfg(test)]
-    fn with_keys(keys: &'a [ImageKey], a: Option<SlotEvidence>, b: Option<SlotEvidence>) -> Self {
+    /// A check against an explicit key list. Boot code passes
+    /// `TRUSTED_IMAGE_KEYS`; host tests pass fixed-seed test keys.
+    pub(crate) fn with_keys(
+        keys: &'a [ImageKey],
+        a: Option<SlotEvidence>,
+        b: Option<SlotEvidence>,
+    ) -> Self {
         Self {
             keys,
             slots: [a, b],

@@ -17,6 +17,10 @@ path = "kernel/src/driver_security.rs"
 name = "boot-image-check-tests"
 path = "kernel/src/boot_image_check.rs"
 
+[[bin]]
+name = "boot-volume-tests"
+path = "kernel/src/boot_volume.rs"
+
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"

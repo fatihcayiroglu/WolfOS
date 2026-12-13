@@ -156,6 +156,7 @@ mod shell_command;
 // WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
 mod boot_image_check;
 mod boot_slots;
+mod boot_volume;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
