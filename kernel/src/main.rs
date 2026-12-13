@@ -187,7 +187,9 @@ mod serial;
 mod framebuffer_text;
 mod framebuffer_console;
 mod shell_command;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke"))]
+// The live desktop flavor uses only the IRQ path's checked byte read.
+#[cfg_attr(not(feature = "ps2-graphics-demo"), allow(dead_code, unused_imports))]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_graphics_demo;
@@ -195,9 +197,9 @@ mod ps2_graphics_demo;
 mod graphical_diagnostics;
 #[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod graphical_line_editor;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_scancode_queue;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_irq;
 #[cfg(feature = "serial-shell")]
 mod serial_shell;
@@ -416,6 +418,21 @@ mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
 mod display_mode_policy;
+// WolfTerminal core; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal;
+#[allow(dead_code)]
+mod terminal_render;
+// Keyboard encoding for the terminal: key presses to the bytes a program
+// reads. Host-tested; used once the terminal has a live keyboard.
+#[allow(dead_code)]
+mod terminal_keys;
+#[cfg(feature = "qemu-stdvga-terminal-smoke")]
+mod terminal_smoke;
+#[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+mod desktop_terminal_smoke;
+#[cfg(feature = "ps2-desktop-terminal-smoke")]
+mod desktop_terminal_live;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -496,6 +513,27 @@ mod qemu_vbe_mode_rollback_contract;
 #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 mod qemu_vbe_mode_rollback_smoke;
 mod gpu_sw_queue_contract;
+// WolfGFX software reference rasterizer; host-tested, no caller yet.
+mod gfx_raster;
+#[cfg(feature = "qemu-stdvga-raster-smoke")]
+mod gfx_raster_smoke;
+// WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
+mod compositor;
+// WolfDesktop input routing over the compositor; host-tested, no caller yet.
+#[allow(dead_code)]
+mod desktop_input;
+// Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
+#[allow(dead_code)]
+mod hid_keymap;
+// PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
+// layouts as USB; host-tested, no caller yet.
+#[allow(dead_code)]
+mod ps2_set1_hid;
+// WolfTerminal as an editable desktop window; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal_window;
+#[cfg(feature = "qemu-stdvga-compositor-smoke")]
+mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
@@ -1254,6 +1292,31 @@ pub extern "C" fn kmain() -> ! {
             serial::write_line("WOLFOS_GPU_SW_QUEUE_TEST_FAILED");
             halt_forever();
         }
+        #[cfg(feature = "qemu-stdvga-raster-smoke")]
+        if !gfx_raster_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_GFX_RASTER_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-compositor-smoke")]
+        if !compositor_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_COMPOSITOR_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-terminal-smoke")]
+        if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+        if !desktop_terminal_smoke::prove(
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.address().cast::<u8>(),
+        ) {
+            serial::write_line("WOLFOS_DESKTOP_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
     }
     for y in 0..height {
         for x in 0..width {
@@ -1555,6 +1618,16 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_PS2_IOAPIC_TEST_FAILED stage=install");
         halt_forever();
     }
+    // QEMU-only: the desktop terminal typed on the emulated PS/2 keyboard.
+    #[cfg(feature = "ps2-desktop-terminal-smoke")]
+    desktop_terminal_live::run(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    );
+
     #[cfg(feature = "ps2-graphics-demo")]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 

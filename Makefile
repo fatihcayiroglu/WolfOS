@@ -75,8 +75,18 @@ else ifeq ($(FLAVOR),qemu-stdvga-mode-rollback)
 FEATURES := --features qemu-stdvga-mode-rollback-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-software-queue)
 FEATURES := --features qemu-stdvga-software-queue-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-raster)
+FEATURES := --features qemu-stdvga-raster-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-compositor)
+FEATURES := --features qemu-stdvga-compositor-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-terminal)
+FEATURES := --features qemu-stdvga-terminal-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-desktop-terminal)
+FEATURES := --features qemu-stdvga-desktop-terminal-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
+else ifeq ($(FLAVOR),ps2-desktop-terminal)
+FEATURES := --features ps2-desktop-terminal-smoke
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
@@ -320,6 +330,11 @@ ps2-graphics-info-smoke:
 ps2-graphics-edit-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-edit
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-edit.iso --edit-mode
+
+.PHONY: ps2-desktop-terminal-smoke
+ps2-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
 
 .PHONY: ps2-graphics-irq-smoke
 ps2-graphics-irq-smoke:
@@ -607,6 +622,26 @@ qemu-stdvga-mode-rollback-smoke:
 qemu-stdvga-software-queue-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-software-queue
 	python3 scripts/qemu_gpu_sw_queue_smoke.py $(OUT)/wolfos-qemu-stdvga-software-queue.iso
+
+.PHONY: qemu-stdvga-raster-smoke
+qemu-stdvga-raster-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-raster
+	python3 scripts/qemu_gfx_raster_smoke.py $(OUT)/wolfos-qemu-stdvga-raster.iso
+
+.PHONY: qemu-stdvga-compositor-smoke
+qemu-stdvga-compositor-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-compositor
+	python3 scripts/qemu_compositor_smoke.py $(OUT)/wolfos-qemu-stdvga-compositor.iso
+
+.PHONY: qemu-stdvga-terminal-smoke
+qemu-stdvga-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
+	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
+
+.PHONY: qemu-stdvga-desktop-terminal-smoke
+qemu-stdvga-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
 
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
@@ -992,8 +1027,28 @@ test:
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
+	rustc --edition=2024 --test kernel/src/terminal.rs -o $(OUT)/terminal_tests
+	$(OUT)/terminal_tests
+	rustc --edition=2024 --test kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
+	$(OUT)/terminal_render_tests --skip terminal::
+	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
+	$(OUT)/terminal_keys_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
 	$(OUT)/gpu_sw_queue_contract_tests
+	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
+	$(OUT)/gfx_raster_tests
+	rustc --edition=2024 --test kernel/src/compositor.rs -o $(OUT)/compositor_tests
+	$(OUT)/compositor_tests --skip gfx_raster::
+	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
+	$(OUT)/desktop_input_tests --skip compositor::
+	rustc --edition=2024 --test kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
+	$(OUT)/hid_keymap_tests --skip terminal_keys::
+	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
+	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
+	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
+	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
+	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
+	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window::
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
@@ -1026,6 +1081,11 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_full_state_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_mode_rollback_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gpu_sw_queue_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gfx_raster_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v
