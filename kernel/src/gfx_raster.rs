@@ -175,6 +175,8 @@ pub enum Error {
     InvalidTexture,
     /// Fewer texture coordinates than vertices, or one out of range.
     UvRange,
+    /// Fewer perspective weights than vertices, or a zero one.
+    WRange,
 }
 
 /// Pixels whose centre a draw covered, and pixels it wrote.
@@ -425,6 +427,62 @@ pub fn draw_textured(
                 sum.div_euclid(area as i128) as i64
             };
             modulate(texture.sample(lerp(at(0)), lerp(at(1))), fragment.color)
+        },
+    )
+}
+
+/// `draw_textured` with perspective-correct texture coordinates. `w[i]` is
+/// vertex `i`'s clip-space w (its distance from the eye along the view
+/// direction), in any unit common to the mesh, from 1 to 65535; only the
+/// ratios matter.
+///
+/// A coordinate is interpolated as `sum(b_i * t_i / w_i) / sum(b_i / w_i)`
+/// with the exact barycentric weights `b_i`. Both sums are multiplied by
+/// `w_0 * w_1 * w_2`, so the whole computation stays in integers (i128)
+/// and the floor of the exact rational is taken: no floating point, the
+/// same texel on every CPU. With equal `w` it is exactly `draw_textured`.
+/// The texel is multiplied by the vertex colour as there; colour and
+/// depth stay screen-space linear, as in `draw`.
+pub fn draw_textured_perspective(
+    surface: &mut Surface<'_>,
+    state: &State,
+    vertices: &[Vertex],
+    uv: &[[i32; 2]],
+    w: &[u16],
+    texture: &Texture<'_>,
+    triangles: &[[u16; 3]],
+) -> Result<Stats, Error> {
+    if !texture.valid() {
+        return Err(Error::InvalidTexture);
+    }
+    let in_uv = |c: &[i32; 2]| c.iter().all(|t| (-MAX_UV..=MAX_UV).contains(t));
+    if uv.len() < vertices.len() || !uv[..vertices.len()].iter().all(in_uv) {
+        return Err(Error::UvRange);
+    }
+    if w.len() < vertices.len() || w[..vertices.len()].contains(&0) {
+        return Err(Error::WRange);
+    }
+    raster(
+        surface,
+        state,
+        vertices,
+        triangles,
+        |corners, fragment, weights, _| {
+            let ws = corners.map(|i| i128::from(w[i as usize]));
+            // b_i / w_i, scaled by w_0 * w_1 * w_2: b_i times the other two.
+            let scaled = [
+                weights[0] as i128 * ws[1] * ws[2],
+                weights[1] as i128 * ws[0] * ws[2],
+                weights[2] as i128 * ws[0] * ws[1],
+            ];
+            let denominator: i128 = scaled.iter().sum();
+            let at = |k: usize| {
+                let numerator: i128 = (0..3)
+                    .map(|i| scaled[i] * uv[corners[i] as usize][k] as i128)
+                    .sum();
+                numerator.div_euclid(denominator) as i64
+            };
+            modulate(texture.sample(at(0), at(1)), fragment.color)
         },
     )
 }
@@ -1500,4 +1558,245 @@ mod tests {
             }
         }
     }
+
+    /// A 256x256 texture whose texel holds its own coordinates, so a drawn
+    /// pixel shows which texel was sampled: green = row, blue = column.
+    fn coordinate_texels() -> Vec<u32> {
+        (0..256u32 * 256).map(|i| 0xff00_0000 | ((i / 256) << 8) | (i % 256)).collect()
+    }
+
+    /// Draw with `draw_textured_perspective` when `w` is given, else with
+    /// `draw_textured`, on a `width` x `height` surface cleared to 0.
+    fn draw_uv(
+        width: u32,
+        height: u32,
+        vertices: &[Vertex],
+        uv: &[[i32; 2]],
+        w: Option<&[u16]>,
+        triangles: &[[u16; 3]],
+    ) -> (Vec<u32>, Stats) {
+        let texels = coordinate_texels();
+        let texture = Texture {
+            width: 256,
+            height: 256,
+            texels: &texels,
+            wrap: Wrap::Repeat,
+        };
+        let mut color = vec![0u32; (width * height) as usize];
+        let mut surface = Surface {
+            width,
+            height,
+            pitch: width,
+            color: &mut color,
+            depth: None,
+        };
+        let st = State {
+            scissor: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            ..state(DepthTest::Off)
+        };
+        let stats = match w {
+            Some(w) => draw_textured_perspective(
+                &mut surface, &st, vertices, uv, w, &texture, triangles,
+            ),
+            None => draw_textured(&mut surface, &st, vertices, uv, &texture, triangles),
+        }
+        .unwrap();
+        (color, stats)
+    }
+
+    #[test]
+    fn equal_w_draws_exactly_what_the_affine_path_draws() {
+        let mut rng = Rng(0x5eed_9e75);
+        for round in 0..400 {
+            let corner = |rng: &mut Rng| Vertex {
+                x: rng.range(-8 * 16, 40 * 16),
+                y: rng.range(-8 * 16, 32 * 16),
+                z: 0,
+                color: if round % 2 == 0 { !0 } else { rng.next() as u32 },
+            };
+            let vertices = [corner(&mut rng), corner(&mut rng), corner(&mut rng)];
+            let uv = [0; 3].map(|_| [rng.range(-MAX_UV, MAX_UV), rng.range(-MAX_UV, MAX_UV)]);
+            let k = rng.range(1, 65535) as u16;
+            let affine = draw_uv(W, H, &vertices, &uv, None, &[[0, 1, 2]]);
+            let perspective = draw_uv(W, H, &vertices, &uv, Some(&[k; 3]), &[[0, 1, 2]]);
+            assert_eq!(affine, perspective, "round {round}, w {k}");
+        }
+    }
+
+    #[test]
+    fn perspective_coordinates_match_a_floating_point_reference() {
+        let mut rng = Rng(0x0dd_ba11);
+        let (mut checked, mut near_edge) = (0u64, 0u64);
+        for _ in 0..300 {
+            let corner = |rng: &mut Rng| Vertex {
+                x: rng.range(-4 * 16, 36 * 16),
+                y: rng.range(-4 * 16, 28 * 16),
+                z: 0,
+                color: !0,
+            };
+            let vertices = [corner(&mut rng), corner(&mut rng), corner(&mut rng)];
+            let uv = [0; 3].map(|_| [rng.range(0, 255 << UV_BITS), rng.range(0, 255 << UV_BITS)]);
+            let w = [0; 3].map(|_| rng.range(1, 65535) as u16);
+            let (color, _) = draw_uv(W, H, &vertices, &uv, Some(&w), &[[0, 1, 2]]);
+            let (affine, _) = draw_uv(W, H, &vertices, &uv, None, &[[0, 1, 2]]);
+            let p = vertices.map(|v| (v.x as f64 / 16.0, v.y as f64 / 16.0));
+            let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[1].1 - p[0].1) * (p[2].0 - p[0].0);
+            for y in 0..H {
+                for x in 0..W {
+                    let at = (y * W + x) as usize;
+                    // Same coverage as the affine path.
+                    assert_eq!(color[at] == 0, affine[at] == 0);
+                    if color[at] == 0 {
+                        continue;
+                    }
+                    let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+                    let b = |i: usize, j: usize| {
+                        ((p[j].0 - p[i].0) * (cy - p[i].1) - (p[j].1 - p[i].1) * (cx - p[i].0)) / area
+                    };
+                    let bary = [b(1, 2), b(2, 0), b(0, 1)];
+                    let q: [f64; 3] = core::array::from_fn(|i| bary[i] / w[i] as f64);
+                    let qs: f64 = q.iter().sum();
+                    for (k, shift) in [(0usize, 0u32), (1, 8)] {
+                        let t: f64 = (0..3).map(|i| q[i] * uv[i][k] as f64).sum::<f64>() / qs / 256.0;
+                        let got = (color[at] >> shift) & 0xff;
+                        let frac = t - t.floor();
+                        if frac < 1e-6 || frac > 1.0 - 1e-6 {
+                            near_edge += 1;
+                            assert!(got == (t.floor() as i64 & 255) as u32 || got == ((t.round() as i64 - 1) & 255) as u32 || got == (t.round() as i64 & 255) as u32);
+                        } else {
+                            assert_eq!(got, (t.floor() as i64 & 255) as u32, "{x},{y} k{k} t={t}");
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 20_000, "{checked}");
+        assert!(near_edge * 100 < checked, "{near_edge} of {checked}");
+    }
+
+    /// A floor seen from a level eye: f = 64 px, eye 4 units up, centre
+    /// column 64. The floor rectangle X in [-2, 2], Z in [2, 8] projects
+    /// to whole pixels: near edge at y = 128, far edge at y = 32. On every
+    /// screen row the floor has one depth, so v (along Z) is constant.
+    fn floor_quad() -> ([Vertex; 4], [[i32; 2]; 4], [u16; 4]) {
+        let v = |x, y| Vertex::at(x, y, 0, !0);
+        let vertices = [v(0, 128), v(128, 128), v(80, 32), v(48, 32)];
+        // u = 16 (X + 2) texels, v = 16 (Z - 2) texels.
+        let t = |u: i32, v: i32| [u << UV_BITS, v << UV_BITS];
+        let uv = [t(0, 0), t(64, 0), t(64, 96), t(0, 96)];
+        (vertices, uv, [2, 2, 8, 8])
+    }
+
+    #[test]
+    fn a_receding_floor_keeps_each_row_on_its_true_texel_row() {
+        let (vertices, uv, w) = floor_quad();
+        let mesh = [[0, 1, 2], [0, 2, 3]];
+        let (color, stats) = draw_uv(160, 140, &vertices, &uv, Some(&w), &mesh);
+        let (affine, _) = draw_uv(160, 140, &vertices, &uv, None, &mesh);
+        assert!(stats.written > 5000);
+        let mut affine_rows_wrong = 0;
+        for y in 32..128u32 {
+            let row: Vec<u32> = (0..160)
+                .map(|x| color[(y * 160 + x) as usize])
+                .filter(|&c| c != 0)
+                .collect();
+            assert!(!row.is_empty(), "row {y}");
+            // True depth at the pixel centre: Z = 256 / (y + 1/2) = 512 / (2y + 1), so the
+            // texel row is floor(16 (Z - 2)) = floor((8192 - 32 (2y + 1)) / (2y + 1)).
+            let d = 2 * y as i64 + 1;
+            let want = (8192 - 32 * d).div_euclid(d) as u32;
+            assert!(row.iter().all(|c| (c >> 8) & 0xff == want), "row {y}");
+            // Along the row, u follows the true X: floor(16 (X + 2)) with
+            // X = (x + 1/2 - 64) Z / 64.
+            for x in 0..160u32 {
+                let c = color[(y * 160 + x) as usize];
+                if c != 0 {
+                    let num = 16 * (2 * x as i64 + 1 - 128) * 256 + 32 * 64 * d;
+                    let u = num.div_euclid(64 * d) as u32;
+                    assert_eq!(c & 0xff, u, "{x},{y}");
+                }
+            }
+            let wrong = (0..160)
+                .map(|x| (y * 160 + x) as usize)
+                .any(|at| affine[at] != color[at]);
+            affine_rows_wrong += usize::from(wrong);
+        }
+        // The affine path puts most rows on the wrong texels: v is linear in
+        // y instead of following 1 / Z, and u bends across the diagonal.
+        assert!(affine_rows_wrong > 80, "{affine_rows_wrong}");
+    }
+
+    #[test]
+    fn zero_or_missing_w_writes_nothing() {
+        let texels = coordinate_texels();
+        let texture = Texture {
+            width: 256,
+            height: 256,
+            texels: &texels,
+            wrap: Wrap::Repeat,
+        };
+        let vertices = [
+            Vertex::at(0, 0, 0, !0),
+            Vertex::at(8, 0, 0, !0),
+            Vertex::at(0, 8, 0, !0),
+        ];
+        let uv = [[0, 0], [256, 0], [0, 256]];
+        let mut color = [0x5a5a_5a5au32; (W * H) as usize];
+        let mut surface = Surface {
+            width: W,
+            height: H,
+            pitch: W,
+            color: &mut color,
+            depth: None,
+        };
+        let st = state(DepthTest::Off);
+        let tri = [[0, 1, 2]];
+        for (w, why) in [
+            (&[1u16, 0, 1][..], Error::WRange),
+            (&[1, 1][..], Error::WRange),
+            (&[][..], Error::WRange),
+        ] {
+            assert_eq!(
+                draw_textured_perspective(&mut surface, &st, &vertices, &uv, w, &texture, &tri),
+                Err(why)
+            );
+        }
+        assert_eq!(
+            draw_textured_perspective(&mut surface, &st, &vertices, &uv[..2], &[1; 3], &texture, &tri),
+            Err(Error::UvRange)
+        );
+        assert_eq!(
+            draw_textured_perspective(&mut surface, &st, &vertices, &uv, &[1; 3], &texture, &[[0, 1, 3]]),
+            Err(Error::IndexRange)
+        );
+        drop(surface);
+        assert!(color.iter().all(|&c| c == 0x5a5a_5a5a));
+    }
+
+    #[test]
+    fn the_largest_coordinates_and_w_ratios_do_not_overflow() {
+        let far = MAX_COORD;
+        let v = |x, y| Vertex {
+            x,
+            y,
+            z: 0,
+            color: !0,
+        };
+        let vertices = [v(-far, -far), v(far, -far), v(0, far)];
+        let uv = [[-MAX_UV, -MAX_UV], [MAX_UV, -MAX_UV], [0, MAX_UV]];
+        for w in [[1, 65535, 65535], [65535, 1, 1], [65535; 3], [1; 3]] {
+            let (color, stats) = draw_uv(W, H, &vertices, &uv, Some(&w), &[[0, 1, 2]]);
+            assert_eq!(stats.written, (W * H) as u64, "{w:?}");
+            assert!(color.iter().all(|&c| c >> 24 == 0xff));
+        }
+        let (equal, _) = draw_uv(W, H, &vertices, &uv, Some(&[65535; 3]), &[[0, 1, 2]]);
+        assert_eq!(equal, draw_uv(W, H, &vertices, &uv, None, &[[0, 1, 2]]).0);
+    }
+
 }
