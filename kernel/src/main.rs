@@ -243,6 +243,8 @@ mod nvme_driver_smoke;
 #[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
 #[cfg(feature = "nvme-boot-volume-smoke")]
+mod line_input;
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod prefixed_lines;
 #[cfg(feature = "nvme-boot-volume-smoke")]
 mod nvme_boot_volume_smoke;

@@ -16,6 +16,14 @@ compares every printed value with what it wrote, checks that the number
 of blocks read is exactly what reading the GPT, the record and both whole
 images twice takes, and after QEMU exits checks that the disk image did
 not change. This is emulator evidence only, and it is not a signed boot.
+
+Recovery must then explain the refusal in the exact expected words and run
+its console on COM1: once the kernel prints WOLFOS_RECOVERY_CONSOLE_READY,
+the validator types a fixed script (help, a status with a backspace, an
+unknown word, a non-ASCII line, an overlong line between two "power off"
+lines, then "poweroff") and requires the exact transcript, including that
+an interrupted confirmation does not act and that the final line returns
+the power-off act.
 """
 from pathlib import Path
 import hashlib
@@ -24,6 +32,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zlib
 
 BLOCK = 512
@@ -63,6 +73,7 @@ FORBIDDEN = (
     "WOLFOS_EXCEPTION_PF",
     "WOLFOS_PANIC",
     "WOLFOS_RECOVERY_SAY_ERROR",
+    "WOLFOS_RECOVERY_CONSOLE_ERROR",
 )
 BEGIN = re.compile(r"(?m)^WOLFOS_NVME_BEGIN bdf=00:[0-9a-f]{2}\.[0-7] vendor=0x1b36 device=0x0010 ")
 LAYOUT = re.compile(
@@ -92,6 +103,45 @@ RECOVERY_WORDS = (
 )
 SAY = re.compile(r"(?m)^WOLFOS_RECOVERY_SAY (.*?)\r?$")
 SAY_END = re.compile(r"(?m)^WOLFOS_RECOVERY_SAY_END lines=([0-9]+)\r?$")
+HELP = (
+    "status    say again why no system started",
+    "retry     check the disk and the system slots again",
+    "reboot    restart the machine (type it twice)",
+    "power off turn the machine off (type it twice)",
+)
+UNKNOWN = "Unknown command. Type help to see the commands."
+CONFIRM = "Type power off again to confirm."
+TOO_LONG = "That line is too long. Type help to see the commands."
+# What the validator types, and the exact console transcript it requires.
+CONSOLE_SCRIPT = (
+    (b"help\r\n", "help", HELP),
+    (b"statuz\x08s\r", "status", RECOVERY_WORDS),
+    (b"Frobnicate\n", "Frobnicate", (UNKNOWN,)),
+    ("\u00e7\r".encode(), "not_ascii=1", (UNKNOWN,)),
+    (b"power off\r\n", "power off", (CONFIRM,)),
+    (b"x" * 70 + b"\r", "too_long=1", (TOO_LONG,)),
+    (b"POWER  OFF\r", "POWER  OFF", (CONFIRM,)),
+    (b"poweroff\r", "poweroff", None),
+)
+CONSOLE_INPUT = b"".join(typed for typed, _, _ in CONSOLE_SCRIPT)
+READY = "WOLFOS_RECOVERY_CONSOLE_READY input=COM1"
+CONSOLE_LINE = re.compile(
+    r"(?m)^(WOLFOS_RECOVERY_(?:IN|OUT_END|OUT|ACT|CONSOLE_READY)) (.*?)\r?$"
+)
+
+
+def expected_transcript() -> list[tuple[str, str]]:
+    want = [("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1")]
+    for _, echoed, answer in CONSOLE_SCRIPT:
+        want.append(("WOLFOS_RECOVERY_IN", echoed))
+        if answer is None:
+            want.append(("WOLFOS_RECOVERY_ACT", "act=power_off"))
+        else:
+            want.extend(("WOLFOS_RECOVERY_OUT", line) for line in answer)
+            want.append(("WOLFOS_RECOVERY_OUT_END", f"lines={len(answer)}"))
+    return want
+
+
 OK_RECOVERY = re.compile(
     r"^refusals=image_rejected,image_rejected unread=0 trusted_keys=0 writes=0 reads=([0-9]+)$"
 )
@@ -268,7 +318,12 @@ def check_evidence(output: str) -> str | None:
         return problem
     if int(end.group(1)) != len(RECOVERY_WORDS):
         return f"Recovery counted {end.group(1)} lines, want {len(RECOVERY_WORDS)}"
-    order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok, *said, end)]
+    console = list(CONSOLE_LINE.finditer(output))
+    got = [(m.group(1), m.group(2)) for m in console]
+    if got != expected_transcript():
+        return f"console transcript {got!r}, want {expected_transcript()!r}"
+    order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok, *said, end,
+                                 *console)]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
@@ -277,44 +332,71 @@ def check_evidence(output: str) -> str | None:
 
 def run(iso: Path) -> bool:
     with tempfile.TemporaryDirectory(prefix="wolfos-boot-volume-") as tmp:
-        serial = Path(tmp) / "serial.log"
         disk = Path(tmp) / "boot.img"
         before = make_disk()
         disk.write_bytes(before)
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
             "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
-            "-serial", f"file:{serial}", "-display", "none", "-no-reboot",
+            "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             "-drive", f"file={disk},if=none,id=nvm,format=raw",
             "-device", f"nvme,serial={SERIAL},drive=nvm",
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
-        except subprocess.TimeoutExpired:
-            print("FAIL: boot volume smoke timed out")
-            if serial.exists():
-                print(serial.read_text(errors="replace"))
-            return False
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0,
+            )
         except FileNotFoundError:
             print("FAIL: qemu-system-x86_64 missing")
             return False
-        output = serial.read_text(errors="replace") if serial.exists() else ""
+        received = bytearray()
+        reader = threading.Thread(
+            target=lambda: received.extend(iter(lambda: proc.stdout.read(4096), b"")),
+            daemon=True,
+        )
+        reader.start()
+        deadline = time.monotonic() + 120
+        typed = False
+        try:
+            while proc.poll() is None and time.monotonic() < deadline:
+                if not typed and READY.encode() in received:
+                    # Type only once the console polls COM1, so firmware and
+                    # the bootloader never see these bytes.
+                    proc.stdin.write(CONSOLE_INPUT)
+                    proc.stdin.flush()
+                    typed = True
+                time.sleep(0.05)
+        except BrokenPipeError:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+            reader.join(5)
+            print(received.decode(errors="replace"))
+            print("FAIL: boot volume smoke timed out" + ("" if typed else " before the console was ready"))
+            return False
+        reader.join(5)
+        stderr = proc.stderr.read().decode(errors="replace")
+        output = received.decode(errors="replace")
         print(output)
         problem = check_evidence(output)
-        if problem is None and result.returncode != 33:
-            problem = f"QEMU exit {result.returncode}, expected 33"
+        if problem is None and proc.returncode != 33:
+            problem = f"QEMU exit {proc.returncode}, expected 33"
         if problem is None and disk.read_bytes() != before:
             problem = "the disk image changed"
         if problem is not None:
             print(f"FAIL: {problem}")
-            print(result.stderr.decode(errors="replace"))
+            print(stderr)
             return False
         print(
             "PASS: the native NVMe driver read the GPT boot volume; the kernel found the "
             "WolfOS partitions, loaded the staged record, measured both images to the host's "
             "SHA-256 and length, refused both with no provisioned keys and chose Recovery, "
-            "the disk is unchanged, and Recovery explained it in the exact expected words"
+            "the disk is unchanged, Recovery explained it in the exact expected words, and "
+            "its COM1 console answered the typed script exactly, acting only on a confirmed "
+            "power off"
         )
         return True
 

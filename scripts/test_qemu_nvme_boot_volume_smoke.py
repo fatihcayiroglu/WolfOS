@@ -20,6 +20,7 @@ def good_output() -> str:
         f"trusted_keys=0 writes=0 reads={smoke.expected_reads()}",
         *(f"WOLFOS_RECOVERY_SAY {line}" for line in smoke.RECOVERY_WORDS),
         f"WOLFOS_RECOVERY_SAY_END lines={len(smoke.RECOVERY_WORDS)}",
+        *(f"{kind} {text}" for kind, text in smoke.expected_transcript()),
         "WOLFOS_BOOT_OK",
         "",
     ])
@@ -158,6 +159,42 @@ class EvidenceTests(unittest.TestCase):
         early.insert(2, moved)
         self.assertIsNotNone(smoke.check_evidence("\n".join(early)))
         self.assertIsNotNone(smoke.check_evidence(good_output() + lines[say[0]] + "\n"))
+
+    def test_the_console_script_and_its_transcript_agree(self):
+        script = smoke.CONSOLE_INPUT
+        self.assertIn(b"\x08", script)
+        self.assertTrue(any(byte > 0x7f for byte in script))
+        self.assertEqual(script.count(b"\r\n"), 2)
+        want = smoke.expected_transcript()
+        self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
+        self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 8)
+
+    def test_every_console_answer_must_match(self):
+        for old, new in (
+            ("WOLFOS_RECOVERY_IN status\n", "WOLFOS_RECOVERY_IN statuzs\n"),
+            ("WOLFOS_RECOVERY_IN POWER  OFF\nWOLFOS_RECOVERY_OUT Type power off again to confirm.",
+             "WOLFOS_RECOVERY_IN POWER  OFF\nWOLFOS_RECOVERY_ACT act=power_off"),
+            ("WOLFOS_RECOVERY_IN too_long=1", "WOLFOS_RECOVERY_IN xxxxxxxxxx"),
+            ("act=power_off", "act=reboot"),
+            ("WOLFOS_RECOVERY_OUT_END lines=4", "WOLFOS_RECOVERY_OUT_END lines=3"),
+            ("WOLFOS_RECOVERY_OUT power off turn the machine off (type it twice)\n", ""),
+            ("WOLFOS_RECOVERY_IN not_ascii=1\n", ""),
+            ("WOLFOS_RECOVERY_CONSOLE_READY input=COM1\n", ""),
+            ("WOLFOS_RECOVERY_ACT act=power_off\n",
+             "WOLFOS_RECOVERY_CONSOLE_ERROR reason=input_timeout\n"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_a_second_act_or_console_lines_after_boot_ok_fail(self):
+        self.assertIsNotNone(
+            smoke.check_evidence(good_output() + "WOLFOS_RECOVERY_ACT act=power_off\n")
+        )
+        moved = good_output().replace("WOLFOS_BOOT_OK\n", "")
+        moved = moved.replace("WOLFOS_RECOVERY_CONSOLE_READY", "WOLFOS_BOOT_OK\nWOLFOS_RECOVERY_CONSOLE_READY")
+        self.assertIsNotNone(smoke.check_evidence(moved))
 
 
 if __name__ == "__main__":

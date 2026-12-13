@@ -18,6 +18,12 @@
 //! explanation Recovery shows (`recovery::explain`), one
 //! `WOLFOS_RECOVERY_SAY` line per sentence, so the validator can check the
 //! exact words a person would read for the cause the disk produced.
+//!
+//! Then the Recovery console runs on COM1: the validator types lines, the
+//! kernel echoes each as `WOLFOS_RECOVERY_IN`, prints the console's answer
+//! as `WOLFOS_RECOVERY_OUT` lines, and stops at the first act the console
+//! returns (`WOLFOS_RECOVERY_ACT`). The smoke carries the act out no
+//! further than printing it: QEMU then exits as every smoke does.
 
 use limine::memmap::Entry;
 
@@ -25,8 +31,9 @@ use crate::boot_image_check::{SlotEvidence, SystemImageManifest, TRUSTED_IMAGE_K
 use crate::boot_slots::{Decision, Record, Refusal, Slot, SlotState};
 use crate::boot_volume::{self, Extent, GptError, Layout, Prepared, SlotReadError, VolumeError};
 use crate::nvme_driver_smoke::{self, Frames, Volume};
+use crate::line_input::{Line, LineInput};
 use crate::prefixed_lines::PrefixedLines;
-use crate::recovery;
+use crate::recovery::{self, Act, Console, Reply, MAX_LINE};
 use crate::serial;
 
 struct Evidence {
@@ -256,6 +263,86 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             return false;
         }
         serial::write_fmt(format_args!("WOLFOS_RECOVERY_SAY_END lines={}\n", say.lines));
+        return console(Console::new(cause, TRUSTED_IMAGE_KEYS.len()));
     }
     true
+}
+
+/// Polls without input before the console gives up. QEMU's own timeout in
+/// the validator is the real bound; this only keeps a run without input
+/// from spinning forever.
+const IDLE_POLLS: u64 = 2_000_000_000;
+
+/// A line longer than the console accepts, so an overlong typed line gets
+/// the console's own "too long" answer.
+const OVERLONG: &str = match core::str::from_utf8(&[b'x'; MAX_LINE + 1]) {
+    Ok(text) => text,
+    Err(_) => "",
+};
+
+/// The Recovery console on COM1, polled on the BSP.
+fn console(mut console: Console) -> bool {
+    serial::write_line("WOLFOS_RECOVERY_CONSOLE_READY input=COM1");
+    let mut input = LineInput::<{ MAX_LINE + 1 }>::new();
+    let mut idle = 0u64;
+    loop {
+        let Some(byte) = serial::read_byte_nonblocking() else {
+            idle += 1;
+            if idle == IDLE_POLLS {
+                serial::write_line("WOLFOS_RECOVERY_CONSOLE_ERROR reason=input_timeout");
+                return false;
+            }
+            core::hint::spin_loop();
+            continue;
+        };
+        idle = 0;
+        let Some(line) = input.push(byte) else {
+            continue;
+        };
+        let text = match line {
+            Line::Text(text) => {
+                serial::write_fmt(format_args!("WOLFOS_RECOVERY_IN {text}\n"));
+                text
+            }
+            Line::TooLong => {
+                serial::write_line("WOLFOS_RECOVERY_IN too_long=1");
+                OVERLONG
+            }
+            // No command contains such bytes: the console answers it as an
+            // unknown command.
+            Line::NotAscii => {
+                serial::write_line("WOLFOS_RECOVERY_IN not_ascii=1");
+                "?"
+            }
+        };
+        let mut out = PrefixedLines::<160, _>::new("WOLFOS_RECOVERY_OUT ", |text| {
+            serial::write_fmt(format_args!("{text}"));
+        });
+        let reply = console.handle(text, &mut out);
+        if !out.finished() {
+            serial::write_line("WOLFOS_RECOVERY_CONSOLE_ERROR reason=output");
+            return false;
+        }
+        let lines = out.lines;
+        match reply {
+            Err(_) => {
+                serial::write_line("WOLFOS_RECOVERY_CONSOLE_ERROR reason=output");
+                return false;
+            }
+            Ok(Reply::Said) => {
+                serial::write_fmt(format_args!("WOLFOS_RECOVERY_OUT_END lines={lines}\n"));
+            }
+            Ok(Reply::Act(act)) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_RECOVERY_ACT act={}\n",
+                    match act {
+                        Act::Retry => "retry",
+                        Act::Reboot => "reboot",
+                        Act::PowerOff => "power_off",
+                    }
+                ));
+                return true;
+            }
+        }
+    }
 }
