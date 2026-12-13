@@ -192,7 +192,7 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
     {
         idt[crate::ap_ipi_smoke::VECTOR].set_handler_fn(crate::ap_ipi_smoke::irq);
         idt[crate::ap_ipi_smoke::SPURIOUS]
@@ -225,6 +225,13 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(feature = "ap-irq-migrate-smoke")]
     unsafe {
         idt[crate::ap_irq_migrate_smoke::TIMER_VECTOR]
+            .set_handler_addr(crate::ap_irq_migrate_entry::irq_address());
+    }
+    // QEMU-only: the same escape-capable entry preempts the scheduler
+    // proof's tasks on every AP.
+    #[cfg(feature = "ap-sched-smoke")]
+    unsafe {
+        idt[crate::ap_sched_smoke::TIMER_VECTOR]
             .set_handler_addr(crate::ap_irq_migrate_entry::irq_address());
     }
     // SAFETY: AP owns a unique, permanently reserved double-fault IST.

@@ -63,6 +63,11 @@ impl StealDeque {
         }
     }
 
+    /// The CPU that may push and pop.
+    pub const fn owner(&self) -> usize {
+        self.owner
+    }
+
     /// Owner only: add a job at the bottom.
     pub fn push(&self, cpu: usize, token: u64) -> Result<(), DequeError> {
         if cpu != self.owner {
