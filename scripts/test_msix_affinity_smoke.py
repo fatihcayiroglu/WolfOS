@@ -51,8 +51,49 @@ def migrate(aps, source=None, target=None, stale=0, migrated=1, pending_seen=1):
     )
 
 
+def live_path(aps):
+    """(from, to) xAPIC IDs of each live move, starting where the masked
+    migration left entry 0."""
+    position = 1 % aps
+    path = []
+    for _ in range(2 * aps):
+        source = position + 1
+        position = (position + 1) % aps
+        path.append((source, position + 1))
+    return path
+
+
+def live_move(number, source, target, old=1, new=1, draining=0):
+    return (
+        f"WOLFOS_MSIX_LIVE_MOVE move={number} from={source} to={target} "
+        f"on_old={old} on_new={new} draining={draining} cleanup=1"
+    )
+
+
+def live_moves(aps, per_raise=2):
+    return [
+        live_move(number, source, target, 1, per_raise - 1)
+        for number, (source, target) in enumerate(live_path(aps))
+    ]
+
+
+def live_ok(aps, per_raise=2, moves=None, messages=None, old=None, new=None,
+            draining=0, cleanups=None, stray=0):
+    moves = 2 * aps if moves is None else moves
+    count = 2 * aps
+    messages = count * per_raise if messages is None else messages
+    old = count if old is None else old
+    new = count * (per_raise - 1) if new is None else new
+    cleanups = moves if cleanups is None else cleanups
+    return (
+        f"WOLFOS_MSIX_LIVE_OK entry=0 vector=0x51 moves={moves} "
+        f"per_raise={per_raise} messages={messages} on_old={old} on_new={new} "
+        f"draining={draining} stray={stray} cleanups={cleanups} after_mask=0"
+    )
+
+
 def entry_line(entry, aps, per_raise=2, messages=None, eoi=None, cpu=None):
-    expected = 8 * per_raise + (1 if entry == 0 else 0)
+    expected = 8 * per_raise + (1 + 2 * aps * per_raise if entry == 0 else 0)
     messages = expected if messages is None else messages
     eoi = messages if eoi is None else eoi
     dest = home(entry, aps)
@@ -63,11 +104,13 @@ def entry_line(entry, aps, per_raise=2, messages=None, eoi=None, cpu=None):
     )
 
 
-def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, restored=1):
+def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, restored=1,
+       moves=None):
     aps = cpus - 1
     distinct = min(aps, 4)
     overlap = distinct if overlap is None else overlap
-    messages = 32 * per_raise + 1 if messages is None else messages
+    moves = 2 * aps if moves is None else moves
+    messages = 32 * per_raise + 1 + 2 * aps * per_raise if messages is None else messages
     eoi = messages if eoi is None else eoi
     return (
         f"WOLFOS_MSIX_AFFINITY_OK bdf=00:02.0 cap=0xa0 table_bir=3 pba_bir=3 "
@@ -76,7 +119,7 @@ def ok(cpus=4, per_raise=2, messages=None, eoi=None, overlap=None, wrong=0, rest
         f"concurrent_min={overlap} migrated=1 pending_seen=1 stale_after_migrate=0 "
         f"after_mask=0 wrong_cpu={wrong} unknown_cpu=0 spurious=0 unexpected_ipi=0 "
         f"bsp_if=0 bsp_lapic_idle=1 ap_lapic_idle=1 restored={restored} "
-        "pit=mode3_65536"
+        f"pit=mode3_65536 live_moves={moves} live_stray=0"
     )
 
 
@@ -93,6 +136,8 @@ def good(cpus=4, per_raise=2):
         *[placed(entry, aps, per_raise) for entry in range(4)],
         *[round_line(number, aps, per_raise) for number in range(4)],
         migrate(aps),
+        *live_moves(aps, per_raise),
+        live_ok(aps, per_raise),
         *[entry_line(entry, aps, per_raise) for entry in range(4)],
         ok(cpus, per_raise),
         "WOLFOS_BOOT_OK",
@@ -174,7 +219,7 @@ class MsixAffinityEvidenceTests(unittest.TestCase):
         self.assertIn("EOI", check_evidence(bad, 4))
         bad = good().replace(entry_line(3, 3), entry_line(3, 3, cpu=2))
         self.assertIn("home", check_evidence(bad, 4))
-        bad = good().replace(ok(), ok(messages=64))
+        bad = good().replace(ok(), ok(messages=78))
         self.assertIn("totals", check_evidence(bad, 4))
 
     def test_summary_flags_must_be_clean(self):
@@ -185,6 +230,50 @@ class MsixAffinityEvidenceTests(unittest.TestCase):
         text = good().replace(begin(), begin(ivar="0x9a8b"))
         self.assertIn("IVAR", check_evidence(text, 4))
         self.assertIsNone(check_evidence(good().replace(begin(), begin(ivar="0x8001ba98")), 4))
+
+    def test_live_moves_must_follow_the_ap_ring(self):
+        aps = 3
+        path = live_path(aps)
+        self.assertEqual(path[0], (2, 3))
+        self.assertEqual(len(path), 6)
+        for source, target in ((2, 2), (1, 3), (2, 1)):
+            bad = good().replace(live_move(0, *path[0]), live_move(0, source, target))
+            self.assertIn("live move 0", check_evidence(bad, 4))
+        bad = good().replace(live_move(2, *path[2]), live_move(3, *path[2]))
+        self.assertIsNotNone(check_evidence(bad, 4))
+
+    def test_live_move_must_deliver_exactly_one_raise_on_old_or_new_ap(self):
+        path = live_path(3)
+        for old, new in ((0, 0), (1, 0), (2, 1), (0, 3)):
+            bad = good().replace(live_move(1, *path[1]), live_move(1, *path[1], old, new))
+            self.assertIn("live move 1", check_evidence(bad, 4), (old, new))
+        # Both messages on the new AP, or both on the old one, are fine.
+        for old, new in ((0, 2), (2, 0)):
+            fine = good().replace(live_move(1, *path[1]), live_move(1, *path[1], old, new))
+            fine = fine.replace(live_ok(3), live_ok(3, old=6 - 1 + old, new=6 - 1 + new))
+            self.assertIsNone(check_evidence(fine, 4), (old, new))
+
+    def test_draining_count_cannot_exceed_old_ap_arrivals(self):
+        path = live_path(3)
+        bad = good().replace(live_move(4, *path[4]), live_move(4, *path[4], draining=2))
+        bad = bad.replace(live_ok(3), live_ok(3, draining=2))
+        self.assertIn("draining", check_evidence(bad, 4))
+        fine = good().replace(live_move(4, *path[4]), live_move(4, *path[4], draining=1))
+        fine = fine.replace(live_ok(3), live_ok(3, draining=1))
+        self.assertIsNone(check_evidence(fine, 4))
+
+    def test_live_summary_must_match_moves_and_be_clean(self):
+        for line in (live_ok(3, moves=5), live_ok(3, cleanups=5), live_ok(3, messages=11),
+                     live_ok(3, old=5), live_ok(3, draining=1), live_ok(3, stray=1),
+                     live_ok(3, per_raise=1)):
+            self.assertIsNotNone(check_evidence(good().replace(live_ok(3), line), 4), line)
+        self.assertIsNotNone(check_evidence(good().replace(ok(), ok(moves=4)), 4))
+
+    def test_live_evidence_out_of_order_is_refused(self):
+        text = good()
+        moved = text.replace(live_ok(3) + "\n", "")
+        moved = moved.replace(migrate(3) + "\n", migrate(3) + "\n" + live_ok(3) + "\n")
+        self.assertIn("order", check_evidence(moved, 4))
 
     def test_out_of_order_evidence_is_refused(self):
         text = good()

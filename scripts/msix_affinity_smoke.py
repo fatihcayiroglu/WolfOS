@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Require MSI-X to give each vector of one PCI function its own AP, those
-APs to handle their vectors at the same time, and a vector moved while
-masked to lose nothing and reach only its new AP.
+APs to handle their vectors at the same time, a vector moved while
+masked to lose nothing and reach only its new AP, and a vector moved while
+the device keeps raising it (live migration with a cleanup handshake on
+the old AP) to lose nothing and never reach an AP after its release.
 
 The kernel borrows QEMU's e1000e: four MSI-X entries (vectors 0x51..0x54)
 are aimed round-robin at the APs and IVAR sends the four queue causes to
 them. Each cause is raised by a write to the Interrupt Cause Set register;
 no DMA or traffic is involved. The BSP keeps IF=0 with its local APIC
 enabled, so a misrouted message would stay requested there. Runs at 3 and
-4 vCPUs (two and three APs).
+4 and 5 vCPUs (two, three and four APs).
 """
 from pathlib import Path
 import re
@@ -40,6 +42,15 @@ MIGRATE = re.compile(
     r"to=([0-9]+) masked_quiet=1 pending_seen=1 migrated=1 stale=0 "
     r"pending_cleared=1 after_mask=0\r?$"
 )
+LIVE_MOVE = re.compile(
+    r"(?m)^WOLFOS_MSIX_LIVE_MOVE move=([0-9]+) from=([0-9]+) to=([0-9]+) "
+    r"on_old=([0-9]+) on_new=([0-9]+) draining=([0-9]+) cleanup=1\r?$"
+)
+LIVE_OK = re.compile(
+    r"(?m)^WOLFOS_MSIX_LIVE_OK entry=0 vector=0x51 moves=([0-9]+) "
+    r"per_raise=([0-9]+) messages=([0-9]+) on_old=([0-9]+) on_new=([0-9]+) "
+    r"draining=([0-9]+) stray=0 cleanups=([0-9]+) after_mask=0\r?$"
+)
 ENTRY = re.compile(
     r"(?m)^WOLFOS_MSIX_AFFINITY_ENTRY entry=([0-9]+) vector=(0x[0-9a-f]+) "
     r"home=([0-9]+) dest=([0-9]+) messages=([0-9]+) eoi=([0-9]+)\r?$"
@@ -51,7 +62,8 @@ OK = re.compile(
     r"messages=([0-9]+) eoi=([0-9]+) concurrent_min=([0-9]+) migrated=1 "
     r"pending_seen=1 stale_after_migrate=0 after_mask=0 wrong_cpu=0 "
     r"unknown_cpu=0 spurious=0 unexpected_ipi=0 bsp_if=0 bsp_lapic_idle=1 "
-    r"ap_lapic_idle=1 restored=1 pit=mode3_65536\r?$"
+    r"ap_lapic_idle=1 restored=1 pit=mode3_65536 live_moves=([0-9]+) "
+    r"live_stray=0\r?$"
 )
 FORBIDDEN = (
     "WOLFOS_MSIX_AFFINITY_ERROR",
@@ -73,6 +85,11 @@ def home(entry: int, aps: int) -> int:
     return entry % aps + 1
 
 
+def live_moves(aps: int) -> int:
+    """Each AP is twice a source and twice a target."""
+    return 2 * aps
+
+
 def check_evidence(output: str, cpus: int) -> str | None:
     """Return why the serial log is not a genuine MSI-X affinity proof, or None."""
     aps = cpus - 1
@@ -84,6 +101,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
     for name, pattern, marker in (
         ("begin", BEGIN, "WOLFOS_MSIX_AFFINITY_BEGIN"),
         ("migrate", MIGRATE, "WOLFOS_MSIX_AFFINITY_MIGRATE"),
+        ("live summary", LIVE_OK, "WOLFOS_MSIX_LIVE_OK"),
         ("ok", OK, "WOLFOS_MSIX_AFFINITY_OK"),
     ):
         # Count bare markers too, so an extra malformed copy cannot hide.
@@ -93,6 +111,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
     for name, pattern, marker, count in (
         ("placed", PLACED, "WOLFOS_MSIX_AFFINITY_PLACED", ENTRIES),
         ("round", ROUND, "WOLFOS_MSIX_AFFINITY_ROUND", ROUNDS),
+        ("live move", LIVE_MOVE, "WOLFOS_MSIX_LIVE_MOVE", live_moves(aps)),
         ("entry", ENTRY, "WOLFOS_MSIX_AFFINITY_ENTRY", ENTRIES),
     ):
         lines = list(pattern.finditer(output))
@@ -101,6 +120,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
         groups[name] = lines
     begin = BEGIN.search(output)
     migrate = MIGRATE.search(output)
+    live = LIVE_OK.search(output)
     ok = OK.search(output)
     smp_marker = f"WOLFOS_SMP_APS_OK total={cpus} bsp_lapic={BSP} "
     if output.count("WOLFOS_SMP_APS_OK") != 1 or output.count(smp_marker) != 1:
@@ -110,6 +130,8 @@ def check_evidence(output: str, cpus: int) -> str | None:
         + [line.start() for line in groups["placed"]]
         + [line.start() for line in groups["round"]]
         + [migrate.start()]
+        + [line.start() for line in groups["live move"]]
+        + [live.start()]
         + [line.start() for line in groups["entry"]]
         + [ok.start()]
     )
@@ -147,10 +169,34 @@ def check_evidence(output: str, cpus: int) -> str | None:
     source, target = map(int, migrate.groups())
     if source != home(0, aps) or target != home(1, aps) or source == target:
         return f"entry 0 moved from {source} to {target}"
+    # Live moves start where the masked migration left entry 0 and go
+    # round the APs in order; every raise lands only on the old or new AP.
+    moves = live_moves(aps)
+    position = 1 % aps
+    on_old = on_new = draining = 0
+    for number, line in enumerate(groups["live move"]):
+        step, source, target, old, new, drain = map(int, line.groups())
+        want_from = position + 1
+        position = (position + 1) % aps
+        want_to = position + 1
+        if step != number or source != want_from or target != want_to:
+            return f"live move {number} went {source}->{target}, want {want_from}->{want_to}"
+        if old + new != per_raise:
+            return f"live move {number} delivered {old}+{new} messages for one raise"
+        if drain > old:
+            return f"live move {number} counted {drain} draining arrivals of {old} on the old AP"
+        on_old += old
+        on_new += new
+        draining += drain
+    (l_moves, l_per_raise, l_messages, l_old, l_new, l_drain, l_cleanups) = map(int, live.groups())
+    if l_moves != moves or l_cleanups != moves or l_per_raise != per_raise:
+        return f"live summary {l_moves} moves, {l_cleanups} cleanups; want {moves}"
+    if (l_messages, l_old, l_new, l_drain) != (moves * per_raise, on_old, on_new, draining):
+        return "live summary differs from the move lines"
     total = 0
     for entry, line in enumerate(groups["entry"]):
         index, vector, cpu, dest, messages, eoi = line.groups()
-        expected = (RAISES + ROUNDS) * per_raise + (1 if entry == 0 else 0)
+        expected = (RAISES + ROUNDS) * per_raise + (1 + moves * per_raise if entry == 0 else 0)
         if int(index) != entry or int(vector, 16) != VECTORS[entry]:
             return f"total line {entry} names entry {index} vector {vector}"
         if int(cpu) != int(dest) or int(dest) != home(entry, aps):
@@ -158,7 +204,11 @@ def check_evidence(output: str, cpus: int) -> str | None:
         if int(messages) != expected or int(eoi) != int(messages):
             return f"entry {entry} took {messages} messages, {eoi} EOIs; want {expected}"
         total += expected
-    (ok_cpus, ok_aps, ok_distinct, _, messages, eoi, overlap) = map(int, ok.group(3, 4, 5, 6, 7, 8, 9))
+    (ok_cpus, ok_aps, ok_distinct, _, messages, eoi, overlap, ok_moves) = map(
+        int, ok.group(3, 4, 5, 6, 7, 8, 9, 10)
+    )
+    if ok_moves != moves:
+        return f"summary names {ok_moves} live moves, want {moves}"
     if ok_cpus != cpus or ok_aps != aps:
         return "summary CPU or AP count mismatch"
     if ok_distinct != distinct or overlap != distinct:
@@ -202,7 +252,8 @@ def run_once(iso: Path, cpus: int) -> bool:
         print(
             f"PASS ({cpus} vCPUs): e1000e MSI-X entries 0..3 each reached only their "
             f"chosen AP, {min(cpus - 1, ENTRIES)} APs handled them at once, and a masked "
-            "entry moved to another AP delivered its pending message there only"
+            "entry moved to another AP delivered its pending message there only, and "
+            f"{live_moves(cpus - 1)} live moves lost nothing and never reached a released AP"
         )
         return True
 
