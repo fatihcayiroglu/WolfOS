@@ -19,6 +19,7 @@ pub enum TableError {
     DuplicateRootEntry,
     InvalidMadtEntry,
     InvalidDmar,
+    AmbiguousDmarClaim,
     InvalidIvrs,
     DuplicateProcessorId,
     TooManyProcessors,
@@ -383,6 +384,247 @@ impl DmarUnit<'_> {
             bytes: self.scope_bytes,
             cursor: 0,
         }
+    }
+}
+
+/// How a DMAR remapping unit claims one PCI function. Staged
+/// API: consumed by the future isolation validator; no production
+/// caller yet. An ACPI claim is a firmware assertion, not
+/// isolation proof — see `dmar_isolation_group`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmarClaimKind {
+    /// A single-hop endpoint scope (type 1, path length 1) on the
+    /// device's segment and start bus naming this exact
+    /// device/function. Multi-hop endpoint scopes describe
+    /// devices behind bridges and cannot be matched to a BDF
+    /// without PCI bridge ancestry, so they never claim here.
+    Endpoint,
+    /// The unit's include-all flag claims every PCI device no
+    /// scope lists (ACPI DMAR DRHD flag semantics).
+    IncludeAll,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmarClaim {
+    pub segment: u16,
+    pub register_base: u64,
+    pub kind: DmarClaimKind,
+}
+
+/// Maximum endpoint-claimed devices enumerated for one unit.
+/// Larger firmware groups fail closed (`InvalidDmar`) rather
+/// than truncating isolation evidence.
+pub const MAX_DMAR_GROUP_DEVICES: usize = 64;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmarIsolationGroup {
+    pub claim: DmarClaim,
+    /// Single-hop endpoint-claimed `(bus, device, function)`
+    /// triples of the claiming unit, in firmware scope order,
+    /// deduplicated. Only `members[..member_count]` are valid;
+    /// the rest is 0xFF padding (never a real BDF). For an
+    /// `IncludeAll` claim this is empty: the queried device is
+    /// unscoped, so its true group is every unscoped device in
+    /// the segment — not enumerable here.
+    pub members: [(u8, u8, u8); MAX_DMAR_GROUP_DEVICES],
+    pub member_count: usize,
+    /// True only when `members` enumerates the complete
+    /// isolation group: an `Endpoint` claim whose unit carries
+    /// no sub-hierarchy scope, no multi-hop endpoint scope, no
+    /// other-scope-type devices, and no include-all flag (each
+    /// would add unenumerated group members). `member_count`
+    /// must never be consumed as `group_checked` unless this is
+    /// true and every member was also hardware-audited.
+    pub group_complete: bool,
+}
+
+/// Resolve the DMAR remapping unit claiming one PCI function in
+/// `segment` and enumerate that unit's endpoint-claimed group.
+///
+/// Matching is deliberately narrow — an ACPI claim is a firmware
+/// assertion, not isolation proof, and a future `GateCounts`
+/// producer must still verify PCI bridge topology and per-member
+/// hardware state before counting anything:
+///
+/// - Only single-hop endpoint scopes (type 1, path length 1) in
+///   the queried segment on the start bus claim a device, by
+///   exact device/function. Multi-hop endpoint scopes name
+///   devices behind bridges whose downstream buses ACPI alone
+///   cannot resolve; they never claim here and add no members.
+/// - Sub-hierarchy scopes (type 2) are *unresolvable* from ACPI
+///   alone (membership below the bridge needs PCI topology).
+///   Their presence on the queried bus in the queried segment
+///   blocks every weaker outcome (include-all or unclaimed)
+///   with `AmbiguousDmarClaim`, and makes an endpoint winner's
+///   group enumeration incomplete. An explicit endpoint claim
+///   still wins over sub-hierarchy presence.
+/// - Include-all units claim whatever no endpoint scope claims,
+///   per DRHD flag semantics.
+///
+/// Two same-segment units endpoint-claiming one device, or two
+/// include-all units, return `AmbiguousDmarClaim`. Malformed
+/// units/scopes fail the resolution closed (an earlier ambiguity
+/// decision may return first — both outcomes are errors, never
+/// claims). Unclaimed devices return `Ok(None)`.
+#[allow(dead_code)]
+pub fn dmar_isolation_group<'a>(
+    units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<Option<DmarIsolationGroup>, TableError> {
+    if device >= 32 || function >= 8 {
+        return Err(TableError::InvalidDmar);
+    }
+    let mut winner: Option<DmarIsolationGroup> = None;
+    let mut winner_overflow = false;
+    let mut saw_subhierarchy_same_bus = false;
+    for unit in units {
+        let unit = unit?;
+        // Every scope is parse-validated (malformed firmware fails
+        // the whole resolution), but only same-segment units can
+        // claim or contribute members.
+        let same_segment = unit.segment == segment;
+        let mut members = [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES];
+        let mut member_count = 0usize;
+        let mut overflow = false;
+        let mut endpoint_claim = false;
+        // Anything in this unit that could add group members the
+        // single-hop enumeration cannot list: sub-hierarchy
+        // scopes, multi-hop endpoint scopes, other scope types,
+        // or the include-all flag (unscoped devices join too).
+        let mut enumeration_incomplete = unit.include_all_pci_devices;
+        for scope in unit.scopes() {
+            let scope = scope?;
+            match scope.scope_type {
+                2 => {
+                    if scope.path_length == 0 {
+                        return Err(TableError::InvalidDmar);
+                    }
+                    enumeration_incomplete = true;
+                    if same_segment && scope.start_bus == bus {
+                        saw_subhierarchy_same_bus = true;
+                    }
+                }
+                1 => {
+                    if scope.path_length == 0 {
+                        return Err(TableError::InvalidDmar);
+                    }
+                    // Only single-hop endpoint scopes name a full
+                    // BDF resolvable from ACPI alone; multi-hop
+                    // scopes describe devices behind bridges and
+                    // make this unit's enumeration incomplete.
+                    if scope.path_length != 1 {
+                        enumeration_incomplete = true;
+                        continue;
+                    }
+                    if !same_segment {
+                        continue;
+                    }
+                    let only = scope.path[0];
+                    let member = (scope.start_bus, only.device, only.function);
+                    if !members[..member_count].contains(&member) {
+                        if member_count == MAX_DMAR_GROUP_DEVICES {
+                            overflow = true;
+                        } else {
+                            members[member_count] = member;
+                            member_count += 1;
+                        }
+                    }
+                    if scope.start_bus == bus
+                        && only.device == device
+                        && only.function == function
+                    {
+                        endpoint_claim = true;
+                    }
+                }
+                // IOAPIC/HPET/ACPI-namespace scopes (types 3-5)
+                // and any future types: parse-validated above, but
+                // their devices are not enumerable here.
+                _ => {
+                    enumeration_incomplete = true;
+                }
+            }
+        }
+        if !same_segment {
+            continue;
+        }
+        let (kind, group) = if endpoint_claim {
+            (
+                DmarClaimKind::Endpoint,
+                DmarIsolationGroup {
+                    claim: DmarClaim {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        kind: DmarClaimKind::Endpoint,
+                    },
+                    members,
+                    member_count,
+                    group_complete: !enumeration_incomplete,
+                },
+            )
+        } else if unit.include_all_pci_devices {
+            (
+                DmarClaimKind::IncludeAll,
+                DmarIsolationGroup {
+                    claim: DmarClaim {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        kind: DmarClaimKind::IncludeAll,
+                    },
+                    members: [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES],
+                    member_count: 0,
+                    group_complete: false,
+                },
+            )
+        } else {
+            continue;
+        };
+        match &winner {
+            None => {
+                winner = Some(group);
+                winner_overflow = overflow;
+            }
+            Some(existing) => {
+                let existing_strong =
+                    existing.claim.kind == DmarClaimKind::Endpoint;
+                let new_strong = kind == DmarClaimKind::Endpoint;
+                if existing_strong && new_strong {
+                    return Err(TableError::AmbiguousDmarClaim);
+                }
+                if existing_strong {
+                    // Include-all yields to endpoint claims.
+                    continue;
+                }
+                if new_strong {
+                    winner = Some(group);
+                    winner_overflow = overflow;
+                } else {
+                    // Two include-all units both claim everything.
+                    return Err(TableError::AmbiguousDmarClaim);
+                }
+            }
+        }
+    }
+    // The enumeration cap binds the winning group only; losing
+    // units with oversized scope lists do not poison resolution.
+    if winner_overflow
+        && winner
+            .as_ref()
+            .is_some_and(|g| g.claim.kind == DmarClaimKind::Endpoint)
+    {
+        return Err(TableError::InvalidDmar);
+    }
+    // Unresolved sub-hierarchy presence blocks include-all and
+    // unclaimed outcomes; an explicit endpoint claim still wins.
+    match winner {
+        Some(group) if group.claim.kind == DmarClaimKind::Endpoint => Ok(Some(group)),
+        _ if saw_subhierarchy_same_bus => Err(TableError::AmbiguousDmarClaim),
+        other => Ok(other),
     }
 }
 
@@ -1065,6 +1307,301 @@ mod tests {
             }
         );
         assert!(units.next().is_none());
+    }
+
+    fn dmar_bytes(units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])]) -> Vec<u8> {
+        let body: usize = units
+            .iter()
+            .map(|u| 16 + u.3.iter().map(|s| 6 + 2 * s.2.len()).sum::<usize>())
+            .sum();
+        let total = 48 + body;
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(b"DMAR");
+        bytes[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        bytes[36] = 39;
+        let mut off = 48;
+        for (segment, base, include_all, scopes) in units {
+            let len = 16 + scopes.iter().map(|s| 6 + 2 * s.2.len()).sum::<usize>();
+            bytes[off..off + 2].copy_from_slice(&0u16.to_le_bytes());
+            bytes[off + 2..off + 4].copy_from_slice(&(len as u16).to_le_bytes());
+            bytes[off + 4] = if *include_all { 1 } else { 0 };
+            bytes[off + 6..off + 8].copy_from_slice(&segment.to_le_bytes());
+            bytes[off + 8..off + 16].copy_from_slice(&base.to_le_bytes());
+            let mut cur = off + 16;
+            for (kind, bus, path) in *scopes {
+                bytes[cur] = *kind;
+                bytes[cur + 1] = (6 + 2 * path.len()) as u8;
+                bytes[cur + 5] = *bus;
+                for (index, (dev, fun)) in path.iter().enumerate() {
+                    bytes[cur + 6 + 2 * index] = *dev;
+                    bytes[cur + 7 + 2 * index] = *fun;
+                }
+                cur += 6 + 2 * path.len();
+            }
+            off += len;
+        }
+        checksum(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn dmar_group_resolves_endpoint_and_include_all_claims() {
+        // Endpoint claim with deduplicated group enumeration.
+        let bytes = dmar_bytes(&[(
+            0,
+            0xfed9_0000,
+            false,
+            &[
+                (1, 0x40, &[(3, 1)][..]),
+                (1, 0x40, &[(3, 2)][..]),
+                (1, 0x40, &[(3, 1)][..]),
+                (1, 0x41, &[(1, 0)][..]),
+            ],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            group.claim,
+            DmarClaim {
+                segment: 0,
+                register_base: 0xfed9_0000,
+                kind: DmarClaimKind::Endpoint,
+            }
+        );
+        assert_eq!(group.member_count, 3);
+        assert_eq!(
+            group.members[..3],
+            [(0x40, 3, 1), (0x40, 3, 2), (0x41, 1, 0)]
+        );
+        assert!(group.group_complete);
+        assert_eq!(group.members[3], (u8::MAX, u8::MAX, u8::MAX));
+        // Wrong bus and wrong segment are not claimed by this unit.
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x42, 3, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1).unwrap(),
+            None
+        );
+
+        // Multi-hop endpoint scopes never claim a root-bus device
+        // and contribute no fabricated members.
+        let bytes = dmar_bytes(&[(
+            0,
+            0x1000,
+            false,
+            &[(1, 0x40, &[(5, 0), (3, 1)][..]), (1, 0x40, &[(3, 2)][..])],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap(),
+            None
+        );
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 1);
+        assert_eq!(group.members[0], (0x40, 3, 2));
+        // The multi-hop device is in the unit's group but not
+        // enumerable, so the enumeration is incomplete.
+        assert!(!group.group_complete);
+
+        // Include-all yields to a same-segment endpoint claim and
+        // claims everything else in its segment with an empty,
+        // explicitly incomplete member list. The segment-1
+        // endpoint scope claims only in segment 1.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (1, 0x3000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert_eq!(group.claim.register_base, 0x2000);
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 7, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::IncludeAll);
+        assert_eq!(group.claim.register_base, 0x1000);
+        assert_eq!(group.member_count, 0);
+        assert!(!group.group_complete);
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+    }
+
+    #[test]
+    fn dmar_group_refuses_ambiguous_invalid_and_unresolved_claims() {
+        // Two same-segment units endpoint-claiming one device
+        // contradict; the segment-1 claimant is unaffected.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (1, 0x3000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+
+        // Sub-hierarchy presence blocks include-all/unclaimed
+        // outcomes: membership below the bridge is unresolvable
+        // from ACPI alone.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(2, 0x40, &[(5, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        // ...but an explicit endpoint claim still wins, and the
+        // other unit's sub-hierarchy scope does not taint the
+        // winning unit's (complete) enumeration.
+        let bytes = dmar_bytes(&[
+            (0, 0x2000, false, &[(2, 0x40, &[(5, 0)][..])]),
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert!(group.group_complete);
+
+        // Sub-hierarchy scope in the winning unit itself makes
+        // its enumeration incomplete (subtree siblings missing).
+        let bytes = dmar_bytes(&[(
+            0,
+            0x1000,
+            false,
+            &[(1, 0x40, &[(3, 1)][..]), (2, 0x40, &[(5, 0)][..])],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert!(!group.group_complete);
+
+        // Two include-all units in one segment contradict; in
+        // different segments each claims only its own.
+        let bytes = dmar_bytes(&[(0, 0x1000, true, &[]), (0, 0x2000, true, &[])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        let bytes = dmar_bytes(&[(0, 0x1000, true, &[]), (1, 0x2000, true, &[])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+
+        // Out-of-range device/function refuses before any matching.
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 32, 0),
+            Err(TableError::InvalidDmar)
+        );
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 8),
+            Err(TableError::InvalidDmar)
+        );
+
+        // Endpoint established first: a later include-all yields.
+        let bytes = dmar_bytes(&[
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x1000, true, &[]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+
+        // Sub-hierarchy alone blocks resolution entirely.
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &[(2, 0x40, &[(5, 0)][..])])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+
+        // Sub-hierarchy on another bus does not block this bus.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(2, 0x41, &[(5, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::IncludeAll);
+
+        // A malformed later unit fails the whole resolution closed
+        // even after a valid endpoint winner exists.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x2000, false, &[(1, 0x40, &[(32, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::InvalidDmar)
+        );
+    }
+
+    #[test]
+    fn dmar_group_cap_binds_only_the_winning_unit() {
+        let paths: Vec<[(u8, u8); 1]> = (0..65u8).map(|i| [(i / 8, i % 8)]).collect();
+        let scopes: Vec<(u8, u8, &[(u8, u8)])> =
+            paths.iter().map(|p| (1, 0x40, &p[..])).collect();
+        // Winning unit with >64 endpoint scopes: fail closed.
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &scopes[..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 0, 0),
+            Err(TableError::InvalidDmar)
+        );
+        // A losing unit with >64 scopes does not poison resolution:
+        // (31, 7) is outside the generated paths, claimed cleanly
+        // by the second unit.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &scopes[..]),
+            (0, 0x2000, false, &[(1, 0x40, &[(31, 7)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 31, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+        assert_eq!(group.member_count, 1);
+
+        // Exactly at the cap: succeeds with a complete group.
+        let paths64: Vec<[(u8, u8); 1]> = (0..64u8).map(|i| [(i / 8, i % 8)]).collect();
+        let scopes64: Vec<(u8, u8, &[(u8, u8)])> =
+            paths64.iter().map(|p| (1, 0x40, &p[..])).collect();
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &scopes64[..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 64);
+        assert!(group.group_complete);
     }
 
     #[test]

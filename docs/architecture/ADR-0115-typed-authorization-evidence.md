@@ -120,6 +120,16 @@ production yet, so DMA stays denied and nothing binds.
   enablement (firmware may have enabled first). A `GateCounts`
   producer must still perform the enable operations and count
   units whose readback transitions because of them.
+  Status 2026-12-13 (DMAR): `acpi_tables::dmar_isolation_group`
+  resolves which DMAR unit claims a PCI function in a segment
+  (single-hop endpoint scopes only; sub-hierarchy presence blocks
+  weaker outcomes as unresolvable from ACPI alone; include-all
+  last; cross-unit contradictions return `AmbiguousDmarClaim`;
+  malformed firmware fails closed) and enumerates the claiming
+  unit's single-hop endpoint group with an explicit completeness
+  flag, host-tested. ACPI membership is not isolation proof:
+  per-member hardware context audits remain the deferred producer
+  half.
   DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.

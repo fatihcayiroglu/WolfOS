@@ -166,6 +166,16 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   with literal-bit and bit-independence cases. Present state only:
   firmware may have enabled first, so honest `GateCounts` still
   require a future enable-and-observe-transition producer.
+  Follow-up (2026-12-13, stacked on unit-state): DMAR isolation
+  group audit — `acpi_tables::dmar_isolation_group` resolves the
+  claiming unit per segment (single-hop endpoint scopes only;
+  sub-hierarchy presence blocks weaker outcomes as unresolvable
+  from ACPI; include-all last; cross-unit contradictions return
+  the new `AmbiguousDmarClaim`; malformed scopes fail closed)
+  and enumerates single-hop endpoint members (deduped, cap 64
+  binds the winner only) with a `group_complete` flag.
+  Host: 100/100. ACPI membership only — per-member hardware
+  audits remain the deferred `GateCounts` half. PR #453 CI SUCCESS.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
