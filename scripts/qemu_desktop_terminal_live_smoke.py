@@ -54,11 +54,11 @@ def published(source: str) -> dict:
     return values
 
 
-def pattern(values: dict) -> re.Pattern:
+def pattern(values: dict, keyboard: str = "ps2-irq1") -> re.Pattern:
     """The success line; only the IRQ and EOI counts are left open."""
     read = values["LIVE_READ"]
     return re.compile(
-        "WOLFOS_DESKTOP_LIVE_OK keyboard=ps2-irq1 layout=tr-q "
+        f"WOLFOS_DESKTOP_LIVE_OK keyboard={keyboard} layout=tr-q "
         f"reads={len(values['LIVE_KEYS'])} read={len(read)} read_fnv={fnv(read):#018x} "
         r"irqs=(\d+) eois=(\d+) dropped=0 "
         f"repaints={values['LIVE_REPAINTS']} written={values['LIVE_WRITTEN']} "

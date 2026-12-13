@@ -154,6 +154,9 @@ nvme-driver-smoke = ["smoke-exit"]
 nvme-msix-ap-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
 xhci-smoke = ["smoke-exit"]
+# QEMU-only: the desktop terminal typed on the USB keyboard, served for good
+# from xHCI MSI-X (no teardown of the keyboard service).
+usb-desktop-terminal-smoke = ["xhci-smoke"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

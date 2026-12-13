@@ -135,6 +135,8 @@ else ifeq ($(FLAVOR),nvme-iommu)
 FEATURES := --features nvme-iommu-smoke
 else ifeq ($(FLAVOR),xhci)
 FEATURES := --features xhci-smoke
+else ifeq ($(FLAVOR),usb-desktop-terminal)
+FEATURES := --features usb-desktop-terminal-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -710,6 +712,11 @@ xhci-smoke:
 	$(MAKE) iso FLAVOR=xhci
 	python3 scripts/xhci_smoke.py $(OUT)/wolfos-xhci.iso
 
+.PHONY: usb-desktop-terminal-smoke
+usb-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-terminal
+	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
+
 edu-msi-smoke:
 	$(MAKE) iso FLAVOR=edu-msi
 	python3 scripts/edu_msi_smoke.py $(OUT)/wolfos-edu-msi.iso
@@ -1048,7 +1055,9 @@ test:
 	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
 	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
-	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window::
+	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window:: --skip usb_boot_hid::
+	rustc --edition=2024 --test kernel/src/usb_boot_hid.rs -o $(OUT)/usb_boot_hid_tests
+	$(OUT)/usb_boot_hid_tests
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
@@ -1086,6 +1095,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v

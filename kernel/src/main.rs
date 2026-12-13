@@ -431,8 +431,10 @@ mod terminal_keys;
 mod terminal_smoke;
 #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
 mod desktop_terminal_smoke;
-#[cfg(feature = "ps2-desktop-terminal-smoke")]
+#[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod desktop_terminal_live;
+#[cfg(feature = "usb-desktop-terminal-smoke")]
+mod usb_boot_hid;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -1595,6 +1597,15 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
         halt_forever();
     }
+    // QEMU-only: the desktop the USB keyboard types into, shown first.
+    #[cfg(feature = "usb-desktop-terminal-smoke")]
+    xhci_smoke::desktop::show(desktop_terminal_live::open(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    ));
     #[cfg(feature = "xhci-smoke")]
     if !xhci_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");

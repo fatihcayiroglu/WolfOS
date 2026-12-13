@@ -15,6 +15,9 @@ mod ps2_set1_hid;
 #[cfg(test)]
 #[path = "terminal_window.rs"]
 mod terminal_window;
+#[cfg(test)]
+#[path = "usb_boot_hid.rs"]
+mod usb_boot_hid;
 
 #[cfg(not(test))]
 use crate::{ps2_set1_hid, terminal_window};
@@ -81,24 +84,29 @@ impl<'a> Live<'a> {
         })
     }
 
-    /// One byte from the keyboard.
+    /// One byte from the PS/2 keyboard.
     pub fn byte(&mut self, byte: u8, screen: &mut [u32]) -> Result<Step, SceneError> {
         let mut step = Step::Nothing;
         for event in self.set1.feed(byte).as_slice() {
-            if self
-                .session
-                .key(u32::from(event.usage), event.down, screen)?
-                > 0
-            {
-                self.reads += 1;
-                step = if self.session.read().last() == Some(&b'\r') {
-                    Step::Line(self.reads)
-                } else {
-                    Step::Read(self.reads)
-                };
+            let next = self.hid(event.usage, event.down, screen)?;
+            if next != Step::Nothing {
+                step = next;
             }
         }
         Ok(step)
+    }
+
+    /// One press or release of a HID keyboard usage, from any keyboard.
+    pub fn hid(&mut self, usage: u16, down: bool, screen: &mut [u32]) -> Result<Step, SceneError> {
+        if self.session.key(u32::from(usage), down, screen)? == 0 {
+            return Ok(Step::Nothing);
+        }
+        self.reads += 1;
+        Ok(if self.session.read().last() == Some(&b'\r') {
+            Step::Line(self.reads)
+        } else {
+            Step::Read(self.reads)
+        })
     }
 
     pub fn read(&self) -> &[u8] {
@@ -111,6 +119,9 @@ impl<'a> Live<'a> {
 }
 
 #[cfg(not(test))]
+#[cfg_attr(not(feature = "usb-desktop-terminal-smoke"), allow(unused_imports))]
+pub use kernel::{Desk, Evidence, open};
+#[cfg(all(not(test), feature = "ps2-desktop-terminal-smoke"))]
 pub use kernel::run;
 
 #[cfg(not(test))]
@@ -143,43 +154,27 @@ mod kernel {
         crate::halt_forever()
     }
 
-    /// Copy the screen to the framebuffer region. `stride` is in pixels.
-    ///
-    /// # Safety
-    /// `framebuffer` is aligned and maps the region at stride `stride`.
-    unsafe fn show(framebuffer: *mut u32, stride: usize, screen: &[u32]) {
-        for row in 0..ROWS {
-            for col in 0..COLS {
-                // SAFETY: the caller's contract; the region was bounds-checked.
-                unsafe {
-                    framebuffer
-                        .add((Y0 + row) * stride + X0 + col)
-                        .write_volatile(screen[row * COLS + col]);
-                }
-            }
-        }
+    /// The input path's counts, checked when the line is done.
+    pub struct Evidence {
+        /// `keyboard=` in the evidence line.
+        pub keyboard: &'static str,
+        pub irqs: usize,
+        pub eois: usize,
+        pub dropped: usize,
+        pub poisoned: bool,
     }
 
-    /// Wait for the next keyboard byte without missing a wake-up: the
-    /// queue is checked with interrupts off, then `sti; hlt` together.
-    fn next_byte() -> u8 {
-        loop {
-            x86_64::instructions::interrupts::disable();
-            match crate::ps2_irq::take() {
-                Ok(Some(byte)) => {
-                    x86_64::instructions::interrupts::enable();
-                    return byte;
-                }
-                Ok(None) => x86_64::instructions::interrupts::enable_and_hlt(),
-                Err(()) => {
-                    x86_64::instructions::interrupts::enable();
-                    fail("input_lost")
-                }
-            }
-        }
+    /// The desktop shown in a framebuffer region, typed key by key.
+    pub struct Desk {
+        live: Live<'static>,
+        screen: &'static mut [u32; scene::SCREEN_PIXELS],
+        saved: &'static [u32; scene::SCREEN_PIXELS],
+        out: Shown,
+        reads: u32,
     }
 
-    pub fn run(width: u64, height: u64, pitch: u64, shifts: (u8, u8, u8), pointer: *mut u8) -> ! {
+    /// Show the desktop, the terminal focused, in the framebuffer. Call once.
+    pub fn open(width: u64, height: u64, pitch: u64, shifts: (u8, u8, u8), pointer: *mut u8) -> Desk {
         // The scene's pixels are 0xAARRGGBB, so the framebuffer must be
         // 32 bpp x8r8g8b8 (the caller checked 32 bpp and 8-bit masks).
         if shifts != (16, 8, 0)
@@ -206,104 +201,180 @@ mod kernel {
                 };
             }
         }
-        let screen = &mut buffers.screen;
-        let mut live = match Live::open(&mut buffers.panel, &mut buffers.terminal, screen) {
+        let live = match Live::open(&mut buffers.panel, &mut buffers.terminal, &mut buffers.screen) {
             Ok(live) => live,
             Err(_) => fail("open"),
         };
-        // SAFETY: region bounds-checked above.
-        unsafe { show(framebuffer, stride, screen) };
+        let out = Shown { framebuffer, stride };
+        out.show(&buffers.screen);
+        Desk {
+            live,
+            screen: &mut buffers.screen,
+            saved: &buffers.saved,
+            out,
+            reads: 0,
+        }
+    }
 
-        crate::ps2_irq::start();
-        serial::write_line("WOLFOS_DESKTOP_LIVE_READY vector=33 layout=tr-q focus=terminal");
-        let lines = loop {
-            match live.byte(next_byte(), screen) {
-                Ok(Step::Nothing) => {}
-                Ok(Step::Read(reads)) => {
-                    // SAFETY: as above.
-                    unsafe { show(framebuffer, stride, screen) };
-                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_TYPED reads={}\n", reads));
-                }
-                Ok(Step::Line(reads)) => {
-                    // SAFETY: as above.
-                    unsafe { show(framebuffer, stride, screen) };
-                    serial::write_fmt(format_args!("WOLFOS_DESKTOP_TYPED reads={}\n", reads));
-                    break reads;
-                }
+    impl Desk {
+        fn after(&mut self, step: Step) -> Step {
+            if let Step::Read(reads) | Step::Line(reads) = step {
+                self.out.show(self.screen);
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_TYPED reads={}\n", reads));
+                self.reads = reads;
+            }
+            step
+        }
+
+        /// One byte from the PS/2 keyboard; what the program read is shown.
+        #[cfg_attr(not(feature = "ps2-desktop-terminal-smoke"), allow(dead_code))]
+        pub fn byte(&mut self, byte: u8) -> Step {
+            match self.live.byte(byte, self.screen) {
+                Ok(step) => self.after(step),
                 Err(_) => fail("key"),
             }
-        };
-        x86_64::instructions::interrupts::disable();
-        let read_ok = live.read() == LIVE_READ;
-        // Read the region back from scanout memory before the full repaint.
-        let mut hash = crate::gfx_raster::scene::Fnv::new();
-        for row in 0..ROWS {
-            for col in 0..COLS {
-                // SAFETY: as above.
-                let pixel = unsafe {
-                    framebuffer
-                        .add((Y0 + row) * stride + X0 + col)
-                        .read_volatile()
-                };
-                hash.bytes(&pixel.to_le_bytes());
+        }
+
+        /// One press or release of a HID usage; what the program read is
+        /// shown.
+        #[cfg_attr(not(feature = "usb-desktop-terminal-smoke"), allow(dead_code))]
+        pub fn hid(&mut self, usage: u16, down: bool) -> Step {
+            match self.live.hid(usage, down, self.screen) {
+                Ok(step) => self.after(step),
+                Err(_) => fail("key"),
             }
         }
-        let scanout_fnv = hash.0;
-        let played = match live.finish(screen) {
-            Ok(played) => played,
-            Err(_) => fail("finish"),
-        };
-        // Restore what was on the screen.
-        // SAFETY: as above.
-        unsafe { show(framebuffer, stride, &buffers.saved) };
-        let mut restored = true;
-        for row in 0..ROWS {
-            for col in 0..COLS {
-                // SAFETY: as above.
-                let pixel = unsafe {
-                    framebuffer
-                        .add((Y0 + row) * stride + X0 + col)
-                        .read_volatile()
-                };
-                restored &= pixel == buffers.saved[row * COLS + col];
+
+        /// The line is done: compare with the host's result, scanout memory
+        /// included, put back what was on the screen, and print the
+        /// evidence line. Halts on any difference.
+        pub fn finish(self, input: &Evidence) {
+            let read_ok = self.live.read() == LIVE_READ;
+            // Read the region back from scanout memory before the full repaint.
+            let mut hash = crate::gfx_raster::scene::Fnv::new();
+            for row in 0..ROWS {
+                for col in 0..COLS {
+                    hash.bytes(&self.out.pixel(row, col).to_le_bytes());
+                }
             }
-        }
-        let (irqs, eois, dropped, poisoned) = crate::ps2_irq::evidence();
-        let matched = read_ok
-            && played.fnv == LIVE_FNV
-            && played.full_fnv == LIVE_FNV
-            && scanout_fnv == LIVE_FNV
-            && played.written == LIVE_WRITTEN
-            && played.repaints == LIVE_REPAINTS;
-        if !matched || !restored || eois != irqs || dropped != 0 || poisoned {
+            let scanout_fnv = hash.0;
+            let Desk { live, screen, saved, out, reads } = self;
+            let played = match live.finish(screen) {
+                Ok(played) => played,
+                Err(_) => fail("finish"),
+            };
+            out.show(saved);
+            let mut restored = true;
+            for row in 0..ROWS {
+                for col in 0..COLS {
+                    restored &= out.pixel(row, col) == saved[row * COLS + col];
+                }
+            }
+            let matched = read_ok
+                && played.fnv == LIVE_FNV
+                && played.full_fnv == LIVE_FNV
+                && scanout_fnv == LIVE_FNV
+                && played.written == LIVE_WRITTEN
+                && played.repaints == LIVE_REPAINTS;
+            if !matched || !restored || input.eois != input.irqs || input.dropped != 0 || input.poisoned {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_LIVE_FAIL stage=compare reads={} read_len={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} written={} repaints={} irqs={} eois={} dropped={}\n",
+                    reads,
+                    played.read_len,
+                    played.fnv,
+                    played.full_fnv,
+                    scanout_fnv,
+                    played.written,
+                    played.repaints,
+                    input.irqs,
+                    input.eois,
+                    input.dropped,
+                ));
+                crate::halt_forever();
+            }
             serial::write_fmt(format_args!(
-                "WOLFOS_DESKTOP_LIVE_FAIL stage=compare reads={} read_len={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} written={} repaints={} irqs={} eois={} dropped={}\n",
-                lines,
+                "WOLFOS_DESKTOP_LIVE_OK keyboard={} layout=tr-q reads={} read={} read_fnv={:#018x} irqs={} eois={} dropped=0 repaints={} written={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} match=1 restored=1 native_accel=0\n",
+                input.keyboard,
+                reads,
                 played.read_len,
+                played.read_fnv,
+                input.irqs,
+                input.eois,
+                played.repaints,
+                played.written,
                 played.fnv,
                 played.full_fnv,
                 scanout_fnv,
-                played.written,
-                played.repaints,
-                irqs,
-                eois,
-                dropped,
             ));
-            crate::halt_forever();
         }
-        serial::write_fmt(format_args!(
-            "WOLFOS_DESKTOP_LIVE_OK keyboard=ps2-irq1 layout=tr-q reads={} read={} read_fnv={:#018x} irqs={} eois={} dropped=0 repaints={} written={} image_fnv={:#018x} full_fnv={:#018x} scanout_fnv={:#018x} match=1 restored=1 native_accel=0\n",
-            lines,
-            played.read_len,
-            played.read_fnv,
+    }
+
+    /// The framebuffer region the desktop is shown in.
+    struct Shown {
+        framebuffer: *mut u32,
+        stride: usize,
+    }
+
+    impl Shown {
+        fn show(&self, pixels: &[u32]) {
+            for row in 0..ROWS {
+                for col in 0..COLS {
+                    // SAFETY: `open` bounds-checked the region and alignment.
+                    unsafe {
+                        self.framebuffer
+                            .add((Y0 + row) * self.stride + X0 + col)
+                            .write_volatile(pixels[row * COLS + col]);
+                    }
+                }
+            }
+        }
+
+        fn pixel(&self, row: usize, col: usize) -> u32 {
+            // SAFETY: as in `show`.
+            unsafe {
+                self.framebuffer
+                    .add((Y0 + row) * self.stride + X0 + col)
+                    .read_volatile()
+            }
+        }
+    }
+
+    /// Wait for the next keyboard byte without missing a wake-up: the
+    /// queue is checked with interrupts off, then `sti; hlt` together.
+    #[cfg(feature = "ps2-desktop-terminal-smoke")]
+    fn next_byte() -> u8 {
+        loop {
+            x86_64::instructions::interrupts::disable();
+            match crate::ps2_irq::take() {
+                Ok(Some(byte)) => {
+                    x86_64::instructions::interrupts::enable();
+                    return byte;
+                }
+                Ok(None) => x86_64::instructions::interrupts::enable_and_hlt(),
+                Err(()) => {
+                    x86_64::instructions::interrupts::enable();
+                    fail("input_lost")
+                }
+            }
+        }
+    }
+
+    /// The desktop terminal on the PS/2 keyboard's IRQ1.
+    #[cfg(feature = "ps2-desktop-terminal-smoke")]
+    pub fn run(width: u64, height: u64, pitch: u64, shifts: (u8, u8, u8), pointer: *mut u8) -> ! {
+        let mut desk = open(width, height, pitch, shifts, pointer);
+        crate::ps2_irq::start();
+        serial::write_line("WOLFOS_DESKTOP_LIVE_READY vector=33 layout=tr-q focus=terminal");
+        while !matches!(desk.byte(next_byte()), Step::Line(_)) {}
+        x86_64::instructions::interrupts::disable();
+        let (irqs, eois, dropped, poisoned) = crate::ps2_irq::evidence();
+        desk.finish(&Evidence {
+            keyboard: "ps2-irq1",
             irqs,
             eois,
-            played.repaints,
-            played.written,
-            played.fnv,
-            played.full_fnv,
-            scanout_fnv,
-        ));
+            dropped,
+            poisoned,
+        });
         crate::halt_forever()
     }
 }
@@ -462,6 +533,78 @@ mod tests {
             live.byte(byte, &mut b.screen).unwrap();
         }
         assert_eq!(live.read(), b"g");
+    }
+
+    /// Boot keyboard reports as QEMU's usb-kbd makes them: QEMU turns each
+    /// key into set-1 bytes and its USB keyboard takes one byte per report
+    /// (a prefix byte gives an unchanged report). Modelled here with the
+    /// kernel's own set-1 decoder holding the modifier bits and key slots.
+    fn usb_reports(keys: &[&str]) -> Vec<(u8, [u8; 6])> {
+        let mut set1 = ps2_set1_hid::Set1::new();
+        let (mut modifiers, mut held) = (0u8, Vec::<u8>::new());
+        let mut reports = Vec::new();
+        for key in keys {
+            for byte in sendkey(key) {
+                for event in set1.feed(byte).as_slice() {
+                    let usage = event.usage as u8;
+                    if (0xe0..=0xe7).contains(&usage) {
+                        let bit = 1 << (usage - 0xe0);
+                        if event.down { modifiers |= bit } else { modifiers &= !bit }
+                    } else if event.down {
+                        held.push(usage);
+                    } else {
+                        held.retain(|held| *held != usage);
+                    }
+                }
+                let mut slots = [0u8; 6];
+                slots[..held.len()].copy_from_slice(&held);
+                reports.push((modifiers, slots));
+            }
+        }
+        reports
+    }
+
+    #[test]
+    fn the_usb_keyboard_types_the_same_line_and_screen() {
+        let mut b = bufs();
+        let mut live = Live::open(&mut b.panel, &mut b.terminal, &mut b.screen).unwrap();
+        let mut diff = usb_boot_hid::BootDiff::new();
+        let mut set1 = ps2_set1_hid::Set1::new();
+        let set1_events: Vec<(u16, bool)> = LIVE_KEYS
+            .iter()
+            .flat_map(|key| sendkey(key))
+            .flat_map(|byte| {
+                set1.feed(byte).as_slice().iter().map(|e| (e.usage, e.down)).collect::<Vec<_>>()
+            })
+            .collect();
+        let mut usb_events = Vec::new();
+        let mut last = Step::Nothing;
+        let reports = usb_reports(&LIVE_KEYS);
+        // One report per set-1 byte: shift-apostrophe gives 4, alt_r-q 6
+        // (Right Alt's E0 prefix comes with its press and its release),
+        // every other key 2.
+        assert_eq!(reports.len(), 28);
+        for (modifiers, keys) in reports {
+            let usb_boot_hid::Outcome::Changes(changes) = diff.feed(modifiers, keys) else {
+                panic!("rollover");
+            };
+            for event in changes.as_slice() {
+                usb_events.push((event.usage, event.down));
+                let step = live.hid(event.usage, event.down, &mut b.screen).unwrap();
+                if step != Step::Nothing {
+                    last = step;
+                }
+            }
+        }
+        assert_eq!(usb_events, set1_events);
+        assert_eq!(last, Step::Line(LIVE_KEYS.len() as u32));
+        assert!(diff.idle());
+        assert_eq!(live.read(), LIVE_READ);
+        let played = live.finish(&mut b.screen).unwrap();
+        assert_eq!(
+            (played.fnv, played.full_fnv, played.written, played.repaints),
+            (LIVE_FNV, LIVE_FNV, LIVE_WRITTEN, LIVE_REPAINTS)
+        );
     }
 
     #[test]

@@ -1633,6 +1633,15 @@ fn configure_hid(
         // 0 signals MSI-X entry 0 at the BSP, which waits for each message
         // before it looks at the event ring.
         let session = controller.interrupts_on()?;
+        // The desktop proof ends the emulator run here: the keyboard stays
+        // served, so the typed-line and teardown evidence below is not
+        // reached.
+        #[cfg(feature = "usb-desktop-terminal-smoke")]
+        {
+            let _ = (&session, press_length, release_length, requests);
+            desktop::run(controller, port.port, slot, index, dci, &mut ring, length);
+        }
+        #[allow(unreachable_code)]
         serial::write_fmt(format_args!(
             "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={} vector={:#x}\n",
             port.port, slot, dci, VECTOR
@@ -1807,6 +1816,20 @@ impl KeyboardService<'_, '_> {
             .report_bytes(self.index, self.length, transfer)?;
         self.reports += 1;
         let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
+        #[cfg(feature = "usb-desktop-terminal-smoke")]
+        {
+            // The desktop takes whole reports and finds the presses and
+            // releases itself; the service keeps the keyboard served after
+            // the line, up to the proof's report budget.
+            if !desktop::REPORTS.push(desktop::pack(&report)) {
+                return Err("report_queue_full");
+            }
+            if self.reports < desktop::MAX_REPORTS {
+                self.queue()?;
+            }
+            return Ok(());
+        }
+        #[allow(unreachable_code)]
         let mut enter = false;
         match self.decoder.feed(report.modifiers, report.keys) {
             Outcome::RollOver => self.rollovers += 1,
@@ -1956,6 +1979,243 @@ unsafe fn edit_line(service: *mut KeyboardService<'_, '_>) -> Result<TypedLine, 
         if !wait_interrupt(seen) {
             return Err("no_interrupt_for_report");
         }
+    }
+}
+
+/// The desktop terminal on the USB keyboard (`usb-desktop-terminal-smoke`).
+///
+/// The same keyboard service as the typed line, but it hands the handler's
+/// reports to the desktop whole, and it is never withdrawn: after the line
+/// the keyboard stays served by the same service and the same outstanding
+/// transfer, with nothing re-armed, which the proof shows with one more key.
+#[cfg(feature = "usb-desktop-terminal-smoke")]
+pub mod desktop {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    use super::{
+        BootKeyboardDecoder, Controller, EOIS, KeyboardService, MSIS, SERVICE, TransferRing,
+        VECTOR, wait_interrupt,
+    };
+    use crate::desktop_terminal_live::{Desk, Evidence, Step};
+    use crate::serial;
+    use crate::usb_boot_hid::{BootDiff, Outcome};
+    use crate::xhci_device::BootKeyboardReport;
+
+    /// Reports the service may take in this proof: the 28 of the typed
+    /// line, the 2 of the key after it, and room for repeats.
+    pub const MAX_REPORTS: u32 = 64;
+    const QUEUE: usize = 32;
+    /// The key pressed after the line, `sendkey a`.
+    const KEPT_USAGE: u16 = 0x04;
+
+    /// Reports from the handler to the foreground, packed as
+    /// `modifiers | keys << 16`: one producer (the handler) and one
+    /// consumer (the foreground with IF=0) on the BSP.
+    pub struct Reports {
+        slots: [AtomicU64; QUEUE],
+        head: AtomicU32,
+        tail: AtomicU32,
+    }
+
+    impl Reports {
+        const fn new() -> Self {
+            Self {
+                slots: [const { AtomicU64::new(0) }; QUEUE],
+                head: AtomicU32::new(0),
+                tail: AtomicU32::new(0),
+            }
+        }
+
+        pub fn push(&self, report: u64) -> bool {
+            let tail = self.tail.load(Ordering::Relaxed);
+            if tail.wrapping_sub(self.head.load(Ordering::Acquire)) as usize >= QUEUE {
+                return false;
+            }
+            self.slots[tail as usize % QUEUE].store(report, Ordering::Relaxed);
+            self.tail.store(tail.wrapping_add(1), Ordering::Release);
+            true
+        }
+
+        fn pop(&self) -> Option<u64> {
+            let head = self.head.load(Ordering::Relaxed);
+            if head == self.tail.load(Ordering::Acquire) {
+                return None;
+            }
+            let report = self.slots[head as usize % QUEUE].load(Ordering::Relaxed);
+            self.head.store(head.wrapping_add(1), Ordering::Release);
+            Some(report)
+        }
+    }
+
+    pub static REPORTS: Reports = Reports::new();
+
+    pub fn pack(report: &BootKeyboardReport) -> u64 {
+        let mut bytes = [0u8; 8];
+        bytes[0] = report.modifiers;
+        bytes[2..].copy_from_slice(&report.keys);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn unpack(report: u64) -> (u8, [u8; 6]) {
+        let bytes = report.to_le_bytes();
+        let mut keys = [0u8; 6];
+        keys.copy_from_slice(&bytes[2..]);
+        (bytes[0], keys)
+    }
+
+    static mut DESK: Option<Desk> = None;
+
+    /// The desktop the keyboard will type into, shown before the
+    /// controller is touched. Call once, on the BSP.
+    pub fn show(desk: Desk) {
+        // SAFETY: called once from kmain on the BSP before `run`; nothing
+        // else names DESK.
+        unsafe { *(&raw mut DESK) = Some(desk) };
+    }
+
+    fn fail(reason: &str) -> ! {
+        serial::write_fmt(format_args!("WOLFOS_DESKTOP_USB_FAIL reason={}\n", reason));
+        crate::halt_forever()
+    }
+
+    /// The service's state, read with IF=0 (the handler is not running).
+    fn check(service: *mut KeyboardService<'_, '_>) {
+        // SAFETY: IF=0 here, so the handler is not running (see `msi`),
+        // and `service` stays published and alive for good.
+        let (error, pending) = unsafe { ((*service).error, (*service).pending) };
+        if let Some(reason) = error {
+            fail(reason);
+        }
+        if pending.is_none() {
+            fail("no_transfer_outstanding");
+        }
+    }
+
+    /// The next report, waiting for the handler with IF=1 if none is queued.
+    fn next_report(service: *mut KeyboardService<'_, '_>) -> (u8, [u8; 6]) {
+        loop {
+            if let Some(report) = REPORTS.pop() {
+                return unpack(report);
+            }
+            check(service);
+            let seen = MSIS.load(Ordering::Acquire);
+            if !wait_interrupt(seen) {
+                fail("no_interrupt_for_report");
+            }
+        }
+    }
+
+    /// Serve the keyboard from the MSI-X handler for good, type the line
+    /// into the desktop terminal, then show that the same service still
+    /// delivers a key. Ends the emulator run.
+    pub(super) fn run(
+        controller: &mut Controller<'_>,
+        port: u8,
+        slot: u8,
+        index: usize,
+        dci: u8,
+        ring: &mut TransferRing,
+        length: u16,
+    ) -> ! {
+        if x86_64::instructions::interrupts::are_enabled() || REPORTS.pop().is_some() {
+            fail("preconditions");
+        }
+        // SAFETY: `show` ran before the controller was touched; BSP only.
+        let Some(mut desk) = (unsafe { (*(&raw mut DESK)).take() }) else {
+            fail("no_desktop");
+        };
+        let (msis, eois) = (MSIS.load(Ordering::Acquire), EOIS.load(Ordering::Acquire));
+        let mut service = KeyboardService {
+            controller,
+            ring,
+            slot,
+            index,
+            dci,
+            length,
+            pending: None,
+            decoder: BootKeyboardDecoder::new(),
+            reports: 0,
+            rollovers: 0,
+            messages: 0,
+            exact: 0,
+            ip_on_wake: 0,
+            error: None,
+        };
+        if let Err(reason) = service.queue() {
+            fail(reason);
+        }
+        let raw: *mut KeyboardService<'_, '_> = &mut service;
+        SERVICE.store(raw.cast(), Ordering::Release);
+        // From here `service` is reached only through `raw`, with IF=0,
+        // and it is never withdrawn: this function does not return.
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_USB_READY port={} slot={} dci={} vector={:#x} layout=tr-q focus=terminal\n",
+            port, slot, dci, VECTOR
+        ));
+        let mut diff = BootDiff::new();
+        let mut line = false;
+        while !line {
+            let (modifiers, keys) = next_report(raw);
+            if let Outcome::Changes(changes) = diff.feed(modifiers, keys) {
+                for event in changes.as_slice() {
+                    // Keys after Enter in the same report belong to no line.
+                    if !line {
+                        line = matches!(desk.hid(event.usage, event.down), Step::Line(_));
+                    }
+                }
+            }
+        }
+        let irqs = MSIS.load(Ordering::Acquire) - msis;
+        desk.finish(&Evidence {
+            keyboard: "usb-xhci-msix",
+            irqs: irqs as usize,
+            eois: (EOIS.load(Ordering::Acquire) - eois) as usize,
+            dropped: 0,
+            poisoned: false,
+        });
+        // SAFETY: IF=0, as in `check`.
+        let line_reports = unsafe { (*raw).reports };
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_USB_KEEP_WAIT reports={} messages={}\n",
+            line_reports, irqs
+        ));
+        // The same service, never withdrawn or re-armed, delivers the next
+        // key: pressed and released, with only releases of the line's last
+        // keys allowed before it.
+        let (mut pressed, mut released) = (false, false);
+        while !released {
+            let (modifiers, keys) = next_report(raw);
+            let Outcome::Changes(changes) = diff.feed(modifiers, keys) else {
+                continue;
+            };
+            for event in changes.as_slice() {
+                match (event.usage, event.down, pressed) {
+                    (KEPT_USAGE, true, false) => pressed = true,
+                    (KEPT_USAGE, false, true) => released = true,
+                    (_, false, false) => {}
+                    _ => fail("unexpected_key_after_line"),
+                }
+            }
+        }
+        // SAFETY: IF=0, as in `check`.
+        let (reports, messages, exact, rollovers, wraps) = unsafe {
+            ((*raw).reports, (*raw).messages, (*raw).exact, (*raw).rollovers, (*raw).ring.wraps)
+        };
+        if !diff.idle() || messages as u64 != MSIS.load(Ordering::Acquire) - msis {
+            fail("kept_key_state");
+        }
+        check(raw);
+        serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_USB_KEPT usage={:#04x} reports={} after_line={} messages={} exact={} rollovers={} ring_wraps={} published=1 withdrawn=0 outstanding=1\n",
+            KEPT_USAGE,
+            reports,
+            reports - line_reports,
+            messages,
+            exact,
+            rollovers,
+            wraps,
+        ));
+        serial::qemu_exit_success()
     }
 }
 
