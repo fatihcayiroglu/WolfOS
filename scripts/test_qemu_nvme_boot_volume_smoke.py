@@ -13,7 +13,7 @@ def good_output() -> str:
     return "\n".join([
         "WOLFOS_BOOT_START",
         "WOLFOS_NVME_BEGIN bdf=00:03.0 vendor=0x1b36 device=0x0010 bar0=0xfebd0000 bus_master_was_on=0",
-        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=512 blocks=2048 record=40-41 a=64-1023 b=1024-1983",
+        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=512 blocks=2048 record=40-41 a=64-1023 b=1024-1983 data=1984-2014",
         "WOLFOS_BOOT_VOLUME_RECORD generation=2 active=b floor=7 loaded_from=1 a=good:0:7 b=pending:3:8",
         f"WOLFOS_BOOT_VOLUME_SLOT slot=a len=100000 sha256={a} manifest_version=7 key_id=1",
         f"WOLFOS_BOOT_VOLUME_SLOT slot=b len=200000 sha256={b} manifest_version=8 key_id=1",
@@ -22,6 +22,8 @@ def good_output() -> str:
         *(f"WOLFOS_RECOVERY_SAY {line}" for line in smoke.RECOVERY_WORDS),
         f"WOLFOS_RECOVERY_SAY_END lines={len(smoke.RECOVERY_WORDS)}",
         *(f"{kind} {text}" for kind, text in smoke.expected_transcript()),
+        f"WOLFOS_RECOVERY_DATA reads={smoke.expected_data_reads()} writes_refused=0 "
+        "volume_writes_refused=0",
         "WOLFOS_BOOT_OK",
         "",
     ])
@@ -51,12 +53,19 @@ class DiskTests(unittest.TestCase):
             self.assertLess(entries_lba + len(array) // smoke.BLOCK - 1, smoke.BLOCKS)
 
     def test_partitions_are_the_wolfos_types_inside_the_usable_range(self):
-        array = self.disk[2 * smoke.BLOCK:2 * smoke.BLOCK + 3 * 128]
-        types = [array[i * 128:i * 128 + 16] for i in range(3)]
-        self.assertEqual(types, [smoke.RECORD_TYPE, smoke.SLOT_A_TYPE, smoke.SLOT_B_TYPE])
+        array = self.disk[2 * smoke.BLOCK:2 * smoke.BLOCK + 4 * 128]
+        types = [array[i * 128:i * 128 + 16] for i in range(4)]
+        self.assertEqual(
+            types, [smoke.RECORD_TYPE, smoke.SLOT_A_TYPE, smoke.SLOT_B_TYPE, smoke.DATA_TYPE]
+        )
         # Mixed-endian on disk, as boot_volume::guid stores it.
         self.assertEqual(smoke.SLOT_A_TYPE.hex(), "701e3c5a2d9b614f8e471d0c6a2b9f31")
-        for first, last in (smoke.RECORD, smoke.SLOT_A, smoke.SLOT_B):
+        self.assertEqual(smoke.DATA_TYPE.hex(), "701e3c5a2d9b614f8e471d0c6a2b9f33")
+        extents = (smoke.RECORD, smoke.SLOT_A, smoke.SLOT_B, smoke.DATA)
+        for index, (first, last) in enumerate(extents):
+            for other_first, other_last in extents[index + 1:]:
+                self.assertTrue(last < other_first or other_last < first)
+        for first, last in extents:
             self.assertGreaterEqual(first, smoke.FIRST_USABLE)
             self.assertLessEqual(last, smoke.LAST_USABLE)
 
@@ -77,6 +86,24 @@ class DiskTests(unittest.TestCase):
             self.assertEqual(head[8:65], smoke.manifest(version, data))
             self.assertEqual(head[65:], bytes(smoke.BLOCK - 65))
             self.assertEqual(hashlib.sha256(data).digest(), head[29:61])
+
+    def test_the_data_partition_holds_the_wolffs_volume_the_wolffs_validator_reads(self):
+        import qemu_nvme_wolffs_smoke as wolffs
+        first, last = smoke.DATA
+        volume = self.disk[first * smoke.BLOCK:(last + 1) * smoke.BLOCK]
+        generation, slot, files, _ = wolffs.read_volume(volume)
+        self.assertEqual((generation, slot), (smoke.WOLFFS_GENERATION, 1))
+        self.assertEqual(files, dict(smoke.DATA_FILES))
+        # One file to show, one that is not text, one too large to show.
+        self.assertTrue(all(0x20 <= b <= 0x7e or b == 0x0a for b in smoke.NOTE))
+        self.assertGreater(max(map(len, smoke.NOTE_LINES)), smoke.SHOW_WIDTH)
+        self.assertFalse(all(0x20 <= b <= 0x7e for b in smoke.PHOTO))
+        self.assertGreater(len(smoke.BACKUP), smoke.SHOW_MAX)
+
+    def test_data_reads_count_three_per_mount_and_the_shown_files(self):
+        # files, show notes (1 block), show photo (1), show backup (too
+        # large, not read), show diary (missing).
+        self.assertEqual(smoke.expected_data_reads(), 3 + (3 + 1) + (3 + 1) + 3 + 3)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -170,7 +197,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 8)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 13)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -185,9 +212,34 @@ class EvidenceTests(unittest.TestCase):
             ("WOLFOS_RECOVERY_CONSOLE_READY input=COM1\n", ""),
             ("WOLFOS_RECOVERY_ACT act=power_off\n",
              "WOLFOS_RECOVERY_CONSOLE_ERROR reason=input_timeout\n"),
+            ("WOLFOS_RECOVERY_OUT 3 files, 5216 bytes", "WOLFOS_RECOVERY_OUT 2 files, 5216 bytes"),
+            ("WOLFOS_RECOVERY_OUT  all times please ok\n", ""),
+            ("Wi-Fi: home-5g", "Wi-Fi: home-6g"),
+            ("photo.png is not plain text", "photo.png is plain text"),
+            ("There is no file named diary.txt.", "This disk has no WolfOS data partition."),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_data_reads_and_refused_writes_must_match(self):
+        line = (f"WOLFOS_RECOVERY_DATA reads={smoke.expected_data_reads()} writes_refused=0 "
+                "volume_writes_refused=0\n")
+        for new in (
+            "",
+            line.replace("reads=17", "reads=16"),
+            line.replace("writes_refused=0 ", "writes_refused=1 "),
+            line.replace("volume_writes_refused=0", "volume_writes_refused=1"),
+            line + line,
+        ):
+            with self.subTest(new=new):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(line, new)))
+        early = good_output().replace(line, "").replace(
+            "WOLFOS_RECOVERY_CONSOLE_READY", line + "WOLFOS_RECOVERY_CONSOLE_READY")
+        self.assertIsNotNone(smoke.check_evidence(early))
+        changed = good_output().replace("data=1984-2014", "data=1984-2013")
+        self.assertIsNotNone(smoke.check_evidence(changed))
+        missing = good_output().replace(" data=1984-2014", " data=none")
+        self.assertIsNotNone(smoke.check_evidence(missing))
 
     def test_a_second_act_or_console_lines_after_boot_ok_fail(self):
         self.assertIsNotNone(

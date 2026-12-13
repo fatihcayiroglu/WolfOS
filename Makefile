@@ -991,6 +991,7 @@ test:
 	cargo test --bin boot-image-check-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
 	$(OUT)/line_input_tests
 	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests

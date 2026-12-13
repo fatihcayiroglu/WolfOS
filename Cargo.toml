@@ -25,6 +25,10 @@ path = "kernel/src/boot_volume.rs"
 name = "recovery-tests"
 path = "kernel/src/recovery.rs"
 
+[[bin]]
+name = "recovery-data-tests"
+path = "kernel/src/recovery_data.rs"
+
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
