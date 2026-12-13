@@ -157,6 +157,7 @@ mod shell_command;
 mod boot_image_check;
 mod boot_slots;
 mod boot_volume;
+mod recovery;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
