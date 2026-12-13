@@ -577,6 +577,121 @@ impl VtdUnitState {
     }
 }
 
+/// Count VT-d units this OS enabled, from present-state snapshots
+/// taken immediately before and after the OS's own enable writes.
+/// Units pair by `(segment, register_base)`; only a
+/// disabled→enabled transition on GSTS TE counts.
+/// Firmware-pre-enabled units count toward `declared` only.
+/// Reverse transitions (including RTPS regression), unpaired
+/// units, and duplicate keys fail closed with `DeviceMismatch`.
+/// Returns `(os_enabled, declared)` for `dma_validator::GateCounts`.
+/// Interrupt-remapping enablement has no GSTS readback decoded
+/// here and remains a separate deferred producer.
+///
+/// `declared` is the paired-snapshot count, not the ACPI
+/// `DeclaredUnits` total: the producer must require key-set
+/// equality with `DeclaredUnits` and fresh reads bracketing its
+/// own writes — stale or cherry-picked snapshot pairs are
+/// indistinguishable to this pure counter.
+pub fn count_vtd_os_enabled(
+    before: &[VtdUnitState],
+    after: &[VtdUnitState],
+) -> Result<(u32, u32), IommuError> {
+    if before.len() != after.len() || before.is_empty() {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let declared =
+        u32::try_from(before.len()).map_err(|_| IommuError::DeviceMismatch)?;
+    for (index, a) in after.iter().enumerate() {
+        if after[..index]
+            .iter()
+            .any(|o| o.segment == a.segment && o.register_base == a.register_base)
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+    }
+    let mut enabled = 0u32;
+    for (index, b) in before.iter().enumerate() {
+        if before[..index]
+            .iter()
+            .any(|o| o.segment == b.segment && o.register_base == b.register_base)
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let a = after
+            .iter()
+            .find(|a| a.segment == b.segment && a.register_base == b.register_base)
+            .ok_or(IommuError::DeviceMismatch)?;
+        if b.root_table_set && !a.root_table_set {
+            return Err(IommuError::DeviceMismatch);
+        }
+        match (b.translation_enabled, a.translation_enabled) {
+            (false, true) => enabled += 1,
+            (true, true) | (false, false) => {}
+            (true, false) => return Err(IommuError::DeviceMismatch),
+        }
+    }
+    Ok((enabled, declared))
+}
+
+/// Count AMD-Vi units this OS enabled, from present-state
+/// snapshots taken immediately before and after the OS's own
+/// enable writes. Units pair by `(segment, register_base)`; only
+/// a disabled→enabled transition on the IommuEn bit counts.
+/// Firmware-pre-enabled units count toward `declared` only.
+/// Reverse transitions, unpaired units, duplicate keys, and
+/// extended-feature/depth drift between paired snapshots fail
+/// closed with `DeviceMismatch`. Returns `(os_enabled,
+/// declared)` for `dma_validator::GateCounts`.
+///
+/// `declared` is the paired-snapshot count, not the ACPI
+/// `DeclaredUnits` total: the producer must require key-set
+/// equality with `DeclaredUnits` and fresh reads bracketing its
+/// own writes — stale or cherry-picked snapshot pairs are
+/// indistinguishable to this pure counter.
+pub fn count_amdvi_os_enabled(
+    before: &[AmdViUnitState],
+    after: &[AmdViUnitState],
+) -> Result<(u32, u32), IommuError> {
+    if before.len() != after.len() || before.is_empty() {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let declared =
+        u32::try_from(before.len()).map_err(|_| IommuError::DeviceMismatch)?;
+    for (index, a) in after.iter().enumerate() {
+        if after[..index]
+            .iter()
+            .any(|o| o.segment == a.segment && o.register_base == a.register_base)
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+    }
+    let mut enabled = 0u32;
+    for (index, b) in before.iter().enumerate() {
+        if before[..index]
+            .iter()
+            .any(|o| o.segment == b.segment && o.register_base == b.register_base)
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let a = after
+            .iter()
+            .find(|a| a.segment == b.segment && a.register_base == b.register_base)
+            .ok_or(IommuError::DeviceMismatch)?;
+        if a.extended_features != b.extended_features
+            || a.host_translation_levels != b.host_translation_levels
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+        match (b.firmware_enabled, a.firmware_enabled) {
+            (false, true) => enabled += 1,
+            (true, true) | (false, false) => {}
+            (true, false) => return Err(IommuError::DeviceMismatch),
+        }
+    }
+    Ok((enabled, declared))
+}
+
 /// Validated AMD-Vi unit metadata plus a register snapshot. `extended_features`
 /// is preserved verbatim; unknown feature bits are never treated as support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1882,6 +1997,135 @@ mod tests {
             VtdUnitState::from_snapshot(1 << 40, 40, 2, 0),
             Err(IommuError::InvalidRegisterBase)
         );
+    }
+
+    #[test]
+    fn os_enablement_counts_only_observed_transitions() {
+        let vtd = |segment, register_base, on| VtdUnitState {
+            register_base,
+            segment,
+            translation_enabled: on,
+            root_table_set: on,
+        };
+        // Firmware-on unit does not count; the OS transition does.
+        let before = [vtd(0, 0x1000, false), vtd(1, 0x2000, true)];
+        let after = [vtd(0, 0x1000, true), vtd(1, 0x2000, true)];
+        assert_eq!(count_vtd_os_enabled(&before, &after), Ok((1, 2)));
+        assert_eq!(count_vtd_os_enabled(&before, &before), Ok((0, 2)));
+        // Reverse transition fails closed.
+        assert_eq!(
+            count_vtd_os_enabled(&after, &before),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Unpaired unit fails closed.
+        let mut unpaired = after;
+        unpaired[1] = vtd(2, 0x3000, true);
+        assert_eq!(
+            count_vtd_os_enabled(&before, &unpaired),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Duplicate keys fail closed.
+        let dup = [vtd(0, 0x1000, false), vtd(0, 0x1000, true)];
+        assert_eq!(
+            count_vtd_os_enabled(&dup, &dup),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Empty snapshot sets refuse: no declared units, no proof.
+        assert_eq!(
+            count_vtd_os_enabled(&[], &[]),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Discriminating duplicate fixture: without the duplicate
+        // guard this pair would count (2, 2).
+        let dup_before = [vtd(0, 0x1000, false), vtd(0, 0x1000, false)];
+        let dup_after = [vtd(0, 0x1000, true), vtd(0, 0x1000, true)];
+        assert_eq!(
+            count_vtd_os_enabled(&dup_before, &dup_after),
+            Err(IommuError::DeviceMismatch)
+        );
+        // After-only duplicate key fails closed explicitly.
+        let distinct_before = [vtd(0, 0x1000, false), vtd(1, 0x2000, false)];
+        assert_eq!(
+            count_vtd_os_enabled(&distinct_before, &dup_after),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Length mismatch fails closed.
+        assert_eq!(
+            count_vtd_os_enabled(&distinct_before[..1], &after),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Pairing keys are conjunctive: segment alone and base
+        // alone each discriminate.
+        let seg_before = [vtd(0, 0x1000, false), vtd(1, 0x1000, false)];
+        let seg_after = [vtd(0, 0x1000, true), vtd(1, 0x1000, false)];
+        assert_eq!(count_vtd_os_enabled(&seg_before, &seg_after), Ok((1, 2)));
+        let base_before = [vtd(0, 0x1000, false), vtd(0, 0x2000, false)];
+        let base_after = [vtd(0, 0x1000, false), vtd(0, 0x2000, true)];
+        assert_eq!(count_vtd_os_enabled(&base_before, &base_after), Ok((1, 2)));
+        // RTPS is not the counted field (a field swap would count
+        // 0 here), and RTPS regression fails closed.
+        let rtps_before = [VtdUnitState {
+            register_base: 0x1000,
+            segment: 0,
+            translation_enabled: false,
+            root_table_set: true,
+        }];
+        let rtps_after = [VtdUnitState {
+            register_base: 0x1000,
+            segment: 0,
+            translation_enabled: true,
+            root_table_set: true,
+        }];
+        assert_eq!(count_vtd_os_enabled(&rtps_before, &rtps_after), Ok((1, 1)));
+        let rtps_regressed = [VtdUnitState {
+            register_base: 0x1000,
+            segment: 0,
+            translation_enabled: true,
+            root_table_set: false,
+        }];
+        assert_eq!(
+            count_vtd_os_enabled(&rtps_before, &rtps_regressed),
+            Err(IommuError::DeviceMismatch)
+        );
+
+        let amd = |segment, register_base, on| AmdViUnitState {
+            register_base,
+            segment,
+            extended_features: 0,
+            host_translation_levels: 4,
+            firmware_enabled: on,
+            event_log_enabled: false,
+        };
+        let before = [amd(0, 0x1000, false), amd(1, 0x2000, true)];
+        let after = [amd(0, 0x1000, true), amd(1, 0x2000, true)];
+        assert_eq!(count_amdvi_os_enabled(&before, &after), Ok((1, 2)));
+        assert_eq!(
+            count_amdvi_os_enabled(&after, &before),
+            Err(IommuError::DeviceMismatch)
+        );
+        // AMD mirror guards: empty, duplicate, length, drift.
+        assert_eq!(
+            count_amdvi_os_enabled(&[], &[]),
+            Err(IommuError::DeviceMismatch)
+        );
+        let amd_dup_before = [amd(0, 0x1000, false), amd(0, 0x1000, false)];
+        let amd_dup_after = [amd(0, 0x1000, true), amd(0, 0x1000, true)];
+        assert_eq!(
+            count_amdvi_os_enabled(&amd_dup_before, &amd_dup_after),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(
+            count_amdvi_os_enabled(&before[..1], &after),
+            Err(IommuError::DeviceMismatch)
+        );
+        let mut drifted = after[0];
+        drifted.extended_features = 1;
+        assert_eq!(
+            count_amdvi_os_enabled(&before[..1], &[drifted]),
+            Err(IommuError::DeviceMismatch)
+        );
+        // No transition: declared only, token validation refuses.
+        assert_eq!(count_amdvi_os_enabled(&before[..1], &before[..1]), Ok((0, 1)));
     }
 
     #[test]

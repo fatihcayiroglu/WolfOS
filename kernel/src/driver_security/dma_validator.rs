@@ -72,7 +72,11 @@ use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 /// have set first) is not sufficient — a unit counts only when
 /// this OS performed the enable operation and then observed the
 /// disabled→enabled transition in readback. Present-state
-/// snapshots alone fabricate OS enablement.
+/// snapshots alone fabricate OS enablement. The counting half
+/// exists (`iommu_backend::count_vtd_os_enabled` /
+/// `count_amdvi_os_enabled` over before/after snapshot pairs
+/// around OS enable writes); the runtime enable writes and their
+/// QEMU proof are the deferred producer half.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GateCounts {
     pub(super) units_enabled: u32,

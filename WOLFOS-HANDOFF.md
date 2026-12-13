@@ -182,7 +182,14 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   malformed entries fail closed anywhere, winning enumeration
   cap 64 with completeness flag) over a shared entry scan;
   `contains_device` refactored onto it unchanged in behavior.
-  Host: 102/102. PR #454 (DMAR) CI pending at checkpoint.
+  Host: 102/102. PR #454 (DMAR) CI SUCCESS.
+  Follow-up (2026-12-13, stacked on IVRS): OS-enablement
+  transition counters — `count_vtd_os_enabled` /
+  `count_amdvi_os_enabled` pair before/after unit snapshots by
+  (segment, register_base) and count only disabled→enabled
+  transitions (firmware-on never counts; reverse/unpaired/
+  duplicate keys fail closed). Host: 105/105. Runtime enable
+  writes + QEMU proof remain the deferred producer half.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

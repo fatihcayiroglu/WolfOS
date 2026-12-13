@@ -119,7 +119,12 @@ production yet, so DMA stays denied and nothing binds.
   These report *present* hardware state only; they do not prove OS
   enablement (firmware may have enabled first). A `GateCounts`
   producer must still perform the enable operations and count
-  units whose readback transitions because of them.
+  units whose readback transitions because of them. The counting
+  half now lands: `count_vtd_os_enabled`/`count_amdvi_os_enabled`
+  pair before/after snapshots by (segment, register_base) and
+  count only disabled→enabled transitions (reverse/unpaired/
+  duplicate fail closed), host-tested. Runtime enable writes
+  with QEMU proof remain the deferred producer half.
   Status 2026-12-13 (DMAR): `acpi_tables::dmar_isolation_group`
   resolves which DMAR unit claims a PCI function in a segment
   (single-hop endpoint scopes only; sub-hierarchy presence blocks
