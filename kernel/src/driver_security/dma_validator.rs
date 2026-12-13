@@ -67,6 +67,12 @@ use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 /// cannot observe. Every pair must cover fully and non-zero, or no
 /// token is minted. Firmware-enabled state must never be reported
 /// here: `units_enabled` counts only units this OS enabled.
+/// Transition rule: counting *present-state* readbacks (e.g.
+/// `VtdUnitState::translation_enabled`, whose bit firmware may
+/// have set first) is not sufficient — a unit counts only when
+/// this OS performed the enable operation and then observed the
+/// disabled→enabled transition in readback. Present-state
+/// snapshots alone fabricate OS enablement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GateCounts {
     pub(super) units_enabled: u32,

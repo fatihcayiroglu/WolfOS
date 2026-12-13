@@ -117,6 +117,9 @@ impl FirmwareIommuBackend {
 
 /// VT-d Global Status TES: firmware left DMA remapping switched on.
 pub const VTD_GSTS_TRANSLATION_ENABLED: u32 = 1 << 31;
+/// VT-d Global Status RTPS: a root-table pointer has been set.
+/// (Same bit the VT-d QEMU smoke polls after setting RTADDR.)
+pub const VTD_GSTS_ROOT_TABLE_SET: u32 = 1 << 30;
 /// AMD-Vi Control IommuEn: firmware left the unit switched on.
 pub const AMDVI_CONTROL_IOMMU_ENABLE: u64 = 1;
 const AMDVI_EFR_HATS_SHIFT: u32 = 10;
@@ -136,6 +139,10 @@ pub struct AmdViUnitState {
     /// Highest host page-table depth the unit walks (4, 5 or 6).
     pub host_translation_levels: u8,
     pub firmware_enabled: bool,
+    /// CONTROL EventLogEn as read back: the event log is currently
+    /// enabled in hardware. Like `firmware_enabled` this is
+    /// present state at snapshot time, not proof of who enabled it.
+    pub event_log_enabled: bool,
 }
 
 impl AmdViUnitState {
@@ -166,6 +173,7 @@ impl AmdViUnitState {
             extended_features,
             host_translation_levels: 4 + hats as u8,
             firmware_enabled: control & AMDVI_CONTROL_IOMMU_ENABLE != 0,
+            event_log_enabled: control & AMDVI_CONTROL_EVENT_LOG_ENABLE != 0,
         })
     }
 }
@@ -520,6 +528,51 @@ impl VtdCapabilities {
             domain_count: 1_u32 << (4 + 2 * domain_bits),
             interrupt_remapping: ecap & (1 << 3) != 0,
             extended_interrupt_mode: ecap & (1 << 4) != 0,
+        })
+    }
+}
+
+/// Read-only VT-d Global Status snapshot. The fields report
+/// *current* hardware state read back from GSTS bits (TE, RTPS) —
+/// the same bits the detection probe and VT-d smoke already poll.
+/// They do not prove the OS enabled anything: firmware may have
+/// left translation on, which is the `firmware_enabled` state
+/// detection records separately. A future `GateCounts` producer
+/// must count units this OS enabled by performing the enable
+/// operation and observing the transition in readbacks like this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdUnitState {
+    pub register_base: u64,
+    pub segment: u16,
+    /// GSTS TE: DMA translation is currently enabled in hardware
+    /// (may be firmware's doing — see the struct doc).
+    pub translation_enabled: bool,
+    /// GSTS RTPS: a root-table pointer has been set (likewise
+    /// present state only, not proof this OS set it).
+    pub root_table_set: bool,
+}
+
+impl VtdUnitState {
+    pub fn from_snapshot(
+        register_base: u64,
+        physical_address_width: u8,
+        segment: u16,
+        gsts: u32,
+    ) -> Result<Self, IommuError> {
+        validate_register_window(
+            register_base,
+            physical_address_width,
+            VTD_MIN_REGISTER_WINDOW,
+        )?;
+        // All-ones reads mean nothing decoded the aperture (master abort).
+        if gsts == u32::MAX {
+            return Err(IommuError::UnresponsiveRegisters);
+        }
+        Ok(Self {
+            register_base,
+            segment,
+            translation_enabled: gsts & VTD_GSTS_TRANSLATION_ENABLED != 0,
+            root_table_set: gsts & VTD_GSTS_ROOT_TABLE_SET != 0,
         })
     }
 }
@@ -1751,12 +1804,26 @@ mod tests {
         let state = AmdViUnitState::from_snapshot(0xfed8_0000, 48, 0, qemu_efr, 0, 0x8).unwrap();
         assert_eq!(state.host_translation_levels, 6);
         assert!(!state.firmware_enabled);
+        assert!(!state.event_log_enabled);
         assert_eq!(state.extended_features, qemu_efr);
 
         let enabled = AmdViUnitState::from_snapshot(0xfed8_0000, 48, 1, 0, 0x1001, 0).unwrap();
         assert_eq!(enabled.host_translation_levels, 4);
         assert!(enabled.firmware_enabled);
+        assert!(!enabled.event_log_enabled);
         assert_eq!(enabled.segment, 1);
+
+        // CONTROL bits 0+2: unit and event log both currently on.
+        let event_log_on =
+            AmdViUnitState::from_snapshot(0xfed8_0000, 48, 1, 0, 0x5, 0).unwrap();
+        assert!(event_log_on.firmware_enabled);
+        assert!(event_log_on.event_log_enabled);
+
+        // Event-log-only (bit 2): the fields decode independently.
+        let event_only =
+            AmdViUnitState::from_snapshot(0xfed8_0000, 48, 1, 0, 0x4, 0).unwrap();
+        assert!(!event_only.firmware_enabled);
+        assert!(event_only.event_log_enabled);
 
         assert_eq!(
             AmdViUnitState::from_snapshot(0xfed8_0000, 48, 0, 3 << 10, 0, 0),
@@ -1774,6 +1841,45 @@ mod tests {
         );
         assert_eq!(
             AmdViUnitState::from_snapshot(1 << 40, 40, 0, 0, 0, 0),
+            Err(IommuError::InvalidRegisterBase)
+        );
+    }
+
+    #[test]
+    fn vtd_unit_state_decodes_gsts_present_state_and_refuses_dead_registers() {
+        let off = VtdUnitState::from_snapshot(0xfed9_0000, 48, 2, 0).unwrap();
+        assert_eq!(off.register_base, 0xfed9_0000);
+        assert_eq!(off.segment, 2);
+        assert!(!off.translation_enabled);
+        assert!(!off.root_table_set);
+
+        // Literal bits lock the constant values themselves
+        // (TE = bit 31, RTPS = bit 30), independent of the consts.
+        let on = VtdUnitState::from_snapshot(0xfed9_0000, 48, 2, 0xC000_0000).unwrap();
+        assert!(on.translation_enabled);
+        assert!(on.root_table_set);
+
+        // TE-only: each bit decodes independently.
+        let te_only = VtdUnitState::from_snapshot(0xfed9_0000, 48, 2, 0x8000_0000).unwrap();
+        assert!(te_only.translation_enabled);
+        assert!(!te_only.root_table_set);
+
+        // Each bit decodes independently; other GSTS bits are ignored.
+        let root_only =
+            VtdUnitState::from_snapshot(0xfed9_0000, 48, 2, 0x4000_0001).unwrap();
+        assert!(!root_only.translation_enabled);
+        assert!(root_only.root_table_set);
+
+        assert_eq!(
+            VtdUnitState::from_snapshot(0xfed9_0000, 48, 2, u32::MAX),
+            Err(IommuError::UnresponsiveRegisters)
+        );
+        assert_eq!(
+            VtdUnitState::from_snapshot(0xfed9_0800, 48, 2, 0),
+            Err(IommuError::InvalidRegisterBase)
+        );
+        assert_eq!(
+            VtdUnitState::from_snapshot(1 << 40, 40, 2, 0),
             Err(IommuError::InvalidRegisterBase)
         );
     }

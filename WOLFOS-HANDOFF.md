@@ -160,6 +160,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   group arrive as caller `GateCounts` (residual contract, no honest
   producer yet). Host: 96/96; kernel default + both smoke feature
   checks clean, no new warnings. No production caller; DMA denied.
+  Follow-up (2026-12-13, stacked on validator): unit-state readback
+  decoders — `VtdUnitState` (GSTS TE/RTPS present state) and
+  `AmdViUnitState::event_log_enabled` (CONTROL bit 2), host-tested
+  with literal-bit and bit-independence cases. Present state only:
+  firmware may have enabled first, so honest `GateCounts` still
+  require a future enable-and-observe-transition producer.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

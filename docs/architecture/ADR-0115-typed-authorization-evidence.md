@@ -113,6 +113,13 @@ production yet, so DMA stays denied and nothing binds.
   deferred: honest `GateCounts` producers (OS unit/int-remap
   register readbacks, isolation-group audit from ACPI scopes plus
   hardware reads) and boot-path wiring. No production caller;
+  Status 2026-12-13 (later still): unit-state readback decoders
+  land — `VtdUnitState` (GSTS TE/RTPS) and
+  `AmdViUnitState::event_log_enabled` (CONTROL bit 2), host-tested.
+  These report *present* hardware state only; they do not prove OS
+  enablement (firmware may have enabled first). A `GateCounts`
+  producer must still perform the enable operations and count
+  units whose readback transitions because of them.
   DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.
