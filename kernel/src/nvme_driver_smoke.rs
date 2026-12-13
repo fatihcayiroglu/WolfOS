@@ -827,7 +827,7 @@ impl<'a> Volume<'a> {
     }
 }
 
-#[cfg(feature = "nvme-boot-volume-smoke")]
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
 impl Frames {
     /// A page the device never transfers into, for the caller's scratch.
     pub(crate) fn scratch(&self) -> &'static mut [u8; PAGE_BYTES] {
@@ -868,5 +868,81 @@ impl crate::boot_volume::BlockDevice for Volume<'_> {
     fn write(&mut self, _lba: u64, _block: &[u8]) -> Result<(), crate::boot_volume::IoError> {
         self.writes_refused += 1;
         Err(crate::boot_volume::IoError)
+    }
+}
+
+/// The namespace as a writable block device for the WolfFS proof: one
+/// polled command per block through a kernel frame, and a real NVMe Flush.
+#[cfg(feature = "nvme-wolffs-smoke")]
+pub(crate) struct Writable<'a> {
+    controller: &'a mut Controller,
+    frames: &'a Frames,
+    pub(crate) reads: u64,
+    pub(crate) writes: u64,
+    pub(crate) flushes: u64,
+}
+
+#[cfg(feature = "nvme-wolffs-smoke")]
+impl<'a> Writable<'a> {
+    pub(crate) fn new(controller: &'a mut Controller, frames: &'a Frames) -> Self {
+        Self {
+            controller,
+            frames,
+            reads: 0,
+            writes: 0,
+            flushes: 0,
+        }
+    }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.controller.namespace.block_bytes as usize
+    }
+
+    pub(crate) fn blocks(&self) -> u64 {
+        self.controller.namespace.size_blocks
+    }
+
+    fn fits(&self, lba: u64, len: usize) -> bool {
+        let size = self.block_bytes();
+        len == size && size <= PAGE_BYTES && lba < self.blocks()
+    }
+
+    pub(crate) fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), &'static str> {
+        if !self.fits(lba, block.len()) {
+            return Err("read_shape");
+        }
+        let page = self.frames.page(DATA_A);
+        page.fill(MARK);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        self.controller.io.require(regs, "read_failed", |cid| {
+            layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
+        })?;
+        block.copy_from_slice(&page[..block.len()]);
+        self.reads += 1;
+        Ok(())
+    }
+
+    pub(crate) fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), &'static str> {
+        if !self.fits(lba, block.len()) {
+            return Err("write_shape");
+        }
+        let page = self.frames.page(DATA_C);
+        page.fill(MARK);
+        page[..block.len()].copy_from_slice(block);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_C]);
+        self.controller.io.require(regs, "write_failed", |cid| {
+            layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1)
+        })?;
+        self.writes += 1;
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
+        let regs = self.controller.regs;
+        self.controller
+            .io
+            .require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
+        self.flushes += 1;
+        Ok(())
     }
 }
