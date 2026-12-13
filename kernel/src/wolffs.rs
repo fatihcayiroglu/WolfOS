@@ -1,9 +1,11 @@
 //! WolfFS v0: a small crash-consistent file store on a block device (P2).
 //!
 //! Every change is one transaction that never writes over committed data:
-//! the new file contents and a new directory go to free blocks first, and
-//! the change takes effect only when a new superblock is written into the
-//! slot that does not hold the committed one. Power lost at any write leaves
+//! the new file contents and a new directory go to free blocks first and
+//! are flushed, and the change takes effect only when a new superblock is
+//! written into the slot that does not hold the committed one, and flushed.
+//! The flushes matter on a disk with a volatile write cache, which may
+//! otherwise store the superblock before the directory it names. Power lost at any write leaves
 //! the volume mounting as exactly the state before the change or, once the
 //! superblock write is complete, exactly the state after it.
 //!
@@ -44,8 +46,11 @@ pub trait Disk {
     fn blocks(&self) -> u64;
     /// Read exactly one block.
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
-    /// Write exactly one block.
+    /// Write exactly one block. It may sit in a volatile cache, and reach
+    /// the medium in any order with other unflushed writes, until `flush`.
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
+    /// Return only once every completed write is on the medium.
+    fn flush(&mut self) -> Result<(), IoError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +273,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
     let empty_crc = crc32(scratch);
     dev.write(SLOTS, scratch)?;
     dev.write(1, scratch)?;
+    dev.flush()?;
     Super {
         generation: 1,
         block_size: size as u32,
@@ -278,6 +284,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
     }
     .encode(scratch);
     dev.write(0, scratch)?;
+    dev.flush()?;
     Ok(())
 }
 
@@ -439,6 +446,9 @@ impl Volume {
         }
         let directory_crc = crc32(scratch);
         dev.write(block, scratch)?;
+        // The data and the directory must be on the medium before any
+        // superblock names them.
+        dev.flush()?;
         let slot = 1 - self.slot;
         Super {
             generation,
@@ -449,7 +459,7 @@ impl Volume {
             files,
         }
         .encode(scratch);
-        if dev.write(slot, scratch).is_err() {
+        if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
             self.stale = true;
             return Err(Error::Remount);
         }
@@ -550,6 +560,10 @@ mod tests {
         tear: Tear,
         writes: Vec<u64>,
         fail_read: Option<u64>,
+        /// Writes since the last flush, with each block's earlier contents:
+        /// any of them may be lost at a power cut.
+        pending: Vec<(u64, Vec<u8>)>,
+        flushes: usize,
     }
 
     impl Mem {
@@ -561,6 +575,8 @@ mod tests {
                 tear: Tear::FirstHalf,
                 writes: Vec::new(),
                 fail_read: None,
+                pending: Vec::new(),
+                flushes: 0,
             }
         }
         fn block(&mut self, lba: u64) -> &mut [u8] {
@@ -588,12 +604,15 @@ mod tests {
             match self.writes_left {
                 Some(0) => {
                     // The power goes during this write.
+                    let old = self.block(lba).to_vec();
+                    self.pending.push((lba, old));
                     let half = self.size / 2;
                     match self.tear {
                         Tear::Nothing => {}
                         Tear::FirstHalf => self.block(lba)[..half].copy_from_slice(&block[..half]),
                         Tear::SecondHalf => self.block(lba)[half..].copy_from_slice(&block[half..]),
                         Tear::Garbage => self.block(lba).fill(0xa5),
+                        Tear::Whole => self.block(lba).copy_from_slice(block),
                     }
                     self.writes_left = None;
                     self.fail_read = Some(u64::MAX);
@@ -604,7 +623,17 @@ mod tests {
                 None => {}
             }
             self.writes.push(lba);
+            let old = self.block(lba).to_vec();
+            self.pending.push((lba, old));
             self.block(lba).copy_from_slice(block);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            if self.fail_read == Some(u64::MAX) {
+                return Err(IoError);
+            }
+            self.pending.clear();
+            self.flushes += 1;
             Ok(())
         }
     }
@@ -619,7 +648,31 @@ mod tests {
                 tear: self.tear,
                 writes: Vec::new(),
                 fail_read: None,
+                pending: Vec::new(),
+                flushes: 0,
             }
+        }
+
+        /// Every disk the power cut may have left: each subset of the
+        /// unflushed writes lost.
+        fn outcomes(&self) -> Vec<Self> {
+            let lbas: Vec<u64> = self.pending.iter().map(|(lba, _)| *lba).collect();
+            assert!(
+                lbas.iter().enumerate().all(|(i, a)| !lbas[i + 1..].contains(a)),
+                "a block written twice between flushes: {lbas:?}"
+            );
+            assert!(self.pending.len() <= 12, "{}", self.pending.len());
+            (0u32..1 << self.pending.len())
+                .map(|lost| {
+                    let mut disk = self.restarted();
+                    for (bit, (lba, old)) in self.pending.iter().enumerate() {
+                        if lost & (1 << bit) != 0 {
+                            disk.block(*lba).copy_from_slice(old);
+                        }
+                    }
+                    disk
+                })
+                .collect()
         }
     }
 
@@ -630,6 +683,8 @@ mod tests {
         FirstHalf,
         SecondHalf,
         Garbage,
+        /// The write lands whole but the power goes before it is flushed.
+        Whole,
     }
 
     fn fresh(blocks: u64) -> (Mem, Volume, Vec<u8>) {
@@ -715,7 +770,11 @@ mod tests {
             blocks
         };
         dev.writes.clear();
+        dev.flushes = 0;
         volume.write(&mut dev, &mut scratch, "a", &pattern(700, 2)).unwrap();
+        // One flush before the superblock, one after it; nothing unflushed.
+        assert_eq!(dev.flushes, 2);
+        assert!(dev.pending.is_empty());
         assert!(dev.writes.iter().all(|lba| !committed.contains(lba)), "{:?}", dev.writes);
         // The superblock is written last, into the other slot.
         assert_eq!(dev.writes.last(), Some(&(1 - committed[committed.len() - 1])));
@@ -738,7 +797,7 @@ mod tests {
         let after = snapshot(&mut done);
         assert_ne!(before, after);
         let mut committed_by_torn_superblock = 0;
-        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage] {
+        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage, Tear::Whole] {
             for cut in 0..=writes {
                 let mut dev = dev.clone();
                 dev.tear = tear;
@@ -746,7 +805,7 @@ mod tests {
                 let generation = volume.generation();
                 dev.writes_left = Some(cut);
                 let result = change(&mut dev, &mut volume, &mut scratch);
-                let mut back = dev.restarted();
+                for mut back in dev.outcomes() {
                 let state = snapshot(&mut back);
                 let remounted = Volume::mount(&mut back, &mut scratch).unwrap();
                 if cut + 1 < writes {
@@ -773,11 +832,13 @@ mod tests {
                     assert_eq!(state, after);
                     assert_eq!(remounted.generation(), generation + 1);
                 }
+                }
             }
         }
-        // Only a torn write that carries the whole superblock record (its
-        // first half) commits; nothing, a second half or garbage does not.
-        assert_eq!(committed_by_torn_superblock, 1);
+        // Only an interrupted superblock write that carries the whole record
+        // (all of it, or its first half) commits, and only if the cache did
+        // not lose it; nothing, a second half or garbage never commits.
+        assert_eq!(committed_by_torn_superblock, 2);
         writes
     }
 
@@ -978,7 +1039,7 @@ mod tests {
             }
             let after = snapshot(&mut trial);
             for cut in 0..trial.writes.len() {
-                for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage] {
+                for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage, Tear::Whole] {
                     let mut cut_dev = dev.clone();
                     cut_dev.tear = tear;
                     let mut cut_volume = Volume::mount(&mut cut_dev, &mut scratch).unwrap();
@@ -989,12 +1050,14 @@ mod tests {
                         cut_volume.write(&mut cut_dev, &mut scratch, name, &data)
                     };
                     assert!(result.is_err());
-                    let state = snapshot(&mut cut_dev.restarted());
-                    assert!(state == before || state == after, "step {step} cut {cut} {tear:?}");
-                    if cut + 1 < trial.writes.len() {
-                        assert!(state == before, "step {step} cut {cut} {tear:?}");
+                    for mut back in cut_dev.outcomes() {
+                        let state = snapshot(&mut back);
+                        assert!(state == before || state == after, "step {step} cut {cut} {tear:?}");
+                        if cut + 1 < trial.writes.len() {
+                            assert!(state == before, "step {step} cut {cut} {tear:?}");
+                        }
+                        cuts += 1;
                     }
-                    cuts += 1;
                 }
             }
             dev = trial.restarted();
@@ -1002,7 +1065,7 @@ mod tests {
             changes += 1;
         }
         assert!(changes >= 40, "{changes}");
-        assert!(cuts > 600, "{cuts}");
+        assert!(cuts > 2000, "{cuts}");
     }
 
     #[test]
