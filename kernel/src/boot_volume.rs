@@ -27,6 +27,9 @@
 //! a record that never names a partly written or unverified image, so the
 //! confirmed slot still starts.
 //!
+//! `confirm_started` stores the record that marks the slot the running
+//! system started from as Good and raises the anti-rollback floor.
+//!
 //! No allocation: the caller supplies one scratch block.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -674,6 +677,30 @@ pub(crate) fn install_update_with_keys(
         slot: target,
         record: staged,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmError {
+    Volume(VolumeError),
+    /// `slot` is not the active, Pending slot; nothing was written.
+    Policy(PolicyError),
+}
+
+/// The system started from `slot` has proven itself: store the record in
+/// which that slot is Good and the anti-rollback floor rises to its
+/// version. Until this write lands, the slot stays Pending and keeps
+/// spending its tries, so a power loss here only means one more boot
+/// before it is confirmed.
+pub fn confirm_started(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    slot: Slot,
+) -> Result<Record, ConfirmError> {
+    let layout = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
+    let (record, loaded_from) = load_record(dev, scratch, &layout).map_err(ConfirmError::Volume)?;
+    let next = slots::confirm(&record, slot).map_err(ConfirmError::Policy)?;
+    store_record(dev, scratch, &layout, &next, loaded_from).map_err(ConfirmError::Volume)?;
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -1472,11 +1499,10 @@ mod tests {
         let v9 = image(9, 1000);
         update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
         assert_eq!(boots(&mut disk), Slot::B);
-        let (record, loaded_from) = reload(&mut disk);
-        let confirmed = slots::confirm(&record, Slot::B).unwrap();
         let mut scratch = [0u8; 4096];
-        let layout = find_layout(&mut disk, &mut scratch).unwrap();
-        store_record(&mut disk, &mut scratch, &layout, &confirmed, loaded_from).unwrap();
+        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
+        assert_eq!(reload(&mut disk).0, confirmed);
         assert_eq!(reload(&mut disk).0.floor, 9);
         // v8 is now below the floor; v10 goes to A.
         let v8 = image(8, 1000);
@@ -1498,11 +1524,8 @@ mod tests {
             let mut disk = installed_disk();
             let v9 = image(9, 1000);
             update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
-            let (record, loaded_from) = reload(&mut disk);
-            let confirmed = slots::confirm(&record, Slot::B).unwrap();
             let mut scratch = [0u8; 4096];
-            let layout = find_layout(&mut disk, &mut scratch).unwrap();
-            store_record(&mut disk, &mut scratch, &layout, &confirmed, loaded_from).unwrap();
+            confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
             disk.writes.clear();
             disk
         };
@@ -1527,5 +1550,50 @@ mod tests {
             }
             assert_eq!(boots(&mut disk), Slot::B, "after {allowed} writes");
         }
+    }
+
+    #[test]
+    fn confirming_needs_the_active_pending_slot_and_a_lost_write_only_costs_a_try() {
+        let mut disk = installed_disk();
+        let v9 = image(9, 1000);
+        update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
+        let mut scratch = [0u8; 4096];
+        // Not yet started: still confirmable (Pending, active), but A is not.
+        disk.writes.clear();
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::A),
+            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
+        );
+        assert!(disk.writes.is_empty());
+        // Started once, then the confirmation write is lost.
+        assert_eq!(boots(&mut disk), Slot::B);
+        let started = reload(&mut disk).0;
+        assert_eq!(started.slot(Slot::B).state, SlotState::Pending { tries: 2 });
+        disk.writes_left = Some(0);
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::B),
+            Err(ConfirmError::Volume(VolumeError::RecordWrite))
+        );
+        assert_eq!(reload(&mut disk).0, started);
+        // The next boot still starts B and spends one more try.
+        assert_eq!(boots(&mut disk), Slot::B);
+        assert_eq!(
+            reload(&mut disk).0.slot(Slot::B).state,
+            SlotState::Pending { tries: 1 }
+        );
+        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
+        assert_eq!(confirmed.floor, 9);
+        assert_eq!(reload(&mut disk).0, confirmed);
+        // Confirmed already: a second confirmation is refused and writes nothing.
+        disk.writes.clear();
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::B),
+            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
+        );
+        assert!(disk.writes.is_empty());
+        // A Good active slot keeps starting without writing a new record.
+        assert_eq!(boots(&mut disk), Slot::B);
+        assert!(disk.writes.is_empty());
     }
 }
