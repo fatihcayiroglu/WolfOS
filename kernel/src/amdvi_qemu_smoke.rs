@@ -29,8 +29,8 @@ use crate::iommu_backend::{
     AMDVI_REG_EVENT_LOG_BASE, AMDVI_REG_EVENT_LOG_HEAD, AMDVI_REG_EVENT_LOG_TAIL,
     AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
-    AmdViEvent, AmdViEventLog, AmdViEventPage, DmaPageTables, DmaPermissions, DmaTableFormat,
-    IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    AmdViEvent, AmdViEventLog, AmdViEventPage, DeclaredUnit, DmaPageTables, DmaPermissions,
+    DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction, enable_amdvi_unit_os,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
@@ -506,10 +506,6 @@ fn prove_dma_revocation(
     let device_table_base = device_table.register_value();
     let command_buffer_base = commands.register_value();
     let event_log_base = event_log.register_value();
-    let probe_control = original.control
-        | AMDVI_CONTROL_ENABLE
-        | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
-        | AMDVI_CONTROL_EVENT_LOG_ENABLE;
     // Once a frame address can be visible to the IOMMU, keep every frame
     // allocated until the unit is stopped and the original registers verified.
     let frames = ManuallyDrop::new(frames);
@@ -529,8 +525,25 @@ fn prove_dma_revocation(
         "WOLFOS_QEMU_AMDVI_RING device_table={device_table_base:#x} command_base={command_buffer_base:#x} event_log_base={event_log_base:#x} readback={}\n",
         u8::from(bases_ok),
     ));
+    // Runtime enable through the production producer: fresh
+    // disabled CONTROL readback (preserved verbatim apart from
+    // the enable bits), bounded IommuEn readback poll. The
+    // table/command/event bases are already published above.
+    let enable = enable_amdvi_unit_os(
+        window,
+        DeclaredUnit {
+            segment: device.segment,
+            register_base: window.physical_base(),
+            physical_address_width: 52,
+        },
+        AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
+        MAX_REGISTER_POLLS,
+    );
+    if let Err(error) = &enable {
+        serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL enable={error:?}\n"));
+    }
     let setup_ok = bases_ok
-        && window.write64(AMDVI_REG_CONTROL, probe_control).is_ok()
+        && enable.is_ok()
         && matches!(
             window.read64(AMDVI_REG_STATUS),
             Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING != 0

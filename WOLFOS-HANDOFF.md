@@ -190,6 +190,23 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   transitions (firmware-on never counts; reverse/unpaired/
   duplicate keys fail closed). Host: 105/105. Runtime enable
   writes + QEMU proof remain the deferred producer half.
+  Follow-up (2026-12-13, stacked on transition counters): runtime
+  enable operations — `enable_vtd_unit_os` / `enable_amdvi_unit_os`
+  (identity-bound accessor, fresh disabled readback required,
+  firmware-pre-enabled refuses without writing, GCMD TE / CONTROL
+  write preserving other live bits, bounded readback poll with
+  RTPS/event-log regression and EFR drift checks) and the
+  `GateCounts` units producers `enable_vtd_units_os` /
+  `enable_amdvi_units_os` (completeness derived from
+  `DeclaredUnits` itself — overflow/conflicting repeats refused,
+  base-alone dedupe — preflight before any write, fresh snapshot
+  before each write, final sweep, sealed `OsEnabledUnits` token;
+  partial failure returns no token). Both QEMU smokes enable
+  through the single-unit operations. Host tests + exact-head CI
+  evidence on the PR.
+  Remaining deferred: interrupt-remapping enable readback,
+  per-member group hardware audits, boot-path wiring. No
+  production caller; DMA denied. PR #456 CI SUCCESS.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

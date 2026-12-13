@@ -12,17 +12,22 @@
 //!
 //! Residual producer contract: the unit-enablement,
 //! interrupt-remapping and isolation-group counts cannot be observed
-//! from the translation tables, so they arrive as [`GateCounts`]
-//! from register readbacks the caller performed. Minting tokens
-//! from counts nobody measured is exactly what this module exists
-//! to prevent for tables/mappings; the boot wiring that produces
-//! honest `GateCounts` from GCMD/GSTS-class readbacks and ACPI
-//! group scopes does not exist yet, and there is deliberately no
-//! production caller — DMA stays denied. Pre-wiring blocker
-//! (independent security review): `validate_*` must not be wired
-//! to a loader until `GateCounts` are produced by measured reader
-//! functions inside this subtree; passing literal counts would
-//! fabricate three of the five gates in every bundle.
+//! from the translation tables. The units count is now produced
+//! inside the subtree by measured runtime operations
+//! (`iommu_backend::enable_vtd_units_os` /
+//! `enable_amdvi_units_os`: fresh disabled readbacks, OS enable
+//! writes, bounded transition polls over the complete declared
+//! set) returning a sealed `iommu_backend::OsEnabledUnits` token;
+//! the interrupt-remapping and isolation-group counts still
+//! arrive as caller-supplied [`GateCounts`] fields, and there is
+//! deliberately no production caller — DMA stays denied.
+//! Pre-wiring blocker (independent security review): `validate_*`
+//! must not be wired to a loader until it consumes the producers'
+//! sealed token for the units pair — today `GateCounts.units_*`
+//! is still a plain caller-supplied pair, indistinguishable from
+//! literal counts at this boundary — and every remaining count is
+//! likewise produced by a measured reader inside this subtree;
+//! passing literal counts would fabricate gates in every bundle.
 //!
 //! Live-table precondition: audits prove the *encodings* in the
 //! table structures handed in. The caller must separately prove
@@ -72,11 +77,16 @@ use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 /// have set first) is not sufficient — a unit counts only when
 /// this OS performed the enable operation and then observed the
 /// disabled→enabled transition in readback. Present-state
-/// snapshots alone fabricate OS enablement. The counting half
-/// exists (`iommu_backend::count_vtd_os_enabled` /
-/// `count_amdvi_os_enabled` over before/after snapshot pairs
-/// around OS enable writes); the runtime enable writes and their
-/// QEMU proof are the deferred producer half.
+/// snapshots alone fabricate OS enablement. Both halves now exist
+/// in `iommu_backend`: the pure counters
+/// (`count_vtd_os_enabled` / `count_amdvi_os_enabled`) and the
+/// runtime operations performing the writes with bounded readback
+/// polls (`enable_vtd_units_os` / `enable_amdvi_units_os`, which
+/// count over their own bracketing snapshots and refuse
+/// firmware-pre-enabled units). A `units_*` pair not produced by
+/// those operations remains caller assertion, not evidence; the
+/// interrupt-remapping and isolation-group pairs have no measured
+/// producer yet and still block loader wiring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GateCounts {
     pub(super) units_enabled: u32,

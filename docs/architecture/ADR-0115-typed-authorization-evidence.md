@@ -142,6 +142,29 @@ production yet, so DMA stays denied and nothing binds.
   `AmbiguousIvrsClaim`, specifically listed requesters enumerated
   with the same completeness discipline. No production caller;
   DMA denied.
+  Status 2026-12-13 (runtime enable): the runtime enable writes
+  land — `enable_vtd_unit_os`/`enable_amdvi_unit_os` perform one
+  unit's OS enable (accessor identity-bound to the declared unit,
+  fresh disabled readback required — firmware-pre-enabled refuses
+  without writing — then GCMD TE / CONTROL|IommuEn write and a
+  bounded GSTS/CONTROL readback poll), and
+  `enable_vtd_units_os`/`enable_amdvi_units_os` are the
+  `GateCounts` units producers: completeness is derived from the
+  ACPI `DeclaredUnits` itself (overflow and DMAR conflicting
+  repeats refused; register bases deduplicated alone, since
+  segment is a firmware claim), preflight snapshots of the
+  complete set before any write, a fresh still-disabled snapshot
+  immediately before each write, two-stable-readback polls, and a
+  final verification sweep counted by the transition counters
+  with complete coverage required (any partial failure returns no
+  token); results mint as sealed `OsEnabledUnits` values that
+  literal counts cannot imitate across modules. Both QEMU smokes
+  now enable through the single-unit operations (live evidence is
+  the PR's exact-head CI). Remaining deferred producers:
+  interrupt-remapping enable readback, per-member isolation-group
+  hardware audits, boot-path wiring (including `validate_*`
+  consuming the sealed token).
+  No production caller; DMA denied.
 - Loader lifecycle consuming `SelectedDriver`; TPM-backed anchor
   provider; driver unload/crash recovery.
 - Producer-discipline limits (independent review): `DiscoveredDevice::new`

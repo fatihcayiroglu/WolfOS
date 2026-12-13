@@ -56,6 +56,13 @@ pub const AMDVI_REG_EVENT_LOG_TAIL: u64 = 0x2018;
 pub const AMDVI_REG_STATUS: u64 = 0x2020;
 /// Control register EventLogEn (AMD IOMMU specification 48882, 3.4.6).
 pub const AMDVI_CONTROL_EVENT_LOG_ENABLE: u64 = 1 << 2;
+/// Control register CmdBufEn (AMD IOMMU specification 48882, 3.4.6).
+pub const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
+/// The only CONTROL bits beyond IommuEn a runtime enable may set
+/// via `extra_control_bits`: command-buffer and event-log enable,
+/// each requiring its buffer published by the caller first.
+const AMDVI_EXTRA_CONTROL_BITS_MASK: u64 =
+    AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE;
 /// Status register EventOverflow; any lost event invalidates a proof.
 pub const AMDVI_STATUS_EVENT_OVERFLOW: u64 = 1;
 /// Status register EventLogRun.
@@ -83,6 +90,18 @@ pub enum IommuError {
     RegisterOutOfRange,
     MisalignedRegisterAccess,
     UnresponsiveRegisters,
+    /// A runtime enable producer found the unit already enabled in
+    /// its fresh before-snapshot (firmware or a prior OS write), so
+    /// no OS transition can be claimed for it.
+    UnitAlreadyEnabled,
+    /// The bounded enable poll exhausted its budget without the
+    /// hardware readback showing the unit enabled.
+    EnableTimeout,
+    /// Caller supplied a zero poll budget for a runtime enable.
+    InvalidPollBudget,
+    /// Caller asked a runtime enable to set CONTROL bits outside
+    /// the allowlisted enable-class mask.
+    InvalidControlBits,
 }
 
 /// Backend family advertised by structurally validated ACPI tables.
@@ -120,6 +139,10 @@ pub const VTD_GSTS_TRANSLATION_ENABLED: u32 = 1 << 31;
 /// VT-d Global Status RTPS: a root-table pointer has been set.
 /// (Same bit the VT-d QEMU smoke polls after setting RTADDR.)
 pub const VTD_GSTS_ROOT_TABLE_SET: u32 = 1 << 30;
+/// VT-d Global Command TE: written to request translation enable;
+/// the matching GSTS TE bit is the readback. (Same encoding the
+/// VT-d QEMU smoke writes after publishing the root table.)
+pub const VTD_GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
 /// AMD-Vi Control IommuEn: firmware left the unit switched on.
 pub const AMDVI_CONTROL_IOMMU_ENABLE: u64 = 1;
 const AMDVI_EFR_HATS_SHIFT: u32 = 10;
@@ -690,6 +713,539 @@ pub fn count_amdvi_os_enabled(
         }
     }
     Ok((enabled, declared))
+}
+
+/// Register-access seam for the runtime enable operations below.
+/// Production passes the bounded [`IommuMmioWindow`]; host tests pass
+/// a fake modelling the hardware readback. `register_base` binds the
+/// accessor to a declared unit's identity: an accessor over a
+/// different aperture must never enable — or be counted as — the
+/// declared unit.
+pub trait IommuUnitRegisters {
+    fn register_base(&self) -> u64;
+    fn read32(&mut self, offset: u64) -> Result<u32, IommuError>;
+    fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError>;
+    fn read64(&mut self, offset: u64) -> Result<u64, IommuError>;
+    fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError>;
+}
+
+impl IommuUnitRegisters for IommuMmioWindow<'_> {
+    fn register_base(&self) -> u64 {
+        self.physical_base()
+    }
+
+    fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        IommuMmioWindow::read32(self, offset)
+    }
+
+    fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        IommuMmioWindow::write32(self, offset, value)
+    }
+
+    fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        IommuMmioWindow::read64(self, offset)
+    }
+
+    fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        IommuMmioWindow::write64(self, offset, value)
+    }
+}
+
+/// Reborrow forwarding: producer loops iterate `&mut [&mut R]`, so
+/// helpers receive `&mut &mut R`. This impl lets those call sites
+/// pass the iterated reference directly; identity and bound
+/// semantics are exactly the underlying accessor's.
+impl<R: IommuUnitRegisters + ?Sized> IommuUnitRegisters for &mut R {
+    fn register_base(&self) -> u64 {
+        (**self).register_base()
+    }
+
+    fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        (**self).read32(offset)
+    }
+
+    fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        (**self).write32(offset, value)
+    }
+
+    fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        (**self).read64(offset)
+    }
+
+    fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        (**self).write64(offset, value)
+    }
+}
+
+fn check_unit_identity<R: IommuUnitRegisters>(
+    regs: &R,
+    unit: DeclaredUnit,
+) -> Result<(), IommuError> {
+    if regs.register_base() != unit.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(())
+}
+
+fn snapshot_vtd<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+) -> Result<VtdUnitState, IommuError> {
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    VtdUnitState::from_snapshot(
+        unit.register_base,
+        unit.physical_address_width,
+        unit.segment,
+        gsts,
+    )
+}
+
+/// Fresh AMD-Vi snapshot plus the raw CONTROL word it was decoded
+/// from, so an enable write can preserve every other live bit from
+/// the same read sequence instead of re-reading racily.
+fn snapshot_amdvi<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+) -> Result<(AmdViUnitState, u64), IommuError> {
+    let extended_features = regs.read64(AMDVI_REG_EXTENDED_FEATURES)?;
+    let control = regs.read64(AMDVI_REG_CONTROL)?;
+    let status = regs.read64(AMDVI_REG_STATUS)?;
+    let state = AmdViUnitState::from_snapshot(
+        unit.register_base,
+        unit.physical_address_width,
+        unit.segment,
+        extended_features,
+        control,
+        status,
+    )?;
+    // A lost event invalidates any proof built on this unit's
+    // readbacks (see `AMDVI_STATUS_EVENT_OVERFLOW`). Checked after
+    // the decode so an all-ones aperture still reports
+    // `UnresponsiveRegisters`.
+    if status & AMDVI_STATUS_EVENT_OVERFLOW != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok((state, control))
+}
+
+fn poll_vtd_enabled<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+    before: VtdUnitState,
+    max_polls: usize,
+) -> Result<VtdUnitState, IommuError> {
+    // Two consecutive enabled readbacks are required: a single
+    // glitch/toggle read must never mint a transition. Callers
+    // must budget for the settle reads.
+    let mut stable = 0usize;
+    for _ in 0..max_polls {
+        let after = snapshot_vtd(regs, unit)?;
+        if after.translation_enabled {
+            if before.root_table_set && !after.root_table_set {
+                return Err(IommuError::DeviceMismatch);
+            }
+            stable += 1;
+            if stable >= 2 {
+                return Ok(after);
+            }
+        } else {
+            stable = 0;
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::EnableTimeout)
+}
+
+fn poll_amdvi_enabled<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+    before: AmdViUnitState,
+    before_control: u64,
+    required_bits: u64,
+    max_polls: usize,
+) -> Result<AmdViUnitState, IommuError> {
+    // Two consecutive enabled readbacks are required (see
+    // `poll_vtd_enabled`). Success also requires every requested
+    // enable bit read back set, and every CONTROL bit that was
+    // live in the before snapshot still set — a unit silently
+    // dropping CmdBufEn/EventLogEn or clearing preserved bits
+    // fails closed instead of minting counts.
+    let mut stable = 0usize;
+    for _ in 0..max_polls {
+        let (after, control) = snapshot_amdvi(regs, unit)?;
+        if after.extended_features != before.extended_features
+            || after.host_translation_levels != before.host_translation_levels
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if before_control & !control != 0 {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if after.firmware_enabled && control & required_bits == required_bits {
+            stable += 1;
+            if stable >= 2 {
+                return Ok(after);
+            }
+        } else {
+            stable = 0;
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::EnableTimeout)
+}
+
+/// Enable one VT-d unit as an OS operation: verify the accessor is
+/// bound to this exact declared unit, take a fresh GSTS snapshot,
+/// refuse firmware-pre-enabled units without writing, write GCMD
+/// TE, then bounded-poll GSTS until TE reads back on two
+/// consecutive polls. Returns the verified after-snapshot.
+///
+/// Precondition (caller-owned): the root table this enable makes
+/// live must already be published via RTADDR. This operation writes
+/// only the enable command; it publishes no tables. A zero
+/// `max_polls` fails before any access. On timeout the write has
+/// already been issued — the hardware may still complete the
+/// enable later — so callers must treat the whole enable set as
+/// failed and keep DMA denied.
+#[allow(dead_code)]
+pub fn enable_vtd_unit_os<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+    max_polls: usize,
+) -> Result<VtdUnitState, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    check_unit_identity(regs, unit)?;
+    let before = snapshot_vtd(regs, unit)?;
+    if before.translation_enabled {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    regs.write32(VTD_REG_GCMD, VTD_GCMD_TRANSLATION_ENABLE)?;
+    poll_vtd_enabled(regs, unit, before, max_polls)
+}
+
+/// Enable one AMD-Vi unit as an OS operation: verify the accessor
+/// is bound to this exact declared unit, take a fresh
+/// EFR/CONTROL/STATUS snapshot, refuse firmware-pre-enabled units
+/// without writing, then write CONTROL with IommuEn set on top of
+/// the freshly read word (every other live bit preserved exactly).
+/// `extra_control_bits` may add only the allowlisted enable-class
+/// bits (command-buffer, event-log — anything else refuses with
+/// `InvalidControlBits` before any access) in the same write; the
+/// caller must publish the corresponding buffers first.
+/// Bounded-polls CONTROL readbacks until IommuEn and every
+/// requested bit read back set on two consecutive reads. Returns
+/// the verified after-snapshot.
+///
+/// A zero `max_polls` fails before any access. On timeout the
+/// write has already been issued, so callers must treat the whole
+/// enable set as failed and keep DMA denied.
+#[allow(dead_code)]
+pub fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
+    regs: &mut R,
+    unit: DeclaredUnit,
+    extra_control_bits: u64,
+    max_polls: usize,
+) -> Result<AmdViUnitState, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if extra_control_bits & !AMDVI_EXTRA_CONTROL_BITS_MASK != 0 {
+        return Err(IommuError::InvalidControlBits);
+    }
+    check_unit_identity(regs, unit)?;
+    let (before, control) = snapshot_amdvi(regs, unit)?;
+    if before.firmware_enabled {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    let required_bits = AMDVI_CONTROL_IOMMU_ENABLE | extra_control_bits;
+    regs.write64(AMDVI_REG_CONTROL, control | required_bits)?;
+    poll_amdvi_enabled(regs, unit, before, control, required_bits, max_polls)
+}
+
+/// Sealed result of a runtime enable producer: the
+/// `(os_enabled, declared)` pair counted over this call's own
+/// bracketing snapshots. The fields are private and construction
+/// exists only in the producers below, so a value crossing module
+/// boundaries proves it came from measured runtime operations over
+/// the complete ACPI declared set — a literal pair cannot be
+/// fabricated outside this module. Boot wiring must consume these
+/// tokens (or their accessors at the moment of use), never
+/// caller-argued counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OsEnabledUnits {
+    enabled: u32,
+    declared: u32,
+}
+
+impl OsEnabledUnits {
+    /// Units this OS enabled and verified by readback transition.
+    pub const fn enabled(self) -> u32 {
+        self.enabled
+    }
+
+    /// Declared units covered by the producing call (complete set).
+    pub const fn declared(self) -> u32 {
+        self.declared
+    }
+}
+
+/// Materialize the complete ACPI declared set, refusing overflow
+/// (firmware declared more units than the bounded list holds —
+/// `declared()` reports MAX+1 while `iter()` truncates) and DMAR
+/// conflicting repeats (detection not-ready). Completeness is
+/// derived here from `DeclaredUnits` itself, never from a
+/// caller-supplied slice: a subset cannot be passed.
+fn materialize_declared(
+    declared: &DeclaredUnits,
+    storage: &mut [DeclaredUnit; MAX_DETECTED_IOMMU_UNITS],
+) -> Result<usize, IommuError> {
+    let mut count = 0usize;
+    for unit in declared.iter() {
+        storage[count] = unit;
+        count += 1;
+    }
+    if declared.declared() != count || declared.conflicting_repeats() != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(count)
+}
+
+fn check_declared_set<R: IommuUnitRegisters>(
+    units: &[&mut R],
+    declared: &[DeclaredUnit],
+) -> Result<(), IommuError> {
+    if declared.is_empty() || units.len() != declared.len() {
+        return Err(IommuError::DeviceMismatch);
+    }
+    // `register_base` alone identifies the physical aperture:
+    // segment is a firmware-declared claim stamped into snapshots,
+    // never measured from hardware. Two declared units — or two
+    // accessors — naming one aperture would snapshot and enable
+    // the same physical unit twice and double-count it, so bases
+    // must be unique across both lists regardless of segment.
+    for (index, unit) in declared.iter().enumerate() {
+        if declared[..index]
+            .iter()
+            .any(|o| o.register_base == unit.register_base)
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+    }
+    for (index, regs) in units.iter().enumerate() {
+        if units[..index]
+            .iter()
+            .any(|o| o.register_base() == regs.register_base())
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// `GateCounts` units producer for VT-d. Completeness is derived
+/// from the ACPI `DeclaredUnits` itself (`materialize_declared`
+/// refuses overflow and conflicting repeats): the complete
+/// declared set is enabled here, and every declared unit must
+/// transition disabled→enabled under this call's own writes for a
+/// token to be minted. Phase one snapshots every unit
+/// (identity-checked against its accessor) before any write
+/// exists, so a firmware-pre-enabled or foreign unit anywhere
+/// refuses the whole set with zero writes. Phase two re-snapshots
+/// each unit immediately before its write (still disabled and
+/// RTPS-stable versus preflight — preflight state never carries
+/// stale across another unit's poll), then writes and polls.
+/// Phase three takes a fresh after-snapshot of every unit, so a
+/// unit that regressed after its own poll is still caught. A
+/// failure in phases two/three may leave earlier units enabled in
+/// hardware (no rollback sweep is attempted — a wiring decision);
+/// no token is returned and a retry refuses those units as
+/// already enabled — the set must be treated as failed wholesale,
+/// never partially counted. Counts come from
+/// [`count_vtd_os_enabled`] over phases one/three, never from
+/// caller-supplied snapshots.
+///
+/// Precondition (wiring gate): each unit's root table must already
+/// be published via RTADDR before this call; enabling against a
+/// firmware-planted or stale root would still count.
+/// `units[i]` must be the accessor bound to the i-th declared
+/// unit in `DeclaredUnits` iteration order.
+#[allow(dead_code)]
+pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
+    units: &mut [&mut R],
+    declared: &DeclaredUnits,
+    max_polls: usize,
+) -> Result<OsEnabledUnits, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    let mut declared_list = [DeclaredUnit {
+        segment: 0,
+        register_base: 0,
+        physical_address_width: 48,
+    }; MAX_DETECTED_IOMMU_UNITS];
+    let count = materialize_declared(declared, &mut declared_list)?;
+    let declared = &declared_list[..count];
+    check_declared_set(units, declared)?;
+    // Phase one: preflight snapshots, zero writes so far.
+    let mut before = [None; MAX_DETECTED_IOMMU_UNITS];
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        check_unit_identity(regs, *unit)?;
+        let state = snapshot_vtd(regs, *unit)?;
+        if state.translation_enabled {
+            return Err(IommuError::UnitAlreadyEnabled);
+        }
+        before[index] = Some(state);
+    }
+    // Phase two: fresh still-disabled snapshot immediately before
+    // each write, then write and bounded-poll.
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        let prior = before[index].ok_or(IommuError::DeviceMismatch)?;
+        let fresh = snapshot_vtd(regs, *unit)?;
+        if fresh.translation_enabled {
+            return Err(IommuError::UnitAlreadyEnabled);
+        }
+        if fresh.root_table_set != prior.root_table_set {
+            return Err(IommuError::DeviceMismatch);
+        }
+        regs.write32(VTD_REG_GCMD, VTD_GCMD_TRANSLATION_ENABLE)?;
+        poll_vtd_enabled(regs, *unit, prior, max_polls)?;
+    }
+    // Phase three: fresh after-snapshots for the whole set.
+    let mut after = [None; MAX_DETECTED_IOMMU_UNITS];
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        after[index] = Some(snapshot_vtd(regs, *unit)?);
+    }
+    let mut before_states = [VtdUnitState {
+        register_base: 0,
+        segment: 0,
+        translation_enabled: false,
+        root_table_set: false,
+    }; MAX_DETECTED_IOMMU_UNITS];
+    let mut after_states = before_states;
+    for index in 0..count {
+        before_states[index] = before[index].ok_or(IommuError::DeviceMismatch)?;
+        after_states[index] = after[index].ok_or(IommuError::DeviceMismatch)?;
+    }
+    let (enabled, declared_count) =
+        count_vtd_os_enabled(&before_states[..count], &after_states[..count])?;
+    if enabled as usize != count {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(OsEnabledUnits {
+        enabled,
+        declared: declared_count,
+    })
+}
+
+/// `GateCounts` units producer for AMD-Vi: the
+/// [`enable_vtd_units_os`] contract over AMD-Vi units —
+/// completeness derived from `DeclaredUnits`, preflight snapshots
+/// before any write, a fresh still-disabled snapshot (and fresh
+/// CONTROL word — preflight words are never written back stale)
+/// immediately before each unit's write, CONTROL writes preserving
+/// every other live bit plus the allowlisted
+/// `extra_control_bits`, bounded polls requiring every requested
+/// bit read back on two consecutive reads, and a final fresh
+/// sweep counted by [`count_amdvi_os_enabled`]. Any partial
+/// failure returns no token and the set must be treated as failed
+/// wholesale.
+///
+/// Precondition (wiring gate): device-table (and, when the extra
+/// bits are used, command-buffer/event-log) bases must already be
+/// published before this call; enabling against firmware-planted
+/// bases would still count. The token attests CONTROL readback
+/// only — STATUS running bits are not part of it; wiring that
+/// relies on running buffers must check them (the QEMU smoke
+/// does).
+#[allow(dead_code)]
+pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
+    units: &mut [&mut R],
+    declared: &DeclaredUnits,
+    extra_control_bits: u64,
+    max_polls: usize,
+) -> Result<OsEnabledUnits, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if extra_control_bits & !AMDVI_EXTRA_CONTROL_BITS_MASK != 0 {
+        return Err(IommuError::InvalidControlBits);
+    }
+    let mut declared_list = [DeclaredUnit {
+        segment: 0,
+        register_base: 0,
+        physical_address_width: 48,
+    }; MAX_DETECTED_IOMMU_UNITS];
+    let count = materialize_declared(declared, &mut declared_list)?;
+    let declared = &declared_list[..count];
+    check_declared_set(units, declared)?;
+    let required_bits = AMDVI_CONTROL_IOMMU_ENABLE | extra_control_bits;
+    // Phase one: preflight snapshots, zero writes so far.
+    let mut before = [None; MAX_DETECTED_IOMMU_UNITS];
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        check_unit_identity(regs, *unit)?;
+        let (state, _control) = snapshot_amdvi(regs, *unit)?;
+        if state.firmware_enabled {
+            return Err(IommuError::UnitAlreadyEnabled);
+        }
+        before[index] = Some(state);
+    }
+    // Phase two: fresh still-disabled snapshot and fresh CONTROL
+    // word immediately before each write, then write and poll.
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        let prior = before[index].ok_or(IommuError::DeviceMismatch)?;
+        let (fresh, fresh_control) = snapshot_amdvi(regs, *unit)?;
+        if fresh.firmware_enabled {
+            return Err(IommuError::UnitAlreadyEnabled);
+        }
+        if fresh.extended_features != prior.extended_features
+            || fresh.host_translation_levels != prior.host_translation_levels
+        {
+            return Err(IommuError::DeviceMismatch);
+        }
+        regs.write64(AMDVI_REG_CONTROL, fresh_control | required_bits)?;
+        poll_amdvi_enabled(regs, *unit, prior, fresh_control, required_bits, max_polls)?;
+    }
+    // Phase three: fresh after-snapshots for the whole set. The
+    // sweep must still show every bit the token claims: requested
+    // enables read back set, and a previously-live event log must
+    // not have dropped since the polls (`count_amdvi_os_enabled`
+    // alone compares only IommuEn/EFR, so this is checked here).
+    let mut after = [None; MAX_DETECTED_IOMMU_UNITS];
+    for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
+        let prior = before[index].ok_or(IommuError::DeviceMismatch)?;
+        let (state, control) = snapshot_amdvi(regs, *unit)?;
+        if control & required_bits != required_bits {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if prior.event_log_enabled && !state.event_log_enabled {
+            return Err(IommuError::DeviceMismatch);
+        }
+        after[index] = Some(state);
+    }
+    let mut before_states = [AmdViUnitState {
+        register_base: 0,
+        segment: 0,
+        extended_features: 0,
+        host_translation_levels: 4,
+        firmware_enabled: false,
+        event_log_enabled: false,
+    }; MAX_DETECTED_IOMMU_UNITS];
+    let mut after_states = before_states;
+    for index in 0..count {
+        before_states[index] = before[index].ok_or(IommuError::DeviceMismatch)?;
+        after_states[index] = after[index].ok_or(IommuError::DeviceMismatch)?;
+    }
+    let (enabled, declared_count) =
+        count_amdvi_os_enabled(&before_states[..count], &after_states[..count])?;
+    if enabled as usize != count {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(OsEnabledUnits {
+        enabled,
+        declared: declared_count,
+    })
 }
 
 /// Validated AMD-Vi unit metadata plus a register snapshot. `extended_features`
@@ -2126,6 +2682,639 @@ mod tests {
         );
         // No transition: declared only, token validation refuses.
         assert_eq!(count_amdvi_os_enabled(&before[..1], &before[..1]), Ok((0, 1)));
+    }
+
+    /// Fake unit modelling the hardware side of the runtime enable
+    /// operations: a GCMD TE write (or CONTROL IommuEn write) takes
+    /// effect after a configurable number of status reads, or never
+    /// when the delay is `None`. CONTROL bits other than IommuEn
+    /// read back as written immediately; IommuEn reads back only
+    /// once the delay elapses.
+    struct FakeUnitRegisters {
+        base: u64,
+        gsts: u32,
+        gcmd_writes: usize,
+        gcmd_last: u32,
+        gsts_reads: usize,
+        te_delay: Option<usize>,
+        te_pending: Option<usize>,
+        clear_rtps_on_te: bool,
+        te_reads_until_clear: Option<usize>,
+        te_clear_countdown: Option<usize>,
+        control: u64,
+        status: u64,
+        efr: u64,
+        control_writes: usize,
+        control_last: u64,
+        en_delay: Option<usize>,
+        en_pending: Option<usize>,
+        efr_after_write: Option<u64>,
+        drop_control_bits: u64,
+        control_reads: usize,
+        control_clear_after_reads: Option<(usize, u64)>,
+        gsts_mutation: Option<(usize, u32)>,
+    }
+
+    impl FakeUnitRegisters {
+        fn vtd(base: u64, gsts: u32, te_delay: Option<usize>) -> Self {
+            Self {
+                base,
+                gsts,
+                gcmd_writes: 0,
+                gcmd_last: 0,
+                gsts_reads: 0,
+                te_delay,
+                te_pending: None,
+                clear_rtps_on_te: false,
+                te_reads_until_clear: None,
+                te_clear_countdown: None,
+                control: 0,
+                status: 0,
+                efr: 0,
+                control_writes: 0,
+                control_last: 0,
+                en_delay: None,
+                en_pending: None,
+                efr_after_write: None,
+                drop_control_bits: 0,
+                control_reads: 0,
+                control_clear_after_reads: None,
+                gsts_mutation: None,
+            }
+        }
+
+        fn amdvi(base: u64, control: u64, en_delay: Option<usize>) -> Self {
+            Self {
+                base,
+                gsts: 0,
+                gcmd_writes: 0,
+                gcmd_last: 0,
+                gsts_reads: 0,
+                te_delay: None,
+                te_pending: None,
+                clear_rtps_on_te: false,
+                te_reads_until_clear: None,
+                te_clear_countdown: None,
+                control,
+                status: 0,
+                efr: 0,
+                control_writes: 0,
+                control_last: 0,
+                en_delay,
+                en_pending: None,
+                efr_after_write: None,
+                drop_control_bits: 0,
+                control_reads: 0,
+                control_clear_after_reads: None,
+                gsts_mutation: None,
+            }
+        }
+    }
+
+    impl IommuUnitRegisters for FakeUnitRegisters {
+        fn register_base(&self) -> u64 {
+            self.base
+        }
+
+        fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+            match offset {
+                VTD_REG_GSTS => {
+                    self.gsts_reads += 1;
+                    if let Some(remaining) = self.te_pending {
+                        if remaining == 0 {
+                            self.gsts |= VTD_GSTS_TRANSLATION_ENABLED;
+                            if self.clear_rtps_on_te {
+                                self.gsts &= !VTD_GSTS_ROOT_TABLE_SET;
+                            }
+                            self.te_pending = None;
+                            self.te_clear_countdown = self.te_reads_until_clear;
+                        } else {
+                            self.te_pending = Some(remaining - 1);
+                        }
+                    } else if let Some(countdown) = self.te_clear_countdown {
+                        if countdown == 0 {
+                            self.gsts &= !VTD_GSTS_TRANSLATION_ENABLED;
+                            self.te_clear_countdown = None;
+                        } else {
+                            self.te_clear_countdown = Some(countdown - 1);
+                        }
+                    }
+                    let result = self.gsts;
+                    // Optional scripted mutation landing after the
+                    // Nth GSTS read returns: models state changing
+                    // between a producer's phases.
+                    if let Some((after_reads, value)) = self.gsts_mutation {
+                        if self.gsts_reads == after_reads {
+                            self.gsts = value;
+                        }
+                    }
+                    Ok(result)
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+            match offset {
+                VTD_REG_GCMD => {
+                    self.gcmd_writes += 1;
+                    self.gcmd_last = value;
+                    if value & VTD_GCMD_TRANSLATION_ENABLE != 0 {
+                        self.te_pending = self.te_delay;
+                    }
+                    Ok(())
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            match offset {
+                AMDVI_REG_CONTROL => {
+                    self.control_reads += 1;
+                    if let Some(remaining) = self.en_pending {
+                        if remaining == 0 {
+                            self.control |= AMDVI_CONTROL_IOMMU_ENABLE;
+                        } else {
+                            self.en_pending = Some(remaining - 1);
+                        }
+                    }
+                    // Optional scripted clear landing after the Nth
+                    // CONTROL read: models bits dropping between a
+                    // producer's poll and its final sweep.
+                    if let Some((after_reads, bits)) = self.control_clear_after_reads {
+                        if self.control_reads > after_reads {
+                            self.control &= !bits;
+                        }
+                    }
+                    Ok(self.control)
+                }
+                AMDVI_REG_EXTENDED_FEATURES => Ok(self.efr),
+                AMDVI_REG_STATUS => Ok(self.status),
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+            match offset {
+                AMDVI_REG_CONTROL => {
+                    self.control_writes += 1;
+                    self.control_last = value;
+                    self.control = value & !AMDVI_CONTROL_IOMMU_ENABLE & !self.drop_control_bits;
+                    if let Some(efr) = self.efr_after_write {
+                        self.efr = efr;
+                    }
+                    if value & AMDVI_CONTROL_IOMMU_ENABLE != 0 {
+                        self.en_pending = self.en_delay;
+                    }
+                    Ok(())
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+    }
+
+    fn declared_vtd(base: u64) -> DeclaredUnit {
+        DeclaredUnit {
+            segment: 0,
+            register_base: base,
+            physical_address_width: 48,
+        }
+    }
+
+    fn declared_amdvi(base: u64) -> DeclaredUnit {
+        DeclaredUnit {
+            segment: 1,
+            register_base: base,
+            physical_address_width: 48,
+        }
+    }
+
+    #[test]
+    fn runtime_vtd_enable_transitions_and_counts_complete_coverage() {
+        let unit = declared_vtd(0xfed9_0000);
+        let mut declared = DeclaredUnits::dmar();
+        declared.push(unit);
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(2));
+        let token = enable_vtd_units_os(&mut [&mut fake], &declared, 8).unwrap();
+        assert_eq!((token.enabled(), token.declared()), (1, 1));
+        assert_eq!(fake.gcmd_writes, 1);
+        assert_eq!(fake.gcmd_last, VTD_GCMD_TRANSLATION_ENABLE);
+
+        // The single-unit operation returns the verified snapshot.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, VTD_GSTS_ROOT_TABLE_SET, Some(0));
+        let after = enable_vtd_unit_os(&mut fake, unit, 8).unwrap();
+        assert!(after.translation_enabled && after.root_table_set);
+    }
+
+    #[test]
+    fn runtime_vtd_enable_refuses_without_writing() {
+        let unit = declared_vtd(0xfed9_0000);
+
+        // Firmware-pre-enabled: never counted as an OS transition.
+        let mut fake = FakeUnitRegisters::vtd(
+            0xfed9_0000,
+            VTD_GSTS_TRANSLATION_ENABLED,
+            Some(0),
+        );
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 8),
+            Err(IommuError::UnitAlreadyEnabled)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+
+        // Accessor bound to a different aperture than declared.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, declared_vtd(0xfed9_1000), 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+
+        // All-ones GSTS: nothing decoded the aperture.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, u32::MAX, Some(0));
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 8),
+            Err(IommuError::UnresponsiveRegisters)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+
+        // Zero budget fails before any access.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 0),
+            Err(IommuError::InvalidPollBudget)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+        assert_eq!(fake.gsts_reads, 0);
+    }
+
+    #[test]
+    fn runtime_vtd_enable_timeout_is_bounded_and_rtps_regression_fails() {
+        let unit = declared_vtd(0xfed9_0000);
+
+        // Enable never takes effect: exactly the before-read plus
+        // the bounded polls happen, then EnableTimeout.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 4),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(fake.gcmd_writes, 1);
+        assert_eq!(fake.gsts_reads, 5);
+
+        // RTPS set before the enable must still read set after it.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, VTD_GSTS_ROOT_TABLE_SET, Some(0));
+        fake.clear_rtps_on_te = true;
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+    }
+
+    #[test]
+    fn runtime_vtd_enable_units_preflight_blocks_all_writes() {
+        let units = [
+            declared_vtd(0xfed9_0000),
+            DeclaredUnit {
+                segment: 1,
+                register_base: 0xfed9_1000,
+                physical_address_width: 48,
+            },
+        ];
+        // Declared set sourced from the ACPI DeclaredUnits list.
+        let mut declared = DeclaredUnits::dmar();
+        for unit in units {
+            declared.push(unit);
+        }
+        assert!(declared.iter().eq(units.iter().copied()));
+
+        // Second unit firmware-enabled: the whole set refuses in
+        // preflight, before the first unit is written.
+        let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::vtd(
+            0xfed9_1000,
+            VTD_GSTS_TRANSLATION_ENABLED,
+            Some(0),
+        );
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut first, &mut second], &declared, 8),
+            Err(IommuError::UnitAlreadyEnabled)
+        );
+        assert_eq!(first.gcmd_writes, 0);
+        assert_eq!(second.gcmd_writes, 0);
+
+        // Both disabled: complete coverage transitions and counts.
+        let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(1));
+        let token =
+            enable_vtd_units_os(&mut [&mut first, &mut second], &declared, 8).unwrap();
+        assert_eq!((token.enabled(), token.declared()), (2, 2));
+    }
+
+    #[test]
+    fn runtime_enable_units_rejects_bad_declared_sets() {
+        let unit = declared_vtd(0xfed9_0000);
+        let other = declared_vtd(0xfed9_1000);
+        let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(0));
+
+        // Empty declared set.
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut first], &DeclaredUnits::dmar(), 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Accessor count does not cover the declared set.
+        let mut two = DeclaredUnits::dmar();
+        two.push(unit);
+        two.push(other);
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut first], &two, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        // DMAR conflicting repeats: detection not-ready, refused
+        // before any snapshot or write.
+        let mut conflicted = DeclaredUnits::dmar();
+        conflicted.push(unit);
+        conflicted.push(unit);
+        assert_eq!(conflicted.conflicting_repeats(), 1);
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut first], &conflicted, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Same aperture declared for two segments: segment is a
+        // firmware claim, base identifies the unit — one physical
+        // unit must never be counted twice.
+        let mut aliased = DeclaredUnits::dmar();
+        aliased.push(unit);
+        aliased.push(DeclaredUnit { segment: 1, ..unit });
+        let mut alias_first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut alias_second = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut alias_first, &mut alias_second], &aliased, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(alias_first.gcmd_writes, 0);
+        assert_eq!(alias_second.gcmd_writes, 0);
+        assert_eq!(first.gcmd_writes, 0);
+        assert_eq!(second.gcmd_writes, 0);
+
+        // AMD mirror: empty set, same-aperture alias.
+        let amd = declared_amdvi(0xfed8_0000);
+        let mut amd_first = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let mut amd_second = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        assert_eq!(
+            enable_amdvi_units_os(&mut [&mut amd_first], &DeclaredUnits::ivrs(), 0, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        let mut amd_aliased = DeclaredUnits::ivrs();
+        amd_aliased.push(amd);
+        amd_aliased.push(DeclaredUnit { segment: 9, ..amd });
+        assert_eq!(
+            enable_amdvi_units_os(&mut [&mut amd_first, &mut amd_second], &amd_aliased, 0, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(amd_first.control_writes, 0);
+        assert_eq!(amd_second.control_writes, 0);
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_preserves_control_bits_and_counts() {
+        let unit = declared_amdvi(0xfed8_0000);
+
+        // EventLogEn live before the enable must survive the write;
+        // only IommuEn is added by this operation.
+        let mut declared = DeclaredUnits::ivrs();
+        declared.push(unit);
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_EVENT_LOG_ENABLE, Some(1));
+        let token = enable_amdvi_units_os(&mut [&mut fake], &declared, 0, 8).unwrap();
+        assert_eq!((token.enabled(), token.declared()), (1, 1));
+        assert_eq!(fake.control_writes, 1);
+        assert_eq!(
+            fake.control_last,
+            AMDVI_CONTROL_EVENT_LOG_ENABLE | AMDVI_CONTROL_IOMMU_ENABLE
+        );
+
+        // Caller extra enable bits ride the same write.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let token =
+            enable_amdvi_units_os(&mut [&mut fake], &declared, 1 << 12, 8).unwrap();
+        assert_eq!((token.enabled(), token.declared()), (1, 1));
+        assert_eq!(fake.control_last, (1 << 12) | AMDVI_CONTROL_IOMMU_ENABLE);
+
+        // Single-unit operation returns the verified snapshot, with
+        // the pre-existing event-log bit still decoding as set.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_EVENT_LOG_ENABLE, Some(0));
+        let after = enable_amdvi_unit_os(&mut fake, unit, 0, 8).unwrap();
+        assert!(after.firmware_enabled && after.event_log_enabled);
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_refuses_without_writing() {
+        let unit = declared_amdvi(0xfed8_0000);
+
+        // Firmware-pre-enabled.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_IOMMU_ENABLE, Some(0));
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, 0, 8),
+            Err(IommuError::UnitAlreadyEnabled)
+        );
+        assert_eq!(fake.control_writes, 0);
+
+        // Accessor bound to a different aperture than declared.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, declared_amdvi(0xfed8_1000), 0, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.control_writes, 0);
+
+        // Zero budget fails before any access.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, 0, 0),
+            Err(IommuError::InvalidPollBudget)
+        );
+        assert_eq!(fake.control_writes, 0);
+        assert_eq!(fake.control_reads, 0);
+
+        // Bits outside the allowlist refuse before any access.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, 1 << 63, 8),
+            Err(IommuError::InvalidControlBits)
+        );
+        assert_eq!(fake.control_writes, 0);
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_timeout_and_efr_drift_fail() {
+        let unit = declared_amdvi(0xfed8_0000);
+
+        // Enable never reads back within budget.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, None);
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, 0, 3),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(fake.control_writes, 1);
+        assert_eq!(fake.control_last & AMDVI_CONTROL_IOMMU_ENABLE, AMDVI_CONTROL_IOMMU_ENABLE);
+        // Exact budget: one snapshot read + three poll reads.
+        assert_eq!(fake.control_reads, 4);
+
+        // Extended-features drift between before/after snapshots:
+        // the unit answering polls is not the unit snapshotted.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        fake.efr_after_write = Some(1 << AMDVI_EFR_HATS_SHIFT);
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, 0, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_units_all_transition() {
+        let units = [
+            declared_amdvi(0xfed8_0000),
+            DeclaredUnit {
+                segment: 2,
+                register_base: 0xfed8_1000,
+                physical_address_width: 48,
+            },
+        ];
+        let mut declared = DeclaredUnits::ivrs();
+        for unit in units {
+            declared.push(unit);
+        }
+        let mut first = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(1));
+        let token =
+            enable_amdvi_units_os(&mut [&mut first, &mut second], &declared, 0, 8).unwrap();
+        assert_eq!((token.enabled(), token.declared()), (2, 2));
+        assert_eq!(first.control_writes, 1);
+        assert_eq!(second.control_writes, 1);
+    }
+
+    #[test]
+    fn runtime_vtd_enable_toggle_never_mints() {
+        let unit = declared_vtd(0xfed9_0000);
+        // TE reads back once, then clears: two consecutive stable
+        // enabled readbacks never occur.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        fake.te_reads_until_clear = Some(0);
+        assert_eq!(
+            enable_vtd_unit_os(&mut fake, unit, 4),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(fake.gcmd_writes, 1);
+    }
+
+    #[test]
+    fn runtime_vtd_enable_units_final_sweep_catches_regression() {
+        let unit = declared_vtd(0xfed9_0000);
+        let mut declared = DeclaredUnits::dmar();
+        declared.push(unit);
+        // TE survives the poll's two stable reads but clears before
+        // the producer's final sweep: no token is minted.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        fake.te_reads_until_clear = Some(1);
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut fake], &declared, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+    }
+
+    #[test]
+    fn runtime_vtd_enable_units_phase2_fresh_snapshot_refuses() {
+        let unit = declared_vtd(0xfed9_0000);
+        let mut declared = DeclaredUnits::dmar();
+        declared.push(unit);
+        // GSTS flips to enabled after the preflight read returns:
+        // the fresh snapshot immediately before the write must
+        // refuse, and no GCMD write may happen.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        fake.gsts_mutation = Some((1, VTD_GSTS_TRANSLATION_ENABLED));
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut fake], &declared, 8),
+            Err(IommuError::UnitAlreadyEnabled)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+    }
+
+    #[test]
+    fn runtime_vtd_enable_units_partial_timeout_mints_nothing() {
+        let mut declared = DeclaredUnits::dmar();
+        declared.push(declared_vtd(0xfed9_0000));
+        declared.push(DeclaredUnit {
+            segment: 1,
+            register_base: 0xfed9_1000,
+            physical_address_width: 48,
+        });
+        let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::vtd(0xfed9_1000, 0, None);
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut first, &mut second], &declared, 4),
+            Err(IommuError::EnableTimeout)
+        );
+        // First unit was enabled in hardware; no token was minted
+        // for the set (fail-closed wholesale, never partial).
+        assert_eq!(first.gcmd_writes, 1);
+        assert_eq!(second.gcmd_writes, 1);
+    }
+
+    #[test]
+    fn runtime_enable_units_materialize_overflow_refuses() {
+        // Firmware declares more units than the bounded list can
+        // hold: `iter()` truncates while `declared()` reports the
+        // true (overflowing) count, so the producer refuses rather
+        // than minting for a truncated subset.
+        let mut declared = DeclaredUnits::dmar();
+        for index in 0..(MAX_DETECTED_IOMMU_UNITS + 1) {
+            declared.push(DeclaredUnit {
+                segment: 0,
+                register_base: 0xfed9_0000 + (index as u64) * 0x1000,
+                physical_address_width: 48,
+            });
+        }
+        assert_eq!(declared.declared(), MAX_DETECTED_IOMMU_UNITS + 1);
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        assert_eq!(
+            enable_vtd_units_os(&mut [&mut fake], &declared, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.gcmd_writes, 0);
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_requires_extra_bits_read_back() {
+        let unit = declared_amdvi(0xfed8_0000);
+        // Hardware drops CmdBufEn on write: the requested bit never
+        // reads back, so no transition may be minted.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        fake.drop_control_bits = AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+        assert_eq!(
+            enable_amdvi_unit_os(&mut fake, unit, AMDVI_CONTROL_COMMAND_BUFFER_ENABLE, 4),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(fake.control_writes, 1);
+    }
+
+    #[test]
+    fn runtime_amdvi_enable_units_sweep_catches_event_log_regression() {
+        let unit = declared_amdvi(0xfed8_0000);
+        let mut declared = DeclaredUnits::ivrs();
+        declared.push(unit);
+        // EventLogEn live before the enable, cleared after the
+        // poll's stable reads land but before the final sweep:
+        // the sweep must refuse the token.
+        let mut fake =
+            FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_EVENT_LOG_ENABLE, Some(0));
+        fake.control_clear_after_reads = Some((4, AMDVI_CONTROL_EVENT_LOG_ENABLE));
+        assert_eq!(
+            enable_amdvi_units_os(&mut [&mut fake], &declared, 0, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.control_writes, 1);
     }
 
     #[test]
