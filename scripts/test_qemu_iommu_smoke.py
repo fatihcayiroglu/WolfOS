@@ -22,7 +22,7 @@ DETECT_UNIT_LINE = (
 )
 
 IR_MSI_RESTORED_LINE = (
-    "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr=0xff pic_restored=1 "
+    "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr_saved=0x1ff svr_restored=0x1ff pic_restored=1 "
     "lapic_unmapped=1 irte_present=0"
 )
 IR_ENABLE_LINE = (
@@ -245,7 +245,7 @@ class TestIommuSmoke(unittest.TestCase):
         ]
         outputs += [
             COMPLETE_SERIAL.replace(IR_MSI_RESTORED_LINE, IR_MSI_RESTORED_LINE.replace(old, new))
-            for old, new in (("svr=0xff", "svr=0x1ff"), ("msi=0", "msi=1"), ("bme=0", "bme=1"),
+            for old, new in (("svr_restored=0x1ff", "svr_restored=0xff"), ("msi=0", "msi=1"), ("bme=0", "bme=1"),
                              ("lapic_unmapped=1", "lapic_unmapped=0"), ("irte_present=0", "irte_present=1"))
         ]
         outputs += [
