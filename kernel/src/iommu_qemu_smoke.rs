@@ -1715,7 +1715,8 @@ fn restore_msi_state(
     let msi_off = crate::qemu_edu_msi::set(target.address, saved.msi_cap, false, 0, 0);
     let command = pci::qemu_edu_write_command(target.address, target.config.command);
     lapic_write(LAPIC_SVR, saved.svr);
-    let svr = lapic_read(LAPIC_SVR) == saved.svr;
+    let svr_restored = lapic_read(LAPIC_SVR);
+    let svr = svr_restored == saved.svr;
     let lapic_idle = !lapic_vector_bit(LAPIC_IRR, IR_MSI_VECTOR) && !lapic_vector_bit(LAPIC_ISR, IR_MSI_VECTOR);
     IR_LAPIC_EOI.store(0, Ordering::SeqCst);
     port_out(PIC_MASTER_DATA, saved.pic_master);
@@ -1725,8 +1726,8 @@ fn restore_msi_state(
     let ok = msi_off && command && svr && lapic_idle && pic && unmapped && irte_clear;
     if ok {
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr={:#x} pic_restored=1 lapic_unmapped=1 irte_present=0\n",
-            saved.svr,
+            "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr_saved={:#x} svr_restored={:#x} pic_restored=1 lapic_unmapped=1 irte_present=0\n",
+            saved.svr, svr_restored,
         ));
     }
     ok

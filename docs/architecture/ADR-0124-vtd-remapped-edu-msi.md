@@ -106,6 +106,10 @@ guards that.
   order between `IR_REENABLE_REFUSED` and `IR_DISABLE_VERIFIED`,
   `IR_MSI_REMAPPED`, `IR_MSI_BLOCKED` (0x22), `IR_MSI_SID_BLOCKED`
   (0x26) and `IR_MSI_RESTORED`, with exact fields.
+  `IR_MSI_RESTORED` reports the SVR it saved and the SVR it read
+  back after restoring, and the validator requires them equal. It
+  does not require the APIC to have been software-disabled before
+  the stage: CI's first QEMU run read SVR 0x1ff at that point.
 
 ## Not done
 

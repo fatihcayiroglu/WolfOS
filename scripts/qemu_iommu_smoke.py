@@ -99,7 +99,8 @@ IR_MSI_SID_BLOCKED = ("WOLFOS_QEMU_IOMMU_IR_MSI_SID_BLOCKED reason=0x26 index=7 
                       "irte_sid=0x11 fsts=0x2 frcd_hi=0x8000002600000010 irr=0 delivered=0 "
                       "fault_cleared=1")
 IR_MSI_RESTORED = re.compile(
-    r"WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr=0x([0-9a-f]{1,8}) "
+    r"WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr_saved=0x([0-9a-f]{1,8}) "
+    r"svr_restored=0x([0-9a-f]{1,8}) "
     r"pic_restored=1 lapic_unmapped=1 irte_present=0"
 )
 
@@ -125,8 +126,10 @@ def validate_interrupt_remapping(output: str) -> bool:
     if None in stages or list(stages) != sorted(stages):
         return False
     svr = IR_MSI_RESTORED.fullmatch(lines[restored])
-    # The stage leaves the LAPIC as it found it: not software-enabled.
-    if svr is None or int(svr.group(1), 16) & 0x100:
+    # The stage leaves the LAPIC SVR exactly as it found it. Whether
+    # the APIC was software-enabled before the stage is the boot's
+    # business (CI's first run read 0x1ff), not this stage's.
+    if svr is None or int(svr.group(1), 16) != int(svr.group(2), 16):
         return False
     fields = IR_ENABLE_FIELDS.fullmatch(lines[enable])
     if fields is None:
