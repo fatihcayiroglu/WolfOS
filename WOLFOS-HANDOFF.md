@@ -270,6 +270,22 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   without the spec: IR/group-count producers stay open; P2
   topology/alias audits.
 
+  Follow-up (2026-12-14, cloud session, later): #467
+  (feat/dma-group-audit, ADR-0120) replaces caller-supplied group
+  counts with a measured audit of complete DMAR/IVRS claims
+  against read-only PCI config reads (bridges, multi-function
+  siblings, bus-master state). #468 (feat/dma-group-quiesce,
+  ADR-0121) requires the domain owner to hold every group peer as
+  `QuiescedFunction` in the resource ledger. The VT-d IR blocker
+  is lifted: QEMU's VT-d sources (master and the CI version
+  v8.2.2) were fetched and saved with SHA-256 sums under
+  `wolfos/refs`, and #469 (feat/vtd-ir-encodings, ADR-0122) adds
+  the verified pure encodings (`kernel/src/vtd_ir.rs`): GCMD
+  level/one-shot handling, IRTA, IRTE, remappable MSI, IQA/IQT,
+  IEC and wait descriptors. Next: the runtime IR producer with
+  readback at each step and QEMU evidence (see PROGRESS.md
+  checkpoint 81). AMD-Vi IR stays unencoded.
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
