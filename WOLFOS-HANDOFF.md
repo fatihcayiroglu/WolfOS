@@ -348,6 +348,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `make pcie-acs-smoke` (q35 with two root ports, one disable-acs=on)
   to CI. QEMU leaves ACS control at 0, so both ports would refuse in
   the audit; nothing writes ACS.
+- feat/mcfg-mmio-ownership (ADR-0131, stacked on the ACS report)
+  refuses every ECAM read when an MCFG region overlaps the local APIC,
+  an I/O APIC or a declared IOMMU unit (64 KiB assumed), or when any
+  of those owners could not be listed. Prints one
+  `WOLFOS_ACPI_MCFG_OWNERSHIP` line; both q35 validators require
+  `status=clear` before the probe. HPET and TPM MMIO are not covered.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

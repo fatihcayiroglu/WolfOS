@@ -195,6 +195,20 @@ pub struct MadtSummary {
     pub online_capable: usize,
     pub io_apics: usize,
     pub entries: usize,
+    /// Register addresses of the first [`MAX_RECORDED_IO_APICS`] I/O
+    /// APICs, in table order.
+    io_apic_bases: [u64; MAX_RECORDED_IO_APICS],
+}
+
+/// I/O APIC addresses kept for MMIO ownership checks.
+pub const MAX_RECORDED_IO_APICS: usize = 16;
+
+impl MadtSummary {
+    /// Every I/O APIC's register address, or `None` when the table
+    /// listed more than could be kept, so no check can be complete.
+    pub fn io_apic_bases(&self) -> Option<&[u64]> {
+        self.io_apic_bases.get(..self.io_apics)
+    }
 }
 
 pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
@@ -213,6 +227,7 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         online_capable: 0,
         io_apics: 0,
         entries: 0,
+        io_apic_bases: [0; MAX_RECORDED_IO_APICS],
     };
     let mut seen_address_override = false;
     let mut cursor = MADT_FIXED_LEN;
@@ -248,6 +263,9 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
             1 => {
                 if length < 12 {
                     return Err(TableError::InvalidMadtEntry);
+                }
+                if let Some(slot) = summary.io_apic_bases.get_mut(summary.io_apics) {
+                    *slot = u64::from(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
                 }
                 summary.io_apics += 1;
             }
@@ -771,6 +789,109 @@ impl McfgSummary {
             .copied()
             .find(|region| region.segment == segment && (region.start_bus..=region.end_bus).contains(&bus))
     }
+}
+
+/// A register window some other owner holds (an IOMMU unit, a local
+/// or I/O APIC). ECAM must not alias one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MmioWindow {
+    pub base: u64,
+    pub length: u64,
+}
+
+impl MmioWindow {
+    /// The 4 KiB-aligned page range holding `length` bytes at `base`,
+    /// so a window and an ECAM function page are compared page-wise.
+    pub fn pages(base: u64, length: u64) -> Self {
+        let start = base & !0xfff;
+        let end = base.saturating_add(length.max(1)).saturating_add(0xfff) & !0xfff;
+        Self { base: start, length: end - start }
+    }
+}
+
+/// Upper bound on owned register windows: one local APIC, the
+/// recorded I/O APICs and up to 32 IOMMU units (DMAR plus IVRS).
+pub const MAX_OWNED_WINDOWS: usize = 1 + MAX_RECORDED_IO_APICS + 32;
+
+/// Length assumed for one IOMMU unit's register set. VT-d declares at
+/// least one 4 KiB page and AMD-Vi more than one; 64 KiB is larger
+/// than either needs, so an overlap is only ever over-reported.
+pub const IOMMU_WINDOW_ASSUMED: u64 = 0x1_0000;
+
+/// The register windows ECAM must stay clear of, or a record that the
+/// set is not known in full. An incomplete set is never checked.
+pub struct OwnedWindows {
+    windows: [MmioWindow; MAX_OWNED_WINDOWS],
+    count: usize,
+    incomplete: bool,
+}
+
+impl OwnedWindows {
+    /// The local APIC page and every I/O APIC page from the MADT.
+    pub fn from_madt(madt: &MadtSummary) -> Self {
+        let mut owned = Self {
+            windows: [MmioWindow { base: 0, length: 0 }; MAX_OWNED_WINDOWS],
+            count: 0,
+            incomplete: false,
+        };
+        owned.push(MmioWindow::pages(madt.local_apic_phys, 0x1000));
+        match madt.io_apic_bases() {
+            Some(bases) => {
+                for &base in bases {
+                    owned.push(MmioWindow::pages(base, 0x1000));
+                }
+            }
+            None => owned.incomplete = true,
+        }
+        owned
+    }
+
+    /// One declared IOMMU unit's register set.
+    pub fn add_iommu(&mut self, register_base: u64) {
+        self.push(MmioWindow::pages(register_base, IOMMU_WINDOW_ASSUMED));
+    }
+
+    /// Some owner could not be listed (for example a firmware table
+    /// declared more IOMMU units than were kept).
+    pub fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
+    /// Every owned window, or `None` when the set is incomplete.
+    pub fn windows(&self) -> Option<&[MmioWindow]> {
+        if self.incomplete {
+            None
+        } else {
+            Some(&self.windows[..self.count])
+        }
+    }
+
+    fn push(&mut self, window: MmioWindow) {
+        match self.windows.get_mut(self.count) {
+            Some(slot) => {
+                *slot = window;
+                self.count += 1;
+            }
+            None => self.incomplete = true,
+        }
+    }
+}
+
+/// The first ECAM region that overlaps an owned register window, or
+/// `None` when every region is clear of all of them. A table whose
+/// enhanced configuration space aliases interrupt or IOMMU registers
+/// cannot be trusted for any configuration read.
+pub fn ecam_mmio_conflict(mcfg: &McfgSummary, owned: &[MmioWindow]) -> Option<(EcamRegion, MmioWindow)> {
+    for region in mcfg.regions() {
+        let (start, end) = region.span();
+        for window in owned {
+            let window_end = window.base.saturating_add(window.length);
+            if start < window_end && window.base < end {
+                return Some((*region, *window));
+            }
+        }
+    }
+    None
 }
 
 /// Parse the MCFG table (PCI Firmware Specification 3.0, 4.1.2, as
@@ -1673,6 +1794,110 @@ mod tests {
         assert_eq!(info.enabled_x2apic, 1);
         assert_eq!(info.io_apics, 1);
         assert_eq!(info.entries, 3);
+        assert_eq!(info.io_apic_bases(), Some(&[0xfec0_0000u64][..]));
+    }
+
+    #[test]
+    fn madt_keeps_io_apic_addresses_and_admits_when_it_cannot() {
+        let build = |count: usize| {
+            let len = 44 + 8 + 12 * count;
+            let mut m = [0u8; 44 + 8 + 12 * (MAX_RECORDED_IO_APICS + 1)];
+            m[0..4].copy_from_slice(b"APIC");
+            m[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+            m[44..52].copy_from_slice(&[0, 8, 0, 1, 1, 0, 0, 0]);
+            for index in 0..count {
+                let offset = 52 + 12 * index;
+                let address = 0xfec0_0000u32 + 0x1000 * index as u32;
+                m[offset..offset + 4].copy_from_slice(&[1, 12, index as u8, 0]);
+                m[offset + 4..offset + 8].copy_from_slice(&address.to_le_bytes());
+            }
+            checksum(&mut m[..len]);
+            parse_madt(&parse_sdt(&m[..len]).unwrap()).unwrap()
+        };
+        let kept = build(MAX_RECORDED_IO_APICS);
+        let bases = kept.io_apic_bases().unwrap();
+        assert_eq!(bases.len(), MAX_RECORDED_IO_APICS);
+        assert_eq!(bases[0], 0xfec0_0000);
+        assert_eq!(bases[MAX_RECORDED_IO_APICS - 1], 0xfec0_0000 + 0x1000 * (MAX_RECORDED_IO_APICS as u64 - 1));
+        let over = build(MAX_RECORDED_IO_APICS + 1);
+        assert_eq!(over.io_apics, MAX_RECORDED_IO_APICS + 1);
+        assert_eq!(over.io_apic_bases(), None);
+    }
+
+    #[test]
+    fn owned_windows_cover_apics_and_iommus_and_refuse_when_incomplete() {
+        let mut madt = MadtSummary {
+            local_apic_phys: 0xfee0_0000,
+            flags: 0,
+            enabled_lapic: 1,
+            enabled_x2apic: 0,
+            online_capable: 0,
+            io_apics: 1,
+            entries: 2,
+            io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+        };
+        madt.io_apic_bases[0] = 0xfec0_0000;
+        let mut owned = OwnedWindows::from_madt(&madt);
+        owned.add_iommu(0xfed9_0000);
+        assert_eq!(
+            owned.windows().unwrap(),
+            &[
+                MmioWindow { base: 0xfee0_0000, length: 0x1000 },
+                MmioWindow { base: 0xfec0_0000, length: 0x1000 },
+                MmioWindow { base: 0xfed9_0000, length: IOMMU_WINDOW_ASSUMED },
+            ][..]
+        );
+        owned.mark_incomplete();
+        assert_eq!(owned.windows(), None);
+
+        // An I/O APIC the summary could not keep leaves the set unknown.
+        madt.io_apics = MAX_RECORDED_IO_APICS + 1;
+        assert_eq!(OwnedWindows::from_madt(&madt).windows(), None);
+
+        // Filling every slot is fine; one window more is not.
+        madt.io_apics = MAX_RECORDED_IO_APICS;
+        let mut full = OwnedWindows::from_madt(&madt);
+        for unit in 0..MAX_OWNED_WINDOWS - 1 - MAX_RECORDED_IO_APICS {
+            full.add_iommu(0x1_0000_0000 + 0x1_0000 * unit as u64);
+        }
+        assert_eq!(full.windows().map(<[MmioWindow]>::len), Some(MAX_OWNED_WINDOWS));
+        full.add_iommu(0x2_0000_0000);
+        assert_eq!(full.windows(), None);
+    }
+
+    #[test]
+    fn ecam_must_not_alias_owned_register_windows() {
+        let summary = parse_mcfg_bytes(&mcfg(&[(0xb000_0000, 0, 0, 255)]), 60).unwrap();
+        let region = summary.regions()[0];
+        // QEMU q35: VT-d, I/O APIC and local APIC are all clear of ECAM.
+        let clear = [
+            MmioWindow::pages(0xfed9_0000, 0x1000),
+            MmioWindow::pages(0xfec0_0000, 0x20),
+            MmioWindow::pages(0xfee0_0000, 0x1000),
+        ];
+        assert_eq!(ecam_mmio_conflict(&summary, &clear), None);
+        // Inside, at the first page and at the last page of the span.
+        for base in [0xb123_4000u64, 0xb000_0000, 0xbfff_f000] {
+            let owned = [clear[0], MmioWindow::pages(base, 0x20)];
+            assert_eq!(ecam_mmio_conflict(&summary, &owned), Some((region, owned[1])));
+        }
+        // Just outside either end does not conflict.
+        for base in [0xafff_f000u64, 0xc000_0000] {
+            assert_eq!(ecam_mmio_conflict(&summary, &[MmioWindow::pages(base, 0x1000)]), None);
+        }
+        // A window straddling the start of the span conflicts.
+        let straddle = MmioWindow::pages(0xafff_f000, 0x2000);
+        assert_eq!(ecam_mmio_conflict(&summary, &[straddle]), Some((region, straddle)));
+        // A second region is checked too.
+        let two = parse_mcfg_bytes(&mcfg(&[(0xb000_0000, 0, 0, 127), (0xe000_0000, 1, 0, 3)]), 76).unwrap();
+        let in_second = MmioWindow::pages(0xe03f_f000, 0x1000);
+        assert_eq!(ecam_mmio_conflict(&two, &[in_second]), Some((two.regions()[1], in_second)));
+        assert_eq!(ecam_mmio_conflict(&two, &[MmioWindow::pages(0xe040_0000, 0x1000)]), None);
+        // Page rounding: an unaligned register block covers whole pages.
+        assert_eq!(MmioWindow::pages(0xfec0_0010, 0x20), MmioWindow { base: 0xfec0_0000, length: 0x1000 });
+        assert_eq!(MmioWindow::pages(0xfec0_0ff0, 0x20), MmioWindow { base: 0xfec0_0000, length: 0x2000 });
+        assert_eq!(MmioWindow::pages(0xfec0_0000, 0), MmioWindow { base: 0xfec0_0000, length: 0x1000 });
     }
     #[test]
     fn rejects_duplicate_enabled_apic_ids_within_and_across_record_types() {

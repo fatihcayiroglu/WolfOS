@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 
-from qemu_iommu_smoke import validate_ecam_probe
+from qemu_iommu_smoke import validate_ecam_probe, validate_mcfg_ownership
 
 ACS_REQUIRED = 0x01 | 0x04 | 0x08 | 0x10
 PORT_WITH_ACS = re.compile(
@@ -91,6 +91,7 @@ def main() -> int:
         checks = {
             "boot": "WOLFOS_BOOT_OK" in output,
             "ecam_probe": validate_ecam_probe(output),
+            "mcfg_ownership": validate_mcfg_ownership(output, 0),
             "ports": validate_ports(output),
             "exit": run.returncode == 33,
         }

@@ -11,7 +11,7 @@ use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
-    McfgSummary, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    ecam_mmio_conflict, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
@@ -107,6 +107,7 @@ fn discover_inner(
     ));
 
     let mut found_madt = false;
+    let mut madt: Option<MadtSummary> = None;
     // MCFG is discovery only (ADR-0127): nothing is mapped or read
     // through it yet, and a bad or duplicate table only means no
     // enhanced configuration access, never a boot failure.
@@ -166,6 +167,7 @@ fn discover_inner(
                     serial::write_line("WOLFOS_ACPI_MADT_ERROR no enabled processors");
                     return false;
                 }
+                madt = Some(summary);
             }
             b"DMAR" => {
                 if dmar_unit_count.is_some() {
@@ -387,8 +389,12 @@ fn discover_inner(
                 "WOLFOS_ACPI_MCFG_OK regions={} host_bridge_window={:#x} mapped=0 ecam=0\n",
                 summary.regions().len(), host_bridge,
             ));
-            if !probe_host_bridge_ecam(hhdm, memmap, &summary)
-                || !crate::pcie_port_report::report(hhdm, memmap, &summary)
+            // ADR-0131: no configuration read goes through a region that
+            // aliases interrupt or IOMMU registers, or while any owner
+            // of such registers is unknown.
+            if ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared)
+                && (!probe_host_bridge_ecam(hhdm, memmap, &summary)
+                    || !crate::pcie_port_report::report(hhdm, memmap, &summary))
             {
                 return false;
             }
@@ -483,6 +489,50 @@ fn discover_inner(
 /// legacy mechanism #1, and report whether they agree (ADR-0128). Only
 /// a failed unmap is fatal; every other outcome is reported and boot
 /// goes on with ECAM unused.
+/// Whether every ECAM region is clear of the local APIC, I/O APIC and
+/// declared IOMMU register windows. Prints one ownership line either
+/// way; any doubt is reported as not clear, and nothing is mapped.
+fn ecam_clear_of_owned_mmio(
+    summary: &McfgSummary,
+    madt: Option<&MadtSummary>,
+    dmar: &DeclaredUnits,
+    ivrs: &DeclaredUnits,
+) -> bool {
+    let Some(madt) = madt else {
+        serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=no_madt ecam=0");
+        return false;
+    };
+    let mut owned = OwnedWindows::from_madt(madt);
+    for units in [dmar, ivrs] {
+        if units.declared() != units.iter().count() {
+            owned.mark_incomplete();
+        }
+        for unit in units.iter() {
+            owned.add_iommu(unit.register_base);
+        }
+    }
+    let Some(windows) = owned.windows() else {
+        serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=unrecorded_owner ecam=0");
+        return false;
+    };
+    match ecam_mmio_conflict(summary, windows) {
+        Some((region, window)) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_MCFG_OWNERSHIP status=conflict segment={} base={:#x} window={:#x}+{:#x} ecam=0\n",
+                region.segment, region.base, window.base, window.length,
+            ));
+            false
+        }
+        None => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows={} iommu_units={}\n",
+                windows.len(), dmar.iter().count() + ivrs.iter().count(),
+            ));
+            true
+        }
+    }
+}
+
 fn probe_host_bridge_ecam(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -> bool {
     use crate::driver_security::pcie_acs::ExtConfigRead;
     let read = ecam_window::with_function(hhdm, memmap, summary, 0, 0, 0, 0, |window| {

@@ -68,6 +68,23 @@ MCFG_REGION = re.compile(
 )
 
 
+OWNERSHIP = re.compile(r"WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=(\d+) iommu_units=(\d+)")
+
+
+def validate_mcfg_ownership(output: str, iommu_units: int) -> bool:
+    """ECAM was checked against every owned register window before any
+    configuration read (ADR-0131). On q35 those are the local APIC, the
+    one I/O APIC and each declared IOMMU unit, so the count is exact."""
+    lines = output.splitlines()
+    owners = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_ACPI_MCFG_OWNERSHIP")]
+    probes = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_ECAM_PROBE")]
+    if len(owners) != 1 or len(probes) != 1 or owners[0] > probes[0]:
+        return False
+    match = OWNERSHIP.fullmatch(lines[owners[0]])
+    return (match is not None and int(match.group(2)) == iommu_units
+            and int(match.group(1)) == 2 + iommu_units)
+
+
 ECAM_PROBE = re.compile(
     r"WOLFOS_ECAM_PROBE bdf=0000:00:00\.0 id=0x([0-9a-f]{8}) class_rev=0x([0-9a-f]{8})"
     r" legacy_id=0x([0-9a-f]{8}) legacy_class_rev=0x([0-9a-f]{8}) match=([01])"
@@ -269,6 +286,7 @@ def main(argv=None) -> int:
             or not validate_interrupt_remapping(output)
             or not validate_mcfg(output)
             or not validate_ecam_probe(output)
+            or not validate_mcfg_ownership(output, 1)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
