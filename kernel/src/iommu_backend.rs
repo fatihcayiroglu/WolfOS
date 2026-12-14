@@ -1537,19 +1537,45 @@ pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
     })
 }
 
+/// Per-unit liveness binding recorded by the AMD-Vi producer: the
+/// owner slot, owner epoch and publication generation that were
+/// current when the unit was enabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AmdViUnitBinding {
+    slot: usize,
+    epoch: u64,
+    generation: u64,
+}
+
+const UNBOUND_AMDVI_UNIT: AmdViUnitBinding = AmdViUnitBinding {
+    slot: 0,
+    epoch: u64::MAX,
+    generation: u64::MAX,
+};
+
 /// Sealed result of a runtime enable producer: the
 /// `(os_enabled, declared)` pair counted over this call's own
-/// bracketing snapshots. The fields are private and construction
-/// exists only in the producers below, so a value crossing module
-/// boundaries proves it came from measured runtime operations over
-/// the complete ACPI declared set — a literal pair cannot be
-/// fabricated outside this module. Boot wiring must consume these
-/// tokens (or their accessors at the moment of use), never
+/// bracketing snapshots, bound to the backend family that produced
+/// it and to the segments of the declared set it covered. AMD-Vi
+/// results also record, per unit, the exclusive owner epoch and
+/// publication generation the enable ran under, so the result goes
+/// stale as soon as any unit's tokens are revoked, its owner is
+/// dropped or its shutdown is verified ([`Self::is_current`]).
+/// The fields are private and construction exists only in the
+/// producers below, so a value crossing module boundaries proves
+/// it came from measured runtime operations over the complete
+/// ACPI declared set — a literal pair cannot be fabricated outside
+/// this module. Validators consume this token, never
 /// caller-argued counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OsEnabledUnits {
     enabled: u32,
     declared: u32,
+    family: FirmwareIommuBackend,
+    unit_count: usize,
+    binding_count: usize,
+    segments: [u16; MAX_DETECTED_IOMMU_UNITS],
+    amdvi: [AmdViUnitBinding; MAX_DETECTED_IOMMU_UNITS],
 }
 
 impl OsEnabledUnits {
@@ -1561,6 +1587,73 @@ impl OsEnabledUnits {
     /// Declared units covered by the producing call (complete set).
     pub const fn declared(self) -> u32 {
         self.declared
+    }
+
+    /// Backend family of the producer that minted this result.
+    pub const fn family(self) -> FirmwareIommuBackend {
+        self.family
+    }
+
+    /// True when some unit of the covered declared set belongs to
+    /// `segment`. A result never vouches for a segment it did not
+    /// enable a unit in.
+    pub fn covers_segment(&self, segment: u16) -> bool {
+        self.segments[..self.unit_count].contains(&segment)
+    }
+
+    /// Whether the enable this result attests is still in force as
+    /// far as the OS's own ownership state can show. AMD-Vi: every
+    /// unit's owner must still be live under the same epoch and the
+    /// publication generation unchanged since the enable (a revoke,
+    /// re-publish, shutdown verification, owner drop or poison all
+    /// make it stale). VT-d: no revocation channel exists yet and
+    /// the producer is host-test-only (ADR-0117), so a VT-d result
+    /// cannot exist in production builds; this returns true there.
+    /// Not a hardware readback: callers that need live register
+    /// state must still read it.
+    pub fn is_current(&self) -> bool {
+        match self.family {
+            FirmwareIommuBackend::AmdVi => self.amdvi[..self.binding_count].iter().all(|binding| {
+                let slot = binding.slot;
+                slot < MAX_DETECTED_IOMMU_UNITS
+                    && AMDVI_UNIT_OWNED[slot].load(Ordering::SeqCst)
+                    && !AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst)
+                    && AMDVI_OWNER_EPOCHS[slot].load(Ordering::SeqCst) == binding.epoch
+                    && AMDVI_PUBLISH_GENERATIONS[slot].load(Ordering::SeqCst)
+                        == binding.generation
+            }),
+            FirmwareIommuBackend::IntelVtd => self.binding_count == 0,
+            FirmwareIommuBackend::Unavailable | FirmwareIommuBackend::Ambiguous => false,
+        }
+    }
+
+    /// Host-test fixture for consumers outside this module (the DMA
+    /// validator's tests). Not compiled into any kernel build. With
+    /// `stale` set, an AMD-Vi fixture carries one unbound unit
+    /// (owner epoch `u64::MAX`, which is never minted), so it is
+    /// never current; otherwise it carries no bindings.
+    #[cfg(test)]
+    pub fn test_fixture(
+        family: FirmwareIommuBackend,
+        enabled: u32,
+        declared: u32,
+        segments: &[u16],
+        stale: bool,
+    ) -> Self {
+        let mut fixture = Self {
+            enabled,
+            declared,
+            family,
+            unit_count: segments.len(),
+            binding_count: 0,
+            segments: [0; MAX_DETECTED_IOMMU_UNITS],
+            amdvi: [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS],
+        };
+        fixture.segments[..segments.len()].copy_from_slice(segments);
+        if stale {
+            fixture.binding_count = 1;
+        }
+        fixture
     }
 }
 
@@ -1712,9 +1805,18 @@ pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
     if enabled as usize != count {
         return Err(IommuError::DeviceMismatch);
     }
+    let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
+    for (index, unit) in declared.iter().enumerate() {
+        segments[index] = unit.segment;
+    }
     Ok(OsEnabledUnits {
         enabled,
         declared: declared_count,
+        family: FirmwareIommuBackend::IntelVtd,
+        unit_count: count,
+        binding_count: 0,
+        segments,
+        amdvi: [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS],
     })
 }
 
@@ -1852,9 +1954,24 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
     if enabled as usize != count {
         return Err(IommuError::DeviceMismatch);
     }
+    let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
+    let mut amdvi = [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS];
+    for (index, unit) in declared.iter().enumerate() {
+        segments[index] = unit.segment;
+        amdvi[index] = AmdViUnitBinding {
+            slot: owners[index].slot,
+            epoch: owners[index].epoch,
+            generation: bases[index].generation,
+        };
+    }
     Ok(OsEnabledUnits {
         enabled,
         declared: declared_count,
+        family: FirmwareIommuBackend::AmdVi,
+        unit_count: count,
+        binding_count: count,
+        segments,
+        amdvi,
     })
 }
 
@@ -4499,6 +4616,81 @@ mod tests {
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(second.control_writes, 0);
+    }
+
+    #[test]
+    fn amdvi_set_producer_token_is_bound_and_goes_stale_with_its_owner() {
+        let _state = amdvi_state_guard();
+        let unit = declared_amdvi(0xfed8_0000);
+        let mut declared = DeclaredUnits::ivrs();
+        declared.push(unit);
+        let enable = |owner: &mut AmdViUnitOwner, fake: &mut FakeUnitRegisters| {
+            let bases =
+                publish_and_verify_amdvi_bases(owner, fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            enable_amdvi_units_os(&mut [fake], &mut [owner], &[bases], &declared, 0, 8).unwrap()
+        };
+
+        // Fresh token: right family, the declared unit's segment
+        // only, complete counts, current.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        let token = enable(&mut owner, &mut fake);
+        assert_eq!(token.family(), FirmwareIommuBackend::AmdVi);
+        assert_eq!((token.enabled(), token.declared()), (1, 1));
+        assert!(token.covers_segment(1));
+        assert!(!token.covers_segment(0) && !token.covers_segment(2));
+        assert!(token.is_current());
+
+        // Revoking the bases makes the token stale, and re-publishing
+        // under the same owner does not resurrect it.
+        // (Publication on the still-running unit is refused first.)
+        revoke_amdvi_bases_verified(&mut owner);
+        assert!(!token.is_current());
+        assert!(publish_and_verify_amdvi_bases(
+            &mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000
+        )
+        .is_err());
+        fake.en_pending = None;
+        fake.control = 0;
+        publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000)
+            .unwrap();
+        assert!(!token.is_current());
+
+        // Verified shutdown makes a fresh token stale.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let token = enable(&mut owner, &mut fake);
+        assert!(token.is_current());
+        fake.en_pending = None;
+        fake.control = 0;
+        fake.base_registers = [0; 3];
+        verify_amdvi_unit_shutdown(
+            &mut owner,
+            &mut fake,
+            unit,
+            AmdViShutdownTarget {
+                control: 0,
+                device_table_base: 0,
+                command_buffer_base: 0,
+                event_log_base: 0,
+            },
+            4,
+        )
+        .unwrap();
+        assert!(!token.is_current());
+
+        // Dropping the owner (with frames still possibly live)
+        // makes a fresh token stale, and a later owner of the same
+        // unit does not revive it.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let token = enable(&mut owner, &mut fake);
+        assert!(token.is_current());
+        drop(owner);
+        assert!(!token.is_current());
+        assert_eq!(
+            claim_amdvi_unit(unit).err(),
+            Some(IommuError::UnitOwnershipPoisoned)
+        );
+        assert!(!token.is_current());
     }
 
     #[test]

@@ -18,14 +18,16 @@
 //! `enable_amdvi_units_os`: fresh disabled readbacks, OS enable
 //! writes, bounded transition polls over the complete declared
 //! set) returning a sealed `iommu_backend::OsEnabledUnits` token;
-//! the interrupt-remapping and isolation-group counts still
-//! arrive as caller-supplied [`GateCounts`] fields, and there is
-//! deliberately no production caller — DMA stays denied.
+//! `validate_*` consume that token directly (no caller-supplied
+//! units pair exists any more): it must come from the matching
+//! backend's producer, cover the ledger claim's segment, and still
+//! be current (AMD-Vi: owner epoch and publication generation
+//! unchanged since the enable — see ADR-0117/ADR-0118). The
+//! interrupt-remapping and isolation-group counts still arrive as
+//! caller-supplied [`GateCounts`] fields, and there is deliberately
+//! no production caller — DMA stays denied.
 //! Pre-wiring blocker (independent security review): `validate_*`
-//! must not be wired to a loader until it consumes the producers'
-//! sealed token for the units pair — today `GateCounts.units_*`
-//! is still a plain caller-supplied pair, indistinguishable from
-//! literal counts at this boundary — and every remaining count is
+//! must not be wired to a loader until every remaining count is
 //! likewise produced by a measured reader inside this subtree;
 //! passing literal counts would fabricate gates in every bundle.
 //!
@@ -53,13 +55,13 @@
 
 #[cfg(test)]
 use super::iommu_backend::{
-    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, PciFunction,
-    VtdContextTable, VtdRootTable,
+    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, FirmwareIommuBackend,
+    OsEnabledUnits, PciFunction, VtdContextTable, VtdRootTable,
 };
 #[cfg(not(test))]
 use crate::iommu_backend::{
-    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, PciFunction,
-    VtdContextTable, VtdRootTable,
+    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, FirmwareIommuBackend,
+    OsEnabledUnits, PciFunction, VtdContextTable, VtdRootTable,
 };
 
 use super::dma_proof::{
@@ -71,7 +73,8 @@ use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 /// Register-readback counts for the gates translation-table audits
 /// cannot observe. Every pair must cover fully and non-zero, or no
 /// token is minted. Firmware-enabled state must never be reported
-/// here: `units_enabled` counts only units this OS enabled.
+/// here. The units pair is no longer a field: validators take the
+/// producers' sealed [`OsEnabledUnits`] token instead.
 /// Transition rule: counting *present-state* readbacks (e.g.
 /// `VtdUnitState::translation_enabled`, whose bit firmware may
 /// have set first) is not sufficient — a unit counts only when
@@ -83,14 +86,12 @@ use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 /// runtime operations performing the writes with bounded readback
 /// polls (`enable_vtd_units_os` / `enable_amdvi_units_os`, which
 /// count over their own bracketing snapshots and refuse
-/// firmware-pre-enabled units). A `units_*` pair not produced by
-/// those operations remains caller assertion, not evidence; the
+/// firmware-pre-enabled units) and are the only constructors of
+/// that token; the
 /// interrupt-remapping and isolation-group pairs have no measured
 /// producer yet and still block loader wiring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GateCounts {
-    pub(super) units_enabled: u32,
-    pub(super) units_declared: u32,
     pub(super) int_remap_enabled: u32,
     pub(super) int_remap_required: u32,
     pub(super) group_isolated: u32,
@@ -138,13 +139,21 @@ fn collect<const N: usize>(
     domain_lease: ResourceLease,
     tables_verified: u32,
     mappings_verified: u32,
+    family: FirmwareIommuBackend,
+    units: &OsEnabledUnits,
     counts: GateCounts,
 ) -> Result<DmaProofBundle, DriverError> {
+    // The units token must come from this backend's producer, must
+    // have enabled a unit in the claim's segment, and must still be
+    // in force; otherwise no unit-enable gate is minted.
+    if units.family() != family || !units.covers_segment(segment) || !units.is_current() {
+        return Err(DriverError::IsolationUnavailable);
+    }
     DmaProofBundle::collect(
         ledger,
         domain_lease,
         TablesValidated::validate(tables_verified, tables_verified)?,
-        UnitEnableProof::validate(counts.units_enabled, counts.units_declared)?,
+        UnitEnableProof::validate(units.enabled(), units.declared())?,
         InterruptRemapProof::validate(counts.int_remap_enabled, counts.int_remap_required)?,
         GroupIsolationProof::validate(segment, counts.group_isolated, counts.group_checked)?,
         MappingsValidated::validate(mappings_verified, mappings_verified)?,
@@ -164,6 +173,7 @@ pub(super) fn validate_vtd<const N: usize>(
     mappings: &[(u64, u64, DmaPermissions)],
     ledger: &ResourceLedger<N>,
     domain_lease: ResourceLease,
+    units: &OsEnabledUnits,
     counts: GateCounts,
 ) -> Result<DmaProofBundle, DriverError> {
     let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
@@ -187,7 +197,16 @@ pub(super) fn validate_vtd<const N: usize>(
     // Two table structures audited: the root entry binding this
     // bus to the context page, and the context entry binding this
     // device to the domain's second-level root.
-    collect(segment, ledger, domain_lease, 2, mapping_count, counts)
+    collect(
+        segment,
+        ledger,
+        domain_lease,
+        2,
+        mapping_count,
+        FirmwareIommuBackend::IntelVtd,
+        units,
+        counts,
+    )
 }
 
 /// Validate AMD-Vi translation state for one device and mint a
@@ -205,6 +224,7 @@ pub(super) fn validate_amdvi<const N: usize>(
     mappings: &[(u64, u64, DmaPermissions)],
     ledger: &ResourceLedger<N>,
     domain_lease: ResourceLease,
+    units: &OsEnabledUnits,
     counts: GateCounts,
 ) -> Result<DmaProofBundle, DriverError> {
     let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
@@ -226,14 +246,32 @@ pub(super) fn validate_amdvi<const N: usize>(
     }
     let mapping_count = mappings_audited(tables, device, mappings)?;
     // One table structure audited: the device-table entry.
-    collect(segment, ledger, domain_lease, 1, mapping_count, counts)
+    collect(
+        segment,
+        ledger,
+        domain_lease,
+        1,
+        mapping_count,
+        FirmwareIommuBackend::AmdVi,
+        units,
+        counts,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::iommu_backend::{DmaPermissions, IommuTablePage, PciFunction};
     use super::super::{DmaIsolationEvidence, HardwareResource, PciLocation, ResourceLedger};
+    use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits};
     use super::{validate_amdvi, validate_vtd, GateCounts};
+
+    fn vtd_units() -> OsEnabledUnits {
+        OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[2], false)
+    }
+
+    fn amd_units() -> OsEnabledUnits {
+        OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[2], false)
+    }
 
     const DEVICE: PciFunction = PciFunction {
         segment: 2,
@@ -252,8 +290,6 @@ mod tests {
         device_write: true,
     };
     const COUNTS: GateCounts = GateCounts {
-        units_enabled: 1,
-        units_declared: 1,
         int_remap_enabled: 1,
         int_remap_required: 1,
         group_isolated: 1,
@@ -295,7 +331,7 @@ mod tests {
         let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
 
         let bundle = validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), COUNTS,
         )
         .unwrap();
         assert_eq!(bundle.location(), LOCATION);
@@ -309,7 +345,7 @@ mod tests {
 
         // No claimed mappings: the mappings token refuses zero coverage.
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &[], &ledger, lease, COUNTS,
+            &root, &context, &tables, DEVICE, &[], &ledger, lease, &vtd_units(), COUNTS,
         )
         .is_err());
         // Duplicate IOVA claims refuse instead of inflating the count.
@@ -321,6 +357,7 @@ mod tests {
             &[mappings[0], mappings[0]],
             &ledger,
             lease,
+            &vtd_units(),
             COUNTS,
         )
         .is_err());
@@ -337,26 +374,44 @@ mod tests {
         )
         .unwrap();
         assert!(validate_vtd(
-            &root, &context, &amd_tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+            &root, &context, &amd_tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), COUNTS,
         )
         .is_err());
 
-        // Incomplete register-readback counts refuse at mint time.
+        // An incomplete units token (one of two declared units
+        // enabled) refuses at mint time.
+        let partial =
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 2, &[2], false);
         assert!(validate_vtd(
-            &root,
-            &context,
-            &tables,
-            DEVICE,
-            &mappings,
-            &ledger,
-            lease,
-            GateCounts {
-                units_enabled: 1,
-                units_declared: 2,
-                ..COUNTS
-            },
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &partial, COUNTS,
         )
         .is_err());
+        // A units token from the other backend family refuses, even
+        // with complete counts over the right segment.
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &amd_units(), COUNTS,
+        )
+        .is_err());
+        // A units token that never enabled a unit in the claim's
+        // segment refuses.
+        let other_segment =
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[0], false);
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &other_segment, COUNTS,
+        )
+        .is_err());
+        // A stale units token (enable no longer in force) refuses.
+        let stale = OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[2], true);
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &stale, COUNTS,
+        )
+        .is_err());
+        // The same audit with the current token still mints: each
+        // refusal above is the token's, not the tables'.
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), COUNTS,
+        )
+        .is_ok());
         // A device that is not the lease owner refuses.
         assert!(validate_vtd(
             &root,
@@ -369,6 +424,7 @@ mod tests {
             &mappings,
             &ledger,
             lease,
+            &vtd_units(),
             COUNTS,
         )
         .is_err());
@@ -381,6 +437,7 @@ mod tests {
             &[(0x20_000, 0x9_0000, READ_WRITE)],
             &ledger,
             lease,
+            &vtd_units(),
             COUNTS,
         )
         .is_err());
@@ -397,7 +454,7 @@ mod tests {
             )
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger_c, lease_c, COUNTS,
+            &root, &context, &tables, DEVICE, &mappings, &ledger_c, lease_c, &vtd_units(), COUNTS,
         )
         .is_err());
         // Owner binding, isolated: context/table state audits clean
@@ -431,7 +488,7 @@ mod tests {
             )
             .unwrap();
         assert!(validate_vtd(
-            &root_b, &context_b, &tables_b, DEVICE, &mappings, &ledger_b, lease_b, COUNTS,
+            &root_b, &context_b, &tables_b, DEVICE, &mappings, &ledger_b, lease_b, &vtd_units(), COUNTS,
         )
         .is_err());
         // Removing the mapping makes the audit — and validation — refuse.
@@ -439,7 +496,7 @@ mod tests {
             .unmap_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), COUNTS,
         )
         .is_err());
     }
@@ -504,6 +561,7 @@ mod tests {
             &mappings,
             &ledger,
             lease,
+            &amd_units(),
             COUNTS,
         )
         .unwrap();
@@ -528,6 +586,7 @@ mod tests {
             &mappings,
             &ledger,
             lease,
+            &amd_units(),
             COUNTS,
         )
         .is_err());
@@ -555,9 +614,30 @@ mod tests {
             &mappings,
             &ledger_b,
             lease_b,
+            &amd_units(),
             COUNTS,
         )
         .is_err());
+        // A stale AMD-Vi units token (owner epoch never minted, so
+        // the enable it attests is not in force) refuses, as do a
+        // VT-d token and one covering only another segment.
+        let stale = OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[2], true);
+        let other_segment =
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[1], false);
+        for units in [stale, vtd_units(), other_segment] {
+            assert!(validate_amdvi(
+                &device_table,
+                &tables,
+                amd_device,
+                READ_WRITE,
+                &mappings,
+                &ledger,
+                lease,
+                &units,
+                COUNTS,
+            )
+            .is_err());
+        }
         // Removing the mapping makes the audit — and validation — refuse.
         tables
             .unmap_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE)
@@ -570,6 +650,7 @@ mod tests {
             &mappings,
             &ledger,
             lease,
+            &amd_units(),
             COUNTS,
         )
         .is_err());
