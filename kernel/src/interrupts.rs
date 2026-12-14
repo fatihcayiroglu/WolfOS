@@ -594,11 +594,44 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
 }
 
 extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) -> ! {
+    #[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+    if crate::bsp_stack::overflow::armed() {
+        bsp_stack_overflow_report(&frame, code);
+    }
     serial::write_fmt(format_args!(
         "WOLFOS_EXCEPTION_DF vector=8 error={:#x} rip={:?}\n",
         code, frame.instruction_pointer
     ));
     crate::halt_forever()
+}
+
+/// ADR-0145 smoke: pass only for one #DF with error 0, CR2 inside the BSP
+/// guard page, the saved RSP at the stack bottom, and this handler on the
+/// BSP IST stack. Ends the QEMU run either way.
+#[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+fn bsp_stack_overflow_report(frame: &InterruptStackFrame, code: u64) -> ! {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_BSP_STACK_OVERFLOW_FAIL reason={}\n", reason));
+        crate::halt_forever()
+    };
+    if crate::bsp_stack::overflow::count_fault() != 0 { fail("repeated_double_fault") }
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
+    let handler_rsp: u64;
+    // SAFETY: reading RSP changes no processor or memory state.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+    let (guard, bottom) = crate::bsp_stack::overflow::guard_range();
+    let saved_rsp = frame.stack_pointer.as_u64();
+    let ist_start = (&raw const DOUBLE_FAULT_STACK).cast::<u8>() as u64;
+    let ist_end = ist_start + DOUBLE_FAULT_STACK_SIZE as u64;
+    if code != 0 { fail("error_code") }
+    if !(guard <= cr2 && cr2 < bottom) { fail("cr2_outside_guard") }
+    if !(bottom <= saved_rsp && saved_rsp <= bottom + 16) { fail("saved_rsp_not_at_bottom") }
+    if !(ist_start < handler_rsp && handler_rsp < ist_end) { fail("handler_not_on_ist") }
+    serial::write_fmt(format_args!(
+        "WOLFOS_BSP_STACK_OVERFLOW_OK vector=8 error=0 cr2_guard_offset={:#x} saved_rsp_bottom_offset={:#x} handler_on_ist=1\n",
+        cr2 - guard, saved_rsp - bottom
+    ));
+    serial::qemu_exit_success()
 }
 
 #[cfg(feature = "exception-smoke")]

@@ -221,6 +221,8 @@ else ifeq ($(FLAVOR),kernel-stack-guard-upper-fault)
 FEATURES := --features kernel-stack-guard-upper-fault-smoke
 else ifeq ($(FLAVOR),ap-stack-guard-overflow)
 FEATURES := --features ap-stack-guard-overflow-smoke
+else ifeq ($(FLAVOR),bsp-stack-guard-overflow)
+FEATURES := --features bsp-stack-guard-overflow-smoke
 else ifeq ($(FLAVOR),kernel-stack-lease)
 FEATURES := --features kernel-stack-lease-smoke
 else ifeq ($(FLAVOR),user-context)
@@ -245,7 +247,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
 all: iso
 
 limine/limine:
@@ -846,6 +848,10 @@ ap-stack-guard-overflow-smoke:
 	$(MAKE) iso FLAVOR=ap-stack-guard-overflow
 	python3 scripts/ap_stack_overflow_smoke.py $(OUT)/wolfos-ap-stack-guard-overflow.iso
 
+bsp-stack-guard-overflow-smoke:
+	$(MAKE) iso FLAVOR=bsp-stack-guard-overflow
+	python3 scripts/bsp_stack_overflow_smoke.py $(OUT)/wolfos-bsp-stack-guard-overflow.iso
+
 kernel-stack-guard-upper-fault-smoke:
 	$(MAKE) iso FLAVOR=kernel-stack-guard-upper-fault
 	python3 scripts/kernel_stack_guard_smoke.py $(OUT)/wolfos-kernel-stack-guard-upper-fault.iso upper
@@ -963,6 +969,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_bsp_stack_overflow_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v

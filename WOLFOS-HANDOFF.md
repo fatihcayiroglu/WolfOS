@@ -421,6 +421,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   the AMD-Vi smoke pick its unit from it, specific claims only. Smoke line
   `WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED`. The AMD-Vi smoke still builds no
   `DmaDomain`.
+- feat/bsp-stack-guard (ADR-0145, stacked on ADR-0144): after
+  `interrupts::initialize`, kmain guards a 128 KiB BSS stack and moves the
+  BSP onto it (`kmain_on_guarded_stack`). Boot line
+  `WOLFOS_BSP_STACK_GUARD`; new smoke `make bsp-stack-guard-overflow-smoke`
+  proves a BSP overflow takes #DF on the IST stack.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

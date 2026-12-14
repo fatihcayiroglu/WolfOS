@@ -341,6 +341,7 @@ mod fx_bootstrap_image;
 #[cfg(feature = "ap-local-timer-smoke")]
 mod ap_local_timer_smoke;
 mod ap_stack;
+mod bsp_stack;
 mod scheduler;
 mod thread_scheduler;
 mod context_switch;
@@ -584,6 +585,37 @@ pub extern "C" fn kmain() -> ! {
     }
     #[cfg(feature = "exception-smoke")]
     interrupts::trigger_invalid_opcode();
+
+    // ADR-0145: leave the bootloader stack for a guarded WolfOS stack now
+    // that the IDT and its #DF IST stack are live. IF is still 0 and no AP
+    // has started. Nothing below this call returns to the Limine stack.
+    let hhdm_offset = HHDM_REQUEST.response().map(|response| response.offset);
+    // SAFETY: BSP only, IF=0, called once, after interrupts::initialize and
+    // before any AP; kmain holds no reference into the old stack.
+    unsafe { bsp_stack::enter(hhdm_offset, kmain_on_guarded_stack) }
+}
+
+extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
+    let report = bsp_stack::report_from_word(report_word);
+    if !bsp_stack::verify_active() {
+        serial::write_line("WOLFOS_ERROR: BSP stack switch not verified");
+        halt_forever();
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_BSP_STACK_GUARD guarded={} first_refusal={} stack_kib={} guard_kib={} hhdm_alias=unguarded\n",
+        u8::from(report.guarded),
+        bsp_stack::refusal_name(report.refusal),
+        bsp_stack::BSP_STACK_SIZE / 1024,
+        bsp_stack::BSP_GUARD_SIZE / 1024,
+    ));
+    #[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+    {
+        if !report.guarded {
+            serial::write_line("WOLFOS_BSP_STACK_OVERFLOW_FAIL reason=not_guarded");
+            halt_forever();
+        }
+        bsp_stack::overflow::run();
+    }
 
     let Some(memmap) = MEMMAP_REQUEST.response() else {
         serial::write_line("WOLFOS_ERROR: memory map unavailable");

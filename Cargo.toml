@@ -215,6 +215,8 @@ kernel-stack-guard-upper-fault-smoke = ["smoke-exit"]
 # One AP deliberately overflows its real boot stack into the guard page
 # (ADR-0139). Four vCPUs; the BSP checks the AP's #DF record.
 ap-stack-guard-overflow-smoke = ["smoke-exit"]
+# QEMU-only: the BSP pushes into the guard page under its WolfOS stack.
+bsp-stack-guard-overflow-smoke = ["smoke-exit"]
 high-half-stack-arena-smoke = ["smoke-exit"]
 high-half-stack-arena-lower-fault-smoke = ["smoke-exit"]
 high-half-stack-arena-upper-fault-smoke = ["smoke-exit"]

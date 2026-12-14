@@ -91,19 +91,10 @@ pub struct GuardReport {
 /// only its canary; the report says so.
 pub fn install_guards(hhdm_offset: u64, slots: impl Iterator<Item = usize>) -> GuardReport {
     let mut report = GuardReport { slots: 0, guarded: 0, first_refusal: None };
-    let (root, _) = Cr3::read();
-    let Some(root_virtual) = hhdm_offset
-        .checked_add(root.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())
-    else {
+    // SAFETY: only the BSP runs; no AP has been started (see `active_mapper`).
+    let Some(mut mapper) = (unsafe { active_mapper(hhdm_offset) }) else {
         report.first_refusal = Some(GuardRefusal::BadSlot);
         return report;
-    };
-    // SAFETY: Limine's HHDM maps the active PML4 and every page-table page
-    // below it. Only the BSP runs; no AP has been started, so no other CPU
-    // walks or caches these entries for the guard addresses.
-    let mut mapper = unsafe {
-        OffsetPageTable::new(&mut *root_virtual.as_mut_ptr::<PageTable>(), VirtAddr::new(hhdm_offset))
     };
     for index in slots {
         report.slots += 1;
@@ -117,10 +108,54 @@ pub fn install_guards(hhdm_offset: u64, slots: impl Iterator<Item = usize>) -> G
     report
 }
 
+/// The active kernel page tables, reached through Limine's HHDM.
+///
+/// # Safety
+/// The caller is the only CPU that can walk or cache the entries it will
+/// change (BSP, IF=0, no AP started), and holds no other live mapper.
+unsafe fn active_mapper(hhdm_offset: u64) -> Option<OffsetPageTable<'static>> {
+    let (root, _) = Cr3::read();
+    let root_virtual = hhdm_offset
+        .checked_add(root.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())?;
+    // SAFETY: Limine's HHDM maps the active PML4 and every page-table page
+    // below it; exclusivity is the caller's contract.
+    Some(unsafe {
+        OffsetPageTable::new(&mut *root_virtual.as_mut_ptr::<PageTable>(), VirtAddr::new(hhdm_offset))
+    })
+}
+
+/// Remove the 4 KiB guard page directly below one stack of `stack_size`
+/// bytes and read back that the guard is gone and the stack's first and
+/// last bytes still translate (ADR-0138, ADR-0145).
+///
+/// # Safety
+/// As for `active_mapper`, and the guard page holds no live data.
+pub(crate) unsafe fn guard_below_stack(
+    hhdm_offset: u64,
+    guard: usize,
+    stack_size: usize,
+) -> Result<(), GuardRefusal> {
+    // SAFETY: forwarded caller contract.
+    let mut mapper = unsafe { active_mapper(hhdm_offset) }.ok_or(GuardRefusal::BadSlot)?;
+    guard_region(&mut mapper, guard, stack_size)
+}
+
 fn guard_one(mapper: &mut OffsetPageTable<'_>, index: usize) -> Result<(), GuardRefusal> {
     let guard = guard_page(index).ok_or(GuardRefusal::BadSlot)?;
-    let bottom = stack_bottom(index).ok_or(GuardRefusal::BadSlot)?;
-    let last = bottom.checked_add(KERNEL_STACK_SIZE - 1).ok_or(GuardRefusal::BadSlot)?;
+    guard_region(mapper, guard, KERNEL_STACK_SIZE)
+}
+
+fn guard_region(
+    mapper: &mut OffsetPageTable<'_>,
+    guard: usize,
+    stack_size: usize,
+) -> Result<(), GuardRefusal> {
+    if stack_size == 0 || stack_size % GUARD_SIZE != 0 {
+        return Err(GuardRefusal::BadSlot);
+    }
+    let bottom = guard.checked_add(GUARD_SIZE).ok_or(GuardRefusal::BadSlot)?;
+    let last = bottom.checked_add(stack_size - 1).ok_or(GuardRefusal::BadSlot)?;
     let guard = VirtAddr::try_new(guard as u64).map_err(|_| GuardRefusal::BadSlot)?;
     let bottom = VirtAddr::try_new(bottom as u64).map_err(|_| GuardRefusal::BadSlot)?;
     let last = VirtAddr::try_new(last as u64).map_err(|_| GuardRefusal::BadSlot)?;
