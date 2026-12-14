@@ -1035,6 +1035,13 @@ mod dma_validator;
 #[path = "driver_security/group_audit.rs"]
 mod group_audit;
 
+/// PCIe capability walk and ACS path policy (ADR-0126). Pure and
+/// read-only; no production caller and no ECAM reader yet, so the
+/// group audit still refuses every device behind a bridge.
+#[allow(dead_code)]
+#[path = "driver_security/pcie_acs.rs"]
+mod pcie_acs;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {
     exact_registry_match: bool,

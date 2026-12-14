@@ -1,0 +1,244 @@
+//! PCIe capability walk and ACS path policy (ADR-0126).
+//!
+//! The group audit (ADR-0120) refuses every device behind a bridge
+//! because nothing proved that a PCIe switch keeps peer-to-peer
+//! traffic away from the IOMMU. This module is the pure part of that
+//! proof: it reads one function's configuration space through
+//! [`ExtConfigRead`] (4 KiB, read-only) and decides whether a chain
+//! of ports from a root port down to an endpoint isolates the
+//! endpoint, or names why not. It writes nothing, enables nothing
+//! and has no production caller yet; the extended configuration
+//! space reader (ECAM, from the ACPI MCFG table) does not exist, so
+//! the audit still refuses everything behind a bridge.
+//!
+//! Register layout (offsets, IDs, field positions and ACS bits) is
+//! taken from the PCI register definitions saved under
+//! `refs/pci_regs.h` with its SHA-256 sum; no code is copied.
+//!
+//! Policy (ours, conservative):
+//! - Every hop must be a PCI Express function with a well-formed
+//!   capability list (bounded walk, dword-aligned pointers, no loop).
+//! - A root port or a switch downstream port must expose an ACS
+//!   extended capability with Source Validation, P2P Request
+//!   Redirect, P2P Completion Redirect and Upstream Forwarding both
+//!   supported and enabled. Missing any one refuses.
+//! - A switch upstream port is a pass-through: isolation between
+//!   its downstream ports is the downstream ports' ACS.
+//! - A PCIe-to-PCI/PCI-X bridge, or a PCI/PCI-X-to-PCIe bridge,
+//!   refuses: devices behind it can be seen with the bridge's
+//!   requester ID, an alias no single-device claim names.
+//! - Any other role as a hop (an endpoint, an event collector, a
+//!   legacy endpoint) is a malformed path and refuses.
+
+/// One function's configuration space: 4096 bytes addressed as
+/// aligned dwords. Absent or unreachable reads return all ones,
+/// which every check treats as a refusal. No write method exists.
+pub(super) trait ExtConfigRead {
+    fn read_u32(&self, offset: u16) -> u32;
+}
+
+const CFG_SPACE_SIZE: u16 = 256;
+const CFG_SPACE_EXP_SIZE: u16 = 4096;
+const STATUS_COMMAND: u16 = 0x04;
+const STATUS_CAP_LIST: u32 = 0x10 << 16;
+const CAPABILITY_LIST: u16 = 0x34;
+const CAP_ID_EXP: u8 = 0x10;
+const EXP_FLAGS_TYPE_SHIFT: u32 = 4;
+const EXT_CAP_ID_ACS: u16 = 0x0d;
+const ACS_CAP: u16 = 0x04;
+
+/// Legacy list: at most 48 entries fit between 0x40 and 0x100.
+const MAX_LEGACY_CAPS: usize = 48;
+/// Extended list: at most one 4-byte header per dword from 0x100,
+/// so a longer walk can only be a loop.
+const MAX_EXT_CAPS: usize = ((CFG_SPACE_EXP_SIZE - CFG_SPACE_SIZE) / 4) as usize;
+
+pub(super) const ACS_SV: u16 = 0x0001;
+pub(super) const ACS_TB: u16 = 0x0002;
+pub(super) const ACS_RR: u16 = 0x0004;
+pub(super) const ACS_CR: u16 = 0x0008;
+pub(super) const ACS_UF: u16 = 0x0010;
+pub(super) const ACS_EC: u16 = 0x0020;
+pub(super) const ACS_DT: u16 = 0x0040;
+
+/// Controls a port above an isolated endpoint must have enabled.
+pub(super) const ACS_REQUIRED: u16 = ACS_SV | ACS_RR | ACS_CR | ACS_UF;
+
+/// The PCI Express Capabilities register's Device/Port Type field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PcieRole {
+    Endpoint,
+    LegacyEndpoint,
+    RootPort,
+    UpstreamPort,
+    DownstreamPort,
+    PcieToPciBridge,
+    PciToPcieBridge,
+    RootComplexEndpoint,
+    RootComplexEventCollector,
+    Reserved(u8),
+}
+
+impl PcieRole {
+    fn from_type(value: u8) -> Self {
+        match value {
+            0x0 => Self::Endpoint,
+            0x1 => Self::LegacyEndpoint,
+            0x4 => Self::RootPort,
+            0x5 => Self::UpstreamPort,
+            0x6 => Self::DownstreamPort,
+            0x7 => Self::PcieToPciBridge,
+            0x8 => Self::PciToPcieBridge,
+            0x9 => Self::RootComplexEndpoint,
+            0xa => Self::RootComplexEventCollector,
+            other => Self::Reserved(other),
+        }
+    }
+}
+
+/// Why a hop or a path refused. Each check has its own variant so
+/// tests can show it fires on its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AcsRefusal {
+    /// All ones at the header: absent or unreachable.
+    Absent,
+    /// No capability list, or no PCI Express capability on it.
+    NotPcie,
+    /// A pointer out of range, misaligned, or a list that does not end.
+    MalformedCapabilityList,
+    /// The port has no ACS extended capability.
+    NoAcs,
+    /// The ACS capability lacks or has not enabled these controls.
+    AcsControlsMissing { missing: u16 },
+    /// A bridge whose requester ID aliases the devices behind it.
+    RequesterIdAlias,
+    /// A function that cannot be a hop between root and endpoint.
+    UnexpectedRole(PcieRole),
+}
+
+/// Find the PCI Express capability and return the function's role.
+pub(super) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
+    if cfg.read_u32(0) == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    if cfg.read_u32(STATUS_COMMAND) & STATUS_CAP_LIST == 0 {
+        return Err(AcsRefusal::NotPcie);
+    }
+    let mut pointer = (cfg.read_u32(CAPABILITY_LIST) & 0xff) as u16;
+    for _ in 0..MAX_LEGACY_CAPS {
+        if pointer == 0 {
+            return Err(AcsRefusal::NotPcie);
+        }
+        // The pointer is one byte, so it cannot leave the 256-byte
+        // header space; it must clear the standard header and be
+        // dword-aligned.
+        if pointer < 0x40 || pointer & 0x3 != 0 {
+            return Err(AcsRefusal::MalformedCapabilityList);
+        }
+        let header = cfg.read_u32(pointer);
+        if header as u8 == CAP_ID_EXP {
+            let kind = ((header >> 16 >> EXP_FLAGS_TYPE_SHIFT) & 0xf) as u8;
+            return Ok(PcieRole::from_type(kind));
+        }
+        pointer = ((header >> 8) & 0xff) as u16;
+    }
+    Err(AcsRefusal::MalformedCapabilityList)
+}
+
+/// Offset of the first extended capability with `id`, or `None`
+/// when the list holds none. Call only on a PCI Express function.
+pub(super) fn find_ext_capability<C: ExtConfigRead>(cfg: &C, id: u16) -> Result<Option<u16>, AcsRefusal> {
+    let mut offset = CFG_SPACE_SIZE;
+    for _ in 0..MAX_EXT_CAPS {
+        let header = cfg.read_u32(offset);
+        if header == u32::MAX {
+            return Err(AcsRefusal::Absent);
+        }
+        if header == 0 {
+            return Ok(None);
+        }
+        if header as u16 == id {
+            return Ok(Some(offset));
+        }
+        // Next pointer is bits 31:20; its low two bits are reserved.
+        let next = (header >> 20) as u16;
+        if next == 0 {
+            return Ok(None);
+        }
+        // Order is not architectural, so a backward pointer is
+        // allowed; the iteration bound ends any loop.
+        if next < CFG_SPACE_SIZE || next & 0x3 != 0 {
+            return Err(AcsRefusal::MalformedCapabilityList);
+        }
+        offset = next;
+    }
+    Err(AcsRefusal::MalformedCapabilityList)
+}
+
+/// ACS capability and control registers of one port.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AcsState {
+    pub(super) capability: u16,
+    pub(super) control: u16,
+}
+
+impl AcsState {
+    /// Required controls that are not both supported and enabled.
+    pub(super) fn missing(&self, required: u16) -> u16 {
+        required & !(self.capability & self.control)
+    }
+}
+
+pub(super) fn acs_state<C: ExtConfigRead>(cfg: &C) -> Result<AcsState, AcsRefusal> {
+    let offset = find_ext_capability(cfg, EXT_CAP_ID_ACS)?.ok_or(AcsRefusal::NoAcs)?;
+    let raw = cfg.read_u32(offset + ACS_CAP);
+    Ok(AcsState { capability: raw as u16, control: (raw >> 16) as u16 })
+}
+
+/// Check one port between the root complex and the endpoint.
+pub(super) fn audit_hop<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
+    let role = pcie_role(cfg)?;
+    match role {
+        PcieRole::RootPort | PcieRole::DownstreamPort => {
+            let missing = acs_state(cfg)?.missing(ACS_REQUIRED);
+            if missing != 0 {
+                return Err(AcsRefusal::AcsControlsMissing { missing });
+            }
+        }
+        PcieRole::UpstreamPort => {}
+        PcieRole::PcieToPciBridge | PcieRole::PciToPcieBridge => {
+            return Err(AcsRefusal::RequesterIdAlias);
+        }
+        other => return Err(AcsRefusal::UnexpectedRole(other)),
+    }
+    Ok(role)
+}
+
+/// Check a path given root-port first. An empty path is a root-bus
+/// device and needs no port. The path must start at a root port,
+/// and an upstream port must follow a downstream or root port and be
+/// followed by a downstream port, so a switch is checked as a whole.
+pub(super) fn audit_path<C: ExtConfigRead>(path: &[&C]) -> Result<(), AcsRefusal> {
+    let mut previous: Option<PcieRole> = None;
+    for hop in path {
+        let role = audit_hop(*hop)?;
+        let ordered = match (previous, role) {
+            (None, PcieRole::RootPort) => true,
+            (Some(PcieRole::RootPort | PcieRole::DownstreamPort), PcieRole::UpstreamPort) => true,
+            (Some(PcieRole::UpstreamPort), PcieRole::DownstreamPort) => true,
+            _ => false,
+        };
+        if !ordered {
+            return Err(AcsRefusal::UnexpectedRole(role));
+        }
+        previous = Some(role);
+    }
+    match previous {
+        None | Some(PcieRole::RootPort | PcieRole::DownstreamPort) => Ok(()),
+        Some(role) => Err(AcsRefusal::UnexpectedRole(role)),
+    }
+}
+
+#[cfg(test)]
+#[path = "pcie_acs_tests.rs"]
+mod tests;

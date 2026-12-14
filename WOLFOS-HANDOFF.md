@@ -319,6 +319,13 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   mints the evidence, and AMD-Vi IR only from verified sources
   (PROGRESS.md checkpoint 84).
 
+  Follow-up (2026-12-14, cloud session): feat/pcie-acs-path
+  (ADR-0126, stacked on #472) adds the pure PCIe capability walk and
+  ACS path policy the group audit needs before it can accept devices
+  behind a PCIe switch. Not wired: no ECAM reader yet, so devices
+  behind any bridge still refuse. Next: MCFG parser and a read-only
+  ECAM window (PROGRESS.md checkpoint 85).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

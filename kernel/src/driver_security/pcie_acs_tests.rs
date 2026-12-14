@@ -1,0 +1,187 @@
+//! Host tests for the PCIe capability walk and ACS path policy.
+
+use super::*;
+
+struct Fake {
+    dwords: [u32; 1024],
+}
+
+impl ExtConfigRead for Fake {
+    fn read_u32(&self, offset: u16) -> u32 {
+        assert_eq!(offset & 3, 0, "unaligned read");
+        self.dwords.get(usize::from(offset / 4)).copied().unwrap_or(u32::MAX)
+    }
+}
+
+impl Fake {
+    /// A PCIe function of `kind` with an MSI capability at 0x40, the
+    /// PCI Express capability at 0x50, and (if `acs`) an AER header
+    /// at 0x100 followed by ACS at 0x148.
+    fn port(kind: u8, acs: Option<(u16, u16)>) -> Self {
+        let mut dwords = [0u32; 1024];
+        dwords[0] = 0x1234_8086;
+        dwords[1] = STATUS_CAP_LIST;
+        dwords[0x34 / 4] = 0x40;
+        dwords[0x40 / 4] = 0x05 | (0x50 << 8);
+        dwords[0x50 / 4] = u32::from(CAP_ID_EXP) | (u32::from(kind) << 20) | (0x2 << 16);
+        if let Some((capability, control)) = acs {
+            dwords[0x100 / 4] = 0x0001 | (1 << 16) | (0x148 << 20);
+            dwords[0x148 / 4] = u32::from(EXT_CAP_ID_ACS) | (1 << 16);
+            dwords[0x14c / 4] = u32::from(capability) | (u32::from(control) << 16);
+        }
+        Self { dwords }
+    }
+
+    fn root(acs: Option<(u16, u16)>) -> Self {
+        Self::port(0x4, acs)
+    }
+    fn up() -> Self {
+        Self::port(0x5, None)
+    }
+    fn down(acs: Option<(u16, u16)>) -> Self {
+        Self::port(0x6, acs)
+    }
+}
+
+const FULL: Option<(u16, u16)> = Some((0x7f, ACS_REQUIRED));
+
+#[test]
+fn roles_come_from_the_express_capability() {
+    for (kind, role) in [
+        (0x0, PcieRole::Endpoint),
+        (0x1, PcieRole::LegacyEndpoint),
+        (0x4, PcieRole::RootPort),
+        (0x5, PcieRole::UpstreamPort),
+        (0x6, PcieRole::DownstreamPort),
+        (0x7, PcieRole::PcieToPciBridge),
+        (0x8, PcieRole::PciToPcieBridge),
+        (0x9, PcieRole::RootComplexEndpoint),
+        (0xa, PcieRole::RootComplexEventCollector),
+        (0x3, PcieRole::Reserved(0x3)),
+    ] {
+        assert_eq!(pcie_role(&Fake::port(kind, None)), Ok(role));
+    }
+}
+
+#[test]
+fn role_walk_refuses_absent_conventional_and_malformed_lists() {
+    let mut absent = Fake::root(FULL);
+    absent.dwords[0] = u32::MAX;
+    assert_eq!(pcie_role(&absent), Err(AcsRefusal::Absent));
+
+    let mut no_list = Fake::root(FULL);
+    no_list.dwords[1] = 0;
+    assert_eq!(pcie_role(&no_list), Err(AcsRefusal::NotPcie));
+
+    // A conventional function: MSI only, list ends.
+    let mut conventional = Fake::root(FULL);
+    conventional.dwords[0x40 / 4] = 0x05;
+    assert_eq!(pcie_role(&conventional), Err(AcsRefusal::NotPcie));
+
+    for bad_pointer in [0x3c, 0x42, 0x04, 0xfe] {
+        let mut bad = Fake::root(FULL);
+        bad.dwords[0x40 / 4] = 0x05 | (bad_pointer << 8);
+        assert_eq!(pcie_role(&bad), Err(AcsRefusal::MalformedCapabilityList), "{bad_pointer:#x}");
+    }
+    // A loop: MSI points to itself.
+    let mut looped = Fake::root(FULL);
+    looped.dwords[0x40 / 4] = 0x05 | (0x40 << 8);
+    assert_eq!(pcie_role(&looped), Err(AcsRefusal::MalformedCapabilityList));
+}
+
+#[test]
+fn extended_walk_finds_acs_after_another_capability() {
+    let port = Fake::root(FULL);
+    assert_eq!(find_ext_capability(&port, EXT_CAP_ID_ACS), Ok(Some(0x148)));
+    assert_eq!(find_ext_capability(&port, 0x0e), Ok(None));
+    assert_eq!(acs_state(&port), Ok(AcsState { capability: 0x7f, control: ACS_REQUIRED }));
+    assert_eq!(find_ext_capability(&Fake::root(None), EXT_CAP_ID_ACS), Ok(None));
+}
+
+#[test]
+fn extended_walk_refuses_backward_misaligned_or_unreadable_pointers() {
+    // Below the extended space, misaligned, or a loop to itself.
+    for next in [0x0fc, 0x100, 0x14a] {
+        let mut bad = Fake::root(FULL);
+        bad.dwords[0x100 / 4] = 0x0001 | (1 << 16) | (next << 20);
+        assert_eq!(
+            find_ext_capability(&bad, EXT_CAP_ID_ACS),
+            Err(AcsRefusal::MalformedCapabilityList),
+            "{next:#x}"
+        );
+    }
+    // Order is not architectural: a backward but valid chain
+    // (0x100 -> 0x200 -> 0x148) still finds ACS.
+    let mut backward = Fake::root(FULL);
+    backward.dwords[0x100 / 4] = 0x0001 | (1 << 16) | (0x200 << 20);
+    backward.dwords[0x200 / 4] = 0x0002 | (1 << 16) | (0x148 << 20);
+    assert_eq!(find_ext_capability(&backward, EXT_CAP_ID_ACS), Ok(Some(0x148)));
+    // A two-entry loop that never names ACS ends at the bound.
+    let mut looped = Fake::root(FULL);
+    looped.dwords[0x148 / 4] = 0x0002 | (1 << 16) | (0x100 << 20);
+    assert_eq!(find_ext_capability(&looped, EXT_CAP_ID_ACS), Err(AcsRefusal::MalformedCapabilityList));
+    let mut unreadable = Fake::root(FULL);
+    unreadable.dwords[0x148 / 4] = u32::MAX;
+    assert_eq!(find_ext_capability(&unreadable, EXT_CAP_ID_ACS), Err(AcsRefusal::Absent));
+}
+
+#[test]
+fn a_port_needs_every_required_control_supported_and_enabled() {
+    assert_eq!(audit_hop(&Fake::root(FULL)), Ok(PcieRole::RootPort));
+    assert_eq!(audit_hop(&Fake::down(FULL)), Ok(PcieRole::DownstreamPort));
+    assert_eq!(audit_hop(&Fake::up()), Ok(PcieRole::UpstreamPort));
+    assert_eq!(audit_hop(&Fake::down(None)), Err(AcsRefusal::NoAcs));
+    for bit in [ACS_SV, ACS_RR, ACS_CR, ACS_UF] {
+        // Supported but not enabled.
+        assert_eq!(
+            audit_hop(&Fake::down(Some((0x7f, ACS_REQUIRED & !bit)))),
+            Err(AcsRefusal::AcsControlsMissing { missing: bit })
+        );
+        // Enabled bit reads set but the capability does not offer it.
+        assert_eq!(
+            audit_hop(&Fake::root(Some((0x7f & !bit, ACS_REQUIRED)))),
+            Err(AcsRefusal::AcsControlsMissing { missing: bit })
+        );
+    }
+    // The optional controls are not required.
+    assert_eq!(audit_hop(&Fake::down(Some((ACS_REQUIRED, ACS_REQUIRED)))), Ok(PcieRole::DownstreamPort));
+    let _ = (ACS_TB, ACS_EC, ACS_DT);
+}
+
+#[test]
+fn bridges_alias_and_other_roles_are_not_hops() {
+    assert_eq!(audit_hop(&Fake::port(0x7, FULL)), Err(AcsRefusal::RequesterIdAlias));
+    assert_eq!(audit_hop(&Fake::port(0x8, FULL)), Err(AcsRefusal::RequesterIdAlias));
+    for kind in [0x0, 0x1, 0x9, 0xa, 0x3] {
+        assert_eq!(
+            audit_hop(&Fake::port(kind, FULL)),
+            Err(AcsRefusal::UnexpectedRole(PcieRole::from_type(kind)))
+        );
+    }
+}
+
+#[test]
+fn a_path_runs_root_then_whole_switches() {
+    let (root, up, down) = (Fake::root(FULL), Fake::up(), Fake::down(FULL));
+    let (up2, down2) = (Fake::up(), Fake::down(FULL));
+    assert_eq!(audit_path::<Fake>(&[]), Ok(()));
+    assert_eq!(audit_path(&[&root]), Ok(()));
+    assert_eq!(audit_path(&[&root, &up, &down]), Ok(()));
+    assert_eq!(audit_path(&[&root, &up, &down, &up2, &down2]), Ok(()));
+    // Out of order or cut short.
+    assert_eq!(audit_path(&[&down]), Err(AcsRefusal::UnexpectedRole(PcieRole::DownstreamPort)));
+    assert_eq!(audit_path(&[&up]), Err(AcsRefusal::UnexpectedRole(PcieRole::UpstreamPort)));
+    assert_eq!(audit_path(&[&root, &up]), Err(AcsRefusal::UnexpectedRole(PcieRole::UpstreamPort)));
+    assert_eq!(audit_path(&[&root, &down]), Err(AcsRefusal::UnexpectedRole(PcieRole::DownstreamPort)));
+    assert_eq!(audit_path(&[&root, &root]), Err(AcsRefusal::UnexpectedRole(PcieRole::RootPort)));
+    assert_eq!(audit_path(&[&root, &up, &up2]), Err(AcsRefusal::UnexpectedRole(PcieRole::UpstreamPort)));
+    assert_eq!(audit_path(&[&root, &up, &up2, &down]), Err(AcsRefusal::UnexpectedRole(PcieRole::UpstreamPort)));
+    // One weak port anywhere refuses the whole path.
+    let weak = Fake::down(Some((0x7f, ACS_REQUIRED & !ACS_UF)));
+    assert_eq!(
+        audit_path(&[&root, &up, &down, &up2, &weak]),
+        Err(AcsRefusal::AcsControlsMissing { missing: ACS_UF })
+    );
+    let bridge = Fake::port(0x7, FULL);
+    assert_eq!(audit_path(&[&root, &up, &bridge]), Err(AcsRefusal::RequesterIdAlias));
+}
