@@ -252,6 +252,24 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   ADR-0116 (IRTE layout / IRTA size still pending spec
   extraction).
 
+  Follow-up (2026-12-14, cloud session): #465
+  (feat/dma-units-token, ADR-0118) removes the caller-supplied
+  units pair from `GateCounts`; `validate_*` take the sealed
+  `OsEnabledUnits` and refuse wrong family, uncovered segment or
+  stale tokens. #466 (feat/vtd-root-token, ADR-0119) adds the
+  VT-d owner + root-table token (`publish_and_verify_vtd_root_table`
+  requires GSTS == 0, observes SRTP, reads RTADDR back, runs a
+  global context-cache invalidation), gated VT-d enables, a VT-d
+  shutdown proof, and per-family `UnitOwnershipTable`s; the VT-d
+  smoke now ends with `WOLFOS_QEMU_IOMMU_SHUTDOWN_VERIFIED`.
+  Blocked from the cloud session: the Intel VT-d specification
+  host is refused by the session proxy and GitHub raw fetches
+  were rate-limited, so IRTE layout, IRTA size and the GCMD
+  persistent-bit mask stay unverified; publish/enable refuse any
+  GSTS bit besides RTPS instead of guessing that mask. Next
+  without the spec: IR/group-count producers stay open; P2
+  topology/alias audits.
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
