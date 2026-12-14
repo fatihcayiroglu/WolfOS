@@ -7,9 +7,15 @@
 //!   letters, with Turkish casing on Turkish Q (i/İ, ı/I).
 //! - With Ctrl held, letter keys keep their US letter, so Ctrl+C is Ctrl+C
 //!   on every layout.
-//! - Dead keys and AltGr symbols not listed in a table produce nothing yet.
+//! - On Turkish Q, Shift+3 (`^`) is a dead key: the next letter gets a
+//!   circumflex (â ê î ô û, Â Ê Î Ô Û). Space or `^` again types the `^`;
+//!   Backspace or Escape drops it; any other key types `^` and then
+//!   itself, the second one coming from [`Keymap::pending`].
+//! - Other dead keys and AltGr symbols not listed in a table produce
+//!   nothing yet.
 //!
-//! Pure: a key event in, at most one key out, on press only.
+//! Pure: a key event in, at most one key out (plus at most one pending
+//! key after a dead key), on press only.
 
 #[cfg(test)]
 #[path = "terminal_keys.rs"]
@@ -219,6 +225,33 @@ pub struct Keymap {
     held: u8,
     caps_lock: bool,
     num_lock: bool,
+    /// A dead circumflex waits for the next key.
+    dead: bool,
+    /// A key that still has to be sent after the one `key` returned.
+    pending: Option<(Key, Mods)>,
+}
+
+/// Turkish Q's dead circumflex: Shift+3.
+const DEAD_CIRCUMFLEX: u16 = 0x20;
+const SPACE: u16 = 0x2c;
+const BACKSPACE: u16 = 0x2a;
+const ESCAPE: u16 = 0x29;
+
+/// The letter with a circumflex, where Latin-5 has one.
+fn circumflex(c: char) -> Option<char> {
+    Some(match c {
+        'a' => 'â',
+        'e' => 'ê',
+        'i' => 'î',
+        'o' => 'ô',
+        'u' => 'û',
+        'A' => 'Â',
+        'E' => 'Ê',
+        'I' | 'İ' => 'Î',
+        'O' => 'Ô',
+        'U' => 'Û',
+        _ => return None,
+    })
 }
 
 impl Keymap {
@@ -228,7 +261,20 @@ impl Keymap {
             held: 0,
             caps_lock: false,
             num_lock: true,
+            dead: false,
+            pending: None,
         }
+    }
+
+    /// The key still owed after the last [`Keymap::key`], if any. Callers
+    /// send it right after that key.
+    pub fn pending(&mut self) -> Option<(Key, Mods)> {
+        self.pending.take()
+    }
+
+    /// Whether a dead key is waiting for the next key.
+    pub fn dead_key(&self) -> bool {
+        self.dead
     }
 
     pub fn layout(&self) -> Layout {
@@ -237,6 +283,8 @@ impl Keymap {
 
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
+        self.dead = false;
+        self.pending = None;
     }
 
     pub fn caps_lock(&self) -> bool {
@@ -272,7 +320,59 @@ impl Keymap {
     }
 
     /// A key went down or up. Returns the key to send, on presses only.
+    /// After a dead key a second key may be owed: see [`Keymap::pending`].
     pub fn key(&mut self, usage: u16, down: bool) -> Option<(Key, Mods)> {
+        self.pending = None;
+        let is_modifier = (LEFT_CTRL..=0xe7).contains(&usage);
+        if !down || is_modifier || usage == CAPS_LOCK || usage == NUM_LOCK {
+            return self.plain_key(usage, down);
+        }
+        let mods = self.mods();
+        let starts_dead = self.layout == Layout::TurkishQ
+            && usage == DEAD_CIRCUMFLEX
+            && mods.shift
+            && !mods.ctrl
+            && !self.altgr();
+        if !self.dead {
+            if starts_dead {
+                self.dead = true;
+                return None;
+            }
+            return self.plain_key(usage, down);
+        }
+        self.dead = false;
+        let hat = (
+            Key::Char('^'),
+            Mods {
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+        );
+        match usage {
+            BACKSPACE | ESCAPE => return None,
+            SPACE if !mods.ctrl && !mods.alt => return Some(hat),
+            _ if starts_dead => {
+                self.pending = Some(hat);
+                return Some(hat);
+            }
+            _ => {}
+        }
+        let key = self.plain_key(usage, down);
+        if let Some((Key::Char(c), mods)) = key {
+            if !mods.ctrl && !mods.alt {
+                if let Some(composed) = circumflex(c) {
+                    return Some((Key::Char(composed), mods));
+                }
+            }
+        }
+        // Not a letter that takes a circumflex: the `^` comes first.
+        self.pending = key;
+        Some(hat)
+    }
+
+    /// `key` without dead keys.
+    fn plain_key(&mut self, usage: u16, down: bool) -> Option<(Key, Mods)> {
         if (LEFT_CTRL..=0xe7).contains(&usage) {
             let bit = 1 << (usage - LEFT_CTRL);
             if down {
@@ -326,6 +426,154 @@ mod tests {
     use super::terminal_keys::encode;
     use super::*;
 
+    /// Press and release one key (Shift held if asked), collecting the
+    /// key and any pending one as text; other keys show as `<..>`.
+    fn press(map: &mut Keymap, usage: u16, shift: bool) -> String {
+        if shift {
+            map.key(LEFT_SHIFT, true);
+        }
+        let mut out = String::new();
+        let first = map.key(usage, true);
+        for key in [first, map.pending()].into_iter().flatten() {
+            match key.0 {
+                Key::Char(c) => out.push(c),
+                other => out.push_str(&format!("<{other:?}>")),
+            }
+        }
+        map.key(usage, false);
+        if shift {
+            map.key(LEFT_SHIFT, false);
+        }
+        out
+    }
+
+    const TR_I: u16 = 0x34;
+    const O: u16 = 0x12;
+    const U: u16 = 0x18;
+    const B: u16 = 0x05;
+    const DOTLESS_I: u16 = 0x0c;
+
+    #[test]
+    fn dead_circumflex_composes_turkish_vowels() {
+        let mut map = Keymap::new(Layout::TurkishQ);
+        let mut text = String::new();
+        for (usage, shift) in [
+            (A, false),
+            (E, false),
+            (TR_I, false),
+            (O, false),
+            (U, false),
+            (A, true),
+            (E, true),
+            (TR_I, true),
+            (O, true),
+            (U, true),
+        ] {
+            assert_eq!(press(&mut map, DEAD_CIRCUMFLEX, true), "");
+            assert!(map.dead_key());
+            text.push_str(&press(&mut map, usage, shift));
+            assert!(!map.dead_key());
+        }
+        assert_eq!(text, "âêîôûÂÊÎÔÛ");
+        // Caps Lock capitalises the composed letter too, with Turkish İ.
+        map.key(CAPS_LOCK, true);
+        map.key(CAPS_LOCK, false);
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, TR_I, false), "Î");
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, A, false), "Â");
+        // A plain key after the composition is plain again.
+        assert_eq!(press(&mut map, A, false), "A");
+    }
+
+    #[test]
+    fn dead_circumflex_without_a_vowel() {
+        let mut map = Keymap::new(Layout::TurkishQ);
+        // Space types the hat alone.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, 0x2c, false), "^");
+        // Twice types two hats, and nothing stays dead.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, DEAD_CIRCUMFLEX, true), "^^");
+        assert!(!map.dead_key());
+        assert_eq!(press(&mut map, A, false), "a");
+        // A letter without a circumflex: the hat, then the letter.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, B, false), "^b");
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, DOTLESS_I, false), "^ı");
+        // Digits and other keys too.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, 0x1e, false), "^1");
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(press(&mut map, 0x28, false), "^<Enter>");
+        // Backspace and Escape drop the hat.
+        for cancel in [0x2a, 0x29] {
+            press(&mut map, DEAD_CIRCUMFLEX, true);
+            assert_eq!(press(&mut map, cancel, false), "");
+            assert!(!map.dead_key());
+            assert_eq!(press(&mut map, A, false), "a");
+        }
+        // Modifiers and lock keys don't use the dead key up.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        map.key(LEFT_SHIFT, true);
+        map.key(LEFT_SHIFT, false);
+        map.key(NUM_LOCK, true);
+        map.key(NUM_LOCK, false);
+        map.key(NUM_LOCK, true);
+        map.key(NUM_LOCK, false);
+        assert_eq!(press(&mut map, U, false), "û");
+        // Ctrl keeps its letter: hat first, then Ctrl+A unchanged.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        map.key(LEFT_CTRL, true);
+        assert_eq!(map.key(A, true), Some((Key::Char('^'), Mods::default())));
+        let (key, mods) = map.pending().unwrap();
+        assert_eq!(key, Key::Char('a'));
+        assert!(mods.ctrl);
+        map.key(A, false);
+        map.key(LEFT_CTRL, false);
+        // A pending key not taken is gone after the next key.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        assert_eq!(map.key(B, true), Some((Key::Char('^'), Mods::default())));
+        map.key(B, false);
+        assert_eq!(map.key(A, true), Some((Key::Char('a'), Mods::default())));
+        assert_eq!(map.pending(), None);
+        map.key(A, false);
+        // Changing layout drops a waiting hat.
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        map.set_layout(Layout::TurkishQ);
+        assert!(!map.dead_key());
+        assert_eq!(press(&mut map, A, false), "a");
+    }
+
+    #[test]
+    fn only_turkish_shift_3_is_dead() {
+        // US Shift+6 is a plain ^, and US Shift+3 is #.
+        let mut us = Keymap::new(Layout::Us);
+        assert_eq!(press(&mut us, 0x23, true), "^");
+        assert_eq!(press(&mut us, DEAD_CIRCUMFLEX, true), "#");
+        assert!(!us.dead_key());
+        assert_eq!(press(&mut us, A, false), "a");
+        // Turkish 3 without Shift and AltGr+3 are not dead.
+        let mut map = Keymap::new(Layout::TurkishQ);
+        assert_eq!(press(&mut map, DEAD_CIRCUMFLEX, false), "3");
+        map.key(RIGHT_ALT, true);
+        assert_eq!(press(&mut map, DEAD_CIRCUMFLEX, false), "#");
+        map.key(RIGHT_ALT, false);
+        assert!(!map.dead_key());
+        // Ctrl+Shift+3 is not dead either.
+        map.key(LEFT_CTRL, true);
+        press(&mut map, DEAD_CIRCUMFLEX, true);
+        map.key(LEFT_CTRL, false);
+        assert!(!map.dead_key());
+        // Nothing is ever left pending without a dead key.
+        for usage in 0x04..=0x38 {
+            map.key(usage, true);
+            assert_eq!(map.pending(), None, "{usage:#x}");
+            map.key(usage, false);
+        }
+    }
+
     /// Press and release each usage, holding Shift where the flag says so.
     fn typed(map: &mut Keymap, keys: &[(u16, bool)]) -> String {
         let mut out = String::new();
@@ -333,8 +581,13 @@ mod tests {
             if shift {
                 map.key(LEFT_SHIFT, true);
             }
-            if let Some((Key::Char(c), _)) = map.key(usage, true) {
-                out.push(c);
+            // Shift+3 on Turkish Q is a dead `^`: the next key sends it,
+            // followed by that key's own character from `pending`.
+            let first = map.key(usage, true);
+            for key in [first, map.pending()].into_iter().flatten() {
+                if let (Key::Char(c), _) = key {
+                    out.push(c);
+                }
             }
             map.key(usage, false);
             if shift {

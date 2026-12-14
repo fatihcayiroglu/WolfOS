@@ -73,6 +73,15 @@ impl Encoded {
         &self.bytes[..self.len]
     }
 
+    /// `self` followed by `next`, or `None` if both don't fit.
+    pub fn then(mut self, next: &Encoded) -> Option<Self> {
+        if self.len + next.len > MAX_BYTES {
+            return None;
+        }
+        self.push_all(next.as_bytes());
+        Some(self)
+    }
+
     fn push(&mut self, byte: u8) {
         self.bytes[self.len] = byte;
         self.len += 1;

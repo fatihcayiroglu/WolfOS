@@ -137,8 +137,15 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             return None;
         }
         let usage = u16::try_from(code).ok()?;
-        let (key, mods) = self.keys.key(usage, down)?;
-        let bytes = encode(key, mods, self.term.application_cursor());
+        let first = self.keys.key(usage, down);
+        // After a dead key, the key that didn't compose comes second.
+        let second = self.keys.pending();
+        let cursor = self.term.application_cursor();
+        let mut bytes = encode(first?.0, first?.1, cursor);
+        if let Some((key, mods)) = second {
+            // `^` is one byte and no key encodes to more than seven.
+            bytes = bytes.then(&encode(key, mods, cursor))?;
+        }
         (!bytes.as_bytes().is_empty()).then_some(bytes)
     }
 }
@@ -341,6 +348,98 @@ mod tests {
         c.damage_all();
         compose(&mut c, &mut full);
         assert_eq!(screen, full);
+    }
+
+    #[test]
+    fn dead_circumflex_reaches_the_program_as_utf8() {
+        let mut pixels = vec![0u32; Term::PIXELS];
+        let mut c = Compositor::<4>::new(W, H, BG).unwrap();
+        let mut term = Term::open(&mut c, 3, 0, 0, &mut pixels, Layout::TurkishQ).unwrap();
+        let send = |term: &mut Term, code: u32, down: bool| {
+            term.deliver(Delivery::Key { id: 3, code, down })
+        };
+        let dead = |term: &mut Term| {
+            assert_eq!(send(term, 0xe1, true), None);
+            assert_eq!(send(term, 0x20, true), None, "dead key sends nothing yet");
+            send(term, 0x20, false);
+            send(term, 0xe1, false);
+        };
+        dead(&mut term);
+        assert_eq!(
+            send(&mut term, 0x04, true).unwrap().as_bytes(),
+            "â".as_bytes()
+        );
+        send(&mut term, 0x04, false);
+        dead(&mut term);
+        assert_eq!(send(&mut term, 0x28, true).unwrap().as_bytes(), b"^\r");
+        // Every key after the dead key arrives whole, behind the `^`,
+        // with every modifier mix and both cursor modes.
+        for app in [false, true] {
+            term.write(&mut c, if app { b"\x1b[?1h" } else { b"\x1b[?1l" })
+                .unwrap();
+            for held in 0u8..8 {
+                for usage in (0x04u32..=0x65).filter(|u| ![0x20, 0x29, 0x2a, 0x2c].contains(u)) {
+                    let mods: Vec<u32> = [0xe0, 0xe1, 0xe2]
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(i, _)| held & (1 << i) != 0)
+                        .map(|(_, m)| m)
+                        .collect();
+                    // What the key sends on its own.
+                    for &m in &mods {
+                        send(&mut term, m, true);
+                    }
+                    let plain = send(&mut term, usage, true);
+                    send(&mut term, usage, false);
+                    for &m in &mods {
+                        send(&mut term, m, false);
+                    }
+                    if usage == 0x39 || usage == 0x53 {
+                        // Caps Lock and Num Lock toggle: put them back.
+                        send(&mut term, usage, true);
+                        send(&mut term, usage, false);
+                        continue;
+                    }
+                    dead(&mut term);
+                    for &m in &mods {
+                        send(&mut term, m, true);
+                    }
+                    let after = send(&mut term, usage, true);
+                    send(&mut term, usage, false);
+                    for &m in &mods {
+                        send(&mut term, m, false);
+                    }
+                    let typed = plain
+                        .and_then(|e| core::str::from_utf8(e.as_bytes()).ok().map(String::from));
+                    let vowel = typed
+                        .as_deref()
+                        .filter(|t| "aeiouAEIOUİ".contains(t) && t.chars().count() == 1);
+                    if held & 0b101 == 0 && vowel.is_some() {
+                        // Vowels typed without Ctrl or Alt compose instead.
+                        let got = core::str::from_utf8(after.unwrap().as_bytes())
+                            .unwrap()
+                            .to_string();
+                        assert!(
+                            "âêîôûÂÊÎÔÛ".contains(got.as_str()) && got.chars().count() == 1,
+                            "{got}"
+                        );
+                        continue;
+                    }
+                    let mut want = b"^".to_vec();
+                    want.extend_from_slice(
+                        plain
+                            .map(|e| e.as_bytes().to_vec())
+                            .unwrap_or_default()
+                            .as_slice(),
+                    );
+                    assert_eq!(
+                        after.unwrap().as_bytes(),
+                        want.as_slice(),
+                        "usage {usage:#x} held {held:#b} app {app}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
