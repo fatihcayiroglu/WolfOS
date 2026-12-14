@@ -287,6 +287,7 @@ mod acpi;
 mod acpi_layout;
 mod acpi_tables;
 mod acpi_walk;
+mod ecam_window;
 mod smp;
 #[cfg(feature = "ap-ring3-hardware-smoke")]
 mod ap_ring3_hardware_smoke;

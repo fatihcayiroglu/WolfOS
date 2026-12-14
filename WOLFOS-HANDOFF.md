@@ -330,6 +330,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   (ADR-0127, stacked on #473) parses MCFG at boot and reports the
   ECAM regions without mapping anything; the q35 smoke requires the
   report. Next: the read-only ECAM window (PROGRESS.md checkpoint 86).
+- feat/ecam-readonly-window (ADR-0128, stacked on #474) adds
+  `ecam_window::with_function`: one function's ECAM page mapped
+  read-only, UC and NX at a dedicated slot, read through
+  `pcie_acs::ExtConfigRead`, then unmapped. The boot ACPI walk reads
+  00:00.0 through it and through 0xCF8; the q35 smoke requires them
+  to agree. Next: bridge walk and ACS audit wiring.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

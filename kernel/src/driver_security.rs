@@ -1040,7 +1040,7 @@ mod group_audit;
 /// group audit still refuses every device behind a bridge.
 #[allow(dead_code)]
 #[path = "driver_security/pcie_acs.rs"]
-mod pcie_acs;
+pub(crate) mod pcie_acs;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {

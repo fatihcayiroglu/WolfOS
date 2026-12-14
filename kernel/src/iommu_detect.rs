@@ -49,7 +49,7 @@ pub fn cpu_physical_address_width() -> u8 {
     }
 }
 
-struct TableAllocator;
+pub(crate) struct TableAllocator;
 // SAFETY: PMM hands out unique 4 KiB usable frames; intermediate tables stay
 // in the active page tree and are never freed here.
 unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
@@ -59,7 +59,7 @@ unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
     }
 }
 
-fn aperture_is_not_ram(base: u64, length: u64, entries: &[&Entry]) -> bool {
+pub(crate) fn aperture_is_not_ram(base: u64, length: u64, entries: &[&Entry]) -> bool {
     let Some(end) = base.checked_add(length) else {
         return false;
     };
@@ -85,7 +85,7 @@ fn aperture_is_not_ram(base: u64, length: u64, entries: &[&Entry]) -> bool {
     true
 }
 
-fn pat_uc_mapping_supported() -> bool {
+pub(crate) fn pat_uc_mapping_supported() -> bool {
     let low: u32;
     let high: u32;
     // SAFETY: IA32_PAT exists on x86-64; this CPL0 read has no side effects.

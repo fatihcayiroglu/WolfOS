@@ -68,6 +68,29 @@ MCFG_REGION = re.compile(
 )
 
 
+ECAM_PROBE = re.compile(
+    r"WOLFOS_ECAM_PROBE bdf=0000:00:00\.0 id=0x([0-9a-f]{8}) class_rev=0x([0-9a-f]{8})"
+    r" legacy_id=0x([0-9a-f]{8}) legacy_class_rev=0x([0-9a-f]{8}) match=([01])"
+    r" ext_header=0x[0-9a-f]{8} readonly=1 unmapped=1"
+)
+
+
+def validate_ecam_probe(output: str) -> bool:
+    """The host bridge reads the same through the read-only ECAM window
+    as through legacy mechanism #1 (ADR-0128), and the window was
+    unmapped again. The kernel's own match flag is not trusted alone:
+    the four values are compared here too."""
+    lines = [line for line in output.splitlines() if line.startswith("WOLFOS_ECAM_PROBE")]
+    if len(lines) != 1:
+        return False
+    probe = ECAM_PROBE.fullmatch(lines[0])
+    if probe is None:
+        return False
+    ecam_id, ecam_class, legacy_id, legacy_class, agree = probe.groups()
+    return (agree == "1" and ecam_id == legacy_id and ecam_class == legacy_class
+            and ecam_id != "ffffffff" and ecam_id[4:] != "ffff")
+
+
 def validate_mcfg(output: str) -> bool:
     """q35 firmware's MCFG parses (ADR-0127): one summary, one region
     line per region, a segment-0 region from bus 0, and the host
@@ -245,6 +268,7 @@ def main(argv=None) -> int:
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_mcfg(output)
+            or not validate_ecam_probe(output)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output

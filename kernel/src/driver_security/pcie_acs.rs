@@ -33,7 +33,7 @@
 /// One function's configuration space: 4096 bytes addressed as
 /// aligned dwords. Absent or unreachable reads return all ones,
 /// which every check treats as a refusal. No write method exists.
-pub(super) trait ExtConfigRead {
+pub(crate) trait ExtConfigRead {
     fn read_u32(&self, offset: u16) -> u32;
 }
 
@@ -66,7 +66,7 @@ pub(super) const ACS_REQUIRED: u16 = ACS_SV | ACS_RR | ACS_CR | ACS_UF;
 
 /// The PCI Express Capabilities register's Device/Port Type field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PcieRole {
+pub(crate) enum PcieRole {
     Endpoint,
     LegacyEndpoint,
     RootPort,
@@ -99,7 +99,7 @@ impl PcieRole {
 /// Why a hop or a path refused. Each check has its own variant so
 /// tests can show it fires on its own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AcsRefusal {
+pub(crate) enum AcsRefusal {
     /// All ones at the header: absent or unreachable.
     Absent,
     /// No capability list, or no PCI Express capability on it.
@@ -117,7 +117,7 @@ pub(super) enum AcsRefusal {
 }
 
 /// Find the PCI Express capability and return the function's role.
-pub(super) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
+pub(crate) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
     if cfg.read_u32(0) == u32::MAX {
         return Err(AcsRefusal::Absent);
     }
@@ -147,7 +147,7 @@ pub(super) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusa
 
 /// Offset of the first extended capability with `id`, or `None`
 /// when the list holds none. Call only on a PCI Express function.
-pub(super) fn find_ext_capability<C: ExtConfigRead>(cfg: &C, id: u16) -> Result<Option<u16>, AcsRefusal> {
+pub(crate) fn find_ext_capability<C: ExtConfigRead>(cfg: &C, id: u16) -> Result<Option<u16>, AcsRefusal> {
     let mut offset = CFG_SPACE_SIZE;
     for _ in 0..MAX_EXT_CAPS {
         let header = cfg.read_u32(offset);

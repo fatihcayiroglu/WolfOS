@@ -11,13 +11,14 @@ use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
-    RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    McfgSummary, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
 use crate::iommu_backend::FirmwareIommuBackend;
 use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
 use crate::iommu_detect;
+use crate::{ecam_window, pci};
 use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
@@ -386,6 +387,9 @@ fn discover_inner(
                 "WOLFOS_ACPI_MCFG_OK regions={} host_bridge_window={:#x} mapped=0 ecam=0\n",
                 summary.regions().len(), host_bridge,
             ));
+            if !probe_host_bridge_ecam(hhdm, memmap, &summary) {
+                return false;
+            }
         }
         (1, Some(Err(error))) => {
             serial::write_fmt(format_args!("WOLFOS_ACPI_MCFG status=invalid error={error:?} ecam=0\n"));
@@ -471,6 +475,40 @@ fn discover_inner(
         }
     }
     true
+}
+
+/// Read 00:00.0 through a transient read-only ECAM window and through
+/// legacy mechanism #1, and report whether they agree (ADR-0128). Only
+/// a failed unmap is fatal; every other outcome is reported and boot
+/// goes on with ECAM unused.
+fn probe_host_bridge_ecam(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -> bool {
+    use crate::driver_security::pcie_acs::ExtConfigRead;
+    let read = ecam_window::with_function(hhdm, memmap, summary, 0, 0, 0, 0, |window| {
+        (window.read_u32(0x00), window.read_u32(0x08), window.read_u32(0x100))
+    });
+    match read {
+        Ok((id, class_rev, ext_header)) => {
+            let host = pci::PciAddress { bus: 0, device: 0, function: 0 };
+            let legacy_id = pci::legacy_read_u32(host, 0x00);
+            let legacy_class_rev = pci::legacy_read_u32(host, 0x08);
+            let agree = id != u32::MAX && id == legacy_id && class_rev == legacy_class_rev;
+            serial::write_fmt(format_args!(
+                "WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id={id:#010x} class_rev={class_rev:#010x} legacy_id={legacy_id:#010x} legacy_class_rev={legacy_class_rev:#010x} match={} ext_header={ext_header:#010x} readonly=1 unmapped=1\n",
+                u8::from(agree),
+            ));
+            true
+        }
+        Err(ecam_window::EcamError::Rollback) => {
+            serial::write_line("WOLFOS_ECAM_PROBE_ERROR mapping_rollback");
+            false
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_ECAM_PROBE status=refused reason={error:?} unmapped=1\n"
+            ));
+            true
+        }
+    }
 }
 
 #[cfg(not(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")))]

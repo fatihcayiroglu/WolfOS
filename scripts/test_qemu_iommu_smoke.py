@@ -33,6 +33,7 @@ IR_ENABLE_LINE = (
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
+WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=0x29c08086 legacy_class_rev=0x06000000 match=1 ext_header=0x00000000 readonly=1 unmapped=1
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
 WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
@@ -279,6 +280,29 @@ class TestIommuSmoke(unittest.TestCase):
         ):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_mcfg(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_ecam_probe_must_agree_with_legacy_config_reads(self):
+        self.assertTrue(smoke.validate_ecam_probe(COMPLETE_SERIAL))
+        probe = ("WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000"
+                 " legacy_id=0x29c08086 legacy_class_rev=0x06000000 match=1"
+                 " ext_header=0x00000000 readonly=1 unmapped=1")
+        refused = "WOLFOS_ECAM_PROBE status=refused reason=CacheableAlias unmapped=1"
+        for output in (
+            COMPLETE_SERIAL.replace(probe + "\n", ""),
+            COMPLETE_SERIAL + probe + "\n",
+            COMPLETE_SERIAL.replace(probe, refused),
+            COMPLETE_SERIAL.replace(probe, probe.replace("match=1", "match=0")),
+            COMPLETE_SERIAL.replace(probe, probe.replace(" id=0x29c08086", " id=0x29c18086")),
+            COMPLETE_SERIAL.replace(probe, probe.replace("class_rev=0x06000000 legacy", "class_rev=0x06000001 legacy")),
+            COMPLETE_SERIAL.replace(probe, probe.replace("unmapped=1", "unmapped=0")),
+            COMPLETE_SERIAL.replace(probe, probe.replace("readonly=1", "readonly=0")),
+            COMPLETE_SERIAL.replace(probe, probe.replace("29c08086", "ffffffff")),
+            COMPLETE_SERIAL.replace(probe, probe.replace("29c08086", "29c0ffff")),
+            COMPLETE_SERIAL + "WOLFOS_ECAM_PROBE_ERROR mapping_rollback\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_ecam_probe(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):

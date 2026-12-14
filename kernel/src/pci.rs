@@ -94,6 +94,13 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
+/// Legacy mechanism #1 read of an aligned dword in the first 256 bytes,
+/// used to cross-check an ECAM read of the same function (ADR-0128).
+/// Same constraints as [`read_u32`]: BSP only, interrupts disabled.
+pub(crate) fn legacy_read_u32(address: PciAddress, offset: u8) -> u32 {
+    read_u32(address.bus, address.device, address.function, offset)
+}
+
 #[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
