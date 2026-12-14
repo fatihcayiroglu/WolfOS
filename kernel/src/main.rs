@@ -280,6 +280,9 @@ mod kernel_half_shadow;
 mod user_vm_multi_smoke;
 mod acpi;
 mod acpi_layout;
+// FADT/DSDT power-off and reset decoding; host-tested, used by the S5 smoke.
+#[cfg_attr(not(feature = "acpi-poweroff-smoke"), allow(dead_code))]
+mod acpi_power;
 mod acpi_tables;
 mod acpi_walk;
 mod smp;
@@ -868,6 +871,9 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_ACPI_TOPOLOGY_TEST_FAILED");
         halt_forever();
     }
+    // Powers the machine off; prints the reason and halts if it can't.
+    #[cfg(feature = "acpi-poweroff-smoke")]
+    acpi_walk::power_off_smoke(acpi_info, hhdm.offset, entries);
 
     // Real page-table exercise belongs to the isolated mandatory smoke
     // flavors; ordinary boot does not map/unmap disposable test pages.

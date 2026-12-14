@@ -402,3 +402,151 @@ pub fn discover_qemu_amdvi(
 ) -> bool {
     discover_inner(info, hhdm, memmap, qemu_test_device)
 }
+
+/// The S5 smoke: power off, or say why not and halt. Returns `()` rather
+/// than `!` so the boot code after its call site stays reachable.
+#[cfg(feature = "acpi-poweroff-smoke")]
+pub fn power_off_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
+    let reason = power_off(info, hhdm, memmap);
+    serial::write_fmt(format_args!("WOLFOS_ACPI_POWEROFF_FAIL reason={reason}\n"));
+    crate::halt_forever();
+}
+
+/// Enter ACPI S5 (soft off) the way the FADT and DSDT describe: find the
+/// FADT, read `\_S5` from the DSDT, hand ACPI to the OS if firmware still
+/// owns it, then write SLP_TYP and SLP_EN to PM1a (and PM1b). Returns only
+/// if something stops it, with the reason; a working machine powers off.
+#[cfg(feature = "acpi-poweroff-smoke")]
+pub fn power_off(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> &'static str {
+    use crate::acpi_power::{find_s5, needs_acpi_enable, parse_fadt, sleep_command, ResetTarget, SCI_EN};
+    use x86_64::instructions::port::Port;
+
+    let (root_phys, want_xsdt) = match info.xsdt_physical {
+        Some(xsdt) if xsdt != 0 => (xsdt, true),
+        _ => (info.rsdt_physical as u64, false),
+    };
+    // SAFETY: as in `discover_inner`, every table is bounds- and
+    // checksum-checked inside mapped ACPI firmware RAM before it is read.
+    let Ok(root_sdt) = (unsafe { load_sdt(root_phys, hhdm, memmap) }) else {
+        return "root_unreadable";
+    };
+    if root_sdt.signature != if want_xsdt { *b"XSDT" } else { *b"RSDT" } {
+        return "root_signature";
+    }
+    let Ok(root) = RootTable::parse(&root_sdt) else {
+        return "root_invalid";
+    };
+    let mut fadt = None;
+    for index in 0..root.len().min(MAX_ROOT_ENTRIES) {
+        let Some(phys) = root.physical_at(index) else {
+            return "root_pointer";
+        };
+        // SAFETY: see above.
+        let Ok(table) = (unsafe { load_sdt(phys, hhdm, memmap) }) else {
+            return "table_unreadable";
+        };
+        if table.signature == *b"FACP" {
+            if fadt.is_some() {
+                return "duplicate_fadt";
+            }
+            fadt = Some(match parse_fadt(table.bytes) {
+                Ok(fadt) => fadt,
+                Err(error) => {
+                    serial::write_fmt(format_args!("WOLFOS_ACPI_POWEROFF_FAIL fadt={error:?}\n"));
+                    return "fadt";
+                }
+            });
+        }
+    }
+    let Some(fadt) = fadt else {
+        return "no_fadt";
+    };
+    let reset = match fadt.reset_target() {
+        Ok((ResetTarget::Port(port), value)) => (1u8, u64::from(port), value),
+        Ok((ResetTarget::Memory(address), value)) => (0, address, value),
+        Ok((ResetTarget::PciConfig { device, function, offset }, value)) => {
+            (2, (u64::from(device) << 32) | (u64::from(function) << 16) | u64::from(offset), value)
+        }
+        Err(_) => (0xff, 0, 0),
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_FADT_OK revision={} pm1a_cnt={:#x} pm1b_cnt={:#x} smi_cmd={:#x} acpi_enable={:#x} dsdt={:#x} reset_space={} reset_address={:#x} reset_value={:#x}\n",
+        fadt.revision,
+        fadt.pm1a_cnt,
+        fadt.pm1b_cnt.unwrap_or(0),
+        fadt.smi_cmd,
+        fadt.acpi_enable,
+        fadt.dsdt,
+        reset.0,
+        reset.1,
+        reset.2,
+    ));
+    // SAFETY: see above.
+    let Ok(dsdt) = (unsafe { load_sdt(fadt.dsdt, hhdm, memmap) }) else {
+        return "dsdt_unreadable";
+    };
+    let types = match find_s5(dsdt.bytes) {
+        Ok(types) => types,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_ACPI_POWEROFF_FAIL s5={error:?}\n"));
+            return "s5";
+        }
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_S5_OK dsdt_bytes={} slp_typ_a={} slp_typ_b={}\n",
+        dsdt.bytes.len(),
+        types.a,
+        types.b
+    ));
+
+    let mut pm1a = Port::<u16>::new(fadt.pm1a_cnt);
+    let mut pm1b = fadt.pm1b_cnt.map(Port::<u16>::new);
+    // SAFETY: the FADT names these ports as the PM1 control blocks; they
+    // are only read here.
+    let before = unsafe { pm1a.read() };
+    let mut enabled_by_os = 0;
+    if needs_acpi_enable(&fadt, before) {
+        // SAFETY: the FADT names SMI_CMD and the value that asks firmware
+        // to hand ACPI over; this is the documented sequence.
+        unsafe { Port::<u8>::new(fadt.smi_cmd as u16).write(fadt.acpi_enable) };
+        enabled_by_os = 1;
+        let mut tries = 0u32;
+        // SAFETY: read-only polling of PM1a control.
+        while unsafe { pm1a.read() } & SCI_EN == 0 {
+            tries += 1;
+            if tries > 3_000_000 {
+                return "sci_en_timeout";
+            }
+            core::hint::spin_loop();
+        }
+    }
+    // SAFETY: read-only.
+    let current = unsafe { pm1a.read() };
+    let command = sleep_command(current, types.a);
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_POWEROFF pm1a_before={:#06x} sci_en={} os_enabled={} pm1a_write={:#06x}\n",
+        before,
+        current & SCI_EN,
+        enabled_by_os,
+        command
+    ));
+    // SAFETY: entering S5 through PM1 control is what the FADT and `\_S5`
+    // describe; only this smoke flavor reaches it. Sleep type first, then
+    // the same value with SLP_EN, PM1b alongside PM1a when present.
+    unsafe {
+        if let Some(port) = pm1b.as_mut() {
+            let b = port.read();
+            port.write(sleep_command(b, types.b) & !crate::acpi_power::SLP_EN);
+        }
+        pm1a.write(command & !crate::acpi_power::SLP_EN);
+        if let Some(port) = pm1b.as_mut() {
+            let b = port.read();
+            port.write(sleep_command(b, types.b));
+        }
+        pm1a.write(command);
+    }
+    for _ in 0..200_000_000u64 {
+        core::hint::spin_loop();
+    }
+    "still_running"
+}
