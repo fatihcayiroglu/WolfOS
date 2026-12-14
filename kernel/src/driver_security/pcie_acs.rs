@@ -62,7 +62,7 @@ pub(super) const ACS_EC: u16 = 0x0020;
 pub(super) const ACS_DT: u16 = 0x0040;
 
 /// Controls a port above an isolated endpoint must have enabled.
-pub(super) const ACS_REQUIRED: u16 = ACS_SV | ACS_RR | ACS_CR | ACS_UF;
+pub(crate) const ACS_REQUIRED: u16 = ACS_SV | ACS_RR | ACS_CR | ACS_UF;
 
 /// The PCI Express Capabilities register's Device/Port Type field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,19 +177,19 @@ pub(crate) fn find_ext_capability<C: ExtConfigRead>(cfg: &C, id: u16) -> Result<
 
 /// ACS capability and control registers of one port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct AcsState {
-    pub(super) capability: u16,
-    pub(super) control: u16,
+pub(crate) struct AcsState {
+    pub(crate) capability: u16,
+    pub(crate) control: u16,
 }
 
 impl AcsState {
     /// Required controls that are not both supported and enabled.
-    pub(super) fn missing(&self, required: u16) -> u16 {
+    pub(crate) fn missing(&self, required: u16) -> u16 {
         required & !(self.capability & self.control)
     }
 }
 
-pub(super) fn acs_state<C: ExtConfigRead>(cfg: &C) -> Result<AcsState, AcsRefusal> {
+pub(crate) fn acs_state<C: ExtConfigRead>(cfg: &C) -> Result<AcsState, AcsRefusal> {
     let offset = find_ext_capability(cfg, EXT_CAP_ID_ACS)?.ok_or(AcsRefusal::NoAcs)?;
     let raw = cfg.read_u32(offset + ACS_CAP);
     Ok(AcsState { capability: raw as u16, control: (raw >> 16) as u16 })

@@ -343,6 +343,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   function on such a member's bus to be a member. Next: a kernel
   `PciConfigRead` over CF8 + the ECAM window, and a q35 smoke with a
   pcie-root-port.
+- feat/pcie-port-acs-report (ADR-0130, stacked on #476) reports each
+  bridge's PCIe role and ACS state through the ECAM window, and adds
+  `make pcie-acs-smoke` (q35 with two root ports, one disable-acs=on)
+  to CI. QEMU leaves ACS control at 0, so both ports would refuse in
+  the audit; nothing writes ACS.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

@@ -387,7 +387,9 @@ fn discover_inner(
                 "WOLFOS_ACPI_MCFG_OK regions={} host_bridge_window={:#x} mapped=0 ecam=0\n",
                 summary.regions().len(), host_bridge,
             ));
-            if !probe_host_bridge_ecam(hhdm, memmap, &summary) {
+            if !probe_host_bridge_ecam(hhdm, memmap, &summary)
+                || !crate::pcie_port_report::report(hhdm, memmap, &summary)
+            {
                 return false;
             }
         }

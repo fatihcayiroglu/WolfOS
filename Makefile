@@ -328,6 +328,12 @@ smoke:
 	$(MAKE) iso FLAVOR=pmm-high-memory
 	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
+.PHONY: pcie-acs-smoke
+# Read-only PCIe root-port ACS report on q35 (ADR-0130); no ACS writes.
+pcie-acs-smoke:
+	$(MAKE) iso FLAVOR=smoke
+	python3 scripts/pcie_acs_smoke.py $(OUT)/wolfos-smoke.iso
+
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke
 qemu-iommu-smoke:
 	$(MAKE) iso FLAVOR=qemu-iommu
@@ -948,6 +954,7 @@ test:
 	python3 -m unittest discover -s tests -v
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v

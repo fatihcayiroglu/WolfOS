@@ -46,6 +46,8 @@ jobs:
         run: make test
       - name: Build and boot standard plus 64-GiB-address PMM smoke in QEMU
         run: make smoke
+      - name: QEMU q35 PCIe root-port ACS report through read-only ECAM
+        run: make pcie-acs-smoke
       - name: QEMU VT-d root/context invalidation and isolated EDU DMA fault
         run: make qemu-iommu-smoke
       - name: QEMU AMD-Vi DMA revocation proof with EDU, restore and PMM reclamation
