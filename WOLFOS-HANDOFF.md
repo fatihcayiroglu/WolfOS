@@ -436,6 +436,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   set (`tpm=` on the ownership line); `qemu-tpm-tis-smoke` reads locality
   0 identity read-only under QEMU tpm-tis + swtpm. No locality request,
   no TPM writes. Emulator evidence only.
+- feat/tpm-tis-command (ADR-0148, stacked on ADR-0147): `tpm_tis.rs`
+  TIS FIFO transport (locality request/release, send/receive) and
+  TPM2_GetRandom / TPM2_Startup(CLEAR) from Linux v6.12 encodings;
+  `qemu-tpm-tis-smoke` now prints `WOLFOS_TPM_TIS_COMMAND`. Next: NV
+  counter with a password session.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

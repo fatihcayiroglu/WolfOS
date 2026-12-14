@@ -4,7 +4,9 @@ import qemu_tpm_tis_smoke as smoke
 
 IDENTITY = ("WOLFOS_TPM_TIS_IDENTITY base=0xfed40000 access=0x81 sts=0xffffffff intf_caps=0x30000697"
             " interface_id=0x00002100 did_vid=0x00011014 rid=0x01 locality_requested=0 writes=0")
-GOOD = "\n".join(["WOLFOS: Rust kernel entered", smoke.OWNERSHIP, smoke.TPM2, IDENTITY, ""])
+COMMAND = ("WOLFOS_TPM_TIS_COMMAND cc=0x17b rc=0x0 requested=8 bytes=8 nonzero=1"
+           " locality=requested startup=not_needed released=1")
+GOOD = "\n".join(["WOLFOS: Rust kernel entered", smoke.OWNERSHIP, smoke.TPM2, IDENTITY, COMMAND, ""])
 
 
 class TpmTisTests(unittest.TestCase):
@@ -14,6 +16,8 @@ class TpmTisTests(unittest.TestCase):
         self.assertTrue(smoke.validate(active, 33))
         locked = GOOD.replace("interface_id=0x00002100", "interface_id=0x00082100")
         self.assertTrue(smoke.validate(locked, 33))
+        started = GOOD.replace("locality=requested startup=not_needed", "locality=already_active startup=sent")
+        self.assertTrue(smoke.validate(started, 33))
 
     def test_any_mismatch_fails(self):
         for output, code in (
@@ -37,6 +41,17 @@ class TpmTisTests(unittest.TestCase):
             (GOOD.replace("writes=0", "writes=1"), 33),
             (GOOD.replace("locality_requested=0", "locality_requested=1"), 33),
             (GOOD + "WOLFOS_TPM_TIS_FAIL reason=rollback\n", 33),
+            (GOOD.replace(COMMAND + "\n", ""), 33),
+            (GOOD + COMMAND + "\n", 33),
+            (GOOD.replace(IDENTITY + "\n" + COMMAND, COMMAND + "\n" + IDENTITY), 33),
+            (GOOD.replace("rc=0x0", "rc=0x100"), 33),
+            (GOOD.replace("cc=0x17b", "cc=0x144"), 33),
+            (GOOD.replace("bytes=8 ", "bytes=7 "), 33),
+            (GOOD.replace("nonzero=1", "nonzero=0"), 33),
+            (GOOD.replace("released=1", "released=0"), 33),
+            (GOOD.replace("startup=not_needed", "startup=failed"), 33),
+            (GOOD.replace("locality=requested", "locality=none"), 33),
+            (GOOD.replace(COMMAND, "WOLFOS_TPM_TIS_FAIL reason=command error=Transport(NoBurst)"), 33),
         ):
             with self.subTest(output=output, code=code):
                 self.assertFalse(smoke.validate(output, code))

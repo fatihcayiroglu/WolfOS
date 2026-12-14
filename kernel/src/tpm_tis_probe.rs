@@ -4,9 +4,9 @@
 //! the fixed TCG PC Client address when it declares none), is mapped at a
 //! dedicated slot as supervisor-only, read-only, non-executable and
 //! uncached, its identity registers are read, and the page is unmapped and
-//! checked gone before the call returns. The mapping has no WRITABLE bit:
-//! nothing here requests a locality, sends a command or writes any TPM
-//! register. Offsets are from QEMU 8.2.2 `include/hw/acpi/tpm.h` and
+//! checked gone before the call returns. The identity probe's mapping
+//! has no WRITABLE bit and writes nothing. Only the feature-gated command
+//! transport (ADR-0148) maps the page writable, for `crate::tpm_tis`. Offsets are from QEMU 8.2.2 `include/hw/acpi/tpm.h` and
 //! Linux v6.12 `drivers/char/tpm/tpm_tis_core.h` (saved under
 //! `refs/tpm/`).
 
@@ -61,6 +61,71 @@ pub struct TisIdentity {
 /// Boot processor only, with interrupts disabled: it is the sole
 /// page-table writer and the slot is not shared.
 pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisIdentity, ProbeError> {
+    with_locality0(hhdm, entries, base, false, |page| {
+        let at = |offset: u64| page + offset;
+        // SAFETY: the page is mapped read-only and uncached to locality 0;
+        // every offset is inside it and naturally aligned for its width.
+        unsafe {
+            TisIdentity {
+                access: read_volatile(at(REG_ACCESS) as *const u8),
+                sts: read_volatile(at(REG_STS) as *const u32),
+                intf_capability: read_volatile(at(REG_INTF_CAPABILITY) as *const u32),
+                interface_id: read_volatile(at(REG_INTERFACE_ID) as *const u32),
+                did_vid: read_volatile(at(REG_DID_VID) as *const u32),
+                rid: read_volatile(at(REG_RID) as *const u8),
+            }
+        }
+    })
+}
+
+/// Locality 0 registers through the dedicated slot (ADR-0148). Only
+/// built by [`with_locality0_writable`], so it exists only while the
+/// page is mapped writable and uncached.
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+pub struct MappedLocality0 {
+    page: u64,
+}
+
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+impl crate::tpm_tis::TisBus for MappedLocality0 {
+    fn read8(&mut self, offset: u16) -> u8 {
+        // SAFETY: offset is one of the TIS registers inside the mapped page.
+        unsafe { read_volatile((self.page + u64::from(offset)) as *const u8) }
+    }
+
+    fn read32(&mut self, offset: u16) -> u32 {
+        debug_assert_eq!(offset % 4, 0);
+        // SAFETY: as above, and the offset is 4-byte aligned.
+        unsafe { read_volatile((self.page + u64::from(offset)) as *const u32) }
+    }
+
+    fn write8(&mut self, offset: u16, value: u8) {
+        // SAFETY: as above; the page is uncached device memory.
+        unsafe { core::ptr::write_volatile((self.page + u64::from(offset)) as *mut u8, value) }
+    }
+}
+
+/// Map locality 0 writable (still supervisor-only, NX and uncached), run
+/// `exchange` against it, and unmap. Only the TIS transport in
+/// `crate::tpm_tis` touches the registers, and only ACCESS, STS and
+/// DATA_FIFO are ever written.
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+pub fn with_locality0_writable<R>(
+    hhdm: u64,
+    entries: &[&Entry],
+    base: u64,
+    exchange: impl FnOnce(&mut MappedLocality0) -> R,
+) -> Result<R, ProbeError> {
+    with_locality0(hhdm, entries, base, true, |page| exchange(&mut MappedLocality0 { page }))
+}
+
+fn with_locality0<R>(
+    hhdm: u64,
+    entries: &[&Entry],
+    base: u64,
+    writable: bool,
+    access: impl FnOnce(u64) -> R,
+) -> Result<R, ProbeError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(ProbeError::InterruptsEnabled);
     }
@@ -98,11 +163,15 @@ pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisId
         return Err(ProbeError::SlotOccupied);
     }
 
-    // Read-only, supervisor-only, NX and uncached (PCD|PWT -> PAT entry 3).
-    let flags = PageTableFlags::PRESENT
+    // Supervisor-only, NX and uncached (PCD|PWT -> PAT entry 3); read-only
+    // unless the caller asked for the command transport.
+    let mut flags = PageTableFlags::PRESENT
         | PageTableFlags::NO_CACHE
         | PageTableFlags::WRITE_THROUGH
         | PageTableFlags::NO_EXECUTE;
+    if writable {
+        flags |= PageTableFlags::WRITABLE;
+    }
     let page = Page::<Size4KiB>::containing_address(slot);
     let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(base));
     // SAFETY: the slot is vacant; the frame is the TPM's locality 0 page,
@@ -116,21 +185,7 @@ pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisId
     };
     let translated =
         mapped && mapper.translate_addr(slot).map(|address| address.as_u64()) == Some(base);
-    let identity = translated.then(|| {
-        let at = |offset: u64| TPM_VIRTUAL_ADDRESS + offset;
-        // SAFETY: the page is mapped read-only and uncached to locality 0;
-        // every offset is inside it and naturally aligned for its width.
-        unsafe {
-            TisIdentity {
-                access: read_volatile(at(REG_ACCESS) as *const u8),
-                sts: read_volatile(at(REG_STS) as *const u32),
-                intf_capability: read_volatile(at(REG_INTF_CAPABILITY) as *const u32),
-                interface_id: read_volatile(at(REG_INTERFACE_ID) as *const u32),
-                did_vid: read_volatile(at(REG_DID_VID) as *const u32),
-                rid: read_volatile(at(REG_RID) as *const u8),
-            }
-        }
-    });
+    let result = translated.then(|| access(TPM_VIRTUAL_ADDRESS));
 
     let mut restored = true;
     if mapped {
@@ -146,5 +201,5 @@ pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisId
     if !restored {
         return Err(ProbeError::Rollback);
     }
-    identity.ok_or(ProbeError::MappingFailed)
+    result.ok_or(ProbeError::MappingFailed)
 }

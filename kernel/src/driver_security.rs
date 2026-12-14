@@ -29,6 +29,9 @@ mod iommu_backend;
 #[cfg(test)]
 #[path = "vtd_ir.rs"]
 mod vtd_ir;
+#[cfg(test)]
+#[path = "tpm_tis.rs"]
+mod tpm_tis;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;

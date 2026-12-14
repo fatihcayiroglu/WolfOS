@@ -569,11 +569,47 @@ fn qemu_tpm_tis_identity(hhdm: u64, memmap: &[&Entry], tpm: Tpm2Discovery, clear
                 "WOLFOS_TPM_TIS_IDENTITY base={:#x} access={:#04x} sts={:#010x} intf_caps={:#010x} interface_id={:#010x} did_vid={:#010x} rid={:#04x} locality_requested=0 writes=0\n",
                 base, id.access, id.sts, id.intf_capability, id.interface_id, id.did_vid, id.rid,
             ));
-            serial::qemu_exit_success()
+            qemu_tpm_tis_get_random(hhdm, memmap, base)
         }
         Err(crate::tpm_tis_probe::ProbeError::Rollback) => fail("rollback"),
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=probe error={error:?}\n"));
+            crate::halt_forever()
+        }
+    }
+}
+
+/// ADR-0148: one TPM2_GetRandom through the TIS FIFO, with
+/// TPM2_Startup(CLEAR) only if the TPM answers TPM_RC_INITIALIZE, then the
+/// locality is released. QEMU flavour only.
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+fn qemu_tpm_tis_get_random(hhdm: u64, memmap: &[&Entry], base: u64) -> ! {
+    const REQUESTED: u16 = 8;
+    // Each poll is one uncached MMIO read; this bounds every wait without
+    // a clock and is far beyond what QEMU's swtpm backend needs.
+    const POLL_BUDGET: u32 = 20_000_000;
+    let outcome = crate::tpm_tis_probe::with_locality0_writable(hhdm, memmap, base, |bus| {
+        crate::tpm_tis::get_random(bus, REQUESTED, POLL_BUDGET)
+    });
+    match outcome {
+        Ok(Ok(report)) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_TPM_TIS_COMMAND cc={:#x} rc=0x0 requested={} bytes={} nonzero={} locality={} startup={} released=1\n",
+                crate::tpm_tis::CC_GET_RANDOM,
+                REQUESTED,
+                report.bytes,
+                u8::from(report.nonzero),
+                report.grant.name(),
+                if report.startup_sent { "sent" } else { "not_needed" },
+            ));
+            serial::qemu_exit_success()
+        }
+        Ok(Err(error)) => {
+            serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=command error={error:?}\n"));
+            crate::halt_forever()
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=map error={error:?}\n"));
             crate::halt_forever()
         }
     }

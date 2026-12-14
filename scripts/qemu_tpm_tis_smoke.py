@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only identity of QEMU's tpm-tis TPM, backed by swtpm (ADR-0147).
+"""QEMU tpm-tis TPM backed by swtpm: identity (ADR-0147) and one command (ADR-0148).
 
 QEMU declares the TPM in a TPM2 table with start method 6 and a zero
 address, so the kernel owns the five FIFO localities at the fixed TCG PC
@@ -7,7 +7,13 @@ Client address in its ECAM ownership check, maps locality 0 read-only and
 uncached, reads ACCESS, STS, INTF_CAPABILITY, INTERFACE_ID, DID_VID and
 RID, unmaps it and exits. It requests no locality and writes no TPM
 register. Expected values come from QEMU 8.2.2 hw/tpm/tpm_tis_common.c and
-include/hw/acpi/tpm.h (saved under refs/tpm/). Emulator evidence only.
+include/hw/acpi/tpm.h (saved under refs/tpm/).
+
+It then maps locality 0 writable (still uncached and NX), takes the
+locality, sends TPM2_GetRandom(8) through the FIFO, sends
+TPM2_Startup(CLEAR) first only if the TPM answers TPM_RC_INITIALIZE, and
+releases the locality. Encodings are Linux v6.12's (include/linux/tpm.h,
+drivers/char/tpm/tpm2-cmd.c). Emulator evidence only.
 """
 from pathlib import Path
 import argparse
@@ -33,6 +39,10 @@ RID = 0x01
 # 64-byte transfer, interface 1.3 for TPM 2.0, the four interrupts.
 INTF_CAPS_2_0 = 0x3000_0697
 ACCESS_VALID = 0x80
+COMMAND = re.compile(
+    r"WOLFOS_TPM_TIS_COMMAND cc=0x17b rc=0x0 requested=8 bytes=8 nonzero=1"
+    r" locality=(already_active|requested) startup=(sent|not_needed) released=1"
+)
 IFACE_FIFO_FLAGS = 0x2100  # 5 localities | TIS supported
 STS_FAMILY_2_0 = 1
 
@@ -49,6 +59,9 @@ def validate(output: str, returncode: int) -> bool:
         return False
     match = IDENTITY.fullmatch(lines[found[0]])
     if match is None:
+        return False
+    commands = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_TPM_TIS_COMMAND")]
+    if len(commands) != 1 or commands[0] < found[0] or COMMAND.fullmatch(lines[commands[0]]) is None:
         return False
     access, sts, caps, iface, did_vid, rid = (int(group, 16) for group in match.groups())
     # STS reads all ones unless locality 0 is active; when it is active
@@ -118,8 +131,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FAIL: TPM TIS identity not proven (exit={result.returncode})")
             return 1
     print("PASS: QEMU tpm-tis declared by TPM2, its five FIFO localities owned against ECAM, "
-          "locality 0 identity read through a read-only uncached window; no locality requested, "
-          "no TPM register written")
+          "locality 0 identity read through a read-only uncached window, then TPM2_GetRandom(8) "
+          "answered through the TIS FIFO and locality 0 released")
     return 0
 
 

@@ -349,7 +349,8 @@ qemu-amdvi-smoke:
 	$(MAKE) iso FLAVOR=qemu-amdvi
 	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso --serial-log $(OUT)/wolfos-qemu-amdvi.serial.log
 
-# ADR-0147: QEMU tpm-tis backed by swtpm; read-only locality 0 identity.
+# ADR-0147/0148: QEMU tpm-tis backed by swtpm; locality 0 identity, then
+# one TPM2_GetRandom through the TIS FIFO.
 qemu-tpm-tis-smoke:
 	$(MAKE) iso FLAVOR=qemu-tpm-tis
 	python3 scripts/qemu_tpm_tis_smoke.py $(OUT)/wolfos-qemu-tpm-tis.iso
