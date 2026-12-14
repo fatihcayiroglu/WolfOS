@@ -44,6 +44,11 @@ STALE_FAULT = "WOLFOS_QEMU_IOMMU_STALE_FAULT"
 STALE_REJECT = "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK"
 STALE_SUMMARY = f"{STALE_REJECT} stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0"
 PROGRAM = "WOLFOS_QEMU_IOMMU_PROGRAM_OK"
+IOTLB_EVIDENCE = "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE"
+IOTLB_EVIDENCE_FIELDS = re.compile(
+    r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 publish=(domain|global) "
+    r"revoke=(domain|global) sealed=1 caller_asserted=0"
+)
 FAULT_FIELDS = re.compile(
     rf"{STALE_FAULT} fsts=0x([0-9a-f]{{1,8}}) fault_addr=0x([0-9a-f]{{1,16}}) "
     r"frcd=0x([0-9a-f]{1,16}) sid=0x([0-9a-f]{1,4}) reason=0x([0-9a-f]{1,2}) read_type=([01])"
@@ -247,6 +252,19 @@ def validate_stale_fault(output: str) -> bool:
             and reason == ((record >> 32) & 0xff) == 6 and read_type == 1)
 
 
+def validate_iotlb_evidence(output: str) -> bool:
+    """ADR-0140: both the publish and the revoke were completed through the
+    sealed domain-IOTLB flush producer (domain or global actual
+    granularity), exactly once, before the stale-translation fault proof."""
+    lines = output.splitlines()
+    evidence = [i for i, line in enumerate(lines) if IOTLB_EVIDENCE in line]
+    faults = [i for i, line in enumerate(lines) if STALE_FAULT in line]
+    if len(evidence) != 1 or len(faults) != 1:
+        return False
+    return (IOTLB_EVIDENCE_FIELDS.fullmatch(lines[evidence[0]]) is not None
+            and evidence[0] < faults[0])
+
+
 def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if len(arguments) != 1 or not Path(arguments[0]).is_file():
@@ -287,6 +305,7 @@ def main(argv=None) -> int:
             or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
             or not validate_stale_fault(output)
+            or not validate_iotlb_evidence(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_mcfg(output)

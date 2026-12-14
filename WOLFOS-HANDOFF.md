@@ -394,6 +394,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   adds `make ap-stack-guard-overflow-smoke`: the first AP pushes past its
   stack bottom, takes #DF on its own IST, and the BSP checks CR2 is in
   that AP's guard (`WOLFOS_AP_STACK_OVERFLOW_OK`). QEMU only.
+- feat/sealed-invalidation-evidence (ADR-0140, stacked on the overflow
+  smoke) removes caller-asserted invalidation completion:
+  `record_invalidation_complete` takes a sealed `VtdDomainIotlbFlushed`
+  minted only by `flush_vtd_domain_iotlb` for that exact request. VT-d
+  smoke line `WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE`. No AMD-Vi producer yet;
+  no drain bits; unit-to-device binding still open.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

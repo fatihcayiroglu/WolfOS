@@ -1,9 +1,13 @@
 //! Device-bound DMA mapping state and invalidation completion contract.
 //!
-//! This is software policy only. It does not allocate page tables, issue
-//! VT-d/AMD-Vi commands, or prove that a caller actually completed a flush.
+//! This is software policy: it does not allocate page tables or issue
+//! VT-d/AMD-Vi commands itself. A completion is accepted only with sealed
+//! backend evidence minted for that exact pending request (ADR-0140), so a
+//! caller cannot complete a publish or revoke on its own word.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::iommu_backend::VtdDomainIotlbFlushed;
 
 const PAGE_SIZE: u64 = 4096;
 static NEXT_DOMAIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -381,12 +385,20 @@ impl<const N: usize> DmaDomain<N> {
         Ok(mapping)
     }
 
-    /// Record a backend's completion report after checking all required
-    /// architecture-specific flushes for this exact operation.
+    /// Record completion of one pending publish or revoke. The only
+    /// accepted proof is sealed backend evidence minted for this exact
+    /// request after it was issued (a completed VT-d domain IOTLB flush,
+    /// ADR-0140); the evidence is consumed, so one flush completes one
+    /// request. Evidence for any other request, attempt, domain or domain
+    /// instance is refused as out of order and leaves the state unchanged.
     pub fn record_invalidation_complete(
         &mut self,
-        request: InvalidationRequest,
+        evidence: VtdDomainIotlbFlushed,
     ) -> Result<InvalidationCompletion, DmaError> {
+        let request = evidence.request();
+        if request.domain_id != self.domain_id {
+            return Err(DmaError::InvalidationOutOfOrder);
+        }
         let mut mapping = self.pending_mapping(request)?;
         match request.kind {
             InvalidationKind::PublishMapping => {
@@ -452,6 +464,39 @@ impl<const N: usize> DmaDomain<N> {
 mod tests {
     use super::*;
 
+    /// Host tests exercise the policy state machine without a register
+    /// model; the backend's own tests cover how the evidence is minted.
+    fn flushed(request: InvalidationRequest) -> VtdDomainIotlbFlushed {
+        VtdDomainIotlbFlushed::host_test_fixture(request)
+    }
+
+    #[test]
+    fn completion_evidence_for_another_domain_is_refused_and_changes_nothing() {
+        let mut ours = DmaDomain::<2>::new(DEVICE_A, 7, 48).unwrap();
+        let mut other_id = DmaDomain::<2>::new(DEVICE_B, 8, 48).unwrap();
+        let mut same_id = DmaDomain::<2>::new(DEVICE_A, 7, 48).unwrap();
+        let (_lease, publish) = ours.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
+        let (_, foreign) = other_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
+        let (_, twin) = same_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
+
+        // A flush proven for domain 8, or for another instance that
+        // reuses domain id 7 with the same range, completes nothing here.
+        for evidence in [foreign, twin] {
+            assert_eq!(
+                ours.record_invalidation_complete(flushed(evidence)),
+                Err(DmaError::InvalidationOutOfOrder),
+            );
+            assert!(!ours.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
+            assert!(!ours.is_quarantined());
+        }
+        // The request is still pending and its own evidence completes it.
+        assert_eq!(
+            ours.record_invalidation_complete(flushed(publish)),
+            Ok(InvalidationCompletion::Published),
+        );
+        assert!(ours.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
+    }
+
     const DEVICE_A: PciDevice = PciDevice {
         segment: 0,
         bus: 0,
@@ -485,13 +530,13 @@ mod tests {
         assert_eq!(publish.permissions(), READ_WRITE);
         assert!(!domain.permits_access(DEVICE_A, 0x1000, 0x1000, DmaAccess::DeviceRead));
 
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         assert!(domain.permits_access(DEVICE_A, 0x1000, 0x2000, DmaAccess::DeviceRead));
         assert!(domain.permits_access(DEVICE_A, 0x2000, 0x1000, DmaAccess::DeviceWrite));
         assert!(!domain.permits_access(DEVICE_A, 0x0fff, 0x1000, DmaAccess::DeviceRead));
         assert!(!domain.permits_access(DEVICE_A, 0x2fff, 2, DmaAccess::DeviceRead));
         assert_eq!(
-            domain.record_invalidation_complete(publish),
+            domain.record_invalidation_complete(flushed(publish)),
             Err(DmaError::InvalidationOutOfOrder),
         );
         assert_eq!(
@@ -504,26 +549,26 @@ mod tests {
     fn unmap_revokes_access_before_waiting_for_invalidation() {
         let mut domain = domain::<1>();
         let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         let revoke = domain.unmap(lease).unwrap();
         assert!(!domain.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
         assert_eq!(
             domain.map(0x6000, 0x50_000, PAGE_SIZE, READ_WRITE),
             Err(DmaError::MappingTableFull),
         );
-        domain.record_invalidation_complete(revoke).unwrap();
+        domain.record_invalidation_complete(flushed(revoke)).unwrap();
         assert_eq!(
-            domain.record_invalidation_complete(revoke),
+            domain.record_invalidation_complete(flushed(revoke)),
             Err(DmaError::InvalidationOutOfOrder),
         );
 
         let (replacement, next_publish) =
             domain.map(0x4000, 0x50_000, PAGE_SIZE, READ_WRITE).unwrap();
         assert_eq!(
-            domain.record_invalidation_complete(revoke),
+            domain.record_invalidation_complete(flushed(revoke)),
             Err(DmaError::InvalidationOutOfOrder),
         );
-        domain.record_invalidation_complete(next_publish).unwrap();
+        domain.record_invalidation_complete(flushed(next_publish)).unwrap();
         assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
         assert!(domain.unmap(replacement).is_ok());
     }
@@ -538,7 +583,7 @@ mod tests {
         assert_eq!(revoke.physical_base(), publish.physical_base());
         assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
         assert_eq!(
-            domain.record_invalidation_complete(publish),
+            domain.record_invalidation_complete(flushed(publish)),
             Err(DmaError::InvalidationOutOfOrder),
         );
         assert!(!domain.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
@@ -546,7 +591,7 @@ mod tests {
             domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE),
             Err(DmaError::MappingConflict),
         );
-        domain.record_invalidation_complete(revoke).unwrap();
+        domain.record_invalidation_complete(flushed(revoke)).unwrap();
         assert!(domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE).is_ok());
     }
 
@@ -565,11 +610,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            domain.record_invalidation_complete(publish),
+            domain.record_invalidation_complete(flushed(publish)),
             Err(DmaError::DeviceQuarantined),
         );
         let revoke = domain.unmap(lease).unwrap();
-        domain.record_invalidation_complete(revoke).unwrap();
+        domain.record_invalidation_complete(flushed(revoke)).unwrap();
         assert_eq!(
             domain.map(0x6000, 0x40_000, PAGE_SIZE, READ_WRITE),
             Err(DmaError::DeviceQuarantined),
@@ -580,18 +625,18 @@ mod tests {
     fn a_failed_publication_quarantines_the_domain_and_keeps_both_ranges_reserved() {
         let mut domain = domain::<2>();
         let (_, active) = domain.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
-        domain.record_invalidation_complete(active).unwrap();
+        domain.record_invalidation_complete(flushed(active)).unwrap();
         let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
         domain.record_invalidation_failed(publish).unwrap();
         assert!(!domain.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
         assert!(!domain.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceWrite));
-        assert_eq!(domain.record_invalidation_complete(publish), Err(DmaError::InvalidationOutOfOrder));
+        assert_eq!(domain.record_invalidation_complete(flushed(publish)), Err(DmaError::InvalidationOutOfOrder));
         assert_eq!(domain.map(0x7000, 0x50_000, PAGE_SIZE, READ_WRITE), Err(DmaError::DeviceQuarantined));
 
         let revoke = domain.unmap(lease).unwrap();
         assert_eq!(revoke.range(), publish.range());
         assert_eq!(revoke.physical_base(), publish.physical_base());
-        domain.record_invalidation_complete(revoke).unwrap();
+        domain.record_invalidation_complete(flushed(revoke)).unwrap();
         assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
         assert!(!domain.permits_access(DEVICE_A, 0x1000, PAGE_SIZE, DmaAccess::DeviceRead));
     }
@@ -602,7 +647,7 @@ mod tests {
 
         let mut domain = domain::<1>();
         let (lease, publish) = domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         let first = domain.unmap(lease).unwrap();
         domain.record_invalidation_failed(first).unwrap();
         let domain = Mutex::new(domain);
@@ -616,11 +661,11 @@ mod tests {
             });
             retry_started.wait();
             let mut domain = domain.lock().unwrap();
-            assert_eq!(domain.record_invalidation_complete(first), Err(DmaError::InvalidationOutOfOrder));
+            assert_eq!(domain.record_invalidation_complete(flushed(first)), Err(DmaError::InvalidationOutOfOrder));
             assert_eq!(domain.record_invalidation_failed(first), Err(DmaError::InvalidationOutOfOrder));
             assert_eq!(domain.unmap(lease), Err(DmaError::StaleMapping));
             assert_eq!(domain.mappings.iter().flatten().count(), 1);
-            domain.record_invalidation_complete(backend.join().unwrap()).unwrap();
+            domain.record_invalidation_complete(flushed(backend.join().unwrap())).unwrap();
             assert_eq!(domain.mappings.iter().flatten().count(), 0);
             assert_eq!(domain.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE), Err(DmaError::DeviceQuarantined));
         });
@@ -633,7 +678,7 @@ mod tests {
         let mut current = domain::<1>();
         let (_, own) = current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
         assert_eq!(current.record_invalidation_failed(old), Err(DmaError::InvalidationOutOfOrder));
-        current.record_invalidation_complete(own).unwrap();
+        current.record_invalidation_complete(flushed(own)).unwrap();
         assert!(current.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
     }
 
@@ -642,23 +687,23 @@ mod tests {
         let mut domain = domain::<1>();
         let (lease, publish) = domain.map(0x4000, 0x80_000, 2 * PAGE_SIZE, READ_WRITE).unwrap();
         assert_eq!(
-            domain.record_invalidation_complete(publish),
+            domain.record_invalidation_complete(flushed(publish)),
             Ok(InvalidationCompletion::Published),
         );
         let initial = domain.unmap(lease).unwrap();
         domain.record_invalidation_failed(initial).unwrap();
         let retry = domain.unmap(lease).unwrap();
         assert_eq!(
-            domain.record_invalidation_complete(initial),
+            domain.record_invalidation_complete(flushed(initial)),
             Err(DmaError::InvalidationOutOfOrder),
         );
-        let InvalidationCompletion::Revoked(range) = domain.record_invalidation_complete(retry).unwrap()
+        let InvalidationCompletion::Revoked(range) = domain.record_invalidation_complete(flushed(retry)).unwrap()
         else {
             panic!("revocation did not return the released range");
         };
         assert_eq!(range.into_physical_range(), (0x80_000, 2 * PAGE_SIZE));
         assert_eq!(
-            domain.record_invalidation_complete(retry),
+            domain.record_invalidation_complete(flushed(retry)),
             Err(DmaError::InvalidationOutOfOrder),
         );
     }
@@ -682,31 +727,31 @@ mod tests {
         let (old_lease, old_publish, old_revoke) = {
             let mut old = domain::<1>();
             let (lease, publish) = old.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
-            old.record_invalidation_complete(publish).unwrap();
+            old.record_invalidation_complete(flushed(publish)).unwrap();
             let revoke = old.unmap(lease).unwrap();
-            old.record_invalidation_complete(revoke).unwrap();
+            old.record_invalidation_complete(flushed(revoke)).unwrap();
             (lease, publish, revoke)
         };
 
         let mut current = domain::<1>();
         let (lease, publish) = current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).unwrap();
         assert_eq!(
-            current.record_invalidation_complete(old_publish),
+            current.record_invalidation_complete(flushed(old_publish)),
             Err(DmaError::InvalidationOutOfOrder),
         );
         assert!(!current.permits_access(DEVICE_A, 0x4000, PAGE_SIZE, DmaAccess::DeviceRead));
-        current.record_invalidation_complete(publish).unwrap();
+        current.record_invalidation_complete(flushed(publish)).unwrap();
         assert_eq!(current.unmap(old_lease), Err(DmaError::StaleMapping));
         let revoke = current.unmap(lease).unwrap();
         assert_eq!(
-            current.record_invalidation_complete(old_revoke),
+            current.record_invalidation_complete(flushed(old_revoke)),
             Err(DmaError::InvalidationOutOfOrder),
         );
         assert_eq!(
             current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE),
             Err(DmaError::MappingConflict),
         );
-        current.record_invalidation_complete(revoke).unwrap();
+        current.record_invalidation_complete(flushed(revoke)).unwrap();
         assert!(current.map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE).is_ok());
     }
 
@@ -760,7 +805,7 @@ mod tests {
             device_write: false,
         };
         let (_, publish) = domain.map(0xa000, 0xa0_000, PAGE_SIZE, read_only).unwrap();
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         assert!(domain.permits_access(DEVICE_A, 0xa000, PAGE_SIZE, DmaAccess::DeviceRead));
         assert!(!domain.permits_access(DEVICE_A, 0xa000, PAGE_SIZE, DmaAccess::DeviceWrite));
     }
@@ -769,7 +814,7 @@ mod tests {
     fn mappings_cannot_be_used_by_another_pci_function() {
         let mut domain = domain::<1>();
         let (_, publish) = domain.map(0x8000, 0x80_000, PAGE_SIZE, READ_WRITE).unwrap();
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         assert!(!domain.permits_access(DEVICE_B, 0x8000, PAGE_SIZE, DmaAccess::DeviceRead));
         assert_eq!(
             DmaDomain::<1>::new(
@@ -799,7 +844,7 @@ mod tests {
         let (lease, publish) = domain
             .map(0x9000, 0x90_000, PAGE_SIZE, READ_WRITE)
             .unwrap();
-        domain.record_invalidation_complete(publish).unwrap();
+        domain.record_invalidation_complete(flushed(publish)).unwrap();
         let fault = DmaFaultObservation {
             iova: 0x9000,
             access: DmaAccess::DeviceWrite,

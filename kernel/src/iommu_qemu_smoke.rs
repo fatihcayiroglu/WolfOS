@@ -30,7 +30,8 @@ use crate::iommu_backend::{
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
     install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
-    enable_vtd_unit_os_after_root_verified, publish_and_verify_vtd_root_table,
+    enable_vtd_unit_os_after_root_verified, flush_vtd_domain_iotlb, publish_and_verify_vtd_root_table,
+    VtdIotlbGranularity,
     recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
@@ -42,10 +43,6 @@ const EDU_TEST_SLOT: u64 = TEST_SLOT + PAGE_BYTES;
 const PAGE_BYTES: u64 = 4096;
 const GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
 const GSTS_ROOT_TABLE_POINTER_STATUS: u32 = 1 << 30;
-const IOTLB_INVALIDATE: u64 = 1 << 63;
-const IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
-const IOTLB_ACTUAL_GRANULARITY: u64 = 3 << 57;
-const IOTLB_DOMAIN_COMPLETED: u64 = 2 << 57;
 const TEST_DOMAIN: u16 = 1;
 const TEST_MAPPING_IOVA: u64 = 0x2000;
 const TEST_COPY_OFFSET: usize = 64;
@@ -173,23 +170,6 @@ fn wait_register32(
     Err(PollError::Timeout)
 }
 
-fn wait_register64(
-    window: &mut IommuMmioWindow<'_>,
-    offset: u64,
-    mask: u64,
-    set: bool,
-    budget: usize,
-) -> Result<(), PollError> {
-    for _ in 0..budget {
-        let value = window.read64(offset).map_err(PollError::Register)?;
-        if (value & mask != 0) == set {
-            return Ok(());
-        }
-        core::hint::spin_loop();
-    }
-    Err(PollError::Timeout)
-}
-
 fn recover_edu_dma_controls(
     address: pci::PciAddress,
     config: pci::QemuEduConfig,
@@ -234,33 +214,39 @@ fn recover_edu_dma_controls(
     restored
 }
 
-fn invalidate_test_domain(window: &mut IommuMmioWindow<'_>) -> Result<(), SetupError> {
-    // ECAP.IRO is in 16-byte units. The command is the second quadword.
-    let offset = ((window.read64(VTD_REG_ECAP)? >> 8) & 0x3ff) * 16 + 8;
-    if offset < 0x48 || window.read64(offset)? & IOTLB_INVALIDATE != 0 {
-        return Err(SetupError::Device);
-    }
-    window.write64(
-        offset,
-        IOTLB_INVALIDATE | IOTLB_DOMAIN_REQUEST | (u64::from(TEST_DOMAIN) << 32),
-    )?;
-    wait_register64(window, offset, IOTLB_INVALIDATE, false, MAX_REGISTER_POLLS)?;
-    if window.read64(offset)? & IOTLB_ACTUAL_GRANULARITY != IOTLB_DOMAIN_COMPLETED {
-        return Err(SetupError::Device);
-    }
-    Ok(())
-}
-
-fn complete_test_invalidation(
+/// Program one mapping change, then prove its invalidation through the
+/// sealed backend producer. The policy ledger accepts the completion only
+/// with that producer's evidence for this exact request (ADR-0140); any
+/// failure, before or after the flush write, records the request failed.
+fn complete_test_invalidation<'w>(
     domain: &mut DmaDomain<1>,
     request: InvalidationRequest,
-    program_and_invalidate: impl FnOnce() -> Result<(), SetupError>,
-) -> Result<InvalidationCompletion, SetupError> {
-    if let Err(error) = program_and_invalidate() {
-        domain.record_invalidation_failed(request)?;
-        return Err(error);
+    window: &mut IommuMmioWindow<'w>,
+    owner: &mut VtdUnitOwner,
+    root: VtdRootTableVerified,
+    program: impl FnOnce(&mut IommuMmioWindow<'w>, &mut VtdUnitOwner) -> Result<(), SetupError>,
+) -> Result<(InvalidationCompletion, VtdIotlbGranularity), SetupError> {
+    let flushed = program(window, owner).and_then(|()| {
+        flush_vtd_domain_iotlb(owner, &root, window, request, MAX_REGISTER_POLLS)
+            .map_err(SetupError::from)
+    });
+    match flushed {
+        Ok(evidence) => {
+            let granularity = evidence.granularity();
+            Ok((domain.record_invalidation_complete(evidence)?, granularity))
+        }
+        Err(error) => {
+            domain.record_invalidation_failed(request)?;
+            Err(error)
+        }
     }
-    Ok(domain.record_invalidation_complete(request)?)
+}
+
+const fn granularity_name(granularity: VtdIotlbGranularity) -> &'static str {
+    match granularity {
+        VtdIotlbGranularity::Domain => "domain",
+        VtdIotlbGranularity::Global => "global",
+    }
 }
 
 fn transfer_test_payload(
@@ -332,7 +318,8 @@ fn verify_mapping_revocation(
             PAGE_BYTES,
             policy_permissions,
         )?;
-        complete_test_invalidation(&mut domain, publish, || {
+        let (_, publish_granularity) = complete_test_invalidation(
+            &mut domain, publish, window, owner, root, |window, owner| {
             tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
             // Audit readback before translation is enabled: the walk
             // must end at exactly the leaf map_page just wrote.
@@ -351,7 +338,7 @@ fn verify_mapping_revocation(
                 MAX_REGISTER_POLLS,
                 root,
             )?;
-            invalidate_test_domain(window)
+            Ok(())
         })?;
         let copy_iova = TEST_MAPPING_IOVA + TEST_COPY_OFFSET as u64;
         let transfer_bytes = TEST_PAYLOAD.len() as u64;
@@ -387,12 +374,19 @@ fn verify_mapping_revocation(
         }
 
         let revoke = domain.unmap(lease)?;
-        let InvalidationCompletion::Revoked(released) = complete_test_invalidation(&mut domain, revoke, || {
+        let (InvalidationCompletion::Revoked(released), revoke_granularity) = complete_test_invalidation(
+            &mut domain, revoke, window, owner, root, |_, _| {
             tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
-            invalidate_test_domain(window)
+            Ok(())
         })? else {
             return Err(SetupError::Device);
         };
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain={} publish={} revoke={} sealed=1 caller_asserted=0\n",
+            TEST_DOMAIN,
+            granularity_name(publish_granularity),
+            granularity_name(revoke_granularity),
+        ));
         if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
             return Err(SetupError::Device);
         }

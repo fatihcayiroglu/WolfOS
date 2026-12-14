@@ -4,6 +4,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
+use crate::dma_protection::InvalidationRequest;
 
 const PAGE_SIZE: u64 = 4096;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -1775,6 +1776,192 @@ fn vtd_token_binds(owner: &VtdUnitOwner, token: &VtdRootTableVerified) -> Result
 #[allow(dead_code)]
 pub fn revoke_vtd_root_table_verified(owner: &mut VtdUnitOwner) {
     VTD_OWNERSHIP.advance_generation(owner.slot);
+}
+
+/// VT-d Global Status QIES: queued invalidation is enabled. While it
+/// is set, register-based invalidation must not be used, so the
+/// register-based domain flush below refuses the unit.
+pub const VTD_GSTS_QUEUED_INVALIDATION: u32 = 1 << 26;
+/// VT-d Capability ND (bits 2:0): the unit supports
+/// `2^(4 + 2*ND)` domain ids; 7 is reserved.
+const VTD_CAP_ND_MASK: u64 = 0b111;
+/// VT-d Extended Capability IRO (bits 17:8): offset of the IOTLB
+/// register set in 16-byte units. IVA is the first quadword, the
+/// IOTLB invalidate register the second.
+const VTD_ECAP_IRO_SHIFT: u32 = 8;
+const VTD_ECAP_IRO_MASK: u64 = 0x3ff;
+/// Smallest IOTLB-register offset accepted: an IRO that would place
+/// the IOTLB register over the architected VERSION..FSTS block is a
+/// corrupt capability, not a register.
+const VTD_IOTLB_MIN_OFFSET: u64 = 0x48;
+/// IOTLB register IVT (bit 63): set to start an invalidation,
+/// hardware clears it on completion.
+const VTD_IOTLB_INVALIDATE: u64 = 1 << 63;
+/// IOTLB register IIRG (bits 61:60) = 10b, domain-selective.
+const VTD_IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
+/// IOTLB register IAIG (bits 58:57): actual granularity reported by
+/// hardware on completion. 00b means the request was not performed.
+const VTD_IOTLB_ACTUAL_MASK: u64 = 3 << 57;
+const VTD_IOTLB_ACTUAL_GLOBAL: u64 = 1 << 57;
+const VTD_IOTLB_ACTUAL_DOMAIN: u64 = 2 << 57;
+/// IOTLB register DID (bits 47:32).
+const VTD_IOTLB_DID_SHIFT: u32 = 32;
+
+/// Granularity at which hardware reported performing a
+/// domain-selective IOTLB invalidation. Global is a valid
+/// escalation: it covers the requested domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VtdIotlbGranularity {
+    Domain,
+    Global,
+}
+
+/// Sealed proof that this OS issued a register-based
+/// domain-selective IOTLB invalidation for one exact pending DMA
+/// invalidation request, on the VT-d unit it owns, while that
+/// unit was translating with the root table the owner verified,
+/// and observed hardware clear IVT and report domain (or global)
+/// actual granularity.
+///
+/// It is minted after the request exists, so it cannot be a flush
+/// left over from an earlier attempt, and it is neither `Clone`
+/// nor `Copy`: one flush completes one request.
+/// [`crate::dma_protection::DmaDomain::record_invalidation_complete`]
+/// takes it by value. Fields are private; the only production
+/// constructor is [`flush_vtd_domain_iotlb`].
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct VtdDomainIotlbFlushed {
+    request: InvalidationRequest,
+    register_base: u64,
+    owner_epoch: u64,
+    root_generation: u64,
+    granularity: VtdIotlbGranularity,
+}
+
+impl VtdDomainIotlbFlushed {
+    pub const fn request(&self) -> InvalidationRequest {
+        self.request
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn granularity(&self) -> VtdIotlbGranularity {
+        self.granularity
+    }
+
+    /// Host-test fixture for the DMA policy state machine, which is
+    /// tested without a register model. Not compiled into the kernel.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(request: InvalidationRequest) -> Self {
+        Self {
+            request,
+            register_base: 0,
+            owner_epoch: 0,
+            root_generation: 0,
+            granularity: VtdIotlbGranularity::Domain,
+        }
+    }
+}
+
+/// GSTS must show the unit translating with a root table and
+/// register-based invalidation available: TES and RTPS set, QIES
+/// clear.
+fn vtd_require_register_invalidation(gsts: u32) -> Result<(), IommuError> {
+    if gsts == u32::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let translating = VTD_GSTS_TRANSLATION_ENABLED | VTD_GSTS_ROOT_TABLE_SET;
+    if gsts & translating != translating || gsts & VTD_GSTS_QUEUED_INVALIDATION != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(())
+}
+
+/// Issue a register-based domain-selective IOTLB invalidation for
+/// `request`'s domain on the owned VT-d unit and return sealed
+/// evidence that it completed.
+///
+/// Refuses, without writing anything, a zero poll budget, an owner
+/// that is no longer live, an accessor for another unit, a stale
+/// or foreign root-table token, a unit that is not translating with
+/// that token's root table, a unit with queued invalidation enabled,
+/// a domain id beyond CAP.ND, a corrupt ECAP.IRO and an IOTLB
+/// register that already shows an invalidation in flight. After the
+/// write it refuses a poll timeout and an actual granularity other
+/// than domain or global. On any refusal after the write the caller
+/// must record the invalidation as failed.
+///
+/// Encodings: IOTLB register at ECAP.IRO*16 + 8, IVT bit 63, IIRG
+/// 61:60, IAIG 58:57, DID 47:32 (cross-checked against QEMU 8.2.2
+/// `intel_iommu_internal.h`, kept in the project reference set).
+/// Draining (DR/DW) is not requested; see ADR-0140.
+#[allow(dead_code)]
+pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
+    owner: &VtdUnitOwner,
+    root: &VtdRootTableVerified,
+    regs: &mut R,
+    request: InvalidationRequest,
+    max_polls: usize,
+) -> Result<VtdDomainIotlbFlushed, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    vtd_token_binds(owner, root)?;
+    vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
+    if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let nd = regs.read64(VTD_REG_CAP)? & VTD_CAP_ND_MASK;
+    if nd == VTD_CAP_ND_MASK {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let domain_id = request.domain_id();
+    if u32::from(domain_id) >= 1_u32 << (4 + 2 * nd) {
+        return Err(IommuError::InvalidDomain);
+    }
+    let iro = (regs.read64(VTD_REG_ECAP)? >> VTD_ECAP_IRO_SHIFT) & VTD_ECAP_IRO_MASK;
+    let offset = iro * 16 + 8;
+    if offset < VTD_IOTLB_MIN_OFFSET {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if regs.read64(offset)? & VTD_IOTLB_INVALIDATE != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    regs.write64(
+        offset,
+        VTD_IOTLB_INVALIDATE
+            | VTD_IOTLB_DOMAIN_REQUEST
+            | (u64::from(domain_id) << VTD_IOTLB_DID_SHIFT),
+    )?;
+    let mut completed = None;
+    for _ in 0..max_polls {
+        let value = regs.read64(offset)?;
+        if value & VTD_IOTLB_INVALIDATE == 0 {
+            completed = Some(value);
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let value = completed.ok_or(IommuError::EnableTimeout)?;
+    let granularity = match value & VTD_IOTLB_ACTUAL_MASK {
+        VTD_IOTLB_ACTUAL_DOMAIN => VtdIotlbGranularity::Domain,
+        VTD_IOTLB_ACTUAL_GLOBAL => VtdIotlbGranularity::Global,
+        _ => return Err(IommuError::DeviceMismatch),
+    };
+    Ok(VtdDomainIotlbFlushed {
+        request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        granularity,
+    })
 }
 
 /// Sealed proof that this OS published one root table for one
@@ -5330,6 +5517,266 @@ mod tests {
         let mut owner = claim_vtd_unit(unit).unwrap();
         let token = publish_and_verify_vtd_root_table(&mut owner, fake, unit, root, 8).unwrap();
         (owner, token)
+    }
+
+    /// Minimal VT-d register model for the domain IOTLB flush: GSTS,
+    /// RTADDR, CAP, ECAP and an IOTLB register at ECAP.IRO*16+8 whose
+    /// IVT clears after `clear_after` reads and reports `actual` as IAIG.
+    struct IotlbFake {
+        base: u64,
+        gsts: u32,
+        rtaddr: u64,
+        cap: u64,
+        ecap: u64,
+        iotlb: u64,
+        clear_after: Option<usize>,
+        pending_reads: usize,
+        actual: u64,
+        writes: Vec<(u64, u64)>,
+    }
+
+    impl IotlbFake {
+        const IOTLB: u64 = 0xf0 + 8;
+
+        fn translating(base: u64, rtaddr: u64) -> Self {
+            Self {
+                base,
+                gsts: VTD_GSTS_TRANSLATION_ENABLED | VTD_GSTS_ROOT_TABLE_SET,
+                rtaddr,
+                cap: 6,
+                ecap: (0xf0 / 16) << VTD_ECAP_IRO_SHIFT,
+                iotlb: 0,
+                clear_after: Some(1),
+                pending_reads: 0,
+                actual: VTD_IOTLB_ACTUAL_DOMAIN,
+                writes: Vec::new(),
+            }
+        }
+    }
+
+    impl IommuUnitRegisters for IotlbFake {
+        fn register_base(&self) -> u64 {
+            self.base
+        }
+
+        fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+            match offset {
+                VTD_REG_GSTS => Ok(self.gsts),
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write32(&mut self, _offset: u64, _value: u32) -> Result<(), IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+
+        fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            match offset {
+                VTD_REG_RTADDR => Ok(self.rtaddr),
+                VTD_REG_CAP => Ok(self.cap),
+                VTD_REG_ECAP => Ok(self.ecap),
+                Self::IOTLB => {
+                    if self.iotlb & VTD_IOTLB_INVALIDATE != 0 {
+                        if self.clear_after == Some(self.pending_reads) {
+                            self.iotlb = (self.iotlb & !VTD_IOTLB_INVALIDATE & !VTD_IOTLB_ACTUAL_MASK)
+                                | self.actual;
+                        } else {
+                            self.pending_reads += 1;
+                        }
+                    }
+                    Ok(self.iotlb)
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+            self.writes.push((offset, value));
+            match offset {
+                Self::IOTLB => {
+                    self.iotlb = value;
+                    self.pending_reads = 0;
+                    Ok(())
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+    }
+
+    fn pending_publish(
+        domain_id: u16,
+    ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::InvalidationRequest) {
+        use crate::dma_protection::{DmaDomain, DmaPermissions, PciDevice};
+        let device = PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
+        let mut domain = DmaDomain::<2>::new(device, domain_id, 48).unwrap();
+        let (_, request) = domain
+            .map(0x1000, 0x40_000, 0x1000, DmaPermissions { device_read: true, device_write: false })
+            .unwrap();
+        (domain, request)
+    }
+
+    #[test]
+    fn domain_iotlb_flush_mints_evidence_that_completes_exactly_its_request() {
+        use crate::dma_protection::{DmaAccess, DmaError, InvalidationCompletion};
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (mut domain, request) = pending_publish(5);
+        let device = request.device();
+
+        let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).unwrap();
+        // Exactly one write: IVT | domain-selective | DID 5, at IRO*16+8.
+        assert_eq!(
+            fake.writes,
+            [(IotlbFake::IOTLB, VTD_IOTLB_INVALIDATE | VTD_IOTLB_DOMAIN_REQUEST | (5 << 32))]
+        );
+        assert_eq!(evidence.request(), request);
+        assert_eq!(evidence.register_base(), 0xfeda_0000);
+        assert_eq!(evidence.granularity(), VtdIotlbGranularity::Domain);
+        assert_eq!(domain.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
+        assert!(domain.permits_access(device, 0x1000, 0x1000, DmaAccess::DeviceRead));
+
+        // Global escalation also covers the domain.
+        let (mut second, request) = pending_publish(5);
+        let mut global = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        global.actual = VTD_IOTLB_ACTUAL_GLOBAL;
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut global, request, 4).unwrap();
+        assert_eq!(evidence.granularity(), VtdIotlbGranularity::Global);
+        // Evidence minted for the second domain's request is refused by
+        // the first domain (another instance), and a fresh flush for that
+        // request completes the second domain.
+        assert_eq!(
+            domain.record_invalidation_complete(evidence),
+            Err(DmaError::InvalidationOutOfOrder)
+        );
+        let mut third = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut third, request, 4).unwrap();
+        assert_eq!(second.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
+    }
+
+    #[test]
+    fn domain_iotlb_flush_refuses_before_writing_when_the_unit_or_token_is_wrong() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfedb_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfedb_0000, 0, None);
+        let (mut owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (_domain, request) = pending_publish(5);
+        let (_wide, wide_request) = pending_publish(300);
+
+        let cases: [(&str, fn(&mut IotlbFake), IommuError); 9] = [
+            ("foreign aperture", |f| f.base = 0xfedc_0000, IommuError::DeviceMismatch),
+            ("translation off", |f| f.gsts = VTD_GSTS_ROOT_TABLE_SET, IommuError::DeviceMismatch),
+            ("no root table", |f| f.gsts = VTD_GSTS_TRANSLATION_ENABLED, IommuError::DeviceMismatch),
+            (
+                "queued invalidation on",
+                |f| f.gsts |= VTD_GSTS_QUEUED_INVALIDATION,
+                IommuError::DeviceMismatch,
+            ),
+            ("dead registers", |f| f.gsts = u32::MAX, IommuError::UnresponsiveRegisters),
+            ("other root table", |f| f.rtaddr = 0x31_000, IommuError::BasesVerificationFailed),
+            ("reserved CAP.ND", |f| f.cap = 7, IommuError::DeviceMismatch),
+            ("IRO over the register block", |f| f.ecap = 0, IommuError::DeviceMismatch),
+            (
+                "invalidation already in flight",
+                |f| f.iotlb = VTD_IOTLB_INVALIDATE,
+                IommuError::DeviceMismatch,
+            ),
+        ];
+        for (name, mutate, expected) in cases {
+            let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
+            mutate(&mut fake);
+            assert_eq!(
+                flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+                Some(expected),
+                "{name}"
+            );
+            assert!(fake.writes.is_empty(), "{name}");
+        }
+
+        // CAP.ND = 0 supports 16 domains: id 300 is beyond it.
+        let mut narrow = IotlbFake::translating(0xfedb_0000, 0x30_000);
+        narrow.cap = 0;
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut narrow, wide_request, 4).err(),
+            Some(IommuError::InvalidDomain)
+        );
+        assert!(narrow.writes.is_empty());
+
+        let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 0).err(),
+            Some(IommuError::InvalidPollBudget)
+        );
+        assert!(fake.writes.is_empty());
+
+        // A revoked root token is stale: refuse with no write.
+        revoke_vtd_root_table_verified(&mut owner);
+        let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+            Some(IommuError::BasesVerificationFailed)
+        );
+        assert!(fake.writes.is_empty());
+    }
+
+    #[test]
+    fn domain_iotlb_flush_refuses_timeouts_and_unperformed_granularity() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfedd_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfedd_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (_domain, request) = pending_publish(5);
+
+        let mut stuck = IotlbFake::translating(0xfedd_0000, 0x30_000);
+        stuck.clear_after = None;
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut stuck, request, 8).err(),
+            Some(IommuError::EnableTimeout)
+        );
+        assert_eq!(stuck.writes.len(), 1);
+
+        // Completion on the last allowed poll is accepted; one later is not.
+        let mut slow = IotlbFake::translating(0xfedd_0000, 0x30_000);
+        slow.clear_after = Some(3);
+        assert!(flush_vtd_domain_iotlb(&owner, &root, &mut slow, request, 4).is_ok());
+        let mut slower = IotlbFake::translating(0xfedd_0000, 0x30_000);
+        slower.clear_after = Some(4);
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut slower, request, 4).err(),
+            Some(IommuError::EnableTimeout)
+        );
+
+        // IAIG 00 (not performed) and 11 (page-selective, finer than
+        // asked) do not prove the domain was flushed.
+        for actual in [0, 3 << 57] {
+            let mut fake = IotlbFake::translating(0xfedd_0000, 0x30_000);
+            fake.actual = actual;
+            assert_eq!(
+                flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+                Some(IommuError::DeviceMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn domain_iotlb_flush_requires_a_live_owner() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfede_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfede_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (_domain, request) = pending_publish(5);
+        // Reset ownership state behind the owner's back (as a test
+        // stand-in for the slot being torn down): the owner is not live.
+        VTD_OWNERSHIP.reset();
+        let mut fake = IotlbFake::translating(0xfede_0000, 0x30_000);
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+            Some(IommuError::UnitBusy)
+        );
+        assert!(fake.writes.is_empty());
+        core::mem::forget(owner);
     }
 
     #[test]

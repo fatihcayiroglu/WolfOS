@@ -11,6 +11,10 @@ FAULT = (
     "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 "
     "frcd=0xc0ffff0600000010 sid=0x10 reason=0x6 read_type=1"
 )
+IOTLB_EVIDENCE_LINE = (
+    "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 publish=domain revoke=domain "
+    "sealed=1 caller_asserted=0"
+)
 PROGRAM = (
     "WOLFOS_QEMU_IOMMU_PROGRAM_OK root=0x65000 context=0x66000 device=0000:00:02.0 "
     "root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
@@ -45,6 +49,7 @@ WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:01.0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:1f.2
 WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0
+{IOTLB_EVIDENCE_LINE}
 {FAULT}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
 WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0
@@ -325,6 +330,34 @@ class TestIommuSmoke(unittest.TestCase):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_ecam_probe(output))
                 self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_invalidation_completion_must_carry_sealed_flush_evidence(self):
+        # A build that completes invalidations on the caller's word prints
+        # no evidence line, or one that admits caller assertion.
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(IOTLB_EVIDENCE_LINE + "\n", "")), 1)
+        for bad in (
+            IOTLB_EVIDENCE_LINE.replace("caller_asserted=0", "caller_asserted=1"),
+            IOTLB_EVIDENCE_LINE.replace("sealed=1", "sealed=0"),
+            IOTLB_EVIDENCE_LINE.replace("publish=domain", "publish=page"),
+            IOTLB_EVIDENCE_LINE.replace("revoke=domain", "revoke=none"),
+            IOTLB_EVIDENCE_LINE.replace("domain=1 ", "domain=2 "),
+            IOTLB_EVIDENCE_LINE + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with_serial(
+                    COMPLETE_SERIAL.replace(IOTLB_EVIDENCE_LINE, bad)), 1)
+        # Duplicated, or printed after the stale fault it must precede.
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            IOTLB_EVIDENCE_LINE, IOTLB_EVIDENCE_LINE + "\n" + IOTLB_EVIDENCE_LINE)), 1)
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            IOTLB_EVIDENCE_LINE + "\n" + FAULT, FAULT + "\n" + IOTLB_EVIDENCE_LINE)), 1)
+
+    def test_global_escalation_is_accepted_as_flush_evidence(self):
+        line = IOTLB_EVIDENCE_LINE.replace("publish=domain revoke=domain",
+                                           "publish=global revoke=global")
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(IOTLB_EVIDENCE_LINE, line)), 0)
 
     def test_wrong_debug_exit_code_fails(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL, returncode=1), 1)
