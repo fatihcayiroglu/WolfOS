@@ -1222,7 +1222,18 @@ pub extern "C" fn kmain() -> ! {
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 
     #[cfg(feature = "serial-shell")]
-    serial_shell::run(pci_summary);
+    {
+        // Read the FADT and \_S5 once at boot, so `poweroff` and `reboot`
+        // never walk ACPI tables from the shell.
+        let power = match acpi_walk::power_plan(acpi_info, hhdm.offset, entries) {
+            Ok(plan) => Some(plan),
+            Err(reason) => {
+                serial::write_fmt(format_args!("WOLFOS_ACPI_POWER_UNAVAILABLE reason={reason}\n"));
+                None
+            }
+        };
+        serial_shell::run(pci_summary, power);
+    }
 
     #[cfg(any(feature = "p2-ring3-yield-smoke", feature = "p2-ring3-irq-ready-smoke"))]
     user_yield_switch_smoke::enter(hhdm.offset);

@@ -263,6 +263,11 @@ serial-shell-smoke:
 	$(MAKE) iso FLAVOR=serial-shell
 	python3 scripts/serial_shell_smoke.py $(OUT)/wolfos-serial-shell.iso
 
+.PHONY: serial-shell-power-smoke
+serial-shell-power-smoke:
+	$(MAKE) iso FLAVOR=serial-shell
+	python3 scripts/shell_power_smoke.py $(OUT)/wolfos-serial-shell.iso
+
 .PHONY: ps2-graphics-smoke
 ps2-graphics-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics
@@ -944,6 +949,7 @@ test:
 	$(OUT)/acpi_power_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
