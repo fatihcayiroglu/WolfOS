@@ -25,6 +25,7 @@ pub enum TableError {
     DuplicateProcessorId,
     TooManyProcessors,
     InvalidTpm2,
+    InvalidMcfg,
 }
 
 pub struct Sdt<'a> {
@@ -699,6 +700,139 @@ fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableErro
     Ok(count)
 }
 
+/// Regions kept from one MCFG table.
+pub const MAX_ECAM_REGIONS: usize = 8;
+const MCFG_FIXED_LEN: usize = SDT_HEADER_LEN + 8;
+const MCFG_ENTRY_LEN: usize = 16;
+/// Each bus takes 1 MiB of enhanced configuration space: bus number
+/// at bit 20, device/function at bit 12, a 4 KiB function window
+/// (QEMU v8.2.2 `pcie_host.h`, `PCIE_MMCFG_*`).
+const ECAM_BUS_SHIFT: u32 = 20;
+const ECAM_DEVFN_SHIFT: u32 = 12;
+/// Highest physical address bit the parser accepts (x86-64 MAXPHYADDR
+/// is at most 52).
+const ECAM_ADDRESS_LIMIT: u64 = 1 << 52;
+
+/// One MCFG allocation: enhanced configuration space for buses
+/// `start_bus..=end_bus` of `segment`, at `base` for bus 0.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EcamRegion {
+    pub base: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+impl EcamRegion {
+    const EMPTY: Self = Self { base: 0, segment: 0, start_bus: 0, end_bus: 0 };
+
+    /// Physical span covering `start_bus..=end_bus`.
+    pub fn span(&self) -> (u64, u64) {
+        let start = self.base + (u64::from(self.start_bus) << ECAM_BUS_SHIFT);
+        let end = self.base + ((u64::from(self.end_bus) + 1) << ECAM_BUS_SHIFT);
+        (start, end)
+    }
+
+    /// Physical address of a dword in one function's 4 KiB window,
+    /// or `None` outside this region or for a bad device, function or
+    /// offset.
+    pub fn config_address(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u16) -> Option<u64> {
+        if segment != self.segment
+            || bus < self.start_bus
+            || bus > self.end_bus
+            || device > 31
+            || function > 7
+            || offset > 0xffc
+            || offset & 3 != 0
+        {
+            return None;
+        }
+        let devfn = (u64::from(device) << 3) | u64::from(function);
+        Some(self.base + (u64::from(bus) << ECAM_BUS_SHIFT) + (devfn << ECAM_DEVFN_SHIFT) + u64::from(offset))
+    }
+}
+
+/// MCFG allocations, in table order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct McfgSummary {
+    regions: [EcamRegion; MAX_ECAM_REGIONS],
+    count: usize,
+}
+
+impl McfgSummary {
+    pub fn regions(&self) -> &[EcamRegion] {
+        &self.regions[..self.count]
+    }
+
+    /// The one region that covers `segment`/`bus`, if any.
+    pub fn region_for(&self, segment: u16, bus: u8) -> Option<EcamRegion> {
+        self.regions()
+            .iter()
+            .copied()
+            .find(|region| region.segment == segment && (region.start_bus..=region.end_bus).contains(&bus))
+    }
+}
+
+/// Parse the MCFG table (PCI Firmware Specification 3.0, 4.1.2, as
+/// QEMU v8.2.2 `hw/acpi/pci.c` builds it): 8 reserved bytes after
+/// the header, then 16-byte entries of base (8), segment (2), start
+/// bus (1), end bus (1) and 4 reserved bytes. Read-only discovery:
+/// nothing is mapped or accessed.
+///
+/// Refuses (conservatively): reserved bytes not zero, no entries or
+/// more than [`MAX_ECAM_REGIONS`], a base not 1 MiB aligned, a bus
+/// range ending before it starts, a span at or above 2^52 or that
+/// overflows, a start bus other than 0 (the only form verified
+/// against a source; how firmware places the base for a non-zero
+/// start bus is not checked), and two entries that overlap in
+/// segment/bus or in physical address.
+pub fn parse_mcfg(table: &Sdt<'_>) -> Result<McfgSummary, TableError> {
+    if table.signature != *b"MCFG" {
+        return Err(TableError::WrongSignature);
+    }
+    let bytes = table.bytes;
+    if bytes.len() < MCFG_FIXED_LEN + MCFG_ENTRY_LEN
+        || (bytes.len() - MCFG_FIXED_LEN) % MCFG_ENTRY_LEN != 0
+        || bytes[SDT_HEADER_LEN..MCFG_FIXED_LEN].iter().any(|b| *b != 0)
+    {
+        return Err(TableError::InvalidMcfg);
+    }
+    let count = (bytes.len() - MCFG_FIXED_LEN) / MCFG_ENTRY_LEN;
+    if count > MAX_ECAM_REGIONS {
+        return Err(TableError::InvalidMcfg);
+    }
+    let mut summary = McfgSummary { regions: [EcamRegion::EMPTY; MAX_ECAM_REGIONS], count: 0 };
+    for index in 0..count {
+        let entry = &bytes[MCFG_FIXED_LEN + index * MCFG_ENTRY_LEN..][..MCFG_ENTRY_LEN];
+        let region = EcamRegion {
+            base: u64::from_le_bytes(entry[0..8].try_into().unwrap()),
+            segment: u16::from_le_bytes(entry[8..10].try_into().unwrap()),
+            start_bus: entry[10],
+            end_bus: entry[11],
+        };
+        if entry[12..16].iter().any(|b| *b != 0)
+            || region.base & ((1 << ECAM_BUS_SHIFT) - 1) != 0
+            || region.start_bus != 0
+            || region.base >= ECAM_ADDRESS_LIMIT - (1 << 28)
+        {
+            return Err(TableError::InvalidMcfg);
+        }
+        let (start, end) = region.span();
+        for other in summary.regions() {
+            let (other_start, other_end) = other.span();
+            let same_buses = other.segment == region.segment
+                && region.start_bus <= other.end_bus
+                && other.start_bus <= region.end_bus;
+            if same_buses || (start < other_end && other_start < end) {
+                return Err(TableError::InvalidMcfg);
+            }
+        }
+        summary.regions[index] = region;
+        summary.count = index + 1;
+    }
+    Ok(summary)
+}
+
 /// Parse Intel DMAR structure boundaries only. This discovers firmware's
 /// remapping description; it does not enable translation or authorize DMA.
 pub fn parse_dmar(table: &Sdt<'_>) -> Result<DmarSummary, TableError> {
@@ -1330,6 +1464,96 @@ mod tests {
         bytes[4..8].copy_from_slice(&(length as u32).to_le_bytes());
         checksum(&mut bytes[..length]);
         bytes
+    }
+
+    fn mcfg(entries: &[(u64, u16, u8, u8)]) -> [u8; 128] {
+        let length = 44 + 16 * entries.len();
+        let mut bytes = sdt(b"MCFG", length);
+        bytes[8] = 1;
+        for (index, &(base, segment, start, end)) in entries.iter().enumerate() {
+            let at = 44 + 16 * index;
+            bytes[at..at + 8].copy_from_slice(&base.to_le_bytes());
+            bytes[at + 8..at + 10].copy_from_slice(&segment.to_le_bytes());
+            bytes[at + 10] = start;
+            bytes[at + 11] = end;
+        }
+        checksum(&mut bytes[..length]);
+        bytes
+    }
+
+    fn parse_mcfg_bytes(bytes: &[u8], length: usize) -> Result<McfgSummary, TableError> {
+        parse_mcfg(&Sdt { signature: *b"MCFG", bytes: &bytes[..length] })
+    }
+
+    #[test]
+    fn mcfg_as_qemu_builds_it_maps_bus_device_function_offset() {
+        // QEMU q35: one entry, segment 0, buses 0..=255 at 0xb0000000.
+        let bytes = mcfg(&[(0xb000_0000, 0, 0, 255)]);
+        let summary = parse_mcfg_bytes(&bytes, 60).unwrap();
+        assert_eq!(summary.regions(), &[EcamRegion { base: 0xb000_0000, segment: 0, start_bus: 0, end_bus: 255 }]);
+        let region = summary.region_for(0, 0x40).unwrap();
+        assert_eq!(region.span(), (0xb000_0000, 0xc000_0000));
+        assert_eq!(region.config_address(0, 0, 2, 0, 0), Some(0xb001_0000));
+        assert_eq!(region.config_address(0, 0x40, 3, 1, 0x100), Some(0xb400_0000 + (0x19 << 12) + 0x100));
+        assert_eq!(region.config_address(0, 255, 31, 7, 0xffc), Some(0xbfff_fffc));
+        for (segment, bus, device, function, offset) in
+            [(1, 0, 0, 0, 0), (0, 0, 32, 0, 0), (0, 0, 0, 8, 0), (0, 0, 0, 0, 0x1000), (0, 0, 0, 0, 2)]
+        {
+            assert_eq!(region.config_address(segment, bus, device, function, offset), None);
+        }
+        assert_eq!(summary.region_for(1, 0), None);
+        // Two segments, each with its own window.
+        let two = mcfg(&[(0xb000_0000, 0, 0, 127), (0xe000_0000, 1, 0, 3)]);
+        let summary = parse_mcfg_bytes(&two, 76).unwrap();
+        assert_eq!(summary.region_for(0, 128), None);
+        assert_eq!(summary.region_for(1, 3).unwrap().base, 0xe000_0000);
+        assert_eq!(summary.region_for(0, 127).unwrap().config_address(0, 128, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn mcfg_refuses_malformed_unverified_or_overlapping_entries() {
+        let good = mcfg(&[(0xb000_0000, 0, 0, 255)]);
+        assert!(parse_mcfg(&Sdt { signature: *b"DMAR", bytes: &good[..60] }).is_err());
+        // No entries, or a partial entry.
+        assert_eq!(parse_mcfg_bytes(&mcfg(&[]), 44), Err(TableError::InvalidMcfg));
+        assert_eq!(parse_mcfg_bytes(&good, 59), Err(TableError::InvalidMcfg));
+        // Reserved bytes in the header or the entry.
+        for at in [36, 43, 56, 59] {
+            let mut bad = good;
+            bad[at] = 1;
+            assert_eq!(parse_mcfg_bytes(&bad, 60), Err(TableError::InvalidMcfg), "{at}");
+        }
+        for entries in [
+            &[(0xb008_0000, 0, 0, 255)][..],          // not 1 MiB aligned
+            &[(0xb000_0000, 0, 1, 255)][..],          // start bus not 0
+            &[(0xb000_0000, 0, 0, 255), (0xd000_0000, 0, 0, 3)][..], // same buses
+            &[(0xb000_0000, 0, 0, 255), (0xbff0_0000, 1, 0, 0)][..], // address overlap
+            &[((1 << 52) - (1 << 20), 0, 0, 0)][..],  // at the address limit
+            &[(u64::MAX & !0xf_ffff, 0, 0, 255)][..], // would overflow
+        ] {
+            let bytes = mcfg(entries);
+            assert_eq!(parse_mcfg_bytes(&bytes, 44 + 16 * entries.len()), Err(TableError::InvalidMcfg), "{entries:x?}");
+        }
+        // A trailing partial entry.
+        let mut partial = good;
+        partial[4] = 61;
+        assert_eq!(parse_mcfg_bytes(&partial, 61), Err(TableError::InvalidMcfg));
+        // More regions than kept: eight distinct ones parse, nine refuse.
+        let mut bytes = [0u8; 44 + 16 * 9];
+        bytes[..44].copy_from_slice(&mcfg(&[])[..44]);
+        for index in 0..9 {
+            let at = 44 + 16 * index;
+            bytes[at..at + 8].copy_from_slice(&(0x1_0000_0000u64 * (index as u64 + 1)).to_le_bytes());
+            bytes[at + 8..at + 10].copy_from_slice(&(index as u16).to_le_bytes());
+        }
+        assert_eq!(parse_mcfg(&Sdt { signature: *b"MCFG", bytes: &bytes[..44 + 16 * 8] }).unwrap().regions().len(), 8);
+        assert_eq!(
+            parse_mcfg(&Sdt { signature: *b"MCFG", bytes: &bytes }),
+            Err(TableError::InvalidMcfg)
+        );
+        // Adjacent windows in different segments are fine.
+        let adjacent = mcfg(&[(0xb000_0000, 0, 0, 255), (0xc000_0000, 1, 0, 0)]);
+        assert!(parse_mcfg_bytes(&adjacent, 76).is_ok());
     }
 
     fn tpm2(revision: u8, length: usize, method: u32, address: u64) -> [u8; 128] {

@@ -326,6 +326,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   behind any bridge still refuse. Next: MCFG parser and a read-only
   ECAM window (PROGRESS.md checkpoint 85).
 
+  Follow-up (2026-12-14, cloud session): feat/acpi-mcfg-ecam
+  (ADR-0127, stacked on #473) parses MCFG at boot and reports the
+  ECAM regions without mapping anything; the q35 smoke requires the
+  report. Next: the read-only ECAM window (PROGRESS.md checkpoint 86).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

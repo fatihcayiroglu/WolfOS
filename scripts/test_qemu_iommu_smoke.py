@@ -31,6 +31,8 @@ IR_ENABLE_LINE = (
 )
 
 COMPLETE_SERIAL = f"""\
+WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
+WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
 WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
@@ -258,6 +260,25 @@ class TestIommuSmoke(unittest.TestCase):
         for output in outputs:
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_interrupt_remapping(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_mcfg_must_parse_with_a_segment_zero_region(self):
+        self.assertTrue(smoke.validate_mcfg(COMPLETE_SERIAL))
+        region = "WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0"
+        summary = "WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0"
+        for output in (
+            COMPLETE_SERIAL.replace(summary + "\n", ""),
+            COMPLETE_SERIAL.replace(region + "\n", ""),
+            COMPLETE_SERIAL + summary + "\n",
+            COMPLETE_SERIAL.replace(summary, summary.replace("0xb0000000", "0xb0100000")),
+            COMPLETE_SERIAL.replace(summary, summary.replace("mapped=0", "mapped=1")),
+            COMPLETE_SERIAL.replace(region, region.replace("segment=0", "segment=1")),
+            COMPLETE_SERIAL.replace(region, region.replace("buses=0-", "buses=1-")),
+            COMPLETE_SERIAL.replace(summary, summary.replace("regions=1", "regions=2")),
+            COMPLETE_SERIAL + "WOLFOS_ACPI_MCFG status=duplicate ecam=0\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_mcfg(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):

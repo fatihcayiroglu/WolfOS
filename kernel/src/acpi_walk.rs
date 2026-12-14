@@ -9,7 +9,8 @@ use x86_64::VirtAddr;
 
 use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
-    dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_sdt, sdt_length,
+    dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
+    sdt_length,
     RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
@@ -105,6 +106,11 @@ fn discover_inner(
     ));
 
     let mut found_madt = false;
+    // MCFG is discovery only (ADR-0127): nothing is mapped or read
+    // through it yet, and a bad or duplicate table only means no
+    // enhanced configuration access, never a boot failure.
+    let mut mcfg_tables = 0usize;
+    let mut mcfg = None;
     let mut dmar_unit_count = None;
     let mut ivrs_unit_count = None;
     let mut dmar_declared = DeclaredUnits::dmar();
@@ -131,6 +137,10 @@ fn discover_inner(
         };
         match &table.signature {
             b"TPM2" => tpm2.observe(&table),
+            b"MCFG" => {
+                mcfg_tables += 1;
+                mcfg = Some(parse_mcfg(&table));
+            }
             b"APIC" => {
                 if found_madt {
                     serial::write_line("WOLFOS_ACPI_MADT_ERROR duplicate MADT");
@@ -356,6 +366,31 @@ fn discover_inner(
     }
     if dmar_unit_count.is_none() && ivrs_unit_count.is_none() {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
+    }
+    match (mcfg_tables, mcfg) {
+        (0, _) => serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0"),
+        (1, Some(Ok(summary))) => {
+            for region in summary.regions() {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_MCFG_REGION segment={} buses={}-{} base={:#x} mapped=0\n",
+                    region.segment, region.start_bus, region.end_bus, region.base,
+                ));
+            }
+            // Where 00:00.0's window would be: address arithmetic
+            // only, nothing is mapped or read.
+            let host_bridge = summary
+                .region_for(0, 0)
+                .and_then(|region| region.config_address(0, 0, 0, 0, 0))
+                .unwrap_or(0);
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_MCFG_OK regions={} host_bridge_window={:#x} mapped=0 ecam=0\n",
+                summary.regions().len(), host_bridge,
+            ));
+        }
+        (1, Some(Err(error))) => {
+            serial::write_fmt(format_args!("WOLFOS_ACPI_MCFG status=invalid error={error:?} ecam=0\n"));
+        }
+        _ => serial::write_line("WOLFOS_ACPI_MCFG status=duplicate ecam=0"),
     }
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");

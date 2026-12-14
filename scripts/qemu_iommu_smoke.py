@@ -60,6 +60,33 @@ SHUTDOWN = ("WOLFOS_QEMU_IOMMU_SHUTDOWN_VERIFIED base=0xfed90000 "
             "root_tokens_revoked=1 root_live=0")
 
 
+MCFG_OK = re.compile(
+    r"WOLFOS_ACPI_MCFG_OK regions=([1-8]) host_bridge_window=0x([0-9a-f]{1,16}) mapped=0 ecam=0"
+)
+MCFG_REGION = re.compile(
+    r"WOLFOS_ACPI_MCFG_REGION segment=(\d+) buses=(\d+)-(\d+) base=0x([0-9a-f]{1,16}) mapped=0"
+)
+
+
+def validate_mcfg(output: str) -> bool:
+    """q35 firmware's MCFG parses (ADR-0127): one summary, one region
+    line per region, a segment-0 region from bus 0, and the host
+    bridge window is that region's base. Nothing is mapped."""
+    lines = output.splitlines()
+    summaries = [MCFG_OK.fullmatch(line) for line in lines if line.startswith("WOLFOS_ACPI_MCFG_OK ")]
+    regions = [MCFG_REGION.fullmatch(line) for line in lines if line.startswith("WOLFOS_ACPI_MCFG_REGION ")]
+    if len(summaries) != 1 or None in summaries or None in regions:
+        return False
+    if "WOLFOS_ACPI_MCFG status=" in output or int(summaries[0].group(1)) != len(regions):
+        return False
+    window = int(summaries[0].group(2), 16)
+    return any(
+        int(r.group(1)) == 0 and int(r.group(2)) == 0 and int(r.group(4), 16) == window != 0
+        and int(r.group(2)) <= int(r.group(3)) <= 255
+        for r in regions
+    )
+
+
 def validate_shutdown(output: str) -> bool:
     """The owner's shutdown proof comes once, after the last DMA test."""
     lines = output.splitlines()
@@ -217,6 +244,7 @@ def main(argv=None) -> int:
             or not validate_stale_fault(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
+            or not validate_mcfg(output)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
