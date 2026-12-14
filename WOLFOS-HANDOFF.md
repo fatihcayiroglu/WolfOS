@@ -381,6 +381,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   to the windows that ECAM must not alias. The ownership line gains
   `hpet_blocks=N`, and the q35 validators require `hpet_blocks=1`,
   `windows = 3 + iommu_units`. TPM MMIO is still not covered.
+- feat/phantom-path-report (ADR-0137, stacked on HPET ownership) prints
+  each endpoint's Phantom Functions state on its `WOLFOS_PCIE_PATH`
+  line and adds a virtio-rng-pci endpoint behind a third q35 root port,
+  so QEMU shows a PCI Express Device Control read (`phantom=disabled`).
 
 ## Local toolchain findings (2026-12-11, this machine)
 

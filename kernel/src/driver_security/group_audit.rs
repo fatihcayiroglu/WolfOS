@@ -165,6 +165,19 @@ impl<C: PciConfigRead> ExtConfigRead for LegacyHeader<'_, C> {
     }
 }
 
+/// One function's Phantom Functions state through legacy reads, as
+/// the group audit sees it; also printed by the boot path report
+/// (ADR-0137). Read-only.
+pub(super) fn phantom_state(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<PhantomFunctions, AcsRefusal> {
+    phantom_functions(&LegacyHeader { config, segment, bus, device, function })
+}
+
 /// Refuse a member whose requests can use requester IDs other than
 /// its own. Read-only: Device Control is never written.
 fn audit_requester_aliases(
@@ -174,8 +187,7 @@ fn audit_requester_aliases(
     device: u8,
     function: u8,
 ) -> Result<(), GroupAuditRefusal> {
-    let header = LegacyHeader { config, segment, bus, device, function };
-    match phantom_functions(&header) {
+    match phantom_state(config, segment, bus, device, function) {
         Ok(PhantomFunctions::Conventional | PhantomFunctions::Disabled) => Ok(()),
         Ok(PhantomFunctions::Enabled) => Err(GroupAuditRefusal::PhantomFunctionsEnabled),
         Err(AcsRefusal::Absent) => Err(GroupAuditRefusal::MemberAbsent),
@@ -809,10 +821,10 @@ mod tests {
     };
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
-        audit_function_path, audit_group, audit_member_paths, FirmwareIsolationGroup, GroupAuditRefusal, PathRefusal,
-        MAX_PATH_DEPTH,
+        audit_function_path, audit_group, audit_member_paths, phantom_state, FirmwareIsolationGroup, GroupAuditRefusal,
+        PathRefusal, MAX_PATH_DEPTH,
     };
-    use super::super::pcie_acs::{AcsRefusal, PcieRole, ACS_REQUIRED, ACS_UF};
+    use super::super::pcie_acs::{AcsRefusal, PcieRole, PhantomFunctions, ACS_REQUIRED, ACS_UF};
 
     const SEGMENT: u16 = 2;
     const BASE: u64 = 0xfed9_0000;
@@ -1350,6 +1362,36 @@ mod tests {
         let mut functions = clean();
         functions[1].device_control = 0x0000_0200;
         assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &FakeConfig::new(&functions)), Ok(2));
+    }
+
+    #[test]
+    fn phantom_state_is_what_the_boot_report_prints() {
+        // The function the path report reads is the one the audit
+        // reads: each answer matches that member's own registers.
+        let mut functions = express(0x0000_0200);
+        assert_eq!(
+            phantom_state(&FakeConfig::new(&functions), SEGMENT, 0, 3, 0),
+            Ok(PhantomFunctions::Disabled)
+        );
+        assert_eq!(
+            phantom_state(&FakeConfig::new(&functions), SEGMENT, 0, 4, 0),
+            Ok(PhantomFunctions::Enabled)
+        );
+        functions[0].express = None;
+        assert_eq!(
+            phantom_state(&FakeConfig::new(&functions), SEGMENT, 0, 3, 0),
+            Ok(PhantomFunctions::Conventional)
+        );
+        functions[1].device_control = u32::MAX;
+        assert_eq!(
+            phantom_state(&FakeConfig::new(&functions), SEGMENT, 0, 4, 0),
+            Err(AcsRefusal::Absent)
+        );
+        // A function that is not there is absent, not conventional.
+        assert_eq!(
+            phantom_state(&FakeConfig::new(&functions), SEGMENT, 0, 5, 0),
+            Err(AcsRefusal::Absent)
+        );
     }
 
     #[test]

@@ -11,11 +11,18 @@ group-audit hop check: one for controls that are off, one for having
 no ACS. This proves the ECAM read path and the policy inputs against
 QEMU's emulation, not isolation on any physical machine.
 
-One EDU device sits behind each port (ADR-0132), and the kernel's own
-configuration reader runs the group audit's path check for each: the
-first must refuse for exactly the missing controls, the second for
-having no ACS. Neither may be called isolating, and nothing is
-authorized for DMA.
+One EDU device sits behind each of the first two ports (ADR-0132), and
+the kernel's own configuration reader runs the group audit's path check
+for each: the first must refuse for exactly the missing controls, the
+second for having no ACS. Neither may be called isolating, and nothing
+is authorized for DMA.
+
+A third root port (ACS, like the first) holds a virtio-rng-pci device.
+Modern virtio on a PCIe root port gets a PCI Express endpoint
+capability (hw/virtio/virtio-pci.c, saved under refs/qemu-v8.2.2/),
+and QEMU never sets Phantom Functions, so the kernel must read its
+Device Control as `phantom=disabled`. The EDUs are conventional PCI
+and must read as `phantom=conventional` (ADR-0137).
 """
 from __future__ import annotations
 import pathlib
@@ -28,61 +35,81 @@ from qemu_iommu_smoke import validate_ecam_probe, validate_mcfg_ownership
 
 ACS_REQUIRED = 0x01 | 0x04 | 0x08 | 0x10
 PORT_WITH_ACS = re.compile(
-    r"WOLFOS_PCIE_PORT bdf=00:10\.0 buses=(\d+)-(\d+) role=RootPort"
+    r"WOLFOS_PCIE_PORT bdf=00:(10|12)\.0 buses=(\d+)-(\d+) role=RootPort"
     r" acs_cap=0x([0-9a-f]{4}) acs_ctrl=0x([0-9a-f]{4}) missing=0x([0-9a-f]{4}) readonly=1"
 )
 PORT_WITHOUT_ACS = re.compile(
     r"WOLFOS_PCIE_PORT bdf=00:11\.0 buses=(\d+)-(\d+) role=RootPort acs=NoAcs readonly=1"
 )
-SUMMARY = "WOLFOS_PCIE_PORTS bridges=2 reported=2 acs_written=0"
-PATHS = "WOLFOS_PCIE_PATHS endpoints=2 reported=2 isolating=0 windows_complete=1 dma=0"
+SUMMARY = "WOLFOS_PCIE_PORTS bridges=3 reported=3 acs_written=0"
+PATHS = "WOLFOS_PCIE_PATHS endpoints=3 reported=3 isolating=0 windows_complete=1 dma=0"
 
 
-def _buses_ok(match: re.Match[str]) -> bool:
-    secondary, subordinate = int(match.group(1)), int(match.group(2))
+def _buses_ok(match: re.Match[str], first: int = 1) -> bool:
+    secondary, subordinate = int(match.group(first)), int(match.group(first + 1))
     return 1 <= secondary <= subordinate <= 255
+
+
+def _with_acs(ports: list[str]) -> dict[str, re.Match[str]]:
+    """Ports with ACS by device number, or {} if one repeats."""
+    found: dict[str, re.Match[str]] = {}
+    for match in map(PORT_WITH_ACS.fullmatch, ports):
+        if match:
+            if match.group(1) in found:
+                return {}
+            found[match.group(1)] = match
+    return found
 
 
 def validate_ports(output: str) -> bool:
     lines = output.splitlines()
     ports = [line for line in lines if line.startswith("WOLFOS_PCIE_PORT ")]
-    if len(ports) != 2 or lines.count(SUMMARY) != 1:
+    if len(ports) != 3 or lines.count(SUMMARY) != 1:
         return False
     if any(line.startswith("WOLFOS_PCIE_PORT_ERROR") or
            (line.startswith("WOLFOS_PCIE_PORTS ") and line != SUMMARY) for line in lines):
         return False
-    with_acs = [m for m in map(PORT_WITH_ACS.fullmatch, ports) if m]
+    with_acs = _with_acs(ports)
     without_acs = [m for m in map(PORT_WITHOUT_ACS.fullmatch, ports) if m]
-    if len(with_acs) != 1 or len(without_acs) != 1:
+    if set(with_acs) != {"10", "12"} or len(without_acs) != 1:
         return False
-    port = with_acs[0]
-    capability, control, missing = (int(port.group(i), 16) for i in (3, 4, 5))
-    # Supported but not enabled: exactly the required set is missing,
-    # and the reported value agrees with capability and control.
-    return (_buses_ok(port) and _buses_ok(without_acs[0])
-            and capability & ACS_REQUIRED == ACS_REQUIRED and control == 0
-            and missing == ACS_REQUIRED & ~(capability & control) == ACS_REQUIRED
-            and int(port.group(1)) != int(without_acs[0].group(1)))
+    secondaries = {int(port.group(2)) for port in with_acs.values()} | {int(without_acs[0].group(1))}
+    if len(secondaries) != 3 or not _buses_ok(without_acs[0]):
+        return False
+    for port in with_acs.values():
+        capability, control, missing = (int(port.group(i), 16) for i in (4, 5, 6))
+        # Supported but not enabled: exactly the required set is
+        # missing, and the reported value agrees with capability and
+        # control.
+        if not (_buses_ok(port, 2)
+                and capability & ACS_REQUIRED == ACS_REQUIRED and control == 0
+                and missing == ACS_REQUIRED & ~(capability & control) == ACS_REQUIRED):
+            return False
+    return True
 
 
 def validate_paths(output: str) -> bool:
-    """Each EDU, on its port's secondary bus, is refused by the path
-    check for the reason its own port gives, and nothing else is."""
+    """Each endpoint, on its port's secondary bus, is refused by the
+    path check for the reason its own port gives, with the Phantom
+    Functions state its kind has, and nothing else is reported."""
     lines = output.splitlines()
     ports = [line for line in lines if line.startswith("WOLFOS_PCIE_PORT ")]
-    with_acs = [m for m in map(PORT_WITH_ACS.fullmatch, ports) if m]
+    with_acs = _with_acs(ports)
     without_acs = [m for m in map(PORT_WITHOUT_ACS.fullmatch, ports) if m]
-    if len(with_acs) != 1 or len(without_acs) != 1:
+    if set(with_acs) != {"10", "12"} or len(without_acs) != 1:
         return False
+    missing = f"reason=AcsControlsMissing missing=0x{ACS_REQUIRED:04x} dma=0"
     expected = {
-        f"WOLFOS_PCIE_PATH bdf={int(with_acs[0].group(1)):02x}:00.0 result=refused"
-        f" reason=AcsControlsMissing missing=0x{ACS_REQUIRED:04x} dma=0",
-        f"WOLFOS_PCIE_PATH bdf={int(without_acs[0].group(1)):02x}:00.0 result=refused"
-        " reason=NoAcs dma=0",
+        f"WOLFOS_PCIE_PATH bdf={int(with_acs['10'].group(2)):02x}:00.0 phantom=conventional"
+        f" result=refused {missing}",
+        f"WOLFOS_PCIE_PATH bdf={int(without_acs[0].group(1)):02x}:00.0 phantom=conventional"
+        " result=refused reason=NoAcs dma=0",
+        f"WOLFOS_PCIE_PATH bdf={int(with_acs['12'].group(2)):02x}:00.0 phantom=disabled"
+        f" result=refused {missing}",
     }
     paths = [line for line in lines if line.startswith("WOLFOS_PCIE_PATH ")]
     summaries = [line for line in lines if line.startswith("WOLFOS_PCIE_PATHS ")]
-    return (len(paths) == 2 and set(paths) == expected and summaries == [PATHS]
+    return (len(paths) == 3 and set(paths) == expected and summaries == [PATHS]
             and not any(line.startswith("WOLFOS_PCIE_PATH_ERROR") for line in lines))
 
 
@@ -102,6 +129,8 @@ def main() -> int:
             "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11,disable-acs=on",
             "-device", "edu,bus=rp0,addr=0",
             "-device", "edu,bus=rp1,addr=0",
+            "-device", "pcie-root-port,id=rp2,chassis=3,slot=3,addr=0x12",
+            "-device", "virtio-rng-pci,bus=rp2,addr=0",
             "-cdrom", str(iso), "-boot", "d",
             "-serial", f"file:{log}", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -132,7 +161,8 @@ def main() -> int:
             print(run.stderr.decode(errors="replace"))
             return 1
         print("PASS: ECAM port report matches QEMU's root-port ACS emulation (no ACS written);"
-              " the kernel path check refuses both bridged EDUs for their ports' reasons")
+              " the kernel path check refuses every bridged endpoint for its port's reason,"
+              " and reads phantom functions disabled on the PCI Express endpoint")
         return 0
 
 

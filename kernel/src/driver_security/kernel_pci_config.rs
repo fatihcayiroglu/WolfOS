@@ -6,14 +6,15 @@
 //! [`report_endpoint_paths`] runs the group audit's path check over
 //! every endpoint behind a bridge and prints the answer. It is boot
 //! diagnostics: it takes no firmware claim, counts no group and
-//! authorizes no DMA.
+//! authorizes no DMA. Each line also names the endpoint's Phantom
+//! Functions state as the group audit would read it (ADR-0137).
 
 use core::cell::Cell;
 
 use limine::memmap::Entry;
 
-use super::group_audit::{audit_function_path, PathRefusal, PciConfigRead};
-use super::pcie_acs::AcsRefusal;
+use super::group_audit::{audit_function_path, phantom_state, PathRefusal, PciConfigRead};
+use super::pcie_acs::{AcsRefusal, PhantomFunctions};
 use crate::acpi_tables::McfgSummary;
 use crate::ecam_window::{self, EcamError, MappedFunction};
 use crate::pci::{self, PciAddress};
@@ -79,19 +80,29 @@ impl PciConfigRead for KernelPciConfig<'_> {
     }
 }
 
-fn print_result(bus: u8, device: u8, function: u8, result: Result<(), PathRefusal>) {
+fn phantom_label(state: Result<PhantomFunctions, AcsRefusal>) -> &'static str {
+    match state {
+        Ok(PhantomFunctions::Conventional) => "conventional",
+        Ok(PhantomFunctions::Disabled) => "disabled",
+        Ok(PhantomFunctions::Enabled) => "enabled",
+        Err(AcsRefusal::Absent) => "absent",
+        Err(_) => "malformed",
+    }
+}
+
+fn print_result(bus: u8, device: u8, function: u8, phantom: &str, result: Result<(), PathRefusal>) {
     match result {
         Ok(()) => serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=isolating dma=0\n"
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} phantom={phantom} result=isolating dma=0\n"
         )),
         Err(PathRefusal::Port(AcsRefusal::AcsControlsMissing { missing })) => serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason=AcsControlsMissing missing={missing:#06x} dma=0\n"
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} phantom={phantom} result=refused reason=AcsControlsMissing missing={missing:#06x} dma=0\n"
         )),
         Err(PathRefusal::Port(refusal)) => serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason={refusal:?} dma=0\n"
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} phantom={phantom} result=refused reason={refusal:?} dma=0\n"
         )),
         Err(refusal) => serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason={refusal:?} dma=0\n"
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} phantom={phantom} result=refused reason={refusal:?} dma=0\n"
         )),
     }
 }
@@ -145,7 +156,8 @@ pub(crate) fn report_endpoint_paths(hhdm: u64, entries: &[&Entry], mcfg: &McfgSu
                     return false;
                 }
                 isolating += usize::from(result.is_ok());
-                print_result(bus, device, function, result);
+                let phantom = phantom_label(phantom_state(&config, 0, bus, device, function));
+                print_result(bus, device, function, phantom, result);
             }
         }
     }
