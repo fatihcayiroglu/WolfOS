@@ -15,6 +15,10 @@ IOTLB_EVIDENCE_LINE = (
     "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain revoke=domain "
     "sealed=1 caller_asserted=0"
 )
+ENDPOINT_LINE = (
+    "WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED device=0000:00:02.0 unit=0xfed90000 claim=endpoint "
+    "source=dmar"
+)
 RETIRED_LINE = (
     "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain=1 unit=0xfed90000 outstanding=0 released=1 "
     "released_only_after_revoke=1"
@@ -45,6 +49,7 @@ WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=4 iommu_units=1 hpet_blocks=1
 WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=0x29c08086 legacy_class_rev=0x06000000 match=1 ext_header=0x00000000 readonly=1 unmapped=1
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
+{ENDPOINT_LINE}
 WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
 WOLFOS_BOOT_OK
 WOLFOS_QEMU_IOMMU_CAPS_OK version=16 cap=... ecap=...
@@ -379,6 +384,29 @@ class TestIommuSmoke(unittest.TestCase):
         # Retired before the stale-translation proof: out of order.
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
             FAULT + "\n" + RETIRED_LINE, RETIRED_LINE + "\n" + FAULT)), 1)
+
+    def test_dma_domain_endpoint_must_come_from_the_dmar_resolution(self):
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(ENDPOINT_LINE + "\n", "")), 1)
+        for bad in (
+            ENDPOINT_LINE.replace("claim=endpoint", "claim=include_all"),
+            ENDPOINT_LINE.replace("source=dmar", "source=caller"),
+            ENDPOINT_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
+            ENDPOINT_LINE.replace("device=0000:00:02.0", "device=0000:00:03.0"),
+            ENDPOINT_LINE + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with_serial(
+                    COMPLETE_SERIAL.replace(ENDPOINT_LINE, bad)), 1)
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            ENDPOINT_LINE, ENDPOINT_LINE + "\n" + ENDPOINT_LINE)), 1)
+        # Resolved only after DMA or hardware programming was reported.
+        for later in (IOTLB_EVIDENCE_LINE, FAULT, PROGRAM):
+            with self.subTest(after=later):
+                moved = COMPLETE_SERIAL.replace(ENDPOINT_LINE + "\n", "").replace(
+                    later, later + "\n" + ENDPOINT_LINE)
+                self.assertEqual(self.run_with_serial(moved), 1)
 
     def test_global_escalation_is_accepted_as_flush_evidence(self):
         line = IOTLB_EVIDENCE_LINE.replace("publish=domain revoke=domain",

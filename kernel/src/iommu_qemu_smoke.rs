@@ -36,6 +36,7 @@ use crate::iommu_backend::{
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
 use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH, vtd_remapped_msi};
+use crate::acpi_tables::TranslatedEndpoint;
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
@@ -275,6 +276,7 @@ fn transfer_test_payload(
 
 fn verify_mapping_revocation(
     hhdm: u64,
+    endpoint: TranslatedEndpoint,
     device: PciFunction,
     address: pci::PciAddress,
     config: pci::QemuEduConfig,
@@ -309,10 +311,13 @@ fn verify_mapping_revocation(
         device_read: true,
         device_write: true,
     };
-    // ADR-0141: bind the domain to the unit the boot path resolved from
-    // the DMAR scope for this endpoint (the unit this smoke owns).
+    // ADR-0141/0143: the domain is bound to the unit the DMAR resolution
+    // assigned to this endpoint, which must be the unit this smoke owns.
     let mut domain_ids = DomainIdAllocator::<1>::new(unit.register_base, TEST_DOMAIN)?;
-    let mut domain = DmaDomain::<1>::new(policy_device, domain_ids.allocate()?, 48)?;
+    if unit.register_base != endpoint.unit_base() {
+        return Err(SetupError::Device);
+    }
+    let mut domain = DmaDomain::<1>::new(&endpoint, domain_ids.allocate()?, 48)?;
     let mut bus_master_may_be_enabled = false;
     let result = (|| -> Result<RevokedDmaRange, SetupError> {
         let (lease, publish) = domain.map(
@@ -521,6 +526,7 @@ fn program_root_and_invalidate(
     hhdm: u64,
     entries: &[&Entry],
     width: u8,
+    endpoint: TranslatedEndpoint,
     device: PciFunction,
     edu_address: pci::PciAddress,
     edu_config: pci::QemuEduConfig,
@@ -831,7 +837,7 @@ fn program_root_and_invalidate(
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
         verify_mapping_revocation(
-            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
+            hhdm, endpoint, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
             &mut owner, root_token,
         )?;
         Ok((root.physical, context.physical, status, root_token))
@@ -1152,12 +1158,19 @@ fn pat_uc_mapping_supported() -> bool {
 pub fn verify(
     hhdm: u64,
     entries: &[&Entry],
-    register_base: u64,
     physical_address_width: u8,
-    segment: u16,
-    device: PciFunction,
+    endpoint: TranslatedEndpoint,
 ) -> bool {
-    if segment != 0 || !aperture_is_not_ram(register_base, entries) {
+    // ADR-0143: the register window and the device both come from the
+    // firmware resolution, not from separate caller-supplied values.
+    let register_base = endpoint.unit_base();
+    let device = PciFunction {
+        segment: endpoint.segment(),
+        bus: endpoint.bus(),
+        device: endpoint.device(),
+        function: endpoint.function(),
+    };
+    if device.segment != 0 || !aperture_is_not_ram(register_base, entries) {
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unsupported_segment_or_aperture");
         return false;
     }
@@ -1297,6 +1310,7 @@ pub fn verify(
                     hhdm,
                     entries,
                     physical_address_width,
+                    endpoint,
                     device,
                     pci_address,
                     edu,

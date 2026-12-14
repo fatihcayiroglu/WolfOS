@@ -14,7 +14,7 @@ use crate::acpi_tables::{
     ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
-use crate::iommu_backend::PciFunction;
+use crate::acpi_tables::{dmar_translated_endpoint, TableError, TranslationClaim};
 use crate::iommu_backend::FirmwareIommuBackend;
 use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
 use crate::iommu_detect;
@@ -244,41 +244,6 @@ fn discover_inner(
                             ));
                         }
                     }
-                    #[cfg(feature = "qemu-iommu-smoke")]
-                    if unit_index == 0 {
-                        let address = qemu_test_device;
-                        let mut device_in_scope = false;
-                        for scope in unit.scopes() {
-                            let Ok(scope) = scope else {
-                                serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_scope");
-                                return false;
-                            };
-                            if scope.scope_type == 1
-                                && scope.start_bus == address.bus
-                                && scope.path_length == 1
-                                && scope.path[0].device == address.device
-                                && scope.path[0].function == address.function
-                            {
-                                device_in_scope = true;
-                                break;
-                            }
-                        }
-                        if !device_in_scope {
-                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL test_device_not_in_unit_scope");
-                            return false;
-                        }
-                        let device = PciFunction {
-                            segment: unit.segment,
-                            bus: address.bus,
-                            device: address.device,
-                            function: address.function,
-                        };
-                        qemu_vtd_unit = Some((
-                            unit.register_base,
-                            summary.host_address_width.saturating_add(1),
-                            device,
-                        ));
-                    }
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_DMAR_UNIT index={} segment={} base={:#x} include_all={} scopes={} iommu_enabled=0 dma=0\n",
@@ -289,6 +254,47 @@ fn discover_inner(
                             scopes
                         ));
                     }
+                }
+                // ADR-0143: the smoke binds its DMA domain only to the
+                // unit the DMAR resolution assigns to the test endpoint
+                // (fail-closed on ambiguity), and only to an explicit
+                // single-hop endpoint claim, never an include-all one.
+                #[cfg(feature = "qemu-iommu-smoke")]
+                {
+                    let address = qemu_test_device;
+                    let resolved = dmar_units(&table).and_then(|units| {
+                        dmar_translated_endpoint(
+                            units,
+                            0,
+                            address.bus,
+                            address.device,
+                            address.function,
+                        )
+                    });
+                    let endpoint = match resolved {
+                        Ok(endpoint) if endpoint.claim() == TranslationClaim::DmarEndpoint => {
+                            endpoint
+                        }
+                        Ok(_) | Err(TableError::UnclaimedDevice) => {
+                            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL test_device_not_in_unit_scope");
+                            return false;
+                        }
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_QEMU_IOMMU_FAIL endpoint_resolution={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    };
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED device={:04x}:{:02x}:{:02x}.{} unit={:#x} claim=endpoint source=dmar\n",
+                        endpoint.segment(),
+                        endpoint.bus(),
+                        endpoint.device(),
+                        endpoint.function(),
+                        endpoint.unit_base(),
+                    ));
+                    qemu_vtd_unit = Some((summary.host_address_width.saturating_add(1), endpoint));
                 }
             }
             b"IVRS" => {
@@ -465,13 +471,13 @@ fn discover_inner(
     // Conflicting tables must not cause whichever entry came first to run.
     #[cfg(feature = "qemu-iommu-smoke")]
     {
-        let (FirmwareIommuBackend::IntelVtd, Some((base, width, device))) =
+        let (FirmwareIommuBackend::IntelVtd, Some((width, endpoint))) =
             (backend, qemu_vtd_unit)
         else {
             serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_unambiguous_scoped_dmar_unit");
             return false;
         };
-        if !crate::iommu_qemu_smoke::verify(hhdm, memmap, base, width, device.segment, device) {
+        if !crate::iommu_qemu_smoke::verify(hhdm, memmap, width, endpoint) {
             return false;
         }
     }

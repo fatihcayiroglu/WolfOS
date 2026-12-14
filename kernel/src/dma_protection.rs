@@ -7,6 +7,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::acpi_tables::TranslatedEndpoint;
 use crate::iommu_backend::VtdDomainIotlbFlushed;
 
 const PAGE_SIZE: u64 = 4096;
@@ -333,8 +334,25 @@ impl<const N: usize> DmaDomain<N> {
     /// scope covers `device` (ADR-0141, ADR-0142): completions are
     /// accepted only with flush evidence minted on that unit, and the id
     /// returns to its allocator only through [`Self::retire`].
-    pub fn new(device: PciDevice, lease: DomainIdLease, address_width: u8) -> Result<Self, DmaError> {
+    /// Build a domain for one firmware-resolved endpoint (ADR-0143).
+    /// The lease must come from the unit the DMAR resolution says
+    /// translates the endpoint; a domain is never bound to a unit or a
+    /// device the caller merely names.
+    pub fn new(
+        endpoint: &TranslatedEndpoint,
+        lease: DomainIdLease,
+        address_width: u8,
+    ) -> Result<Self, DmaError> {
         let DomainIdLease { allocator, unit_base, domain_id } = lease;
+        if unit_base != endpoint.unit_base() {
+            return Err(DmaError::InvalidUnit);
+        }
+        let device = PciDevice {
+            segment: endpoint.segment(),
+            bus: endpoint.bus(),
+            device: endpoint.device(),
+            function: endpoint.function(),
+        };
         if !device.is_valid() {
             return Err(DmaError::InvalidDevice);
         }
@@ -645,9 +663,9 @@ mod tests {
 
     #[test]
     fn completion_evidence_for_another_domain_is_refused_and_changes_nothing() {
-        let mut ours = DmaDomain::<2>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap();
-        let mut other_id = DmaDomain::<2>::new(DEVICE_B, DomainIdLease::host_test_fixture(UNIT, 8), 48).unwrap();
-        let mut same_id = DmaDomain::<2>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap();
+        let mut ours = DmaDomain::<2>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap();
+        let mut other_id = DmaDomain::<2>::new(&at(DEVICE_B, UNIT), DomainIdLease::host_test_fixture(UNIT, 8), 48).unwrap();
+        let mut same_id = DmaDomain::<2>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap();
         let (_lease, publish) = ours.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         let (_, foreign) = other_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         let (_, twin) = same_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
@@ -682,13 +700,23 @@ mod tests {
         device: 3,
         function: 0,
     };
+
+    fn at(device: PciDevice, unit: u64) -> TranslatedEndpoint {
+        TranslatedEndpoint::host_test_fixture(
+            device.segment,
+            device.bus,
+            device.device,
+            device.function,
+            unit,
+        )
+    }
     const READ_WRITE: DmaPermissions = DmaPermissions {
         device_read: true,
         device_write: true,
     };
 
     fn domain<const N: usize>() -> DmaDomain<N> {
-        DmaDomain::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap()
+        DmaDomain::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 7), 48).unwrap()
     }
 
     #[test]
@@ -887,7 +915,7 @@ mod tests {
         let (lease, _) = original
             .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
             .unwrap();
-        let mut independent = DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 8), 48).unwrap();
+        let mut independent = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 8), 48).unwrap();
         let (own_lease, _) = independent
             .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
             .unwrap();
@@ -990,24 +1018,33 @@ mod tests {
         domain.record_invalidation_complete(flushed(publish)).unwrap();
         assert!(!domain.permits_access(DEVICE_B, 0x8000, PAGE_SIZE, DmaAccess::DeviceRead));
         assert_eq!(
-            DmaDomain::<1>::new(PciDevice {
+            DmaDomain::<1>::new(&at(PciDevice {
                     device: 32,
                     ..DEVICE_A
-                }, DomainIdLease::host_test_fixture(UNIT, 7), 48)
+                }, UNIT), DomainIdLease::host_test_fixture(UNIT, 7), 48)
             .err(),
             Some(DmaError::InvalidDevice),
         );
         assert_eq!(
-            DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 0), 48).err(),
+            DmaDomain::<1>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 0), 48).err(),
             Some(DmaError::InvalidDomain),
         );
         assert_eq!(
-            DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 7), 65).err(),
+            DmaDomain::<1>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 7), 65).err(),
             Some(DmaError::UnsupportedAddressWidth),
         );
         for unit in [0, UNIT + 0x800] {
             assert_eq!(
-                DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(unit, 7), 48).err(),
+                DmaDomain::<1>::new(&at(DEVICE_A, unit), DomainIdLease::host_test_fixture(unit, 7), 48).err(),
+                Some(DmaError::InvalidUnit),
+            );
+        }
+        // A lease from a unit other than the one the firmware resolved
+        // for this endpoint is refused, in either direction.
+        for (resolved, leased) in [(UNIT, UNIT + 0x1000), (UNIT + 0x1000, UNIT)] {
+            assert_eq!(
+                DmaDomain::<1>::new(&at(DEVICE_A, resolved), DomainIdLease::host_test_fixture(leased, 7), 48)
+                    .err(),
                 Some(DmaError::InvalidUnit),
             );
         }
@@ -1021,7 +1058,7 @@ mod tests {
         assert_eq!((first.domain_id(), second.domain_id(), first.unit_base()), (5, 6, UNIT));
         assert_eq!(ids.allocate().err(), Some(DmaError::DomainIdsExhausted));
 
-        let mut domain = DmaDomain::<2>::new(DEVICE_A, first, 48).unwrap();
+        let mut domain = DmaDomain::<2>::new(&at(DEVICE_A, UNIT), first, 48).unwrap();
         let (lease, publish) = domain.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         // Pending publication is outstanding.
         let (mut domain, refusal) = domain.retire().unwrap_err();
@@ -1046,7 +1083,7 @@ mod tests {
     #[test]
     fn a_failed_revocation_keeps_the_domain_id_out_of_reuse() {
         let mut ids = DomainIdAllocator::<1>::new(UNIT, 9).unwrap();
-        let mut domain = DmaDomain::<1>::new(DEVICE_A, ids.allocate().unwrap(), 48).unwrap();
+        let mut domain = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48).unwrap();
         let (lease, publish) = domain.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         domain.record_invalidation_complete(flushed(publish)).unwrap();
         let revoke = domain.unmap(lease).unwrap();
@@ -1063,16 +1100,16 @@ mod tests {
         let mut ids = DomainIdAllocator::<1>::new(UNIT, 3).unwrap();
         let mut twin = DomainIdAllocator::<1>::new(UNIT, 3).unwrap();
         let mut other_unit = DomainIdAllocator::<1>::new(UNIT + 0x1000, 3).unwrap();
-        let domain = DmaDomain::<1>::new(DEVICE_A, ids.allocate().unwrap(), 48).unwrap();
+        let domain = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48).unwrap();
         let _ = twin.allocate().unwrap();
         let retired = domain.retire().unwrap();
         // Same id and unit, but another allocator instance; then the
         // same id from an allocator on another unit.
         assert_eq!(twin.release(retired), Err(DmaError::ForeignDomainId));
-        let elsewhere = DmaDomain::<1>::new(DEVICE_A, other_unit.allocate().unwrap(), 48).unwrap();
+        let elsewhere = DmaDomain::<1>::new(&at(DEVICE_A, UNIT + 0x1000), other_unit.allocate().unwrap(), 48).unwrap();
         assert_eq!(ids.release(elsewhere.retire().unwrap()), Err(DmaError::ForeignDomainId));
         // An id this allocator never leased is refused too.
-        let unleased = DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT, 3), 48)
+        let unleased = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 3), 48)
             .unwrap();
         assert_eq!(ids.release(unleased.retire().unwrap()), Err(DmaError::ForeignDomainId));
         assert_eq!((ids.leased(), twin.leased(), other_unit.leased()), (1, 1, 1));
@@ -1104,7 +1141,7 @@ mod tests {
             Ok(InvalidationCompletion::Published),
         );
         // A domain bound to another unit issues requests naming that unit.
-        let mut elsewhere = DmaDomain::<1>::new(DEVICE_A, DomainIdLease::host_test_fixture(UNIT + 0x1000, 7), 48).unwrap();
+        let mut elsewhere = DmaDomain::<1>::new(&at(DEVICE_A, UNIT + 0x1000), DomainIdLease::host_test_fixture(UNIT + 0x1000, 7), 48).unwrap();
         let (_, other) = elsewhere.map(0x8000, 0x80_000, PAGE_SIZE, READ_WRITE).unwrap();
         assert_eq!(other.unit_base(), UNIT + 0x1000);
     }

@@ -46,6 +46,12 @@ STALE_REJECT = "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK"
 STALE_SUMMARY = f"{STALE_REJECT} stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0"
 PROGRAM = "WOLFOS_QEMU_IOMMU_PROGRAM_OK"
 IOTLB_EVIDENCE = "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE"
+ENDPOINT_RESOLVED = "WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED"
+ENDPOINT_RESOLVED_FIELDS = re.compile(
+    r"WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED device=([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) "
+    r"unit=(0x[0-9a-f]+) claim=endpoint source=dmar"
+)
+PROGRAM_DEVICE = re.compile(r"WOLFOS_QEMU_IOMMU_PROGRAM_OK .*\bdevice=(\S+) ")
 DOMAIN_RETIRED = "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED"
 DOMAIN_RETIRED_LINE = (f"{DOMAIN_RETIRED} domain=1 unit={{base}} outstanding=0 released=1 "
                        "released_only_after_revoke=1")
@@ -275,6 +281,24 @@ def validate_iotlb_evidence(output: str) -> bool:
     return fields.group(1) == DETECTED_VTD_BASE and evidence[0] < faults[0]
 
 
+def validate_endpoint_resolved(output: str) -> bool:
+    """ADR-0143: the test endpoint was resolved from a DMAR endpoint
+    claim exactly once, to the detected unit, before any line that
+    reports hardware programming or DMA, and it is the device the smoke
+    then programmed."""
+    lines = output.splitlines()
+    resolved = [i for i, line in enumerate(lines) if ENDPOINT_RESOLVED in line]
+    programs = [PROGRAM_DEVICE.match(line) for line in lines if PROGRAM in line]
+    hardware = [i for i, line in enumerate(lines)
+                if PROGRAM in line or IOTLB_EVIDENCE in line or STALE_FAULT in line]
+    if len(resolved) != 1 or len(programs) != 1 or programs[0] is None or not hardware:
+        return False
+    fields = ENDPOINT_RESOLVED_FIELDS.fullmatch(lines[resolved[0]])
+    return (fields is not None and resolved[0] < min(hardware)
+            and fields.group(2) == DETECTED_VTD_BASE
+            and fields.group(1) == programs[0].group(1))
+
+
 def validate_domain_retired(output: str) -> bool:
     """ADR-0142: the test domain's id went back to its allocator exactly
     once, after the revocation and its stale-fault proof, with nothing
@@ -328,6 +352,7 @@ def main(argv=None) -> int:
             or not validate_stale_fault(output)
             or not validate_iotlb_evidence(output)
             or not validate_domain_retired(output)
+            or not validate_endpoint_resolved(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_mcfg(output)

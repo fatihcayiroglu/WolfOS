@@ -20,6 +20,8 @@ pub enum TableError {
     InvalidMadtEntry,
     InvalidDmar,
     AmbiguousDmarClaim,
+    /// No remapping unit claims the queried device (ADR-0143).
+    UnclaimedDevice,
     InvalidIvrs,
     AmbiguousIvrsClaim,
     DuplicateProcessorId,
@@ -647,6 +649,105 @@ pub fn dmar_isolation_group<'a>(
         _ if saw_subhierarchy_same_bus => Err(TableError::AmbiguousDmarClaim),
         other => Ok(other),
     }
+}
+
+/// How the firmware tables tie an endpoint to its translating unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TranslationClaim {
+    /// A DMAR single-hop endpoint scope names the device.
+    DmarEndpoint,
+    /// No endpoint scope names it; the segment's include-all unit
+    /// translates it.
+    DmarIncludeAll,
+}
+
+/// One PCI function and the IOMMU unit that translates it, as resolved
+/// by [`dmar_translated_endpoint`] from the firmware tables (ADR-0143).
+/// Fields are private: a DMA domain is bound to a unit only through
+/// this resolution, never through a base address a caller names.
+/// Resolution is not isolation proof (see [`dmar_isolation_group`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TranslatedEndpoint {
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+    unit_base: u64,
+    claim: TranslationClaim,
+}
+
+impl TranslatedEndpoint {
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub const fn bus(&self) -> u8 {
+        self.bus
+    }
+
+    pub const fn device(&self) -> u8 {
+        self.device
+    }
+
+    pub const fn function(&self) -> u8 {
+        self.function
+    }
+
+    pub const fn unit_base(&self) -> u64 {
+        self.unit_base
+    }
+
+    /// Read by the QEMU VT-d smoke (endpoint claims only) and the host
+    /// tests; production has no DMA-domain caller yet.
+    #[allow(dead_code)]
+    pub const fn claim(&self) -> TranslationClaim {
+        self.claim
+    }
+
+    /// Host-test fixture for the DMA policy state machine.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        unit_base: u64,
+    ) -> Self {
+        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::DmarEndpoint }
+    }
+}
+
+/// Resolve the VT-d unit that translates one PCI function, with the
+/// same narrow, fail-closed rules as [`dmar_isolation_group`]: an
+/// ambiguous or malformed claim is an error, and an unclaimed device is
+/// [`TableError::UnclaimedDevice`].
+#[allow(dead_code)]
+pub fn dmar_translated_endpoint<'a>(
+    units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<TranslatedEndpoint, TableError> {
+    let group = dmar_isolation_group(units, segment, bus, device, function)?
+        .ok_or(TableError::UnclaimedDevice)?;
+    if group.claim.segment != segment
+        || group.claim.register_base == 0
+        || group.claim.register_base & 0xfff != 0
+    {
+        return Err(TableError::InvalidDmar);
+    }
+    Ok(TranslatedEndpoint {
+        segment,
+        bus,
+        device,
+        function,
+        unit_base: group.claim.register_base,
+        claim: match group.claim.kind {
+            DmarClaimKind::Endpoint => TranslationClaim::DmarEndpoint,
+            DmarClaimKind::IncludeAll => TranslationClaim::DmarIncludeAll,
+        },
+    })
 }
 
 pub struct DmarUnitIter<'a> {
@@ -2362,6 +2463,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(group.claim.register_base, 0x3000);
+    }
+
+    #[test]
+    fn translated_endpoint_carries_only_the_firmware_resolved_unit() {
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (1, 0x3000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let ep = dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap();
+        assert_eq!(
+            (ep.segment(), ep.bus(), ep.device(), ep.function(), ep.unit_base()),
+            (0, 0x40, 3, 1, 0x2000)
+        );
+        assert_eq!(ep.claim(), TranslationClaim::DmarEndpoint);
+        let ep = dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 7, 0).unwrap();
+        assert_eq!(ep.unit_base(), 0x1000);
+        assert_eq!(ep.claim(), TranslationClaim::DmarIncludeAll);
+        let ep = dmar_translated_endpoint(dmar_units(&table).unwrap(), 1, 0x40, 3, 1).unwrap();
+        assert_eq!((ep.segment(), ep.unit_base()), (1, 0x3000));
+
+        // No include-all unit in segment 1: an unscoped device there
+        // is unclaimed, not silently given some other unit.
+        assert_eq!(
+            dmar_translated_endpoint(dmar_units(&table).unwrap(), 1, 0x40, 7, 0),
+            Err(TableError::UnclaimedDevice)
+        );
+        // Ambiguous claims and bad BDFs stay errors.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        assert_eq!(
+            dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 32, 0),
+            Err(TableError::InvalidDmar)
+        );
+        // The parser already refuses an unusable register base; the
+        // resolver refuses one again for units that did not come from
+        // it, rather than binding a domain to it.
+        for base in [0u64, 0x2004] {
+            let bytes = dmar_bytes(&[(0, base, false, &[(1, 0x40, &[(3, 1)][..])])]);
+            assert_eq!(dmar_units(&parse_sdt(&bytes).unwrap()).err(), Some(TableError::InvalidDmar));
+            let unit = DmarUnit {
+                segment: 0,
+                register_base: base,
+                include_all_pci_devices: true,
+                scope_bytes: &[],
+            };
+            assert_eq!(
+                dmar_translated_endpoint([Ok(unit)].into_iter(), 0, 0x40, 3, 1),
+                Err(TableError::InvalidDmar)
+            );
+        }
     }
 
     #[test]

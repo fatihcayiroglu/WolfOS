@@ -5612,7 +5612,14 @@ mod tests {
         use crate::dma_protection::{DmaDomain, DmaPermissions, DomainIdLease, PciDevice};
         let device = PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
         let lease = DomainIdLease::host_test_fixture(unit_base, domain_id);
-        let mut domain = DmaDomain::<2>::new(device, lease, 48).unwrap();
+        let endpoint = crate::acpi_tables::TranslatedEndpoint::host_test_fixture(
+            device.segment,
+            device.bus,
+            device.device,
+            device.function,
+            unit_base,
+        );
+        let mut domain = DmaDomain::<2>::new(&endpoint, lease, 48).unwrap();
         let (_, request) = domain
             .map(0x1000, 0x40_000, 0x1000, DmaPermissions { device_read: true, device_write: false })
             .unwrap();

@@ -408,6 +408,14 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `DomainIdAllocator`: `DmaDomain::new` takes a `DomainIdLease`, and an id
   returns only via `DmaDomain::retire` with no mapping outstanding. Smoke
   line `WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED`.
+- feat/firmware-resolved-endpoint (ADR-0143, stacked on ADR-0142):
+  `DmaDomain::new` takes a `TranslatedEndpoint`, minted only by
+  `acpi_tables::dmar_translated_endpoint` (fail-closed on ambiguity,
+  `UnclaimedDevice` for no claim), and refuses a lease from another unit.
+  The VT-d smoke now resolves its EDU endpoint through that resolver
+  instead of a hand-rolled scope check. Smoke line
+  `WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED`. Open: `DmarUnit`/`Sdt` are still
+  constructible in-crate; no IVRS (AMD-Vi) resolver yet.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
