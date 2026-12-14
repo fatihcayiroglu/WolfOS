@@ -165,7 +165,7 @@ class WolfP0ContractTests(unittest.TestCase):
         smoke = (ROOT / "scripts/smoke.py").read_text()
         topo = (ROOT / "scripts/topology_smoke.py").read_text()
         self.assertIn("MpRequest::new(0)", main)
-        self.assertIn("smp::boot_aps(mp)", main)
+        self.assertIn("smp::boot_aps(mp, hhdm.offset)", main)
         self.assertIn("WOLFOS_SMP_APS_OK", smp)
         self.assertIn("cpu.bootstrap(secondary_entry", smp)
         self.assertIn("Ordering::Release", smp)
@@ -228,6 +228,13 @@ class WolfP0ContractTests(unittest.TestCase):
         self.assertIn("WOLFOS_SMP_WORK_OK total=1", smoke)
         self.assertIn(r"stack_kib=(\d+)", topo)
         self.assertIn(r"rounds=(\d+)", topo)
+        # ADR-0138: guard pages are removed before any AP is started.
+        self.assertIn("ap_stack::install_guards(", smp)
+        self.assertLess(smp.index("ap_stack::install_guards("), smp.index("cpu.bootstrap(secondary_entry"))
+        self.assertLess(smp.index("ap_stack::prepare(index)"), smp.index("ap_stack::install_guards("))
+        self.assertIn("ParentEntryHugePage => GuardRefusal::HugeLeaf", stacks)
+        self.assertIn("WOLFOS_AP_STACK_GUARD slots=0 guarded=0 refused=0", smoke)
+        self.assertIn("validate_guards(output)", topo)
 
     def test_cooperative_job_dispatcher_contract(self):
         main = (ROOT / "kernel/src/main.rs").read_text()
@@ -437,7 +444,7 @@ class WolfP0ContractTests(unittest.TestCase):
         make = (ROOT / "Makefile").read_text()
         self.assertIn("mod lapic_mmio;", main)
         self.assertIn("lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries)", main)
-        self.assertLess(main.index("lapic_mmio::verify_bsp"), main.index("smp::boot_aps(mp)"))
+        self.assertLess(main.index("lapic_mmio::verify_bsp"), main.index("smp::boot_aps(mp, hhdm.offset)"))
         self.assertIn("pub fn bsp_mmio_base(", probe)
         for symbol in ("Cr3::read()", "OffsetPageTable::new", "mapper.map_to",
                        "mapper.unmap", "flush.flush()", "PageTableFlags::NO_CACHE",

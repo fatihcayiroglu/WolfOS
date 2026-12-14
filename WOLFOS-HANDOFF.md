@@ -385,6 +385,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   each endpoint's Phantom Functions state on its `WOLFOS_PCIE_PATH`
   line and adds a virtio-rng-pci endpoint behind a third q35 root port,
   so QEMU shows a PCI Express Device Control read (`phantom=disabled`).
+- feat/ap-stack-guard-pages (ADR-0138, stacked on the phantom path
+  report) puts a 4 KiB guard page under every AP stack and unmaps it
+  from the live kernel mapping before any AP starts. Boot line
+  `WOLFOS_AP_STACK_GUARD`; topology smoke requires 3 of 3 guarded. The
+  HHDM alias stays unguarded; no deliberate-overflow smoke yet.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

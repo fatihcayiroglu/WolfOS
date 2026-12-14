@@ -36,6 +36,7 @@ MARKERS = (
     "WOLFOS_LAPIC_MMIO_OK",
     "WOLFOS_LAPIC_ID_OK cpus=1 verified=1",
     "WOLFOS_SMP_CTX_OK cpus=1 active=1 threads=2 switches=12 yields=3 blocked=1 woken=1 finished=2 stack_kib=8 bank_kib=4096",
+    "WOLFOS_AP_STACK_GUARD slots=0 guarded=0 refused=0 first_refusal=none guard_kib=4 hhdm_alias=unguarded",
     "WOLFOS_SMP_STACK_OK total=1 switched=0 stack_kib=32",
     "WOLFOS_SMP_WORK_OK total=1 workers=0 rounds=32768",
     "WOLFOS_SCHED_OK tasks=512 cpus=1 active=1 bsp_jobs=512 ap_jobs=0",

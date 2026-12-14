@@ -1175,7 +1175,7 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_SMP_RETIRE_ERROR prepare_failed");
         halt_forever();
     }
-    if !smp::boot_aps(mp) {
+    if !smp::boot_aps(mp, hhdm.offset) {
         serial::write_line("WOLFOS_SMP_TEST_FAILED");
         halt_forever();
     }

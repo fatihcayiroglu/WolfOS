@@ -140,7 +140,7 @@ extern "C" fn wolfos_ap_stack_rust(info_ptr: *const MpInfo, index: usize) -> ! {
 
 /// BSP starts APs and validates stack-switch, exception and work completion.
 /// APs remain parked; BSP remains sole serial-logger and hardware manager.
-pub fn boot_aps(mp: &MpRespData) -> bool {
+pub fn boot_aps(mp: &MpRespData, hhdm_offset: u64) -> bool {
     let cpus = mp.cpus();
     if cpus.is_empty() || cpus.len() > MAX_BOOT_CPUS {
         serial::write_fmt(format_args!(
@@ -191,6 +191,27 @@ pub fn boot_aps(mp: &MpRespData) -> bool {
             return false;
         }
     }
+    // Guard pages go in after every canary and before any AP runs, so no
+    // other CPU can hold a translation for a guard address (ADR-0138).
+    let bsp_lapic_id = mp.bsp_lapic_id;
+    let guards = ap_stack::install_guards(
+        hhdm_offset,
+        cpus.iter().enumerate().filter(|(_, cpu)| cpu.lapic_id != bsp_lapic_id).map(|(index, _)| index),
+    );
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_STACK_GUARD slots={} guarded={} refused={} first_refusal={} guard_kib={} hhdm_alias=unguarded\n",
+        guards.slots,
+        guards.guarded,
+        guards.slots - guards.guarded,
+        match guards.first_refusal {
+            None => "none",
+            Some(ap_stack::GuardRefusal::BadSlot) => "bad_slot",
+            Some(ap_stack::GuardRefusal::GuardNotMapped) => "guard_not_mapped",
+            Some(ap_stack::GuardRefusal::HugeLeaf) => "huge_leaf",
+            Some(ap_stack::GuardRefusal::Readback) => "readback",
+        },
+        ap_stack::GUARD_SIZE / 1024
+    ));
     for (index, cpu) in cpus.iter().enumerate() {
         if cpu.lapic_id == mp.bsp_lapic_id { continue; }
         cpu.bootstrap(secondary_entry, index as u64);

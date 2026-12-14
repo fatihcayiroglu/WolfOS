@@ -3,19 +3,40 @@
 //! Limine gives an AP an initial bootstrap stack. Switch to an independently
 //! allocated kernel stack through a tiny never-returning x86-64 trampoline.
 //! There is no Rust stack frame alive across the assembly stack switch.
-//! This is NOT a context switch or production scheduler: no stack guard pages,
-//! stack growth, user mode or APIC interrupt delivery yet.
+//! This is NOT a context switch or production scheduler: no stack growth,
+//! user mode or APIC interrupt delivery yet.
+//!
+//! Each stack sits directly above a page-aligned guard page in the same
+//! slot (ADR-0138). Before any AP is started, the BSP removes that guard
+//! page's 4 KiB leaf from the live kernel mapping, so a stack overflow
+//! faults instead of silently writing into the slot below. The bootloader's
+//! HHDM alias of the same physical frame stays mapped and is not guarded.
 
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use limine::mp::MpInfo;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{Mapper, OffsetPageTable, Page, PageTable, Size4KiB, Translate};
+use x86_64::VirtAddr;
 use crate::smp::MAX_BOOT_CPUS;
 
 pub const KERNEL_STACK_SIZE: usize = 32 * 1024;
+pub const GUARD_SIZE: usize = 4096;
 const STACK_CANARY: u64 = 0x574F_4C46_5354_414B;
 
-#[repr(align(16))]
-struct Stack([u8; KERNEL_STACK_SIZE]);
+/// One slot: a guard page, then the stack. The page alignment puts the
+/// guard on its own 4 KiB page and the stack's lowest byte right above it.
+#[repr(C, align(4096))]
+struct Stack {
+    guard: [u8; GUARD_SIZE],
+    stack: [u8; KERNEL_STACK_SIZE],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Stack>() == GUARD_SIZE + KERNEL_STACK_SIZE);
+    assert!(core::mem::offset_of!(Stack, stack) == GUARD_SIZE);
+    assert!(KERNEL_STACK_SIZE % GUARD_SIZE == 0);
+};
 
 struct StackBank(UnsafeCell<[Stack; MAX_BOOT_CPUS]>);
 
@@ -25,15 +46,105 @@ struct StackBank(UnsafeCell<[Stack; MAX_BOOT_CPUS]>);
 unsafe impl Sync for StackBank {}
 
 static STACKS: StackBank = StackBank(UnsafeCell::new(
-    [const { Stack([0; KERNEL_STACK_SIZE]) }; MAX_BOOT_CPUS]
+    [const { Stack { guard: [0; GUARD_SIZE], stack: [0; KERNEL_STACK_SIZE] } }; MAX_BOOT_CPUS]
 ));
 
-fn stack_bottom(index: usize) -> Option<usize> {
+fn guard_page(index: usize) -> Option<usize> {
     if index >= MAX_BOOT_CPUS { return None; }
     // SAFETY: the pointer is used for address calculation only; it does not
     // create a shared or mutable Rust reference to an actively used stack.
-    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[index]) };
+    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[index].guard) };
     Some(ptr.cast::<u8>() as usize)
+}
+
+fn stack_bottom(index: usize) -> Option<usize> {
+    guard_page(index)?.checked_add(GUARD_SIZE)
+}
+
+/// Why one slot's guard page was not installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardRefusal {
+    /// The slot index or its addresses are out of range.
+    BadSlot,
+    /// The page is not mapped at all, so the layout is not the one this
+    /// code expects; nothing is changed.
+    GuardNotMapped,
+    /// The page lies inside a 2 MiB or 1 GiB leaf. Splitting it would mean
+    /// rebuilding a bootloader table, which this code does not do.
+    HugeLeaf,
+    /// The page tables changed in a way the readback did not expect.
+    Readback,
+}
+
+/// Outcome of `install_guards`, printed by the BSP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardReport {
+    pub slots: usize,
+    pub guarded: usize,
+    pub first_refusal: Option<GuardRefusal>,
+}
+
+/// BSP only, IF=0, before any AP is started and after every slot it will
+/// use has been prepared. Removes each listed slot's guard page from the
+/// active page tables and reads back that the guard is gone and the stack's
+/// first and last pages are still mapped. A slot that cannot be guarded keeps
+/// only its canary; the report says so.
+pub fn install_guards(hhdm_offset: u64, slots: impl Iterator<Item = usize>) -> GuardReport {
+    let mut report = GuardReport { slots: 0, guarded: 0, first_refusal: None };
+    let (root, _) = Cr3::read();
+    let Some(root_virtual) = hhdm_offset
+        .checked_add(root.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())
+    else {
+        report.first_refusal = Some(GuardRefusal::BadSlot);
+        return report;
+    };
+    // SAFETY: Limine's HHDM maps the active PML4 and every page-table page
+    // below it. Only the BSP runs; no AP has been started, so no other CPU
+    // walks or caches these entries for the guard addresses.
+    let mut mapper = unsafe {
+        OffsetPageTable::new(&mut *root_virtual.as_mut_ptr::<PageTable>(), VirtAddr::new(hhdm_offset))
+    };
+    for index in slots {
+        report.slots += 1;
+        match guard_one(&mut mapper, index) {
+            Ok(()) => report.guarded += 1,
+            Err(refusal) => {
+                report.first_refusal.get_or_insert(refusal);
+            }
+        }
+    }
+    report
+}
+
+fn guard_one(mapper: &mut OffsetPageTable<'_>, index: usize) -> Result<(), GuardRefusal> {
+    let guard = guard_page(index).ok_or(GuardRefusal::BadSlot)?;
+    let bottom = stack_bottom(index).ok_or(GuardRefusal::BadSlot)?;
+    let last = bottom.checked_add(KERNEL_STACK_SIZE - 1).ok_or(GuardRefusal::BadSlot)?;
+    let guard = VirtAddr::try_new(guard as u64).map_err(|_| GuardRefusal::BadSlot)?;
+    let bottom = VirtAddr::try_new(bottom as u64).map_err(|_| GuardRefusal::BadSlot)?;
+    let last = VirtAddr::try_new(last as u64).map_err(|_| GuardRefusal::BadSlot)?;
+    if !guard.is_aligned(GUARD_SIZE as u64) {
+        return Err(GuardRefusal::BadSlot);
+    }
+    if mapper.translate_addr(guard).is_none() {
+        return Err(GuardRefusal::GuardNotMapped);
+    }
+    let page = Page::<Size4KiB>::containing_address(guard);
+    // `unmap` refuses (and changes nothing) when a parent entry is a huge
+    // leaf, so a 2 MiB or 1 GiB kernel mapping is never split here.
+    let (_, flush) = mapper.unmap(page).map_err(|error| match error {
+        x86_64::structures::paging::mapper::UnmapError::ParentEntryHugePage => GuardRefusal::HugeLeaf,
+        _ => GuardRefusal::Readback,
+    })?;
+    flush.flush();
+    if mapper.translate_addr(guard).is_some()
+        || mapper.translate_addr(bottom).is_none()
+        || mapper.translate_addr(last).is_none()
+    {
+        return Err(GuardRefusal::Readback);
+    }
+    Ok(())
 }
 
 /// BSP only, before starting the corresponding secondary processor.

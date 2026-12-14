@@ -955,6 +955,7 @@ test:
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
