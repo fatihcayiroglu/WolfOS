@@ -69,6 +69,50 @@ def validate_shutdown(output: str) -> bool:
             and lines[shutdown[0]] == SHUTDOWN and isolation[0] < shutdown[0])
 
 
+IR_ENABLE = "WOLFOS_QEMU_IOMMU_IR_ENABLE_OK "
+IR_ENABLE_FIELDS = re.compile(
+    rf"{IR_ENABLE}base=0xfed90000 irta=0x([0-9a-f]{{1,16}}) iqa=0x([0-9a-f]{{1,16}}) entries=256 "
+    r"gsts=0x47000000 ecap_qi=1 ecap_ir=1 qies=1 irtps=1 ires=1 iec_global_queued=1 "
+    r"wait_status=1 iqh=0x20"
+)
+IR_REFUSED = "WOLFOS_QEMU_IOMMU_IR_REENABLE_REFUSED reason=UnitAlreadyEnabled ires=1"
+IR_DISABLED = ("WOLFOS_QEMU_IOMMU_IR_DISABLE_VERIFIED base=0xfed90000 gsts=0x41000000 "
+               "ires=0 qies=0 irtps_latched=1 ir_tokens_revoked=1 ir_live=0")
+IR_NEGATIVES = ("WOLFOS_QEMU_IOMMU_IR_NEGATIVES_OK stale_token=BasesVerificationFailed "
+                "latched_reenable=DeviceMismatch ir_live=0")
+
+
+def validate_interrupt_remapping(output: str) -> bool:
+    """IR enable, refusal, disable and negatives come once each, in order, after the root shutdown."""
+    lines = output.splitlines()
+
+    def only(predicate):
+        found = [i for i, line in enumerate(lines) if predicate(line)]
+        return found[0] if len(found) == 1 else None
+
+    root = only(lambda line: line == SHUTDOWN)
+    enable = only(lambda line: "IR_ENABLE_OK" in line)
+    refused = only(lambda line: "IR_REENABLE_REFUSED" in line)
+    disabled = only(lambda line: "IR_DISABLE_VERIFIED" in line)
+    negatives = only(lambda line: "IR_NEGATIVES_OK" in line)
+    if None in (root, enable, refused, disabled, negatives):
+        return False
+    if not root < enable < refused < disabled < negatives:
+        return False
+    fields = IR_ENABLE_FIELDS.fullmatch(lines[enable])
+    if fields is None:
+        return False
+    irta, iqa = (int(value, 16) for value in fields.groups())
+    # 256 entries (size field 7) in a 4 KiB frame; a 256-slot queue
+    # (QS 0, 128-bit descriptors) in another frame.
+    return (
+        irta & 0xfff == 7 and iqa & 0xfff == 0 and irta >> 12 != iqa >> 12
+        and lines[refused] == IR_REFUSED
+        and lines[disabled] == IR_DISABLED
+        and lines[negatives] == IR_NEGATIVES
+    )
+
+
 def validate_stale_fault(output: str) -> bool:
     lines = output.splitlines()
     fault_indices = [i for i, line in enumerate(lines) if STALE_FAULT in line]
@@ -137,6 +181,7 @@ def main(argv=None) -> int:
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
             or not validate_stale_fault(output)
             or not validate_shutdown(output)
+            or not validate_interrupt_remapping(output)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
@@ -149,7 +194,8 @@ def main(argv=None) -> int:
 
     print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, "
           "hardware stale-translation rejection, plus an EDU DMA fault record; EDU bus mastering "
-          "and translation restored off; the unit owner's shutdown proof revoked its root token.")
+          "and translation restored off; the unit owner's shutdown proof revoked its root token; "
+          "interrupt remapping enabled through queued invalidation and verified disabled.")
     return 0
 
 

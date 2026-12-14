@@ -21,6 +21,11 @@ DETECT_UNIT_LINE = (
     "interrupt_remapping=1 firmware_enabled=0 readonly=1 uc=1 unmapped=1"
 )
 
+IR_ENABLE_LINE = (
+    f"{smoke.IR_ENABLE}base=0xfed90000 irta=0x6c007 iqa=0x6d000 entries=256 gsts=0x47000000 "
+    "ecap_qi=1 ecap_ir=1 qies=1 irtps=1 ires=1 iec_global_queued=1 wait_status=1 iqh=0x20"
+)
+
 COMPLETE_SERIAL = f"""\
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
@@ -41,6 +46,10 @@ WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed=1 polls=1 command=0x0
 WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu=00:02.0 iova=0x1000 fsts=0x2 fault_addr=0x1000 frcd=0x... reason=0x6 bme_disabled=1 te_disabled=1
 WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
 {smoke.SHUTDOWN}
+{IR_ENABLE_LINE}
+{smoke.IR_REFUSED}
+{smoke.IR_DISABLED}
+{smoke.IR_NEGATIVES}
 """
 
 # The exact output a pre-stale-rejection build (PR #372 era) produced:
@@ -177,6 +186,33 @@ class TestIommuSmoke(unittest.TestCase):
         ):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_shutdown(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_interrupt_remapping_proof_is_required_in_order(self):
+        self.assertTrue(smoke.validate_interrupt_remapping(COMPLETE_SERIAL))
+        lines = (IR_ENABLE_LINE, smoke.IR_REFUSED, smoke.IR_DISABLED, smoke.IR_NEGATIVES)
+        outputs = [COMPLETE_SERIAL.replace(line + "\n", "") for line in lines]
+        outputs += [COMPLETE_SERIAL + line + "\n" for line in lines]
+        outputs += [
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("ires=1", "ires=0")),
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("gsts=0x47000000", "gsts=0x43000000")),
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("irta=0x6c007", "irta=0x6c00f")),
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("iqa=0x6d000", "iqa=0x6c000")),
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("iqh=0x20", "iqh=0x0")),
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE, IR_ENABLE_LINE.replace("wait_status=1", "wait_status=0")),
+            COMPLETE_SERIAL.replace(smoke.IR_DISABLED, smoke.IR_DISABLED.replace("ir_live=0", "ir_live=1")),
+            COMPLETE_SERIAL.replace(smoke.IR_DISABLED, smoke.IR_DISABLED.replace("qies=0", "qies=1")),
+            COMPLETE_SERIAL.replace(smoke.IR_NEGATIVES, smoke.IR_NEGATIVES.replace("DeviceMismatch", "Ok")),
+            # Enable before the root shutdown proof.
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE + "\n", "").replace(
+                smoke.SHUTDOWN, IR_ENABLE_LINE + "\n" + smoke.SHUTDOWN),
+            # Disable reported before the refusal.
+            COMPLETE_SERIAL.replace(smoke.IR_REFUSED + "\n" + smoke.IR_DISABLED,
+                                    smoke.IR_DISABLED + "\n" + smoke.IR_REFUSED),
+        ]
+        for output in outputs:
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_interrupt_remapping(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):

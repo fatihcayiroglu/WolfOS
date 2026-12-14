@@ -1,0 +1,462 @@
+//! VT-d interrupt-remapping runtime producer (ADR-0123).
+//!
+//! Publishes one interrupt-remapping table through queued
+//! invalidation, proves every step by readback, and takes it down
+//! again. Encodings come from [`crate::vtd_ir`] (ADR-0122); the
+//! register semantics followed here are QEMU's (`vtd_handle_gcmd_*`,
+//! `vtd_handle_iqt_write`, `vtd_fetch_inv_desc`,
+//! `vtd_process_wait_desc`, `vtd_queued_inv_disable_check`).
+//!
+//! What this does not do yet: program an IRTE for a real source and
+//! prove a remapped interrupt arrives, convert I/O APIC or MSI
+//! sources to the remappable format, or feed sealed IR evidence to
+//! the DMA validators. Until those land there is no production
+//! caller: QEMU passes compatibility-format interrupts through while
+//! IR is on, but hardware with CFI clear blocks them.
+
+use super::{
+    DeclaredUnit, IommuError, IommuUnitRegisters, VTD_REG_ECAP, VTD_REG_FSTS,
+    VTD_REG_GCMD, VTD_REG_GSTS, VtdUnitOwner, check_unit_identity, vtd_owner_binds,
+    vtd_owner_is_live,
+};
+use crate::vtd_ir::{
+    VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
+    VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_GSTS_RTPS, VTD_GSTS_TES, VTD_IRTE_NOT_PRESENT,
+    VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, vtd_gcmd_level, vtd_gcmd_one_shot,
+    vtd_iec_global, vtd_iqa, vtd_iqa_entries, vtd_irta, vtd_irta_entries, vtd_queue_offset,
+    vtd_wait_status,
+};
+
+/// IRTA size field: 2^(7 + 1) = 256 entries, one 4 KiB frame.
+const IRTA_SIZE_FIELD: u8 = 7;
+/// IQA queue size: 2^(0 + 8) = 256 128-bit descriptors, one frame.
+const IQA_QUEUE_SIZE: u8 = 0;
+/// Entries in the table this producer publishes.
+pub const VTD_IR_TABLE_ENTRIES: usize = 256;
+const QUEUE_SLOTS: u16 = 256;
+/// FSTS Invalidation Queue Error (QEMU `VTD_FSTS_IQE`).
+const FSTS_IQE: u32 = 1 << 4;
+/// IQH queue-head field for 128-bit descriptors (`VTD_IQH_QH_MASK`).
+const IQH_MASK: u64 = 0x7fff0;
+const PAGE: u64 = 4096;
+
+const _: () = assert!(vtd_irta_entries(IRTA_SIZE_FIELD) == VTD_IR_TABLE_ENTRIES as u64);
+const _: () = assert!(vtd_iqa_entries(IQA_QUEUE_SIZE) == QUEUE_SLOTS as u64);
+
+/// Physical addresses of the three frames the producer publishes:
+/// the remapping table, the invalidation queue, and a word the
+/// unit writes to report a completed wait descriptor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdIrFrames {
+    pub table: u64,
+    pub queue: u64,
+    pub status: u64,
+}
+
+/// Register access plus the memory the producer owns for one unit.
+///
+/// Every write method must make the write visible to the unit
+/// before it returns (on x86: a volatile store, then CLFLUSH of the
+/// line and a fence). No coherency capability bit is relied on, so
+/// the flush is unconditional.
+pub trait VtdIrPlatform: IommuUnitRegisters {
+    fn ir_frames(&self) -> VtdIrFrames;
+    fn write_irte(&mut self, index: usize, entry: [u64; 2]);
+    fn read_irte(&mut self, index: usize) -> [u64; 2];
+    fn write_descriptor(&mut self, slot: u16, descriptor: [u64; 2]);
+    fn read_descriptor(&mut self, slot: u16) -> [u64; 2];
+    fn write_status(&mut self, value: u32);
+    fn read_status(&mut self) -> u32;
+}
+
+/// Sealed proof that this OS enabled interrupt remapping on one
+/// VT-d unit with one table, under one owner epoch and one IR
+/// generation: QIES, IRTPS and IRES each observed rising from clear
+/// and holding on two reads, IQA and IRTA read back equal to what
+/// was written, and a global interrupt-entry-cache invalidation
+/// completed through the queue (wait status observed, IQH caught
+/// up, no queue error). Fields are private; the only constructor is
+/// [`enable_vtd_interrupt_remapping`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdIrEnabled {
+    register_base: u64,
+    segment: u16,
+    owner_epoch: u64,
+    generation: u64,
+    irta: u64,
+    iqa: u64,
+}
+
+impl VtdIrEnabled {
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+    pub const fn irta(&self) -> u64 {
+        self.irta
+    }
+    pub const fn iqa(&self) -> u64 {
+        self.iqa
+    }
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+/// Proof that IRE and QIE were observed clear on two reads after
+/// this owner's interrupt remapping, and that every IR token of the
+/// owner was revoked. IRTPS stays set: QEMU never clears it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdIrShutdownVerified {
+    register_base: u64,
+    segment: u16,
+    owner_epoch: u64,
+    gsts: u32,
+}
+
+impl VtdIrShutdownVerified {
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+    pub const fn gsts(&self) -> u32 {
+        self.gsts
+    }
+}
+
+fn frames_valid(frames: VtdIrFrames, width: u8) -> Result<(u64, u64), IommuError> {
+    let irta = vtd_irta(frames.table, IRTA_SIZE_FIELD, width).map_err(|_| IommuError::InvalidPage)?;
+    let iqa = vtd_iqa(frames.queue, IQA_QUEUE_SIZE, width).map_err(|_| IommuError::InvalidPage)?;
+    vtd_wait_status(frames.status, 1, width).map_err(|_| IommuError::InvalidPage)?;
+    let table = frames.table / PAGE;
+    let queue = frames.queue / PAGE;
+    let status = frames.status / PAGE;
+    if table == queue || status == table || status == queue {
+        return Err(IommuError::InvalidPage);
+    }
+    Ok((irta, iqa))
+}
+
+fn read_gsts<P: IommuUnitRegisters>(regs: &mut P) -> Result<u32, IommuError> {
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    if gsts == u32::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    Ok(gsts)
+}
+
+/// Bounded poll until GSTS shows `want` set (or clear) on two
+/// consecutive reads. Any bit in `forbidden` refuses at once.
+fn poll_gsts<P: IommuUnitRegisters>(
+    regs: &mut P,
+    want: u32,
+    set: bool,
+    forbidden: u32,
+    max_polls: usize,
+) -> Result<u32, IommuError> {
+    let mut stable = 0usize;
+    for _ in 0..max_polls {
+        let gsts = read_gsts(regs)?;
+        if gsts & forbidden != 0 {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let reached = if set { gsts & want == want } else { gsts & want == 0 };
+        if reached {
+            stable += 1;
+            if stable >= 2 {
+                return Ok(gsts);
+            }
+        } else {
+            stable = 0;
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::EnableTimeout)
+}
+
+/// Queue `descriptors` followed by a status-write wait, advance IQT,
+/// and wait for the status word, the head and a clean FSTS.IQE.
+fn submit_and_wait<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    width: u8,
+    descriptors: &[[u64; 2]],
+    cookie: u32,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    if descriptors.len() + 1 >= usize::from(QUEUE_SLOTS) || cookie == 0 {
+        return Err(IommuError::InvalidationQueueError);
+    }
+    if platform.read32(VTD_REG_FSTS)? & FSTS_IQE != 0 {
+        return Err(IommuError::InvalidationQueueError);
+    }
+    let frames = platform.ir_frames();
+    let wait = vtd_wait_status(frames.status, cookie, width).map_err(|_| IommuError::InvalidPage)?;
+    platform.write_status(0);
+    if platform.read_status() != 0 {
+        return Err(IommuError::CorruptTable);
+    }
+    let mut slot = owner.queue_tail;
+    for descriptor in descriptors.iter().copied().chain(core::iter::once(wait)) {
+        platform.write_descriptor(slot, descriptor);
+        if platform.read_descriptor(slot) != descriptor {
+            return Err(IommuError::CorruptTable);
+        }
+        slot = (slot + 1) % QUEUE_SLOTS;
+    }
+    let tail = vtd_queue_offset(u64::from(slot), u64::from(QUEUE_SLOTS))
+        .map_err(|_| IommuError::InvalidationQueueError)?;
+    platform.write64(VTD_REG_IQT, tail)?;
+    owner.queue_tail = slot;
+    for _ in 0..max_polls {
+        if platform.read32(VTD_REG_FSTS)? & FSTS_IQE != 0 {
+            return Err(IommuError::InvalidationQueueError);
+        }
+        if platform.read_status() == cookie && platform.read64(VTD_REG_IQH)? & IQH_MASK == tail {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::EnableTimeout)
+}
+
+/// Enable interrupt remapping on `unit` with an empty table.
+///
+/// Refuses before any register access on: zero poll budget, frames
+/// that are unaligned, overlapping or outside the address width, an
+/// owner or accessor not bound to `unit`, or IR already started by
+/// this owner. Then requires ECAP QI and IR, and GSTS showing at
+/// most RTPS (so QIES, IRTPS and IRES transitions are observed, not
+/// stale; IRTPS latches in QEMU, so a second enable in one boot
+/// refuses). Every IRTE is written not-present and read back, the
+/// queue cleared, IQH confirmed at 0, and only then is the owner
+/// marked IR-live and a generation minted, before the first write.
+///
+/// Order: IQT=0, IQA, GCMD QIE (levels kept from GSTS), QIES x2, IQA
+/// readback; IRTA write and readback, GCMD SIRTP, IRTPS x2; global
+/// IEC + wait through the queue; GCMD IRE, IRES x2; final GSTS must
+/// be exactly the starting RTPS plus QIES, IRTPS and IRES. A failure
+/// after the first write runs the rollback in
+/// [`disable_vtd_interrupt_remapping`] and still returns the
+/// original error; the owner stays IR-live unless rollback verified.
+pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    max_polls: usize,
+) -> Result<VtdIrEnabled, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    let width = unit.physical_address_width;
+    let (irta, iqa) = frames_valid(platform.ir_frames(), width)?;
+    vtd_owner_binds(owner, platform, unit)?;
+    check_unit_identity(platform, unit)?;
+    if owner.ir_may_be_live {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    if owner.ir_generation >= super::OWNERSHIP_COUNTER_LIMIT {
+        return Err(IommuError::PublicationGenerationExhausted);
+    }
+    let ecap = platform.read64(VTD_REG_ECAP)?;
+    if ecap == u64::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    if ecap & (VTD_ECAP_QI | VTD_ECAP_IR) != VTD_ECAP_QI | VTD_ECAP_IR {
+        return Err(IommuError::InterruptRemappingUnsupported);
+    }
+    let start = read_gsts(platform)?;
+    if start & (VTD_GSTS_QIES | VTD_GSTS_IRES) != 0 {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    // Translation must be off and nothing but a latched RTPS set.
+    if start & !VTD_GSTS_RTPS != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    for index in 0..VTD_IR_TABLE_ENTRIES {
+        platform.write_irte(index, VTD_IRTE_NOT_PRESENT);
+    }
+    for index in 0..VTD_IR_TABLE_ENTRIES {
+        if platform.read_irte(index) != VTD_IRTE_NOT_PRESENT {
+            return Err(IommuError::CorruptTable);
+        }
+    }
+    for slot in 0..QUEUE_SLOTS {
+        platform.write_descriptor(slot, [0, 0]);
+    }
+    if platform.read64(VTD_REG_IQH)? & IQH_MASK != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    owner.ir_generation += 1;
+    owner.ir_may_be_live = true;
+    owner.queue_tail = 0;
+    let generation = owner.ir_generation;
+    match enable_steps(owner, platform, unit, start, irta, iqa, max_polls) {
+        Ok(()) => Ok(VtdIrEnabled {
+            register_base: unit.register_base,
+            segment: unit.segment,
+            owner_epoch: owner.epoch,
+            generation,
+            irta,
+            iqa,
+        }),
+        Err(error) => {
+            let _ = disable_vtd_interrupt_remapping(owner, platform, unit, max_polls);
+            Err(error)
+        }
+    }
+}
+
+fn enable_steps<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    start: u32,
+    irta: u64,
+    iqa: u64,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    let width = unit.physical_address_width;
+    platform.write64(VTD_REG_IQT, 0)?;
+    platform.write64(VTD_REG_IQA, iqa)?;
+    let gcmd = vtd_gcmd_level(start, VTD_GCMD_QIE, true).map_err(|_| IommuError::DeviceMismatch)?;
+    platform.write32(VTD_REG_GCMD, gcmd)?;
+    poll_gsts(
+        platform,
+        VTD_GSTS_QIES,
+        true,
+        VTD_GSTS_TES | VTD_GSTS_IRES | VTD_GSTS_IRTPS,
+        max_polls,
+    )?;
+    // QEMU reports IQA only once QIE has latched it.
+    if platform.read64(VTD_REG_IQA)? != iqa {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    platform.write64(VTD_REG_IRTA, irta)?;
+    if platform.read64(VTD_REG_IRTA)? != irta {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let gsts = read_gsts(platform)?;
+    if gsts != start | VTD_GSTS_QIES {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let gcmd = vtd_gcmd_one_shot(gsts, VTD_GCMD_SIRTP).map_err(|_| IommuError::DeviceMismatch)?;
+    platform.write32(VTD_REG_GCMD, gcmd)?;
+    let gsts = poll_gsts(
+        platform,
+        VTD_GSTS_IRTPS,
+        true,
+        VTD_GSTS_TES | VTD_GSTS_IRES,
+        max_polls,
+    )?;
+    if gsts & VTD_GSTS_QIES == 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let cookie = (owner.ir_generation as u32) | 1;
+    submit_and_wait(owner, platform, width, &[vtd_iec_global()], cookie, max_polls)?;
+    let gsts = read_gsts(platform)?;
+    if gsts != start | VTD_GSTS_QIES | VTD_GSTS_IRTPS {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_IRE, true).map_err(|_| IommuError::DeviceMismatch)?;
+    platform.write32(VTD_REG_GCMD, gcmd)?;
+    poll_gsts(platform, VTD_GSTS_IRES, true, VTD_GSTS_TES, max_polls)?;
+    if read_gsts(platform)? != start | VTD_GSTS_QIES | VTD_GSTS_IRTPS | VTD_GSTS_IRES {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(())
+}
+
+fn token_binds(owner: &VtdUnitOwner, token: &VtdIrEnabled) -> Result<(), IommuError> {
+    vtd_owner_is_live(owner)?;
+    if token.register_base != owner.register_base || token.segment != owner.segment {
+        return Err(IommuError::DeviceMismatch);
+    }
+    // Every path that clears `ir_may_be_live` advances the
+    // generation first, so the generation alone revokes.
+    if token.owner_epoch != owner.epoch || token.generation != owner.ir_generation {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(())
+}
+
+/// Live re-check of an IR token: owner live and still IR-live at
+/// the token's generation, GSTS still shows QIES, IRTPS and IRES
+/// with TE unchanged by this check, and IRTA and IQA still read
+/// back the token's values. Refuses a stale or foreign token before
+/// any register access.
+pub fn recheck_vtd_ir_enabled<P: VtdIrPlatform>(
+    owner: &VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+) -> Result<u32, IommuError> {
+    vtd_owner_binds(owner, platform, unit)?;
+    token_binds(owner, token)?;
+    let gsts = read_gsts(platform)?;
+    let required = VTD_GSTS_QIES | VTD_GSTS_IRTPS | VTD_GSTS_IRES;
+    if gsts & required != required {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if platform.read64(VTD_REG_IRTA)? != token.irta || platform.read64(VTD_REG_IQA)? != token.iqa {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(gsts)
+}
+
+/// Take interrupt remapping down on `unit` and revoke this owner's
+/// IR tokens. Also the rollback for a partial enable.
+///
+/// Clears IRE (levels kept from GSTS) and waits for IRES clear on
+/// two reads; if QIES is set, queues a status-write wait so the
+/// queue is drained with a wait as its last descriptor (QEMU's
+/// condition for QIE disable), clears QIE and waits for QIES clear
+/// on two reads. Succeeds only when IRES and QIES then read clear on
+/// two further reads; only then is the owner marked not IR-live, so
+/// the frames may be released. Zero budget or an unbound owner
+/// refuse before any register access.
+pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    max_polls: usize,
+) -> Result<VtdIrShutdownVerified, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_binds(owner, platform, unit)?;
+    check_unit_identity(platform, unit)?;
+    // Revoke first: no token may outlive the start of a shutdown.
+    if owner.ir_generation < super::OWNERSHIP_COUNTER_LIMIT {
+        owner.ir_generation += 1;
+    }
+    let gsts = read_gsts(platform)?;
+    if gsts & VTD_GSTS_IRES != 0 {
+        let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_IRE, false).map_err(|_| IommuError::DeviceMismatch)?;
+        platform.write32(VTD_REG_GCMD, gcmd)?;
+        poll_gsts(platform, VTD_GSTS_IRES, false, 0, max_polls)
+            .map_err(|_| IommuError::ShutdownNotVerified)?;
+    }
+    let gsts = read_gsts(platform)?;
+    if gsts & VTD_GSTS_QIES != 0 {
+        let cookie = (owner.ir_generation as u32) | 1;
+        submit_and_wait(owner, platform, unit.physical_address_width, &[], cookie, max_polls)?;
+        let gsts = read_gsts(platform)?;
+        let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_QIE, false).map_err(|_| IommuError::DeviceMismatch)?;
+        platform.write32(VTD_REG_GCMD, gcmd)?;
+        poll_gsts(platform, VTD_GSTS_QIES, false, 0, max_polls)
+            .map_err(|_| IommuError::ShutdownNotVerified)?;
+    }
+    let gsts = poll_gsts(platform, VTD_GSTS_IRES | VTD_GSTS_QIES, false, 0, max_polls)
+    .map_err(|_| IommuError::ShutdownNotVerified)?;
+    owner.ir_may_be_live = false;
+    owner.queue_tail = 0;
+    Ok(VtdIrShutdownVerified {
+        register_base: unit.register_base,
+        segment: unit.segment,
+        owner_epoch: owner.epoch,
+        gsts,
+    })
+}
+
+#[cfg(test)]
+#[path = "vtd_ir_runtime_tests.rs"]
+mod tests;

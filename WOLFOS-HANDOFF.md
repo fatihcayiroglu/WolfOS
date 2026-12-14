@@ -286,6 +286,18 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   readback at each step and QEMU evidence (see PROGRESS.md
   checkpoint 81). AMD-Vi IR stays unencoded.
 
+  Follow-up (2026-12-14, cloud session, later still):
+  feat/vtd-ir-runtime (ADR-0123, stacked on #469) adds the
+  owner-bound VT-d IR producer (`kernel/src/vtd_ir_runtime.rs`):
+  empty 256-entry table, QI enable, IRTA + SIRTP/IRTPS, global IEC
+  through the queue with wait status, IRE/IRES, exact GSTS checks
+  at each step, a generation-bound `VtdIrEnabled` token, and a
+  verified shutdown that is also the rollback. The QEMU IOMMU smoke
+  now requires four `WOLFOS_QEMU_IOMMU_IR_*` lines. No production
+  caller and no present IRTE yet. Next: one present IRTE for the
+  EDU MSI with not-present and source-id negatives (PROGRESS.md
+  checkpoint 82).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

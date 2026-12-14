@@ -25,10 +25,13 @@ use crate::dma_protection::{
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
     PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, VtdRootTableVerified,
-    VtdUnitOwner, claim_vtd_unit, enable_vtd_unit_os_after_root_verified,
-    publish_and_verify_vtd_root_table, verify_vtd_unit_shutdown, VTD_REG_CAP, VTD_REG_ECAP,
-    VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
+    VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
+    disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
+    enable_vtd_unit_os_after_root_verified, publish_and_verify_vtd_root_table,
+    recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
+    VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
+use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH};
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
@@ -814,6 +817,7 @@ fn program_root_and_invalidate(
                     edu_address, edu_config, edu_mmio, window, unit, &mut owner, root_token,
                 )
                 && verify_root_shutdown(window, unit, &mut owner)
+                && verify_interrupt_remapping(hhdm, window, unit, &mut owner)
         }
         Err(error) => {
             serial::write_fmt(format_args!(
@@ -849,6 +853,199 @@ fn verify_root_shutdown(
             false
         }
     }
+}
+
+/// The three PMM frames the IR producer publishes, reached through
+/// the HHDM. Every write is volatile and its cache line is flushed
+/// (CLFLUSH, then MFENCE) before the method returns, so no
+/// coherency capability is relied on.
+struct SmokeIrPlatform<'w, 'a> {
+    window: &'w mut IommuMmioWindow<'a>,
+    frames: VtdIrFrames,
+    table: *mut [u64; 2],
+    queue: *mut [u64; 2],
+    status: *mut u32,
+}
+
+fn flush_line(address: *const u8) {
+    // SAFETY: CLFLUSH and MFENCE only write back and order caches;
+    // the address is a mapped HHDM byte of a frame this smoke owns.
+    unsafe {
+        asm!("clflush [{}]", in(reg) address, options(nostack, preserves_flags));
+        asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
+impl IommuUnitRegisters for SmokeIrPlatform<'_, '_> {
+    fn register_base(&self) -> u64 {
+        self.window.physical_base()
+    }
+    fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        self.window.read32(offset)
+    }
+    fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        self.window.write32(offset, value)
+    }
+    fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        self.window.read64(offset)
+    }
+    fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        self.window.write64(offset, value)
+    }
+}
+
+impl VtdIrPlatform for SmokeIrPlatform<'_, '_> {
+    fn ir_frames(&self) -> VtdIrFrames {
+        self.frames
+    }
+    fn write_irte(&mut self, index: usize, entry: [u64; 2]) {
+        assert!(index < VTD_IR_TABLE_ENTRIES);
+        // SAFETY: index is inside the owned 4 KiB table frame.
+        unsafe {
+            let slot = self.table.add(index);
+            slot.write_volatile(entry);
+            flush_line(slot.cast());
+        }
+    }
+    fn read_irte(&mut self, index: usize) -> [u64; 2] {
+        assert!(index < VTD_IR_TABLE_ENTRIES);
+        // SAFETY: as above.
+        unsafe { self.table.add(index).read_volatile() }
+    }
+    fn write_descriptor(&mut self, slot: u16, descriptor: [u64; 2]) {
+        assert!(usize::from(slot) < 256);
+        // SAFETY: slot is inside the owned 4 KiB queue frame.
+        unsafe {
+            let entry = self.queue.add(usize::from(slot));
+            entry.write_volatile(descriptor);
+            flush_line(entry.cast());
+        }
+    }
+    fn read_descriptor(&mut self, slot: u16) -> [u64; 2] {
+        assert!(usize::from(slot) < 256);
+        // SAFETY: as above.
+        unsafe { self.queue.add(usize::from(slot)).read_volatile() }
+    }
+    fn write_status(&mut self, value: u32) {
+        // SAFETY: the status word lies in its own owned frame.
+        unsafe {
+            self.status.write_volatile(value);
+            flush_line(self.status.cast());
+        }
+    }
+    fn read_status(&mut self) -> u32 {
+        // SAFETY: as above.
+        unsafe { self.status.read_volatile() }
+    }
+}
+
+/// Interrupt-remapping stage (ADR-0123), run after the root-table
+/// shutdown proof with the same owner: publish an empty table
+/// through queued invalidation, re-check it live, show a second
+/// enable refused, take it down, and show the old token and a
+/// re-enable (IRTPS latched) refused. No interrupt source is pointed
+/// at the table here. The three frames stay with the PMM owner.
+fn verify_interrupt_remapping(
+    hhdm: u64,
+    window: &mut IommuMmioWindow<'_>,
+    unit: DeclaredUnit,
+    owner: &mut VtdUnitOwner,
+) -> bool {
+    let pages = (|| -> Result<_, IommuError> {
+        Ok([
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+            allocate_test_table_page(hhdm)?,
+        ])
+    })();
+    let [table, queue, status] = match pages {
+        Ok(pages) => pages,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_frames={error:?}\n"));
+            return false;
+        }
+    };
+    let mut platform = SmokeIrPlatform {
+        window,
+        frames: VtdIrFrames {
+            table: table.physical,
+            queue: queue.physical,
+            status: status.physical,
+        },
+        table: table.virtual_page.as_ptr().cast(),
+        queue: queue.virtual_page.as_ptr().cast(),
+        status: status.virtual_page.as_ptr().cast(),
+    };
+    let token = match enable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS) {
+        Ok(token) => token,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_enable={error:?}\n"));
+            return false;
+        }
+    };
+    let live = recheck_vtd_ir_enabled(owner, &mut platform, unit, &token);
+    let iqh = platform.read64(VTD_REG_IQH);
+    let ecap = platform.read64(VTD_REG_ECAP);
+    let (Ok(gsts), Ok(iqh), Ok(ecap)) = (live, iqh, ecap) else {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL ir_recheck={live:?} iqh={iqh:?}\n"
+        ));
+        let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+        return false;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_IR_ENABLE_OK base={:#x} irta={:#x} iqa={:#x} entries={} gsts={:#x} ecap_qi={} ecap_ir={} qies={} irtps={} ires={} iec_global_queued=1 wait_status=1 iqh={:#x}\n",
+        token.register_base(),
+        token.irta(),
+        token.iqa(),
+        VTD_IR_TABLE_ENTRIES,
+        gsts,
+        (ecap >> 1) & 1,
+        (ecap >> 3) & 1,
+        u8::from(gsts & VTD_GSTS_QIES != 0),
+        u8::from(gsts & VTD_GSTS_IRTPS != 0),
+        u8::from(gsts & VTD_GSTS_IRES != 0),
+        iqh,
+    ));
+    let second = enable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+    if second != Err(IommuError::UnitAlreadyEnabled) {
+        serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_second_enable={second:?}\n"));
+        let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+        return false;
+    }
+    serial::write_line("WOLFOS_QEMU_IOMMU_IR_REENABLE_REFUSED reason=UnitAlreadyEnabled ires=1");
+    let proof = match disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS) {
+        Ok(proof) => proof,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_shutdown={error:?}\n"));
+            return false;
+        }
+    };
+    let shutdown_gsts = proof.gsts();
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_IR_DISABLE_VERIFIED base={:#x} gsts={:#x} ires={} qies={} irtps_latched={} ir_tokens_revoked=1 ir_live={}\n",
+        proof.register_base(),
+        shutdown_gsts,
+        u8::from(shutdown_gsts & VTD_GSTS_IRES != 0),
+        u8::from(shutdown_gsts & VTD_GSTS_QIES != 0),
+        u8::from(shutdown_gsts & VTD_GSTS_IRTPS != 0),
+        u8::from(owner.ir_may_be_live()),
+    ));
+    let stale = recheck_vtd_ir_enabled(owner, &mut platform, unit, &token);
+    let latched = enable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+    if stale != Err(IommuError::BasesVerificationFailed)
+        || latched != Err(IommuError::DeviceMismatch)
+        || owner.ir_may_be_live()
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL ir_stale={stale:?} ir_latched={latched:?}\n"
+        ));
+        return false;
+    }
+    serial::write_line(
+        "WOLFOS_QEMU_IOMMU_IR_NEGATIVES_OK stale_token=BasesVerificationFailed latched_reenable=DeviceMismatch ir_live=0",
+    );
+    shutdown_gsts & (VTD_GSTS_IRES | VTD_GSTS_QIES) == 0
 }
 
 fn aperture_is_not_ram(base: u64, entries: &[&Entry]) -> bool {

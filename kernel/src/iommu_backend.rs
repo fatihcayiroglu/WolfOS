@@ -122,6 +122,12 @@ pub enum IommuError {
     /// Shutdown readbacks did not show the unit stopped with its
     /// original registers restored; frames must stay pinned.
     ShutdownNotVerified,
+    /// ECAP does not report both queued invalidation and interrupt
+    /// remapping, so no remapping table can be published.
+    InterruptRemappingUnsupported,
+    /// The invalidation queue reported an error (FSTS.IQE) or its
+    /// head did not reach the submitted tail.
+    InvalidationQueueError,
 }
 
 /// Backend family advertised by structurally validated ACPI tables.
@@ -1636,6 +1642,14 @@ pub struct VtdUnitOwner {
     segment: u16,
     epoch: u64,
     root_may_be_live: bool,
+    /// An interrupt-remapping table or invalidation queue published
+    /// by this owner may still be live (ADR-0123).
+    ir_may_be_live: bool,
+    /// Owner-local interrupt-remapping token generation; advanced on
+    /// every IR revocation; never wraps (see `OWNERSHIP_COUNTER_LIMIT`).
+    ir_generation: u64,
+    /// Next free invalidation-queue slot.
+    queue_tail: u16,
 }
 
 impl VtdUnitOwner {
@@ -1649,11 +1663,17 @@ impl VtdUnitOwner {
     pub const fn root_may_be_live(&self) -> bool {
         self.root_may_be_live
     }
+
+    /// True once this owner started interrupt-remapping setup and no
+    /// verified IR shutdown has since been recorded.
+    pub const fn ir_may_be_live(&self) -> bool {
+        self.ir_may_be_live
+    }
 }
 
 impl Drop for VtdUnitOwner {
     fn drop(&mut self) {
-        VTD_OWNERSHIP.release(self.slot, self.root_may_be_live);
+        VTD_OWNERSHIP.release(self.slot, self.root_may_be_live || self.ir_may_be_live);
     }
 }
 
@@ -1668,8 +1688,19 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
         segment: unit.segment,
         epoch,
         root_may_be_live: false,
+        ir_may_be_live: false,
+        ir_generation: 0,
+        queue_tail: 0,
     })
 }
+
+#[path = "vtd_ir_runtime.rs"]
+mod vtd_ir_runtime;
+#[allow(unused_imports)]
+pub use vtd_ir_runtime::{
+    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VTD_IR_TABLE_ENTRIES,
+    disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, recheck_vtd_ir_enabled,
+};
 
 fn vtd_owner_binds<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
@@ -4245,7 +4276,7 @@ mod tests {
     /// claims a unit holds this guard (declared first, so it drops
     /// last) and starts from a reset table. The reset is test-only;
     /// production slots are never freed.
-    fn amdvi_state_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn amdvi_state_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         AMDVI_OWNERSHIP.reset();
