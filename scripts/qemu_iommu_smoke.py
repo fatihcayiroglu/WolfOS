@@ -65,7 +65,10 @@ def validate_shutdown(output: str) -> bool:
     lines = output.splitlines()
     isolation = [i for i, line in enumerate(lines) if line.startswith(ISOLATION)]
     shutdown = [i for i, line in enumerate(lines) if "SHUTDOWN_VERIFIED" in line]
+    # The isolation stage must also clear the fault it recorded, so the
+    # interrupt-remapping stages after shutdown start from a clean FSTS.
     return (len(isolation) == 1 and len(shutdown) == 1
+            and lines[isolation[0]].endswith(" fault_cleared=1")
             and lines[shutdown[0]] == SHUTDOWN and isolation[0] < shutdown[0])
 
 

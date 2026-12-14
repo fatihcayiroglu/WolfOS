@@ -707,8 +707,25 @@ fn program_root_and_invalidate(
 
         match attempt {
             Ok((fsts, fault_address, record, reason)) => {
+                // The record is consumed evidence: clear it with the
+                // architectural write-one-to-clear of the FRCD Fault bit
+                // (as the stale-reject stage does) and prove the primary
+                // fault status is clean, so the interrupt-remapping
+                // stages start from a known baseline instead of
+                // inheriting this fault.
+                let cleared = window.write64(0x228, VT_D_FRCD_PRESENT).is_ok()
+                    && matches!(
+                        (window.read32(VTD_REG_FSTS), window.read64(0x228)),
+                        (Ok(status), Ok(after))
+                            if status & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) == 0
+                                && after & VT_D_FRCD_PRESENT == 0
+                    );
+                if !cleared {
+                    serial::write_line("WOLFOS_QEMU_IOMMU_FAIL dma_fault_not_cleared");
+                    return false;
+                }
                 serial::write_fmt(format_args!(
-                    "WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu={:02x}:{:02x}.{} iova={:#x} fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} bme_disabled=1 te_disabled=1\n",
+                    "WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu={:02x}:{:02x}.{} iova={:#x} fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} bme_disabled=1 te_disabled=1 fault_cleared=1\n",
                     address.bus,
                     address.device,
                     address.function,
