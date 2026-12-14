@@ -336,6 +336,13 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `pcie_acs::ExtConfigRead`, then unmapped. The boot ACPI walk reads
   00:00.0 through it and through 0xCF8; the q35 smoke requires them
   to agree. Next: bridge walk and ACS audit wiring.
+- feat/acs-path-group-audit (ADR-0129, stacked on #475) lets the
+  group audit accept members behind bridges only through a proven
+  chain of ACS-enabled PCIe ports, checked one port at a time
+  (`PathOrder`, `PciConfigRead::with_port`), and requires every
+  function on such a member's bus to be a member. Next: a kernel
+  `PciConfigRead` over CF8 + the ECAM window, and a q35 smoke with a
+  pcie-root-port.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

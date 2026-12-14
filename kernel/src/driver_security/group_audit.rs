@@ -16,13 +16,16 @@
 //!   sealed [`OsEnabledUnits`] token, and that token must still be
 //!   current. Group evidence for a unit firmware left running, or
 //!   for a unit whose ownership has since moved, binds to nothing.
-//! - No member may sit behind a PCI-to-PCI or CardBus bridge
-//!   anywhere in the segment. Conventional bridges forward DMA with
-//!   their own requester ID (an alias the claim does not list), and
-//!   PCIe switches without ACS allow peer-to-peer traffic that never
-//!   reaches the IOMMU. Proving ACS along a path is not implemented
-//!   yet, so every member behind any bridge refuses (fail closed;
-//!   only root-bus devices qualify today).
+//! - A member behind a bridge qualifies only through a PCI Express
+//!   path proven isolating (ADR-0129). Conventional and CardBus
+//!   bridges forward DMA with their own requester ID (an alias the
+//!   claim does not list), and PCIe switches without ACS allow
+//!   peer-to-peer traffic that never reaches the IOMMU, so the bridges
+//!   whose windows hold the member's bus must form one unbroken chain
+//!   from a root bus, each hop a root, upstream or downstream port
+//!   with the required ACS controls enabled (`pcie_acs`), and every
+//!   present function on the member's own bus must also be a member.
+//!   Anything else refuses as `BehindBridge`.
 //! - Every member must be present and a type-0 (endpoint) header:
 //!   a bridge member is itself a requester-ID alias source.
 //! - On a multi-function device every present sibling function must
@@ -55,6 +58,7 @@ use crate::acpi_tables::{
     MAX_DMAR_GROUP_DEVICES, MAX_IVRS_GROUP_DEVICES,
 };
 use super::PciLocation;
+use super::pcie_acs::{AcsRefusal, ExtConfigRead, PathOrder, audit_hop};
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
 #[cfg(not(test))]
@@ -85,7 +89,23 @@ const HEADER_TYPE_CARDBUS_BRIDGE: u32 = 2;
 /// a segment they cannot reach (which the audit treats as absent,
 /// and so refuses). No write method exists on purpose.
 pub(super) trait PciConfigRead {
+    /// One function's whole 4 KiB configuration space, reachable
+    /// only inside [`PciConfigRead::with_port`].
+    type Port: ExtConfigRead;
+
     fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32;
+
+    /// Run `check` on one function's extended configuration space,
+    /// or return `None` when it cannot be reached (no ECAM region,
+    /// a refused or failed mapping). `None` refuses the path.
+    fn with_port<R>(
+        &self,
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        check: impl FnOnce(&Self::Port) -> R,
+    ) -> Option<R>;
 }
 
 /// Why an audit refused. Every refusal maps to
@@ -235,16 +255,58 @@ fn present(id: u32) -> bool {
     id & 0xffff != 0xffff
 }
 
-/// Every bridge window in the segment: refuse if any member bus is
-/// at or below a bridge's secondary bus. Scans function 0 of every
-/// slot on every bus, and the other functions of multi-function
-/// devices, reading only ID, header and bus-number dwords.
-fn refuse_members_behind_bridges(
-    group: &FirmwareIsolationGroup,
+/// Bridges recorded per segment scan; more fails closed.
+const MAX_BRIDGES: usize = 128;
+/// Ports between a root bus and a member; deeper fails closed.
+pub(super) const MAX_PATH_DEPTH: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Bridge {
+    bus: u8,
+    device: u8,
+    function: u8,
+    cardbus: bool,
+    secondary: u8,
+    subordinate: u8,
+}
+
+impl Bridge {
+    const fn forwards(&self, bus: u8) -> bool {
+        self.secondary <= bus && bus <= self.subordinate
+    }
+}
+
+/// Why a member's path was not proven isolating. The group audit
+/// reports every one of these as `BehindBridge`; the variants exist
+/// so tests can prove each check fires on its own.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PathRefusal {
+    /// More bridges in the segment than the scan records.
+    TooManyBridges,
+    /// More ports above the member than [`MAX_PATH_DEPTH`].
+    TooDeep,
+    /// A CardBus bridge forwards the member's bus.
+    CardBus,
+    /// Bus numbers that do not form one nested chain from a root bus.
+    Malformed,
+    /// A port's extended configuration space could not be read.
+    PortUnreachable,
+    /// A port failed the ACS policy or broke the path order.
+    Port(AcsRefusal),
+    /// A present function on the member's bus is not a member.
+    PeerOutsideGroup,
+}
+
+/// Function 0 of every slot on every bus, and the other functions of
+/// multi-function devices, reading only ID and header dwords; `visit`
+/// sees each present function with its header dword's upper half.
+fn for_each_function(
     config: &impl PciConfigRead,
-) -> Result<(), GroupAuditRefusal> {
-    let segment = group.segment;
-    for bus in 0..=u8::MAX {
+    segment: u16,
+    buses: core::ops::RangeInclusive<u8>,
+    mut visit: impl FnMut(u8, u8, u8, u32) -> Result<(), PathRefusal>,
+) -> Result<(), PathRefusal> {
+    for bus in buses {
         for device in 0..32u8 {
             if !present(config.read_u32(segment, bus, device, 0, CONFIG_ID)) {
                 continue;
@@ -259,23 +321,139 @@ fn refuse_members_behind_bridges(
                 {
                     continue;
                 }
-                let header =
-                    config.read_u32(segment, bus, device, function, CONFIG_HEADER) >> 16
-                        & HEADER_TYPE_MASK;
-                if header != HEADER_TYPE_PCI_BRIDGE && header != HEADER_TYPE_CARDBUS_BRIDGE {
-                    continue;
+                let header = config.read_u32(segment, bus, device, function, CONFIG_HEADER) >> 16;
+                visit(bus, device, function, header)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every PCI-to-PCI and CardBus bridge in the segment.
+fn scan_bridges(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bridges: &mut [Bridge; MAX_BRIDGES],
+) -> Result<usize, PathRefusal> {
+    let mut count = 0usize;
+    for_each_function(config, segment, 0..=u8::MAX, |bus, device, function, header| {
+        let kind = header & HEADER_TYPE_MASK;
+        if kind != HEADER_TYPE_PCI_BRIDGE && kind != HEADER_TYPE_CARDBUS_BRIDGE {
+            return Ok(());
+        }
+        let buses = config.read_u32(segment, bus, device, function, CONFIG_BRIDGE_BUSES);
+        let slot = bridges.get_mut(count).ok_or(PathRefusal::TooManyBridges)?;
+        *slot = Bridge {
+            bus,
+            device,
+            function,
+            cardbus: kind == HEADER_TYPE_CARDBUS_BRIDGE,
+            secondary: ((buses >> 8) & 0xff) as u8,
+            subordinate: ((buses >> 16) & 0xff) as u8,
+        };
+        count += 1;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// Prove the path above one member bus. A bus no bridge forwards is a
+/// root bus and needs no port (the pre-ADR-0129 behaviour). Otherwise
+/// the forwarding bridges, outermost first, must link bus to
+/// secondary bus down to the member's bus, sit inside each other's
+/// windows, start on a bus no bridge forwards, and pass the ACS hop
+/// and order checks one port at a time.
+fn audit_member_bus(
+    group: &FirmwareIsolationGroup,
+    config: &impl PciConfigRead,
+    bridges: &[Bridge],
+    member_bus: u8,
+) -> Result<(), PathRefusal> {
+    let mut chain = [None::<Bridge>; MAX_PATH_DEPTH];
+    let mut depth = 0usize;
+    for bridge in bridges.iter().filter(|bridge| bridge.forwards(member_bus)) {
+        if bridge.cardbus {
+            return Err(PathRefusal::CardBus);
+        }
+        *chain.get_mut(depth).ok_or(PathRefusal::TooDeep)? = Some(*bridge);
+        depth += 1;
+    }
+    if depth == 0 {
+        return Ok(());
+    }
+    // The scan visits buses in ascending order, and a valid link puts
+    // each port on its parent's secondary bus, above the parent's own
+    // bus, so scan order is already outermost first; any other order
+    // fails the link checks below.
+    let chain = chain[..depth].iter().flatten().copied();
+    let mut parent: Option<Bridge> = None;
+    for bridge in chain.clone() {
+        // A window with secondary above subordinate forwards nothing,
+        // so it never reaches a chain.
+        if bridge.secondary <= bridge.bus {
+            return Err(PathRefusal::Malformed);
+        }
+        match parent {
+            None => {
+                if bridges.iter().any(|other| other.forwards(bridge.bus)) {
+                    return Err(PathRefusal::Malformed);
                 }
-                let buses = config.read_u32(segment, bus, device, function, CONFIG_BRIDGE_BUSES);
-                let secondary = ((buses >> 8) & 0xff) as u8;
-                let subordinate = ((buses >> 16) & 0xff) as u8;
-                if group.members().iter().any(|&id| {
-                    let member_bus = split_requester_id(id).0;
-                    secondary <= member_bus && member_bus <= subordinate
-                }) {
-                    return Err(GroupAuditRefusal::BehindBridge);
+            }
+            Some(parent) => {
+                // With `secondary > bus` above, linking bus to the
+                // parent's secondary also makes the secondaries rise.
+                if bridge.bus != parent.secondary || bridge.subordinate > parent.subordinate
+                {
+                    return Err(PathRefusal::Malformed);
                 }
             }
         }
+        parent = Some(bridge);
+    }
+    if parent.map(|bridge| bridge.secondary) != Some(member_bus) {
+        return Err(PathRefusal::Malformed);
+    }
+    let segment = group.segment;
+    let mut order = PathOrder::default();
+    for bridge in chain {
+        let role = config
+            .with_port(segment, bridge.bus, bridge.device, bridge.function, |port| audit_hop(port))
+            .ok_or(PathRefusal::PortUnreachable)?
+            .map_err(PathRefusal::Port)?;
+        order.push(role).map_err(PathRefusal::Port)?;
+    }
+    order.finish().map_err(PathRefusal::Port)?;
+    // Below a port, everything on the member's bus shares its link
+    // and could reach it without the IOMMU: all of it must be claimed.
+    for_each_function(config, segment, member_bus..=member_bus, |bus, device, function, _| {
+        match requester_id(bus, device, function) {
+            Some(id) if group.has_member(id) => Ok(()),
+            _ => Err(PathRefusal::PeerOutsideGroup),
+        }
+    })
+}
+
+/// Every member bus's path (see [`audit_member_bus`]).
+pub(super) fn audit_member_paths(
+    group: &FirmwareIsolationGroup,
+    config: &impl PciConfigRead,
+) -> Result<(), PathRefusal> {
+    let mut bridges = [Bridge {
+        bus: 0,
+        device: 0,
+        function: 0,
+        cardbus: false,
+        secondary: 0,
+        subordinate: 0,
+    }; MAX_BRIDGES];
+    let count = scan_bridges(config, group.segment, &mut bridges)?;
+    let bridges = &bridges[..count];
+    for (index, &id) in group.members().iter().enumerate() {
+        let bus = split_requester_id(id).0;
+        if group.members()[..index].iter().any(|&earlier| split_requester_id(earlier).0 == bus) {
+            continue;
+        }
+        audit_member_bus(group, config, bridges, bus)?;
     }
     Ok(())
 }
@@ -312,7 +490,7 @@ pub(super) fn audit_group(
             return Err(GroupAuditRefusal::IncompleteClaim);
         }
     }
-    refuse_members_behind_bridges(group, config)?;
+    audit_member_paths(group, config).map_err(|_| GroupAuditRefusal::BehindBridge)?;
 
     let segment = group.segment;
     for &id in group.members() {
@@ -374,6 +552,9 @@ pub(super) mod fake {
         pub command: u32,
         pub bridge_buses: u32,
         pub command_after_first: Option<u32>,
+        /// PCI Express Device/Port Type and optional ACS
+        /// (capability, control); `None` is a conventional function.
+        pub express: Option<(u8, Option<(u16, u16)>)>,
     }
 
     impl FakeFunction {
@@ -388,7 +569,63 @@ pub(super) mod fake {
                 command: 0,
                 bridge_buses: 0,
                 command_after_first: None,
+                express: None,
             }
+        }
+
+        /// A PCI-to-PCI bridge forwarding `secondary..=subordinate`.
+        pub(in super::super) const fn bridge(
+            segment: u16,
+            bus: u8,
+            device: u8,
+            function: u8,
+            secondary: u8,
+            subordinate: u8,
+            express: Option<(u8, Option<(u16, u16)>)>,
+        ) -> Self {
+            let mut bridge = Self::endpoint(segment, bus, device, function);
+            bridge.header = 1 << 16;
+            bridge.bridge_buses = ((subordinate as u32) << 16) | ((secondary as u32) << 8) | bus as u32;
+            bridge.express = express;
+            bridge
+        }
+    }
+
+    /// A function's 4 KiB space as `pcie_acs` reads it: the PCI
+    /// Express capability at 0x50 behind an MSI capability at 0x40,
+    /// and ACS at 0x148 behind an AER header at 0x100.
+    pub(in super::super) struct FakePort {
+        dwords: [u32; 1024],
+    }
+
+    impl FakePort {
+        fn of(function: Option<&FakeFunction>) -> Self {
+            let mut dwords = [0u32; 1024];
+            let Some(function) = function else {
+                return Self { dwords: [u32::MAX; 1024] };
+            };
+            dwords[0] = function.id;
+            dwords[0x0c / 4] = function.header;
+            dwords[0x18 / 4] = function.bridge_buses;
+            if let Some((kind, acs)) = function.express {
+                dwords[1] = 0x10 << 16;
+                dwords[0x34 / 4] = 0x40;
+                dwords[0x40 / 4] = 0x05 | (0x50 << 8);
+                dwords[0x50 / 4] = 0x10 | (u32::from(kind) << 20) | (0x2 << 16);
+                if let Some((capability, control)) = acs {
+                    dwords[0x100 / 4] = 0x0001 | (1 << 16) | (0x148 << 20);
+                    dwords[0x148 / 4] = 0x000d | (1 << 16);
+                    dwords[0x14c / 4] = u32::from(capability) | (u32::from(control) << 16);
+                }
+            }
+            Self { dwords }
+        }
+    }
+
+    impl super::ExtConfigRead for FakePort {
+        fn read_u32(&self, offset: u16) -> u32 {
+            assert_eq!(offset & 3, 0, "unaligned read");
+            self.dwords.get(usize::from(offset / 4)).copied().unwrap_or(u32::MAX)
         }
     }
 
@@ -396,6 +633,10 @@ pub(super) mod fake {
         pub functions: [Option<FakeFunction>; 16],
         pub command_reads: [Cell<u32>; 16],
         pub writes: Cell<u32>,
+        /// Whether `with_port` can reach extended configuration.
+        pub extended: bool,
+        /// How many ports `with_port` opened.
+        pub ports_opened: Cell<u32>,
     }
 
     impl FakeConfig {
@@ -408,11 +649,33 @@ pub(super) mod fake {
                 functions: slots,
                 command_reads: Default::default(),
                 writes: Cell::new(0),
+                extended: true,
+                ports_opened: Cell::new(0),
             }
         }
     }
 
     impl PciConfigRead for FakeConfig {
+        type Port = FakePort;
+
+        fn with_port<R>(
+            &self,
+            segment: u16,
+            bus: u8,
+            device: u8,
+            function: u8,
+            check: impl FnOnce(&FakePort) -> R,
+        ) -> Option<R> {
+            if !self.extended {
+                return None;
+            }
+            self.ports_opened.set(self.ports_opened.get() + 1);
+            let found = self.functions.iter().flatten().find(|f| {
+                f.segment == segment && f.bus == bus && f.device == device && f.function == function
+            });
+            Some(check(&FakePort::of(found)))
+        }
+
         fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
             for (index, slot) in self.functions.iter().enumerate() {
                 let Some(f) = slot else { continue };
@@ -447,7 +710,11 @@ mod tests {
         IvrsIsolationGroup, MAX_DMAR_GROUP_DEVICES, MAX_IVRS_GROUP_DEVICES,
     };
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
-    use super::{audit_group, FirmwareIsolationGroup, GroupAuditRefusal};
+    use super::{
+        audit_group, audit_member_paths, FirmwareIsolationGroup, GroupAuditRefusal, PathRefusal,
+        MAX_PATH_DEPTH,
+    };
+    use super::super::pcie_acs::{AcsRefusal, PcieRole, ACS_REQUIRED, ACS_UF};
 
     const SEGMENT: u16 = 2;
     const BASE: u64 = 0xfed9_0000;
@@ -601,6 +868,214 @@ mod tests {
         assert_eq!(audit_at(&FakeConfig::new(&functions)), Ok(2));
         functions[2].bridge_buses = (4 << 16) | (3 << 8);
         assert_eq!(audit_at(&FakeConfig::new(&functions)), Ok(2));
+    }
+
+    const ROOT: u8 = 0x4;
+    const UP: u8 = 0x5;
+    const DOWN: u8 = 0x6;
+    const FULL: Option<(u16, u16)> = Some((0x7f, ACS_REQUIRED));
+
+    fn member_at(bus: u8) -> FakeFunction {
+        FakeFunction::endpoint(SEGMENT, bus, 0, 0)
+    }
+
+    fn paths(members: &[(u8, u8, u8)], functions: &[FakeFunction]) -> Result<(), PathRefusal> {
+        audit_member_paths(&vtd_group(members), &FakeConfig::new(functions))
+    }
+
+    #[test]
+    fn a_member_below_an_isolating_root_port_audits() {
+        let functions = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, 5, 5, Some((ROOT, FULL))),
+            member_at(5),
+        ];
+        let target = PciFunction { segment: SEGMENT, bus: 5, device: 0, function: 0 };
+        let config = FakeConfig::new(&functions);
+        let units = units(FirmwareIommuBackend::IntelVtd);
+        assert_eq!(
+            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config),
+            Ok(1)
+        );
+        assert_eq!(config.ports_opened.get(), 1);
+        // The same port without the required controls enabled refuses.
+        let mut weak = functions;
+        weak[0].express = Some((ROOT, Some((0x7f, ACS_REQUIRED & !ACS_UF))));
+        let config = FakeConfig::new(&weak);
+        assert_eq!(
+            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config),
+            Err(GroupAuditRefusal::BehindBridge)
+        );
+    }
+
+    #[test]
+    fn a_whole_switch_below_a_root_port_audits() {
+        let switch = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, 1, 3, Some((ROOT, FULL))),
+            FakeFunction::bridge(SEGMENT, 1, 0, 0, 2, 3, Some((UP, None))),
+            FakeFunction::bridge(SEGMENT, 2, 0, 0, 3, 3, Some((DOWN, FULL))),
+            member_at(3),
+        ];
+        assert_eq!(paths(&[(3, 0, 0)], &switch), Ok(()));
+        // Two members on one bus open each port once.
+        let mut sibling = member_at(3);
+        sibling.function = 1;
+        let mut both = [switch[0], switch[1], switch[2], switch[3], sibling];
+        both[3].header = 0x80 << 16;
+        let config = FakeConfig::new(&both);
+        assert_eq!(audit_member_paths(&vtd_group(&[(3, 0, 0), (3, 0, 1)]), &config), Ok(()));
+        assert_eq!(config.ports_opened.get(), 3);
+        // A member on the switch's internal bus has no downstream port.
+        let mut on_internal = switch;
+        on_internal[3] = member_at(2);
+        on_internal[2] = FakeFunction::endpoint(SEGMENT, 9, 0, 0);
+        assert_eq!(
+            paths(&[(2, 0, 0)], &on_internal),
+            Err(PathRefusal::Port(AcsRefusal::UnexpectedRole(PcieRole::UpstreamPort)))
+        );
+        // A downstream port without ACS refuses.
+        let mut weak = switch;
+        weak[2].express = Some((DOWN, None));
+        assert_eq!(paths(&[(3, 0, 0)], &weak), Err(PathRefusal::Port(AcsRefusal::NoAcs)));
+        // A switch hanging off nothing (downstream port first) refuses.
+        let headless = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, 3, 3, Some((DOWN, FULL))),
+            member_at(3),
+        ];
+        assert_eq!(
+            paths(&[(3, 0, 0)], &headless),
+            Err(PathRefusal::Port(AcsRefusal::UnexpectedRole(PcieRole::DownstreamPort)))
+        );
+    }
+
+    #[test]
+    fn aliasing_conventional_and_unreadable_ports_refuse() {
+        let bridge = |express| [FakeFunction::bridge(SEGMENT, 0, 0x1e, 0, 5, 5, express), member_at(5)];
+        assert_eq!(paths(&[(5, 0, 0)], &bridge(None)), Err(PathRefusal::Port(AcsRefusal::NotPcie)));
+        assert_eq!(
+            paths(&[(5, 0, 0)], &bridge(Some((0x7, FULL)))),
+            Err(PathRefusal::Port(AcsRefusal::RequesterIdAlias))
+        );
+        let mut unreachable = FakeConfig::new(&bridge(Some((ROOT, FULL))));
+        unreachable.extended = false;
+        assert_eq!(
+            audit_member_paths(&vtd_group(&[(5, 0, 0)]), &unreachable),
+            Err(PathRefusal::PortUnreachable)
+        );
+        let mut cardbus = bridge(Some((ROOT, FULL)));
+        cardbus[0].header = 2 << 16;
+        assert_eq!(paths(&[(5, 0, 0)], &cardbus), Err(PathRefusal::CardBus));
+    }
+
+    #[test]
+    fn bus_numbers_must_form_one_nested_chain_from_a_root_bus() {
+        let root = |secondary, subordinate| {
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, secondary, subordinate, Some((ROOT, FULL)))
+        };
+        // The last port's secondary bus must be the member's bus.
+        assert_eq!(paths(&[(5, 0, 0)], &[root(4, 5), member_at(5)]), Err(PathRefusal::Malformed));
+        // Two ports on bus 0 forwarding the same bus do not link.
+        let twins = [
+            root(5, 5),
+            FakeFunction::bridge(SEGMENT, 0, 0x1d, 0, 5, 6, Some((ROOT, FULL))),
+            member_at(5),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &twins), Err(PathRefusal::Malformed));
+        // A bridge whose secondary bus is not below its own bus.
+        let looped = [FakeFunction::bridge(SEGMENT, 5, 0, 0, 5, 5, Some((ROOT, FULL))), member_at(5)];
+        assert_eq!(paths(&[(5, 0, 0)], &looped), Err(PathRefusal::Malformed));
+        // A child window that escapes its parent's.
+        let escaping = [
+            root(1, 5),
+            FakeFunction::bridge(SEGMENT, 1, 0, 0, 2, 9, Some((UP, None))),
+            FakeFunction::bridge(SEGMENT, 2, 0, 0, 5, 5, Some((DOWN, FULL))),
+            member_at(5),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &escaping), Err(PathRefusal::Malformed));
+        let mut nested = escaping;
+        nested[1].bridge_buses = (5 << 16) | (2 << 8) | 1;
+        assert_eq!(paths(&[(5, 0, 0)], &nested), Ok(()));
+        // A port must sit on its parent's secondary bus.
+        let skipped = [
+            root(1, 5),
+            FakeFunction::bridge(SEGMENT, 3, 0, 0, 4, 5, Some((UP, None))),
+            FakeFunction::bridge(SEGMENT, 4, 0, 0, 5, 5, Some((DOWN, FULL))),
+            member_at(5),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &skipped), Err(PathRefusal::Malformed));
+        // Ports that each forward their own bus are not a chain, even
+        // when every link and role would otherwise line up.
+        let self_forwarding = [
+            root(5, 5),
+            FakeFunction::bridge(SEGMENT, 5, 1, 0, 5, 5, Some((UP, None))),
+            FakeFunction::bridge(SEGMENT, 5, 2, 0, 5, 5, Some((DOWN, FULL))),
+            member_at(5),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &self_forwarding), Err(PathRefusal::Malformed));
+        // The fake's listing order does not matter: the scan walks buses.
+        let mut reversed = nested;
+        reversed.reverse();
+        assert_eq!(paths(&[(5, 0, 0)], &reversed), Ok(()));
+        // The first port must sit on a bus no bridge forwards.
+        let floating = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1d, 0, 3, 3, Some((ROOT, FULL))),
+            FakeFunction::bridge(SEGMENT, 3, 0, 0, 5, 5, Some((ROOT, FULL))),
+            member_at(5),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &floating), Err(PathRefusal::Malformed));
+        // A path deeper than the bound refuses before any port is read.
+        let mut deep = [member_at(9); 10];
+        for depth in 0..MAX_PATH_DEPTH as u8 + 1 {
+            deep[usize::from(depth)] = FakeFunction::bridge(
+                SEGMENT, depth, 0, 0, depth + 1, MAX_PATH_DEPTH as u8 + 1, Some((ROOT, FULL)),
+            );
+        }
+        let config = FakeConfig::new(&deep);
+        assert_eq!(
+            audit_member_paths(&vtd_group(&[(9, 0, 0)]), &config),
+            Err(PathRefusal::TooDeep)
+        );
+        assert_eq!(config.ports_opened.get(), 0);
+    }
+
+    #[test]
+    fn everything_on_a_member_bus_below_a_port_must_be_a_member() {
+        let functions = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, 5, 5, Some((ROOT, FULL))),
+            member_at(5),
+            FakeFunction::endpoint(SEGMENT, 5, 1, 0),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &functions), Err(PathRefusal::PeerOutsideGroup));
+        assert_eq!(paths(&[(5, 0, 0), (5, 1, 0)], &functions), Ok(()));
+        // A root-bus member keeps the pre-path rule: peers are checked
+        // by the bus-master audit, not refused here.
+        let root_bus = [FakeFunction::endpoint(SEGMENT, 0, 3, 0), FakeFunction::endpoint(SEGMENT, 0, 4, 0)];
+        assert_eq!(paths(&[(0, 3, 0)], &root_bus), Ok(()));
+    }
+
+    /// Every function of bus 0 is a bridge: more than the scan holds.
+    struct AllBridges;
+
+    impl super::PciConfigRead for AllBridges {
+        type Port = super::fake::FakePort;
+        fn read_u32(&self, _: u16, bus: u8, _: u8, _: u8, offset: u8) -> u32 {
+            match (bus, offset) {
+                (0, 0x00) => 0x1234_8086,
+                (0, 0x0c) => (0x80 | 1) << 16,
+                (0, 0x18) => 0x0000_0100,
+                _ => u32::MAX,
+            }
+        }
+        fn with_port<R>(&self, _: u16, _: u8, _: u8, _: u8, _: impl FnOnce(&Self::Port) -> R) -> Option<R> {
+            None
+        }
+    }
+
+    #[test]
+    fn more_bridges_than_the_scan_holds_refuse() {
+        assert_eq!(
+            audit_member_paths(&vtd_group(&[(0, 3, 0)]), &AllBridges),
+            Err(PathRefusal::TooManyBridges)
+        );
     }
 
     #[test]

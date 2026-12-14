@@ -196,7 +196,7 @@ pub(super) fn acs_state<C: ExtConfigRead>(cfg: &C) -> Result<AcsState, AcsRefusa
 }
 
 /// Check one port between the root complex and the endpoint.
-pub(super) fn audit_hop<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
+pub(crate) fn audit_hop<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
     let role = pcie_role(cfg)?;
     match role {
         PcieRole::RootPort | PcieRole::DownstreamPort => {
@@ -214,15 +214,19 @@ pub(super) fn audit_hop<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusa
     Ok(role)
 }
 
-/// Check a path given root-port first. An empty path is a root-bus
-/// device and needs no port. The path must start at a root port,
-/// and an upstream port must follow a downstream or root port and be
+/// The order rule for a path, fed one checked hop at a time so a
+/// caller that can map only one port at once (the ECAM window) can
+/// still check a whole path. It must start at a root port, and an
+/// upstream port must follow a downstream or root port and be
 /// followed by a downstream port, so a switch is checked as a whole.
-pub(super) fn audit_path<C: ExtConfigRead>(path: &[&C]) -> Result<(), AcsRefusal> {
-    let mut previous: Option<PcieRole> = None;
-    for hop in path {
-        let role = audit_hop(*hop)?;
-        let ordered = match (previous, role) {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PathOrder {
+    previous: Option<PcieRole>,
+}
+
+impl PathOrder {
+    pub(crate) fn push(&mut self, role: PcieRole) -> Result<(), AcsRefusal> {
+        let ordered = match (self.previous, role) {
             (None, PcieRole::RootPort) => true,
             (Some(PcieRole::RootPort | PcieRole::DownstreamPort), PcieRole::UpstreamPort) => true,
             (Some(PcieRole::UpstreamPort), PcieRole::DownstreamPort) => true,
@@ -231,12 +235,28 @@ pub(super) fn audit_path<C: ExtConfigRead>(path: &[&C]) -> Result<(), AcsRefusal
         if !ordered {
             return Err(AcsRefusal::UnexpectedRole(role));
         }
-        previous = Some(role);
+        self.previous = Some(role);
+        Ok(())
     }
-    match previous {
-        None | Some(PcieRole::RootPort | PcieRole::DownstreamPort) => Ok(()),
-        Some(role) => Err(AcsRefusal::UnexpectedRole(role)),
+
+    /// An empty path is a root-bus device and needs no port; any
+    /// other path must end on a root or downstream port.
+    pub(crate) fn finish(self) -> Result<(), AcsRefusal> {
+        match self.previous {
+            None | Some(PcieRole::RootPort | PcieRole::DownstreamPort) => Ok(()),
+            Some(role) => Err(AcsRefusal::UnexpectedRole(role)),
+        }
     }
+}
+
+/// Check a path given root-port first, every hop with [`audit_hop`]
+/// and the whole with [`PathOrder`].
+pub(super) fn audit_path<C: ExtConfigRead>(path: &[&C]) -> Result<(), AcsRefusal> {
+    let mut order = PathOrder::default();
+    for hop in path {
+        order.push(audit_hop(*hop)?)?;
+    }
+    order.finish()
 }
 
 #[cfg(test)]
