@@ -390,6 +390,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   from the live kernel mapping before any AP starts. Boot line
   `WOLFOS_AP_STACK_GUARD`; topology smoke requires 3 of 3 guarded. The
   HHDM alias stays unguarded; no deliberate-overflow smoke yet.
+- feat/ap-stack-overflow-smoke (ADR-0139, stacked on the guard pages)
+  adds `make ap-stack-guard-overflow-smoke`: the first AP pushes past its
+  stack bottom, takes #DF on its own IST, and the BSP checks CR2 is in
+  that AP's guard (`WOLFOS_AP_STACK_OVERFLOW_OK`). QEMU only.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

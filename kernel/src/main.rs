@@ -1179,6 +1179,8 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_SMP_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    ap_stack_overflow_check();
     #[cfg(feature = "smp-address-space-retirement-smoke")]
     if !smp_address_space_retirement_smoke::verify_bsp() {
         serial::write_line("WOLFOS_SMP_RETIRE_TEST_FAILED");
@@ -1334,4 +1336,30 @@ pub fn halt_forever() -> ! {
 fn panic(info: &PanicInfo<'_>) -> ! {
     serial::write_fmt(format_args!("WOLFOS_PANIC: {info}\n"));
     halt_forever()
+}
+
+/// QEMU-only (ADR-0139): one AP ran its boot stack into its guard page.
+/// Pass only if that AP took exactly one #DF on its own IST stack, with
+/// CR2 inside its guard page and the saved RSP at its stack bottom.
+#[cfg(feature = "ap-stack-guard-overflow-smoke")]
+fn ap_stack_overflow_check() {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_AP_STACK_OVERFLOW_FAIL reason={}\n", reason));
+        halt_forever()
+    };
+    let Some(target) = ap_stack::overflow::target() else { fail("no_target") };
+    let Some((guard, bottom)) = ap_stack::overflow::guard_range(target) else { fail("bad_slot") };
+    let Some((ist_start, ist_end)) = interrupts::ap_ist_range(target) else { fail("bad_ist") };
+    let seen = ap_stack::overflow::wait(200_000_000);
+    if seen.faults == 0 { fail("no_double_fault") }
+    if seen.faults != 1 { fail("repeated_double_fault") }
+    if !(guard <= seen.cr2 && seen.cr2 < bottom) { fail("cr2_outside_guard") }
+    if !(bottom <= seen.saved_rsp && seen.saved_rsp <= bottom + 16) { fail("saved_rsp_not_at_bottom") }
+    if !(ist_start < seen.handler_rsp && seen.handler_rsp < ist_end) { fail("handler_not_on_ist") }
+    if seen.error_code != 0 { fail("error_code") }
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_STACK_OVERFLOW_OK cpu={} vector=8 error=0 cr2_guard_offset={:#x} saved_rsp_bottom_offset={:#x} handler_on_ist=1\n",
+        target, seen.cr2 - guard, seen.saved_rsp - bottom
+    ));
+    serial::qemu_exit_success();
 }

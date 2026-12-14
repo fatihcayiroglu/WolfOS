@@ -638,5 +638,22 @@ extern "x86-interrupt" fn ap_page_fault(
 extern "x86-interrupt" fn ap_double_fault(
     _frame: InterruptStackFrame, _code: u64
 ) -> ! {
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    {
+        let cr2 = x86_64::registers::control::Cr2::read_raw();
+        let handler_rsp: u64;
+        // SAFETY: reading RSP changes no processor or memory state.
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+        crate::ap_stack::overflow::record(cr2, _frame.stack_pointer.as_u64(), handler_rsp, _code);
+    }
     crate::halt_forever()
+}
+
+/// The double-fault IST stack range [start, end) of an AP slot.
+#[cfg(feature = "ap-stack-guard-overflow-smoke")]
+pub fn ap_ist_range(index: usize) -> Option<(u64, u64)> {
+    if index >= MAX_BOOT_CPUS { return None; }
+    // SAFETY: address calculation only; no reference to the live stack.
+    let start = unsafe { core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index]) as u64 };
+    Some((start, start + DOUBLE_FAULT_STACK_SIZE as u64))
 }

@@ -117,6 +117,10 @@ extern "C" fn wolfos_ap_stack_rust(info_ptr: *const MpInfo, index: usize) -> ! {
     }
     AP_RESULT[index].store(result, Ordering::Release);
     AP_DONE[index].store(expected_ack(info), Ordering::Release);
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    if ap_stack::overflow::target() == Some(index) {
+        ap_stack::overflow::run(index);
+    }
     #[cfg(feature = "ap-ring3-hardware-smoke")]
     crate::ap_ring3_hardware_smoke::secondary(index);
     #[cfg(feature = "smp-address-space-retirement-smoke")]
@@ -212,6 +216,10 @@ pub fn boot_aps(mp: &MpRespData, hhdm_offset: u64) -> bool {
         },
         ap_stack::GUARD_SIZE / 1024
     ));
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    if let Some((index, _)) = cpus.iter().enumerate().find(|(_, cpu)| cpu.lapic_id != bsp_lapic_id) {
+        ap_stack::overflow::choose(index);
+    }
     for (index, cpu) in cpus.iter().enumerate() {
         if cpu.lapic_id == mp.bsp_lapic_id { continue; }
         cpu.bootstrap(secondary_entry, index as u64);

@@ -185,6 +185,97 @@ pub fn verify_active(index: usize) -> bool {
     }
 }
 
+/// QEMU-only negative proof (ADR-0139): one AP runs its real boot stack
+/// into the guard page installed by `install_guards`. The CPU cannot push
+/// the #PF frame onto the guard, so it raises #DF on the AP's own IST
+/// stack. That handler records what it saw; the BSP checks it.
+#[cfg(feature = "ap-stack-guard-overflow-smoke")]
+pub mod overflow {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const NONE: usize = usize::MAX;
+    static TARGET: AtomicUsize = AtomicUsize::new(NONE);
+    static FAULTS: AtomicUsize = AtomicUsize::new(0);
+    static CR2: AtomicU64 = AtomicU64::new(0);
+    static SAVED_RSP: AtomicU64 = AtomicU64::new(0);
+    static HANDLER_RSP: AtomicU64 = AtomicU64::new(0);
+    static ERROR_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    /// BSP, before any AP starts: the one AP that will overflow.
+    pub fn choose(index: usize) {
+        let _ = TARGET.compare_exchange(NONE, index, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub fn target() -> Option<usize> {
+        match TARGET.load(Ordering::Acquire) {
+            NONE => None,
+            index => Some(index),
+        }
+    }
+
+    /// AP #DF handler only. Publishes once; later faults only count.
+    pub fn record(cr2: u64, saved_rsp: u64, handler_rsp: u64, error_code: u64) {
+        if FAULTS.fetch_add(1, Ordering::AcqRel) == 0 {
+            CR2.store(cr2, Ordering::Relaxed);
+            SAVED_RSP.store(saved_rsp, Ordering::Relaxed);
+            HANDLER_RSP.store(handler_rsp, Ordering::Relaxed);
+            ERROR_CODE.store(error_code, Ordering::Release);
+        }
+    }
+
+    /// What the BSP observed, after a bounded wait.
+    pub struct Observation {
+        pub faults: usize,
+        pub cr2: u64,
+        pub saved_rsp: u64,
+        pub handler_rsp: u64,
+        pub error_code: u64,
+    }
+
+    pub fn wait(spins: u64) -> Observation {
+        let mut left = spins;
+        while FAULTS.load(Ordering::Acquire) == 0 && left > 0 {
+            core::hint::spin_loop();
+            left -= 1;
+        }
+        let error_code = ERROR_CODE.load(Ordering::Acquire);
+        Observation {
+            faults: FAULTS.load(Ordering::Acquire),
+            cr2: CR2.load(Ordering::Relaxed),
+            saved_rsp: SAVED_RSP.load(Ordering::Relaxed),
+            handler_rsp: HANDLER_RSP.load(Ordering::Relaxed),
+            error_code,
+        }
+    }
+
+    /// (guard start, stack bottom) of a slot.
+    pub fn guard_range(index: usize) -> Option<(u64, u64)> {
+        Some((super::guard_page(index)? as u64, super::stack_bottom(index)? as u64))
+    }
+
+    /// AP only, after its boot work is published. Moves RSP to 16 bytes
+    /// above its own stack bottom and pushes until the guard faults.
+    /// Nothing below the bottom is ever written: the third push targets
+    /// the non-present guard page.
+    pub fn run(index: usize) -> ! {
+        let Some(bottom) = super::stack_bottom(index) else { crate::halt_forever() };
+        // SAFETY: QEMU-only negative test on this AP's own stack. Every
+        // frame above is abandoned; the AP never returns from here. The
+        // guard page is non-present, so the third push faults instead of
+        // writing, and the resulting #DF runs on this AP's IST stack.
+        unsafe {
+            core::arch::asm!(
+                "mov rsp, {start}",
+                "2:",
+                "push rax",
+                "jmp 2b",
+                start = in(reg) bottom + 16,
+                options(noreturn)
+            );
+        }
+    }
+}
+
 // System V x86-64 ABI: rdi=MpInfo*, rsi=CPU directory index, rdx=stack top.
 // The trampoline aligns the stack to 16 bytes before CALL, which establishes
 // the required RSP % 16 == 8 inside wolfos_ap_stack_rust. It never returns.
