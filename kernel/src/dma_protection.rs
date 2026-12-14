@@ -7,8 +7,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::acpi_tables::TranslatedEndpoint;
-use crate::iommu_backend::VtdDomainIotlbFlushed;
+use crate::acpi_tables::{TranslatedEndpoint, TranslationClaim};
+use crate::iommu_backend::{AmdViDomainInvalidated, VtdDomainIotlbFlushed};
 
 const PAGE_SIZE: u64 = 4096;
 static NEXT_DOMAIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -104,6 +104,60 @@ struct Mapping {
 pub enum InvalidationKind {
     PublishMapping,
     RevokeMapping,
+}
+
+/// Which IOMMU family translates a domain's endpoint, from the firmware
+/// claim that resolved it (ADR-0152).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IommuFamily {
+    IntelVtd,
+    AmdVi,
+}
+
+/// Sealed backend proof that one exact request's invalidation completed.
+/// Each variant is minted only by its family's producer.
+#[derive(Debug, Eq, PartialEq)]
+pub enum InvalidationEvidence {
+    /// A completed VT-d domain IOTLB flush (ADR-0140).
+    Vtd(VtdDomainIotlbFlushed),
+    /// A completed AMD-Vi domain INVALIDATE_IOMMU_PAGES plus
+    /// COMPLETION_WAIT (ADR-0152).
+    AmdVi(AmdViDomainInvalidated),
+}
+
+impl InvalidationEvidence {
+    const fn family(&self) -> IommuFamily {
+        match self {
+            Self::Vtd(_) => IommuFamily::IntelVtd,
+            Self::AmdVi(_) => IommuFamily::AmdVi,
+        }
+    }
+
+    const fn request(&self) -> InvalidationRequest {
+        match self {
+            Self::Vtd(evidence) => evidence.request(),
+            Self::AmdVi(evidence) => evidence.request(),
+        }
+    }
+
+    const fn register_base(&self) -> u64 {
+        match self {
+            Self::Vtd(evidence) => evidence.register_base(),
+            Self::AmdVi(evidence) => evidence.register_base(),
+        }
+    }
+}
+
+impl From<VtdDomainIotlbFlushed> for InvalidationEvidence {
+    fn from(evidence: VtdDomainIotlbFlushed) -> Self {
+        Self::Vtd(evidence)
+    }
+}
+
+impl From<AmdViDomainInvalidated> for InvalidationEvidence {
+    fn from(evidence: AmdViDomainInvalidated) -> Self {
+        Self::AmdVi(evidence)
+    }
 }
 
 /// Opaque request for a backend to publish or revoke one device/domain range.
@@ -322,6 +376,7 @@ pub struct DmaDomain<const N: usize> {
     allocator: u64,
     instance: u64,
     unit_base: u64,
+    family: IommuFamily,
     address_width: u8,
     mappings: [Option<Mapping>; N],
     next_generation: u64,
@@ -365,6 +420,12 @@ impl<const N: usize> DmaDomain<N> {
         if !(32..=64).contains(&address_width) {
             return Err(DmaError::UnsupportedAddressWidth);
         }
+        let family = match endpoint.claim() {
+            TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll => {
+                IommuFamily::IntelVtd
+            }
+            TranslationClaim::IvrsSpecific | TranslationClaim::IvrsAll => IommuFamily::AmdVi,
+        };
         // Instances only identify objects. They do not publish mappings or
         // replace the caller's serialization and hardware invalidation.
         let instance = NEXT_DOMAIN_INSTANCE
@@ -376,6 +437,7 @@ impl<const N: usize> DmaDomain<N> {
             allocator,
             instance,
             unit_base,
+            family,
             address_width,
             mappings: [None; N],
             next_generation: 1,
@@ -564,13 +626,18 @@ impl<const N: usize> DmaDomain<N> {
     /// instance is refused as out of order and leaves the state unchanged.
     pub fn record_invalidation_complete(
         &mut self,
-        evidence: VtdDomainIotlbFlushed,
+        evidence: impl Into<InvalidationEvidence>,
     ) -> Result<InvalidationCompletion, DmaError> {
+        let evidence = evidence.into();
         let request = evidence.request();
         // Defense in depth: pending_mapping's exact request match already
         // covers the domain id and the unit carried in the request; the
-        // evidence's own unit must be this domain's unit as well.
-        if request.domain_id != self.domain_id || evidence.register_base() != self.unit_base {
+        // evidence's own unit and IOMMU family must be this domain's too
+        // (ADR-0152: an AMD-Vi completion never completes a VT-d domain).
+        if request.domain_id != self.domain_id
+            || evidence.register_base() != self.unit_base
+            || evidence.family() != self.family
+        {
             return Err(DmaError::InvalidationOutOfOrder);
         }
         let mut mapping = self.pending_mapping(request)?;

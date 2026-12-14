@@ -800,6 +800,18 @@ impl TranslatedEndpoint {
     ) -> Self {
         Self { segment, bus, device, function, unit_base, claim: TranslationClaim::DmarEndpoint }
     }
+
+    /// Host-test fixture for an endpoint an IVHD entry names (AMD-Vi).
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture_amdvi(
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        unit_base: u64,
+    ) -> Self {
+        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::IvrsSpecific }
+    }
 }
 
 /// Resolve the VT-d unit that translates one PCI function, with the

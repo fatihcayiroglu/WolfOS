@@ -74,6 +74,29 @@ SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
                 "stale_read_denied=1 stale_write_denied=1 source_intact=1")
+DOMAIN_PUBLISHED = "WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED request=publish domain=1 sealed=1 recorded=1"
+DOMAIN_REVOKED = "WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED request=revoke domain=1 sealed=1 recorded=1"
+DOMAIN_LEDGER = ("WOLFOS_QEMU_AMDVI_DOMAIN_LEDGER endpoint=ivrs domain=1 published=1 revoked=1 "
+                 "policy_denies_revoked=1")
+DOMAIN_PREFIXES = ("WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED ", "WOLFOS_QEMU_AMDVI_DOMAIN_LEDGER ")
+
+
+def validate_domain_ledger(output: str) -> bool:
+    """ADR-0152: the revoked mapping was published and revoked through a
+    DmaDomain ledger, each completed by exactly one sealed AMD-Vi domain
+    invalidation, in order: publish, stale hazard, revoke, ledger summary,
+    stale rejection."""
+    lines = output.splitlines()
+    domain_lines = [line for line in lines if line.startswith(DOMAIN_PREFIXES)]
+    if domain_lines != [DOMAIN_PUBLISHED, DOMAIN_REVOKED, DOMAIN_LEDGER]:
+        return False
+    if lines.count(STALE_HAZARD) != 1 or lines.count(STALE_REJECT) != 1:
+        return False
+    order = [lines.index(line) for line in
+             (DOMAIN_PUBLISHED, STALE_HAZARD, DOMAIN_REVOKED, DOMAIN_LEDGER, STALE_REJECT)]
+    return order == sorted(order)
+
+
 REQUIRED_PREFIXES = (
     "WOLFOS_QEMU_AMDVI_REGS ",
     "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK ",
@@ -184,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             or any(marker not in output for marker in REQUIRED_PREFIXES)
             or STALE_HAZARD not in output
             or STALE_REJECT not in output
+            or not validate_domain_ledger(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
@@ -197,9 +221,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     print("PASS: AMD-Vi translated an authorized EDU DMA, a cleared leaf alone left a usable "
-          "stale translation, and after INVALIDATE_IOMMU_PAGES and a completion wait the IOMMU "
-          "denied the same stale read and write; registers, bus mastering and PMM frames were "
-          "restored.")
+          "stale translation, and after a sealed domain invalidation and completion wait the "
+          "IOMMU denied the same stale read and write; the DmaDomain ledger published and "
+          "revoked the mapping only with that evidence; registers, bus mastering and PMM frames "
+          "were restored.")
     return 0
 
 

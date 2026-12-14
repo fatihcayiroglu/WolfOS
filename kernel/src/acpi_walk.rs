@@ -386,7 +386,8 @@ fn discover_inner(
                         {
                             continue;
                         }
-                        let candidate = (unit.register_base(), unit.segment(), unit.device_id());
+                        let candidate =
+                            (unit.register_base(), unit.segment(), unit.device_id(), qemu_amdvi_endpoint);
                         if qemu_amdvi_unit.is_some_and(|previous| previous != candidate) {
                             serial::write_line("WOLFOS_QEMU_AMDVI_FAIL ambiguous_ivrs_scope");
                             return false;
@@ -532,13 +533,21 @@ fn discover_inner(
     }
     #[cfg(feature = "qemu-amdvi-smoke")]
     {
-        let (FirmwareIommuBackend::AmdVi, Some((base, segment, device_id))) =
+        let (FirmwareIommuBackend::AmdVi, Some((base, segment, device_id, endpoint))) =
             (backend, qemu_amdvi_unit)
         else {
             serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_unambiguous_scoped_ivrs_unit");
             return false;
         };
-        if !crate::amdvi_qemu_smoke::verify(hhdm, memmap, base, segment, device_id, qemu_test_device) {
+        if !crate::amdvi_qemu_smoke::verify(
+            hhdm,
+            memmap,
+            base,
+            segment,
+            device_id,
+            qemu_test_device,
+            endpoint,
+        ) {
             return false;
         }
     }

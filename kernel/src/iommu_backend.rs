@@ -3239,6 +3239,182 @@ impl<'a> AmdViCommandBuffer<'a> {
     }
 }
 
+/// Memory word an AMD-Vi COMPLETION_WAIT stores into. The IOMMU writes
+/// it, so it is interior-mutable and read only with volatile loads.
+#[repr(C, align(8))]
+pub struct AmdViCompletionWord(core::cell::UnsafeCell<u64>);
+
+// SAFETY: the word is only accessed with volatile loads and stores; the
+// producer that arms it is serialized by the exclusive unit owner.
+unsafe impl Sync for AmdViCompletionWord {}
+
+impl AmdViCompletionWord {
+    pub const fn new() -> Self {
+        Self(core::cell::UnsafeCell::new(0))
+    }
+
+    fn store(&self, value: u64) {
+        // SAFETY: aligned word owned by this cell; see `Sync` above.
+        unsafe { self.0.get().write_volatile(value) };
+    }
+
+    fn load(&self) -> u64 {
+        // SAFETY: aligned word owned by this cell; see `Sync` above.
+        unsafe { self.0.get().read_volatile() }
+    }
+
+    /// Raw pointer for a host-test register model playing the IOMMU.
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> *mut u64 {
+        self.0.get()
+    }
+}
+
+/// Value the domain invalidation's completion wait stores ("WOLFINVD").
+const AMDVI_DOMAIN_INVALIDATION_MARKER: u64 = 0x5752_4f4c_4649_4e56;
+
+/// Sealed proof that this OS issued INVALIDATE_IOMMU_PAGES for every
+/// page of one exact pending request's domain (S=1, all-ones address,
+/// PDE=1) followed by a COMPLETION_WAIT, on the AMD-Vi unit it owns,
+/// while that unit was translating with the bases its token attests,
+/// and observed the command head pass both commands and the completion
+/// word hold the marker. A completion wait finishes only after every
+/// earlier command, so the marker proves the invalidation finished.
+///
+/// Minted after the request exists, neither `Clone` nor `Copy`: one
+/// invalidation completes one request. Fields are private; the only
+/// production constructor is [`invalidate_amdvi_domain`] (ADR-0152).
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct AmdViDomainInvalidated {
+    request: InvalidationRequest,
+    register_base: u64,
+    owner_epoch: u64,
+    generation: u64,
+}
+
+impl AmdViDomainInvalidated {
+    pub const fn request(&self) -> InvalidationRequest {
+        self.request
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    /// Host-test fixture for the DMA policy state machine. Not compiled
+    /// into the kernel.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(request: InvalidationRequest, register_base: u64) -> Self {
+        Self { request, register_base, owner_epoch: 0, generation: 0 }
+    }
+}
+
+/// Invalidate every cached translation of `request`'s domain on the
+/// owned AMD-Vi unit and return sealed evidence that it completed.
+///
+/// Refuses, without writing anything: a zero poll budget; an owner that
+/// is no longer live; an accessor or request for another unit; a stale
+/// or foreign bases token; a ring that is not the one the token
+/// published, or is for another segment; base registers that no longer
+/// read back as the token says; a unit that is not translating with its
+/// command buffer enabled and running (CONTROL IommuEn and CmdBufEn,
+/// STATUS CmdBufRun); a command ring that is not idle (hardware head
+/// equal to the tail register and to the ring's own tail); domain 0; and
+/// a completion address that is zero, unaligned or beyond the ring's
+/// physical width.
+/// After the tail write it refuses a poll timeout (head not reaching the
+/// new tail, or the completion word not holding the marker). On any
+/// refusal after the tail write the caller must record the invalidation
+/// as failed.
+///
+/// `completion_phys` must be the physical address of `completion`. It is
+/// caller-supplied; a wrong address cannot forge evidence, because the
+/// word is cleared before submission and only a store to it ends the
+/// wait (a wrong address times out). Command encodings are the existing
+/// [`AmdViCommandBuffer`] ones, which the QEMU smoke already exercises.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    request: InvalidationRequest,
+    max_polls: usize,
+) -> Result<AmdViDomainInvalidated, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base || request.unit_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if request.domain_id() == 0 {
+        return Err(IommuError::InvalidDomain);
+    }
+    amdvi_token_binds(owner, bases)?;
+    if ring.register_value() != bases.command_buffer_base || ring.segment != owner.segment {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE)? != bases.device_table_base
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE)? != bases.command_buffer_base
+        || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let control = regs.read64(AMDVI_REG_CONTROL)?;
+    let status = regs.read64(AMDVI_REG_STATUS)?;
+    if control == u64::MAX || status == u64::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let running = AMDVI_CONTROL_IOMMU_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+    if control & running != running || status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let head = regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)?;
+    let tail = regs.read64(AMDVI_REG_COMMAND_BUFFER_TAIL)?;
+    if head != tail || tail != u64::from(ring.tail()) {
+        return Err(IommuError::DeviceMismatch);
+    }
+    // Validate the completion address before anything enters the ring,
+    // so a refused wait never leaves a half-written command behind.
+    if completion_phys == 0
+        || completion_phys & 7 != 0
+        || completion_phys >> ring.physical_width != 0
+    {
+        return Err(IommuError::InvalidPage);
+    }
+    let head = ring.tail();
+    completion.store(0);
+    ring.invalidate_iommu_domain(request.domain_id(), head)?;
+    let new_tail = ring.completion_wait(completion_phys, AMDVI_DOMAIN_INVALIDATION_MARKER, head)?;
+    fence(Ordering::SeqCst);
+    regs.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(new_tail))?;
+    let mut done = false;
+    for _ in 0..max_polls {
+        if regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)? == u64::from(new_tail)
+            && completion.load() == AMDVI_DOMAIN_INVALIDATION_MARKER
+        {
+            done = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !done {
+        return Err(IommuError::EnableTimeout);
+    }
+    fence(Ordering::SeqCst);
+    Ok(AmdViDomainInvalidated {
+        request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        generation: bases.generation,
+    })
+}
+
 /// One page of 16-byte AMD-Vi event-log records written by the IOMMU.
 #[repr(C, align(4096))]
 pub struct AmdViEventPage {
@@ -7309,5 +7485,344 @@ mod tests {
             ),
             Err(IommuError::ForeignTable),
         );
+    }
+
+    /// Register model of one translating AMD-Vi unit whose command
+    /// processor executes INVALIDATE_IOMMU_PAGES and COMPLETION_WAIT
+    /// when the tail register is written (ADR-0152). Fault knobs model
+    /// a stalled head, a lost completion store and late state changes.
+    struct AmdRingFake {
+        base: u64,
+        bases: [u64; 3],
+        control: u64,
+        status: u64,
+        head: u64,
+        tail: u64,
+        ring: *const AmdViCommandPage,
+        completion: *mut u64,
+        completion_phys: u64,
+        executes: bool,
+        stores_completion: bool,
+        head_advances: bool,
+        executed: std::vec::Vec<[u64; 2]>,
+        writes: usize,
+    }
+
+    impl AmdRingFake {
+        fn translating(
+            base: u64,
+            bases: AmdViBasesVerified,
+            ring: &AmdViCommandBuffer<'_>,
+            completion: &AmdViCompletionWord,
+            completion_phys: u64,
+        ) -> Self {
+            Self {
+                base,
+                bases: [bases.device_table_base, bases.command_buffer_base, bases.event_log_base],
+                control: AMDVI_CONTROL_IOMMU_ENABLE
+                    | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
+                    | AMDVI_CONTROL_EVENT_LOG_ENABLE,
+                status: AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING,
+                head: u64::from(ring.tail()),
+                tail: u64::from(ring.tail()),
+                ring: &*ring.page as *const AmdViCommandPage,
+                completion: completion.as_ptr(),
+                completion_phys,
+                executes: true,
+                stores_completion: true,
+                head_advances: true,
+                executed: std::vec::Vec::new(),
+                writes: 0,
+            }
+        }
+
+        fn execute(&mut self) {
+            let mut at = self.head;
+            while at != self.tail {
+                // SAFETY: the producer wrote these entries before the tail
+                // write that triggered this call; the page outlives the model.
+                let words = unsafe { (*self.ring).entries[at as usize / AMDVI_COMMAND_BYTES].words };
+                if words[0] >> 60 == AMDVI_COMMAND_COMPLETION_WAIT >> 60
+                    && words[0] & 1 != 0
+                    && self.stores_completion
+                    && words[0] & 0x000f_ffff_ffff_fff8 == self.completion_phys
+                {
+                    // SAFETY: the completion word outlives the model.
+                    unsafe { self.completion.write_volatile(words[1]) };
+                }
+                self.executed.push(words);
+                at = (at + AMDVI_COMMAND_BYTES as u64) % MMIO_PAGE_SIZE as u64;
+            }
+            if self.head_advances {
+                self.head = self.tail;
+            }
+        }
+    }
+
+    impl IommuUnitRegisters for AmdRingFake {
+        fn register_base(&self) -> u64 {
+            self.base
+        }
+
+        fn read32(&mut self, _offset: u64) -> Result<u32, IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+
+        fn write32(&mut self, _offset: u64, _value: u32) -> Result<(), IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+
+        fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            match offset {
+                AMDVI_REG_DEVICE_TABLE_BASE => Ok(self.bases[0]),
+                AMDVI_REG_COMMAND_BUFFER_BASE => Ok(self.bases[1]),
+                AMDVI_REG_EVENT_LOG_BASE => Ok(self.bases[2]),
+                AMDVI_REG_CONTROL => Ok(self.control),
+                AMDVI_REG_STATUS => Ok(self.status),
+                AMDVI_REG_COMMAND_BUFFER_HEAD => Ok(self.head),
+                AMDVI_REG_COMMAND_BUFFER_TAIL => Ok(self.tail),
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+            self.writes += 1;
+            match offset {
+                AMDVI_REG_COMMAND_BUFFER_TAIL => {
+                    self.tail = value;
+                    if self.executes {
+                        self.execute();
+                    }
+                    Ok(())
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+    }
+
+    const AMD_BASE: u64 = 0xfed8_0000;
+    const RING_PHYS: u64 = 0x2000;
+    const COMPLETION_PHYS: u64 = 0x5008;
+
+    /// Claim and publish an AMD-Vi unit whose command-buffer base is the
+    /// ring's own register value.
+    fn amd_owned_with_ring(ring: &AmdViCommandBuffer<'_>) -> (AmdViUnitOwner, AmdViBasesVerified) {
+        let unit = declared_amdvi(AMD_BASE);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        let mut publisher = FakeUnitRegisters::amdvi(AMD_BASE, 0, Some(0));
+        let bases = publish_and_verify_amdvi_bases(
+            &mut owner,
+            &mut publisher,
+            unit,
+            0x1000,
+            ring.register_value(),
+            0x3000,
+        )
+        .unwrap();
+        (owner, bases)
+    }
+
+    fn amd_pending_publish(
+        unit_base: u64,
+        domain_id: u16,
+    ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::InvalidationRequest) {
+        use crate::dma_protection::{DmaDomain, DmaPermissions, DomainIdLease};
+        let lease = DomainIdLease::host_test_fixture(unit_base, domain_id);
+        let endpoint =
+            crate::acpi_tables::TranslatedEndpoint::host_test_fixture_amdvi(1, 0, 3, 0, unit_base);
+        let mut domain = DmaDomain::<2>::new(&endpoint, lease, 48).unwrap();
+        let (_, request) = domain
+            .map(0x1000, 0x40_000, 0x1000, DmaPermissions { device_read: true, device_write: true })
+            .unwrap();
+        (domain, request)
+    }
+
+    #[test]
+    fn amdvi_domain_invalidation_mints_evidence_that_completes_exactly_its_request() {
+        use crate::dma_protection::{DmaAccess, DmaError, InvalidationCompletion};
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let (mut domain, request) = amd_pending_publish(AMD_BASE, 5);
+        let device = request.device();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+
+        let evidence = invalidate_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+        )
+        .unwrap();
+        // Exactly the two commands, in order: all pages of domain 5
+        // (S=1, PDE=1, all-ones address), then the completion wait.
+        assert_eq!(
+            fake.executed,
+            std::vec![
+                [AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES | (5 << 32), 0x7fff_ffff_ffff_f003],
+                [AMDVI_COMMAND_COMPLETION_WAIT | COMPLETION_PHYS | 1, AMDVI_DOMAIN_INVALIDATION_MARKER],
+            ]
+        );
+        assert_eq!(fake.writes, 1);
+        assert_eq!((evidence.request(), evidence.register_base()), (request, AMD_BASE));
+        assert!(!domain.permits_access(device, 0x1000, 0x1000, DmaAccess::DeviceRead));
+        assert_eq!(domain.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
+        assert!(domain.permits_access(device, 0x1000, 0x1000, DmaAccess::DeviceRead));
+
+        // A second invalidation on the now-idle ring works and its
+        // evidence cannot complete a request that is no longer pending.
+        let again = invalidate_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+        )
+        .unwrap();
+        assert_eq!(fake.executed.len(), 4);
+        assert_eq!(domain.record_invalidation_complete(again), Err(DmaError::InvalidationOutOfOrder));
+    }
+
+    #[test]
+    fn invalidation_evidence_never_crosses_iommu_families() {
+        use crate::dma_protection::DmaError;
+        let (mut amd_domain, amd_request) = amd_pending_publish(AMD_BASE, 5);
+        assert_eq!(
+            amd_domain.record_invalidation_complete(VtdDomainIotlbFlushed::host_test_fixture(
+                amd_request,
+                AMD_BASE
+            )),
+            Err(DmaError::InvalidationOutOfOrder)
+        );
+        let (mut vtd_domain, vtd_request) = pending_publish_on(0xfeda_0000, 5);
+        assert_eq!(
+            vtd_domain.record_invalidation_complete(AmdViDomainInvalidated::host_test_fixture(
+                vtd_request,
+                0xfeda_0000
+            )),
+            Err(DmaError::InvalidationOutOfOrder)
+        );
+        // The matching family still completes each.
+        assert!(amd_domain
+            .record_invalidation_complete(AmdViDomainInvalidated::host_test_fixture(amd_request, AMD_BASE))
+            .is_ok());
+        assert!(vtd_domain
+            .record_invalidation_complete(VtdDomainIotlbFlushed::host_test_fixture(vtd_request, 0xfeda_0000))
+            .is_ok());
+    }
+
+    #[test]
+    fn amdvi_domain_invalidation_refuses_before_any_write() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (mut owner, bases) = amd_owned_with_ring(&ring);
+        let (_domain, request) = amd_pending_publish(AMD_BASE, 5);
+        let (_other_domain, foreign_request) = amd_pending_publish(0xfed8_1000, 5);
+        let fresh = |ring: &AmdViCommandBuffer<'_>| {
+            AmdRingFake::translating(AMD_BASE, bases, ring, &completion, COMPLETION_PHYS)
+        };
+        type Knob = fn(&mut AmdRingFake);
+        let cases: [(&str, Knob, IommuError); 9] = [
+            ("base readback", |f| f.bases[0] ^= 0x1000, IommuError::BasesVerificationFailed),
+            ("command buffer disabled", |f| f.control &= !AMDVI_CONTROL_COMMAND_BUFFER_ENABLE, IommuError::DeviceMismatch),
+            ("unit not translating", |f| f.control &= !AMDVI_CONTROL_IOMMU_ENABLE, IommuError::DeviceMismatch),
+            ("command buffer stopped", |f| f.status &= !AMDVI_STATUS_COMMAND_BUFFER_RUNNING, IommuError::DeviceMismatch),
+            ("ring busy", |f| f.tail += AMDVI_COMMAND_BYTES as u64, IommuError::DeviceMismatch),
+            ("ring not drained", |f| f.head = 0xff0, IommuError::DeviceMismatch),
+            ("ring tail moved", |f| { f.head += 16; f.tail += 16; }, IommuError::DeviceMismatch),
+            ("control all ones", |f| f.control = u64::MAX, IommuError::UnresponsiveRegisters),
+            ("status all ones", |f| f.status = u64::MAX, IommuError::UnresponsiveRegisters),
+        ];
+        for (name, knob, expected) in cases {
+            let mut fake = fresh(&ring);
+            knob(&mut fake);
+            let result = invalidate_amdvi_domain(
+                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+            );
+            assert_eq!(result.map(|_| ()), Err(expected), "{name}");
+            assert_eq!((fake.writes, fake.executed.len(), ring.tail()), (0, 0, 0), "{name}");
+        }
+
+        let mut fake = fresh(&ring);
+        let call = |owner: &AmdViUnitOwner,
+                        fake: &mut AmdRingFake,
+                        ring: &mut AmdViCommandBuffer<'_>,
+                        phys: u64,
+                        request,
+                        polls| {
+            invalidate_amdvi_domain(owner, &bases, fake, ring, &completion, phys, request, polls)
+                .map(|_| ())
+        };
+        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, request, 0), Err(IommuError::InvalidPollBudget));
+        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, foreign_request, 8), Err(IommuError::DeviceMismatch));
+        for phys in [0, COMPLETION_PHYS + 4, 1 << 48] {
+            assert_eq!(call(&owner, &mut fake, &mut ring, phys, request, 8), Err(IommuError::InvalidPage));
+        }
+        let mut other_unit = fresh(&ring);
+        other_unit.base = 0xfed8_1000;
+        assert_eq!(call(&owner, &mut other_unit, &mut ring, COMPLETION_PHYS, request, 8), Err(IommuError::DeviceMismatch));
+        assert_eq!((fake.writes, other_unit.writes, ring.tail()), (0, 0, 0));
+
+        // A ring other than the published one.
+        let mut other_page = AmdViCommandPage::zeroed();
+        let mut other_ring = AmdViCommandBuffer::new(&mut other_page, RING_PHYS + 0x1000, 1, 48, 0).unwrap();
+        let mut fake = fresh(&other_ring);
+        assert_eq!(
+            call(&owner, &mut fake, &mut other_ring, COMPLETION_PHYS, request, 8),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!((fake.writes, other_ring.tail()), (0, 0));
+
+        // A revoked token.
+        revoke_amdvi_bases_verified(&mut owner);
+        let mut fake = fresh(&ring);
+        assert_eq!(
+            call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, request, 8),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!((fake.writes, ring.tail()), (0, 0));
+    }
+
+    #[test]
+    fn amdvi_domain_invalidation_times_out_without_head_progress_or_completion_store() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let (_domain, request) = amd_pending_publish(AMD_BASE, 5);
+
+        // The command processor never runs: the head stays put.
+        let mut stalled = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        stalled.executes = false;
+        // A stale marker left in the word must not count: it is cleared first.
+        unsafe { completion.as_ptr().write_volatile(AMDVI_DOMAIN_INVALIDATION_MARKER) };
+        assert_eq!(
+            invalidate_amdvi_domain(&owner, &bases, &mut stalled, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+                .map(|_| ()),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(completion.load(), 0);
+
+        // The head advances but the completion store lands elsewhere.
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let mut lost = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        lost.stores_completion = false;
+        assert_eq!(
+            invalidate_amdvi_domain(&owner, &bases, &mut lost, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+                .map(|_| ()),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(lost.executed.len(), 2);
+
+        // The completion store lands but the head is not seen to pass it.
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let mut stuck_head = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        stuck_head.head_advances = false;
+        assert_eq!(
+            invalidate_amdvi_domain(&owner, &bases, &mut stuck_head, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+                .map(|_| ()),
+            Err(IommuError::EnableTimeout)
+        );
+        assert_eq!(completion.load(), AMDVI_DOMAIN_INVALIDATION_MARKER);
     }
 }

@@ -455,6 +455,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `IvrsClaim`, `DmarIsolationGroup`, `IvrsIsolationGroup` fields private
   with getters; host fixtures use `#[cfg(test)] for_test` constructors,
   so kernel code can only get a group from the resolvers.
+- feat/amdvi-domain-invalidation (ADR-0152, stacked on ADR-0151): sealed
+  `AmdViDomainInvalidated` from `invalidate_amdvi_domain` (domain flush +
+  completion wait, refuses before any write on a stale token, wrong ring,
+  undrained ring or bad completion address); `DmaDomain` is family-bound
+  and refuses cross-family evidence; the AMD-Vi QEMU proof publishes and
+  revokes through the ledger.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

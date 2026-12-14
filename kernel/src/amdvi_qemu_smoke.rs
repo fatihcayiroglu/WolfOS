@@ -30,10 +30,17 @@ use crate::iommu_backend::{
     AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_COMMAND_BUFFER_RUNNING,
     AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
-    AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget, DeclaredUnit, DmaPageTables,
+    AmdViBasesVerified, AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget,
+    AmdViUnitOwner, DeclaredUnit, DmaPageTables,
     DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
-    claim_amdvi_unit, enable_amdvi_unit_os_after_bases_verified, publish_and_verify_amdvi_bases,
-    revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
+    claim_amdvi_unit, enable_amdvi_unit_os_after_bases_verified, invalidate_amdvi_domain,
+    publish_and_verify_amdvi_bases, revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
+    AmdViCompletionWord,
+};
+use crate::acpi_tables::TranslatedEndpoint;
+use crate::dma_protection::{
+    DmaAccess, DmaDomain, DmaPermissions as PolicyPermissions, DomainIdAllocator,
+    InvalidationCompletion, PciDevice,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
@@ -160,6 +167,56 @@ fn submit_with_completion(
         && wait_command_head(window, u64::from(tail))
         // SAFETY: the IOMMU advanced the head past the completion wait.
         && unsafe { completion.read_volatile() } == marker
+}
+
+/// Complete one ledger request with sealed AMD-Vi domain-invalidation
+/// evidence (ADR-0152). A refused or timed-out invalidation is recorded
+/// failed, so the ledger keeps the range reserved and denies access.
+#[allow(clippy::too_many_arguments)]
+fn sealed_invalidate(
+    domain: &mut DmaDomain<1>,
+    request: crate::dma_protection::InvalidationRequest,
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    window: &mut IommuMmioWindow<'_>,
+    commands: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    name: &str,
+) -> Option<InvalidationCompletion> {
+    match invalidate_amdvi_domain(
+        owner,
+        bases,
+        window,
+        commands,
+        completion,
+        completion_phys,
+        request,
+        MAX_REGISTER_POLLS,
+    ) {
+        Ok(evidence) => match domain.record_invalidation_complete(evidence) {
+            Ok(completion) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_DOMAIN_INVALIDATED request={name} domain={} sealed=1 recorded=1\n",
+                    request.domain_id(),
+                ));
+                Some(completion)
+            }
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_FAIL ledger_{name}={error:?}\n"
+                ));
+                None
+            }
+        },
+        Err(error) => {
+            let _ = domain.record_invalidation_failed(request);
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL sealed_invalidation_{name}={error:?}\n"
+            ));
+            None
+        }
+    }
 }
 
 fn edu_read32(base: *mut u8, offset: usize) -> u32 {
@@ -327,6 +384,7 @@ fn prove_dma_revocation(
     hhdm: u64,
     mapper: &OffsetPageTable<'_>,
     device: PciFunction,
+    endpoint: TranslatedEndpoint,
     edu_address: pci::PciAddress,
     edu_command: u16,
     edu_mmio: *mut u8,
@@ -569,8 +627,40 @@ fn prove_dma_revocation(
                 && status & AMDVI_STATUS_EVENT_LOG_RUNNING != 0
         );
 
-    // Publish the DTE and drop any cached state for the test domain before
-    // the device may issue DMA.
+    // ADR-0152: the revoked IOVA is a ledgered mapping of a DmaDomain bound
+    // to the IVRS-resolved endpoint and a domain id leased from this unit.
+    // Its publish and revoke complete only with sealed AMD-Vi
+    // domain-invalidation evidence. The observer IOVA aliases the same
+    // frame for the proof only; the ledger refuses physical aliases, so it
+    // is not ledgered.
+    // SAFETY: aligned PMM-owned completion frame; `AmdViCompletionWord` is
+    // a repr(C, align(8)) cell over one u64 that only this probe and the
+    // IOMMU's completion store write.
+    let completion_word = unsafe { &*completion_ptr.cast::<AmdViCompletionWord>().as_ptr() };
+    let policy_device = PciDevice {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    };
+    let mut ledger = DomainIdAllocator::<1>::new(unit.register_base, DOMAIN_ID)
+        .and_then(|mut ids| ids.allocate())
+        .and_then(|lease| DmaDomain::<1>::new(&endpoint, lease, 48))
+        .and_then(|mut domain| {
+            let (lease, request) = domain.map(
+                REVOKED_IOVA,
+                target_phys,
+                PAGE_BYTES,
+                PolicyPermissions { device_read: true, device_write: true },
+            )?;
+            Ok((domain, lease, request))
+        });
+    if let Err(error) = &ledger {
+        serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL ledger={error:?}\n"));
+    }
+
+    // Publish the DTE, then complete the ledger publish with a sealed
+    // whole-domain invalidation before the device may issue DMA.
     let published = setup_ok
         && submit_with_completion(
             window,
@@ -581,15 +671,23 @@ fn prove_dma_revocation(
             "invalidate_device_table",
             |commands, head| commands.invalidate_device_table_entry(device, head),
         )
-        && submit_with_completion(
-            window,
-            &mut commands,
-            completion,
-            completion_phys,
-            COMPLETION_MARKER + 1,
-            "invalidate_iommu_domain",
-            |commands, head| commands.invalidate_iommu_domain(DOMAIN_ID, head),
-        );
+        && match (&mut ledger, &bases) {
+            (Ok((domain, _, request)), Ok(verified)) => {
+                sealed_invalidate(
+                    domain,
+                    *request,
+                    &owner,
+                    verified,
+                    window,
+                    &mut commands,
+                    completion_word,
+                    completion_phys,
+                    "publish",
+                ) == Some(InvalidationCompletion::Published)
+                    && domain.permits_access(policy_device, REVOKED_IOVA, PAGE_BYTES, DmaAccess::DeviceRead)
+            }
+            _ => false,
+        };
 
     // 1. Authorized DMA through the live translation.
     let copy_iova = REVOKED_IOVA + COPY_OFFSET as u64;
@@ -607,9 +705,27 @@ fn prove_dma_revocation(
         ));
     }
 
+    // ADR-0152: revocation starts in the ledger. The unmap reserves the
+    // range as pending until sealed invalidation evidence completes it, and
+    // only then is the leaf cleared.
+    let revoke_request = if authorized {
+        match &mut ledger {
+            Ok((domain, lease, _)) => match domain.unmap(*lease) {
+                Ok(request) => Some(request),
+                Err(error) => {
+                    serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL ledger_unmap={error:?}\n"));
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     // 2. Hazard control: clear the leaf without invalidating. A cached
     // translation that is still used shows the proof is not vacuous.
-    let leaf_cleared = authorized
+    let leaf_cleared = revoke_request.is_some()
         && tables
             .unmap_page(device, REVOKED_IOVA, target_phys, read_write)
             .is_ok();
@@ -634,16 +750,48 @@ fn prove_dma_revocation(
     // exact stale transfer pair must be denied by the IOMMU itself. QEMU 8.2
     // flushes the whole domain for INVALIDATE_IOMMU_PAGES and ignores the
     // address, so the per-IOVA encoding is covered by the host unit test.
+    // ADR-0152: the revoke goes through the ledger; its sealed whole-domain
+    // invalidation is what completes it.
     let invalidated = hazard_observed
-        && submit_with_completion(
-            window,
-            &mut commands,
-            completion,
-            completion_phys,
-            COMPLETION_MARKER + 2,
-            "invalidate_iommu_page",
-            |commands, head| commands.invalidate_iommu_page(DOMAIN_ID, REVOKED_IOVA, head),
-        );
+        && match (&mut ledger, &bases, revoke_request) {
+            (Ok((domain, _, _)), Ok(verified), Some(request)) => {
+                let revoked = sealed_invalidate(
+                    domain,
+                    request,
+                    &owner,
+                    verified,
+                    window,
+                    &mut commands,
+                    completion_word,
+                    completion_phys,
+                    "revoke",
+                );
+                let range_released = match revoked {
+                    Some(InvalidationCompletion::Revoked(range)) => {
+                        range.into_physical_range() == (target_phys, PAGE_BYTES)
+                    }
+                    _ => false,
+                };
+                let policy_denies = !domain.permits_access(
+                    policy_device,
+                    REVOKED_IOVA,
+                    PAGE_BYTES,
+                    DmaAccess::DeviceRead,
+                ) && !domain.permits_access(
+                    policy_device,
+                    REVOKED_IOVA,
+                    PAGE_BYTES,
+                    DmaAccess::DeviceWrite,
+                );
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_DOMAIN_LEDGER endpoint=ivrs domain={DOMAIN_ID} published=1 revoked={} policy_denies_revoked={}\n",
+                    u8::from(range_released),
+                    u8::from(policy_denies),
+                ));
+                range_released && policy_denies
+            }
+            _ => false,
+        };
     let stale_denied = invalidated
         && {
             target.write(SOURCE_OFFSET, pattern(STALE_SOURCE_KEY));
@@ -882,7 +1030,18 @@ pub fn verify(
     segment: u16,
     iommu_device_id: u16,
     edu_address: pci::PciAddress,
+    endpoint: TranslatedEndpoint,
 ) -> bool {
+    // ADR-0152: the DMA ledger is bound to the IVRS-resolved endpoint,
+    // which must be the EDU function on this unit.
+    if endpoint.segment() != segment
+        || endpoint.unit_base() != register_base
+        || (endpoint.bus(), endpoint.device(), endpoint.function())
+            != (edu_address.bus, edu_address.device, edu_address.function)
+    {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL endpoint_mismatch");
+        return false;
+    }
     if segment != 0
         || register_base == 0
         || register_base & (PAGE_BYTES - 1) != 0
@@ -1083,6 +1242,7 @@ pub fn verify(
                             hhdm,
                             &mapper,
                             device,
+                            endpoint,
                             edu_address,
                             edu.command,
                             EDU_TEST_SLOT as *mut u8,

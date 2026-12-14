@@ -65,7 +65,8 @@ class TestAmdViSmoke(unittest.TestCase):
                 "claim=specific source=ivrs")
     COMPLETE = [ENDPOINT, UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.SHUTDOWN_VERIFIED,
                 smoke.FRAMES_RELEASED,
-                smoke.STALE_HAZARD, smoke.STALE_REJECT,
+                smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
+                smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
                 *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
 
     def run_with_serial(self, lines, exit_code=None):
@@ -99,6 +100,33 @@ class TestAmdViSmoke(unittest.TestCase):
         reused = smoke.STALE_REJECT.replace("stale_write_denied=1", "stale_write_denied=0")
         lines = [reused if line == smoke.STALE_REJECT else line for line in self.COMPLETE]
         self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_domain_ledger_needs_sealed_publish_and_revoke_in_order(self):
+        def without(line):
+            return [entry for entry in self.COMPLETE if entry != line]
+
+        swapped = [*self.COMPLETE]
+        publish, revoke = swapped.index(smoke.DOMAIN_PUBLISHED), swapped.index(smoke.DOMAIN_REVOKED)
+        swapped[publish], swapped[revoke] = swapped[revoke], swapped[publish]
+        early_revoke = without(smoke.DOMAIN_REVOKED)
+        early_revoke.insert(early_revoke.index(smoke.STALE_HAZARD), smoke.DOMAIN_REVOKED)
+        late_ledger = without(smoke.DOMAIN_LEDGER)
+        late_ledger.insert(late_ledger.index(smoke.STALE_REJECT) + 1, smoke.DOMAIN_LEDGER)
+        for lines in (
+            swapped,
+            early_revoke,
+            late_ledger,
+            [*self.COMPLETE, smoke.DOMAIN_REVOKED],
+            [*self.COMPLETE, smoke.STALE_HAZARD],
+            [line.replace("sealed=1", "sealed=0") if line == smoke.DOMAIN_REVOKED else line
+             for line in self.COMPLETE],
+            [line.replace("policy_denies_revoked=1", "policy_denies_revoked=0")
+             if line == smoke.DOMAIN_LEDGER else line for line in self.COMPLETE],
+            [line.replace("domain=1", "domain=2") if line == smoke.DOMAIN_PUBLISHED else line
+             for line in self.COMPLETE],
+        ):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
 
     def test_failure_or_unexpected_event_or_bad_exit_fails(self):
         for extra in ("WOLFOS_QEMU_AMDVI_FAIL sample", "WOLFOS_QEMU_AMDVI_EVENT_OTHER raw=[]"):
