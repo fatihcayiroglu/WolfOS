@@ -404,6 +404,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `DmaDomain` to its device's IOMMU unit base; the flush and the ledger
   both refuse another unit. Smoke evidence line gains `unit=…`, checked
   against the detected VT-d base. The base is not yet a sealed DMAR claim.
+- feat/domain-id-lifecycle (ADR-0142, stacked on ADR-0141) adds
+  `DomainIdAllocator`: `DmaDomain::new` takes a `DomainIdLease`, and an id
+  returns only via `DmaDomain::retire` with no mapping outstanding. Smoke
+  line `WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED`.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

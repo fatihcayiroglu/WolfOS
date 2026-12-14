@@ -22,7 +22,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
     DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, InvalidationCompletion,
-    InvalidationRequest, PciDevice, RevokedDmaRange,
+    DomainIdAllocator, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
@@ -311,7 +311,8 @@ fn verify_mapping_revocation(
     };
     // ADR-0141: bind the domain to the unit the boot path resolved from
     // the DMAR scope for this endpoint (the unit this smoke owns).
-    let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48, unit.register_base)?;
+    let mut domain_ids = DomainIdAllocator::<1>::new(unit.register_base, TEST_DOMAIN)?;
+    let mut domain = DmaDomain::<1>::new(policy_device, domain_ids.allocate()?, 48)?;
     let mut bus_master_may_be_enabled = false;
     let result = (|| -> Result<RevokedDmaRange, SetupError> {
         let (lease, publish) = domain.map(
@@ -488,6 +489,22 @@ fn verify_mapping_revocation(
     {
         return Err(SetupError::Device);
     }
+    // ADR-0142: the domain id returns only as a retirement minted with no
+    // mapping outstanding, and only to the allocator that leased it. The
+    // id is then the one leased again; while leased, none is free.
+    let exhausted_while_leased = domain_ids.allocate().is_err();
+    let retired = domain.retire().map_err(|(_, error)| error)?;
+    let retired_id = retired.domain_id();
+    domain_ids.release(retired)?;
+    let reused = domain_ids.allocate()?;
+    if !exhausted_while_leased || retired_id != TEST_DOMAIN || reused.domain_id() != TEST_DOMAIN {
+        return Err(SetupError::Device);
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain={} unit={:#x} outstanding=0 released=1 released_only_after_revoke=1\n",
+        retired_id,
+        unit.register_base,
+    ));
     serial::write_line(
         "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0",
     );

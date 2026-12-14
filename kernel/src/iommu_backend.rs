@@ -5609,9 +5609,10 @@ mod tests {
         unit_base: u64,
         domain_id: u16,
     ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::InvalidationRequest) {
-        use crate::dma_protection::{DmaDomain, DmaPermissions, PciDevice};
+        use crate::dma_protection::{DmaDomain, DmaPermissions, DomainIdLease, PciDevice};
         let device = PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
-        let mut domain = DmaDomain::<2>::new(device, domain_id, 48, unit_base).unwrap();
+        let lease = DomainIdLease::host_test_fixture(unit_base, domain_id);
+        let mut domain = DmaDomain::<2>::new(device, lease, 48).unwrap();
         let (_, request) = domain
             .map(0x1000, 0x40_000, 0x1000, DmaPermissions { device_read: true, device_write: false })
             .unwrap();

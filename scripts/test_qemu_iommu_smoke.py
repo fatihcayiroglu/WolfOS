@@ -15,6 +15,10 @@ IOTLB_EVIDENCE_LINE = (
     "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain revoke=domain "
     "sealed=1 caller_asserted=0"
 )
+RETIRED_LINE = (
+    "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain=1 unit=0xfed90000 outstanding=0 released=1 "
+    "released_only_after_revoke=1"
+)
 PROGRAM = (
     "WOLFOS_QEMU_IOMMU_PROGRAM_OK root=0x65000 context=0x66000 device=0000:00:02.0 "
     "root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
@@ -51,6 +55,7 @@ WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:1f.2
 WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0
 {IOTLB_EVIDENCE_LINE}
 {FAULT}
+{RETIRED_LINE}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
 WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0
 {smoke.STALE_SUMMARY}
@@ -355,6 +360,25 @@ class TestIommuSmoke(unittest.TestCase):
             IOTLB_EVIDENCE_LINE, IOTLB_EVIDENCE_LINE + "\n" + IOTLB_EVIDENCE_LINE)), 1)
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
             IOTLB_EVIDENCE_LINE + "\n" + FAULT, FAULT + "\n" + IOTLB_EVIDENCE_LINE)), 1)
+
+    def test_domain_id_must_be_retired_once_after_the_revocation(self):
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(RETIRED_LINE + "\n", "")), 1)
+        for bad in (
+            RETIRED_LINE.replace("outstanding=0", "outstanding=1"),
+            RETIRED_LINE.replace("released=1 ", "released=0 "),
+            RETIRED_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
+            RETIRED_LINE.replace("released_only_after_revoke=1", "released_only_after_revoke=0"),
+            RETIRED_LINE + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with_serial(
+                    COMPLETE_SERIAL.replace(RETIRED_LINE, bad)), 1)
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            RETIRED_LINE, RETIRED_LINE + "\n" + RETIRED_LINE)), 1)
+        # Retired before the stale-translation proof: out of order.
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            FAULT + "\n" + RETIRED_LINE, RETIRED_LINE + "\n" + FAULT)), 1)
 
     def test_global_escalation_is_accepted_as_flush_evidence(self):
         line = IOTLB_EVIDENCE_LINE.replace("publish=domain revoke=domain",

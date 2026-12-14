@@ -46,6 +46,9 @@ STALE_REJECT = "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK"
 STALE_SUMMARY = f"{STALE_REJECT} stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0"
 PROGRAM = "WOLFOS_QEMU_IOMMU_PROGRAM_OK"
 IOTLB_EVIDENCE = "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE"
+DOMAIN_RETIRED = "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED"
+DOMAIN_RETIRED_LINE = (f"{DOMAIN_RETIRED} domain=1 unit={{base}} outstanding=0 released=1 "
+                       "released_only_after_revoke=1")
 IOTLB_EVIDENCE_FIELDS = re.compile(
     r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=(0x[0-9a-f]+) publish=(domain|global) "
     r"revoke=(domain|global) sealed=1 caller_asserted=0"
@@ -272,6 +275,17 @@ def validate_iotlb_evidence(output: str) -> bool:
     return fields.group(1) == DETECTED_VTD_BASE and evidence[0] < faults[0]
 
 
+def validate_domain_retired(output: str) -> bool:
+    """ADR-0142: the test domain's id went back to its allocator exactly
+    once, after the revocation and its stale-fault proof, with nothing
+    outstanding, on the detected unit."""
+    lines = output.splitlines()
+    retired = [i for i, line in enumerate(lines) if DOMAIN_RETIRED in line]
+    faults = [i for i, line in enumerate(lines) if STALE_FAULT in line]
+    return (len(retired) == 1 and len(faults) == 1 and faults[0] < retired[0]
+            and lines[retired[0]] == DOMAIN_RETIRED_LINE.format(base=DETECTED_VTD_BASE))
+
+
 def main(argv=None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if len(arguments) != 1 or not Path(arguments[0]).is_file():
@@ -313,6 +327,7 @@ def main(argv=None) -> int:
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
             or not validate_stale_fault(output)
             or not validate_iotlb_evidence(output)
+            or not validate_domain_retired(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_mcfg(output)
