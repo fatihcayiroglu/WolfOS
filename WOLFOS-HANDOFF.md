@@ -307,6 +307,18 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   the production validators in place of caller gate counts
   (PROGRESS.md checkpoint 83).
 
+  Follow-up (2026-12-14, cloud session): #471's first QEMU run
+  stopped because the DMA-isolation stage left its fault record
+  pending; that stage now clears it (`fault_cleared=1`). Then
+  feat/vtd-ir-sealed-evidence (ADR-0125, stacked on #471) replaces
+  `GateCounts` with `OsRemappedInterrupts`, minted only from live
+  owners, live `VtdIrEnabled` tokens and a register re-check, and
+  moves the IR generation into the ownership table so a token dies
+  with its unit's shutdown even at the generation limit. AMD-Vi DMA
+  stays denied (no IR producer). Next: a production caller that
+  mints the evidence, and AMD-Vi IR only from verified sources
+  (PROGRESS.md checkpoint 84).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

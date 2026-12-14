@@ -687,15 +687,22 @@ fn tokens_die_on_every_new_generation_or_owner() {
     }
     disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
     drop(owner);
-    // A new owner reaching the same generation still refuses the
-    // earlier owner's token.
+    // The IR generation is per unit, not per owner: a new owner
+    // never sees an earlier generation again (ADR-0125).
     let mut owner = claim_vtd_unit(unit()).unwrap();
     let mut fresh = Fake::new();
     let third = enable_vtd_interrupt_remapping(&mut owner, &mut fresh, unit(), 8).unwrap();
-    assert_eq!(third.generation(), first.generation());
+    assert!(third.generation() > second.generation());
     let before = fresh.accesses;
     assert_eq!(
         recheck_vtd_ir_enabled(&owner, &mut fresh, unit(), &first),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    // Even with the live generation, the earlier owner's epoch
+    // refuses the token.
+    let earlier_owner = VtdIrEnabled { owner_epoch: first.owner_epoch, ..third };
+    assert_eq!(
+        recheck_vtd_ir_enabled(&owner, &mut fresh, unit(), &earlier_owner),
         Err(IommuError::BasesVerificationFailed)
     );
     assert_eq!(fresh.accesses, before);
@@ -845,13 +852,13 @@ fn removal_needs_the_same_token_and_an_unchanged_entry() {
     fake.irt[3][0] ^= 1 << 16;
     disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
     drop(owner);
-    // A new owner that reaches the same generation cannot remove
-    // the earlier owner's entry.
+    // A handle carrying the live generation but another owner's
+    // epoch cannot remove the entry.
     let mut owner = claim_vtd_unit(unit()).unwrap();
     let mut fresh = Fake::new();
     let third = enable_vtd_interrupt_remapping(&mut owner, &mut fresh, unit(), 8).unwrap();
     let mine = install_vtd_irte(&mut owner, &mut fresh, unit(), &third, 3, 0x41, 0, EDU_SID, 8).unwrap();
-    assert_eq!(third.generation(), first.generation());
+    assert!(third.generation() > second.generation());
     let foreign = VtdIrteInstalled { owner_epoch: mine.owner_epoch + 1, ..mine };
     assert_eq!(
         remove_vtd_irte(&mut owner, &mut fresh, unit(), &third, foreign, 8),
@@ -869,4 +876,254 @@ fn removal_needs_the_same_token_and_an_unchanged_entry() {
         remove_vtd_irte(&mut owner, &mut fresh, unit(), &third, mine, 8),
         Err(IommuError::InvalidationQueueError)
     );
+}
+
+fn second_unit() -> DeclaredUnit {
+    DeclaredUnit { segment: 0, register_base: BASE + 0x1000, physical_address_width: 48 }
+}
+
+fn fake_at(base: u64) -> Fake {
+    let mut fake = Fake::new();
+    fake.base = base;
+    fake
+}
+
+fn declared_pair() -> super::super::DeclaredUnits {
+    let mut declared = super::super::DeclaredUnits::dmar();
+    declared.push(unit());
+    declared.push(second_unit());
+    declared
+}
+
+#[test]
+fn ir_evidence_covers_the_complete_declared_set_and_goes_stale() {
+    let _guard = amdvi_state_guard();
+    let mut first = claim_vtd_unit(unit()).unwrap();
+    let mut second = claim_vtd_unit(second_unit()).unwrap();
+    let (mut fa, mut fb) = (fake_at(BASE), fake_at(BASE + 0x1000));
+    let ta = enable_vtd_interrupt_remapping(&mut first, &mut fa, unit(), 8).unwrap();
+    let tb = enable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+    let declared = declared_pair();
+
+    let evidence = vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb], &declared,
+    )
+    .unwrap();
+    assert_eq!((evidence.remapped(), evidence.declared()), (2, 2));
+    assert_eq!(evidence.family(), FirmwareIommuBackend::IntelVtd);
+    assert!(evidence.is_current());
+    let both = OsEnabledUnits::test_fixture(
+        FirmwareIommuBackend::IntelVtd, 2, 2, &[(0, BASE + 0x1000), (0, BASE)], false,
+    );
+    assert!(evidence.covers_same_units(&both));
+    for other in [
+        OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(0, BASE)], false),
+        OsEnabledUnits::test_fixture(
+            FirmwareIommuBackend::IntelVtd, 2, 2, &[(0, BASE), (0, BASE + 0x2000)], false,
+        ),
+        OsEnabledUnits::test_fixture(
+            FirmwareIommuBackend::IntelVtd, 2, 2, &[(0, BASE), (1, BASE + 0x1000)], false,
+        ),
+    ] {
+        assert!(!evidence.covers_same_units(&other));
+    }
+
+    // Disabling IR on either unit makes the evidence stale; a fresh
+    // enable does not bring it back.
+    disable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+    assert!(!evidence.is_current());
+    // QEMU latches IRTPS, so a re-enable needs a reset unit: a
+    // fresh fake at the same base stands in for it.
+    let mut fb = fake_at(BASE + 0x1000);
+    let tb2 = enable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+    assert!(!evidence.is_current());
+    let renewed = vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb2], &declared,
+    )
+    .unwrap();
+    assert!(renewed.is_current());
+    // Dropping a live owner poisons the unit: stale.
+    drop(first);
+    assert!(!renewed.is_current());
+    disable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+}
+
+#[test]
+fn ir_evidence_refuses_incomplete_foreign_or_stale_inputs_before_access() {
+    let _guard = amdvi_state_guard();
+    let mut first = claim_vtd_unit(unit()).unwrap();
+    let mut second = claim_vtd_unit(second_unit()).unwrap();
+    let (mut fa, mut fb) = (fake_at(BASE), fake_at(BASE + 0x1000));
+    let ta = enable_vtd_interrupt_remapping(&mut first, &mut fa, unit(), 8).unwrap();
+    let tb = enable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+    let declared = declared_pair();
+    let (before_a, before_b) = (fa.accesses, fb.accesses);
+
+    // One unit of two declared, or an empty declared set.
+    assert_eq!(
+        vtd_interrupt_remapping_evidence(&[&first], &mut [&mut fa], &[&ta], &declared).err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    assert_eq!(
+        vtd_interrupt_remapping_evidence::<Fake>(&[], &mut [], &[], &super::super::DeclaredUnits::dmar())
+            .err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    // Out of declared order (owner, platform and token all swapped).
+    assert!(vtd_interrupt_remapping_evidence(
+        &[&second, &first], &mut [&mut fb, &mut fa], &[&tb, &ta], &declared,
+    )
+    .is_err());
+    // A token of the other unit.
+    assert!(vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&tb, &tb], &declared,
+    )
+    .is_err());
+    // A good first unit does not let a bad second token through:
+    // every token is checked before any unit is read.
+    assert!(vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &ta], &declared,
+    )
+    .is_err());
+    // A surplus token.
+    assert_eq!(
+        vtd_interrupt_remapping_evidence(
+            &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb, &tb], &declared,
+        )
+        .err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    // A token from another segment with this unit's owner state.
+    let other_segment = VtdIrEnabled { segment: 1, ..ta };
+    assert_eq!(
+        vtd_interrupt_remapping_evidence(
+            &[&first, &second], &mut [&mut fa, &mut fb], &[&other_segment, &tb], &declared,
+        )
+        .err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    assert_eq!((fa.accesses, fb.accesses), (before_a, before_b));
+
+    // Live registers that no longer show IR refuse: no evidence.
+    fb.gsts &= !VTD_GSTS_IRES;
+    assert!(vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb], &declared,
+    )
+    .is_err());
+    fb.gsts |= VTD_GSTS_IRES;
+    fb.irta ^= 1 << 12;
+    assert_eq!(
+        vtd_interrupt_remapping_evidence(
+            &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb], &declared,
+        )
+        .err(),
+        Some(IommuError::BasesVerificationFailed)
+    );
+    fb.irta ^= 1 << 12;
+    // A revoked token (IR disabled since) refuses before access.
+    disable_vtd_interrupt_remapping(&mut first, &mut fa, unit(), 8).unwrap();
+    let before = fa.accesses;
+    assert_eq!(
+        vtd_interrupt_remapping_evidence(
+            &[&first, &second], &mut [&mut fa, &mut fb], &[&ta, &tb], &declared,
+        )
+        .err(),
+        Some(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(fa.accesses, before);
+    // The same inputs with live tokens still mint: each refusal
+    // above was the input's.
+    let mut fa = fake_at(BASE);
+    let ta2 = enable_vtd_interrupt_remapping(&mut first, &mut fa, unit(), 8).unwrap();
+    assert!(vtd_interrupt_remapping_evidence(
+        &[&first, &second], &mut [&mut fa, &mut fb], &[&ta2, &tb], &declared,
+    )
+    .is_ok());
+    disable_vtd_interrupt_remapping(&mut first, &mut fa, unit(), 8).unwrap();
+    disable_vtd_interrupt_remapping(&mut second, &mut fb, second_unit(), 8).unwrap();
+}
+
+#[test]
+fn a_token_at_the_generation_limit_dies_with_its_shutdown() {
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = Fake::new();
+    let slot = owner.slot;
+    VTD_OWNERSHIP.ir_generations[slot]
+        .store(super::super::OWNERSHIP_COUNTER_LIMIT - 1, core::sync::atomic::Ordering::SeqCst);
+    let last = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(last.generation(), super::super::OWNERSHIP_COUNTER_LIMIT);
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    // Shutdown drove the counter to its terminal value: the token
+    // at the limit is dead and no further enable is possible.
+    assert_eq!(owner.ir_generation(), u64::MAX);
+    let before = fake.accesses;
+    assert_eq!(
+        recheck_vtd_ir_enabled(&owner, &mut fake, unit(), &last),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(
+        enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).err(),
+        Some(IommuError::PublicationGenerationExhausted)
+    );
+    assert_eq!(fake.accesses, before);
+    // A new owner of the same unit inherits the exhausted counter.
+    drop(owner);
+    let mut next = claim_vtd_unit(unit()).unwrap();
+    assert_eq!(
+        enable_vtd_interrupt_remapping(&mut next, &mut fake, unit(), 8).err(),
+        Some(IommuError::PublicationGenerationExhausted)
+    );
+}
+
+/// The cover check pairs the IR evidence's units with the
+/// translation evidence's units in both directions, so a repeated
+/// unit on either side never stands in for a missing one.
+#[test]
+fn ir_evidence_cover_check_matches_units_both_ways() {
+    let vtd = FirmwareIommuBackend::IntelVtd;
+    let (a, b) = ((0u16, BASE), (0u16, BASE + 0x1000));
+    let both = OsEnabledUnits::test_fixture(vtd, 2, 2, &[a, b], false);
+    let doubled = OsEnabledUnits::test_fixture(vtd, 2, 2, &[a, a], false);
+    let ir = |units: &[(u16, u64)]| OsRemappedInterrupts::test_fixture(vtd, 2, 2, units, false);
+    assert!(ir(&[a, b]).covers_same_units(&both));
+    assert!(ir(&[b, a]).covers_same_units(&both));
+    assert!(!ir(&[a, a]).covers_same_units(&both));
+    assert!(!ir(&[a, b]).covers_same_units(&doubled));
+    assert!(!ir(&[a]).covers_same_units(&both));
+    assert!(!ir(&[(1, BASE), b]).covers_same_units(&both));
+    // Equal sets only: a repeated unit cannot pad a shorter list,
+    // and a segment must match in each direction on its own.
+    let one = OsEnabledUnits::test_fixture(vtd, 1, 1, &[a], false);
+    assert!(!ir(&[a, a]).covers_same_units(&one));
+    assert!(!ir(&[a, (1, BASE)]).covers_same_units(&doubled));
+}
+
+/// Evidence that names no unit, or another backend, is never
+/// current, whatever the ownership table says.
+#[test]
+fn ir_evidence_without_vtd_units_is_never_current() {
+    let empty = OsRemappedInterrupts {
+        family: FirmwareIommuBackend::IntelVtd,
+        remapped: 0,
+        declared: 0,
+        unit_count: 0,
+        segments: [0; MAX_DETECTED_IOMMU_UNITS],
+        register_bases: [0; MAX_DETECTED_IOMMU_UNITS],
+        bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
+        fixture_current: None,
+    };
+    assert!(!empty.is_current());
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = fake_at(BASE);
+    let token = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    let mut declared = super::super::DeclaredUnits::dmar();
+    declared.push(unit());
+    let live = vtd_interrupt_remapping_evidence(&[&owner], &mut [&mut fake], &[&token], &declared)
+        .unwrap();
+    assert!(live.is_current());
+    let foreign = OsRemappedInterrupts { family: FirmwareIommuBackend::AmdVi, ..live };
+    assert!(!foreign.is_current());
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
 }

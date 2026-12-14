@@ -15,9 +15,10 @@
 //! IR is on, but hardware with CFI clear blocks them.
 
 use super::{
-    DeclaredUnit, IommuError, IommuUnitRegisters, VTD_REG_ECAP, VTD_REG_FSTS,
-    VTD_REG_GCMD, VTD_REG_GSTS, VtdUnitOwner, check_unit_identity, vtd_owner_binds,
-    vtd_owner_is_live,
+    DeclaredUnit, DeclaredUnits, FirmwareIommuBackend, IommuError, IommuUnitRegisters,
+    MAX_DETECTED_IOMMU_UNITS, OsEnabledUnits, UNBOUND_UNIT, UnitBinding, VTD_OWNERSHIP,
+    VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VtdUnitOwner, check_unit_identity,
+    materialize_declared, vtd_owner_binds, vtd_owner_is_live,
 };
 use crate::vtd_ir::{
     VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
@@ -253,7 +254,7 @@ pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     if owner.ir_may_be_live {
         return Err(IommuError::UnitAlreadyEnabled);
     }
-    if owner.ir_generation >= super::OWNERSHIP_COUNTER_LIMIT {
+    if owner.ir_generation() >= super::OWNERSHIP_COUNTER_LIMIT {
         return Err(IommuError::PublicationGenerationExhausted);
     }
     let ecap = platform.read64(VTD_REG_ECAP)?;
@@ -285,10 +286,12 @@ pub fn enable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     if platform.read64(VTD_REG_IQH)? & IQH_MASK != 0 {
         return Err(IommuError::DeviceMismatch);
     }
-    owner.ir_generation += 1;
+    // The owner is exclusive and the limit was checked above, so
+    // this mint cannot be refused; it still goes through the
+    // non-wrapping counter.
+    let generation = super::VTD_OWNERSHIP.mint_ir_generation(owner.slot)?;
     owner.ir_may_be_live = true;
     owner.queue_tail = 0;
-    let generation = owner.ir_generation;
     match enable_steps(owner, platform, unit, start, irta, iqa, max_polls) {
         Ok(()) => Ok(VtdIrEnabled {
             register_base: unit.register_base,
@@ -350,7 +353,7 @@ fn enable_steps<P: VtdIrPlatform>(
     if gsts & VTD_GSTS_QIES == 0 {
         return Err(IommuError::DeviceMismatch);
     }
-    let cookie = (owner.ir_generation as u32) | 1;
+    let cookie = (owner.ir_generation() as u32) | 1;
     submit_and_wait(owner, platform, width, &[vtd_iec_global()], cookie, max_polls)?;
     let gsts = read_gsts(platform)?;
     if gsts != start | VTD_GSTS_QIES | VTD_GSTS_IRTPS {
@@ -372,7 +375,7 @@ fn token_binds(owner: &VtdUnitOwner, token: &VtdIrEnabled) -> Result<(), IommuEr
     }
     // Every path that clears `ir_may_be_live` advances the
     // generation first, so the generation alone revokes.
-    if token.owner_epoch != owner.epoch || token.generation != owner.ir_generation {
+    if token.owner_epoch != owner.epoch || token.generation != owner.ir_generation() {
         return Err(IommuError::BasesVerificationFailed);
     }
     Ok(())
@@ -425,9 +428,9 @@ pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     vtd_owner_binds(owner, platform, unit)?;
     check_unit_identity(platform, unit)?;
     // Revoke first: no token may outlive the start of a shutdown.
-    if owner.ir_generation < super::OWNERSHIP_COUNTER_LIMIT {
-        owner.ir_generation += 1;
-    }
+    // Saturates at the terminal value, so a token minted at the
+    // counter limit dies here too.
+    super::VTD_OWNERSHIP.advance_ir_generation(owner.slot);
     let gsts = read_gsts(platform)?;
     if gsts & VTD_GSTS_IRES != 0 {
         let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_IRE, false).map_err(|_| IommuError::DeviceMismatch)?;
@@ -437,7 +440,7 @@ pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
     }
     let gsts = read_gsts(platform)?;
     if gsts & VTD_GSTS_QIES != 0 {
-        let cookie = (owner.ir_generation as u32) | 1;
+        let cookie = (owner.ir_generation() as u32) | 1;
         submit_and_wait(owner, platform, unit.physical_address_width, &[], cookie, max_polls)?;
         let gsts = read_gsts(platform)?;
         let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_QIE, false).map_err(|_| IommuError::DeviceMismatch)?;
@@ -510,7 +513,7 @@ fn write_irte_and_invalidate<P: VtdIrPlatform>(
     if platform.read_irte(usize::from(index)) != entry {
         return Err(IommuError::CorruptTable);
     }
-    let cookie = (owner.ir_generation as u32) | 1;
+    let cookie = (owner.ir_generation() as u32) | 1;
     submit_and_wait(owner, platform, unit.physical_address_width, &[iec], cookie, max_polls)
 }
 
@@ -582,6 +585,173 @@ pub fn remove_vtd_irte<P: VtdIrPlatform>(
         max_polls,
     )?;
     Ok(installed.index)
+}
+
+/// Sealed interrupt-remapping evidence for a complete declared VT-d
+/// set (ADR-0125): every declared unit has a live owner and a
+/// `VtdIrEnabled` token, and each unit's registers read back IRES,
+/// QIES and IRTPS with the token's IRTA and IQA at the moment of
+/// minting. Each unit's owner epoch and IR generation are recorded,
+/// so the evidence goes stale as soon as any unit's IR is disabled
+/// or rolled back, its owner is dropped or the unit is poisoned
+/// ([`Self::is_current`]). Fields are private and the producer below
+/// is the only kernel constructor, so validators consume this value
+/// instead of caller-supplied counts.
+///
+/// What it does not prove: that every interrupt source of a device
+/// is in remappable format, or that firmware left no compatibility
+/// path open (CFIS). Those belong to the source-programming side.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OsRemappedInterrupts {
+    family: FirmwareIommuBackend,
+    remapped: u32,
+    declared: u32,
+    unit_count: usize,
+    segments: [u16; MAX_DETECTED_IOMMU_UNITS],
+    register_bases: [u64; MAX_DETECTED_IOMMU_UNITS],
+    bindings: [UnitBinding; MAX_DETECTED_IOMMU_UNITS],
+    /// Host-test fixtures only: fixed currency for consumers outside
+    /// this module that cannot own real units.
+    #[cfg(test)]
+    fixture_current: Option<bool>,
+}
+
+impl OsRemappedInterrupts {
+    /// Units whose interrupt remapping this OS enabled and re-checked.
+    pub const fn remapped(self) -> u32 {
+        self.remapped
+    }
+
+    /// Declared units covered by the producing call (complete set).
+    pub const fn declared(self) -> u32 {
+        self.declared
+    }
+
+    /// Backend family of the producer that minted this evidence.
+    pub const fn family(self) -> FirmwareIommuBackend {
+        self.family
+    }
+
+    /// Exactly the same units, by segment and register base, as the
+    /// translation-enable result `units`: interrupt remapping is
+    /// required on every unit that translates DMA, and evidence for
+    /// a different set proves nothing about this one.
+    pub fn covers_same_units(&self, units: &OsEnabledUnits) -> bool {
+        let mine = &self.register_bases[..self.unit_count];
+        let theirs = &units.register_bases[..units.unit_count];
+        self.unit_count != 0
+            && self.unit_count == units.unit_count
+            && (0..self.unit_count).all(|i| {
+                (0..units.unit_count).any(|j| {
+                    mine[i] == theirs[j] && self.segments[i] == units.segments[j]
+                })
+            })
+            // Both directions, so a repeated unit on either side
+            // cannot stand in for a missing one.
+            && (0..units.unit_count).all(|j| {
+                (0..self.unit_count).any(|i| {
+                    mine[i] == theirs[j] && self.segments[i] == units.segments[j]
+                })
+            })
+    }
+
+    /// Whether the IR enable this evidence attests is still in force
+    /// as far as the OS's ownership state shows: every unit's owner
+    /// live under the same epoch and its IR generation unchanged.
+    /// Not a register readback.
+    pub fn is_current(&self) -> bool {
+        #[cfg(test)]
+        if let Some(current) = self.fixture_current {
+            return current;
+        }
+        self.family == FirmwareIommuBackend::IntelVtd
+            && self.unit_count != 0
+            && self.bindings[..self.unit_count]
+                .iter()
+                .all(|binding| VTD_OWNERSHIP.ir_binding_current(binding))
+    }
+
+    /// Host-test fixture for the DMA validator's tests. Not compiled
+    /// into any kernel build; current unless `stale`.
+    #[cfg(test)]
+    pub fn test_fixture(
+        family: FirmwareIommuBackend,
+        remapped: u32,
+        declared: u32,
+        units: &[(u16, u64)],
+        stale: bool,
+    ) -> Self {
+        let mut fixture = Self {
+            family,
+            remapped,
+            declared,
+            unit_count: units.len(),
+            segments: [0; MAX_DETECTED_IOMMU_UNITS],
+            register_bases: [0; MAX_DETECTED_IOMMU_UNITS],
+            bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
+            fixture_current: Some(!stale),
+        };
+        for (index, &(segment, register_base)) in units.iter().enumerate() {
+            fixture.segments[index] = segment;
+            fixture.register_bases[index] = register_base;
+        }
+        fixture
+    }
+}
+
+/// Mint [`OsRemappedInterrupts`] for the complete declared VT-d set.
+///
+/// `owners[i]`, `platforms[i]` and `tokens[i]` must belong to the
+/// i-th declared unit in `DeclaredUnits` order. Phase one, with no
+/// register access: the set must be complete (no overflow or
+/// conflicting repeat), every slice the same length, and every owner
+/// live and bound to its unit with a token minted under it at the
+/// unit's current IR generation. Phase two re-checks each unit's
+/// live registers ([`recheck_vtd_ir_enabled`]). Phase three confirms
+/// no binding changed while phase two ran. Any refusal mints
+/// nothing; there is no partial evidence.
+pub fn vtd_interrupt_remapping_evidence<P: VtdIrPlatform>(
+    owners: &[&VtdUnitOwner],
+    platforms: &mut [&mut P],
+    tokens: &[&VtdIrEnabled],
+    declared: &DeclaredUnits,
+) -> Result<OsRemappedInterrupts, IommuError> {
+    let mut list = [DeclaredUnit { segment: 0, register_base: 0, physical_address_width: 48 };
+        MAX_DETECTED_IOMMU_UNITS];
+    let count = materialize_declared(declared, &mut list)?;
+    if count == 0 || owners.len() != count || platforms.len() != count || tokens.len() != count {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let mut evidence = OsRemappedInterrupts {
+        family: FirmwareIommuBackend::IntelVtd,
+        remapped: 0,
+        declared: count as u32,
+        unit_count: count,
+        segments: [0; MAX_DETECTED_IOMMU_UNITS],
+        register_bases: [0; MAX_DETECTED_IOMMU_UNITS],
+        bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
+        #[cfg(test)]
+        fixture_current: None,
+    };
+    for (i, unit) in list[..count].iter().enumerate() {
+        let (owner, token) = (owners[i], tokens[i]);
+        vtd_owner_binds(owner, &*platforms[i], *unit)?;
+        // The owner is this unit's (above) and the token this
+        // owner's, so the token's base and segment are the unit's.
+        token_binds(owner, token)?;
+        evidence.segments[i] = unit.segment;
+        evidence.register_bases[i] = unit.register_base;
+        evidence.bindings[i] =
+            UnitBinding { slot: owner.slot, epoch: owner.epoch, generation: token.generation };
+    }
+    for (i, unit) in list[..count].iter().enumerate() {
+        recheck_vtd_ir_enabled(owners[i], &mut *platforms[i], *unit, tokens[i])?;
+        evidence.remapped += 1;
+    }
+    if !evidence.bindings[..count].iter().all(|b| VTD_OWNERSHIP.ir_binding_current(b)) {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(evidence)
 }
 
 #[cfg(test)]

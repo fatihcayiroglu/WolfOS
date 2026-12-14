@@ -1090,6 +1090,12 @@ struct UnitOwnershipTable {
     /// poisoned unit can never be claimed again, so nothing can
     /// re-publish or re-enable it on top of possibly-live tables.
     poisoned: [AtomicBool; MAX_DETECTED_IOMMU_UNITS],
+    /// Interrupt-remapping token generation per slot (VT-d only;
+    /// ADR-0125). Same non-wrapping rule as `generations`, and kept
+    /// across owners, so an IR token or IR evidence minted under one
+    /// enable can never match a later one, even after the counter
+    /// reaches its limit.
+    ir_generations: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
 }
 
 impl UnitOwnershipTable {
@@ -1100,6 +1106,7 @@ impl UnitOwnershipTable {
             owned: [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS],
             epochs: [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS],
             poisoned: [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS],
+            ir_generations: [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS],
         }
     }
 
@@ -1171,6 +1178,7 @@ impl UnitOwnershipTable {
     /// (in that order, so a racing claim sees the poison).
     fn release(&self, slot: usize, poison: bool) {
         advance_ownership_counter(&self.generations[slot]);
+        advance_ownership_counter(&self.ir_generations[slot]);
         if poison {
             self.poisoned[slot].store(true, Ordering::SeqCst);
         }
@@ -1198,6 +1206,28 @@ impl UnitOwnershipTable {
         advance_ownership_counter(&self.generations[slot]);
     }
 
+    fn ir_generation(&self, slot: usize) -> u64 {
+        self.ir_generations[slot].load(Ordering::SeqCst)
+    }
+
+    fn mint_ir_generation(&self, slot: usize) -> Result<u64, IommuError> {
+        mint_ownership_counter(&self.ir_generations[slot])
+    }
+
+    fn advance_ir_generation(&self, slot: usize) {
+        advance_ownership_counter(&self.ir_generations[slot]);
+    }
+
+    /// An interrupt-remapping binding recorded at evidence time is
+    /// still in force: same live owner, IR generation unchanged.
+    fn ir_binding_current(&self, binding: &UnitBinding) -> bool {
+        binding.slot < MAX_DETECTED_IOMMU_UNITS
+            && self.owned[binding.slot].load(Ordering::SeqCst)
+            && !self.poisoned[binding.slot].load(Ordering::SeqCst)
+            && self.epochs[binding.slot].load(Ordering::SeqCst) == binding.epoch
+            && self.ir_generations[binding.slot].load(Ordering::SeqCst) == binding.generation
+    }
+
     /// A binding recorded at enable time is still in force.
     fn binding_current(&self, binding: &UnitBinding) -> bool {
         binding.slot < MAX_DETECTED_IOMMU_UNITS
@@ -1215,6 +1245,7 @@ impl UnitOwnershipTable {
             self.owned[slot].store(false, Ordering::SeqCst);
             self.epochs[slot].store(0, Ordering::SeqCst);
             self.poisoned[slot].store(false, Ordering::SeqCst);
+            self.ir_generations[slot].store(0, Ordering::SeqCst);
         }
     }
 }
@@ -1645,9 +1676,6 @@ pub struct VtdUnitOwner {
     /// An interrupt-remapping table or invalidation queue published
     /// by this owner may still be live (ADR-0123).
     ir_may_be_live: bool,
-    /// Owner-local interrupt-remapping token generation; advanced on
-    /// every IR revocation; never wraps (see `OWNERSHIP_COUNTER_LIMIT`).
-    ir_generation: u64,
     /// Next free invalidation-queue slot.
     queue_tail: u16,
 }
@@ -1669,6 +1697,12 @@ impl VtdUnitOwner {
     pub const fn ir_may_be_live(&self) -> bool {
         self.ir_may_be_live
     }
+
+    /// Current interrupt-remapping token generation of the owned
+    /// unit (global per unit, never wraps; see `ir_generations`).
+    fn ir_generation(&self) -> u64 {
+        VTD_OWNERSHIP.ir_generation(self.slot)
+    }
 }
 
 impl Drop for VtdUnitOwner {
@@ -1689,7 +1723,6 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
         epoch,
         root_may_be_live: false,
         ir_may_be_live: false,
-        ir_generation: 0,
         queue_tail: 0,
     })
 }
@@ -1700,7 +1733,8 @@ mod vtd_ir_runtime;
 pub use vtd_ir_runtime::{
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VtdIrteInstalled,
     VTD_IR_TABLE_ENTRIES, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
-    install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte,
+    install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, OsRemappedInterrupts,
+    vtd_interrupt_remapping_evidence,
 };
 
 fn vtd_owner_binds<R: IommuUnitRegisters>(
