@@ -1,0 +1,157 @@
+//! The kernel's read-only [`PciConfigRead`] (ADR-0132): legacy
+//! mechanism #1 for the first 256 bytes of segment 0, and the
+//! read-only ECAM window (ADR-0128) for a port's extended space.
+//! Nothing here writes a device register.
+//!
+//! [`report_endpoint_paths`] runs the group audit's path check over
+//! every endpoint behind a bridge and prints the answer. It is boot
+//! diagnostics: it takes no firmware claim, counts no group and
+//! authorizes no DMA.
+
+use core::cell::Cell;
+
+use limine::memmap::Entry;
+
+use super::group_audit::{audit_function_path, PathRefusal, PciConfigRead};
+use super::pcie_acs::AcsRefusal;
+use crate::acpi_tables::McfgSummary;
+use crate::ecam_window::{self, EcamError, MappedFunction};
+use crate::pci::{self, PciAddress};
+use crate::serial;
+
+/// Most endpoints one boot reports.
+const MAX_REPORTED: usize = 16;
+/// Most bridge windows remembered while scanning.
+const MAX_WINDOWS: usize = 32;
+
+pub(crate) struct KernelPciConfig<'a> {
+    hhdm: u64,
+    entries: &'a [&'a Entry],
+    mcfg: &'a McfgSummary,
+    rollback: Cell<bool>,
+}
+
+impl<'a> KernelPciConfig<'a> {
+    pub(crate) fn new(hhdm: u64, entries: &'a [&'a Entry], mcfg: &'a McfgSummary) -> Self {
+        Self { hhdm, entries, mcfg, rollback: Cell::new(false) }
+    }
+
+    /// Whether an ECAM mapping failed to come down. Nothing may run
+    /// after that; every later port read is refused.
+    pub(crate) fn rolled_back(&self) -> bool {
+        self.rollback.get()
+    }
+}
+
+impl PciConfigRead for KernelPciConfig<'_> {
+    type Port = MappedFunction;
+
+    fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+        // Legacy mechanism #1 reaches segment 0 only; anything else
+        // reads as absent, which the audit refuses.
+        if segment != 0 || device >= 32 || function >= 8 || offset & 3 != 0 {
+            return u32::MAX;
+        }
+        pci::legacy_read_u32(PciAddress { bus, device, function }, offset)
+    }
+
+    fn with_port<R>(
+        &self,
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        check: impl FnOnce(&Self::Port) -> R,
+    ) -> Option<R> {
+        if self.rollback.get() {
+            return None;
+        }
+        match ecam_window::with_function(
+            self.hhdm, self.entries, self.mcfg, segment, bus, device, function, check,
+        ) {
+            Ok(result) => Some(result),
+            Err(EcamError::Rollback) => {
+                self.rollback.set(true);
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+fn print_result(bus: u8, device: u8, function: u8, result: Result<(), PathRefusal>) {
+    match result {
+        Ok(()) => serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=isolating dma=0\n"
+        )),
+        Err(PathRefusal::Port(AcsRefusal::AcsControlsMissing { missing })) => serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason=AcsControlsMissing missing={missing:#06x} dma=0\n"
+        )),
+        Err(PathRefusal::Port(refusal)) => serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason={refusal:?} dma=0\n"
+        )),
+        Err(refusal) => serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_PATH bdf={bus:02x}:{device:02x}.{function} result=refused reason={refusal:?} dma=0\n"
+        )),
+    }
+}
+
+/// Run the path check for every endpoint on a bus some bridge
+/// forwards, in segment 0. Returns `false` only when an ECAM mapping
+/// could not be removed, which must stop the boot.
+pub(crate) fn report_endpoint_paths(hhdm: u64, entries: &[&Entry], mcfg: &McfgSummary) -> bool {
+    let config = KernelPciConfig::new(hhdm, entries, mcfg);
+    let mut windows = [(0u8, 0u8); MAX_WINDOWS];
+    let mut window_count = 0usize;
+    let mut windows_overflowed = false;
+    let mut endpoints = 0usize;
+    let mut reported = 0usize;
+    let mut isolating = 0usize;
+    // Buses ascend, and a bridge's secondary bus is above its own, so
+    // every window forwarding a bus is seen before that bus.
+    for bus in 0..=u8::MAX {
+        for device in 0..32u8 {
+            if config.read_u32(0, bus, device, 0, 0x00) == u32::MAX {
+                continue;
+            }
+            let multi = config.read_u32(0, bus, device, 0, 0x0c) & (0x80 << 16) != 0;
+            for function in 0..if multi { 8 } else { 1 } {
+                if function != 0 && config.read_u32(0, bus, device, function, 0x00) == u32::MAX {
+                    continue;
+                }
+                let kind = (config.read_u32(0, bus, device, function, 0x0c) >> 16) & 0x7f;
+                if kind != 0 {
+                    let buses = config.read_u32(0, bus, device, function, 0x18);
+                    match windows.get_mut(window_count) {
+                        Some(slot) => {
+                            *slot = (((buses >> 8) & 0xff) as u8, ((buses >> 16) & 0xff) as u8);
+                            window_count += 1;
+                        }
+                        None => windows_overflowed = true,
+                    }
+                    continue;
+                }
+                if !windows[..window_count].iter().any(|&(low, high)| (low..=high).contains(&bus)) {
+                    continue;
+                }
+                endpoints += 1;
+                if reported == MAX_REPORTED {
+                    continue;
+                }
+                reported += 1;
+                let result = audit_function_path(0, bus, device, function, &config);
+                if config.rolled_back() {
+                    serial::write_line("WOLFOS_PCIE_PATH_ERROR mapping_rollback");
+                    return false;
+                }
+                isolating += usize::from(result.is_ok());
+                print_result(bus, device, function, result);
+            }
+        }
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_PCIE_PATHS endpoints={endpoints} reported={reported} isolating={isolating} windows_complete={} dma=0\n",
+        u8::from(!windows_overflowed),
+    ));
+    true
+}

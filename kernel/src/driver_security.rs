@@ -1042,6 +1042,12 @@ mod group_audit;
 #[path = "driver_security/pcie_acs.rs"]
 pub(crate) mod pcie_acs;
 
+/// The kernel's read-only configuration reader and the boot report of
+/// each bridged endpoint's path (ADR-0132). Diagnostics only.
+#[cfg(not(test))]
+#[path = "driver_security/kernel_pci_config.rs"]
+pub(crate) mod kernel_pci_config;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {
     exact_registry_match: bool,

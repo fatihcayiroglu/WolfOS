@@ -394,7 +394,10 @@ fn discover_inner(
             // of such registers is unknown.
             if ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared)
                 && (!probe_host_bridge_ecam(hhdm, memmap, &summary)
-                    || !crate::pcie_port_report::report(hhdm, memmap, &summary))
+                    || !crate::pcie_port_report::report(hhdm, memmap, &summary)
+                    || !crate::driver_security::kernel_pci_config::report_endpoint_paths(
+                        hhdm, memmap, &summary,
+                    ))
             {
                 return false;
             }

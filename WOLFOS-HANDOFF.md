@@ -354,6 +354,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   of those owners could not be listed. Prints one
   `WOLFOS_ACPI_MCFG_OWNERSHIP` line; both q35 validators require
   `status=clear` before the probe. HPET and TPM MMIO are not covered.
+- feat/kernel-pci-config-read (ADR-0132, stacked on #478) adds the
+  kernel's read-only `PciConfigRead` (legacy CF8 + ECAM window) and a
+  boot report running the path check for each endpoint behind a
+  bridge (`WOLFOS_PCIE_PATH ... dma=0`). The ACS smoke adds one EDU
+  behind each root port; both must be refused for their port's reason.
+  Diagnostics only: no claim, no count, no DMA.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

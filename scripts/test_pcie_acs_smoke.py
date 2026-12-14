@@ -6,6 +6,9 @@ WITH = ("WOLFOS_PCIE_PORT bdf=00:10.0 buses=1-1 role=RootPort acs_cap=0x005f"
         " acs_ctrl=0x0000 missing=0x001d readonly=1")
 WITHOUT = "WOLFOS_PCIE_PORT bdf=00:11.0 buses=2-2 role=RootPort acs=NoAcs readonly=1"
 GOOD = "\n".join(["WOLFOS_BOOT_START", WITH, WITHOUT, smoke.SUMMARY, ""])
+PATH_WITH = "WOLFOS_PCIE_PATH bdf=01:00.0 result=refused reason=AcsControlsMissing missing=0x001d dma=0"
+PATH_WITHOUT = "WOLFOS_PCIE_PATH bdf=02:00.0 result=refused reason=NoAcs dma=0"
+WITH_PATHS = GOOD + "\n".join([PATH_WITH, PATH_WITHOUT, smoke.PATHS, ""])
 
 
 class PortReportTests(unittest.TestCase):
@@ -35,6 +38,32 @@ class PortReportTests(unittest.TestCase):
         ):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_ports(output))
+
+
+class PathReportTests(unittest.TestCase):
+    def test_the_qemu_path_report_passes(self):
+        self.assertTrue(smoke.validate_paths(WITH_PATHS))
+
+    def test_any_path_mismatch_fails(self):
+        for output in (
+            GOOD,
+            WITH_PATHS.replace(PATH_WITH + "\n", ""),
+            WITH_PATHS.replace(PATH_WITHOUT + "\n", ""),
+            WITH_PATHS + PATH_WITH + "\n",
+            WITH_PATHS.replace(smoke.PATHS + "\n", ""),
+            WITH_PATHS + smoke.PATHS + "\n",
+            WITH_PATHS.replace(smoke.PATHS, smoke.PATHS.replace("isolating=0", "isolating=1")),
+            WITH_PATHS.replace(smoke.PATHS, smoke.PATHS.replace("dma=0", "dma=1")),
+            WITH_PATHS.replace(smoke.PATHS, smoke.PATHS.replace("windows_complete=1", "windows_complete=0")),
+            WITH_PATHS.replace(PATH_WITH, PATH_WITH.replace("result=refused reason=AcsControlsMissing missing=0x001d", "result=isolating")),
+            WITH_PATHS.replace(PATH_WITH, PATH_WITH.replace("missing=0x001d", "missing=0x0005")),
+            WITH_PATHS.replace(PATH_WITHOUT, PATH_WITHOUT.replace("reason=NoAcs", "reason=PortUnreachable")),
+            # The refusals swapped between the two ports' buses.
+            WITH_PATHS.replace("bdf=01:00.0", "bdf=XX").replace("bdf=02:00.0", "bdf=01:00.0").replace("bdf=XX", "bdf=02:00.0"),
+            WITH_PATHS + "WOLFOS_PCIE_PATH_ERROR mapping_rollback\n",
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_paths(output))
 
 
 if __name__ == "__main__":

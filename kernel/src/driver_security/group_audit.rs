@@ -364,7 +364,8 @@ fn scan_bridges(
 /// windows, start on a bus no bridge forwards, and pass the ACS hop
 /// and order checks one port at a time.
 fn audit_member_bus(
-    group: &FirmwareIsolationGroup,
+    segment: u16,
+    members: &[u16],
     config: &impl PciConfigRead,
     bridges: &[Bridge],
     member_bus: u8,
@@ -413,7 +414,6 @@ fn audit_member_bus(
     if parent.map(|bridge| bridge.secondary) != Some(member_bus) {
         return Err(PathRefusal::Malformed);
     }
-    let segment = group.segment;
     let mut order = PathOrder::default();
     for bridge in chain {
         let role = config
@@ -427,7 +427,7 @@ fn audit_member_bus(
     // and could reach it without the IOMMU: all of it must be claimed.
     for_each_function(config, segment, member_bus..=member_bus, |bus, device, function, _| {
         match requester_id(bus, device, function) {
-            Some(id) if group.has_member(id) => Ok(()),
+            Some(id) if members.contains(&id) => Ok(()),
             _ => Err(PathRefusal::PeerOutsideGroup),
         }
     })
@@ -438,6 +438,28 @@ pub(super) fn audit_member_paths(
     group: &FirmwareIsolationGroup,
     config: &impl PciConfigRead,
 ) -> Result<(), PathRefusal> {
+    audit_paths(group.segment, group.members(), config)
+}
+
+/// The path check for one function alone, as boot diagnostics
+/// (ADR-0132). It counts nothing and takes no firmware claim, so it
+/// can never stand in for [`audit_group`] or feed a validator.
+pub(super) fn audit_function_path(
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+    config: &impl PciConfigRead,
+) -> Result<(), PathRefusal> {
+    let id = requester_id(bus, device, function).ok_or(PathRefusal::Malformed)?;
+    audit_paths(segment, &[id], config)
+}
+
+fn audit_paths(
+    segment: u16,
+    members: &[u16],
+    config: &impl PciConfigRead,
+) -> Result<(), PathRefusal> {
     let mut bridges = [Bridge {
         bus: 0,
         device: 0,
@@ -446,14 +468,14 @@ pub(super) fn audit_member_paths(
         secondary: 0,
         subordinate: 0,
     }; MAX_BRIDGES];
-    let count = scan_bridges(config, group.segment, &mut bridges)?;
+    let count = scan_bridges(config, segment, &mut bridges)?;
     let bridges = &bridges[..count];
-    for (index, &id) in group.members().iter().enumerate() {
+    for (index, &id) in members.iter().enumerate() {
         let bus = split_requester_id(id).0;
-        if group.members()[..index].iter().any(|&earlier| split_requester_id(earlier).0 == bus) {
+        if members[..index].iter().any(|&earlier| split_requester_id(earlier).0 == bus) {
             continue;
         }
-        audit_member_bus(group, config, bridges, bus)?;
+        audit_member_bus(segment, members, config, bridges, bus)?;
     }
     Ok(())
 }
@@ -711,7 +733,7 @@ mod tests {
     };
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
-        audit_group, audit_member_paths, FirmwareIsolationGroup, GroupAuditRefusal, PathRefusal,
+        audit_function_path, audit_group, audit_member_paths, FirmwareIsolationGroup, GroupAuditRefusal, PathRefusal,
         MAX_PATH_DEPTH,
     };
     use super::super::pcie_acs::{AcsRefusal, PcieRole, ACS_REQUIRED, ACS_UF};
@@ -905,6 +927,60 @@ mod tests {
             audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config),
             Err(GroupAuditRefusal::BehindBridge)
         );
+    }
+
+    #[test]
+    fn every_member_bus_is_checked_not_only_the_first() {
+        let functions = [
+            FakeFunction::bridge(SEGMENT, 0, 0x1c, 0, 5, 5, Some((ROOT, FULL))),
+            FakeFunction::bridge(SEGMENT, 0, 0x1d, 0, 6, 6, Some((ROOT, None))),
+            member_at(5),
+            member_at(6),
+        ];
+        assert_eq!(paths(&[(5, 0, 0)], &functions), Ok(()));
+        assert_eq!(paths(&[(5, 0, 0), (6, 0, 0)], &functions), Err(PathRefusal::Port(AcsRefusal::NoAcs)));
+        assert_eq!(paths(&[(6, 0, 0), (5, 0, 0)], &functions), Err(PathRefusal::Port(AcsRefusal::NoAcs)));
+    }
+
+    #[test]
+    fn one_function_path_matches_the_group_path_audit() {
+        // The QEMU smoke's shape: one endpoint per root port, one port
+        // with the controls supported but off, one with no ACS at all.
+        let functions = [
+            FakeFunction::bridge(SEGMENT, 0, 0x10, 0, 1, 1, Some((ROOT, Some((0x5f, 0))))),
+            FakeFunction::bridge(SEGMENT, 0, 0x11, 0, 2, 2, Some((ROOT, None))),
+            member_at(1),
+            member_at(2),
+        ];
+        let config = FakeConfig::new(&functions);
+        assert_eq!(
+            audit_function_path(SEGMENT, 1, 0, 0, &config),
+            Err(PathRefusal::Port(AcsRefusal::AcsControlsMissing { missing: ACS_REQUIRED }))
+        );
+        assert_eq!(
+            audit_function_path(SEGMENT, 2, 0, 0, &config),
+            Err(PathRefusal::Port(AcsRefusal::NoAcs))
+        );
+        // A root-bus function needs no port; an isolating port passes.
+        assert_eq!(audit_function_path(SEGMENT, 0, 0x10, 0, &config), Ok(()));
+        let mut isolating = functions;
+        isolating[0].express = Some((ROOT, FULL));
+        assert_eq!(audit_function_path(SEGMENT, 1, 0, 0, &FakeConfig::new(&isolating)), Ok(()));
+        // The same answers as a one-member group, by construction.
+        assert_eq!(paths(&[(1, 0, 0)], &isolating), Ok(()));
+        assert_eq!(
+            paths(&[(2, 0, 0)], &functions),
+            audit_function_path(SEGMENT, 2, 0, 0, &config)
+        );
+        // A second function on the bus is a peer outside a one-function check.
+        let mut peer = member_at(1);
+        peer.device = 1;
+        let crowded = [isolating[0], isolating[1], isolating[2], isolating[3], peer];
+        assert_eq!(
+            audit_function_path(SEGMENT, 1, 0, 0, &FakeConfig::new(&crowded)),
+            Err(PathRefusal::PeerOutsideGroup)
+        );
+        assert_eq!(audit_function_path(SEGMENT, 1, 32, 0, &config), Err(PathRefusal::Malformed));
     }
 
     #[test]
