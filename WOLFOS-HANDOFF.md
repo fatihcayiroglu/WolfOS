@@ -365,6 +365,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   through legacy config reads and refuse the group when Phantom
   Functions Enable is set (`PhantomFunctionsEnabled`) or the capability
   list cannot be walked. Host tests only; nothing writes Device Control.
+- feat/sealed-gate-tokens (ADR-0134, stacked on the phantom change)
+  makes the count-based gate-token constructors host-test only. Units
+  and interrupt remapping mint from their sealed tokens (current only),
+  and the group gate mints from the `AuditedGroup` that `audit_group`
+  now returns. Tables and mappings still mint from counts measured in
+  `dma_validator` (recorded residual).
 
 ## Local toolchain findings (2026-12-11, this machine)
 

@@ -151,7 +151,7 @@ fn collect<const N: usize>(
         device: owner.device,
         function: owner.function,
     };
-    let group_checked = audit_group(group, family, target, units, config)
+    let audited = audit_group(group, family, target, units, config)
         .map_err(|_| DriverError::IsolationUnavailable)?;
     // A readback proves the peers quiet now; the ledger keeps them
     // quiet: every other member must be held quiesced by the lease
@@ -166,11 +166,11 @@ fn collect<const N: usize>(
     DmaProofBundle::collect(
         ledger,
         domain_lease,
-        TablesValidated::validate(tables_verified, tables_verified)?,
-        UnitEnableProof::validate(units.enabled(), units.declared())?,
-        InterruptRemapProof::validate(remap.remapped(), remap.declared())?,
-        GroupIsolationProof::validate(segment, group_checked, group_checked)?,
-        MappingsValidated::validate(mappings_verified, mappings_verified)?,
+        TablesValidated::from_audited(tables_verified)?,
+        UnitEnableProof::from_units(units)?,
+        InterruptRemapProof::from_remap(remap)?,
+        GroupIsolationProof::from_audit(&audited)?,
+        MappingsValidated::from_audited(mappings_verified)?,
     )
 }
 

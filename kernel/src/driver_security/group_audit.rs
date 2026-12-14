@@ -183,6 +183,25 @@ fn audit_requester_aliases(
     }
 }
 
+/// A group that passed [`audit_group`]: its segment and member
+/// count. Only the audit constructs one, so the DMA proof's group
+/// gate cannot be minted from counts a caller argues for (ADR-0134).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AuditedGroup {
+    segment: u16,
+    members: u32,
+}
+
+impl AuditedGroup {
+    pub(super) const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub(super) const fn members(&self) -> u32 {
+        self.members
+    }
+}
+
 /// One firmware isolation group, normalised to requester IDs.
 /// Constructed only from the ACPI resolvers' output; fields are
 /// private so a caller cannot widen or complete a claim.
@@ -534,7 +553,7 @@ pub(super) fn audit_group(
     target: PciFunction,
     units: &OsEnabledUnits,
     config: &impl PciConfigRead,
-) -> Result<u32, GroupAuditRefusal> {
+) -> Result<AuditedGroup, GroupAuditRefusal> {
     if !group.complete || group.member_count == 0 {
         return Err(GroupAuditRefusal::IncompleteClaim);
     }
@@ -600,7 +619,8 @@ pub(super) fn audit_group(
         // the target is a requester ID the claim does not name.
         audit_requester_aliases(config, segment, bus, device, function)?;
     }
-    u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)
+    let members = u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)?;
+    Ok(AuditedGroup { segment, members })
 }
 
 #[cfg(test)]
@@ -841,7 +861,7 @@ mod tests {
             TARGET,
             &units(FirmwareIommuBackend::IntelVtd),
             config,
-        )
+        ).map(|a| a.members())
     }
 
     #[test]
@@ -890,11 +910,11 @@ mod tests {
             TARGET,
             &units(FirmwareIommuBackend::AmdVi),
             &config,
-        );
+        ).map(|a| a.members());
         assert_eq!(amd, Err(GroupAuditRefusal::ClaimMismatch));
         let other_segment = PciFunction { segment: 0, ..TARGET };
         assert_eq!(
-            audit_group(&group, FirmwareIommuBackend::IntelVtd, other_segment, &units(FirmwareIommuBackend::IntelVtd), &config),
+            audit_group(&group, FirmwareIommuBackend::IntelVtd, other_segment, &units(FirmwareIommuBackend::IntelVtd), &config).map(|a| a.members()),
             Err(GroupAuditRefusal::ClaimMismatch)
         );
         assert_eq!(
@@ -908,7 +928,7 @@ mod tests {
             OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[(SEGMENT, BASE)], false),
         ] {
             assert_eq!(
-                audit_group(&group, FirmwareIommuBackend::IntelVtd, TARGET, &token, &config),
+                audit_group(&group, FirmwareIommuBackend::IntelVtd, TARGET, &token, &config).map(|a| a.members()),
                 Err(GroupAuditRefusal::UnitNotOsEnabled)
             );
         }
@@ -927,7 +947,7 @@ mod tests {
         let target = PciFunction { segment: SEGMENT, bus: 5, device: 0, function: 0 };
         let group = vtd_group(&[(5, 0, 0), (5, 1, 0)]);
         let audit_at = |config: &FakeConfig| {
-            audit_group(&group, FirmwareIommuBackend::IntelVtd, target, &units(FirmwareIommuBackend::IntelVtd), config)
+            audit_group(&group, FirmwareIommuBackend::IntelVtd, target, &units(FirmwareIommuBackend::IntelVtd), config).map(|a| a.members())
         };
         assert_eq!(audit_at(&FakeConfig::new(&functions)), Err(GroupAuditRefusal::BehindBridge));
         // A CardBus bridge forwarding the subordinate bus refuses too.
@@ -971,7 +991,7 @@ mod tests {
         let config = FakeConfig::new(&functions);
         let units = units(FirmwareIommuBackend::IntelVtd);
         assert_eq!(
-            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config),
+            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config).map(|a| a.members()),
             Ok(1)
         );
         assert_eq!(config.ports_opened.get(), 1);
@@ -980,7 +1000,7 @@ mod tests {
         weak[0].express = Some((ROOT, Some((0x7f, ACS_REQUIRED & !ACS_UF))));
         let config = FakeConfig::new(&weak);
         assert_eq!(
-            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config),
+            audit_group(&vtd_group(&[(5, 0, 0)]), FirmwareIommuBackend::IntelVtd, target, &units, &config).map(|a| a.members()),
             Err(GroupAuditRefusal::BehindBridge)
         );
     }
@@ -1356,7 +1376,7 @@ mod tests {
         let amd = units(FirmwareIommuBackend::AmdVi);
         let specific = FirmwareIsolationGroup::from_ivrs(&ivrs(IvrsClaimKind::Specific, true, &[0x0018, 0x0020]));
         assert_eq!(
-            audit_group(&specific, FirmwareIommuBackend::AmdVi, TARGET, &amd, &config),
+            audit_group(&specific, FirmwareIommuBackend::AmdVi, TARGET, &amd, &config).map(|a| a.members()),
             Ok(2)
         );
         for group in [
@@ -1365,7 +1385,7 @@ mod tests {
             ivrs(IvrsClaimKind::Specific, false, &[0x0018, 0x0020]),
         ] {
             assert_eq!(
-                audit_group(&FirmwareIsolationGroup::from_ivrs(&group), FirmwareIommuBackend::AmdVi, TARGET, &amd, &config),
+                audit_group(&FirmwareIsolationGroup::from_ivrs(&group), FirmwareIommuBackend::AmdVi, TARGET, &amd, &config).map(|a| a.members()),
                 Err(GroupAuditRefusal::IncompleteClaim)
             );
         }

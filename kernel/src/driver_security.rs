@@ -839,16 +839,23 @@ pub struct DmaEvidenceReport {
 /// proof tokens and `collect` are `pub(super)`-visible, so code
 /// outside `driver_security` (the future loader, PCI/IOMMU
 /// detection callers) cannot fabricate counts that merely look valid.
-/// Each gate token is minted by a `validate` constructor in this
-/// module that a future hardware-validator stage must call *after*
-/// performing the corresponding VT-d/AMD-Vi runtime operation and
-/// counting its results; there is deliberately no production caller
-/// yet, so production DMA evidence remains denied. The bundle's
+/// In a kernel build each gate token is minted only from sealed
+/// evidence (ADR-0134): units and interrupt remapping from their
+/// runtime tokens, the group gate from a passed `audit_group`, tables
+/// and mappings from counts the validator measured by readback. The
+/// count-based `validate` constructors exist only for host tests.
+/// There is deliberately no production caller of the validator yet,
+/// so production DMA evidence remains denied. The bundle's
 /// domain, segment, ledger instance and lease generation are not
 /// caller-chosen at all: they are derived at collect time from a live
 /// ledger DmaDomain claim, and authorization re-verifies them live.
 mod dma_proof {
     use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
+    use super::group_audit::AuditedGroup;
+    #[cfg(test)]
+    use super::iommu_backend::{OsEnabledUnits, OsRemappedInterrupts};
+    #[cfg(not(test))]
+    use crate::iommu_backend::{OsEnabledUnits, OsRemappedInterrupts};
 
     const fn complete(done: u32, required: u32) -> bool {
         done == required && required > 0
@@ -863,12 +870,18 @@ mod dma_proof {
                 required: u32,
             }
             impl $name {
-                /// Mint after the runtime operation was performed and
-                /// its results counted; refuses partial/zero coverage.
+                /// Host-test fixtures only: mint from bare counts.
+                /// Kernel code mints through the sealed producers
+                /// below, never from counts it argues for (ADR-0134).
+                #[cfg(test)]
                 pub(super) const fn validate(
                     done: u32,
                     required: u32,
                 ) -> Result<Self, DriverError> {
+                    Self::mint(done, required)
+                }
+                /// Refuses partial or zero coverage.
+                const fn mint(done: u32, required: u32) -> Result<Self, DriverError> {
                     if !complete(done, required) {
                         return Err(DriverError::IsolationUnavailable);
                     }
@@ -902,6 +915,45 @@ mod dma_proof {
         "Every required DMA mapping was validated in the tables."
     );
 
+    impl TablesValidated {
+        /// Mint from the number of table structures `dma_validator`
+        /// audited by readback. Residual: the count is measured
+        /// there, not sealed by a token type (ADR-0134).
+        pub(super) const fn from_audited(audited: u32) -> Result<Self, DriverError> {
+            Self::mint(audited, audited)
+        }
+    }
+
+    impl MappingsValidated {
+        /// Mint from the number of mappings `dma_validator` audited
+        /// leaf by leaf. Residual, as for `TablesValidated`.
+        pub(super) const fn from_audited(audited: u32) -> Result<Self, DriverError> {
+            Self::mint(audited, audited)
+        }
+    }
+
+    impl UnitEnableProof {
+        /// Mint only from the sealed result of the OS unit-enable
+        /// producer, while it is still in force.
+        pub(super) fn from_units(units: &OsEnabledUnits) -> Result<Self, DriverError> {
+            if !units.is_current() {
+                return Err(DriverError::IsolationUnavailable);
+            }
+            Self::mint(units.enabled(), units.declared())
+        }
+    }
+
+    impl InterruptRemapProof {
+        /// Mint only from sealed interrupt-remapping evidence, while
+        /// it is still in force.
+        pub(super) fn from_remap(remap: &OsRemappedInterrupts) -> Result<Self, DriverError> {
+            if !remap.is_current() {
+                return Err(DriverError::IsolationUnavailable);
+            }
+            Self::mint(remap.remapped(), remap.declared())
+        }
+    }
+
     /// Isolation-group proof bound to one segment: every device in the
     /// group was checked to be isolated in that segment's IOMMU.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -912,11 +964,23 @@ mod dma_proof {
     }
 
     impl GroupIsolationProof {
+        /// Mint only from a passed group audit: the segment and the
+        /// member count come from the audit, not from the caller.
+        pub(super) const fn from_audit(audit: &AuditedGroup) -> Result<Self, DriverError> {
+            Self::mint(audit.segment(), audit.members(), audit.members())
+        }
+
+        /// Host-test fixtures only (ADR-0134).
+        #[cfg(test)]
         pub(super) const fn validate(
             segment: u16,
             isolated: u32,
             checked: u32,
         ) -> Result<Self, DriverError> {
+            Self::mint(segment, isolated, checked)
+        }
+
+        const fn mint(segment: u16, isolated: u32, checked: u32) -> Result<Self, DriverError> {
             if !complete(isolated, checked) {
                 return Err(DriverError::IsolationUnavailable);
             }
@@ -2342,6 +2406,22 @@ mod tests {
         assert!(MappingsValidated::validate(1, 2).is_err());
         assert!(GroupIsolationProof::validate(0, 0, 1).is_err());
         assert!(GroupIsolationProof::validate(0, 1, 2).is_err());
+
+        // Kernel minting goes through the sealed producers only
+        // (ADR-0134): a stale or partial token refuses.
+        use iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, OsRemappedInterrupts};
+        let vtd = FirmwareIommuBackend::IntelVtd;
+        let unit = [(0u16, 0xfed9_0000u64)];
+        assert!(UnitEnableProof::from_units(&OsEnabledUnits::test_fixture(vtd, 1, 1, &unit, false)).is_ok());
+        assert!(UnitEnableProof::from_units(&OsEnabledUnits::test_fixture(vtd, 1, 1, &unit, true)).is_err());
+        assert!(UnitEnableProof::from_units(&OsEnabledUnits::test_fixture(vtd, 1, 2, &unit, false)).is_err());
+        assert!(UnitEnableProof::from_units(&OsEnabledUnits::test_fixture(vtd, 0, 0, &unit, false)).is_err());
+        assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 1, 1, &unit, false)).is_ok());
+        assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 1, 1, &unit, true)).is_err());
+        assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 0, 1, &unit, false)).is_err());
+        assert!(TablesValidated::from_audited(0).is_err());
+        assert!(MappingsValidated::from_audited(0).is_err());
+        assert!(TablesValidated::from_audited(3).is_ok());
 
         // Collect derives domain/ledger/generation from a live claim:
         // a foreign-ledger lease, a released lease, a mem-only lease,
