@@ -53,7 +53,7 @@ jobs:
         run: make qemu-iommu-smoke
       - name: QEMU AMD-Vi DMA revocation proof with EDU, restore and PMM reclamation
         run: make qemu-amdvi-smoke
-      - name: QEMU tpm-tis (swtpm) FIFO owned against ECAM, locality 0 identity, TPM2_GetRandom over the TIS FIFO
+      - name: QEMU tpm-tis (swtpm) FIFO owned against ECAM, identity, GetRandom, anti-rollback NV counter across two boots
         run: make qemu-tpm-tis-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke

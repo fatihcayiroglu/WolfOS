@@ -244,6 +244,37 @@ fn read_fifo_byte<B: TisBus>(bus: &mut B, budget: u32) -> Result<u8, TisError> {
     Ok(bus.read8(REG_DATA_FIFO))
 }
 
+/// Anything that carries one TPM command and returns its response: the
+/// TIS FIFO here, a model in host tests, a CRB transport later.
+pub trait Exchange {
+    fn exchange(&mut self, command: &[u8], response: &mut [u8; MAX_RESPONSE_BYTES]) -> Result<usize, TisError>;
+}
+
+/// Commands over an active locality.
+pub struct TisLink<'a, B: TisBus> {
+    bus: &'a mut B,
+    budget: u32,
+}
+
+impl<B: TisBus> Exchange for TisLink<'_, B> {
+    fn exchange(&mut self, command: &[u8], response: &mut [u8; MAX_RESPONSE_BYTES]) -> Result<usize, TisError> {
+        transmit(self.bus, command, response, self.budget)
+    }
+}
+
+/// Take locality 0, run `work` over it, and give it back even when `work`
+/// failed. A failed release is reported over `work`'s own result.
+pub fn with_locality<B: TisBus, R>(
+    bus: &mut B,
+    budget: u32,
+    work: impl FnOnce(&mut TisLink<'_, B>) -> R,
+) -> Result<(LocalityGrant, R), TisError> {
+    let grant = request_locality(bus, budget)?;
+    let result = work(&mut TisLink { bus: &mut *bus, budget });
+    release_locality(bus, budget)?;
+    Ok((grant, result))
+}
+
 /// `TPM2_GetRandom(bytesRequested)` with no sessions, as Linux builds it
 /// when no HMAC session is configured.
 pub fn get_random_command(bytes: u16) -> [u8; 12] {
@@ -666,6 +697,22 @@ mod tests {
             response_code(&good[..12]),
             Err(WireError::SizeMismatch { declared: 14, received: 12 })
         );
+    }
+
+    #[test]
+    fn with_locality_releases_after_work_and_reports_a_failed_release() {
+        let mut tpm = Model::new(true);
+        let (grant, length) = with_locality(&mut tpm, BUDGET, |link| {
+            let mut response = [0u8; MAX_RESPONSE_BYTES];
+            link.exchange(&get_random_command(4), &mut response)
+        })
+        .expect("locality");
+        assert_eq!((grant, length), (LocalityGrant::Requested, Ok(16)));
+        assert!(!tpm.active());
+        assert_eq!(tpm.released_in, [State::Ready]);
+        let mut stuck = Model::new(true);
+        stuck.never_release = true;
+        assert_eq!(with_locality(&mut stuck, BUDGET, |_| ()), Err(TisError::ReleaseTimeout));
     }
 
     #[test]

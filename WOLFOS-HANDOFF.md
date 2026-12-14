@@ -441,6 +441,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   TPM2_GetRandom / TPM2_Startup(CLEAR) from Linux v6.12 encodings;
   `qemu-tpm-tis-smoke` now prints `WOLFOS_TPM_TIS_COMMAND`. Next: NV
   counter with a password session.
+- feat/tpm-nv-counter (ADR-0149, stacked on ADR-0148): `tpm_nv.rs`
+  defines/finds/reads/increments NV counter 0x01010057 (libtpms v0.9.6
+  encodings) and `admit_security_version` refuses older or unanchored
+  images. CI boots twice on one swtpm state: the counter persists and
+  counts on. Not yet wired to image admission.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

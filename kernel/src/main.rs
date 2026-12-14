@@ -289,6 +289,8 @@ mod acpi_tables;
 mod acpi_walk;
 mod ecam_window;
 #[cfg(feature = "qemu-tpm-tis-smoke")]
+mod tpm_nv;
+#[cfg(feature = "qemu-tpm-tis-smoke")]
 mod tpm_tis;
 #[cfg(feature = "qemu-tpm-tis-smoke")]
 mod tpm_tis_probe;

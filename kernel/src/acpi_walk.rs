@@ -602,7 +602,7 @@ fn qemu_tpm_tis_get_random(hhdm: u64, memmap: &[&Entry], base: u64) -> ! {
                 report.grant.name(),
                 if report.startup_sent { "sent" } else { "not_needed" },
             ));
-            serial::qemu_exit_success()
+            qemu_tpm_nv_counter(hhdm, memmap, base, POLL_BUDGET)
         }
         Ok(Err(error)) => {
             serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=command error={error:?}\n"));
@@ -613,6 +613,72 @@ fn qemu_tpm_tis_get_random(hhdm: u64, memmap: &[&Entry], base: u64) -> ! {
             crate::halt_forever()
         }
     }
+}
+
+/// ADR-0149: define (or find) the WolfOS anti-rollback NV counter, read
+/// it, increment it twice and check the rollback policy against the value
+/// the TPM returned. QEMU flavour only.
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+fn qemu_tpm_nv_counter(hhdm: u64, memmap: &[&Entry], base: u64, budget: u32) -> ! {
+    use crate::tpm_nv::{self, Rollback, WOLFOS_ROLLBACK_INDEX};
+    let outcome = crate::tpm_tis_probe::with_locality0_writable(hhdm, memmap, base, |bus| {
+        crate::tpm_tis::with_locality(bus, budget, |link| {
+            let defined = tpm_nv::ensure_counter(link, WOLFOS_ROLLBACK_INDEX)?;
+            let before = tpm_nv::read_counter(link, WOLFOS_ROLLBACK_INDEX)?;
+            let first = tpm_nv::increment(link, WOLFOS_ROLLBACK_INDEX)?;
+            let second = tpm_nv::increment(link, WOLFOS_ROLLBACK_INDEX)?;
+            Ok::<_, tpm_nv::NvError>((defined, before, first, second))
+        })
+    });
+    let fail = |what: &dyn core::fmt::Debug| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=nv_counter error={what:?}\n"));
+        crate::halt_forever()
+    };
+    let (defined, before, first, second) = match outcome {
+        Ok(Ok((_, Ok(values)))) => values,
+        Ok(Ok((_, Err(error)))) => fail(&error),
+        Ok(Err(error)) => fail(&error),
+        Err(error) => fail(&error),
+    };
+    // The policy runs on the value the TPM just returned: an image one
+    // version older is refused, the current one is admitted.
+    let older_refused = second.checked_sub(1).is_some_and(|older| {
+        matches!(
+            tpm_nv::admit_security_version(Some(second), older),
+            Err(Rollback::Older { .. })
+        )
+    });
+    let current_admitted = tpm_nv::admit_security_version(Some(second), second).is_ok();
+    let mut before_text = [0u8; 20];
+    let before_text = match before {
+        Some(value) => decimal(value, &mut before_text),
+        None => "none",
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_TPM_NV_COUNTER index={:#010x} defined={} before={} first={} second={} older_refused={} current_admitted={} released=1\n",
+        WOLFOS_ROLLBACK_INDEX,
+        defined.name(),
+        before_text,
+        first,
+        second,
+        u8::from(older_refused),
+        u8::from(current_admitted),
+    ));
+    serial::qemu_exit_success()
+}
+
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &str {
+    let mut at = buffer.len();
+    loop {
+        at -= 1;
+        buffer[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buffer[at..]).unwrap_or("?")
 }
 
 /// Read 00:00.0 through a transient read-only ECAM window and through

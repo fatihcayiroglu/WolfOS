@@ -32,6 +32,9 @@ mod vtd_ir;
 #[cfg(test)]
 #[path = "tpm_tis.rs"]
 mod tpm_tis;
+#[cfg(test)]
+#[path = "tpm_nv.rs"]
+mod tpm_nv;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
