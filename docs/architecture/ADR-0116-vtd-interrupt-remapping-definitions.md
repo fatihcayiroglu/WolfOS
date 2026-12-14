@@ -50,6 +50,11 @@ word was *not* used to derive any field above.
 
 ## Pending field-level verification (blocks IRTE encoding)
 
+> Update 2026-12-14: the IRTA size semantics and the IRTE layout
+> are now verified from QEMU sources (master and the CI version
+> v8.2.2) and encoded in ADR-0122. The AMD-Vi item below is still
+> pending.
+
 - IRTA size-field value semantics (entries per encoding) from the
   specification. QEMU provides only the `0xf` mask.
 - IRTE (128-bit entry) layout: present/vector/delivery-mode/

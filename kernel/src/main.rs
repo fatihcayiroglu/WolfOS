@@ -40,6 +40,8 @@ mod pmm_layout;
 mod dma_protection;
 #[allow(dead_code)]
 mod iommu_backend;
+#[allow(dead_code)]
+mod vtd_ir;
 mod iommu_detect;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;

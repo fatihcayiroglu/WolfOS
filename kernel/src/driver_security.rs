@@ -22,6 +22,10 @@ mod acpi_tables;
 #[cfg(test)]
 #[path = "iommu_backend.rs"]
 mod iommu_backend;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "vtd_ir.rs"]
+mod vtd_ir;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;
