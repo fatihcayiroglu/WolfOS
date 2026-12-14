@@ -194,6 +194,37 @@ impl Fadt {
     }
 }
 
+/// The legacy PCI configuration mechanism (ports 0xcf8/0xcfc) for a
+/// reset register in PCI config space on bus 0: the address to write to
+/// 0xcf8, and the data port to write the byte to.
+pub fn pci_config_byte(device: u8, function: u8, offset: u8) -> Option<(u32, u16)> {
+    if device > 31 || function > 7 {
+        return None;
+    }
+    let address = 0x8000_0000
+        | (u32::from(device) << 11)
+        | (u32::from(function) << 8)
+        | u32::from(offset & 0xfc);
+    Some((address, 0xcfc + u16::from(offset & 3)))
+}
+
+/// Two bytes of battery-backed CMOS RAM (outside what firmware uses) that
+/// the reset smoke sets before it resets the machine, so the next boot can
+/// tell it came back through a reset: (index, value) pairs.
+pub const RESET_MARK: [(u8, u8); 2] = [(0x6e, b'W'), (0x6f, b'R')];
+
+/// Whether the two CMOS bytes read back as the reset mark. Both must match:
+/// one stray byte left by firmware or an earlier run is not a mark.
+pub fn reset_marked(bytes: [u8; 2]) -> bool {
+    bytes[0] == RESET_MARK[0].1 && bytes[1] == RESET_MARK[1].1
+}
+
+/// The CMOS index port value for a register, with NMI kept masked while
+/// the index/data pair is in use.
+pub fn cmos_index(register: u8) -> u8 {
+    0x80 | (register & 0x7f)
+}
+
 /// The sleep types the DSDT gives for S5, for PM1a and PM1b.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepTypes {
@@ -505,6 +536,34 @@ mod tests {
         assert_eq!(sleep_command(current, 2), SCI_EN | (1 << 1) | (2 << 10) | SLP_EN | (1 << 15));
         // Only three bits of sleep type exist.
         assert_eq!(sleep_command(0, 0xff), (7 << 10) | SLP_EN);
+    }
+
+    #[test]
+    fn reset_mark_needs_both_bytes() {
+        assert!(reset_marked([b'W', b'R']));
+        assert!(!reset_marked([b'W', 0]));
+        assert!(!reset_marked([0, b'R']));
+        assert!(!reset_marked([b'R', b'W']));
+        assert!(!reset_marked([0, 0]));
+        // The mark sits in CMOS RAM above the RTC and firmware fields.
+        for (index, value) in RESET_MARK {
+            assert!((0x60..0x80).contains(&index));
+            assert_ne!(value, 0);
+        }
+        assert_eq!(cmos_index(0x6e), 0xee);
+        assert_eq!(cmos_index(0xee), 0xee);
+        assert_eq!(cmos_index(0x0f), 0x8f);
+    }
+
+    #[test]
+    fn pci_config_reset_addressing() {
+        // The ICH9 LPC bridge (00:1f.0) register 0x44, a byte in lane 0.
+        assert_eq!(pci_config_byte(0x1f, 0, 0x44), Some((0x8000_f844, 0xcfc)));
+        // Lanes 1..3 use the next data ports; the address stays aligned.
+        assert_eq!(pci_config_byte(0x1f, 3, 0x47), Some((0x8000_fb44, 0xcff)));
+        assert_eq!(pci_config_byte(0, 0, 0x01), Some((0x8000_0000, 0xcfd)));
+        assert_eq!(pci_config_byte(32, 0, 0), None);
+        assert_eq!(pci_config_byte(0, 8, 0), None);
     }
 
     #[test]

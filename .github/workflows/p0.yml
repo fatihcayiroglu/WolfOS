@@ -52,6 +52,8 @@ jobs:
         run: make qemu-amdvi-smoke
       - name: QEMU ACPI S5 power-off from FADT PM1 control and DSDT \_S5 (q35 and pc, QMP guest-shutdown)
         run: make acpi-poweroff-smoke
+      - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
+        run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO

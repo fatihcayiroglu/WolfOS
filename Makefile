@@ -19,6 +19,8 @@ else ifeq ($(FLAVOR),qemu-iommu)
 FEATURES := --features qemu-iommu-smoke
 else ifeq ($(FLAVOR),acpi-poweroff)
 FEATURES := --features acpi-poweroff-smoke
+else ifeq ($(FLAVOR),acpi-reset)
+FEATURES := --features acpi-reset-smoke
 else ifeq ($(FLAVOR),qemu-amdvi)
 FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
@@ -312,10 +314,14 @@ smoke:
 	$(MAKE) iso FLAVOR=pmm-high-memory
 	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
 acpi-poweroff-smoke:
 	$(MAKE) iso FLAVOR=acpi-poweroff
 	python3 scripts/acpi_poweroff_smoke.py $(OUT)/wolfos-acpi-poweroff.iso
+
+acpi-reset-smoke:
+	$(MAKE) iso FLAVOR=acpi-reset
+	python3 scripts/acpi_reset_smoke.py $(OUT)/wolfos-acpi-reset.iso
 
 qemu-iommu-smoke:
 	$(MAKE) iso FLAVOR=qemu-iommu
@@ -937,6 +943,7 @@ test:
 	rustc --edition=2024 --test kernel/src/acpi_power.rs -o $(OUT)/acpi_power_tests
 	$(OUT)/acpi_power_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
