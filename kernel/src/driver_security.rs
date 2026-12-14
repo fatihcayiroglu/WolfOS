@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 #[path = "driver_release.rs"]
 pub(crate) mod driver_release;
+#[allow(dead_code)]
+#[path = "driver_lifecycle.rs"]
+pub(crate) mod driver_lifecycle;
 #[cfg(test)]
 #[path = "dma_protection.rs"]
 mod dma_protection;
@@ -1353,6 +1356,11 @@ impl<const N: usize> ResourceLedger<N> {
         }
         self.claims[lease.slot] = None;
         Ok(())
+    }
+
+    /// True while any live claim in this ledger belongs to `owner`.
+    pub(crate) fn holds_any(&self, owner: PciLocation) -> bool {
+        self.claims.iter().flatten().any(|claim| claim.owner == owner)
     }
 
     /// True while `owner` holds a live `QuiescedFunction` claim for

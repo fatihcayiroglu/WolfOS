@@ -426,6 +426,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   BSP onto it (`kmain_on_guarded_stack`). Boot line
   `WOLFOS_BSP_STACK_GUARD`; new smoke `make bsp-stack-guard-overflow-smoke`
   proves a BSP overflow takes #DF on the IST stack.
+- feat/driver-lifecycle-supervisor (ADR-0146, stacked on ADR-0145):
+  `driver_security::driver_lifecycle::DriverInstance` drives load, run,
+  unload and crash recovery (reverse teardown, ledger must be empty, fault
+  back-off, quarantine after 3 faults in a window, new epoch per restart).
+  Host tests only; no loader uses it yet.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
