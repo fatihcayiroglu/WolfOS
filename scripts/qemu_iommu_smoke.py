@@ -13,8 +13,9 @@ FAIL_CLOSED_POLICY = "WOLFOS_DRIVER_POLICY_OK trusted=0 native_binding=0 dma=0"
 DETECT = ("WOLFOS_IOMMU_DETECT backend=intel_vtd declared=1 verified=1 rejected=0 "
           "firmware_enabled=0 ready=1 reason=ok iommu_enabled=0 dma=0")
 DETECT_UNIT = "WOLFOS_IOMMU_UNIT_OK index=0 backend=intel_vtd segment=0 "
+DETECTED_VTD_BASE = "0xfed90000"
 DETECT_UNIT_FIELDS = re.compile(
-    rf"{DETECT_UNIT}base=0xfed90000 version=[1-9]\.[0-9]+ guest_width=48 domains=[1-9][0-9]* "
+    rf"{DETECT_UNIT}base={DETECTED_VTD_BASE} version=[1-9]\.[0-9]+ guest_width=48 domains=[1-9][0-9]* "
     r"interrupt_remapping=1 firmware_enabled=0 readonly=1 uc=1 unmapped=1"
 )
 SMOKE_REGISTERS = "WOLFOS_QEMU_IOMMU_REGS "
@@ -46,7 +47,7 @@ STALE_SUMMARY = f"{STALE_REJECT} stale_read_fault=1 stale_write_blocked=1 fault_
 PROGRAM = "WOLFOS_QEMU_IOMMU_PROGRAM_OK"
 IOTLB_EVIDENCE = "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE"
 IOTLB_EVIDENCE_FIELDS = re.compile(
-    r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 publish=(domain|global) "
+    r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=(0x[0-9a-f]+) publish=(domain|global) "
     r"revoke=(domain|global) sealed=1 caller_asserted=0"
 )
 FAULT_FIELDS = re.compile(
@@ -261,8 +262,14 @@ def validate_iotlb_evidence(output: str) -> bool:
     faults = [i for i, line in enumerate(lines) if STALE_FAULT in line]
     if len(evidence) != 1 or len(faults) != 1:
         return False
-    return (IOTLB_EVIDENCE_FIELDS.fullmatch(lines[evidence[0]]) is not None
-            and evidence[0] < faults[0])
+    fields = IOTLB_EVIDENCE_FIELDS.fullmatch(lines[evidence[0]])
+    # ADR-0141: the flushed unit is the one boot detection resolved for
+    # the endpoint, not merely some unit.
+    detected = [line for line in lines if line.startswith(DETECT_UNIT)]
+    if (fields is None or len(detected) != 1
+            or DETECT_UNIT_FIELDS.fullmatch(detected[0]) is None):
+        return False
+    return fields.group(1) == DETECTED_VTD_BASE and evidence[0] < faults[0]
 
 
 def main(argv=None) -> int:

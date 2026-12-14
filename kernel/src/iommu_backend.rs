@@ -1855,10 +1855,10 @@ impl VtdDomainIotlbFlushed {
     /// Host-test fixture for the DMA policy state machine, which is
     /// tested without a register model. Not compiled into the kernel.
     #[cfg(test)]
-    pub(crate) fn host_test_fixture(request: InvalidationRequest) -> Self {
+    pub(crate) fn host_test_fixture(request: InvalidationRequest, register_base: u64) -> Self {
         Self {
             request,
-            register_base: 0,
+            register_base,
             owner_epoch: 0,
             root_generation: 0,
             granularity: VtdIotlbGranularity::Domain,
@@ -1910,7 +1910,9 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
         return Err(IommuError::InvalidPollBudget);
     }
     vtd_owner_is_live(owner)?;
-    if regs.register_base() != owner.register_base {
+    // ADR-0141: the accessor and the request's domain must both name
+    // the owned unit; a flush on another unit proves nothing for it.
+    if regs.register_base() != owner.register_base || request.unit_base() != owner.register_base {
         return Err(IommuError::DeviceMismatch);
     }
     vtd_token_binds(owner, root)?;
@@ -5603,12 +5605,13 @@ mod tests {
         }
     }
 
-    fn pending_publish(
+    fn pending_publish_on(
+        unit_base: u64,
         domain_id: u16,
     ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::InvalidationRequest) {
         use crate::dma_protection::{DmaDomain, DmaPermissions, PciDevice};
         let device = PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
-        let mut domain = DmaDomain::<2>::new(device, domain_id, 48).unwrap();
+        let mut domain = DmaDomain::<2>::new(device, domain_id, 48, unit_base).unwrap();
         let (_, request) = domain
             .map(0x1000, 0x40_000, 0x1000, DmaPermissions { device_read: true, device_write: false })
             .unwrap();
@@ -5622,7 +5625,7 @@ mod tests {
         let unit = declared_vtd(0xfeda_0000);
         let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
         let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
-        let (mut domain, request) = pending_publish(5);
+        let (mut domain, request) = pending_publish_on(0xfeda_0000, 5);
         let device = request.device();
 
         let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
@@ -5639,7 +5642,7 @@ mod tests {
         assert!(domain.permits_access(device, 0x1000, 0x1000, DmaAccess::DeviceRead));
 
         // Global escalation also covers the domain.
-        let (mut second, request) = pending_publish(5);
+        let (mut second, request) = pending_publish_on(0xfeda_0000, 5);
         let mut global = IotlbFake::translating(0xfeda_0000, 0x30_000);
         global.actual = VTD_IOTLB_ACTUAL_GLOBAL;
         let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut global, request, 4).unwrap();
@@ -5662,8 +5665,8 @@ mod tests {
         let unit = declared_vtd(0xfedb_0000);
         let mut publisher = FakeUnitRegisters::vtd(0xfedb_0000, 0, None);
         let (mut owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
-        let (_domain, request) = pending_publish(5);
-        let (_wide, wide_request) = pending_publish(300);
+        let (_domain, request) = pending_publish_on(0xfedb_0000, 5);
+        let (_wide, wide_request) = pending_publish_on(0xfedb_0000, 300);
 
         let cases: [(&str, fn(&mut IotlbFake), IommuError); 9] = [
             ("foreign aperture", |f| f.base = 0xfedc_0000, IommuError::DeviceMismatch),
@@ -5694,6 +5697,16 @@ mod tests {
             );
             assert!(fake.writes.is_empty(), "{name}");
         }
+
+        // ADR-0141: a request whose domain is bound to another unit is
+        // refused on this unit, with no write.
+        let (_elsewhere, foreign_unit) = pending_publish_on(0xfedc_0000, 5);
+        let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
+        assert_eq!(
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, foreign_unit, 4).err(),
+            Some(IommuError::DeviceMismatch)
+        );
+        assert!(fake.writes.is_empty());
 
         // CAP.ND = 0 supports 16 domains: id 300 is beyond it.
         let mut narrow = IotlbFake::translating(0xfedb_0000, 0x30_000);
@@ -5727,7 +5740,7 @@ mod tests {
         let unit = declared_vtd(0xfedd_0000);
         let mut publisher = FakeUnitRegisters::vtd(0xfedd_0000, 0, None);
         let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
-        let (_domain, request) = pending_publish(5);
+        let (_domain, request) = pending_publish_on(0xfedd_0000, 5);
 
         let mut stuck = IotlbFake::translating(0xfedd_0000, 0x30_000);
         stuck.clear_after = None;
@@ -5766,7 +5779,7 @@ mod tests {
         let unit = declared_vtd(0xfede_0000);
         let mut publisher = FakeUnitRegisters::vtd(0xfede_0000, 0, None);
         let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
-        let (_domain, request) = pending_publish(5);
+        let (_domain, request) = pending_publish_on(0xfede_0000, 5);
         // Reset ownership state behind the owner's back (as a test
         // stand-in for the slot being torn down): the owner is not live.
         VTD_OWNERSHIP.reset();

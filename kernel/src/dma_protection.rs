@@ -25,6 +25,8 @@ pub enum DmaError {
     DeviceQuarantined,
     InvalidationOutOfOrder,
     GenerationExhausted,
+    /// The IOMMU unit register base is zero or not page aligned.
+    InvalidUnit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +105,7 @@ pub struct InvalidationRequest {
     device: PciDevice,
     domain_id: u16,
     domain_instance: u64,
+    unit_base: u64,
     iova_base: u64,
     physical_base: u64,
     length: u64,
@@ -123,6 +126,12 @@ impl InvalidationRequest {
 
     pub const fn domain_id(self) -> u16 {
         self.domain_id
+    }
+
+    /// Register base of the IOMMU unit that translates this device
+    /// (ADR-0141). Only a flush on this unit can complete the request.
+    pub const fn unit_base(self) -> u64 {
+        self.unit_base
     }
 
     pub const fn range(self) -> (u64, u64) {
@@ -179,6 +188,7 @@ pub struct DmaDomain<const N: usize> {
     device: PciDevice,
     domain_id: u16,
     instance: u64,
+    unit_base: u64,
     address_width: u8,
     mappings: [Option<Mapping>; N],
     next_generation: u64,
@@ -187,9 +197,20 @@ pub struct DmaDomain<const N: usize> {
 }
 
 impl<const N: usize> DmaDomain<N> {
-    pub fn new(device: PciDevice, domain_id: u16, address_width: u8) -> Result<Self, DmaError> {
+    /// `unit_base` is the register base of the IOMMU unit whose firmware
+    /// scope covers `device` (ADR-0141): completions are accepted only
+    /// with flush evidence minted on that unit.
+    pub fn new(
+        device: PciDevice,
+        domain_id: u16,
+        address_width: u8,
+        unit_base: u64,
+    ) -> Result<Self, DmaError> {
         if !device.is_valid() {
             return Err(DmaError::InvalidDevice);
+        }
+        if unit_base == 0 || unit_base & (PAGE_SIZE - 1) != 0 {
+            return Err(DmaError::InvalidUnit);
         }
         if domain_id == 0 {
             return Err(DmaError::InvalidDomain);
@@ -206,6 +227,7 @@ impl<const N: usize> DmaDomain<N> {
             device,
             domain_id,
             instance,
+            unit_base,
             address_width,
             mappings: [None; N],
             next_generation: 1,
@@ -273,6 +295,7 @@ impl<const N: usize> DmaDomain<N> {
             device: self.device,
             domain_id: self.domain_id,
             domain_instance: self.instance,
+            unit_base: self.unit_base,
             iova_base: mapping.iova_base,
             physical_base: mapping.physical_base,
             length: mapping.length,
@@ -396,7 +419,10 @@ impl<const N: usize> DmaDomain<N> {
         evidence: VtdDomainIotlbFlushed,
     ) -> Result<InvalidationCompletion, DmaError> {
         let request = evidence.request();
-        if request.domain_id != self.domain_id {
+        // Defense in depth: pending_mapping's exact request match already
+        // covers the domain id and the unit carried in the request; the
+        // evidence's own unit must be this domain's unit as well.
+        if request.domain_id != self.domain_id || evidence.register_base() != self.unit_base {
             return Err(DmaError::InvalidationOutOfOrder);
         }
         let mut mapping = self.pending_mapping(request)?;
@@ -467,14 +493,16 @@ mod tests {
     /// Host tests exercise the policy state machine without a register
     /// model; the backend's own tests cover how the evidence is minted.
     fn flushed(request: InvalidationRequest) -> VtdDomainIotlbFlushed {
-        VtdDomainIotlbFlushed::host_test_fixture(request)
+        VtdDomainIotlbFlushed::host_test_fixture(request, request.unit_base())
     }
+
+    const UNIT: u64 = 0xfed9_0000;
 
     #[test]
     fn completion_evidence_for_another_domain_is_refused_and_changes_nothing() {
-        let mut ours = DmaDomain::<2>::new(DEVICE_A, 7, 48).unwrap();
-        let mut other_id = DmaDomain::<2>::new(DEVICE_B, 8, 48).unwrap();
-        let mut same_id = DmaDomain::<2>::new(DEVICE_A, 7, 48).unwrap();
+        let mut ours = DmaDomain::<2>::new(DEVICE_A, 7, 48, UNIT).unwrap();
+        let mut other_id = DmaDomain::<2>::new(DEVICE_B, 8, 48, UNIT).unwrap();
+        let mut same_id = DmaDomain::<2>::new(DEVICE_A, 7, 48, UNIT).unwrap();
         let (_lease, publish) = ours.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         let (_, foreign) = other_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
         let (_, twin) = same_id.map(0x1000, 0x20_000, PAGE_SIZE, READ_WRITE).unwrap();
@@ -515,7 +543,7 @@ mod tests {
     };
 
     fn domain<const N: usize>() -> DmaDomain<N> {
-        DmaDomain::new(DEVICE_A, 7, 48).unwrap()
+        DmaDomain::new(DEVICE_A, 7, 48, UNIT).unwrap()
     }
 
     #[test]
@@ -714,7 +742,7 @@ mod tests {
         let (lease, _) = original
             .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
             .unwrap();
-        let mut independent = DmaDomain::<1>::new(DEVICE_A, 8, 48).unwrap();
+        let mut independent = DmaDomain::<1>::new(DEVICE_A, 8, 48, UNIT).unwrap();
         let (own_lease, _) = independent
             .map(0x4000, 0x40_000, PAGE_SIZE, READ_WRITE)
             .unwrap();
@@ -822,20 +850,50 @@ mod tests {
                     device: 32,
                     ..DEVICE_A
                 },
-                7,
-                48,
-            )
+                7, 48, UNIT)
             .err(),
             Some(DmaError::InvalidDevice),
         );
         assert_eq!(
-            DmaDomain::<1>::new(DEVICE_A, 0, 48).err(),
+            DmaDomain::<1>::new(DEVICE_A, 0, 48, UNIT).err(),
             Some(DmaError::InvalidDomain),
         );
         assert_eq!(
-            DmaDomain::<1>::new(DEVICE_A, 7, 65).err(),
+            DmaDomain::<1>::new(DEVICE_A, 7, 65, UNIT).err(),
             Some(DmaError::UnsupportedAddressWidth),
         );
+        for unit in [0, UNIT + 0x800] {
+            assert_eq!(
+                DmaDomain::<1>::new(DEVICE_A, 7, 48, unit).err(),
+                Some(DmaError::InvalidUnit),
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_flush_on_the_devices_own_unit_completes_its_request() {
+        let mut domain = domain::<1>();
+        let (_, publish) = domain.map(0x8000, 0x80_000, PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(publish.unit_base(), UNIT);
+        // Evidence from another unit (even for this exact request) is
+        // refused and the mapping stays pending, not active or failed.
+        assert_eq!(
+            domain.record_invalidation_complete(VtdDomainIotlbFlushed::host_test_fixture(
+                publish,
+                UNIT + 0x1000,
+            )),
+            Err(DmaError::InvalidationOutOfOrder),
+        );
+        assert!(!domain.permits_access(DEVICE_A, 0x8000, PAGE_SIZE, DmaAccess::DeviceRead));
+        assert!(!domain.is_quarantined());
+        assert_eq!(
+            domain.record_invalidation_complete(flushed(publish)),
+            Ok(InvalidationCompletion::Published),
+        );
+        // A domain bound to another unit issues requests naming that unit.
+        let mut elsewhere = DmaDomain::<1>::new(DEVICE_A, 7, 48, UNIT + 0x1000).unwrap();
+        let (_, other) = elsewhere.map(0x8000, 0x80_000, PAGE_SIZE, READ_WRITE).unwrap();
+        assert_eq!(other.unit_base(), UNIT + 0x1000);
     }
 
     #[test]

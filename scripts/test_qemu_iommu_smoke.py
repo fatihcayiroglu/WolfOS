@@ -12,7 +12,7 @@ FAULT = (
     "frcd=0xc0ffff0600000010 sid=0x10 reason=0x6 read_type=1"
 )
 IOTLB_EVIDENCE_LINE = (
-    "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 publish=domain revoke=domain "
+    "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain revoke=domain "
     "sealed=1 caller_asserted=0"
 )
 PROGRAM = (
@@ -342,6 +342,9 @@ class TestIommuSmoke(unittest.TestCase):
             IOTLB_EVIDENCE_LINE.replace("publish=domain", "publish=page"),
             IOTLB_EVIDENCE_LINE.replace("revoke=domain", "revoke=none"),
             IOTLB_EVIDENCE_LINE.replace("domain=1 ", "domain=2 "),
+            # ADR-0141: a flush on some other unit is not evidence.
+            IOTLB_EVIDENCE_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
+            IOTLB_EVIDENCE_LINE.replace("unit=0xfed90000 ", ""),
             IOTLB_EVIDENCE_LINE + " extra=1",
         ):
             with self.subTest(bad=bad):

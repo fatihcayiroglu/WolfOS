@@ -399,7 +399,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `record_invalidation_complete` takes a sealed `VtdDomainIotlbFlushed`
   minted only by `flush_vtd_domain_iotlb` for that exact request. VT-d
   smoke line `WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE`. No AMD-Vi producer yet;
-  no drain bits; unit-to-device binding still open.
+  no drain bits.
+- feat/dma-domain-unit-binding (ADR-0141, stacked on ADR-0140) binds each
+  `DmaDomain` to its device's IOMMU unit base; the flush and the ledger
+  both refuse another unit. Smoke evidence line gains `unit=…`, checked
+  against the detected VT-d base. The base is not yet a sealed DMAR claim.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

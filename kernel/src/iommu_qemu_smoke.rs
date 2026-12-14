@@ -309,7 +309,9 @@ fn verify_mapping_revocation(
         device_read: true,
         device_write: true,
     };
-    let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48)?;
+    // ADR-0141: bind the domain to the unit the boot path resolved from
+    // the DMAR scope for this endpoint (the unit this smoke owns).
+    let mut domain = DmaDomain::<1>::new(policy_device, TEST_DOMAIN, 48, unit.register_base)?;
     let mut bus_master_may_be_enabled = false;
     let result = (|| -> Result<RevokedDmaRange, SetupError> {
         let (lease, publish) = domain.map(
@@ -382,8 +384,9 @@ fn verify_mapping_revocation(
             return Err(SetupError::Device);
         };
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain={} publish={} revoke={} sealed=1 caller_asserted=0\n",
+            "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain={} unit={:#x} publish={} revoke={} sealed=1 caller_asserted=0\n",
             TEST_DOMAIN,
+            unit.register_base,
             granularity_name(publish_granularity),
             granularity_name(revoke_granularity),
         ));
