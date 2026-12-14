@@ -24,9 +24,10 @@ use crate::dma_protection::{
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
-    PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, enable_vtd_unit_os, VTD_REG_CAP,
-    VTD_REG_CCMD, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_RTADDR,
-    VTD_REG_VERSION,
+    PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, VtdRootTableVerified,
+    VtdUnitOwner, claim_vtd_unit, enable_vtd_unit_os_after_root_verified,
+    publish_and_verify_vtd_root_table, verify_vtd_unit_shutdown, VTD_REG_CAP, VTD_REG_ECAP,
+    VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
 use crate::{pci, pmm, serial};
 
@@ -34,10 +35,7 @@ const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
 const EDU_TEST_SLOT: u64 = TEST_SLOT + PAGE_BYTES;
 const PAGE_BYTES: u64 = 4096;
 const GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
-const GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 const GSTS_ROOT_TABLE_POINTER_STATUS: u32 = 1 << 30;
-const CCMD_INVALIDATION_COMPLETION: u64 = 1 << 63;
-const CCMD_GLOBAL_INVALIDATION: u64 = 1 << 61;
 const IOTLB_INVALIDATE: u64 = 1 << 63;
 const IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
 const IOTLB_ACTUAL_GRANULARITY: u64 = 3 << 57;
@@ -291,7 +289,9 @@ fn verify_mapping_revocation(
     edu_mmio: *mut u8,
     tables: &mut DmaPageTables<'_>,
     window: &mut IommuMmioWindow<'_>,
-    width: u8,
+    unit: DeclaredUnit,
+    owner: &mut VtdUnitOwner,
+    root: VtdRootTableVerified,
 ) -> Result<(), SetupError> {
     if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
         return Err(SetupError::Device);
@@ -334,18 +334,16 @@ fn verify_mapping_revocation(
             {
                 return Err(SetupError::Register(IommuError::CorruptTable));
             }
-            // Runtime enable through the production producer:
-            // identity-bound fresh disabled GSTS readback, GCMD TE
-            // write, bounded GSTS poll — the operation the
-            // `GateCounts` producers perform.
-            enable_vtd_unit_os(
+            // Runtime enable through the owner-gated producer: the
+            // sealed root-table token is re-checked live (owner,
+            // generation, RTADDR readback, GSTS = RTPS only) right
+            // before the GCMD TE write, then the two-read TE poll.
+            enable_vtd_unit_os_after_root_verified(
+                owner,
                 window,
-                DeclaredUnit {
-                    segment: device.segment,
-                    register_base: window.physical_base(),
-                    physical_address_width: width,
-                },
+                unit,
                 MAX_REGISTER_POLLS,
+                root,
             )?;
             invalidate_test_domain(window)
         })?;
@@ -521,14 +519,32 @@ fn program_root_and_invalidate(
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unexpected_active_unit");
         return false;
     }
+    let unit = DeclaredUnit {
+        segment: device.segment,
+        register_base: window.physical_base(),
+        physical_address_width: width,
+    };
+    // Exclusive owner for the whole smoke: every publication,
+    // enable and the final shutdown proof run through it. If the
+    // smoke fails with a root possibly live, dropping it poisons the
+    // unit (never re-claimable).
+    let mut owner = match claim_vtd_unit(unit) {
+        Ok(owner) => owner,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL owner={error:?}\n"));
+            return false;
+        }
+    };
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_edu_dma_fault(
         address: pci::PciAddress,
         config: pci::QemuEduConfig,
         edu_mmio: *mut u8,
         window: &mut IommuMmioWindow<'_>,
-        device: PciFunction,
-        width: u8,
+        unit: DeclaredUnit,
+        owner: &mut VtdUnitOwner,
+        root: VtdRootTableVerified,
     ) -> bool {
         let initial_fsts = match window.read32(VTD_REG_FSTS) {
             Ok(status) => status,
@@ -559,14 +575,12 @@ fn program_root_and_invalidate(
         let mut timeout_bus_master = false;
         let timeout_attempt = (|| -> Result<(), SetupError> {
             timeout_translation = true;
-            enable_vtd_unit_os(
+            enable_vtd_unit_os_after_root_verified(
+                owner,
                 window,
-                DeclaredUnit {
-                    segment: device.segment,
-                    register_base: window.physical_base(),
-                    physical_address_width: width,
-                },
+                unit,
                 MAX_REGISTER_POLLS,
+                root,
             )?;
             timeout_bus_master = true;
             if !pci::qemu_edu_write_command(
@@ -609,14 +623,12 @@ fn program_root_and_invalidate(
         let mut bus_master_may_be_enabled = false;
         let attempt = (|| -> Result<(u32, u64, u64, u8), SetupError> {
             translation_may_be_enabled = true;
-            enable_vtd_unit_os(
+            enable_vtd_unit_os_after_root_verified(
+                owner,
                 window,
-                DeclaredUnit {
-                    segment: device.segment,
-                    register_base: window.physical_base(),
-                    physical_address_width: width,
-                },
+                unit,
                 MAX_REGISTER_POLLS,
+                root,
             )?;
 
             let active_command = config.command | (1 << 1) | (1 << 2);
@@ -764,45 +776,30 @@ fn program_root_and_invalidate(
         drop(root_table);
         drop(context_table);
 
-        window.write64(VTD_REG_RTADDR, root.physical)?;
-        window.write32(VTD_REG_GCMD, GCMD_SET_ROOT_TABLE)?;
-        wait_register32(
+        // Sealed publication: idle GSTS, RTADDR write, SRTP alone,
+        // RTPS on two consecutive reads, RTADDR readback, global
+        // context-cache invalidation to completion, GSTS = RTPS only.
+        let root_token = publish_and_verify_vtd_root_table(
+            &mut owner,
             window,
-            VTD_REG_GSTS,
-            GSTS_ROOT_TABLE_POINTER_STATUS,
-            true,
+            unit,
+            root.physical,
             MAX_REGISTER_POLLS,
-        )
-        .map_err(SetupError::from)?;
-        if window.read64(VTD_REG_RTADDR)? != root.physical {
-            return Err(SetupError::Register(IommuError::ForeignTable));
-        }
-
-        window.write64(
-            VTD_REG_CCMD,
-            CCMD_INVALIDATION_COMPLETION | CCMD_GLOBAL_INVALIDATION,
         )?;
-        wait_register64(
-            window,
-            VTD_REG_CCMD,
-            CCMD_INVALIDATION_COMPLETION,
-            false,
-            MAX_REGISTER_POLLS,
-        )
-        .map_err(SetupError::from)?;
 
         let status = window.read32(VTD_REG_GSTS)?;
         if status & GCMD_TRANSLATION_ENABLE != 0 {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
         verify_mapping_revocation(
-            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window, width,
+            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
+            &mut owner, root_token,
         )?;
-        Ok((root.physical, context.physical, status))
+        Ok((root.physical, context.physical, status, root_token))
     })();
 
     match result {
-        Ok((root, context, status)) => {
+        Ok((root, context, status, root_token)) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_PROGRAM_OK root={:#x} context={:#x} device={:04x}:{:02x}:{:02x}.{} root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0\n",
                 root,
@@ -813,11 +810,41 @@ fn program_root_and_invalidate(
                 device.function,
             ));
             status & GCMD_TRANSLATION_ENABLE == 0
-                && verify_edu_dma_fault(edu_address, edu_config, edu_mmio, window, device, width)
+                && verify_edu_dma_fault(
+                    edu_address, edu_config, edu_mmio, window, unit, &mut owner, root_token,
+                )
+                && verify_root_shutdown(window, unit, &mut owner)
         }
         Err(error) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_FAIL root_or_invalidation={error:?}\n"
+            ));
+            false
+        }
+    }
+}
+
+/// Final proof for the owner: translation was switched off by the
+/// recovery path and GSTS shows nothing but RTPS on two consecutive
+/// reads. Revokes the root token and clears the owner's live-root
+/// mark, so the owner drops without poisoning the unit.
+fn verify_root_shutdown(
+    window: &mut IommuMmioWindow<'_>,
+    unit: DeclaredUnit,
+    owner: &mut VtdUnitOwner,
+) -> bool {
+    match verify_vtd_unit_shutdown(owner, window, unit, MAX_REGISTER_POLLS) {
+        Ok(proof) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_SHUTDOWN_VERIFIED base={:#x} root_tokens_revoked=1 root_live={}\n",
+                proof.register_base(),
+                u8::from(owner.root_may_be_live()),
+            ));
+            !owner.root_may_be_live()
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL shutdown_verify={error:?}\n"
             ));
             false
         }

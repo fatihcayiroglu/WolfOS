@@ -55,6 +55,20 @@ PROGRAM_FIELDS = re.compile(
 )
 
 
+ISOLATION = "WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK "
+SHUTDOWN = ("WOLFOS_QEMU_IOMMU_SHUTDOWN_VERIFIED base=0xfed90000 "
+            "root_tokens_revoked=1 root_live=0")
+
+
+def validate_shutdown(output: str) -> bool:
+    """The owner's shutdown proof comes once, after the last DMA test."""
+    lines = output.splitlines()
+    isolation = [i for i, line in enumerate(lines) if line.startswith(ISOLATION)]
+    shutdown = [i for i, line in enumerate(lines) if "SHUTDOWN_VERIFIED" in line]
+    return (len(isolation) == 1 and len(shutdown) == 1
+            and lines[shutdown[0]] == SHUTDOWN and isolation[0] < shutdown[0])
+
+
 def validate_stale_fault(output: str) -> bool:
     lines = output.splitlines()
     fault_indices = [i for i, line in enumerate(lines) if STALE_FAULT in line]
@@ -122,6 +136,7 @@ def main(argv=None) -> int:
             or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
             or not validate_stale_fault(output)
+            or not validate_shutdown(output)
             or "bme_disabled=1 te_disabled=1" not in output
             or "WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0" not in output
             or "iommu_enabled=1" in output
@@ -134,7 +149,7 @@ def main(argv=None) -> int:
 
     print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, "
           "hardware stale-translation rejection, plus an EDU DMA fault record; EDU bus mastering "
-          "and translation restored off.")
+          "and translation restored off; the unit owner's shutdown proof revoked its root token.")
     return 0
 
 

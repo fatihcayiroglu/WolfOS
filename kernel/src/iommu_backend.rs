@@ -962,12 +962,11 @@ fn poll_amdvi_enabled<R: IommuUnitRegisters>(
 /// enable later — so callers must treat the whole enable set as
 /// failed and keep DMA denied.
 ///
-/// Restricted to host tests and the VT-d QEMU acceptance smoke:
-/// no sealed proof yet binds the root table this enable makes
-/// live, so production code cannot call it until a VT-d
-/// root-table publication token exists (ADR-0117).
-#[cfg(any(test, feature = "qemu-iommu-smoke"))]
-#[allow(dead_code)]
+/// Restricted to host tests: it binds no root table. Every other
+/// VT-d enable goes through [`enable_vtd_unit_os_after_root_verified`]
+/// or [`enable_vtd_units_os_verified`] (ADR-0119), including the
+/// VT-d QEMU acceptance smoke.
+#[cfg(test)]
 pub fn enable_vtd_unit_os<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1056,53 +1055,183 @@ fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     poll_amdvi_enabled(regs, unit, before, control, required_bits, max_polls)
 }
 
-/// Unit slots keyed by AMD-Vi register base. A slot is claimed the
-/// first time a unit is owned and is never freed or re-keyed, so
-/// its publication generation and owner epoch stay monotonic for
-/// the life of the kernel (freeing a slot would restart its
-/// counters at zero and let an old token match again).
-/// `register_base == 0` marks an unclaimed slot (validated
-/// register bases are never zero).
-static AMDVI_PUBLISH_BASES: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
-    [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
-/// Publication generation per slot. Monotonic and never wraps:
-/// publishes mint values in `1..=AMDVI_GENERATION_LIMIT`, revokes
-/// and owner hand-offs advance it saturating, and `u64::MAX` is a
-/// terminal value no token ever carries (see
-/// [`amdvi_mint_counter`]).
-static AMDVI_PUBLISH_GENERATIONS: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
-    [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
-/// Exclusive ownership flag per slot (see [`claim_amdvi_unit`]).
-static AMDVI_UNIT_OWNED: [AtomicBool; MAX_DETECTED_IOMMU_UNITS] =
-    [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS];
-/// Owner epoch per slot: minted on every claim with the same
-/// non-wrapping rule as generations, so a token minted under one
-/// owner never satisfies a later owner of the same unit.
-static AMDVI_OWNER_EPOCHS: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
-    [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
-/// Set when an owner is dropped while frames it published may
-/// still be visible to the unit (no verified shutdown). A
-/// poisoned unit can never be claimed again, so nothing can
-/// re-publish or re-enable it on top of possibly-live tables.
-static AMDVI_UNIT_POISONED: [AtomicBool; MAX_DETECTED_IOMMU_UNITS] =
-    [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS];
+/// Per-family unit ownership and publication state.
+///
+/// Slots are keyed by register base. A slot is claimed the first
+/// time a unit is owned and is never freed or re-keyed, so its
+/// publication generation and owner epoch stay monotonic for the
+/// life of the kernel (freeing a slot would restart its counters
+/// at zero and let an old token match again). `register_base == 0`
+/// marks an unclaimed slot (validated register bases are never
+/// zero). AMD-Vi and VT-d keep separate tables, so a token of one
+/// family can never be checked against the other's state.
+struct UnitOwnershipTable {
+    bases: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
+    /// Publication generation per slot. Monotonic and never wraps:
+    /// publishes mint values in `1..=OWNERSHIP_COUNTER_LIMIT`,
+    /// revokes and owner hand-offs advance it saturating, and
+    /// `u64::MAX` is a terminal value no token ever carries (see
+    /// [`mint_ownership_counter`]).
+    generations: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
+    /// Exclusive ownership flag per slot (see [`Self::claim`]).
+    owned: [AtomicBool; MAX_DETECTED_IOMMU_UNITS],
+    /// Owner epoch per slot: minted on every claim with the same
+    /// non-wrapping rule as generations, so a token minted under one
+    /// owner never satisfies a later owner of the same unit.
+    epochs: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
+    /// Set when an owner is dropped while tables it published may
+    /// still be visible to the unit (no verified shutdown). A
+    /// poisoned unit can never be claimed again, so nothing can
+    /// re-publish or re-enable it on top of possibly-live tables.
+    poisoned: [AtomicBool; MAX_DETECTED_IOMMU_UNITS],
+}
+
+impl UnitOwnershipTable {
+    const fn new() -> Self {
+        Self {
+            bases: [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS],
+            generations: [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS],
+            owned: [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS],
+            epochs: [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS],
+            poisoned: [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS],
+        }
+    }
+
+    fn slot(&self, register_base: u64) -> Result<usize, IommuError> {
+        loop {
+            let mut empty = None;
+            for (slot, base_slot) in self.bases.iter().enumerate() {
+                let base = base_slot.load(Ordering::SeqCst);
+                if base == register_base {
+                    return Ok(slot);
+                }
+                if base == 0 && empty.is_none() {
+                    empty = Some(slot);
+                }
+            }
+            let Some(slot) = empty else {
+                return Err(IommuError::DeviceMismatch);
+            };
+            if self.bases[slot]
+                .compare_exchange(0, register_base, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Ok(slot);
+            }
+            // Lost a claim race: re-scan (the winner may hold this base).
+        }
+    }
+
+    /// Claim exclusive ownership of the unit at `register_base`:
+    /// returns its slot and freshly minted owner epoch. Refuses a
+    /// zero base, a full table (`DeviceMismatch`), a held unit
+    /// (`UnitBusy`, without waiting), a poisoned unit
+    /// (`UnitOwnershipPoisoned`) and an exhausted epoch. A claim
+    /// advances the publication generation, so no token minted
+    /// before it is valid under the new owner.
+    fn claim(&self, register_base: u64) -> Result<(usize, u64), IommuError> {
+        if register_base == 0 {
+            return Err(IommuError::InvalidRegisterBase);
+        }
+        let slot = self.slot(register_base)?;
+        if self.poisoned[slot].load(Ordering::SeqCst) {
+            return Err(IommuError::UnitOwnershipPoisoned);
+        }
+        if self.owned[slot]
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(IommuError::UnitBusy);
+        }
+        // A dropping owner poisons before it releases ownership, so a
+        // claim that won the flag re-checks poison here.
+        if self.poisoned[slot].load(Ordering::SeqCst) {
+            self.owned[slot].store(false, Ordering::SeqCst);
+            return Err(IommuError::UnitOwnershipPoisoned);
+        }
+        let epoch = match mint_ownership_counter(&self.epochs[slot]) {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                self.owned[slot].store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
+        advance_ownership_counter(&self.generations[slot]);
+        Ok((slot, epoch))
+    }
+
+    /// Owner hand-off: revoke every outstanding token, poison when
+    /// published tables may still be live, then release ownership
+    /// (in that order, so a racing claim sees the poison).
+    fn release(&self, slot: usize, poison: bool) {
+        advance_ownership_counter(&self.generations[slot]);
+        if poison {
+            self.poisoned[slot].store(true, Ordering::SeqCst);
+        }
+        self.owned[slot].store(false, Ordering::SeqCst);
+    }
+
+    /// The global record still names this owner.
+    fn owner_is_live(&self, slot: usize, register_base: u64, epoch: u64) -> bool {
+        slot < MAX_DETECTED_IOMMU_UNITS
+            && self.bases[slot].load(Ordering::SeqCst) == register_base
+            && self.owned[slot].load(Ordering::SeqCst)
+            && self.epochs[slot].load(Ordering::SeqCst) == epoch
+            && !self.poisoned[slot].load(Ordering::SeqCst)
+    }
+
+    fn generation(&self, slot: usize) -> u64 {
+        self.generations[slot].load(Ordering::SeqCst)
+    }
+
+    fn mint_generation(&self, slot: usize) -> Result<u64, IommuError> {
+        mint_ownership_counter(&self.generations[slot])
+    }
+
+    fn advance_generation(&self, slot: usize) {
+        advance_ownership_counter(&self.generations[slot]);
+    }
+
+    /// A binding recorded at enable time is still in force.
+    fn binding_current(&self, binding: &UnitBinding) -> bool {
+        binding.slot < MAX_DETECTED_IOMMU_UNITS
+            && self.owned[binding.slot].load(Ordering::SeqCst)
+            && !self.poisoned[binding.slot].load(Ordering::SeqCst)
+            && self.epochs[binding.slot].load(Ordering::SeqCst) == binding.epoch
+            && self.generations[binding.slot].load(Ordering::SeqCst) == binding.generation
+    }
+
+    #[cfg(test)]
+    fn reset(&self) {
+        for slot in 0..MAX_DETECTED_IOMMU_UNITS {
+            self.bases[slot].store(0, Ordering::SeqCst);
+            self.generations[slot].store(0, Ordering::SeqCst);
+            self.owned[slot].store(false, Ordering::SeqCst);
+            self.epochs[slot].store(0, Ordering::SeqCst);
+            self.poisoned[slot].store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+static AMDVI_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
+static VTD_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
 
 /// Highest generation or owner epoch that may be minted.
 /// `u64::MAX` is reserved as the terminal value: once a counter
 /// reaches it, no token for that unit can ever be valid again.
-const AMDVI_GENERATION_LIMIT: u64 = u64::MAX - 1;
+const OWNERSHIP_COUNTER_LIMIT: u64 = u64::MAX - 1;
 
 /// Mint the next value of a monotonic counter without wrapping.
-/// Refuses once the counter has reached [`AMDVI_GENERATION_LIMIT`]
+/// Refuses once the counter has reached [`OWNERSHIP_COUNTER_LIMIT`]
 /// and, in the same step, drives it to the terminal `u64::MAX`,
 /// so a refused mint still supersedes every earlier value (a
 /// token at the limit dies too). The counter therefore never
 /// returns to a value it has left: a token can match only while
 /// the counter still holds exactly the value it was minted at.
-fn amdvi_mint_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
+fn mint_ownership_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
     let mut current = counter.load(Ordering::SeqCst);
     loop {
-        if current >= AMDVI_GENERATION_LIMIT {
+        if current >= OWNERSHIP_COUNTER_LIMIT {
             counter.fetch_max(u64::MAX, Ordering::SeqCst);
             return Err(IommuError::PublicationGenerationExhausted);
         }
@@ -1120,7 +1249,7 @@ fn amdvi_mint_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
 
 /// Advance a monotonic counter by one, saturating at the terminal
 /// `u64::MAX` (never wrapping back to a previously minted value).
-fn amdvi_advance_counter(counter: &AtomicU64) {
+fn advance_ownership_counter(counter: &AtomicU64) {
     let mut current = counter.load(Ordering::SeqCst);
     while current != u64::MAX {
         match counter.compare_exchange_weak(
@@ -1132,31 +1261,6 @@ fn amdvi_advance_counter(counter: &AtomicU64) {
             Ok(_) => return,
             Err(observed) => current = observed,
         }
-    }
-}
-
-fn amdvi_publish_slot(register_base: u64) -> Result<usize, IommuError> {
-    loop {
-        let mut empty = None;
-        for (slot, base_slot) in AMDVI_PUBLISH_BASES.iter().enumerate() {
-            let base = base_slot.load(Ordering::SeqCst);
-            if base == register_base {
-                return Ok(slot);
-            }
-            if base == 0 && empty.is_none() {
-                empty = Some(slot);
-            }
-        }
-        let Some(slot) = empty else {
-            return Err(IommuError::DeviceMismatch);
-        };
-        if AMDVI_PUBLISH_BASES[slot]
-            .compare_exchange(0, register_base, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return Ok(slot);
-        }
-        // Lost a claim race: re-scan (the winner may hold this base).
     }
 }
 
@@ -1203,11 +1307,7 @@ impl AmdViUnitOwner {
 
 impl Drop for AmdViUnitOwner {
     fn drop(&mut self) {
-        amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[self.slot]);
-        if self.bases_may_be_live {
-            AMDVI_UNIT_POISONED[self.slot].store(true, Ordering::SeqCst);
-        }
-        AMDVI_UNIT_OWNED[self.slot].store(false, Ordering::SeqCst);
+        AMDVI_OWNERSHIP.release(self.slot, self.bases_may_be_live);
     }
 }
 
@@ -1222,33 +1322,7 @@ impl Drop for AmdViUnitOwner {
 /// access.
 #[allow(dead_code)]
 pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError> {
-    if unit.register_base == 0 {
-        return Err(IommuError::InvalidRegisterBase);
-    }
-    let slot = amdvi_publish_slot(unit.register_base)?;
-    if AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst) {
-        return Err(IommuError::UnitOwnershipPoisoned);
-    }
-    if AMDVI_UNIT_OWNED[slot]
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err(IommuError::UnitBusy);
-    }
-    // A dropping owner poisons before it releases ownership, so a
-    // claim that won the flag re-checks poison here.
-    if AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst) {
-        AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
-        return Err(IommuError::UnitOwnershipPoisoned);
-    }
-    let epoch = match amdvi_mint_counter(&AMDVI_OWNER_EPOCHS[slot]) {
-        Ok(epoch) => epoch,
-        Err(error) => {
-            AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-    };
-    amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[slot]);
+    let (slot, epoch) = AMDVI_OWNERSHIP.claim(unit.register_base)?;
     Ok(AmdViUnitOwner {
         slot,
         register_base: unit.register_base,
@@ -1278,11 +1352,7 @@ fn amdvi_owner_binds<R: IommuUnitRegisters>(
 /// this owner (it always does while the owner exists; a mismatch
 /// means the state was corrupted and refuses fail-closed).
 fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
-    if AMDVI_PUBLISH_BASES[owner.slot].load(Ordering::SeqCst) != owner.register_base
-        || !AMDVI_UNIT_OWNED[owner.slot].load(Ordering::SeqCst)
-        || AMDVI_OWNER_EPOCHS[owner.slot].load(Ordering::SeqCst) != owner.epoch
-        || AMDVI_UNIT_POISONED[owner.slot].load(Ordering::SeqCst)
-    {
+    if !AMDVI_OWNERSHIP.owner_is_live(owner.slot, owner.register_base, owner.epoch) {
         return Err(IommuError::UnitBusy);
     }
     Ok(())
@@ -1298,7 +1368,7 @@ fn amdvi_token_binds(
         return Err(IommuError::DeviceMismatch);
     }
     if token.owner_epoch != owner.epoch
-        || AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst) != token.generation
+        || AMDVI_OWNERSHIP.generation(owner.slot) != token.generation
     {
         return Err(IommuError::BasesVerificationFailed);
     }
@@ -1315,7 +1385,7 @@ fn amdvi_token_binds(
 /// start. Idempotent. Performs no register access.
 #[allow(dead_code)]
 pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
-    amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[owner.slot]);
+    AMDVI_OWNERSHIP.advance_generation(owner.slot);
 }
 
 /// Sealed proof that this OS published the AMD-Vi
@@ -1373,7 +1443,7 @@ pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
     amdvi_owner_binds(owner, regs, unit)?;
     check_unit_identity(regs, unit)?;
     amdvi_require_publish_quiescent(regs, unit)?;
-    let generation = amdvi_mint_counter(&AMDVI_PUBLISH_GENERATIONS[owner.slot])?;
+    let generation = AMDVI_OWNERSHIP.mint_generation(owner.slot)?;
     owner.bases_may_be_live = true;
     let verified = regs
         .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
@@ -1537,17 +1607,387 @@ pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
     })
 }
 
-/// Per-unit liveness binding recorded by the AMD-Vi producer: the
+/// VT-d Global Command SRTP: one-shot request to latch RTADDR as
+/// the root-table pointer; GSTS RTPS is the readback. (Same
+/// encoding the VT-d QEMU smoke has used since ADR-0116.)
+pub const VTD_GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
+/// VT-d Context Command ICC: set to start a context-cache
+/// invalidation; hardware clears it on completion.
+pub const VTD_CCMD_INVALIDATE: u64 = 1 << 63;
+/// VT-d Context Command CIRG = global invalidation request.
+pub const VTD_CCMD_GLOBAL: u64 = 1 << 61;
+
+/// Exclusive ownership of one VT-d unit's root-table publication
+/// state: the VT-d counterpart of [`AmdViUnitOwner`], kept in its
+/// own ownership table so tokens of one family can never be
+/// checked against the other's state.
+///
+/// Publishing a root table, revoking its token, enabling
+/// translation through a token and verifying shutdown all take
+/// `&mut VtdUnitOwner`; at most one owner exists per unit
+/// ([`claim_vtd_unit`] refuses a second claim with `UnitBusy`).
+/// Dropping the owner revokes every outstanding token, and if a
+/// root table may still be live (published, no verified shutdown)
+/// it also poisons the unit so it can never be claimed again.
+#[derive(Debug)]
+pub struct VtdUnitOwner {
+    slot: usize,
+    register_base: u64,
+    segment: u16,
+    epoch: u64,
+    root_may_be_live: bool,
+}
+
+impl VtdUnitOwner {
+    /// Register base of the owned unit.
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    /// True once this owner attempted a root-table publication and
+    /// no verified shutdown has since been recorded.
+    pub const fn root_may_be_live(&self) -> bool {
+        self.root_may_be_live
+    }
+}
+
+impl Drop for VtdUnitOwner {
+    fn drop(&mut self) {
+        VTD_OWNERSHIP.release(self.slot, self.root_may_be_live);
+    }
+}
+
+/// Claim exclusive ownership of a VT-d `unit` (same rules as
+/// [`claim_amdvi_unit`], separate table). No register access.
+#[allow(dead_code)]
+pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
+    let (slot, epoch) = VTD_OWNERSHIP.claim(unit.register_base)?;
+    Ok(VtdUnitOwner {
+        slot,
+        register_base: unit.register_base,
+        segment: unit.segment,
+        epoch,
+        root_may_be_live: false,
+    })
+}
+
+fn vtd_owner_binds<R: IommuUnitRegisters>(
+    owner: &VtdUnitOwner,
+    regs: &R,
+    unit: DeclaredUnit,
+) -> Result<(), IommuError> {
+    if owner.register_base != unit.register_base
+        || owner.segment != unit.segment
+        || regs.register_base() != unit.register_base
+    {
+        return Err(IommuError::DeviceMismatch);
+    }
+    vtd_owner_is_live(owner)
+}
+
+fn vtd_owner_is_live(owner: &VtdUnitOwner) -> Result<(), IommuError> {
+    if !VTD_OWNERSHIP.owner_is_live(owner.slot, owner.register_base, owner.epoch) {
+        return Err(IommuError::UnitBusy);
+    }
+    Ok(())
+}
+
+fn vtd_token_binds(owner: &VtdUnitOwner, token: &VtdRootTableVerified) -> Result<(), IommuError> {
+    if token.register_base != owner.register_base || token.segment != owner.segment {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if token.owner_epoch != owner.epoch || VTD_OWNERSHIP.generation(owner.slot) != token.generation
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(())
+}
+
+/// Invalidate every outstanding [`VtdRootTableVerified`] for the
+/// owned unit (saturating generation advance). Idempotent; no
+/// register access.
+#[allow(dead_code)]
+pub fn revoke_vtd_root_table_verified(owner: &mut VtdUnitOwner) {
+    VTD_OWNERSHIP.advance_generation(owner.slot);
+}
+
+/// Sealed proof that this OS published one root table for one
+/// exact VT-d unit, under one owner epoch, at one publication
+/// generation: RTADDR read back equal to the table address, the
+/// SRTP command was observed completing (GSTS RTPS rose from clear
+/// and held on two consecutive reads), and a global context-cache
+/// invalidation completed. Fields are private; the only
+/// constructor is [`publish_and_verify_vtd_root_table`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdRootTableVerified {
+    register_base: u64,
+    segment: u16,
+    owner_epoch: u64,
+    generation: u64,
+    root_table_address: u64,
+}
+
+impl VtdRootTableVerified {
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn root_table_address(&self) -> u64 {
+        self.root_table_address
+    }
+}
+
+/// GSTS must show the unit idle for root-table publication: every
+/// status bit clear. Refusing any other set bit (TE, or the IR,
+/// queued-invalidation or compatibility-format status bits) keeps
+/// the plain one-command GCMD writes below exactly
+/// state-preserving without depending on a persistent-bit mask
+/// that has not yet been verified against the specification.
+fn vtd_require_idle(gsts: u32) -> Result<(), IommuError> {
+    if gsts == u32::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    if gsts & VTD_GSTS_TRANSLATION_ENABLED != 0 {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    if gsts != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(())
+}
+
+/// GSTS must show a published root table and nothing else: RTPS
+/// set, TE clear, every other status bit clear.
+fn vtd_require_root_only(gsts: u32) -> Result<(), IommuError> {
+    if gsts == u32::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    if gsts & VTD_GSTS_TRANSLATION_ENABLED != 0 {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    if gsts != VTD_GSTS_ROOT_TABLE_SET {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(())
+}
+
+/// Publish `root_table_address` as `unit`'s root table and verify
+/// it, minting a [`VtdRootTableVerified`].
+///
+/// In order: zero poll budget, a root address that is zero, not
+/// 4 KiB aligned or beyond the unit's address width, and an owner
+/// or accessor that is not bound to this unit all refuse before
+/// any register access. Then GSTS must read fully idle (see
+/// `vtd_require_idle`; in particular RTPS clear, so the SRTP
+/// completion is an observed transition, not a stale bit). A
+/// generation is minted and the owner marked possibly-live before
+/// the first write, so a failure after it can never leave a usable
+/// token and dropping the owner poisons the unit. Writes RTADDR,
+/// writes GCMD SRTP alone, bounded-polls for RTPS on two
+/// consecutive reads with TE clear, checks the RTADDR readback,
+/// runs a global context-cache invalidation to completion, and
+/// re-checks that GSTS shows only RTPS. The table's contents are
+/// the caller's (built and audited with `VtdRootTable`); the low
+/// 12 RTADDR bits are written as zero (no translation-table-mode
+/// selection is encoded). IOTLB invalidation for mappings stays
+/// with the caller's domain invalidation flow.
+#[allow(dead_code)]
+pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
+    owner: &mut VtdUnitOwner,
+    regs: &mut R,
+    unit: DeclaredUnit,
+    root_table_address: u64,
+    max_polls: usize,
+) -> Result<VtdRootTableVerified, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if root_table_address == 0
+        || root_table_address & 0xfff != 0
+        || unit.physical_address_width == 0
+        || unit.physical_address_width > 64
+        || (unit.physical_address_width < 64
+            && root_table_address >> unit.physical_address_width != 0)
+    {
+        return Err(IommuError::InvalidPage);
+    }
+    vtd_owner_binds(owner, regs, unit)?;
+    check_unit_identity(regs, unit)?;
+    vtd_require_idle(regs.read32(VTD_REG_GSTS)?)?;
+    let generation = VTD_OWNERSHIP.mint_generation(owner.slot)?;
+    owner.root_may_be_live = true;
+    regs.write64(VTD_REG_RTADDR, root_table_address)?;
+    regs.write32(VTD_REG_GCMD, VTD_GCMD_SET_ROOT_TABLE)?;
+    let mut stable = 0usize;
+    for _ in 0..max_polls {
+        let gsts = regs.read32(VTD_REG_GSTS)?;
+        if gsts & VTD_GSTS_TRANSLATION_ENABLED != 0 || gsts == u32::MAX {
+            return Err(IommuError::DeviceMismatch);
+        }
+        if gsts & VTD_GSTS_ROOT_TABLE_SET != 0 {
+            stable += 1;
+            if stable >= 2 {
+                break;
+            }
+        } else {
+            stable = 0;
+        }
+        core::hint::spin_loop();
+    }
+    if stable < 2 {
+        return Err(IommuError::EnableTimeout);
+    }
+    if regs.read64(VTD_REG_RTADDR)? != root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if regs.read64(VTD_REG_CCMD)? & VTD_CCMD_INVALIDATE != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    regs.write64(VTD_REG_CCMD, VTD_CCMD_INVALIDATE | VTD_CCMD_GLOBAL)?;
+    let mut completed = false;
+    for _ in 0..max_polls {
+        if regs.read64(VTD_REG_CCMD)? & VTD_CCMD_INVALIDATE == 0 {
+            completed = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !completed {
+        return Err(IommuError::EnableTimeout);
+    }
+    vtd_require_root_only(regs.read32(VTD_REG_GSTS)?)?;
+    Ok(VtdRootTableVerified {
+        register_base: unit.register_base,
+        segment: unit.segment,
+        owner_epoch: owner.epoch,
+        generation,
+        root_table_address,
+    })
+}
+
+/// Live re-check of a root-table token immediately before a TE
+/// write: owner still live, token minted for this owner at the
+/// current generation, RTADDR still reads the token's table, and
+/// GSTS shows only RTPS. Returns the fresh before-snapshot.
+fn vtd_recheck_root<R: IommuUnitRegisters>(
+    owner: &VtdUnitOwner,
+    token: &VtdRootTableVerified,
+    regs: &mut R,
+    unit: DeclaredUnit,
+) -> Result<VtdUnitState, IommuError> {
+    vtd_owner_is_live(owner)?;
+    vtd_token_binds(owner, token)?;
+    let gsts = regs.read32(VTD_REG_GSTS)?;
+    vtd_require_root_only(gsts)?;
+    if regs.read64(VTD_REG_RTADDR)? != token.root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    VtdUnitState::from_snapshot(
+        unit.register_base,
+        unit.physical_address_width,
+        unit.segment,
+        gsts,
+    )
+}
+
+/// Enable translation on one VT-d unit through a sealed root-table
+/// token. Zero poll budget, an unbound owner/accessor and a stale
+/// or foreign token refuse with zero register accesses; the live
+/// re-check (`vtd_recheck_root`) runs immediately before the single
+/// GCMD TE write, and the existing two-read TE poll confirms the
+/// transition. GSTS showing only RTPS means TE is the only
+/// persistent command bit in play, so writing TE alone preserves
+/// state exactly.
+#[allow(dead_code)]
+pub fn enable_vtd_unit_os_after_root_verified<R: IommuUnitRegisters>(
+    owner: &mut VtdUnitOwner,
+    regs: &mut R,
+    unit: DeclaredUnit,
+    max_polls: usize,
+    token: VtdRootTableVerified,
+) -> Result<VtdUnitState, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_binds(owner, regs, unit)?;
+    vtd_token_binds(owner, &token)?;
+    check_unit_identity(regs, unit)?;
+    let before = vtd_recheck_root(owner, &token, regs, unit)?;
+    regs.write32(VTD_REG_GCMD, VTD_GCMD_TRANSLATION_ENABLE)?;
+    poll_vtd_enabled(regs, unit, before, max_polls)
+}
+
+/// Proof that this OS observed a VT-d unit with translation
+/// disabled and no other status bit set except RTPS, on two
+/// consecutive reads, under one owner epoch. Not proof that
+/// devices are quiesced: with TE clear, VT-d passes DMA through
+/// untranslated, so bus mastering must already be off before the
+/// caller disables translation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdShutdownVerified {
+    register_base: u64,
+    segment: u16,
+    owner_epoch: u64,
+}
+
+impl VtdShutdownVerified {
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+}
+
+/// Verify that the caller's translation-disable took effect, then
+/// revoke the unit's root-table tokens and record that no table
+/// published by this owner is live any more (frames may then be
+/// released and the owner dropped without poisoning). Requires TE
+/// clear and no status bit other than RTPS on two consecutive GSTS
+/// reads within `max_polls`; RTPS itself cannot be cleared by a
+/// command and is tolerated. Writes nothing.
+#[allow(dead_code)]
+pub fn verify_vtd_unit_shutdown<R: IommuUnitRegisters>(
+    owner: &mut VtdUnitOwner,
+    regs: &mut R,
+    unit: DeclaredUnit,
+    max_polls: usize,
+) -> Result<VtdShutdownVerified, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_binds(owner, regs, unit)?;
+    check_unit_identity(regs, unit)?;
+    let mut stable = 0usize;
+    for _ in 0..max_polls {
+        let gsts = regs.read32(VTD_REG_GSTS)?;
+        if gsts != u32::MAX && gsts & !VTD_GSTS_ROOT_TABLE_SET == 0 {
+            stable += 1;
+            if stable >= 2 {
+                revoke_vtd_root_table_verified(owner);
+                owner.root_may_be_live = false;
+                return Ok(VtdShutdownVerified {
+                    register_base: unit.register_base,
+                    segment: unit.segment,
+                    owner_epoch: owner.epoch,
+                });
+            }
+        } else {
+            stable = 0;
+        }
+        core::hint::spin_loop();
+    }
+    Err(IommuError::ShutdownNotVerified)
+}
+
+/// Per-unit liveness binding recorded by a gated producer: the
 /// owner slot, owner epoch and publication generation that were
 /// current when the unit was enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AmdViUnitBinding {
+struct UnitBinding {
     slot: usize,
     epoch: u64,
     generation: u64,
 }
 
-const UNBOUND_AMDVI_UNIT: AmdViUnitBinding = AmdViUnitBinding {
+const UNBOUND_UNIT: UnitBinding = UnitBinding {
     slot: 0,
     epoch: u64::MAX,
     generation: u64::MAX,
@@ -1575,7 +2015,11 @@ pub struct OsEnabledUnits {
     unit_count: usize,
     binding_count: usize,
     segments: [u16; MAX_DETECTED_IOMMU_UNITS],
-    amdvi: [AmdViUnitBinding; MAX_DETECTED_IOMMU_UNITS],
+    bindings: [UnitBinding; MAX_DETECTED_IOMMU_UNITS],
+    /// Host-test fixtures only: a fixed currency answer for
+    /// consumers outside this module that cannot own real units.
+    #[cfg(test)]
+    fixture_current: Option<bool>,
 }
 
 impl OsEnabledUnits {
@@ -1606,32 +2050,40 @@ impl OsEnabledUnits {
     /// unit's owner must still be live under the same epoch and the
     /// publication generation unchanged since the enable (a revoke,
     /// re-publish, shutdown verification, owner drop or poison all
-    /// make it stale). VT-d: no revocation channel exists yet and
-    /// the producer is host-test-only (ADR-0117), so a VT-d result
-    /// cannot exist in production builds; this returns true there.
+    /// make it stale). VT-d: the same rules over the VT-d ownership
+    /// table and root-table generations (ADR-0119); results of the
+    /// ungated host-test producer carry no bindings and are never
+    /// current.
     /// Not a hardware readback: callers that need live register
     /// state must still read it.
     pub fn is_current(&self) -> bool {
+        #[cfg(test)]
+        if let Some(current) = self.fixture_current {
+            return current;
+        }
         match self.family {
-            FirmwareIommuBackend::AmdVi => self.amdvi[..self.binding_count].iter().all(|binding| {
-                let slot = binding.slot;
-                slot < MAX_DETECTED_IOMMU_UNITS
-                    && AMDVI_UNIT_OWNED[slot].load(Ordering::SeqCst)
-                    && !AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst)
-                    && AMDVI_OWNER_EPOCHS[slot].load(Ordering::SeqCst) == binding.epoch
-                    && AMDVI_PUBLISH_GENERATIONS[slot].load(Ordering::SeqCst)
-                        == binding.generation
-            }),
-            FirmwareIommuBackend::IntelVtd => self.binding_count == 0,
+            FirmwareIommuBackend::AmdVi => self.bindings_current(&AMDVI_OWNERSHIP),
+            FirmwareIommuBackend::IntelVtd => self.bindings_current(&VTD_OWNERSHIP),
             FirmwareIommuBackend::Unavailable | FirmwareIommuBackend::Ambiguous => false,
         }
     }
 
+    /// Every unit of the covered declared set carries a binding, and
+    /// each binding is still in force in `table`. A result with no
+    /// bindings (the ungated host-test VT-d producer) is never
+    /// current.
+    fn bindings_current(&self, table: &UnitOwnershipTable) -> bool {
+        self.binding_count != 0
+            && self.binding_count == self.unit_count
+            && self.bindings[..self.binding_count]
+                .iter()
+                .all(|binding| table.binding_current(binding))
+    }
+
     /// Host-test fixture for consumers outside this module (the DMA
-    /// validator's tests). Not compiled into any kernel build. With
-    /// `stale` set, an AMD-Vi fixture carries one unbound unit
-    /// (owner epoch `u64::MAX`, which is never minted), so it is
-    /// never current; otherwise it carries no bindings.
+    /// validator's tests), which cannot own real units. Not compiled
+    /// into any kernel build. Its currency is fixed: current unless
+    /// `stale` is set. Producer-minted results never use this path.
     #[cfg(test)]
     pub fn test_fixture(
         family: FirmwareIommuBackend,
@@ -1647,12 +2099,10 @@ impl OsEnabledUnits {
             unit_count: segments.len(),
             binding_count: 0,
             segments: [0; MAX_DETECTED_IOMMU_UNITS],
-            amdvi: [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS],
+            bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
+            fixture_current: Some(!stale),
         };
         fixture.segments[..segments.len()].copy_from_slice(segments);
-        if stale {
-            fixture.binding_count = 1;
-        }
         fixture
     }
 }
@@ -1740,12 +2190,44 @@ fn check_declared_set<R: IommuUnitRegisters>(
 ///
 /// Restricted to host tests: it consumes no sealed root-table
 /// proof, so a production driver loader must not be able to call
-/// it (ADR-0117). Until a VT-d root-table token is threaded
-/// through it, no production VT-d `OsEnabledUnits` exists and DMA
-/// stays denied.
+/// it (ADR-0117), and the result it returns carries no ownership
+/// bindings, so it is never current ([`OsEnabledUnits::is_current`])
+/// and no validator accepts it. Production code uses
+/// [`enable_vtd_units_os_verified`].
 #[cfg(test)]
 pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
     units: &mut [&mut R],
+    declared: &DeclaredUnits,
+    max_polls: usize,
+) -> Result<OsEnabledUnits, IommuError> {
+    enable_vtd_units_os_core(units, None, declared, max_polls)
+}
+
+/// The VT-d set producer gated by exclusive owners and sealed
+/// root-table tokens: the [`enable_vtd_units_os`] contract plus,
+/// for every declared unit `i`, `owners[i]` and `roots[i]` must be
+/// bound to it and current. Missing, reordered, foreign, stale or
+/// revoked tokens refuse the whole set with zero register
+/// accesses; each unit's live re-check (owner, token generation,
+/// RTADDR readback, GSTS showing only RTPS) runs again
+/// immediately before its TE write. The result records each
+/// unit's owner epoch and root generation, so it goes stale as
+/// soon as any unit's token is revoked, its shutdown verified or
+/// its owner dropped.
+#[allow(dead_code)]
+pub fn enable_vtd_units_os_verified<R: IommuUnitRegisters>(
+    units: &mut [&mut R],
+    owners: &mut [&mut VtdUnitOwner],
+    roots: &[VtdRootTableVerified],
+    declared: &DeclaredUnits,
+    max_polls: usize,
+) -> Result<OsEnabledUnits, IommuError> {
+    enable_vtd_units_os_core(units, Some((&*owners, roots)), declared, max_polls)
+}
+
+fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
+    units: &mut [&mut R],
+    gate: Option<(&[&mut VtdUnitOwner], &[VtdRootTableVerified])>,
     declared: &DeclaredUnits,
     max_polls: usize,
 ) -> Result<OsEnabledUnits, IommuError> {
@@ -1760,21 +2242,39 @@ pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
     let count = materialize_declared(declared, &mut declared_list)?;
     let declared = &declared_list[..count];
     check_declared_set(units, declared)?;
+    // Phase zero (gated): every owner and token bound to its unit
+    // and current, before any register access.
+    if let Some((owners, roots)) = gate {
+        if owners.len() != count || roots.len() != count {
+            return Err(IommuError::DeviceMismatch);
+        }
+        for index in 0..count {
+            vtd_owner_binds(owners[index], &*units[index], declared[index])?;
+            vtd_token_binds(owners[index], &roots[index])?;
+        }
+    }
     // Phase one: preflight snapshots, zero writes so far.
     let mut before = [None; MAX_DETECTED_IOMMU_UNITS];
     for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
         check_unit_identity(regs, *unit)?;
-        let state = snapshot_vtd(regs, *unit)?;
+        let state = match gate {
+            Some((owners, roots)) => vtd_recheck_root(owners[index], &roots[index], regs, *unit)?,
+            None => snapshot_vtd(regs, *unit)?,
+        };
         if state.translation_enabled {
             return Err(IommuError::UnitAlreadyEnabled);
         }
         before[index] = Some(state);
     }
-    // Phase two: fresh still-disabled snapshot immediately before
-    // each write, then write and bounded-poll.
+    // Phase two: fresh still-disabled snapshot (gated: the full
+    // live root re-check) immediately before each write, then
+    // write and bounded-poll.
     for (index, (regs, unit)) in units.iter_mut().zip(declared.iter()).enumerate() {
         let prior = before[index].ok_or(IommuError::DeviceMismatch)?;
-        let fresh = snapshot_vtd(regs, *unit)?;
+        let fresh = match gate {
+            Some((owners, roots)) => vtd_recheck_root(owners[index], &roots[index], regs, *unit)?,
+            None => snapshot_vtd(regs, *unit)?,
+        };
         if fresh.translation_enabled {
             return Err(IommuError::UnitAlreadyEnabled);
         }
@@ -1806,17 +2306,29 @@ pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
+    let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
+    let mut binding_count = 0;
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
+        if let Some((owners, roots)) = gate {
+            bindings[index] = UnitBinding {
+                slot: owners[index].slot,
+                epoch: owners[index].epoch,
+                generation: roots[index].generation,
+            };
+            binding_count = count;
+        }
     }
     Ok(OsEnabledUnits {
         enabled,
         declared: declared_count,
         family: FirmwareIommuBackend::IntelVtd,
         unit_count: count,
-        binding_count: 0,
+        binding_count,
         segments,
-        amdvi: [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS],
+        bindings,
+        #[cfg(test)]
+        fixture_current: None,
     })
 }
 
@@ -1955,10 +2467,10 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
-    let mut amdvi = [UNBOUND_AMDVI_UNIT; MAX_DETECTED_IOMMU_UNITS];
+    let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
-        amdvi[index] = AmdViUnitBinding {
+        bindings[index] = UnitBinding {
             slot: owners[index].slot,
             epoch: owners[index].epoch,
             generation: bases[index].generation,
@@ -1971,7 +2483,9 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
         unit_count: count,
         binding_count: count,
         segments,
-        amdvi,
+        bindings,
+        #[cfg(test)]
+        fixture_current: None,
     })
 }
 
@@ -3445,6 +3959,11 @@ mod tests {
         control_mutation: Option<(usize, u64)>,
         corrupt_base_readback: bool,
         accesses: usize,
+        rtaddr: u64,
+        rtaddr_xor: u64,
+        srtp_completes: bool,
+        ccmd: u64,
+        ccmd_stuck: bool,
     }
 
     impl FakeUnitRegisters {
@@ -3477,6 +3996,11 @@ mod tests {
                 control_mutation: None,
                 corrupt_base_readback: false,
                 accesses: 0,
+                rtaddr: 0,
+                rtaddr_xor: 0,
+                srtp_completes: true,
+                ccmd: 0,
+                ccmd_stuck: false,
             }
         }
 
@@ -3509,6 +4033,11 @@ mod tests {
                 control_mutation: None,
                 corrupt_base_readback: false,
                 accesses: 0,
+                rtaddr: 0,
+                rtaddr_xor: 0,
+                srtp_completes: true,
+                ccmd: 0,
+                ccmd_stuck: false,
             }
         }
 
@@ -3575,6 +4104,9 @@ mod tests {
                     if value & VTD_GCMD_TRANSLATION_ENABLE != 0 {
                         self.te_pending = self.te_delay;
                     }
+                    if value & VTD_GCMD_SET_ROOT_TABLE != 0 && self.srtp_completes {
+                        self.gsts |= VTD_GSTS_ROOT_TABLE_SET;
+                    }
                     Ok(())
                 }
                 _ => Err(IommuError::RegisterOutOfRange),
@@ -3621,6 +4153,8 @@ mod tests {
                 }
                 AMDVI_REG_EXTENDED_FEATURES => Ok(self.efr),
                 AMDVI_REG_STATUS => Ok(self.status),
+                VTD_REG_RTADDR => Ok(self.rtaddr ^ self.rtaddr_xor),
+                VTD_REG_CCMD => Ok(self.ccmd),
                 _ => Err(IommuError::RegisterOutOfRange),
             }
         }
@@ -3638,6 +4172,14 @@ mod tests {
                 }
                 AMDVI_REG_EVENT_LOG_BASE => {
                     self.base_registers[2] = value;
+                    Ok(())
+                }
+                VTD_REG_RTADDR => {
+                    self.rtaddr = value;
+                    Ok(())
+                }
+                VTD_REG_CCMD => {
+                    self.ccmd = if self.ccmd_stuck { value } else { value & !VTD_CCMD_INVALIDATE };
                     Ok(())
                 }
                 AMDVI_REG_CONTROL => {
@@ -3681,13 +4223,8 @@ mod tests {
     fn amdvi_state_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in 0..MAX_DETECTED_IOMMU_UNITS {
-            AMDVI_PUBLISH_BASES[slot].store(0, Ordering::SeqCst);
-            AMDVI_PUBLISH_GENERATIONS[slot].store(0, Ordering::SeqCst);
-            AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
-            AMDVI_OWNER_EPOCHS[slot].store(0, Ordering::SeqCst);
-            AMDVI_UNIT_POISONED[slot].store(false, Ordering::SeqCst);
-        }
+        AMDVI_OWNERSHIP.reset();
+        VTD_OWNERSHIP.reset();
         guard
     }
 
@@ -4243,25 +4780,25 @@ mod tests {
 
     #[test]
     fn amdvi_counters_never_wrap_or_return_to_a_minted_value() {
-        let counter = AtomicU64::new(AMDVI_GENERATION_LIMIT - 1);
-        assert_eq!(amdvi_mint_counter(&counter), Ok(AMDVI_GENERATION_LIMIT));
+        let counter = AtomicU64::new(OWNERSHIP_COUNTER_LIMIT - 1);
+        assert_eq!(mint_ownership_counter(&counter), Ok(OWNERSHIP_COUNTER_LIMIT));
         // At the limit the mint refuses and drives the counter to
         // the terminal value, killing the token minted at the limit.
         assert_eq!(
-            amdvi_mint_counter(&counter),
+            mint_ownership_counter(&counter),
             Err(IommuError::PublicationGenerationExhausted)
         );
         assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
-        amdvi_advance_counter(&counter);
+        advance_ownership_counter(&counter);
         assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
         assert_eq!(
-            amdvi_mint_counter(&counter),
+            mint_ownership_counter(&counter),
             Err(IommuError::PublicationGenerationExhausted)
         );
         assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
         // An advance from LIMIT saturates at MAX, never 0.
-        let counter = AtomicU64::new(AMDVI_GENERATION_LIMIT);
-        amdvi_advance_counter(&counter);
+        let counter = AtomicU64::new(OWNERSHIP_COUNTER_LIMIT);
+        advance_ownership_counter(&counter);
         assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
     }
 
@@ -4272,12 +4809,12 @@ mod tests {
         let mut owner = claim_amdvi_unit(unit).unwrap();
         // Two short of the limit: one more publish mints the last
         // usable generation and its token still enables.
-        AMDVI_PUBLISH_GENERATIONS[owner.slot].store(AMDVI_GENERATION_LIMIT - 1, Ordering::SeqCst);
+        AMDVI_OWNERSHIP.generations[owner.slot].store(OWNERSHIP_COUNTER_LIMIT - 1, Ordering::SeqCst);
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let last =
             publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000)
                 .unwrap();
-        assert_eq!(last.generation, AMDVI_GENERATION_LIMIT);
+        assert_eq!(last.generation, OWNERSHIP_COUNTER_LIMIT);
         // A further publish refuses before any base write and the
         // refusal itself kills the token minted at the limit.
         let mut next = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
@@ -4296,7 +4833,7 @@ mod tests {
         for _ in 0..4 {
             revoke_amdvi_bases_verified(&mut owner);
         }
-        assert_eq!(AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(AMDVI_OWNERSHIP.generations[owner.slot].load(Ordering::SeqCst), u64::MAX);
         assert_eq!(
             enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, last),
             Err(IommuError::BasesVerificationFailed)
@@ -4310,17 +4847,17 @@ mod tests {
         let probe = claim_amdvi_unit(other).unwrap();
         let slot = probe.slot;
         drop(probe);
-        AMDVI_OWNER_EPOCHS[slot].store(AMDVI_GENERATION_LIMIT, Ordering::SeqCst);
+        AMDVI_OWNERSHIP.epochs[slot].store(OWNERSHIP_COUNTER_LIMIT, Ordering::SeqCst);
         assert_eq!(
             claim_amdvi_unit(other).err(),
             Some(IommuError::PublicationGenerationExhausted)
         );
-        assert!(!AMDVI_UNIT_OWNED[slot].load(Ordering::SeqCst));
+        assert!(!AMDVI_OWNERSHIP.owned[slot].load(Ordering::SeqCst));
         assert_eq!(
             claim_amdvi_unit(other).err(),
             Some(IommuError::PublicationGenerationExhausted)
         );
-        assert_eq!(AMDVI_OWNER_EPOCHS[slot].load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(AMDVI_OWNERSHIP.epochs[slot].load(Ordering::SeqCst), u64::MAX);
     }
 
     #[test]
@@ -4386,7 +4923,7 @@ mod tests {
         // Even a token whose generation was forged to the current
         // value stays dead: the owner epoch differs.
         let forged = AmdViBasesVerified {
-            generation: AMDVI_PUBLISH_GENERATIONS[second.slot].load(Ordering::SeqCst),
+            generation: AMDVI_OWNERSHIP.generations[second.slot].load(Ordering::SeqCst),
             ..token
         };
         assert_eq!(
@@ -4521,7 +5058,7 @@ mod tests {
         // valid; no register was written by any attempt.
         assert!(owner.bases_may_be_live());
         assert_eq!(fake.control_writes, 0);
-        assert_eq!(token.generation, AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst));
+        assert_eq!(token.generation, AMDVI_OWNERSHIP.generations[owner.slot].load(Ordering::SeqCst));
         // Stable stopped readbacks: proof, token revoked.
         verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4).unwrap();
         assert!(!owner.bases_may_be_live());
@@ -4691,6 +5228,331 @@ mod tests {
             Some(IommuError::UnitOwnershipPoisoned)
         );
         assert!(!token.is_current());
+    }
+
+
+    fn vtd_owned_published(
+        fake: &mut FakeUnitRegisters,
+        unit: DeclaredUnit,
+        root: u64,
+    ) -> (VtdUnitOwner, VtdRootTableVerified) {
+        let mut owner = claim_vtd_unit(unit).unwrap();
+        let token = publish_and_verify_vtd_root_table(&mut owner, fake, unit, root, 8).unwrap();
+        (owner, token)
+    }
+
+    #[test]
+    fn vtd_root_publication_requires_an_idle_unit_and_verified_readbacks() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfed9_0000);
+        let mut owner = claim_vtd_unit(unit).unwrap();
+
+        // Argument refusals happen before any register access and
+        // leave the owner not live.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        for (root, polls) in [(0x10_000, 0), (0, 8), (0x10_800, 8), (1 << 48, 8)] {
+            assert!(publish_and_verify_vtd_root_table(&mut owner, &mut fake, unit, root, polls)
+                .is_err());
+        }
+        let mut foreign = FakeUnitRegisters::vtd(0xfed9_1000, 0, None);
+        assert_eq!(
+            publish_and_verify_vtd_root_table(&mut owner, &mut foreign, unit, 0x10_000, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!((fake.accesses, foreign.accesses), (0, 0));
+        assert!(!owner.root_may_be_live());
+
+        // Not idle: translation on, root already set, or any other
+        // status bit set. Refused after one GSTS read, no writes.
+        for (gsts, error) in [
+            (VTD_GSTS_TRANSLATION_ENABLED, IommuError::UnitAlreadyEnabled),
+            (VTD_GSTS_ROOT_TABLE_SET, IommuError::DeviceMismatch),
+            (1 << 25, IommuError::DeviceMismatch),
+            (u32::MAX, IommuError::UnresponsiveRegisters),
+        ] {
+            let mut busy = FakeUnitRegisters::vtd(0xfed9_0000, gsts, None);
+            assert_eq!(
+                publish_and_verify_vtd_root_table(&mut owner, &mut busy, unit, 0x10_000, 8),
+                Err(error)
+            );
+            assert_eq!((busy.gcmd_writes, busy.rtaddr), (0, 0));
+        }
+        assert!(!owner.root_may_be_live());
+
+        // SRTP never completes: timeout, and the owner is marked
+        // possibly-live (the RTADDR write was issued).
+        let mut stuck = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        stuck.srtp_completes = false;
+        assert_eq!(
+            publish_and_verify_vtd_root_table(&mut owner, &mut stuck, unit, 0x10_000, 8),
+            Err(IommuError::EnableTimeout)
+        );
+        assert!(owner.root_may_be_live());
+        // RTADDR readback differs, or the context-cache
+        // invalidation never completes: no token.
+        let mut corrupt = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        corrupt.rtaddr_xor = 0x1000;
+        assert_eq!(
+            publish_and_verify_vtd_root_table(&mut owner, &mut corrupt, unit, 0x10_000, 8),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        let mut no_cc = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        no_cc.ccmd_stuck = true;
+        assert_eq!(
+            publish_and_verify_vtd_root_table(&mut owner, &mut no_cc, unit, 0x10_000, 8),
+            Err(IommuError::EnableTimeout)
+        );
+
+        // Clean publication: SRTP alone, RTADDR set, global
+        // context invalidation issued and completed.
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, None);
+        let token =
+            publish_and_verify_vtd_root_table(&mut owner, &mut fake, unit, 0x10_000, 8).unwrap();
+        assert_eq!(fake.gcmd_last, VTD_GCMD_SET_ROOT_TABLE);
+        assert_eq!(fake.rtaddr, 0x10_000);
+        assert_eq!(fake.ccmd, VTD_CCMD_GLOBAL);
+        assert_eq!(token.root_table_address(), 0x10_000);
+        assert_eq!(token.register_base(), 0xfed9_0000);
+        assert_eq!(token.generation, VTD_OWNERSHIP.generations[owner.slot].load(Ordering::SeqCst));
+        // A second publication on the same unit refuses: RTPS is
+        // already set, so its completion could not be observed.
+        assert_eq!(
+            publish_and_verify_vtd_root_table(&mut owner, &mut fake, unit, 0x20_000, 8),
+            Err(IommuError::DeviceMismatch)
+        );
+    }
+
+    #[test]
+    fn vtd_gated_enable_requires_a_current_owner_bound_root_token() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfed9_0000);
+        let other = declared_vtd(0xfed9_1000);
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut other_fake = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(0));
+        let (mut owner, token) = vtd_owned_published(&mut fake, unit, 0x10_000);
+        let (mut other_owner, other_token) = vtd_owned_published(&mut other_fake, other, 0x30_000);
+        let accesses = fake.accesses;
+
+        // Another unit's token, a zero budget, and another unit's
+        // owner refuse with zero register accesses.
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, other_token),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 0, token),
+            Err(IommuError::InvalidPollBudget)
+        );
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut other_owner, &mut fake, unit, 8, token),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Revoked token: refused, zero accesses.
+        revoke_vtd_root_table_verified(&mut owner);
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.accesses, accesses);
+
+        // Fresh owner on a fresh unit: RTADDR re-pointed after the
+        // token was minted refuses before the TE write.
+        drop(owner);
+        let unit = declared_vtd(0xfed9_2000);
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_2000, 0, Some(0));
+        let (mut owner, token) = vtd_owned_published(&mut fake, unit, 0x10_000);
+        let writes = fake.gcmd_writes;
+        fake.rtaddr = 0x50_000;
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        // RTPS no longer set (the root pointer was lost) refuses.
+        fake.rtaddr = 0x10_000;
+        fake.gsts &= !VTD_GSTS_ROOT_TABLE_SET;
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::DeviceMismatch)
+        );
+        fake.gsts |= VTD_GSTS_ROOT_TABLE_SET;
+        // An unexpected status bit (here interrupt remapping status)
+        // refuses too.
+        fake.gsts |= 1 << 25;
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(fake.gcmd_writes, writes);
+        fake.gsts &= !(1 << 25);
+        let after =
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token).unwrap();
+        assert!(after.translation_enabled && after.root_table_set);
+        assert_eq!(fake.gcmd_last, VTD_GCMD_TRANSLATION_ENABLE);
+        // Enabled: a second gated enable refuses as already enabled.
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::UnitAlreadyEnabled)
+        );
+        drop(other_owner);
+        // owner dropped with a possibly-live root: poisoned.
+        drop(owner);
+        assert_eq!(claim_vtd_unit(unit).err(), Some(IommuError::UnitOwnershipPoisoned));
+    }
+
+    #[test]
+    fn vtd_shutdown_proof_requires_stable_translation_off() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfed9_0000);
+        let mut fake = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let (mut owner, token) = vtd_owned_published(&mut fake, unit, 0x10_000);
+        enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token).unwrap();
+
+        assert_eq!(
+            verify_vtd_unit_shutdown(&mut owner, &mut fake, unit, 0),
+            Err(IommuError::InvalidPollBudget)
+        );
+        // Translation still on: not verified, owner still live-root.
+        assert_eq!(
+            verify_vtd_unit_shutdown(&mut owner, &mut fake, unit, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        assert!(owner.root_may_be_live());
+        // Off but another status bit set: not verified either.
+        fake.gsts = VTD_GSTS_ROOT_TABLE_SET | (1 << 26);
+        assert_eq!(
+            verify_vtd_unit_shutdown(&mut owner, &mut fake, unit, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        // One good read followed by translation coming back on is
+        // not a verified shutdown.
+        fake.gsts = VTD_GSTS_ROOT_TABLE_SET;
+        fake.gsts_mutation = Some((
+            fake.gsts_reads + 1,
+            VTD_GSTS_ROOT_TABLE_SET | VTD_GSTS_TRANSLATION_ENABLED,
+        ));
+        assert_eq!(
+            verify_vtd_unit_shutdown(&mut owner, &mut fake, unit, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        assert!(owner.root_may_be_live());
+        // A bad read, then two good ones, is.
+        fake.gsts = VTD_GSTS_ROOT_TABLE_SET | VTD_GSTS_TRANSLATION_ENABLED;
+        fake.gsts_mutation = Some((fake.gsts_reads + 1, VTD_GSTS_ROOT_TABLE_SET));
+        fake.te_reads_until_clear = None;
+        let proof = verify_vtd_unit_shutdown(&mut owner, &mut fake, unit, 4).unwrap();
+        assert_eq!(proof.register_base(), 0xfed9_0000);
+        assert!(!owner.root_may_be_live());
+        // The token is revoked and the owner drops without poison.
+        assert_eq!(
+            enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit, 8, token),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        drop(owner);
+        assert!(claim_vtd_unit(unit).is_ok());
+    }
+
+    #[test]
+    fn vtd_set_producer_binds_tokens_and_goes_stale_with_its_owner() {
+        let _state = amdvi_state_guard();
+        let units = [declared_vtd(0xfed9_0000), declared_vtd(0xfed9_1000)];
+        let mut declared = DeclaredUnits::dmar();
+        for unit in units {
+            declared.push(unit);
+        }
+        let mut first = FakeUnitRegisters::vtd(0xfed9_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::vtd(0xfed9_1000, 0, Some(0));
+        let (mut first_owner, first_root) = vtd_owned_published(&mut first, units[0], 0x10_000);
+        let (mut second_owner, second_root) = vtd_owned_published(&mut second, units[1], 0x20_000);
+        let accesses = (first.accesses, second.accesses);
+
+        // Missing, reordered and revoked tokens: zero accesses.
+        assert_eq!(
+            enable_vtd_units_os_verified(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner],
+                &[first_root],
+                &declared,
+                8,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(
+            enable_vtd_units_os_verified(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner, &mut second_owner],
+                &[second_root, first_root],
+                &declared,
+                8,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        // A revoked token on the second unit refuses before the
+        // first unit is touched.
+        revoke_vtd_root_table_verified(&mut second_owner);
+        assert_eq!(
+            enable_vtd_units_os_verified(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner, &mut second_owner],
+                &[first_root, second_root],
+                &declared,
+                8,
+            ),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!((first.accesses, second.accesses), accesses);
+        // Second unit: fresh owner, fresh unit (its root pointer is
+        // already latched, so it cannot be re-published).
+        drop(second_owner);
+        let units = [units[0], declared_vtd(0xfed9_3000)];
+        let mut declared = DeclaredUnits::dmar();
+        for unit in units {
+            declared.push(unit);
+        }
+        let mut second = FakeUnitRegisters::vtd(0xfed9_3000, 0, Some(0));
+        let (mut second_owner, second_root) = vtd_owned_published(&mut second, units[1], 0x20_000);
+
+        let token = enable_vtd_units_os_verified(
+            &mut [&mut first, &mut second],
+            &mut [&mut first_owner, &mut second_owner],
+            &[first_root, second_root],
+            &declared,
+            8,
+        )
+        .unwrap();
+        assert_eq!(token.family(), FirmwareIommuBackend::IntelVtd);
+        assert_eq!((token.enabled(), token.declared()), (2, 2));
+        assert!(token.covers_segment(0) && !token.covers_segment(1));
+        assert!(token.is_current());
+        // Revoking either unit's root token makes the set stale.
+        revoke_vtd_root_table_verified(&mut second_owner);
+        assert!(!token.is_current());
+
+        // An empty declared set yields no result at all.
+        let empty = DeclaredUnits::dmar();
+        let mut none: [&mut FakeUnitRegisters; 0] = [];
+        let mut no_owners: [&mut VtdUnitOwner; 0] = [];
+        assert!(enable_vtd_units_os_verified(&mut none, &mut no_owners, &[], &empty, 8).is_err());
+
+        // The ungated host-test producer's result is never current.
+        let mut third = FakeUnitRegisters::vtd(0xfed9_2000, 0, Some(0));
+        let mut single = DeclaredUnits::dmar();
+        single.push(declared_vtd(0xfed9_2000));
+        let ungated = enable_vtd_units_os(&mut [&mut third], &single, 8).unwrap();
+        assert_eq!(ungated.enabled(), 1);
+        assert!(!ungated.is_current());
+    }
+
+    #[test]
+    fn vtd_and_amdvi_ownership_tables_are_separate() {
+        let _state = amdvi_state_guard();
+        let base = 0xfed8_0000;
+        let vtd = claim_vtd_unit(declared_vtd(base)).unwrap();
+        let amd = claim_amdvi_unit(declared_amdvi(base)).unwrap();
+        assert_eq!(claim_vtd_unit(declared_vtd(base)).err(), Some(IommuError::UnitBusy));
+        assert_eq!(claim_amdvi_unit(declared_amdvi(base)).err(), Some(IommuError::UnitBusy));
+        drop(vtd);
+        assert!(claim_vtd_unit(declared_vtd(base)).is_ok());
+        drop(amd);
     }
 
     #[test]

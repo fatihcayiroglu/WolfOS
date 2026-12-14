@@ -40,6 +40,7 @@ WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme
 WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed=1 polls=1 command=0x0
 WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu=00:02.0 iova=0x1000 fsts=0x2 fault_addr=0x1000 frcd=0x... reason=0x6 bme_disabled=1 te_disabled=1
 WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
+{smoke.SHUTDOWN}
 """
 
 # The exact output a pre-stale-rejection build (PR #372 era) produced:
@@ -159,6 +160,23 @@ class TestIommuSmoke(unittest.TestCase):
         ):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_detection(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_shutdown_proof_is_required_once_after_isolation(self):
+        self.assertTrue(smoke.validate_shutdown(COMPLETE_SERIAL))
+        isolation = next(line for line in COMPLETE_SERIAL.splitlines()
+                         if line.startswith(smoke.ISOLATION))
+        for output in (
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN + "\n", ""),
+            COMPLETE_SERIAL + smoke.SHUTDOWN + "\n",
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN, smoke.SHUTDOWN.replace("root_live=0", "root_live=1")),
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN, smoke.SHUTDOWN.replace("0xfed90000", "0xfed91000")),
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN, "debug: " + smoke.SHUTDOWN),
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN + "\n", "").replace(
+                isolation, smoke.SHUTDOWN + "\n" + isolation),
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_shutdown(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_wrong_debug_exit_code_fails(self):
