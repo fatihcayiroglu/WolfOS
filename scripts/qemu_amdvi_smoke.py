@@ -46,6 +46,28 @@ def validate_detection(output: str) -> bool:
     )
 
 
+ENDPOINT_RESOLVED = "WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED "
+ENDPOINT_RESOLVED_FIELDS = re.compile(
+    r"WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device=0000:[0-9a-f]{2}:[0-1][0-9a-f]\.[0-7] "
+    r"unit=0xfed80000 claim=specific source=ivrs"
+)
+
+
+def validate_endpoint_resolved(output: str) -> bool:
+    """ADR-0144: the test requester was resolved from a specific IVRS
+    claim exactly once, to the detected unit, before the proof touched
+    the unit's registers."""
+    lines = output.splitlines()
+    resolved = [index for index, line in enumerate(lines) if line.startswith(ENDPOINT_RESOLVED)]
+    registers = [index for index, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (
+        len(resolved) == 1
+        and ENDPOINT_RESOLVED_FIELDS.fullmatch(lines[resolved[0]]) is not None
+        and len(registers) >= 1
+        and resolved[0] < registers[0]
+    )
+
+
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
 SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_revoked=1 live_frames=0"
@@ -158,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         if (
             SUCCESS not in output
             or not validate_detection(output)
+            or not validate_endpoint_resolved(output)
             or any(marker not in output for marker in REQUIRED_PREFIXES)
             or STALE_HAZARD not in output
             or STALE_REJECT not in output

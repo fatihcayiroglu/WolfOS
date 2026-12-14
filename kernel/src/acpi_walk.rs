@@ -14,7 +14,11 @@ use crate::acpi_tables::{
     ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
-use crate::acpi_tables::{dmar_translated_endpoint, TableError, TranslationClaim};
+use crate::acpi_tables::dmar_translated_endpoint;
+#[cfg(feature = "qemu-amdvi-smoke")]
+use crate::acpi_tables::ivrs_translated_endpoint;
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+use crate::acpi_tables::{TableError, TranslationClaim};
 use crate::iommu_backend::FirmwareIommuBackend;
 use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
 use crate::iommu_detect;
@@ -321,6 +325,35 @@ fn discover_inner(
                         return false;
                     }
                 };
+                // ADR-0144: the AMD-Vi smoke uses the unit the IVRS
+                // resolution assigns to the test requester (fail-closed on
+                // ambiguity and alias taint), and only a specific claim.
+                #[cfg(feature = "qemu-amdvi-smoke")]
+                let qemu_amdvi_endpoint = {
+                    let address = qemu_test_device;
+                    let resolved = ivrs_hardware_blocks(&table).and_then(|blocks| {
+                        ivrs_translated_endpoint(
+                            blocks,
+                            0,
+                            address.bus,
+                            address.device,
+                            address.function,
+                        )
+                    });
+                    match resolved {
+                        Ok(endpoint) if endpoint.claim() == TranslationClaim::IvrsSpecific => endpoint,
+                        Ok(_) | Err(TableError::UnclaimedDevice) => {
+                            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL test_device_not_specifically_claimed");
+                            return false;
+                        }
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_QEMU_AMDVI_FAIL endpoint_resolution={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    }
+                };
                 for (unit_index, unit) in units.enumerate() {
                     let unit = match unit {
                         Ok(unit) => unit,
@@ -348,19 +381,9 @@ fn discover_inner(
                     }
                     #[cfg(feature = "qemu-amdvi-smoke")]
                     {
-                        let device_id = (u16::from(qemu_test_device.bus) << 8)
-                            | (u16::from(qemu_test_device.device) << 3)
-                            | u16::from(qemu_test_device.function);
-                        let contains_device = match unit.contains_device(device_id) {
-                            Ok(contains_device) => contains_device,
-                            Err(error) => {
-                                serial::write_fmt(format_args!(
-                                    "WOLFOS_QEMU_AMDVI_FAIL invalid_ivrs_scope={error:?}\n"
-                                ));
-                                return false;
-                            }
-                        };
-                        if unit.segment != 0 || !contains_device {
+                        if unit.segment != qemu_amdvi_endpoint.segment()
+                            || unit.register_base != qemu_amdvi_endpoint.unit_base()
+                        {
                             continue;
                         }
                         let candidate = (unit.register_base, unit.segment, unit.device_id);
@@ -371,6 +394,15 @@ fn discover_inner(
                         qemu_amdvi_unit = Some(candidate);
                     }
                 }
+                #[cfg(feature = "qemu-amdvi-smoke")]
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device={:04x}:{:02x}:{:02x}.{} unit={:#x} claim=specific source=ivrs\n",
+                    qemu_amdvi_endpoint.segment(),
+                    qemu_amdvi_endpoint.bus(),
+                    qemu_amdvi_endpoint.device(),
+                    qemu_amdvi_endpoint.function(),
+                    qemu_amdvi_endpoint.unit_base(),
+                ));
             }
             _ => {}
         }

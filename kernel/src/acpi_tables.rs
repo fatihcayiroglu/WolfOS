@@ -659,10 +659,16 @@ pub enum TranslationClaim {
     /// No endpoint scope names it; the segment's include-all unit
     /// translates it.
     DmarIncludeAll,
+    /// An IVHD select, range, alias or special entry names the
+    /// requester ID.
+    IvrsSpecific,
+    /// Only an IVHD type-0x01 (all devices) entry covers it.
+    IvrsAll,
 }
 
 /// One PCI function and the IOMMU unit that translates it, as resolved
-/// by [`dmar_translated_endpoint`] from the firmware tables (ADR-0143).
+/// by [`dmar_translated_endpoint`] or [`ivrs_translated_endpoint`] from
+/// the firmware tables (ADR-0143, ADR-0144).
 /// Fields are private: a DMA domain is bound to a unit only through
 /// this resolution, never through a base address a caller names.
 /// Resolution is not isolation proof (see [`dmar_isolation_group`]).
@@ -746,6 +752,43 @@ pub fn dmar_translated_endpoint<'a>(
         claim: match group.claim.kind {
             DmarClaimKind::Endpoint => TranslationClaim::DmarEndpoint,
             DmarClaimKind::IncludeAll => TranslationClaim::DmarIncludeAll,
+        },
+    })
+}
+
+/// Resolve the AMD-Vi unit that translates one PCI function from the
+/// IVRS hardware blocks, with the fail-closed rules of
+/// [`ivrs_isolation_group`] (ADR-0144). An unclaimed requester is
+/// [`TableError::UnclaimedDevice`].
+#[allow(dead_code)]
+pub fn ivrs_translated_endpoint<'a>(
+    blocks: impl Iterator<Item = Result<IvrsHardwareBlock<'a>, TableError>>,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<TranslatedEndpoint, TableError> {
+    if device >= 32 || function >= 8 {
+        return Err(TableError::InvalidIvrs);
+    }
+    let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+    let group = ivrs_isolation_group(blocks, segment, requester)?
+        .ok_or(TableError::UnclaimedDevice)?;
+    if group.claim.segment != segment
+        || group.claim.register_base == 0
+        || group.claim.register_base & 0xfff != 0
+    {
+        return Err(TableError::InvalidIvrs);
+    }
+    Ok(TranslatedEndpoint {
+        segment,
+        bus,
+        device,
+        function,
+        unit_base: group.claim.register_base,
+        claim: match group.claim.kind {
+            IvrsClaimKind::Specific => TranslationClaim::IvrsSpecific,
+            IvrsClaimKind::All => TranslationClaim::IvrsAll,
         },
     })
 }
@@ -2895,6 +2938,62 @@ mod tests {
             assert_eq!(group.claim.register_base, 0x3000);
             assert_eq!(group.member_count, 0);
             assert!(!group.group_complete);
+        }
+    }
+
+    #[test]
+    fn ivrs_translated_endpoint_carries_only_the_firmware_resolved_unit() {
+        let specific: &[u8] = &[0x02, 0x34, 0x12, 0];
+        let all: &[u8] = &[0x01, 0, 0, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, specific), (0, 0x3000, all)]);
+        let table = parse_sdt(&bytes).unwrap();
+        // 0x1234 is 12:06.4.
+        let ep = ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 4)
+            .unwrap();
+        assert_eq!(
+            (ep.segment(), ep.bus(), ep.device(), ep.function(), ep.unit_base(), ep.claim()),
+            (0, 0x12, 6, 4, 0x2000, TranslationClaim::IvrsSpecific)
+        );
+        let ep = ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 5)
+            .unwrap();
+        assert_eq!((ep.unit_base(), ep.claim()), (0x3000, TranslationClaim::IvrsAll));
+
+        let bytes = ivrs_bytes(&[(0, 0x2000, specific)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 5),
+            Err(TableError::UnclaimedDevice)
+        );
+        assert_eq!(
+            ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 1, 0x12, 6, 4),
+            Err(TableError::UnclaimedDevice)
+        );
+        for (device, function) in [(32, 0), (6, 8)] {
+            assert_eq!(
+                ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, device, function),
+                Err(TableError::InvalidIvrs)
+            );
+        }
+        let bytes = ivrs_bytes(&[(0, 0x2000, specific), (0, 0x3000, specific)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 4),
+            Err(TableError::AmbiguousIvrsClaim)
+        );
+        for base in [0u64, 0x2004] {
+            let block = IvrsHardwareBlock {
+                kind: 0x10,
+                flags: 0,
+                device_id: 0x10,
+                capability_offset: 0x40,
+                register_base: base,
+                segment: 0,
+                device_entries: specific,
+            };
+            assert_eq!(
+                ivrs_translated_endpoint([Ok(block)].into_iter(), 0, 0x12, 6, 4),
+                Err(TableError::InvalidIvrs)
+            );
         }
     }
 

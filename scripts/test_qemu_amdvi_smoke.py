@@ -61,7 +61,9 @@ class TestAmdViSmoke(unittest.TestCase):
 
     UNIT = (f"{smoke.DETECT_UNIT}base=0xfed80000 efr=0x29d3 host_levels=6 firmware_enabled=0 "
             "readonly=1 uc=1 unmapped=1")
-    COMPLETE = [UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.SHUTDOWN_VERIFIED,
+    ENDPOINT = ("WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device=0000:00:03.0 unit=0xfed80000 "
+                "claim=specific source=ivrs")
+    COMPLETE = [ENDPOINT, UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.SHUTDOWN_VERIFIED,
                 smoke.FRAMES_RELEASED,
                 smoke.STALE_HAZARD, smoke.STALE_REJECT,
                 *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
@@ -116,6 +118,24 @@ class TestAmdViSmoke(unittest.TestCase):
         foreign = smoke.SHUTDOWN_VERIFIED.replace("0xfed80000", "0xfed81000")
         lines = [foreign if line == smoke.SHUTDOWN_VERIFIED else line for line in self.COMPLETE]
         self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_endpoint_must_come_from_a_specific_ivrs_claim_before_the_proof(self):
+        for bad in (
+            self.ENDPOINT.replace("claim=specific", "claim=all"),
+            self.ENDPOINT.replace("source=ivrs", "source=caller"),
+            self.ENDPOINT.replace("unit=0xfed80000", "unit=0xfed81000"),
+            self.ENDPOINT.replace("device=0000:00:03.0", "device=0001:00:03.0"),
+            self.ENDPOINT.replace("device=0000:00:03.0", "device=0000:00:20.0"),
+            self.ENDPOINT + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                lines = [bad if line == self.ENDPOINT else line for line in self.COMPLETE]
+                self.assertEqual(self.run_with_serial(lines), 1)
+        self.assertEqual(self.run_with_serial([self.ENDPOINT, *self.COMPLETE]), 1)
+        registers = next(line for line in self.COMPLETE if line.startswith(smoke.SMOKE_REGISTERS))
+        late = [line for line in self.COMPLETE if line != self.ENDPOINT]
+        late.insert(late.index(registers) + 1, self.ENDPOINT)
+        self.assertEqual(self.run_with_serial(late), 1)
 
     def test_boot_detection_must_confirm_the_unit_before_the_proof(self):
         registers = next(line for line in self.COMPLETE if line.startswith(smoke.SMOKE_REGISTERS))

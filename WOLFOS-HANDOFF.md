@@ -416,6 +416,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   instead of a hand-rolled scope check. Smoke line
   `WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED`. Open: `DmarUnit`/`Sdt` are still
   constructible in-crate; no IVRS (AMD-Vi) resolver yet.
+- feat/ivrs-resolved-endpoint (ADR-0144, stacked on ADR-0143) adds
+  `ivrs_translated_endpoint` (claims `IvrsSpecific`/`IvrsAll`) and makes
+  the AMD-Vi smoke pick its unit from it, specific claims only. Smoke line
+  `WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED`. The AMD-Vi smoke still builds no
+  `DmaDomain`.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
