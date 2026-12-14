@@ -960,10 +960,56 @@ pub const MAX_HPET_BLOCKS: usize = 8;
 /// One HPET event timer block's register space (IA-PC HPET: 1 KiB).
 pub const HPET_REGISTER_BLOCK: u64 = 0x400;
 
+/// TCG PC Client FIFO (TIS) localities 0-4 at their fixed platform
+/// address, used when the TPM2 table declares the FIFO interface with a
+/// zero address (QEMU 8.2.2 `include/hw/acpi/tpm.h` `TPM_TIS_ADDR_BASE`
+/// and `TPM_TIS_ADDR_SIZE`; Linux v6.12 `tpm_tis_core.h` `TIS_MEM_LEN`;
+/// saved under `refs/tpm/`).
+pub const TPM_FIFO_DEFAULT_BASE: u64 = 0xfed4_0000;
+pub const TPM_FIFO_WINDOW: u64 = 0x5000;
+/// A CRB TPM's control area; its command and response buffers are only
+/// named inside that area and are not owned yet.
+pub const TPM_CRB_CONTROL_AREA: u64 = 0x1000;
+
 /// Upper bound on owned register windows: one local APIC, the
 /// recorded I/O APICs, up to 32 IOMMU units (DMAR plus IVRS), the
-/// firmware HPET blocks and the HPET block the kernel maps itself.
-pub const MAX_OWNED_WINDOWS: usize = 1 + MAX_RECORDED_IO_APICS + 32 + MAX_HPET_BLOCKS + 1;
+/// firmware HPET blocks, the HPET block the kernel maps itself, and one
+/// TPM window.
+pub const MAX_OWNED_WINDOWS: usize = 1 + MAX_RECORDED_IO_APICS + 32 + MAX_HPET_BLOCKS + 1 + 1;
+
+/// How much of the TPM's MMIO the ECAM ownership check covers (ADR-0147).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TpmOwnership {
+    /// No TPM2 table.
+    None,
+    /// All five FIFO localities.
+    Fifo,
+    /// Only the CRB control area page.
+    CrbControl,
+    /// A start method whose MMIO the kernel cannot list.
+    Unlisted,
+}
+
+impl TpmOwnership {
+    #[cfg_attr(test, allow(dead_code))]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fifo => "fifo",
+            Self::CrbControl => "crb_control",
+            Self::Unlisted => "unlisted",
+        }
+    }
+}
+
+/// The FIFO interface's locality 0 base, if the TPM2 table declares the
+/// FIFO interface: the declared address, or the fixed platform address.
+pub fn tpm_fifo_base(interface: Tpm2Interface) -> Option<u64> {
+    match interface {
+        Tpm2Interface::Fifo { base } => Some(base.unwrap_or(TPM_FIFO_DEFAULT_BASE)),
+        _ => None,
+    }
+}
 
 /// Parse an HPET table and return its event timer block's base.
 /// Layout from the ACPI table definitions saved as
@@ -1059,6 +1105,30 @@ impl OwnedWindows {
     /// One HPET event timer block.
     pub fn add_hpet(&mut self, base: u64) {
         self.push(MmioWindow::pages(base, HPET_REGISTER_BLOCK));
+    }
+
+    /// The TPM's MMIO as far as the TPM2 table names it (ADR-0147). A
+    /// malformed or duplicated TPM2 table leaves the set incomplete.
+    pub fn add_tpm(&mut self, tpm: Tpm2Discovery) -> TpmOwnership {
+        match tpm {
+            Tpm2Discovery::Absent => TpmOwnership::None,
+            Tpm2Discovery::Invalid | Tpm2Discovery::Ambiguous => {
+                self.incomplete = true;
+                TpmOwnership::Unlisted
+            }
+            Tpm2Discovery::Declared(interface) => match interface {
+                Tpm2Interface::Fifo { .. } => {
+                    let base = tpm_fifo_base(interface).unwrap_or(TPM_FIFO_DEFAULT_BASE);
+                    self.push(MmioWindow::pages(base, TPM_FIFO_WINDOW));
+                    TpmOwnership::Fifo
+                }
+                Tpm2Interface::Crb { control_area } => {
+                    self.push(MmioWindow::pages(control_area, TPM_CRB_CONTROL_AREA));
+                    TpmOwnership::CrbControl
+                }
+                Tpm2Interface::Unsupported { .. } => TpmOwnership::Unlisted,
+            },
+        }
     }
 
     /// Some owner could not be listed (for example a firmware table
@@ -2122,6 +2192,62 @@ mod tests {
             ecam_mmio_conflict(&alias, owned.windows().unwrap()).map(|(_, window)| window.base),
             Some(0xfed0_0000)
         );
+    }
+
+    #[test]
+    fn tpm_windows_join_the_ecam_ownership_check() {
+        let madt = MadtSummary {
+            local_apic_phys: 0xfee0_0000,
+            flags: 0,
+            enabled_lapic: 1,
+            enabled_x2apic: 0,
+            online_capable: 0,
+            io_apics: 0,
+            entries: 1,
+            io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+        };
+        // QEMU's tpm-tis: TPM2 start method 6 with a zero address.
+        let fifo = parse_tpm2(&parse_sdt(&tpm2(4, 76, 6, 0)).unwrap()).unwrap();
+        assert_eq!(tpm_fifo_base(fifo), Some(TPM_FIFO_DEFAULT_BASE));
+        let mut owned = OwnedWindows::from_madt(&madt);
+        assert_eq!(owned.add_tpm(Tpm2Discovery::Declared(fifo)), TpmOwnership::Fifo);
+        assert_eq!(
+            owned.windows().unwrap()[1],
+            MmioWindow { base: 0xfed4_0000, length: 0x5000 }
+        );
+        // ECAM bus 0 at 0xfed00000 spans 1 MiB and covers every locality.
+        let alias = mcfg(&[(0xfed0_0000, 0, 0, 0)]);
+        let alias = parse_mcfg_bytes(&alias, 60).unwrap();
+        assert_eq!(
+            ecam_mmio_conflict(&alias, owned.windows().unwrap()).map(|(_, window)| window.base),
+            Some(0xfed4_0000)
+        );
+        // A declared FIFO address is used as given.
+        assert_eq!(tpm_fifo_base(Tpm2Interface::Fifo { base: Some(0xfed5_0000) }), Some(0xfed5_0000));
+        assert_eq!(tpm_fifo_base(Tpm2Interface::Crb { control_area: 0xfed4_0040 }), None);
+
+        let mut crb = OwnedWindows::from_madt(&madt);
+        assert_eq!(
+            crb.add_tpm(Tpm2Discovery::Declared(Tpm2Interface::Crb { control_area: 0xfed4_0040 })),
+            TpmOwnership::CrbControl
+        );
+        // The control area at 0x40 is assumed to span a page, so it owns two.
+        assert_eq!(crb.windows().unwrap()[1], MmioWindow { base: 0xfed4_0000, length: 0x2000 });
+
+        let mut none = OwnedWindows::from_madt(&madt);
+        assert_eq!(none.add_tpm(Tpm2Discovery::Absent), TpmOwnership::None);
+        assert_eq!(none.windows().unwrap().len(), 1);
+        let mut other = OwnedWindows::from_madt(&madt);
+        assert_eq!(
+            other.add_tpm(Tpm2Discovery::Declared(Tpm2Interface::Unsupported { start_method: 2 })),
+            TpmOwnership::Unlisted
+        );
+        assert_eq!(other.windows().unwrap().len(), 1);
+        for broken in [Tpm2Discovery::Invalid, Tpm2Discovery::Ambiguous] {
+            let mut owned = OwnedWindows::from_madt(&madt);
+            assert_eq!(owned.add_tpm(broken), TpmOwnership::Unlisted);
+            assert!(owned.windows().is_none());
+        }
     }
 
     #[test]

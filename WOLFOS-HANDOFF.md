@@ -431,6 +431,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   unload and crash recovery (reverse teardown, ledger must be empty, fault
   back-off, quarantine after 3 faults in a window, new epoch per restart).
   Host tests only; no loader uses it yet.
+- feat/tpm-fifo-ownership (ADR-0147, stacked on ADR-0146): the TPM2
+  table's FIFO localities (or CRB control area) join the ECAM ownership
+  set (`tpm=` on the ownership line); `qemu-tpm-tis-smoke` reads locality
+  0 identity read-only under QEMU tpm-tis + swtpm. No locality request,
+  no TPM writes. Emulator evidence only.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

@@ -410,8 +410,14 @@ fn discover_inner(
     if dmar_unit_count.is_none() && ivrs_unit_count.is_none() {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
     }
-    match (mcfg_tables, mcfg) {
-        (0, _) => serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0"),
+    // Whether the TPM window is known not to alias any ECAM region: no
+    // MCFG at all, or an ownership check that came back clear. Only the
+    // feature-gated TPM probe reads it.
+    let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
+        (0, _) => {
+            serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
+            true
+        }
         (1, Some(Ok(summary))) => {
             for region in summary.regions() {
                 serial::write_fmt(format_args!(
@@ -432,7 +438,9 @@ fn discover_inner(
             // ADR-0131: no configuration read goes through a region that
             // aliases interrupt or IOMMU registers, or while any owner
             // of such registers is unknown.
-            if ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared, &hpet)
+            let clear =
+                ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared, &hpet, tpm2);
+            if clear
                 && (!probe_host_bridge_ecam(hhdm, memmap, &summary)
                     || !crate::pcie_port_report::report(hhdm, memmap, &summary)
                     || !crate::driver_security::kernel_pci_config::report_endpoint_paths(
@@ -441,12 +449,19 @@ fn discover_inner(
             {
                 return false;
             }
+            clear
         }
         (1, Some(Err(error))) => {
             serial::write_fmt(format_args!("WOLFOS_ACPI_MCFG status=invalid error={error:?} ecam=0\n"));
+            false
         }
-        _ => serial::write_line("WOLFOS_ACPI_MCFG status=duplicate ecam=0"),
-    }
+        _ => {
+            serial::write_line("WOLFOS_ACPI_MCFG status=duplicate ecam=0");
+            false
+        }
+    };
+    #[cfg(not(feature = "qemu-tpm-tis-smoke"))]
+    let _ = tpm_clear_of_ecam;
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
         return false;
@@ -472,6 +487,8 @@ fn discover_inner(
             ));
         }
     }
+    #[cfg(feature = "qemu-tpm-tis-smoke")]
+    qemu_tpm_tis_identity(hhdm, memmap, tpm2, tpm_clear_of_ecam);
     let backend = FirmwareIommuBackend::from_acpi(dmar_unit_count, ivrs_unit_count);
     serial::write_fmt(format_args!(
         "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
@@ -528,6 +545,40 @@ fn discover_inner(
     true
 }
 
+/// QEMU tpm-tis smoke (ADR-0147): read locality 0's identity registers
+/// through a transient read-only window, report them and leave QEMU. No
+/// locality is requested and no TPM register is written.
+#[cfg(feature = "qemu-tpm-tis-smoke")]
+// Returns `()` rather than `!` only so the rest of the walk is not
+// flagged unreachable in this flavour; every path exits or halts.
+fn qemu_tpm_tis_identity(hhdm: u64, memmap: &[&Entry], tpm: Tpm2Discovery, clear_of_ecam: bool) {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason={reason}\n"));
+        crate::halt_forever()
+    };
+    // ADR-0147: the TPM registers are not touched unless the ownership
+    // check proved that no ECAM region aliases them.
+    if !clear_of_ecam {
+        fail("ownership");
+    }
+    let Tpm2Discovery::Declared(interface) = tpm else { fail("no_tpm2_table") };
+    let Some(base) = crate::acpi_tables::tpm_fifo_base(interface) else { fail("not_fifo") };
+    match crate::tpm_tis_probe::probe_locality0(hhdm, memmap, base) {
+        Ok(id) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_TPM_TIS_IDENTITY base={:#x} access={:#04x} sts={:#010x} intf_caps={:#010x} interface_id={:#010x} did_vid={:#010x} rid={:#04x} locality_requested=0 writes=0\n",
+                base, id.access, id.sts, id.intf_capability, id.interface_id, id.did_vid, id.rid,
+            ));
+            serial::qemu_exit_success()
+        }
+        Err(crate::tpm_tis_probe::ProbeError::Rollback) => fail("rollback"),
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_TPM_TIS_FAIL reason=probe error={error:?}\n"));
+            crate::halt_forever()
+        }
+    }
+}
+
 /// Read 00:00.0 through a transient read-only ECAM window and through
 /// legacy mechanism #1, and report whether they agree (ADR-0128). Only
 /// a failed unmap is fatal; every other outcome is reported and boot
@@ -541,6 +592,7 @@ fn ecam_clear_of_owned_mmio(
     dmar: &DeclaredUnits,
     ivrs: &DeclaredUnits,
     hpet: &HpetBlocks,
+    tpm: Tpm2Discovery,
 ) -> bool {
     let Some(madt) = madt else {
         serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=no_madt ecam=0");
@@ -574,6 +626,8 @@ fn ecam_clear_of_owned_mmio(
             0
         }
     };
+    // The TPM's MMIO as far as its TPM2 table names it (ADR-0147).
+    let tpm_owned = owned.add_tpm(tpm);
     let Some(windows) = owned.windows() else {
         serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=unrecorded_owner ecam=0");
         return false;
@@ -588,8 +642,8 @@ fn ecam_clear_of_owned_mmio(
         }
         None => {
             serial::write_fmt(format_args!(
-                "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows={} iommu_units={} hpet_blocks={}\n",
-                windows.len(), dmar.iter().count() + ivrs.iter().count(), hpet_blocks,
+                "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows={} iommu_units={} hpet_blocks={} tpm={}\n",
+                windows.len(), dmar.iter().count() + ivrs.iter().count(), hpet_blocks, tpm_owned.name(),
             ));
             true
         }

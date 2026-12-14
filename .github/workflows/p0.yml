@@ -30,7 +30,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 seabios make git binutils
+            xorriso qemu-system-x86 seabios make git binutils swtpm
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -38,6 +38,7 @@ jobs:
           # Explicitly fail if the headless emulator or ISO builder is absent.
           command -v qemu-system-x86_64
           command -v xorriso
+          command -v swtpm
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -52,6 +53,8 @@ jobs:
         run: make qemu-iommu-smoke
       - name: QEMU AMD-Vi DMA revocation proof with EDU, restore and PMM reclamation
         run: make qemu-amdvi-smoke
+      - name: QEMU tpm-tis (swtpm) FIFO owned against ECAM, read-only locality 0 identity, no TPM writes
+        run: make qemu-tpm-tis-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO

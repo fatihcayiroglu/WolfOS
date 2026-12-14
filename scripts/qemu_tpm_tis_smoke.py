@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Read-only identity of QEMU's tpm-tis TPM, backed by swtpm (ADR-0147).
+
+QEMU declares the TPM in a TPM2 table with start method 6 and a zero
+address, so the kernel owns the five FIFO localities at the fixed TCG PC
+Client address in its ECAM ownership check, maps locality 0 read-only and
+uncached, reads ACCESS, STS, INTF_CAPABILITY, INTERFACE_ID, DID_VID and
+RID, unmaps it and exits. It requests no locality and writes no TPM
+register. Expected values come from QEMU 8.2.2 hw/tpm/tpm_tis_common.c and
+include/hw/acpi/tpm.h (saved under refs/tpm/). Emulator evidence only.
+"""
+from pathlib import Path
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+TPM2 = "WOLFOS_ACPI_TPM2 status=declared interface=fifo address=0x0 trust=0"
+# Local APIC, the one I/O APIC, QEMU's one HPET block and the TPM FIFO.
+OWNERSHIP = "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=4 iommu_units=0 hpet_blocks=1 tpm=fifo"
+IDENTITY = re.compile(
+    r"WOLFOS_TPM_TIS_IDENTITY base=0xfed40000 access=0x([0-9a-f]{2}) sts=0x([0-9a-f]{8})"
+    r" intf_caps=0x([0-9a-f]{8}) interface_id=0x([0-9a-f]{8}) did_vid=0x([0-9a-f]{8})"
+    r" rid=0x([0-9a-f]{2}) locality_requested=0 writes=0"
+)
+# QEMU: (TPM_TIS_TPM_DID << 16) | TPM_TIS_TPM_VID (IBM 0x1014), RID 1.
+DID_VID = 0x0001_1014
+RID = 0x01
+# TPM_TIS_CAPABILITIES_SUPPORTED2_0: low-level interrupt, dynamic burst,
+# 64-byte transfer, interface 1.3 for TPM 2.0, the four interrupts.
+INTF_CAPS_2_0 = 0x3000_0697
+ACCESS_VALID = 0x80
+IFACE_FIFO_FLAGS = 0x2100  # 5 localities | TIS supported
+STS_FAMILY_2_0 = 1
+
+
+def validate(output: str, returncode: int) -> bool:
+    lines = output.splitlines()
+    if returncode != 33 or any(line.startswith(("WOLFOS_TPM_TIS_FAIL", "WOLFOS_PANIC", "WOLFOS_ERROR"))
+                               for line in lines):
+        return False
+    if lines.count(TPM2) != 1 or lines.count(OWNERSHIP) != 1:
+        return False
+    found = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_TPM_TIS_IDENTITY")]
+    if len(found) != 1 or found[0] < lines.index(TPM2) or found[0] < lines.index(OWNERSHIP):
+        return False
+    match = IDENTITY.fullmatch(lines[found[0]])
+    if match is None:
+        return False
+    access, sts, caps, iface, did_vid, rid = (int(group, 16) for group in match.groups())
+    # STS reads all ones unless locality 0 is active; when it is active
+    # its family field must say TPM 2.0.
+    sts_ok = sts == 0xFFFF_FFFF or (sts >> 26) & 0x3 == STS_FAMILY_2_0
+    return (did_vid == DID_VID and rid == RID and caps == INTF_CAPS_2_0
+            and access & ACCESS_VALID != 0 and iface & 0xF == 0
+            and iface & IFACE_FIFO_FLAGS == IFACE_FIFO_FLAGS and sts_ok)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("iso", type=Path)
+    args = parser.parse_args(argv)
+    if not args.iso.is_file():
+        parser.error(f"ISO is not a file: {args.iso}")
+    swtpm = shutil.which("swtpm")
+    if swtpm is None:
+        print("FAIL: swtpm is not installed; the TPM smoke cannot run")
+        return 1
+    with tempfile.TemporaryDirectory(prefix="wolfos-tpm-") as directory:
+        state = Path(directory)
+        socket = state / "swtpm.sock"
+        serial_log = state / "serial.log"
+        serial_log.write_bytes(b"")
+        emulator = subprocess.Popen(
+            [swtpm, "socket", "--tpm2", "--tpmstate", f"dir={state}",
+             "--ctrl", f"type=unixio,path={socket}", "--terminate"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        try:
+            for _ in range(100):
+                if socket.exists() or emulator.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not socket.exists():
+                print("FAIL: swtpm did not create its control socket")
+                return 1
+            command = [
+                "qemu-system-x86_64", "-M", "q35", "-nodefaults", "-m", "512M", "-smp", "1",
+                "-vga", "std",
+                "-chardev", f"socket,id=chrtpm,path={socket}",
+                "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                "-device", "tpm-tis,tpmdev=tpm0",
+                "-cdrom", str(args.iso.resolve()), "-boot", "d",
+                "-serial", f"file:{serial_log}", "-display", "none", "-no-reboot",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            ]
+            try:
+                result = subprocess.run(command, capture_output=True, timeout=90, check=False, text=True)
+            except (FileNotFoundError, subprocess.TimeoutExpired) as error:
+                print(f"FAIL: QEMU TPM probe: {error}")
+                print(serial_log.read_text(errors="replace"))
+                return 1
+        finally:
+            if emulator.poll() is None:
+                emulator.terminate()
+                try:
+                    emulator.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    emulator.kill()
+        output = serial_log.read_text(errors="replace")
+        print(output)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        if not validate(output, result.returncode):
+            print(f"FAIL: TPM TIS identity not proven (exit={result.returncode})")
+            return 1
+    print("PASS: QEMU tpm-tis declared by TPM2, its five FIFO localities owned against ECAM, "
+          "locality 0 identity read through a read-only uncached window; no locality requested, "
+          "no TPM register written")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
