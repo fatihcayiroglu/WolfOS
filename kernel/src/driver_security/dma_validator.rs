@@ -374,16 +374,12 @@ mod tests {
         let mut members = [(0xff, 0xff, 0xff); MAX_DMAR_GROUP_DEVICES];
         members[0] = (0x40, 3, 0);
         members[1] = (0x40, 3, 1);
-        FirmwareIsolationGroup::from_dmar(&DmarIsolationGroup {
-            claim: DmarClaim {
-                segment: 2,
-                register_base: UNIT_BASE,
-                kind: DmarClaimKind::Endpoint,
-            },
+        FirmwareIsolationGroup::from_dmar(&DmarIsolationGroup::for_test(
+            DmarClaim::for_test(2, UNIT_BASE, DmarClaimKind::Endpoint),
             members,
-            member_count: 2,
-            group_complete: true,
-        })
+            2,
+            true,
+        ))
     }
 
     fn amd_group() -> FirmwareIsolationGroup {
@@ -391,16 +387,12 @@ mod tests {
         // AMD tests use 02:00:03.1 so the DTE fits one page.
         members[0] = 0x0018;
         members[1] = 0x0019;
-        FirmwareIsolationGroup::from_ivrs(&IvrsIsolationGroup {
-            claim: IvrsClaim {
-                segment: 2,
-                register_base: UNIT_BASE,
-                kind: IvrsClaimKind::Specific,
-            },
+        FirmwareIsolationGroup::from_ivrs(&IvrsIsolationGroup::for_test(
+            IvrsClaim::for_test(2, UNIT_BASE, IvrsClaimKind::Specific),
             members,
-            member_count: 2,
-            group_complete: true,
-        })
+            2,
+            true,
+        ))
     }
 
     fn config_on(bus: u8, peer_command: u32) -> FakeConfig {
@@ -589,12 +581,12 @@ mod tests {
         .is_err());
         let mut only_owner = [(0xff, 0xff, 0xff); MAX_DMAR_GROUP_DEVICES];
         only_owner[0] = (0x40, 3, 1);
-        let missing_sibling = FirmwareIsolationGroup::from_dmar(&DmarIsolationGroup {
-            claim: DmarClaim { segment: 2, register_base: UNIT_BASE, kind: DmarClaimKind::Endpoint },
-            members: only_owner,
-            member_count: 1,
-            group_complete: true,
-        });
+        let missing_sibling = FirmwareIsolationGroup::from_dmar(&DmarIsolationGroup::for_test(
+            DmarClaim::for_test(2, UNIT_BASE, DmarClaimKind::Endpoint),
+            only_owner,
+            1,
+            true,
+        ));
         assert!(validate_vtd(
             &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &missing_sibling, &config(), &vtd_remap(),
         )

@@ -257,29 +257,29 @@ impl FirmwareIsolationGroup {
     pub(super) fn from_dmar(group: &DmarIsolationGroup) -> Self {
         let mut normalised = Self::incomplete(
             FirmwareIommuBackend::IntelVtd,
-            group.claim.segment,
-            group.claim.register_base,
+            group.claim().segment(),
+            group.claim().register_base(),
         );
-        if group.claim.kind != DmarClaimKind::Endpoint
-            || !group.group_complete
-            || group.member_count == 0
-            || group.member_count > MAX_GROUP_MEMBERS
+        if group.claim().kind() != DmarClaimKind::Endpoint
+            || !group.group_complete()
+            || group.member_count() == 0
+            || group.member_count() > MAX_GROUP_MEMBERS
         {
             return normalised;
         }
         for (index, &(bus, device, function)) in
-            group.members[..group.member_count].iter().enumerate()
+            group.members()[..group.member_count()].iter().enumerate()
         {
             let Some(id) = requester_id(bus, device, function) else {
                 return Self::incomplete(
                     FirmwareIommuBackend::IntelVtd,
-                    group.claim.segment,
-                    group.claim.register_base,
+                    group.claim().segment(),
+                    group.claim().register_base(),
                 );
             };
             normalised.members[index] = id;
         }
-        normalised.member_count = group.member_count;
+        normalised.member_count = group.member_count();
         normalised.complete = true;
         normalised
     }
@@ -289,19 +289,19 @@ impl FirmwareIsolationGroup {
     pub(super) fn from_ivrs(group: &IvrsIsolationGroup) -> Self {
         let mut normalised = Self::incomplete(
             FirmwareIommuBackend::AmdVi,
-            group.claim.segment,
-            group.claim.register_base,
+            group.claim().segment(),
+            group.claim().register_base(),
         );
-        if group.claim.kind != IvrsClaimKind::Specific
-            || !group.group_complete
-            || group.member_count == 0
-            || group.member_count > MAX_GROUP_MEMBERS
+        if group.claim().kind() != IvrsClaimKind::Specific
+            || !group.group_complete()
+            || group.member_count() == 0
+            || group.member_count() > MAX_GROUP_MEMBERS
         {
             return normalised;
         }
-        normalised.members[..group.member_count]
-            .copy_from_slice(&group.members[..group.member_count]);
-        normalised.member_count = group.member_count;
+        normalised.members[..group.member_count()]
+            .copy_from_slice(&group.members()[..group.member_count()]);
+        normalised.member_count = group.member_count();
         normalised.complete = true;
         normalised
     }
@@ -839,16 +839,12 @@ mod tests {
     fn dmar(members: &[(u8, u8, u8)], kind: DmarClaimKind, complete: bool) -> DmarIsolationGroup {
         let mut list = [(0xff, 0xff, 0xff); MAX_DMAR_GROUP_DEVICES];
         list[..members.len()].copy_from_slice(members);
-        DmarIsolationGroup {
-            claim: DmarClaim {
-                segment: SEGMENT,
-                register_base: BASE,
-                kind,
-            },
-            members: list,
-            member_count: members.len(),
-            group_complete: complete,
-        }
+        DmarIsolationGroup::for_test(
+            DmarClaim::for_test(SEGMENT, BASE, kind),
+            list,
+            members.len(),
+            complete,
+        )
     }
 
     fn vtd_group(members: &[(u8, u8, u8)]) -> FirmwareIsolationGroup {
@@ -1407,12 +1403,12 @@ mod tests {
         let ivrs = |kind, complete, members: &[u16]| {
             let mut list = [u16::MAX; MAX_IVRS_GROUP_DEVICES];
             list[..members.len()].copy_from_slice(members);
-            IvrsIsolationGroup {
-                claim: IvrsClaim { segment: SEGMENT, register_base: BASE, kind },
-                members: list,
-                member_count: members.len(),
-                group_complete: complete,
-            }
+            IvrsIsolationGroup::for_test(
+                IvrsClaim::for_test(SEGMENT, BASE, kind),
+                list,
+                members.len(),
+                complete,
+            )
         };
         let config = FakeConfig::new(&clean());
         let amd = units(FirmwareIommuBackend::AmdVi);

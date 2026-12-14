@@ -455,9 +455,9 @@ pub enum DmarClaimKind {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmarClaim {
-    pub segment: u16,
-    pub register_base: u64,
-    pub kind: DmarClaimKind,
+    segment: u16,
+    register_base: u64,
+    kind: DmarClaimKind,
 }
 
 /// Maximum endpoint-claimed devices enumerated for one unit.
@@ -468,7 +468,7 @@ pub const MAX_DMAR_GROUP_DEVICES: usize = 64;
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmarIsolationGroup {
-    pub claim: DmarClaim,
+    claim: DmarClaim,
     /// Single-hop endpoint-claimed `(bus, device, function)`
     /// triples of the claiming unit, in firmware scope order,
     /// deduplicated. Only `members[..member_count]` are valid;
@@ -476,8 +476,8 @@ pub struct DmarIsolationGroup {
     /// `IncludeAll` claim this is empty: the queried device is
     /// unscoped, so its true group is every unscoped device in
     /// the segment — not enumerable here.
-    pub members: [(u8, u8, u8); MAX_DMAR_GROUP_DEVICES],
-    pub member_count: usize,
+    members: [(u8, u8, u8); MAX_DMAR_GROUP_DEVICES],
+    member_count: usize,
     /// True only when `members` enumerates the complete
     /// isolation group: an `Endpoint` claim whose unit carries
     /// no sub-hierarchy scope, no multi-hop endpoint scope, no
@@ -485,7 +485,62 @@ pub struct DmarIsolationGroup {
     /// would add unenumerated group members). `member_count`
     /// must never be consumed as `group_checked` unless this is
     /// true and every member was also hardware-audited.
-    pub group_complete: bool,
+    group_complete: bool,
+}
+
+// Read by the boot walk and the DMA validators; built only by the
+// resolvers in this module (ADR-0151). Host tests in sibling
+// modules build fixtures through the cfg(test) constructors.
+#[cfg_attr(test, allow(dead_code))]
+impl DmarClaim {
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn kind(&self) -> DmarClaimKind {
+        self.kind
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(segment: u16, register_base: u64, kind: DmarClaimKind) -> Self {
+        Self { segment, register_base, kind }
+    }
+}
+
+// Read by the boot walk and the DMA validators; built only by the
+// resolvers in this module (ADR-0151). Host tests in sibling
+// modules build fixtures through the cfg(test) constructors.
+#[cfg_attr(test, allow(dead_code))]
+impl DmarIsolationGroup {
+    pub const fn claim(&self) -> DmarClaim {
+        self.claim
+    }
+
+    pub const fn members(&self) -> &[(u8, u8, u8); MAX_DMAR_GROUP_DEVICES] {
+        &self.members
+    }
+
+    pub const fn member_count(&self) -> usize {
+        self.member_count
+    }
+
+    pub const fn group_complete(&self) -> bool {
+        self.group_complete
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(
+        claim: DmarClaim,
+        members: [(u8, u8, u8); MAX_DMAR_GROUP_DEVICES],
+        member_count: usize,
+        group_complete: bool,
+    ) -> Self {
+        Self { claim, members, member_count, group_complete }
+    }
 }
 
 /// Resolve the DMAR remapping unit claiming one PCI function in
@@ -1418,9 +1473,9 @@ pub enum IvrsClaimKind {
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvrsClaim {
-    pub segment: u16,
-    pub register_base: u64,
-    pub kind: IvrsClaimKind,
+    segment: u16,
+    register_base: u64,
+    kind: IvrsClaimKind,
 }
 
 /// Maximum requester IDs enumerated for one IVHD block's group.
@@ -1430,15 +1485,15 @@ pub const MAX_IVRS_GROUP_DEVICES: usize = 64;
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvrsIsolationGroup {
-    pub claim: IvrsClaim,
+    claim: IvrsClaim,
     /// Specifically listed requester IDs of the claiming block
     /// (specific entries, expanded ranges and alias ranges,
     /// special pairs), in firmware order, deduplicated. Only
     /// `members[..member_count]` are valid; the rest is 0xFFFF
     /// padding. For an `All` claim the true group is every
     /// requester in the segment, which is not enumerable here.
-    pub members: [u16; MAX_IVRS_GROUP_DEVICES],
-    pub member_count: usize,
+    members: [u16; MAX_IVRS_GROUP_DEVICES],
+    member_count: usize,
     /// True only for a `Specific` claim whose unit carries no
     /// type-0x01 entry, no enumeration overflow, and no
     /// unenumerated entry kinds (0x05/0x46/0x47/0x48) in *any*
@@ -1446,7 +1501,62 @@ pub struct IvrsIsolationGroup {
     /// this device). `member_count` must never be consumed as
     /// `group_checked` unless this is true and every member was
     /// also hardware-audited.
-    pub group_complete: bool,
+    group_complete: bool,
+}
+
+// Read by the boot walk and the DMA validators; built only by the
+// resolvers in this module (ADR-0151). Host tests in sibling
+// modules build fixtures through the cfg(test) constructors.
+#[cfg_attr(test, allow(dead_code))]
+impl IvrsClaim {
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn kind(&self) -> IvrsClaimKind {
+        self.kind
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(segment: u16, register_base: u64, kind: IvrsClaimKind) -> Self {
+        Self { segment, register_base, kind }
+    }
+}
+
+// Read by the boot walk and the DMA validators; built only by the
+// resolvers in this module (ADR-0151). Host tests in sibling
+// modules build fixtures through the cfg(test) constructors.
+#[cfg_attr(test, allow(dead_code))]
+impl IvrsIsolationGroup {
+    pub const fn claim(&self) -> IvrsClaim {
+        self.claim
+    }
+
+    pub const fn members(&self) -> &[u16; MAX_IVRS_GROUP_DEVICES] {
+        &self.members
+    }
+
+    pub const fn member_count(&self) -> usize {
+        self.member_count
+    }
+
+    pub const fn group_complete(&self) -> bool {
+        self.group_complete
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(
+        claim: IvrsClaim,
+        members: [u16; MAX_IVRS_GROUP_DEVICES],
+        member_count: usize,
+        group_complete: bool,
+    ) -> Self {
+        Self { claim, members, member_count, group_complete }
+    }
 }
 
 #[derive(Clone, Copy)]

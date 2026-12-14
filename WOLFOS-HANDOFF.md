@@ -451,6 +451,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   getters, so these records can only come from the parsers (struct
   literal outside the module fails with E0451). Derived claim/group
   records are still public; sealing them is the next step.
+- feat/sealed-isolation-groups (ADR-0151, stacked on ADR-0150): `DmarClaim`,
+  `IvrsClaim`, `DmarIsolationGroup`, `IvrsIsolationGroup` fields private
+  with getters; host fixtures use `#[cfg(test)] for_test` constructors,
+  so kernel code can only get a group from the resolvers.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
