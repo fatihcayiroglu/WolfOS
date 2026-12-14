@@ -91,8 +91,8 @@ fn discover_inner(
             return false;
         }
     };
-    if (want_xsdt && root_sdt.signature != *b"XSDT")
-        || (!want_xsdt && root_sdt.signature != *b"RSDT")
+    if (want_xsdt && root_sdt.signature() != *b"XSDT")
+        || (!want_xsdt && root_sdt.signature() != *b"RSDT")
     {
         serial::write_line("WOLFOS_ACPI_ROOT_ERROR root signature mismatch");
         return false;
@@ -142,7 +142,7 @@ fn discover_inner(
                 return false;
             }
         };
-        match &table.signature {
+        match &table.signature() {
             b"TPM2" => tpm2.observe(&table),
             b"HPET" => hpet.observe(&table),
             b"MCFG" => {
@@ -215,8 +215,8 @@ fn discover_inner(
                         }
                     };
                     dmar_declared.push(DeclaredUnit {
-                        segment: unit.segment,
-                        register_base: unit.register_base,
+                        segment: unit.segment(),
+                        register_base: unit.register_base(),
                         physical_address_width: summary.host_address_width.saturating_add(1),
                     });
                     let mut scopes = 0;
@@ -252,9 +252,9 @@ fn discover_inner(
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_DMAR_UNIT index={} segment={} base={:#x} include_all={} scopes={} iommu_enabled=0 dma=0\n",
                             unit_index,
-                            unit.segment,
-                            unit.register_base,
-                            u8::from(unit.include_all_pci_devices),
+                            unit.segment(),
+                            unit.register_base(),
+                            u8::from(unit.include_all_pci_devices()),
                             scopes
                         ));
                     }
@@ -363,30 +363,30 @@ fn discover_inner(
                         }
                     };
                     ivrs_declared.push(DeclaredUnit {
-                        segment: unit.segment,
-                        register_base: unit.register_base,
+                        segment: unit.segment(),
+                        register_base: unit.register_base(),
                         physical_address_width: cpu_physical_width,
                     });
                     if unit_index < MAX_IOMMU_UNIT_REPORTS {
                         serial::write_fmt(format_args!(
                             "WOLFOS_ACPI_IVRS_UNIT index={} kind={:#x} flags={:#x} segment={} device_id={:#x} capability_offset={:#x} base={:#x} iommu_enabled=0 dma=0\n",
                             unit_index,
-                            unit.kind,
-                            unit.flags,
-                            unit.segment,
-                            unit.device_id,
-                            unit.capability_offset,
-                            unit.register_base
+                            unit.kind(),
+                            unit.flags(),
+                            unit.segment(),
+                            unit.device_id(),
+                            unit.capability_offset(),
+                            unit.register_base()
                         ));
                     }
                     #[cfg(feature = "qemu-amdvi-smoke")]
                     {
-                        if unit.segment != qemu_amdvi_endpoint.segment()
-                            || unit.register_base != qemu_amdvi_endpoint.unit_base()
+                        if unit.segment() != qemu_amdvi_endpoint.segment()
+                            || unit.register_base() != qemu_amdvi_endpoint.unit_base()
                         {
                             continue;
                         }
-                        let candidate = (unit.register_base, unit.segment, unit.device_id);
+                        let candidate = (unit.register_base(), unit.segment(), unit.device_id());
                         if qemu_amdvi_unit.is_some_and(|previous| previous != candidate) {
                             serial::write_line("WOLFOS_QEMU_AMDVI_FAIL ambiguous_ivrs_scope");
                             return false;

@@ -446,6 +446,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   encodings) and `admit_security_version` refuses older or unanchored
   images. CI boots twice on one swtpm state: the counter persists and
   counts on. Not yet wired to image admission.
+- feat/sealed-firmware-records (ADR-0150, stacked on ADR-0149): fields of
+  `Sdt`, `DmarUnit` and `IvrsHardwareBlock` are private with `const fn`
+  getters, so these records can only come from the parsers (struct
+  literal outside the module fails with E0451). Derived claim/group
+  records are still public; sealing them is the next step.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

@@ -31,9 +31,19 @@ pub enum TableError {
     InvalidHpet,
 }
 
+/// A checksummed ACPI table. Only `parse_sdt` builds one, so holding an
+/// `Sdt` means its length and checksum were checked (ADR-0150).
 pub struct Sdt<'a> {
-    pub signature: [u8; 4],
-    pub bytes: &'a [u8],
+    signature: [u8; 4],
+    bytes: &'a [u8],
+}
+
+// Read by the boot walk; the host tests read the fields directly.
+#[cfg_attr(test, allow(dead_code))]
+impl Sdt<'_> {
+    pub const fn signature(&self) -> [u8; 4] {
+        self.signature
+    }
 }
 
 pub fn sdt_length(header: &[u8]) -> Result<usize, TableError> {
@@ -395,13 +405,27 @@ impl Iterator for DmarScopeIter<'_> {
 
 #[derive(Clone, Copy)]
 pub struct DmarUnit<'a> {
-    pub segment: u16,
-    pub register_base: u64,
-    pub include_all_pci_devices: bool,
+    segment: u16,
+    register_base: u64,
+    include_all_pci_devices: bool,
     scope_bytes: &'a [u8],
 }
 
+// Read by the boot walk; the host tests read the fields directly.
+#[cfg_attr(test, allow(dead_code))]
 impl DmarUnit<'_> {
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn include_all_pci_devices(&self) -> bool {
+        self.include_all_pci_devices
+    }
+
     pub fn scopes(&self) -> DmarScopeIter<'_> {
         DmarScopeIter {
             bytes: self.scope_bytes,
@@ -1371,12 +1395,12 @@ pub fn parse_ivrs(table: &Sdt<'_>) -> Result<IvrsSummary, TableError> {
 /// Device-table entries remain opaque until their format is fully decoded.
 #[derive(Clone, Copy)]
 pub struct IvrsHardwareBlock<'a> {
-    pub kind: u8,
-    pub flags: u8,
-    pub device_id: u16,
-    pub capability_offset: u16,
-    pub register_base: u64,
-    pub segment: u16,
+    kind: u8,
+    flags: u8,
+    device_id: u16,
+    capability_offset: u16,
+    register_base: u64,
+    segment: u16,
     device_entries: &'a [u8],
 }
 
@@ -1456,7 +1480,33 @@ fn ivrs_push_member(
     }
 }
 
+// Read by the boot walk; the host tests read the fields directly.
+#[cfg_attr(test, allow(dead_code))]
 impl IvrsHardwareBlock<'_> {
+    pub const fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    pub const fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    pub const fn device_id(&self) -> u16 {
+        self.device_id
+    }
+
+    pub const fn capability_offset(&self) -> u16 {
+        self.capability_offset
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
     /// Validate the complete device-entry list and check whether it covers
     /// this requester ID. Unknown, malformed, or unclosed ranges fail closed.
     pub fn contains_device(&self, device_id: u16) -> Result<bool, TableError> {
