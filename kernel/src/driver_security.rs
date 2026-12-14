@@ -842,7 +842,7 @@ pub struct DmaEvidenceReport {
 /// In a kernel build each gate token is minted only from sealed
 /// evidence (ADR-0134): units and interrupt remapping from their
 /// runtime tokens, the group gate from a passed `audit_group`, tables
-/// and mappings from counts the validator measured by readback. The
+/// and mappings from the validator's readback audits (ADR-0135). The
 /// count-based `validate` constructors exist only for host tests.
 /// There is deliberately no production caller of the validator yet,
 /// so production DMA evidence remains denied. The bundle's
@@ -851,6 +851,7 @@ pub struct DmaEvidenceReport {
 /// ledger DmaDomain claim, and authorization re-verifies them live.
 mod dma_proof {
     use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
+    use super::dma_validator::{MappingAudit, TableAudit};
     use super::group_audit::AuditedGroup;
     #[cfg(test)]
     use super::iommu_backend::{OsEnabledUnits, OsRemappedInterrupts};
@@ -916,19 +917,18 @@ mod dma_proof {
     );
 
     impl TablesValidated {
-        /// Mint from the number of table structures `dma_validator`
-        /// audited by readback. Residual: the count is measured
-        /// there, not sealed by a token type (ADR-0134).
-        pub(super) const fn from_audited(audited: u32) -> Result<Self, DriverError> {
-            Self::mint(audited, audited)
+        /// Mint only from the table-structure audit `dma_validator`
+        /// builds after its readbacks pass (ADR-0135).
+        pub(super) const fn from_audit(audit: &TableAudit) -> Result<Self, DriverError> {
+            Self::mint(audit.structures(), audit.structures())
         }
     }
 
     impl MappingsValidated {
-        /// Mint from the number of mappings `dma_validator` audited
-        /// leaf by leaf. Residual, as for `TablesValidated`.
-        pub(super) const fn from_audited(audited: u32) -> Result<Self, DriverError> {
-            Self::mint(audited, audited)
+        /// Mint only from the leaf-by-leaf mapping audit
+        /// `dma_validator` builds (ADR-0135).
+        pub(super) const fn from_audit(audit: &MappingAudit) -> Result<Self, DriverError> {
+            Self::mint(audit.mappings(), audit.mappings())
         }
     }
 
@@ -2419,9 +2419,10 @@ mod tests {
         assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 1, 1, &unit, false)).is_ok());
         assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 1, 1, &unit, true)).is_err());
         assert!(InterruptRemapProof::from_remap(&OsRemappedInterrupts::test_fixture(vtd, 0, 1, &unit, false)).is_err());
-        assert!(TablesValidated::from_audited(0).is_err());
-        assert!(MappingsValidated::from_audited(0).is_err());
-        assert!(TablesValidated::from_audited(3).is_ok());
+        use dma_validator::{MappingAudit, TableAudit};
+        assert!(TablesValidated::from_audit(&TableAudit::test_fixture(0)).is_err());
+        assert!(MappingsValidated::from_audit(&MappingAudit::test_fixture(0)).is_err());
+        assert!(TablesValidated::from_audit(&TableAudit::test_fixture(3)).is_ok());
 
         // Collect derives domain/ledger/generation from a live claim:
         // a foreign-ledger lease, a released lease, a mem-only lease,

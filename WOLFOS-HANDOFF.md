@@ -371,6 +371,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   and the group gate mints from the `AuditedGroup` that `audit_group`
   now returns. Tables and mappings still mint from counts measured in
   `dma_validator` (recorded residual).
+- feat/sealed-table-audits (ADR-0135, stacked on sealed gate tokens)
+  closes that residual: tables and mappings mint only from
+  `TableAudit` / `MappingAudit`, built only inside `dma_validator`
+  after the `contains_*` readbacks pass. No gate takes a bare count in
+  a kernel build any more.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

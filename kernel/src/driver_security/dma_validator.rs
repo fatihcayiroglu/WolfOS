@@ -32,7 +32,9 @@
 //! set from live owners, `VtdIrEnabled` tokens and register
 //! readback, it must come from the matching backend, cover exactly
 //! the units of the translation-enable token and still be current.
-//! No caller-supplied count remains. There is still deliberately no
+//! No caller-supplied count remains, and since ADR-0135 the tables
+//! and mappings gates mint only from `TableAudit` / `MappingAudit`,
+//! which only this module builds after its readbacks pass. There is still deliberately no
 //! production caller, and AMD-Vi has no IR producer at all (no
 //! verified encoding source), so AMD-Vi validation can never mint a
 //! bundle outside host-test fixtures — DMA stays denied.
@@ -77,6 +79,45 @@ use super::dma_proof::{
 use super::group_audit::{audit_group, FirmwareIsolationGroup, PciConfigRead};
 use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
 
+/// Table structures that passed their readback audit. Built only
+/// in this module, after the `contains_*` checks, so the tables gate
+/// cannot be minted from a count argued elsewhere (ADR-0135).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TableAudit {
+    structures: u32,
+}
+
+impl TableAudit {
+    pub(super) const fn structures(&self) -> u32 {
+        self.structures
+    }
+
+    /// Host-test fixtures only.
+    #[cfg(test)]
+    pub(super) const fn test_fixture(structures: u32) -> Self {
+        Self { structures }
+    }
+}
+
+/// Claimed mappings that each audited to exactly the installed
+/// leaf. Built only by `mappings_audited` (ADR-0135).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MappingAudit {
+    mappings: u32,
+}
+
+impl MappingAudit {
+    pub(super) const fn mappings(&self) -> u32 {
+        self.mappings
+    }
+
+    /// Host-test fixtures only.
+    #[cfg(test)]
+    pub(super) const fn test_fixture(mappings: u32) -> Self {
+        Self { mappings }
+    }
+}
+
 fn location_of(device: PciFunction) -> PciLocation {
     PciLocation {
         segment: device.segment,
@@ -93,7 +134,7 @@ fn mappings_audited(
     tables: &DmaPageTables<'_>,
     device: PciFunction,
     mappings: &[(u64, u64, DmaPermissions)],
-) -> Result<u32, DriverError> {
+) -> Result<MappingAudit, DriverError> {
     let count = u32::try_from(mappings.len()).map_err(|_| DriverError::IsolationUnavailable)?;
     for (index, &(iova, physical, permissions)) in mappings.iter().enumerate() {
         // One claim per IOVA: duplicates would re-audit the same
@@ -106,7 +147,7 @@ fn mappings_audited(
             return Err(DriverError::IsolationUnavailable);
         }
     }
-    Ok(count)
+    Ok(MappingAudit { mappings: count })
 }
 
 /// Mint the bundle from audited counts. `collect` re-derives the
@@ -116,8 +157,8 @@ fn collect<const N: usize>(
     segment: u16,
     ledger: &ResourceLedger<N>,
     domain_lease: ResourceLease,
-    tables_verified: u32,
-    mappings_verified: u32,
+    tables: TableAudit,
+    mappings: MappingAudit,
     family: FirmwareIommuBackend,
     units: &OsEnabledUnits,
     group: &FirmwareIsolationGroup,
@@ -166,11 +207,11 @@ fn collect<const N: usize>(
     DmaProofBundle::collect(
         ledger,
         domain_lease,
-        TablesValidated::from_audited(tables_verified)?,
+        TablesValidated::from_audit(&tables)?,
         UnitEnableProof::from_units(units)?,
         InterruptRemapProof::from_remap(remap)?,
         GroupIsolationProof::from_audit(&audited)?,
-        MappingsValidated::from_audited(mappings_verified)?,
+        MappingsValidated::from_audit(&mappings)?,
     )
 }
 
@@ -209,7 +250,7 @@ pub(super) fn validate_vtd<const N: usize>(
     {
         return Err(DriverError::IsolationUnavailable);
     }
-    let mapping_count = mappings_audited(tables, device, mappings)?;
+    let mapping_audit = mappings_audited(tables, device, mappings)?;
     // Two table structures audited: the root entry binding this
     // bus to the context page, and the context entry binding this
     // device to the domain's second-level root.
@@ -217,8 +258,8 @@ pub(super) fn validate_vtd<const N: usize>(
         segment,
         ledger,
         domain_lease,
-        2,
-        mapping_count,
+        TableAudit { structures: 2 },
+        mapping_audit,
         FirmwareIommuBackend::IntelVtd,
         units,
         group,
@@ -264,14 +305,14 @@ pub(super) fn validate_amdvi<const N: usize>(
     ) {
         return Err(DriverError::IsolationUnavailable);
     }
-    let mapping_count = mappings_audited(tables, device, mappings)?;
+    let mapping_audit = mappings_audited(tables, device, mappings)?;
     // One table structure audited: the device-table entry.
     collect(
         segment,
         ledger,
         domain_lease,
-        1,
-        mapping_count,
+        TableAudit { structures: 1 },
+        mapping_audit,
         FirmwareIommuBackend::AmdVi,
         units,
         group,
