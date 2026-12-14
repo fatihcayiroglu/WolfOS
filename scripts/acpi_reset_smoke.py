@@ -4,7 +4,9 @@ register, comes back, and then powers off through ACPI S5.
 
 First boot: the kernel reads the reset register (RESET_REG, RESET_VALUE)
 from the FADT, sets a two-byte mark in CMOS RAM and writes the reset value.
-QEMU must report one QMP RESET event with reason "guest-reset". Second
+QEMU must report a QMP RESET event with reason "guest-reset". SeaBIOS then
+finds its shadowed image already used and makes one hard reboot of its own
+before it boots again, so one or two guest-reset events are expected. Second
 boot: the kernel finds the mark, clears it and runs the S5 smoke, which
 must end in one SHUTDOWN with reason "guest-shutdown".
 
@@ -28,7 +30,7 @@ from typing import NamedTuple
 import acpi_poweroff_smoke as s5
 
 MACHINES = ("q35",)
-MAX_RESETS = 3
+MAX_RESETS = 3  # ours, plus at most one hard reboot by SeaBIOS
 SPACE_IO, SPACE_PCI_CONFIG = 1, 2
 
 RESET = re.compile(
@@ -43,6 +45,7 @@ class Evidence(NamedTuple):
     space: int
     address: int
     value: int
+    resets: int
     poweroff: s5.Evidence
 
 
@@ -61,6 +64,9 @@ def validate(output: str, events: list[dict], returncode: int, cpu_log: str) -> 
     if len(starts) != 2:
         raise ValueError(f"expected exactly two boots, found {len(starts)}")
     first, second = lines[: starts[1]], lines[starts[1]:]
+    # The kernel's entry banner comes just before WOLFOS_LIMINE_OK.
+    while first and first[-1] == "WOLFOS: Rust kernel entered":
+        first.pop()
 
     resets = [m for m in map(RESET.match, lines) if m]
     if len(resets) != 1 or not any(RESET.match(line) for line in first):
@@ -83,12 +89,13 @@ def validate(output: str, events: list[dict], returncode: int, cpu_log: str) -> 
 
     kinds = [e.get("event") for e in events]
     reset_events = [e for e in events if e.get("event") == "RESET"]
-    if len(reset_events) != 1:
-        raise ValueError(f"expected one QMP RESET event, got {len(reset_events)}")
-    data = reset_events[0].get("data", {})
-    if data.get("reason") != "guest-reset" or data.get("guest") is not True:
-        raise ValueError(f"VM reset for another reason: {data}")
-    if "SHUTDOWN" in kinds and kinds.index("RESET") > kinds.index("SHUTDOWN"):
+    if not 1 <= len(reset_events) < MAX_RESETS:
+        raise ValueError(f"expected one or two QMP RESET events, got {len(reset_events)}")
+    for event in reset_events:
+        data = event.get("data", {})
+        if data.get("reason") != "guest-reset" or data.get("guest") is not True:
+            raise ValueError(f"VM reset for another reason: {data}")
+    if "SHUTDOWN" in kinds and len(kinds) - 1 - kinds[::-1].index("RESET") > kinds.index("SHUTDOWN"):
         raise ValueError("RESET came after SHUTDOWN")
 
     # The second boot is the S5 smoke, checked by its own validator.
@@ -98,7 +105,7 @@ def validate(output: str, events: list[dict], returncode: int, cpu_log: str) -> 
         space, address, value
     ):
         raise ValueError("second boot's FADT names another reset register")
-    return Evidence(revision, space, address, value, poweroff)
+    return Evidence(revision, space, address, value, len(reset_events), poweroff)
 
 
 def qmp_events(path: pathlib.Path, deadline: float) -> list[dict]:
@@ -187,7 +194,7 @@ def main() -> int:
         kind = "I/O port" if evidence.space == SPACE_IO else "PCI config"
         print(
             f"PASS ({machine}): ACPI reset through FADT {kind} {evidence.address:#x} "
-            f"value {evidence.value:#x}; QEMU reported guest-reset, the kernel booted "
+            f"value {evidence.value:#x}; QEMU reported {evidence.resets} guest-reset event(s), the kernel booted "
             f"again, cleared its CMOS mark and powered off through S5 (guest-shutdown)"
         )
     return 0

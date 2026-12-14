@@ -12,8 +12,11 @@ RESET = {"event": "RESET", "data": {"guest": True, "reason": "guest-reset"}}
 CPU_LOG = "CPU Reset (CPU 0)\nEAX=00000000\nCPU Reset (CPU 0)\n"
 
 
+ENTRY = "WOLFOS: Rust kernel entered\n"
+
+
 def output(first: list[str], second: list[str]) -> str:
-    return BOOT + "\n".join(first) + "\n" + BOOT + "\n".join(second) + "\n"
+    return ENTRY + BOOT + "\n".join(first) + "\n" + ENTRY + BOOT + "\n".join(second) + "\n"
 
 
 def good() -> str:
@@ -25,6 +28,9 @@ class AcpiResetTests(unittest.TestCase):
         evidence = validate(good(), [RESET, SHUTDOWN], 0, CPU_LOG)
         self.assertEqual((evidence.space, evidence.address, evidence.value), (1, 0xCF9, 6))
         self.assertEqual(evidence.poweroff.pm1a_write, 0x2001)
+        self.assertEqual(evidence.resets, 1)
+        # SeaBIOS's own hard reboot after a warm reset: a second guest reset.
+        self.assertEqual(validate(good(), [RESET, RESET, SHUTDOWN], 0, CPU_LOG).resets, 2)
         # A PCI config reset register, matched against the second boot's FADT.
         fadt = FADT.replace("reset_space=1 reset_address=0xcf9", "reset_space=2 reset_address=0x1f00030044")
         line = "WOLFOS_ACPI_RESET revision=4 space=2 address=0x1f00030044 value=0x6 mark=1"
@@ -48,6 +54,8 @@ class AcpiResetTests(unittest.TestCase):
             validate(output([], [RESET_LINE, RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
         with self.assertRaisesRegex(ValueError, "continued after the reset"):
             validate(output([RESET_LINE, "WOLFOS_MORE"], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
+        with self.assertRaisesRegex(ValueError, "continued after the reset"):
+            validate(output([RESET_LINE, "garbage"], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
         with self.assertRaisesRegex(ValueError, "power-off path"):
             validate(output([FADT, RESET_LINE], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
 
@@ -65,10 +73,10 @@ class AcpiResetTests(unittest.TestCase):
             validate(output([RESET_LINE], [stuck, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
 
     def test_qmp_must_show_one_guest_reset_before_shutdown(self) -> None:
-        with self.assertRaisesRegex(ValueError, "one QMP RESET"):
+        with self.assertRaisesRegex(ValueError, "one or two QMP RESET"):
             validate(good(), [SHUTDOWN], 0, CPU_LOG)
-        with self.assertRaisesRegex(ValueError, "one QMP RESET"):
-            validate(good(), [RESET, RESET, SHUTDOWN], 0, CPU_LOG)
+        with self.assertRaisesRegex(ValueError, "one or two QMP RESET"):
+            validate(good(), [RESET, RESET, RESET, SHUTDOWN], 0, CPU_LOG)
         host = {"event": "RESET", "data": {"guest": False, "reason": "host-qmp-system-reset"}}
         with self.assertRaisesRegex(ValueError, "another reason"):
             validate(good(), [host, SHUTDOWN], 0, CPU_LOG)
@@ -77,6 +85,11 @@ class AcpiResetTests(unittest.TestCase):
                 validate(good(), [{"event": "RESET", "data": data}, SHUTDOWN], 0, CPU_LOG)
         with self.assertRaisesRegex(ValueError, "after SHUTDOWN"):
             validate(good(), [SHUTDOWN, RESET], 0, CPU_LOG)
+        with self.assertRaisesRegex(ValueError, "after SHUTDOWN"):
+            validate(good(), [RESET, SHUTDOWN, RESET], 0, CPU_LOG)
+        host = {"event": "RESET", "data": {"guest": False, "reason": "host-qmp-system-reset"}}
+        with self.assertRaisesRegex(ValueError, "another reason"):
+            validate(good(), [RESET, host, SHUTDOWN], 0, CPU_LOG)
 
     def test_second_boot_must_power_off_cleanly(self) -> None:
         with self.assertRaisesRegex(ValueError, "one QMP SHUTDOWN"):
