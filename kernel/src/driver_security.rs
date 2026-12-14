@@ -1025,6 +1025,12 @@ pub(crate) use dma_proof::DmaProofBundle;
 #[path = "driver_security/dma_validator.rs"]
 mod dma_validator;
 
+/// Measured isolation-group audit feeding `dma_validator`
+/// (ADR-0120). Staged with it: no production caller, DMA denied.
+#[allow(dead_code)]
+#[path = "driver_security/group_audit.rs"]
+mod group_audit;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AuthorizationEvidence {
     exact_registry_match: bool,

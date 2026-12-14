@@ -2015,6 +2015,10 @@ pub struct OsEnabledUnits {
     unit_count: usize,
     binding_count: usize,
     segments: [u16; MAX_DETECTED_IOMMU_UNITS],
+    /// Register base of each covered unit, index-aligned with
+    /// `segments`, so consumers can bind firmware group evidence
+    /// to the exact unit this OS enabled (ADR-0120).
+    register_bases: [u64; MAX_DETECTED_IOMMU_UNITS],
     bindings: [UnitBinding; MAX_DETECTED_IOMMU_UNITS],
     /// Host-test fixtures only: a fixed currency answer for
     /// consumers outside this module that cannot own real units.
@@ -2043,6 +2047,17 @@ impl OsEnabledUnits {
     /// enable a unit in.
     pub fn covers_segment(&self, segment: u16) -> bool {
         self.segments[..self.unit_count].contains(&segment)
+    }
+
+    /// Whether this result covers the unit at `register_base` in
+    /// `segment` (both must match on the same entry). Firmware
+    /// group evidence names its claiming unit this way; a group
+    /// whose unit this OS did not enable binds to nothing.
+    pub fn covers_unit(&self, segment: u16, register_base: u64) -> bool {
+        self.segments[..self.unit_count]
+            .iter()
+            .zip(self.register_bases[..self.unit_count].iter())
+            .any(|(&s, &base)| s == segment && base == register_base)
     }
 
     /// Whether the enable this result attests is still in force as
@@ -2089,20 +2104,24 @@ impl OsEnabledUnits {
         family: FirmwareIommuBackend,
         enabled: u32,
         declared: u32,
-        segments: &[u16],
+        units: &[(u16, u64)],
         stale: bool,
     ) -> Self {
         let mut fixture = Self {
             enabled,
             declared,
             family,
-            unit_count: segments.len(),
+            unit_count: units.len(),
             binding_count: 0,
             segments: [0; MAX_DETECTED_IOMMU_UNITS],
+            register_bases: [0; MAX_DETECTED_IOMMU_UNITS],
             bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
             fixture_current: Some(!stale),
         };
-        fixture.segments[..segments.len()].copy_from_slice(segments);
+        for (index, &(segment, register_base)) in units.iter().enumerate() {
+            fixture.segments[index] = segment;
+            fixture.register_bases[index] = register_base;
+        }
         fixture
     }
 }
@@ -2306,10 +2325,12 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
+    let mut register_bases = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
     let mut binding_count = 0;
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
+        register_bases[index] = unit.register_base;
         if let Some((owners, roots)) = gate {
             bindings[index] = UnitBinding {
                 slot: owners[index].slot,
@@ -2326,6 +2347,7 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
         unit_count: count,
         binding_count,
         segments,
+        register_bases,
         bindings,
         #[cfg(test)]
         fixture_current: None,
@@ -2467,9 +2489,11 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
+    let mut register_bases = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
+        register_bases[index] = unit.register_base;
         bindings[index] = UnitBinding {
             slot: owners[index].slot,
             epoch: owners[index].epoch,
@@ -2483,6 +2507,7 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
         unit_count: count,
         binding_count: count,
         segments,
+        register_bases,
         bindings,
         #[cfg(test)]
         fixture_current: None,
