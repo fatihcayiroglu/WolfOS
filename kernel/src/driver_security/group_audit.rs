@@ -54,6 +54,7 @@ use crate::acpi_tables::{
     DmarClaimKind, DmarIsolationGroup, IvrsClaimKind, IvrsIsolationGroup,
     MAX_DMAR_GROUP_DEVICES, MAX_IVRS_GROUP_DEVICES,
 };
+use super::PciLocation;
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
 #[cfg(not(test))]
@@ -214,6 +215,19 @@ impl FirmwareIsolationGroup {
 
     fn has_member(&self, id: u16) -> bool {
         self.members().contains(&id)
+    }
+
+    /// Every member other than `target`, as ledger locations in the
+    /// claim's segment.
+    pub(super) fn peers_of(&self, target: PciLocation) -> impl Iterator<Item = PciLocation> + '_ {
+        let segment = self.segment;
+        self.members()
+            .iter()
+            .map(move |&id| {
+                let (bus, device, function) = split_requester_id(id);
+                PciLocation { segment, bus, device, function }
+            })
+            .filter(move |&location| location != target)
     }
 }
 

@@ -1083,6 +1083,14 @@ pub enum HardwareResource {
     IoPort { base: u16, length: u16 },
     Interrupt { vector: u8 },
     DmaDomain { segment: u16, domain: u16 },
+    /// The owner holds this other PCI function of its isolation
+    /// group quiesced (bus mastering off) for as long as the owner
+    /// keeps its DMA domain (ADR-0121). While the claim is live no
+    /// claim may be made *by* that function, and the claim cannot be
+    /// released while its owner still holds a `DmaDomain` claim, so
+    /// a group peer cannot be handed to another driver under a live
+    /// DMA proof bundle.
+    QuiescedFunction { segment: u16, bus: u8, device: u8, function: u8 },
 }
 
 impl HardwareResource {
@@ -1104,7 +1112,10 @@ impl HardwareResource {
             Self::Interrupt { vector } if !(0x20..=0xfe).contains(&vector) => {
                 return Err(DriverError::InvalidResource);
             }
-            Self::Interrupt { .. } | Self::DmaDomain { .. } => {}
+            Self::QuiescedFunction { device, function, .. } if device >= 32 || function >= 8 => {
+                return Err(DriverError::InvalidResource);
+            }
+            Self::Interrupt { .. } | Self::DmaDomain { .. } | Self::QuiescedFunction { .. } => {}
         }
         Ok(())
     }
@@ -1127,6 +1138,7 @@ impl HardwareResource {
                 Self::DmaDomain { segment: a, domain: ad },
                 Self::DmaDomain { segment: b, domain: bd },
             ) => a == b && ad == bd,
+            (Self::QuiescedFunction { .. }, Self::QuiescedFunction { .. }) => self == other,
             _ => false,
         }
     }
@@ -1203,6 +1215,28 @@ impl<const N: usize> ResourceLedger<N> {
                 return Err(DriverError::ResourceConflict);
             }
         }
+        if let HardwareResource::QuiescedFunction { segment, bus, device, function } = resource {
+            let peer = PciLocation { segment, bus, device, function };
+            if segment != owner.segment || peer == owner {
+                return Err(DriverError::InvalidResource);
+            }
+            // A function some driver already claims resources for is
+            // not quiesced on this owner's behalf.
+            if self.claims.iter().flatten().any(|claim| claim.owner == peer) {
+                return Err(DriverError::ResourceConflict);
+            }
+        }
+        // No claims by a function another owner holds quiesced.
+        if self.claims.iter().flatten().any(|claim| {
+            claim.resource == HardwareResource::QuiescedFunction {
+                segment: owner.segment,
+                bus: owner.bus,
+                device: owner.device,
+                function: owner.function,
+            }
+        }) {
+            return Err(DriverError::ResourceConflict);
+        }
         if self.claims.iter().flatten().any(|claim| claim.resource.conflicts(resource)) {
             return Err(DriverError::ResourceConflict);
         }
@@ -1225,8 +1259,34 @@ impl<const N: usize> ResourceLedger<N> {
         {
             return Err(DriverError::StaleLease);
         }
+        // Group peers stay held while the owner keeps a DMA domain:
+        // release the domain first (which stales every bundle bound
+        // to it), then the peers.
+        if matches!(claim.resource, HardwareResource::QuiescedFunction { .. })
+            && self.claims.iter().flatten().any(|other| {
+                other.owner == claim.owner
+                    && matches!(other.resource, HardwareResource::DmaDomain { .. })
+            })
+        {
+            return Err(DriverError::ResourceConflict);
+        }
         self.claims[lease.slot] = None;
         Ok(())
+    }
+
+    /// True while `owner` holds a live `QuiescedFunction` claim for
+    /// `peer` in this ledger.
+    pub(crate) fn holds_quiesced(&self, owner: PciLocation, peer: PciLocation) -> bool {
+        self.claims.iter().flatten().any(|claim| {
+            claim.owner == owner
+                && claim.resource
+                    == HardwareResource::QuiescedFunction {
+                        segment: peer.segment,
+                        bus: peer.bus,
+                        device: peer.device,
+                        function: peer.function,
+                    }
+        })
     }
 
     /// True only while this exact lease (ledger instance, slot, owner,
@@ -2810,6 +2870,71 @@ mod tests {
             ledger.claim(DEVICE_B, HardwareResource::IoPort { base: 0x300, length: 8 }),
             Err(DriverError::ResourceTableFull),
         );
+    }
+
+    #[test]
+    fn quiesced_group_peers_are_held_for_the_life_of_the_domain() {
+        let quiesce = |location: PciLocation| HardwareResource::QuiescedFunction {
+            segment: location.segment,
+            bus: location.bus,
+            device: location.device,
+            function: location.function,
+        };
+        let device_c = PciLocation { device: 4, ..DEVICE_B };
+        let mut ledger = ResourceLedger::<6>::new();
+        // Malformed, self, and cross-segment holds are invalid.
+        assert_eq!(
+            ledger.claim(DEVICE_A, HardwareResource::QuiescedFunction { segment: 0, bus: 0, device: 32, function: 0 }),
+            Err(DriverError::InvalidResource)
+        );
+        assert_eq!(
+            ledger.claim(DEVICE_A, HardwareResource::QuiescedFunction { segment: 0, bus: 0, device: 3, function: 8 }),
+            Err(DriverError::InvalidResource)
+        );
+        assert_eq!(ledger.claim(DEVICE_A, quiesce(DEVICE_A)), Err(DriverError::InvalidResource));
+        assert_eq!(
+            ledger.claim(DEVICE_A, quiesce(PciLocation { segment: 1, ..DEVICE_B })),
+            Err(DriverError::InvalidResource)
+        );
+        // A function that already claims resources cannot be held.
+        let c_irq = ledger.claim(device_c, HardwareResource::Interrupt { vector: 0x40 }).unwrap();
+        assert_eq!(ledger.claim(DEVICE_A, quiesce(device_c)), Err(DriverError::ResourceConflict));
+        ledger.release(c_irq).unwrap();
+
+        let domain = ledger
+            .claim(DEVICE_A, HardwareResource::DmaDomain { segment: 0, domain: 1 })
+            .unwrap();
+        let hold = ledger.claim(DEVICE_A, quiesce(DEVICE_B)).unwrap();
+        assert!(ledger.holds_quiesced(DEVICE_A, DEVICE_B));
+        assert!(!ledger.holds_quiesced(DEVICE_B, DEVICE_A));
+        // Only the holder's own claim counts.
+        assert!(!ledger.holds_quiesced(device_c, DEVICE_B));
+        assert!(!ledger.holds_quiesced(DEVICE_A, device_c));
+        // Nobody else can hold it, and it cannot claim for itself.
+        assert_eq!(ledger.claim(device_c, quiesce(DEVICE_B)), Err(DriverError::ResourceConflict));
+        assert_eq!(
+            ledger.claim(DEVICE_B, HardwareResource::Interrupt { vector: 0x41 }),
+            Err(DriverError::ResourceConflict)
+        );
+        assert_eq!(
+            ledger.claim(DEVICE_B, HardwareResource::DmaDomain { segment: 0, domain: 2 }),
+            Err(DriverError::ResourceConflict)
+        );
+        // The hold outlives nothing it protects: release the domain first.
+        assert_eq!(ledger.release(hold), Err(DriverError::ResourceConflict));
+        assert!(ledger.holds_quiesced(DEVICE_A, DEVICE_B));
+        ledger.release(domain).unwrap();
+        ledger.release(hold).unwrap();
+        assert!(!ledger.holds_quiesced(DEVICE_A, DEVICE_B));
+        ledger.claim(DEVICE_B, HardwareResource::Interrupt { vector: 0x41 }).unwrap();
+        // Holds without a domain release freely; other owners' domains
+        // do not pin them.
+        let other_domain = ledger
+            .claim(device_c, HardwareResource::DmaDomain { segment: 0, domain: 3 })
+            .unwrap();
+        let loose = ledger.claim(DEVICE_A, quiesce(PciLocation { function: 1, ..DEVICE_A })).unwrap();
+        assert_eq!(ledger.release(loose), Ok(()));
+        ledger.release(other_domain).unwrap();
     }
 
     #[test]

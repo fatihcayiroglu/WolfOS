@@ -167,6 +167,16 @@ fn collect<const N: usize>(
     };
     let group_checked = audit_group(group, family, target, units, config)
         .map_err(|_| DriverError::IsolationUnavailable)?;
+    // A readback proves the peers quiet now; the ledger keeps them
+    // quiet: every other member must be held quiesced by the lease
+    // owner, and those holds cannot be released while the owner
+    // keeps its DMA domain (ADR-0121).
+    if group
+        .peers_of(owner)
+        .any(|peer| !ledger.holds_quiesced(owner, peer))
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
     DmaProofBundle::collect(
         ledger,
         domain_lease,
@@ -287,7 +297,7 @@ pub(super) fn validate_amdvi<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::super::iommu_backend::{DmaPermissions, IommuTablePage, PciFunction};
-    use super::super::{DmaIsolationEvidence, HardwareResource, PciLocation, ResourceLedger};
+    use super::super::{DmaIsolationEvidence, DriverError, HardwareResource, PciLocation, ResourceLedger};
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits};
     use super::super::acpi_tables::{
         DmarClaim, DmarClaimKind, DmarIsolationGroup, IvrsClaim, IvrsClaimKind,
@@ -370,6 +380,16 @@ mod tests {
         FakeConfig::new(&[function0, FakeFunction::endpoint(2, bus, 3, 1)])
     }
 
+    /// Hold function 0 of the owner's device quiesced for the owner.
+    fn hold_peer(ledger: &mut ResourceLedger<4>, owner: PciLocation, bus: u8) -> super::super::ResourceLease {
+        ledger
+            .claim(
+                owner,
+                HardwareResource::QuiescedFunction { segment: 2, bus, device: 3, function: 0 },
+            )
+            .unwrap()
+    }
+
     fn config() -> FakeConfig {
         config_on(0x40, 0)
     }
@@ -410,6 +430,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let peer_hold = hold_peer(&mut ledger, LOCATION, 0x40);
         let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
 
         let bundle = validate_vtd(
@@ -523,6 +544,38 @@ mod tests {
             &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &missing_sibling, &config(), COUNTS,
         )
         .is_err());
+        // The peer hold cannot be dropped under the live domain, and
+        // the peer cannot claim anything for itself.
+        assert_eq!(ledger.release(peer_hold), Err(DriverError::ResourceConflict));
+        assert_eq!(
+            ledger.claim(
+                PciLocation { function: 0, ..LOCATION },
+                HardwareResource::Interrupt { vector: 0x50 },
+            ),
+            Err(DriverError::ResourceConflict)
+        );
+        // A quiet readback without the ledger hold does not mint.
+        let mut unheld = ResourceLedger::<4>::new();
+        let unheld_lease = unheld
+            .claim(LOCATION, HardwareResource::DmaDomain { segment: 2, domain: 3 })
+            .unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), COUNTS,
+        )
+        .is_err());
+        // A hold on the wrong peer does not count either.
+        unheld
+            .claim(LOCATION, HardwareResource::QuiescedFunction { segment: 2, bus: 0x40, device: 4, function: 0 })
+            .unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), COUNTS,
+        )
+        .is_err());
+        hold_peer(&mut unheld, LOCATION, 0x40);
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), COUNTS,
+        )
+        .is_ok());
         // A device that is not the lease owner refuses.
         assert!(validate_vtd(
             &root,
@@ -662,6 +715,7 @@ mod tests {
                 },
             )
             .unwrap();
+        hold_peer(&mut ledger, location, 0);
         let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
 
         let bundle = validate_amdvi(
