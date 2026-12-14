@@ -237,6 +237,21 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   IRTA size semantics remain pending spec extraction; AMD IR
   definitions unverified (EFR `0x29d3` recorded as data only).
 
+  Follow-up (2026-12-14, cloud session, branch
+  feat/amdvi-exclusive-ownership stacked on #459, ADR-0117):
+  AMD-Vi publish/enable/revoke/shutdown now require a unique
+  `AmdViUnitOwner` (claim refuses `UnitBusy`, never waits);
+  tokens carry the owner epoch; generations and epochs never
+  wrap (terminal `u64::MAX`, refused mint kills the limit
+  token); a dropped owner with possibly-live frames poisons the
+  unit; frames are released only on the readback-only
+  `verify_amdvi_unit_shutdown` proof; `enable_amdvi_units_os`
+  consumes aligned owners+tokens; ungated AMD/VT-d enables are
+  `cfg(test)` (VT-d single-unit also `qemu-iommu-smoke`). Host
+  129/129. Next: VT-d root-table token, then VT-d IR per
+  ADR-0116 (IRTE layout / IRTA size still pending spec
+  extraction).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

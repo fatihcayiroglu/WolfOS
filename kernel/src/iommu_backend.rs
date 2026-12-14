@@ -2,7 +2,7 @@
 //! translation-table preparation. No production path maps or accesses IOMMU
 //! registers, and no table is published.
 
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
 
 const PAGE_SIZE: u64 = 4096;
@@ -107,8 +107,21 @@ pub enum IommuError {
     /// the allowlisted enable-class mask.
     InvalidControlBits,
     /// AMD-Vi base registers did not read back equal to the
-    /// published words (at publish time or at enable re-check).
+    /// published words (at publish time or at enable re-check), or
+    /// a bases token is stale for its owner/generation.
     BasesVerificationFailed,
+    /// Another [`AmdViUnitOwner`] currently holds the unit (claims
+    /// never wait), or an owner's global record no longer names it.
+    UnitBusy,
+    /// The unit's owner was dropped while published frames may
+    /// still be visible to it; it can never be claimed again.
+    UnitOwnershipPoisoned,
+    /// A publication generation or owner epoch reached its limit;
+    /// the counter is now terminal and never wraps.
+    PublicationGenerationExhausted,
+    /// Shutdown readbacks did not show the unit stopped with its
+    /// original registers restored; frames must stay pinned.
+    ShutdownNotVerified,
 }
 
 /// Backend family advertised by structurally validated ACPI tables.
@@ -948,6 +961,12 @@ fn poll_amdvi_enabled<R: IommuUnitRegisters>(
 /// already been issued — the hardware may still complete the
 /// enable later — so callers must treat the whole enable set as
 /// failed and keep DMA denied.
+///
+/// Restricted to host tests and the VT-d QEMU acceptance smoke:
+/// no sealed proof yet binds the root table this enable makes
+/// live, so production code cannot call it until a VT-d
+/// root-table publication token exists (ADR-0117).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[allow(dead_code)]
 pub fn enable_vtd_unit_os<R: IommuUnitRegisters>(
     regs: &mut R,
@@ -966,24 +985,26 @@ pub fn enable_vtd_unit_os<R: IommuUnitRegisters>(
     poll_vtd_enabled(regs, unit, before, max_polls)
 }
 
-/// Enable one AMD-Vi unit as an OS operation: verify the accessor
-/// is bound to this exact declared unit, take a fresh
-/// EFR/CONTROL/STATUS snapshot, refuse firmware-pre-enabled units
-/// without writing, then write CONTROL with IommuEn set on top of
-/// the freshly read word (every other live bit preserved exactly).
-/// `extra_control_bits` may add only the allowlisted enable-class
-/// bits (command-buffer, event-log — anything else refuses with
-/// `InvalidControlBits` before any access) in the same write; the
-/// caller must publish the corresponding buffers first.
-/// Bounded-polls CONTROL readbacks until IommuEn and every
-/// requested bit read back set on two consecutive reads. Returns
-/// the verified after-snapshot.
+/// Unguarded single-unit AMD-Vi enable, kept for host tests of the
+/// enable core only. Production code cannot reach it: every
+/// non-test enable must go through
+/// [`enable_amdvi_unit_os_after_bases_verified`] (one unit) or
+/// [`enable_amdvi_units_os`] (the complete declared set), both of
+/// which require exclusive [`AmdViUnitOwner`]s and sealed
+/// [`AmdViBasesVerified`] tokens.
 ///
-/// A zero `max_polls` fails before any access. On timeout the
-/// write has already been issued, so callers must treat the whole
-/// enable set as failed and keep DMA denied.
-#[allow(dead_code)]
-pub fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
+/// Verifies the accessor is bound to this exact declared unit,
+/// takes a fresh EFR/CONTROL/STATUS snapshot, refuses
+/// firmware-pre-enabled units without writing, then writes CONTROL
+/// with IommuEn set on top of the freshly read word (every other
+/// live bit preserved exactly). `extra_control_bits` may add only
+/// the allowlisted enable-class bits; anything else refuses with
+/// `InvalidControlBits` before any access. Bounded-polls CONTROL
+/// readbacks until IommuEn and every requested bit read back set
+/// on two consecutive reads. A zero `max_polls` fails before any
+/// access.
+#[cfg(test)]
+fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
     extra_control_bits: u64,
@@ -992,20 +1013,22 @@ pub fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
     enable_amdvi_unit_os_gated(regs, unit, extra_control_bits, max_polls, None)
 }
 
-/// Shared core of the AMD-Vi enable operations. When `gate` is a
-/// sealed bases token, generation and live base readbacks are
-/// re-verified immediately before the CONTROL write, shrinking
-/// the check-then-act window to the recheck-to-write gap. The
-/// composite check+write is atomic only under the documented
-/// single-threaded boot-path precondition: no concurrent
-/// revoker/publisher may run between the checks and the write
-/// (today every caller is boot/smoke, same thread).
+/// Shared core of the AMD-Vi enable operations. When `gate` names
+/// an owner and a sealed bases token, the owner's live ownership
+/// record, the token's owner epoch and publication generation,
+/// and the three live base readbacks are re-verified immediately
+/// before the CONTROL write. The check+write is serialized
+/// against publish, revoke and every other enable for the unit by
+/// construction rather than by a documented calling convention:
+/// all of those operations require `&mut AmdViUnitOwner`, the
+/// owner is unique per unit (see [`claim_amdvi_unit`]), and the
+/// gated callers hold that exclusive borrow across this call.
 fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
     extra_control_bits: u64,
     max_polls: usize,
-    gate: Option<AmdViBasesVerified>,
+    gate: Option<(&AmdViUnitOwner, &AmdViBasesVerified)>,
 ) -> Result<AmdViUnitState, IommuError> {
     if max_polls == 0 {
         return Err(IommuError::InvalidPollBudget);
@@ -1018,10 +1041,9 @@ fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     if before.firmware_enabled {
         return Err(IommuError::UnitAlreadyEnabled);
     }
-    if let Some(token) = gate {
-        if amdvi_publication_generation(token.register_base) != Some(token.generation) {
-            return Err(IommuError::BasesVerificationFailed);
-        }
+    if let Some((owner, token)) = gate {
+        amdvi_owner_is_live(owner)?;
+        amdvi_token_binds(owner, token)?;
         if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE) != Ok(token.device_table_base)
             || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE) != Ok(token.command_buffer_base)
             || regs.read64(AMDVI_REG_EVENT_LOG_BASE) != Ok(token.event_log_base)
@@ -1034,18 +1056,84 @@ fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     poll_amdvi_enabled(regs, unit, before, control, required_bits, max_polls)
 }
 
-/// Publication-generation slots keyed by AMD-Vi register base.
-/// A slot is claimed on first successful publish for a unit and
-/// its generation only ever increases (publish and revoke both
-/// bump it), so a token naming an older generation is detectably
-/// stale. `register_base == 0` marks an unclaimed slot (validated
-/// register bases are never zero). State is boot-path only: the
-/// publishing flow is single-threaded by construction, like the
-/// other register seams in this module.
+/// Unit slots keyed by AMD-Vi register base. A slot is claimed the
+/// first time a unit is owned and is never freed or re-keyed, so
+/// its publication generation and owner epoch stay monotonic for
+/// the life of the kernel (freeing a slot would restart its
+/// counters at zero and let an old token match again).
+/// `register_base == 0` marks an unclaimed slot (validated
+/// register bases are never zero).
 static AMDVI_PUBLISH_BASES: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
     [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
+/// Publication generation per slot. Monotonic and never wraps:
+/// publishes mint values in `1..=AMDVI_GENERATION_LIMIT`, revokes
+/// and owner hand-offs advance it saturating, and `u64::MAX` is a
+/// terminal value no token ever carries (see
+/// [`amdvi_mint_counter`]).
 static AMDVI_PUBLISH_GENERATIONS: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
     [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
+/// Exclusive ownership flag per slot (see [`claim_amdvi_unit`]).
+static AMDVI_UNIT_OWNED: [AtomicBool; MAX_DETECTED_IOMMU_UNITS] =
+    [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS];
+/// Owner epoch per slot: minted on every claim with the same
+/// non-wrapping rule as generations, so a token minted under one
+/// owner never satisfies a later owner of the same unit.
+static AMDVI_OWNER_EPOCHS: [AtomicU64; MAX_DETECTED_IOMMU_UNITS] =
+    [const { AtomicU64::new(0) }; MAX_DETECTED_IOMMU_UNITS];
+/// Set when an owner is dropped while frames it published may
+/// still be visible to the unit (no verified shutdown). A
+/// poisoned unit can never be claimed again, so nothing can
+/// re-publish or re-enable it on top of possibly-live tables.
+static AMDVI_UNIT_POISONED: [AtomicBool; MAX_DETECTED_IOMMU_UNITS] =
+    [const { AtomicBool::new(false) }; MAX_DETECTED_IOMMU_UNITS];
+
+/// Highest generation or owner epoch that may be minted.
+/// `u64::MAX` is reserved as the terminal value: once a counter
+/// reaches it, no token for that unit can ever be valid again.
+const AMDVI_GENERATION_LIMIT: u64 = u64::MAX - 1;
+
+/// Mint the next value of a monotonic counter without wrapping.
+/// Refuses once the counter has reached [`AMDVI_GENERATION_LIMIT`]
+/// and, in the same step, drives it to the terminal `u64::MAX`,
+/// so a refused mint still supersedes every earlier value (a
+/// token at the limit dies too). The counter therefore never
+/// returns to a value it has left: a token can match only while
+/// the counter still holds exactly the value it was minted at.
+fn amdvi_mint_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        if current >= AMDVI_GENERATION_LIMIT {
+            counter.fetch_max(u64::MAX, Ordering::SeqCst);
+            return Err(IommuError::PublicationGenerationExhausted);
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Ok(current + 1),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Advance a monotonic counter by one, saturating at the terminal
+/// `u64::MAX` (never wrapping back to a previously minted value).
+fn amdvi_advance_counter(counter: &AtomicU64) {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current != u64::MAX {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 fn amdvi_publish_slot(register_base: u64) -> Result<usize, IommuError> {
     loop {
@@ -1072,52 +1160,181 @@ fn amdvi_publish_slot(register_base: u64) -> Result<usize, IommuError> {
     }
 }
 
-fn amdvi_publication_generation(register_base: u64) -> Option<u64> {
-    for (slot, base_slot) in AMDVI_PUBLISH_BASES.iter().enumerate() {
-        if base_slot.load(Ordering::SeqCst) == register_base {
-            let generation = AMDVI_PUBLISH_GENERATIONS[slot].load(Ordering::SeqCst);
-            return (generation != 0).then_some(generation);
-        }
+/// Exclusive ownership of one AMD-Vi unit's publication state.
+///
+/// Every operation that publishes bases, revokes tokens, enables
+/// translation through a sealed token, or verifies shutdown takes
+/// `&mut AmdViUnitOwner`. The owner is neither `Clone` nor `Copy`
+/// and at most one exists per unit at a time ([`claim_amdvi_unit`]
+/// refuses a second claim with `UnitBusy`), so those operations
+/// are serialized for the unit by the borrow checker plus one
+/// runtime claim — on any number of CPUs — instead of by an
+/// unenforced single-threaded boot-path assumption. Tokens record
+/// the owner epoch they were minted under and are dead for any
+/// other owner, including a later owner of the same unit.
+///
+/// Dropping the owner revokes every outstanding token. If the
+/// owner published bases and no shutdown was verified
+/// ([`verify_amdvi_unit_shutdown`]), the drop also poisons the
+/// unit: frames that may still be visible to the hardware stay
+/// retained by the caller, and the unit can never be claimed (and
+/// so never re-published or re-enabled) again.
+#[derive(Debug)]
+pub struct AmdViUnitOwner {
+    slot: usize,
+    register_base: u64,
+    segment: u16,
+    epoch: u64,
+    bases_may_be_live: bool,
+}
+
+impl AmdViUnitOwner {
+    /// Register base of the owned unit.
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
     }
-    None
+
+    /// True once this owner attempted a publication (successful or
+    /// not) and no verified shutdown has since been recorded.
+    pub const fn bases_may_be_live(&self) -> bool {
+        self.bases_may_be_live
+    }
+}
+
+impl Drop for AmdViUnitOwner {
+    fn drop(&mut self) {
+        amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[self.slot]);
+        if self.bases_may_be_live {
+            AMDVI_UNIT_POISONED[self.slot].store(true, Ordering::SeqCst);
+        }
+        AMDVI_UNIT_OWNED[self.slot].store(false, Ordering::SeqCst);
+    }
+}
+
+/// Claim exclusive ownership of `unit`. Refuses a zero register
+/// base, a full slot table (`DeviceMismatch`), a unit another
+/// owner currently holds (`UnitBusy`, without waiting — safe from
+/// any context, including one that interrupted the holder), a
+/// poisoned unit (`UnitOwnershipPoisoned`), and an exhausted
+/// owner epoch. A successful claim advances the unit's
+/// publication generation, so no token minted before the claim
+/// is ever valid under the new owner. Performs no register
+/// access.
+#[allow(dead_code)]
+pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError> {
+    if unit.register_base == 0 {
+        return Err(IommuError::InvalidRegisterBase);
+    }
+    let slot = amdvi_publish_slot(unit.register_base)?;
+    if AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst) {
+        return Err(IommuError::UnitOwnershipPoisoned);
+    }
+    if AMDVI_UNIT_OWNED[slot]
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(IommuError::UnitBusy);
+    }
+    // A dropping owner poisons before it releases ownership, so a
+    // claim that won the flag re-checks poison here.
+    if AMDVI_UNIT_POISONED[slot].load(Ordering::SeqCst) {
+        AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
+        return Err(IommuError::UnitOwnershipPoisoned);
+    }
+    let epoch = match amdvi_mint_counter(&AMDVI_OWNER_EPOCHS[slot]) {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[slot]);
+    Ok(AmdViUnitOwner {
+        slot,
+        register_base: unit.register_base,
+        segment: unit.segment,
+        epoch,
+        bases_may_be_live: false,
+    })
+}
+
+/// The owner must name this exact declared unit and accessor.
+/// Zero register accesses.
+fn amdvi_owner_binds<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    regs: &R,
+    unit: DeclaredUnit,
+) -> Result<(), IommuError> {
+    if owner.register_base != unit.register_base
+        || owner.segment != unit.segment
+        || regs.register_base() != unit.register_base
+    {
+        return Err(IommuError::DeviceMismatch);
+    }
+    amdvi_owner_is_live(owner)
+}
+
+/// Defensive check that the global ownership record still names
+/// this owner (it always does while the owner exists; a mismatch
+/// means the state was corrupted and refuses fail-closed).
+fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
+    if AMDVI_PUBLISH_BASES[owner.slot].load(Ordering::SeqCst) != owner.register_base
+        || !AMDVI_UNIT_OWNED[owner.slot].load(Ordering::SeqCst)
+        || AMDVI_OWNER_EPOCHS[owner.slot].load(Ordering::SeqCst) != owner.epoch
+        || AMDVI_UNIT_POISONED[owner.slot].load(Ordering::SeqCst)
+    {
+        return Err(IommuError::UnitBusy);
+    }
+    Ok(())
+}
+
+/// The token must have been minted for this owner's unit, under
+/// this owner's epoch, at the unit's current generation.
+fn amdvi_token_binds(
+    owner: &AmdViUnitOwner,
+    token: &AmdViBasesVerified,
+) -> Result<(), IommuError> {
+    if token.register_base != owner.register_base || token.segment != owner.segment {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if token.owner_epoch != owner.epoch
+        || AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst) != token.generation
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    Ok(())
 }
 
 /// Invalidate every outstanding [`AmdViBasesVerified`] token for
-/// `unit` by advancing its publication generation: gated enables
-/// refuse from this point until a fresh publish mints a new token
-/// for the unit. Idempotent; an unpublished unit is a no-op.
-/// Boot-path use only (see the slot state note above). Slots are
-/// keyed by register_base (the aperture identity, as in
-/// `check_declared_set`); segment is not part of slot identity,
-/// so revoking one segment claim for an aperture also revokes
-/// tokens minted under another segment for it — fail-safe.
+/// the owned unit by advancing its publication generation
+/// (saturating; never wraps): gated enables refuse from this
+/// point until a fresh publish by this owner mints a new token.
+/// Requires the owner, so a revoke can never interleave with an
+/// in-flight publish or gated enable for the same unit: when this
+/// returns, no enable using an earlier token is running or can
+/// start. Idempotent. Performs no register access.
 #[allow(dead_code)]
-pub fn revoke_amdvi_bases_verified(unit: DeclaredUnit) {
-    if unit.register_base == 0 {
-        return;
-    }
-    for (slot, base_slot) in AMDVI_PUBLISH_BASES.iter().enumerate() {
-        if base_slot.load(Ordering::SeqCst) == unit.register_base {
-            AMDVI_PUBLISH_GENERATIONS[slot].fetch_add(1, Ordering::SeqCst);
-            return;
-        }
-    }
+pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
+    amdvi_advance_counter(&AMDVI_PUBLISH_GENERATIONS[owner.slot]);
 }
 
 /// Sealed proof that this OS published the AMD-Vi
 /// device-table/command-buffer/event-log bases for one exact
-/// unit (`register_base` + `segment`) at one publication
-/// generation, with every base register reading back equal to
-/// the encoded word. Fields are private and the only constructor
-/// is [`publish_and_verify_amdvi_bases`], so the proof cannot be
-/// asserted by a caller-supplied flag, reused across units, or
-/// replayed after supersession/revocation (the gated enable
-/// checks identity, current generation, and live base readbacks,
-/// refusing with zero CONTROL writes on any mismatch).
+/// unit (`register_base` + `segment`), under one exclusive owner
+/// epoch, at one publication generation, with every base register
+/// reading back equal to the encoded word. Fields are private and
+/// the only constructor is [`publish_and_verify_amdvi_bases`], so
+/// the proof cannot be asserted by a caller-supplied flag, reused
+/// across units or owners, or replayed after supersession,
+/// revocation or an ownership hand-off (gated enables check all
+/// of these plus live base readbacks, refusing with zero CONTROL
+/// writes on any mismatch). A token alone is not a proof of
+/// hardware isolation: it attests base publication only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AmdViBasesVerified {
     register_base: u64,
     segment: u16,
+    owner_epoch: u64,
     generation: u64,
     device_table_base: u64,
     command_buffer_base: u64,
@@ -1126,34 +1343,38 @@ pub struct AmdViBasesVerified {
 
 /// Publish the three AMD-Vi base registers for `unit` and read
 /// each back; mints [`AmdViBasesVerified`] only when every write
-/// succeeded and every readback equals the encoded word.
+/// succeeded, every readback equals the encoded word, and the
+/// unit is still quiescent afterwards. Requires the unit's
+/// [`AmdViUnitOwner`], which must name `unit` and the accessor
+/// (refused before any register access otherwise).
+///
 /// Publication is refused on a unit that is already translating
 /// (`UnitAlreadyEnabled`) or whose command/event engines are
-/// running (quiescence read back from the same fresh snapshot),
-/// so bases are never re-pointed under an active unit. On
-/// failure the bases may be partially written — the caller must
-/// restore the originals before any reuse and must not enable
-/// (the QEMU smoke restores them only after quiesce/stopped
-/// verification; on failure its frames stay retained —
-/// fail-closed). Any publish attempt supersedes earlier tokens
-/// for the unit: the generation is claimed and bumped before the
-/// base writes, so even a failed publish kills the prior token.
+/// running or rings are non-empty (quiescence read back from a
+/// fresh snapshot), so bases are never re-pointed under an active
+/// unit. The generation is minted after that check and before
+/// any base write: from that point every earlier token is dead
+/// whatever happens next, and the owner records that frames may
+/// be live (so dropping it without a verified shutdown poisons
+/// the unit). On failure the bases may be partially written; no
+/// token exists, so nothing can enable against them. An exhausted
+/// generation refuses with `PublicationGenerationExhausted`
+/// before any base write and leaves the unit permanently
+/// unpublishable.
 #[allow(dead_code)]
 pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
+    owner: &mut AmdViUnitOwner,
     regs: &mut R,
     unit: DeclaredUnit,
     device_table_base: u64,
     command_buffer_base: u64,
     event_log_base: u64,
 ) -> Result<AmdViBasesVerified, IommuError> {
+    amdvi_owner_binds(owner, regs, unit)?;
     check_unit_identity(regs, unit)?;
     amdvi_require_publish_quiescent(regs, unit)?;
-    // Claim and bump the generation before touching hardware:
-    // from here the previous token for this unit is dead whatever
-    // happens next (fail-closed), and a concurrent revoke cannot
-    // be lost inside the publish.
-    let slot = amdvi_publish_slot(unit.register_base)?;
-    let generation = AMDVI_PUBLISH_GENERATIONS[slot].fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = amdvi_mint_counter(&AMDVI_PUBLISH_GENERATIONS[owner.slot])?;
+    owner.bases_may_be_live = true;
     let verified = regs
         .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
         .is_ok()
@@ -1173,6 +1394,7 @@ pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
     Ok(AmdViBasesVerified {
         register_base: unit.register_base,
         segment: unit.segment,
+        owner_epoch: owner.epoch,
         generation,
         device_table_base,
         command_buffer_base,
@@ -1180,22 +1402,20 @@ pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
     })
 }
 
-/// [`enable_amdvi_unit_os`] gated on sealed base verification.
-/// Argument validation runs first (zero accesses on invalid
-/// budget/bits, matching the unguarded op); the token must then
-/// bind this exact unit at the current publication generation,
-/// and the three base registers are re-read — any mismatch
-/// refuses with `BasesVerificationFailed` (zero CONTROL writes),
-/// then delegates to the gated core, which re-verifies
-/// generation and bases immediately before the CONTROL write.
-/// For this token-gated path the fail-closed ordering
-/// — never enable translation against unverified bases — is
-/// enforced by the API rather than caller-side short-circuit
-/// discipline or a forgeable flag. The unguarded operations
-/// remain trusted-caller preconditions until boot wiring threads
-/// sealed tokens through every producer.
+/// Enable one AMD-Vi unit gated on its exclusive owner and a
+/// sealed base-verification token. Argument validation runs
+/// first (zero accesses on an invalid budget or bits); the owner
+/// and token must then bind this exact unit and accessor, the
+/// token must carry the owner's epoch and the unit's current
+/// generation, and the three base registers are re-read — any
+/// mismatch refuses (zero CONTROL writes). The gated core then
+/// re-verifies all of it immediately before the CONTROL write.
+/// Because the owner is borrowed exclusively for the whole call,
+/// no publish or revoke for the unit can run between those checks
+/// and the write.
 #[allow(dead_code)]
 pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
+    owner: &mut AmdViUnitOwner,
     regs: &mut R,
     unit: DeclaredUnit,
     extra_control_bits: u64,
@@ -1208,26 +1428,113 @@ pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
     if extra_control_bits & !AMDVI_EXTRA_CONTROL_BITS_MASK != 0 {
         return Err(IommuError::InvalidControlBits);
     }
-    // The token is bound to one exact unit (accessor aperture and
-    // declared identity must both match) at the current
-    // publication generation; cross-unit reuse, superseded and
-    // revoked tokens refuse here, before any register read.
-    if bases.register_base != regs.register_base()
-        || bases.register_base != unit.register_base
-        || bases.segment != unit.segment
-    {
-        return Err(IommuError::DeviceMismatch);
-    }
-    if amdvi_publication_generation(bases.register_base) != Some(bases.generation) {
-        return Err(IommuError::BasesVerificationFailed);
-    }
+    amdvi_owner_binds(owner, regs, unit)?;
+    amdvi_token_binds(owner, &bases)?;
     if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE) != Ok(bases.device_table_base)
         || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE) != Ok(bases.command_buffer_base)
         || regs.read64(AMDVI_REG_EVENT_LOG_BASE) != Ok(bases.event_log_base)
     {
         return Err(IommuError::BasesVerificationFailed);
     }
-    enable_amdvi_unit_os_gated(regs, unit, extra_control_bits, max_polls, Some(bases))
+    enable_amdvi_unit_os_gated(
+        regs,
+        unit,
+        extra_control_bits,
+        max_polls,
+        Some((owner, &bases)),
+    )
+}
+
+/// Register values a verified AMD-Vi shutdown must read back.
+/// `control` must have IommuEn and every enable-class bit clear.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViShutdownTarget {
+    pub control: u64,
+    pub device_table_base: u64,
+    pub command_buffer_base: u64,
+    pub event_log_base: u64,
+}
+
+/// Sealed proof that the owned unit was read back fully stopped
+/// with its original registers restored, after which no frame the
+/// owner published can be reached by the unit. The only
+/// constructor is [`verify_amdvi_unit_shutdown`]; callers release
+/// pinned table/ring frames only on this proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AmdViShutdownVerified {
+    register_base: u64,
+    segment: u16,
+    owner_epoch: u64,
+}
+
+impl AmdViShutdownVerified {
+    /// Register base of the unit whose shutdown was verified.
+    pub const fn register_base(self) -> u64 {
+        self.register_base
+    }
+}
+
+/// Verify, by readback only (no register writes), that the owned
+/// unit is stopped: CONTROL equals `target.control` (which must
+/// have IommuEn and every enable-class bit clear — otherwise
+/// `InvalidControlBits` before any access) and neither engine is
+/// running, on two consecutive reads within `max_polls`
+/// (`ShutdownNotVerified` otherwise); then the three bases equal
+/// `target` and all four ring head/tail registers read zero. On
+/// success every outstanding bases token is revoked, the owner
+/// stops recording live frames (so its drop no longer poisons the
+/// unit), and the sealed proof is returned. On failure nothing is
+/// changed: frames must stay pinned.
+#[allow(dead_code)]
+pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
+    owner: &mut AmdViUnitOwner,
+    regs: &mut R,
+    unit: DeclaredUnit,
+    target: AmdViShutdownTarget,
+    max_polls: usize,
+) -> Result<AmdViShutdownVerified, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if target.control & (AMDVI_CONTROL_IOMMU_ENABLE | AMDVI_EXTRA_CONTROL_BITS_MASK) != 0 {
+        return Err(IommuError::InvalidControlBits);
+    }
+    amdvi_owner_binds(owner, regs, unit)?;
+    check_unit_identity(regs, unit)?;
+    let running = AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING;
+    let mut consecutive = 0;
+    for _ in 0..max_polls {
+        let control = regs.read64(AMDVI_REG_CONTROL)?;
+        let status = regs.read64(AMDVI_REG_STATUS)?;
+        if control == target.control && status & running == 0 {
+            consecutive += 1;
+            if consecutive == 2 {
+                break;
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    if consecutive < 2 {
+        return Err(IommuError::ShutdownNotVerified);
+    }
+    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE)? != target.device_table_base
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE)? != target.command_buffer_base
+        || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != target.event_log_base
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)? != 0
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_TAIL)? != 0
+        || regs.read64(AMDVI_REG_EVENT_LOG_HEAD)? != 0
+        || regs.read64(AMDVI_REG_EVENT_LOG_TAIL)? != 0
+    {
+        return Err(IommuError::ShutdownNotVerified);
+    }
+    revoke_amdvi_bases_verified(owner);
+    owner.bases_may_be_live = false;
+    Ok(AmdViShutdownVerified {
+        register_base: owner.register_base,
+        segment: owner.segment,
+        owner_epoch: owner.epoch,
+    })
 }
 
 /// Sealed result of a runtime enable producer: the
@@ -1337,7 +1644,13 @@ fn check_declared_set<R: IommuUnitRegisters>(
 /// firmware-planted or stale root would still count.
 /// `units[i]` must be the accessor bound to the i-th declared
 /// unit in `DeclaredUnits` iteration order.
-#[allow(dead_code)]
+///
+/// Restricted to host tests: it consumes no sealed root-table
+/// proof, so a production driver loader must not be able to call
+/// it (ADR-0117). Until a VT-d root-table token is threaded
+/// through it, no production VT-d `OsEnabledUnits` exists and DMA
+/// stays denied.
+#[cfg(test)]
 pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
     units: &mut [&mut R],
     declared: &DeclaredUnits,
@@ -1418,16 +1731,23 @@ pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
 /// failure returns no token and the set must be treated as failed
 /// wholesale.
 ///
-/// Precondition (wiring gate): device-table (and, when the extra
-/// bits are used, command-buffer/event-log) bases must already be
-/// published before this call; enabling against firmware-planted
-/// bases would still count. The token attests CONTROL readback
+/// Every unit must be presented with its exclusive
+/// [`AmdViUnitOwner`] and a sealed [`AmdViBasesVerified`] token
+/// minted by that owner at the unit's current generation
+/// (`owners[i]`/`bases[i]` aligned with the declared order); this
+/// is checked with zero register accesses before phase one and
+/// re-checked, with live base readbacks, immediately before each
+/// unit's CONTROL write. Enabling against firmware-planted or
+/// unverified bases is therefore refused, not merely documented
+/// as a caller precondition. The resulting token attests CONTROL readback
 /// only — STATUS running bits are not part of it; wiring that
 /// relies on running buffers must check them (the QEMU smoke
 /// does).
 #[allow(dead_code)]
 pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
     units: &mut [&mut R],
+    owners: &mut [&mut AmdViUnitOwner],
+    bases: &[AmdViBasesVerified],
     declared: &DeclaredUnits,
     extra_control_bits: u64,
     max_polls: usize,
@@ -1446,6 +1766,17 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
     let count = materialize_declared(declared, &mut declared_list)?;
     let declared = &declared_list[..count];
     check_declared_set(units, declared)?;
+    // Phase zero (zero register accesses): every declared unit
+    // needs its exclusive owner and a sealed bases token minted by
+    // that owner at the unit's current generation. One missing,
+    // foreign, stale or revoked token refuses the whole set.
+    if owners.len() != count || bases.len() != count {
+        return Err(IommuError::DeviceMismatch);
+    }
+    for (index, unit) in declared.iter().enumerate() {
+        amdvi_owner_binds(owners[index], &*units[index], *unit)?;
+        amdvi_token_binds(owners[index], &bases[index])?;
+    }
     let required_bits = AMDVI_CONTROL_IOMMU_ENABLE | extra_control_bits;
     // Phase one: preflight snapshots, zero writes so far.
     let mut before = [None; MAX_DETECTED_IOMMU_UNITS];
@@ -1469,6 +1800,19 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
             || fresh.host_translation_levels != prior.host_translation_levels
         {
             return Err(IommuError::DeviceMismatch);
+        }
+        // Re-verify ownership, token currency and live bases
+        // immediately before this unit's write. The owners stay
+        // exclusively borrowed for the whole call, so no publish
+        // or revoke for any unit in the set can run in between.
+        let token = &bases[index];
+        amdvi_owner_is_live(owners[index])?;
+        amdvi_token_binds(owners[index], token)?;
+        if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE) != Ok(token.device_table_base)
+            || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE) != Ok(token.command_buffer_base)
+            || regs.read64(AMDVI_REG_EVENT_LOG_BASE) != Ok(token.event_log_base)
+        {
+            return Err(IommuError::BasesVerificationFailed);
         }
         regs.write64(AMDVI_REG_CONTROL, fresh_control | required_bits)?;
         poll_amdvi_enabled(regs, *unit, prior, fresh_control, required_bits, max_polls)?;
@@ -3212,6 +3556,36 @@ mod tests {
         }
     }
 
+    /// AMD-Vi ownership/publication state is process-global and the
+    /// test harness runs tests on parallel threads: every test that
+    /// claims a unit holds this guard (declared first, so it drops
+    /// last) and starts from a reset table. The reset is test-only;
+    /// production slots are never freed.
+    fn amdvi_state_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in 0..MAX_DETECTED_IOMMU_UNITS {
+            AMDVI_PUBLISH_BASES[slot].store(0, Ordering::SeqCst);
+            AMDVI_PUBLISH_GENERATIONS[slot].store(0, Ordering::SeqCst);
+            AMDVI_UNIT_OWNED[slot].store(false, Ordering::SeqCst);
+            AMDVI_OWNER_EPOCHS[slot].store(0, Ordering::SeqCst);
+            AMDVI_UNIT_POISONED[slot].store(false, Ordering::SeqCst);
+        }
+        guard
+    }
+
+    /// Claim `unit` and publish quiescent test bases on `fake`.
+    fn owned_published(
+        fake: &mut FakeUnitRegisters,
+        unit: DeclaredUnit,
+    ) -> (AmdViUnitOwner, AmdViBasesVerified) {
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        let token =
+            publish_and_verify_amdvi_bases(&mut owner, fake, unit, 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        (owner, token)
+    }
+
     #[test]
     fn runtime_vtd_enable_transitions_and_counts_complete_coverage() {
         let unit = declared_vtd(0xfed9_0000);
@@ -3386,14 +3760,21 @@ mod tests {
         let mut amd_first = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let mut amd_second = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         assert_eq!(
-            enable_amdvi_units_os(&mut [&mut amd_first], &DeclaredUnits::ivrs(), 0, 8),
+            enable_amdvi_units_os(&mut [&mut amd_first], &mut [], &[], &DeclaredUnits::ivrs(), 0, 8),
             Err(IommuError::DeviceMismatch)
         );
         let mut amd_aliased = DeclaredUnits::ivrs();
         amd_aliased.push(amd);
         amd_aliased.push(DeclaredUnit { segment: 9, ..amd });
         assert_eq!(
-            enable_amdvi_units_os(&mut [&mut amd_first, &mut amd_second], &amd_aliased, 0, 8),
+            enable_amdvi_units_os(
+                &mut [&mut amd_first, &mut amd_second],
+                &mut [],
+                &[],
+                &amd_aliased,
+                0,
+                8
+            ),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(amd_first.control_writes, 0);
@@ -3402,14 +3783,20 @@ mod tests {
 
     #[test]
     fn runtime_amdvi_enable_preserves_control_bits_and_counts() {
+        let _state = amdvi_state_guard();
         let unit = declared_amdvi(0xfed8_0000);
 
-        // EventLogEn live before the enable must survive the write;
-        // only IommuEn is added by this operation.
+        // EventLogEn live before the enable (raised after a
+        // quiescent publish) must survive the write; only IommuEn
+        // is added by this operation.
         let mut declared = DeclaredUnits::ivrs();
         declared.push(unit);
-        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_EVENT_LOG_ENABLE, Some(1));
-        let token = enable_amdvi_units_os(&mut [&mut fake], &declared, 0, 8).unwrap();
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(1));
+        let (mut owner, bases) = owned_published(&mut fake, unit);
+        fake.control = AMDVI_CONTROL_EVENT_LOG_ENABLE;
+        let token =
+            enable_amdvi_units_os(&mut [&mut fake], &mut [&mut owner], &[bases], &declared, 0, 8)
+                .unwrap();
         assert_eq!((token.enabled(), token.declared()), (1, 1));
         assert_eq!(fake.control_writes, 1);
         assert_eq!(
@@ -3419,8 +3806,18 @@ mod tests {
 
         // Caller extra enable bits ride the same write.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
-        let token =
-            enable_amdvi_units_os(&mut [&mut fake], &declared, 1 << 12, 8).unwrap();
+        let bases =
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        let token = enable_amdvi_units_os(
+            &mut [&mut fake],
+            &mut [&mut owner],
+            &[bases],
+            &declared,
+            1 << 12,
+            8,
+        )
+        .unwrap();
         assert_eq!((token.enabled(), token.declared()), (1, 1));
         assert_eq!(fake.control_last, (1 << 12) | AMDVI_CONTROL_IOMMU_ENABLE);
 
@@ -3471,19 +3868,17 @@ mod tests {
 
     #[test]
     fn runtime_amdvi_bases_verified_token_gates_enable() {
-        // Publication slots are process-global; serialize against
-        // any future publishing test (see slot exhaustion below).
-        static PUBLISH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _publish_guard = PUBLISH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = amdvi_state_guard();
         let unit = declared_amdvi(0xfed8_0000);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
 
         // Publish + readback mints the sealed token; the gated
         // enable then proceeds exactly like the unguarded op.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let after =
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified).unwrap();
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, verified).unwrap();
         assert!(after.firmware_enabled);
         assert_eq!(fake.control_writes, 1);
 
@@ -3493,7 +3888,7 @@ mod tests {
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         fake.corrupt_base_readback = true;
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::BasesVerificationFailed)
         );
         // The publish snapshot read CONTROL once (quiescence
@@ -3507,12 +3902,12 @@ mod tests {
         // short-circuits before the event-log re-read.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         fake.base_registers[1] = 0x9000;
         let accesses_before = fake.accesses;
         let control_reads_before = fake.control_reads;
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, verified),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(fake.control_reads, control_reads_before);
@@ -3523,20 +3918,20 @@ mod tests {
         // re-read; invalid arguments refuse before any access.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let accesses_before = fake.accesses;
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 0, verified),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 0, verified),
             Err(IommuError::InvalidPollBudget)
         );
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 1 << 63, 8, verified),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 1 << 63, 8, verified),
             Err(IommuError::InvalidControlBits)
         );
         assert_eq!(fake.accesses, accesses_before);
         fake.base_registers[0] = 0x9000;
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, verified),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, verified),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(fake.accesses, accesses_before + 1);
@@ -3547,11 +3942,12 @@ mod tests {
         // register read, still with zero CONTROL writes.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let control_reads_before = fake.control_reads;
         let accesses_before = fake.accesses;
         assert_eq!(
             enable_amdvi_unit_os_after_bases_verified(
+                &mut owner,
                 &mut fake,
                 declared_amdvi(0xfed8_1000),
                 0,
@@ -3567,10 +3963,11 @@ mod tests {
         // Cross-unit reuse: a token minted for this aperture does
         // not transfer to a different accessor/unit pair.
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let mut other = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(0));
         assert_eq!(
             enable_amdvi_unit_os_after_bases_verified(
+                &mut owner,
                 &mut other,
                 declared_amdvi(0xfed8_1000),
                 0,
@@ -3585,30 +3982,30 @@ mod tests {
         // publish for the unit enables again.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let stale =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let current =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, stale),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, stale),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(fake.control_writes, 0);
-        revoke_amdvi_bases_verified(unit);
+        revoke_amdvi_bases_verified(&mut owner);
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, current),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, current),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(fake.control_writes, 0);
         let fresh =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let after =
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, fresh).unwrap();
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, fresh).unwrap();
         assert!(after.firmware_enabled);
 
         // Publication refuses while translation is already on...
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_IOMMU_ENABLE, Some(0));
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::UnitAlreadyEnabled)
         );
         assert_eq!(fake.base_registers, [0; 3]);
@@ -3617,7 +4014,7 @@ mod tests {
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         fake.status = AMDVI_STATUS_COMMAND_BUFFER_RUNNING;
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.base_registers, [0; 3]);
@@ -3626,7 +4023,7 @@ mod tests {
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         fake.status = AMDVI_STATUS_EVENT_LOG_RUNNING;
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.base_registers, [0; 3]);
@@ -3634,10 +4031,11 @@ mod tests {
         // Segment binding: same aperture, wrong segment refuses.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let verified =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         let accesses_before = fake.accesses;
         assert_eq!(
             enable_amdvi_unit_os_after_bases_verified(
+                &mut owner,
                 &mut fake,
                 DeclaredUnit { segment: 9, ..unit },
                 0,
@@ -3654,7 +4052,7 @@ mod tests {
         let mut fake =
             FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_COMMAND_BUFFER_ENABLE, Some(0));
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.base_registers, [0; 3]);
@@ -3663,7 +4061,7 @@ mod tests {
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         fake.heads[0] = 1;
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.base_registers, [0; 3]);
@@ -3673,16 +4071,16 @@ mod tests {
         // corrupt-readback failure kills token1 fail-closed.
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let prior =
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000).unwrap();
         fake.corrupt_base_readback = true;
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::BasesVerificationFailed)
         );
         fake.corrupt_base_readback = false;
         let writes_before = fake.control_writes;
         assert_eq!(
-            enable_amdvi_unit_os_after_bases_verified(&mut fake, unit, 0, 8, prior),
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, prior),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!(fake.control_writes, writes_before);
@@ -3693,48 +4091,497 @@ mod tests {
         let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         fake.control_mutation = Some((1, AMDVI_CONTROL_COMMAND_BUFFER_ENABLE));
         assert_eq!(
-            publish_and_verify_amdvi_bases(&mut fake, unit, 0x1000, 0x2000, 0x3000),
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.base_registers, [0x1000, 0x2000, 0x3000]);
         assert_eq!(fake.control_writes, 0);
 
-        // Slot exhaustion (must stay last: slots are process-
-        // global and never freed). fed8_0000 was claimed above,
-        // so 15 fresh bases fill the table and the next publish
-        // refuses before any base write.
+        // Slot exhaustion: fed8_0000 holds one slot, 15 fresh
+        // bases fill the table, and the next claim refuses before
+        // any register access (slots are never freed in
+        // production, so counters stay monotonic).
+        let mut held = std::vec::Vec::new();
         for index in 0..15u64 {
             let base = 0xfeda_0000 + index * 0x1000;
-            let mut f = FakeUnitRegisters::amdvi(base, 0, Some(0));
-            publish_and_verify_amdvi_bases(
-                &mut f,
-                DeclaredUnit {
+            held.push(
+                claim_amdvi_unit(DeclaredUnit {
                     segment: 0,
                     register_base: base,
                     physical_address_width: 48,
-                },
-                0x1000,
-                0x2000,
-                0x3000,
-            )
-            .unwrap();
+                })
+                .unwrap(),
+            );
         }
-        let mut f = FakeUnitRegisters::amdvi(0xfeda_f000, 0, Some(0));
+        assert_eq!(
+            claim_amdvi_unit(DeclaredUnit {
+                segment: 0,
+                register_base: 0xfeda_f000,
+                physical_address_width: 48,
+            })
+            .err(),
+            Some(IommuError::DeviceMismatch)
+        );
+    }
+
+    #[test]
+    fn amdvi_counters_never_wrap_or_return_to_a_minted_value() {
+        let counter = AtomicU64::new(AMDVI_GENERATION_LIMIT - 1);
+        assert_eq!(amdvi_mint_counter(&counter), Ok(AMDVI_GENERATION_LIMIT));
+        // At the limit the mint refuses and drives the counter to
+        // the terminal value, killing the token minted at the limit.
+        assert_eq!(
+            amdvi_mint_counter(&counter),
+            Err(IommuError::PublicationGenerationExhausted)
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
+        amdvi_advance_counter(&counter);
+        assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(
+            amdvi_mint_counter(&counter),
+            Err(IommuError::PublicationGenerationExhausted)
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
+        // An advance from LIMIT saturates at MAX, never 0.
+        let counter = AtomicU64::new(AMDVI_GENERATION_LIMIT);
+        amdvi_advance_counter(&counter);
+        assert_eq!(counter.load(Ordering::SeqCst), u64::MAX);
+    }
+
+    #[test]
+    fn amdvi_publication_generation_exhaustion_fails_closed() {
+        let _state = amdvi_state_guard();
+        let unit = declared_amdvi(0xfed8_0000);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        // Two short of the limit: one more publish mints the last
+        // usable generation and its token still enables.
+        AMDVI_PUBLISH_GENERATIONS[owner.slot].store(AMDVI_GENERATION_LIMIT - 1, Ordering::SeqCst);
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let last =
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        assert_eq!(last.generation, AMDVI_GENERATION_LIMIT);
+        // A further publish refuses before any base write and the
+        // refusal itself kills the token minted at the limit.
+        let mut next = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        assert_eq!(
+            publish_and_verify_amdvi_bases(&mut owner, &mut next, unit, 0x4000, 0x5000, 0x6000),
+            Err(IommuError::PublicationGenerationExhausted)
+        );
+        assert_eq!(next.base_registers, [0; 3]);
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, last),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_writes, 0);
+        // Revokes saturate: the generation never wraps back to 0
+        // (or to any minted value) however often they run.
+        for _ in 0..4 {
+            revoke_amdvi_bases_verified(&mut owner);
+        }
+        assert_eq!(AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst), u64::MAX);
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, last),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_writes, 0);
+
+        // Owner epochs follow the same rule: an exhausted epoch
+        // refuses the claim and leaves the unit unowned (a retry
+        // reports exhaustion again, never `UnitBusy`).
+        let other = declared_amdvi(0xfed8_1000);
+        let probe = claim_amdvi_unit(other).unwrap();
+        let slot = probe.slot;
+        drop(probe);
+        AMDVI_OWNER_EPOCHS[slot].store(AMDVI_GENERATION_LIMIT, Ordering::SeqCst);
+        assert_eq!(
+            claim_amdvi_unit(other).err(),
+            Some(IommuError::PublicationGenerationExhausted)
+        );
+        assert!(!AMDVI_UNIT_OWNED[slot].load(Ordering::SeqCst));
+        assert_eq!(
+            claim_amdvi_unit(other).err(),
+            Some(IommuError::PublicationGenerationExhausted)
+        );
+        assert_eq!(AMDVI_OWNER_EPOCHS[slot].load(Ordering::SeqCst), u64::MAX);
+    }
+
+    #[test]
+    fn amdvi_unit_ownership_is_exclusive_and_tokens_are_owner_bound() {
+        let _state = amdvi_state_guard();
+        let unit = declared_amdvi(0xfed8_0000);
+        assert_eq!(
+            claim_amdvi_unit(DeclaredUnit { register_base: 0, ..unit }).err(),
+            Some(IommuError::InvalidRegisterBase)
+        );
+        let mut first = claim_amdvi_unit(unit).unwrap();
+        // A second claim, also under another segment for the same
+        // aperture, refuses without waiting.
+        assert_eq!(claim_amdvi_unit(unit).err(), Some(IommuError::UnitBusy));
+        assert_eq!(
+            claim_amdvi_unit(DeclaredUnit { segment: 7, ..unit }).err(),
+            Some(IommuError::UnitBusy)
+        );
+        // An owner does not transfer to another unit or accessor:
+        // refused before any register access.
+        let mut foreign = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(0));
         assert_eq!(
             publish_and_verify_amdvi_bases(
-                &mut f,
-                DeclaredUnit {
-                    segment: 0,
-                    register_base: 0xfeda_f000,
-                    physical_address_width: 48,
-                },
+                &mut first,
+                &mut foreign,
+                declared_amdvi(0xfed8_1000),
                 0x1000,
                 0x2000,
                 0x3000,
             ),
             Err(IommuError::DeviceMismatch)
         );
-        assert_eq!(f.base_registers, [0; 3]);
+        assert_eq!(foreign.accesses, 0);
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let token =
+            publish_and_verify_amdvi_bases(&mut first, &mut fake, unit, 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        assert!(first.bases_may_be_live());
+        // Verified shutdown (registers restored by the caller)
+        // revokes the token and clears the live-frames record.
+        fake.base_registers = [0; 3];
+        let target = AmdViShutdownTarget {
+            control: 0,
+            device_table_base: 0,
+            command_buffer_base: 0,
+            event_log_base: 0,
+        };
+        let proof = verify_amdvi_unit_shutdown(&mut first, &mut fake, unit, target, 4).unwrap();
+        assert_eq!(proof.register_base(), 0xfed8_0000);
+        assert!(!first.bases_may_be_live());
+        assert_eq!(fake.control_writes, 0);
+        drop(first);
+
+        // A later owner of the same unit never honours the earlier
+        // owner's token, even with matching live bases.
+        let mut second = claim_amdvi_unit(unit).unwrap();
+        fake.base_registers = [0x1000, 0x2000, 0x3000];
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut second, &mut fake, unit, 0, 8, token),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_writes, 0);
+        // Even a token whose generation was forged to the current
+        // value stays dead: the owner epoch differs.
+        let forged = AmdViBasesVerified {
+            generation: AMDVI_PUBLISH_GENERATIONS[second.slot].load(Ordering::SeqCst),
+            ..token
+        };
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut second, &mut fake, unit, 0, 8, forged),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_writes, 0);
+        // Its own fresh token enables.
+        let mut fresh = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let own =
+            publish_and_verify_amdvi_bases(&mut second, &mut fresh, unit, 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        assert!(
+            enable_amdvi_unit_os_after_bases_verified(&mut second, &mut fresh, unit, 0, 8, own)
+                .unwrap()
+                .firmware_enabled
+        );
+    }
+
+    #[test]
+    fn amdvi_owner_dropped_with_live_frames_poisons_the_unit() {
+        let _state = amdvi_state_guard();
+        // Quiescence refusal happens before the generation is
+        // minted and before any base write: nothing became live,
+        // so dropping the owner does not poison.
+        let unit = declared_amdvi(0xfed8_0000);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        let mut running = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        running.status = AMDVI_STATUS_COMMAND_BUFFER_RUNNING;
+        assert_eq!(
+            publish_and_verify_amdvi_bases(&mut owner, &mut running, unit, 0x1000, 0x2000, 0x3000),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert!(!owner.bases_may_be_live());
+        drop(owner);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+
+        // A failed publish may have written bases: the owner
+        // records live frames and its drop poisons the unit.
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        fake.corrupt_base_readback = true;
+        assert_eq!(
+            publish_and_verify_amdvi_bases(&mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert!(owner.bases_may_be_live());
+        drop(owner);
+        assert_eq!(claim_amdvi_unit(unit).err(), Some(IommuError::UnitOwnershipPoisoned));
+        assert_eq!(claim_amdvi_unit(unit).err(), Some(IommuError::UnitOwnershipPoisoned));
+
+        // Same for a successful publish whose shutdown was never
+        // verified (another unit, so the first poison stays put).
+        let other = declared_amdvi(0xfed8_1000);
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(0));
+        let (owner, _token) = owned_published(&mut fake, other);
+        drop(owner);
+        assert_eq!(claim_amdvi_unit(other).err(), Some(IommuError::UnitOwnershipPoisoned));
+    }
+
+    #[test]
+    fn amdvi_shutdown_proof_requires_stable_stopped_restored_readbacks() {
+        let _state = amdvi_state_guard();
+        let unit = declared_amdvi(0xfed8_0000);
+        let restored = AmdViShutdownTarget {
+            control: 0,
+            device_table_base: 0,
+            command_buffer_base: 0,
+            event_log_base: 0,
+        };
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let (mut owner, token) = owned_published(&mut fake, unit);
+        let accesses = fake.accesses;
+        // A target that leaves translation or an engine enabled is
+        // not a shutdown; a zero budget refuses; both before access.
+        for bits in [
+            AMDVI_CONTROL_IOMMU_ENABLE,
+            AMDVI_CONTROL_COMMAND_BUFFER_ENABLE,
+            AMDVI_CONTROL_EVENT_LOG_ENABLE,
+        ] {
+            assert_eq!(
+                verify_amdvi_unit_shutdown(
+                    &mut owner,
+                    &mut fake,
+                    unit,
+                    AmdViShutdownTarget { control: bits, ..restored },
+                    4
+                ),
+                Err(IommuError::InvalidControlBits)
+            );
+        }
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 0),
+            Err(IommuError::InvalidPollBudget)
+        );
+        assert_eq!(fake.accesses, accesses);
+        // Bases still pointing at the published frames.
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        fake.base_registers = [0; 3];
+        // An engine still running.
+        fake.status = AMDVI_STATUS_EVENT_LOG_RUNNING;
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        fake.status = 0;
+        // CONTROL differing from the restore target.
+        fake.control = AMDVI_CONTROL_IOMMU_ENABLE;
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        // A single stopped sample is not enough: CONTROL flips to
+        // stopped only on the last budgeted read.
+        fake.control_reads = 0;
+        fake.control_mutation = Some((3, 0));
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        fake.control_mutation = None;
+        // A non-empty ring.
+        fake.heads[3] = 0x20;
+        assert_eq!(
+            verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4),
+            Err(IommuError::ShutdownNotVerified)
+        );
+        fake.heads[3] = 0;
+        // Every failure left the frames recorded live and the token
+        // valid; no register was written by any attempt.
+        assert!(owner.bases_may_be_live());
+        assert_eq!(fake.control_writes, 0);
+        assert_eq!(token.generation, AMDVI_PUBLISH_GENERATIONS[owner.slot].load(Ordering::SeqCst));
+        // Stable stopped readbacks: proof, token revoked.
+        verify_amdvi_unit_shutdown(&mut owner, &mut fake, unit, restored, 4).unwrap();
+        assert!(!owner.bases_may_be_live());
+        fake.base_registers = [0x1000, 0x2000, 0x3000];
+        assert_eq!(
+            enable_amdvi_unit_os_after_bases_verified(&mut owner, &mut fake, unit, 0, 8, token),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(fake.control_writes, 0);
+    }
+
+    #[test]
+    fn amdvi_set_producer_requires_current_owner_bound_tokens_for_every_unit() {
+        let _state = amdvi_state_guard();
+        let units = [declared_amdvi(0xfed8_0000), declared_amdvi(0xfed8_1000)];
+        let mut declared = DeclaredUnits::ivrs();
+        for unit in units {
+            declared.push(unit);
+        }
+        let mut first = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let mut second = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(0));
+        let (mut first_owner, first_bases) = owned_published(&mut first, units[0]);
+        let (mut second_owner, second_bases) = owned_published(&mut second, units[1]);
+        let (first_accesses, second_accesses) = (first.accesses, second.accesses);
+
+        // Missing owner/token for a declared unit.
+        assert_eq!(
+            enable_amdvi_units_os(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner],
+                &[first_bases],
+                &declared,
+                0,
+                8,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Tokens presented in the wrong order.
+        assert_eq!(
+            enable_amdvi_units_os(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner, &mut second_owner],
+                &[second_bases, first_bases],
+                &declared,
+                0,
+                8,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        // Owners presented in the wrong order.
+        assert_eq!(
+            enable_amdvi_units_os(
+                &mut [&mut first, &mut second],
+                &mut [&mut second_owner, &mut first_owner],
+                &[first_bases, second_bases],
+                &declared,
+                0,
+                8,
+            ),
+            Err(IommuError::DeviceMismatch)
+        );
+        // One revoked token refuses the whole set; every refusal so
+        // far happened before any register access.
+        revoke_amdvi_bases_verified(&mut second_owner);
+        assert_eq!(
+            enable_amdvi_units_os(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner, &mut second_owner],
+                &[first_bases, second_bases],
+                &declared,
+                0,
+                8,
+            ),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!((first.accesses, second.accesses), (first_accesses, second_accesses));
+        // Bases re-pointed after the token was minted: refused at
+        // the per-unit re-check, before that unit's CONTROL write.
+        let second_bases =
+            publish_and_verify_amdvi_bases(&mut second_owner, &mut second, units[1], 0x1000, 0x2000, 0x3000)
+                .unwrap();
+        second.base_registers[2] = 0x7000;
+        assert_eq!(
+            enable_amdvi_units_os(
+                &mut [&mut first, &mut second],
+                &mut [&mut first_owner, &mut second_owner],
+                &[first_bases, second_bases],
+                &declared,
+                0,
+                8,
+            ),
+            Err(IommuError::BasesVerificationFailed)
+        );
+        assert_eq!(second.control_writes, 0);
+    }
+
+    #[test]
+    fn amdvi_concurrent_claims_yield_exactly_one_owner() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+        let _state = amdvi_state_guard();
+        let unit = declared_amdvi(0xfed8_0000);
+        for _round in 0..32 {
+            let barrier = Arc::new(Barrier::new(8));
+            let handles: std::vec::Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        claim_amdvi_unit(unit)
+                    })
+                })
+                .collect();
+            let results: std::vec::Vec<_> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let owners = results.iter().filter(|r| r.is_ok()).count();
+            assert_eq!(owners, 1);
+            assert!(results
+                .iter()
+                .all(|r| r.is_ok() || r.as_ref().err() == Some(&IommuError::UnitBusy)));
+            // Owners drop here unpublished: no poison, next round.
+        }
+
+        // Claim / publish / enable / shutdown cycles racing on
+        // several threads: at most one thread is ever inside an
+        // owned section, and every enabled cycle used its own
+        // current token.
+        let inside = Arc::new(AtomicUsize::new(0));
+        let enabled = Arc::new(AtomicUsize::new(0));
+        let handles: std::vec::Vec<_> = (0..6)
+            .map(|_| {
+                let inside = inside.clone();
+                let enabled = enabled.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let Ok(mut owner) = claim_amdvi_unit(unit) else {
+                            std::thread::yield_now();
+                            continue;
+                        };
+                        assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
+                        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+                        let token = publish_and_verify_amdvi_bases(
+                            &mut owner, &mut fake, unit, 0x1000, 0x2000, 0x3000,
+                        )
+                        .unwrap();
+                        enable_amdvi_unit_os_after_bases_verified(
+                            &mut owner, &mut fake, unit, 0, 8, token,
+                        )
+                        .unwrap();
+                        enabled.fetch_add(1, Ordering::SeqCst);
+                        // Model the caller's stop/restore writes.
+                        fake.en_pending = None;
+                        fake.control = 0;
+                        fake.base_registers = [0; 3];
+                        verify_amdvi_unit_shutdown(
+                            &mut owner,
+                            &mut fake,
+                            unit,
+                            AmdViShutdownTarget {
+                                control: 0,
+                                device_table_base: 0,
+                                command_buffer_base: 0,
+                                event_log_base: 0,
+                            },
+                            4,
+                        )
+                        .unwrap();
+                        assert_eq!(inside.fetch_sub(1, Ordering::SeqCst), 1);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(enabled.load(Ordering::SeqCst) > 0);
+        assert_eq!(claim_amdvi_unit(unit).map(|o| o.bases_may_be_live()), Ok(false));
     }
 
     #[test]
@@ -3776,10 +4623,20 @@ mod tests {
         for unit in units {
             declared.push(unit);
         }
+        let _state = amdvi_state_guard();
         let mut first = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
         let mut second = FakeUnitRegisters::amdvi(0xfed8_1000, 0, Some(1));
-        let token =
-            enable_amdvi_units_os(&mut [&mut first, &mut second], &declared, 0, 8).unwrap();
+        let (mut first_owner, first_bases) = owned_published(&mut first, units[0]);
+        let (mut second_owner, second_bases) = owned_published(&mut second, units[1]);
+        let token = enable_amdvi_units_os(
+            &mut [&mut first, &mut second],
+            &mut [&mut first_owner, &mut second_owner],
+            &[first_bases, second_bases],
+            &declared,
+            0,
+            8,
+        )
+        .unwrap();
         assert_eq!((token.enabled(), token.declared()), (2, 2));
         assert_eq!(first.control_writes, 1);
         assert_eq!(second.control_writes, 1);
@@ -3897,11 +4754,14 @@ mod tests {
         // EventLogEn live before the enable, cleared after the
         // poll's stable reads land but before the final sweep:
         // the sweep must refuse the token.
-        let mut fake =
-            FakeUnitRegisters::amdvi(0xfed8_0000, AMDVI_CONTROL_EVENT_LOG_ENABLE, Some(0));
+        let _state = amdvi_state_guard();
+        let mut fake = FakeUnitRegisters::amdvi(0xfed8_0000, 0, Some(0));
+        let (mut owner, bases) = owned_published(&mut fake, unit);
+        fake.control = AMDVI_CONTROL_EVENT_LOG_ENABLE;
+        fake.control_reads = 0;
         fake.control_clear_after_reads = Some((4, AMDVI_CONTROL_EVENT_LOG_ENABLE));
         assert_eq!(
-            enable_amdvi_units_os(&mut [&mut fake], &declared, 0, 8),
+            enable_amdvi_units_os(&mut [&mut fake], &mut [&mut owner], &[bases], &declared, 0, 8),
             Err(IommuError::DeviceMismatch)
         );
         assert_eq!(fake.control_writes, 1);

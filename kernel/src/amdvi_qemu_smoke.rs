@@ -30,10 +30,10 @@ use crate::iommu_backend::{
     AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_COMMAND_BUFFER_RUNNING,
     AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
-    AmdViEvent, AmdViEventLog, AmdViEventPage, DeclaredUnit, DmaPageTables, DmaPermissions,
-    DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
-    enable_amdvi_unit_os_after_bases_verified, publish_and_verify_amdvi_bases,
-    revoke_amdvi_bases_verified,
+    AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget, DeclaredUnit, DmaPageTables,
+    DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    claim_amdvi_unit, enable_amdvi_unit_os_after_bases_verified, publish_and_verify_amdvi_bases,
+    revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
@@ -508,15 +508,27 @@ fn prove_dma_revocation(
     let device_table_base = device_table.register_value();
     let command_buffer_base = commands.register_value();
     let event_log_base = event_log.register_value();
-    // Once a frame address can be visible to the IOMMU, keep every frame
-    // allocated until the unit is stopped and the original registers verified.
-    let frames = ManuallyDrop::new(frames);
     let unit = DeclaredUnit {
         segment: device.segment,
         register_base: window.physical_base(),
         physical_address_width: 52,
     };
+    // Exclusive ownership of the unit before any base write: every
+    // publish, gated enable, revoke and shutdown check below needs
+    // it, so none of them can interleave with another owner's.
+    // Nothing has been published yet, so frames still drop normally.
+    let mut owner = match claim_amdvi_unit(unit) {
+        Ok(owner) => owner,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL owner={error:?}\n"));
+            return false;
+        }
+    };
+    // Once a frame address can be visible to the IOMMU, keep every frame
+    // allocated until the unit is stopped and the original registers verified.
+    let frames = ManuallyDrop::new(frames);
     let bases = publish_and_verify_amdvi_bases(
+        &mut owner,
         window,
         unit,
         device_table_base,
@@ -537,6 +549,7 @@ fn prove_dma_revocation(
     // enable against unverified bases).
     let enable = match &bases {
         Ok(verified) => enable_amdvi_unit_os_after_bases_verified(
+            &mut owner,
             window,
             unit,
             AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
@@ -670,7 +683,7 @@ fn prove_dma_revocation(
                 .is_ok_and(|current| current.command == edu_command));
     // Token dies at teardown even on the early-return path
     // below (frames then stay retained, fail-closed).
-    revoke_amdvi_bases_verified(unit);
+    revoke_amdvi_bases_verified(&mut owner);
     if !quiesced {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL bus_master_still_enabled iommu_left_enabled=1 frames_retained={PROBE_FRAME_COUNT}\n"
@@ -728,6 +741,34 @@ fn prove_dma_revocation(
         ));
         return false;
     }
+    // Frames are released only on the sealed shutdown proof (a
+    // readback-only re-check of CONTROL, STATUS, bases and rings);
+    // without it they stay pinned and dropping the owner poisons
+    // the unit against any later claim.
+    let shutdown = match verify_amdvi_unit_shutdown(
+        &mut owner,
+        window,
+        unit,
+        AmdViShutdownTarget {
+            control: original.control,
+            device_table_base: original.device_table,
+            command_buffer_base: original.command_buffer,
+            event_log_base: original.event_log,
+        },
+        MAX_REGISTER_POLLS,
+    ) {
+        Ok(shutdown) => shutdown,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL shutdown_verify={error:?} frames_retained={PROBE_FRAME_COUNT}\n"
+            ));
+            return false;
+        }
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base={:#x} tokens_revoked=1 live_frames=0\n",
+        shutdown.register_base(),
+    ));
     let released = ManuallyDrop::into_inner(frames).close();
     if released.released != PROBE_FRAME_COUNT
         || released.failed != 0

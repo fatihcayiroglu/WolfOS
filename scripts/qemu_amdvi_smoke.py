@@ -21,6 +21,14 @@ DETECT_UNIT_FIELDS = re.compile(
 SMOKE_REGISTERS = "WOLFOS_QEMU_AMDVI_REGS "
 
 
+def shutdown_precedes_release(output: str) -> bool:
+    """Frames may be released only after the sealed shutdown readback proof."""
+    lines = output.splitlines()
+    shutdown = [index for index, line in enumerate(lines) if line == SHUTDOWN_VERIFIED]
+    released = [index for index, line in enumerate(lines) if line == FRAMES_RELEASED]
+    return len(shutdown) == 1 and len(released) == 1 and shutdown[0] < released[0]
+
+
 def validate_detection(output: str) -> bool:
     """Boot detection must confirm the unit read-only before the proof touches it."""
     lines = output.splitlines()
@@ -40,6 +48,7 @@ def validate_detection(output: str) -> bool:
 
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
 FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
+SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_revoked=1 live_frames=0"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
                 "stale_read_denied=1 stale_write_denied=1 source_intact=1")
@@ -155,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
+            or not shutdown_precedes_release(output)
             or "WOLFOS_QEMU_AMDVI_FAIL" in output
             or "WOLFOS_QEMU_AMDVI_EVENT_OTHER" in output
             or result.returncode != ISA_DEBUG_EXIT_SUCCESS

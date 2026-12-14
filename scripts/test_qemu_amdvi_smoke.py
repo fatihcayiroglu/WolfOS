@@ -61,7 +61,8 @@ class TestAmdViSmoke(unittest.TestCase):
 
     UNIT = (f"{smoke.DETECT_UNIT}base=0xfed80000 efr=0x29d3 host_levels=6 firmware_enabled=0 "
             "readonly=1 uc=1 unmapped=1")
-    COMPLETE = [UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.FRAMES_RELEASED,
+    COMPLETE = [UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.SHUTDOWN_VERIFIED,
+                smoke.FRAMES_RELEASED,
                 smoke.STALE_HAZARD, smoke.STALE_REJECT,
                 *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
 
@@ -102,6 +103,19 @@ class TestAmdViSmoke(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(self.run_with_serial([*self.COMPLETE, extra]), 1)
         self.assertEqual(self.run_with_serial(self.COMPLETE, exit_code=1), 1)
+
+    def test_frames_released_before_shutdown_proof_fails(self):
+        lines = [line for line in self.COMPLETE if line != smoke.SHUTDOWN_VERIFIED]
+        lines.insert(lines.index(smoke.FRAMES_RELEASED) + 1, smoke.SHUTDOWN_VERIFIED)
+        self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_duplicate_or_foreign_shutdown_proof_fails(self):
+        doubled = [*self.COMPLETE]
+        doubled.insert(doubled.index(smoke.SHUTDOWN_VERIFIED), smoke.SHUTDOWN_VERIFIED)
+        self.assertEqual(self.run_with_serial(doubled), 1)
+        foreign = smoke.SHUTDOWN_VERIFIED.replace("0xfed80000", "0xfed81000")
+        lines = [foreign if line == smoke.SHUTDOWN_VERIFIED else line for line in self.COMPLETE]
+        self.assertEqual(self.run_with_serial(lines), 1)
 
     def test_boot_detection_must_confirm_the_unit_before_the_proof(self):
         registers = next(line for line in self.COMPLETE if line.startswith(smoke.SMOKE_REGISTERS))
