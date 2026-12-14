@@ -1698,8 +1698,9 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 mod vtd_ir_runtime;
 #[allow(unused_imports)]
 pub use vtd_ir_runtime::{
-    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VTD_IR_TABLE_ENTRIES,
-    disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, recheck_vtd_ir_enabled,
+    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VtdIrteInstalled,
+    VTD_IR_TABLE_ENTRIES, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
+    install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte,
 };
 
 fn vtd_owner_binds<R: IommuUnitRegisters>(

@@ -80,10 +80,29 @@ IR_DISABLED = ("WOLFOS_QEMU_IOMMU_IR_DISABLE_VERIFIED base=0xfed90000 gsts=0x410
                "ires=0 qies=0 irtps_latched=1 ir_tokens_revoked=1 ir_live=0")
 IR_NEGATIVES = ("WOLFOS_QEMU_IOMMU_IR_NEGATIVES_OK stale_token=BasesVerificationFailed "
                 "latched_reenable=DeviceMismatch ir_live=0")
+# Remapped EDU MSI (ADR-0124): IRTE 7 = present, vector 0x61, fixed,
+# physical, edge, xAPIC destination 0 in bits 47:40; SVT=1/SQ=0 with
+# EDU's requester-id 00:02.0 = 0x10. The MSI is the remappable form
+# of index 7 with SHV and data 0. QEMU's IR faults land in FRCD 0
+# with the index in low-qword bits 63:48 and F, reason and SID in
+# the high qword.
+IR_MSI_REMAPPED = ("WOLFOS_QEMU_IOMMU_IR_MSI_REMAPPED edu=00:02.0 sid=0x10 index=7 "
+                   "msi_addr=0xfee000f8 msi_data=0x0 irte_lo=0x610001 irte_hi=0x40010 "
+                   "vector=0x61 apic_id=0 irr_latched=1 delivered=1 eoi=1 fsts=0x0")
+IR_MSI_BLOCKED = ("WOLFOS_QEMU_IOMMU_IR_MSI_BLOCKED reason=0x22 index=7 sid=0x10 fsts=0x2 "
+                  "frcd_lo=0x7000000000000 frcd_hi=0x8000002200000010 irr=0 delivered=0 "
+                  "fault_cleared=1")
+IR_MSI_SID_BLOCKED = ("WOLFOS_QEMU_IOMMU_IR_MSI_SID_BLOCKED reason=0x26 index=7 sid=0x10 "
+                      "irte_sid=0x11 fsts=0x2 frcd_hi=0x8000002600000010 irr=0 delivered=0 "
+                      "fault_cleared=1")
+IR_MSI_RESTORED = re.compile(
+    r"WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr=0x([0-9a-f]{1,8}) "
+    r"pic_restored=1 lapic_unmapped=1 irte_present=0"
+)
 
 
 def validate_interrupt_remapping(output: str) -> bool:
-    """IR enable, refusal, disable and negatives come once each, in order, after the root shutdown."""
+    """IR enable, refusal, the remapped-MSI proof, disable and negatives come once each, in order, after the root shutdown."""
     lines = output.splitlines()
 
     def only(predicate):
@@ -93,11 +112,18 @@ def validate_interrupt_remapping(output: str) -> bool:
     root = only(lambda line: line == SHUTDOWN)
     enable = only(lambda line: "IR_ENABLE_OK" in line)
     refused = only(lambda line: "IR_REENABLE_REFUSED" in line)
+    remapped = only(lambda line: "IR_MSI_REMAPPED" in line)
+    blocked = only(lambda line: "IR_MSI_BLOCKED" in line)
+    sid_blocked = only(lambda line: "IR_MSI_SID_BLOCKED" in line)
+    restored = only(lambda line: "IR_MSI_RESTORED" in line)
     disabled = only(lambda line: "IR_DISABLE_VERIFIED" in line)
     negatives = only(lambda line: "IR_NEGATIVES_OK" in line)
-    if None in (root, enable, refused, disabled, negatives):
+    stages = (root, enable, refused, remapped, blocked, sid_blocked, restored, disabled, negatives)
+    if None in stages or list(stages) != sorted(stages):
         return False
-    if not root < enable < refused < disabled < negatives:
+    svr = IR_MSI_RESTORED.fullmatch(lines[restored])
+    # The stage leaves the LAPIC as it found it: not software-enabled.
+    if svr is None or int(svr.group(1), 16) & 0x100:
         return False
     fields = IR_ENABLE_FIELDS.fullmatch(lines[enable])
     if fields is None:
@@ -108,6 +134,9 @@ def validate_interrupt_remapping(output: str) -> bool:
     return (
         irta & 0xfff == 7 and iqa & 0xfff == 0 and irta >> 12 != iqa >> 12
         and lines[refused] == IR_REFUSED
+        and lines[remapped] == IR_MSI_REMAPPED
+        and lines[blocked] == IR_MSI_BLOCKED
+        and lines[sid_blocked] == IR_MSI_SID_BLOCKED
         and lines[disabled] == IR_DISABLED
         and lines[negatives] == IR_NEGATIVES
     )

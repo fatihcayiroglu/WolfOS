@@ -55,6 +55,8 @@ struct Fake {
     descriptor_stuck: Option<u16>,
     ire_glitch: bool,
     reads_since_ire: Option<usize>,
+    indexed_iec: Vec<u16>,
+    irte_write_corrupts: bool,
 }
 
 impl Fake {
@@ -94,6 +96,8 @@ impl Fake {
             descriptor_stuck: None,
             ire_glitch: false,
             reads_since_ire: None,
+            indexed_iec: Vec::new(),
+            irte_write_corrupts: false,
         }
     }
 
@@ -111,6 +115,8 @@ impl Fake {
                         let ok = lo & 0xffff_0000_07ff_f1e0 == 0 && hi == 0;
                         if ok && lo & (1 << 4) == 0 {
                             self.queued_global_iec += 1;
+                        } else if ok {
+                            self.indexed_iec.push((lo >> 32) as u16);
                         }
                         ok
                     }
@@ -177,6 +183,36 @@ impl Fake {
                 self.gsts &= !VTD_GSTS_IRES;
             }
         }
+    }
+
+    /// `vtd_irte_get` + `vtd_remap_irq_get` for an xAPIC (EIME=0)
+    /// remappable MSI naming `index` from `sid`: the delivered
+    /// (vector, apic id) or the fault reason QEMU records.
+    fn remap(&self, index: u16, sid: u16) -> Result<(u8, u8), u8> {
+        if self.gsts & VTD_GSTS_IRES == 0 || self.irta & !0xfff != self.frames.table {
+            return Err(0xff);
+        }
+        let size = 1usize << ((self.irta & 0xf) + 1);
+        if usize::from(index) >= size {
+            return Err(0x21);
+        }
+        let [lo, hi] = self.irt[usize::from(index)];
+        if lo & 1 == 0 {
+            return Err(0x22);
+        }
+        if lo & ((0x7 << 12) | (0xff << 24)) != 0 || hi & !0xf_ffff != 0 {
+            return Err(0x24);
+        }
+        let svt = (hi >> 18) & 3;
+        let sq = (hi >> 16) & 3;
+        let mask = [0xffffu16, 0xfffb, 0xfff9, 0xfff8][sq as usize];
+        if svt == 1 && (hi as u16 & mask) != (sid & mask) {
+            return Err(0x26);
+        }
+        if svt > 1 {
+            return Err(0x26);
+        }
+        Ok(((lo >> 16) as u8, (((lo >> 32) & 0xff00) >> 8) as u8))
     }
 
     fn register_writes(&self) -> usize {
@@ -247,7 +283,7 @@ impl VtdIrPlatform for Fake {
         self.frames
     }
     fn write_irte(&mut self, index: usize, entry: [u64; 2]) {
-        self.irt[index] = entry;
+        self.irt[index] = if self.irte_write_corrupts { [entry[0] ^ (1 << 16), entry[1]] } else { entry };
     }
     fn read_irte(&mut self, index: usize) -> [u64; 2] {
         if self.irte_stuck == Some(index) { [1, 0] } else { self.irt[index] }
@@ -663,4 +699,174 @@ fn tokens_die_on_every_new_generation_or_owner() {
         Err(IommuError::BasesVerificationFailed)
     );
     assert_eq!(fresh.accesses, before);
+}
+
+const EDU_SID: u16 = 0x0010;
+
+#[test]
+fn an_installed_entry_remaps_only_its_source_and_removal_faults_it() {
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = Fake::new();
+    let token = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(fake.remap(5, EDU_SID), Err(0x22));
+    let installed =
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 5, 0x41, 2, EDU_SID, 8).unwrap();
+    assert_eq!(installed.index(), 5);
+    assert_eq!(installed.entry(), fake.irt[5]);
+    assert_eq!(fake.indexed_iec, [5]);
+    assert_eq!(fake.status, 1);
+    // QEMU's lookup: delivered to xAPIC 2 at vector 0x41 for EDU only.
+    assert_eq!(fake.remap(5, EDU_SID), Ok((0x41, 2)));
+    assert_eq!(fake.remap(5, EDU_SID | 1), Err(0x26));
+    assert_eq!(fake.remap(5, EDU_SID ^ 0x100), Err(0x26));
+    assert_eq!(fake.remap(4, EDU_SID), Err(0x22));
+    assert!(fake.irt.iter().enumerate().all(|(i, e)| i == 5 || *e == VTD_IRTE_NOT_PRESENT));
+    // A second install on a live slot refuses and changes nothing.
+    let writes = fake.indexed_iec.len();
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 5, 0x42, 2, EDU_SID, 8),
+        Err(IommuError::UnitAlreadyEnabled)
+    );
+    assert_eq!(fake.remap(5, EDU_SID), Ok((0x41, 2)));
+    assert_eq!(fake.indexed_iec.len(), writes);
+
+    assert_eq!(remove_vtd_irte(&mut owner, &mut fake, unit(), &token, installed, 8), Ok(5));
+    assert_eq!(fake.irt[5], VTD_IRTE_NOT_PRESENT);
+    assert_eq!(fake.indexed_iec, [5, 5]);
+    assert_eq!(fake.remap(5, EDU_SID), Err(0x22));
+    assert_eq!(fake.fsts, 0);
+    // The queue stays consistent for the shutdown that follows.
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert!(!fake.qi_enabled);
+}
+
+#[test]
+fn install_refuses_before_touching_the_table() {
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = Fake::new();
+    let token = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    let untouched = |fake: &Fake| fake.irt.iter().all(|e| *e == VTD_IRTE_NOT_PRESENT);
+    // Budget, index and vector refuse before any register access.
+    for (index, vector, budget, error) in [
+        (0u16, 0x41u8, 0usize, IommuError::InvalidPollBudget),
+        (256, 0x41, 8, IommuError::InvalidPage),
+        (0, 0x1f, 8, IommuError::InvalidPage),
+        (0, 0xff, 8, IommuError::InvalidPage),
+    ] {
+        let before = fake.accesses;
+        assert_eq!(
+            install_vtd_irte(&mut owner, &mut fake, unit(), &token, index, vector, 0, EDU_SID, budget),
+            Err(error)
+        );
+        assert_eq!(fake.accesses, before);
+        assert!(untouched(&fake));
+    }
+    // IR found off at the unit refuses after the live re-check.
+    fake.gsts &= !VTD_GSTS_IRES;
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 0, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::DeviceMismatch)
+    );
+    assert!(untouched(&fake));
+    fake.gsts |= VTD_GSTS_IRES;
+    // An entry that does not read back is never invalidated as if
+    // it were installed.
+    fake.irte_stuck = Some(7);
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 7, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::UnitAlreadyEnabled)
+    );
+    fake.irte_stuck = None;
+    fake.irt[7] = [3, 0];
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 7, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::UnitAlreadyEnabled)
+    );
+    assert_eq!(fake.irt[7], [3, 0]);
+    fake.irt[7] = VTD_IRTE_NOT_PRESENT;
+    let iec = fake.indexed_iec.len();
+    fake.irte_write_corrupts = true;
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 8, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::CorruptTable)
+    );
+    fake.irte_write_corrupts = false;
+    assert_eq!(fake.indexed_iec.len(), iec);
+    // A latched queue error refuses before the IEC is queued.
+    fake.irt[8] = VTD_IRTE_NOT_PRESENT;
+    fake.fsts |= 1 << 4;
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 9, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::InvalidationQueueError)
+    );
+    assert_eq!(fake.indexed_iec.len(), iec);
+    fake.fsts = 0;
+    // A token revoked by shutdown refuses before any access.
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    let before = fake.accesses;
+    assert_eq!(
+        install_vtd_irte(&mut owner, &mut fake, unit(), &token, 0, 0x41, 0, EDU_SID, 8),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(fake.accesses, before);
+}
+
+#[test]
+fn removal_needs_the_same_token_and_an_unchanged_entry() {
+    let _guard = amdvi_state_guard();
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fake = Fake::new();
+    let first = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    let old = install_vtd_irte(&mut owner, &mut fake, unit(), &first, 3, 0x41, 0, EDU_SID, 8).unwrap();
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    // Same owner, new generation (a unit that clears IRTPS).
+    fake.gsts &= !VTD_GSTS_IRTPS;
+    fake.irt = [VTD_IRTE_NOT_PRESENT; 256];
+    let second = enable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    let before = fake.accesses;
+    assert_eq!(
+        remove_vtd_irte(&mut owner, &mut fake, unit(), &second, old, 8),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(fake.accesses, before);
+    let live = install_vtd_irte(&mut owner, &mut fake, unit(), &second, 3, 0x41, 0, EDU_SID, 8).unwrap();
+    // The entry changed under the handle: no write, no IEC.
+    fake.irt[3][0] ^= 1 << 16;
+    let changed = fake.irt[3];
+    let iec = fake.indexed_iec.len();
+    assert_eq!(
+        remove_vtd_irte(&mut owner, &mut fake, unit(), &second, live, 8),
+        Err(IommuError::CorruptTable)
+    );
+    assert_eq!(fake.irt[3], changed);
+    assert_eq!(fake.indexed_iec.len(), iec);
+    fake.irt[3][0] ^= 1 << 16;
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    drop(owner);
+    // A new owner that reaches the same generation cannot remove
+    // the earlier owner's entry.
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let mut fresh = Fake::new();
+    let third = enable_vtd_interrupt_remapping(&mut owner, &mut fresh, unit(), 8).unwrap();
+    let mine = install_vtd_irte(&mut owner, &mut fresh, unit(), &third, 3, 0x41, 0, EDU_SID, 8).unwrap();
+    assert_eq!(third.generation(), first.generation());
+    let foreign = VtdIrteInstalled { owner_epoch: mine.owner_epoch + 1, ..mine };
+    assert_eq!(
+        remove_vtd_irte(&mut owner, &mut fresh, unit(), &third, foreign, 8),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(fresh.remap(3, EDU_SID), Ok((0x41, 0)));
+    let elsewhere = VtdIrteInstalled { register_base: BASE + 0x1000, ..mine };
+    assert_eq!(
+        remove_vtd_irte(&mut owner, &mut fresh, unit(), &third, elsewhere, 8),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    // A removal whose invalidation fails reports the failure.
+    fresh.fsts |= 1 << 4;
+    assert_eq!(
+        remove_vtd_irte(&mut owner, &mut fresh, unit(), &third, mine, 8),
+        Err(IommuError::InvalidationQueueError)
+    );
 }

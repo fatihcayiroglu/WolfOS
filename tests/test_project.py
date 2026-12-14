@@ -87,6 +87,18 @@ class WolfP0ContractTests(unittest.TestCase):
         self.assertNotIn("CONFIG_DATA, in(", pci)
         self.assertIn('"-vga", "std"', smoke)
 
+    def test_edu_msi_writes_stay_out_of_discovery(self):
+        """The remapped-MSI smoke's config writes live in a module compiled only for that smoke."""
+        main = (ROOT / "kernel/src/main.rs").read_text()
+        pci = (ROOT / "kernel/src/pci.rs").read_text()
+        msi = (ROOT / "kernel/src/qemu_edu_msi.rs").read_text()
+        self.assertIn('#[cfg(feature = "qemu-iommu-smoke")]\nmod qemu_edu_msi;', main)
+        self.assertEqual(main.count("mod qemu_edu_msi;"), 1)
+        self.assertNotIn("qemu_edu_msi", pci)
+        # Every write path checks EDU's exact identity first.
+        self.assertIn("EDU_IDENTITY: u32 = 0x11e8_1234", msi)
+        self.assertEqual(msi.count("if !is_edu(address)"), 2)
+
     def test_paging_acceptance_contract(self):
         kernel = (ROOT / "kernel/src/main.rs").read_text()
         paging = (ROOT / "kernel/src/paging.rs").read_text()

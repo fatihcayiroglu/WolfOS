@@ -7,6 +7,8 @@
 
 use core::arch::asm;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use x86_64::structures::idt::InterruptStackFrame;
 use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
     MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
@@ -25,13 +27,14 @@ use crate::dma_protection::{
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
     PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, VtdRootTableVerified,
-    VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
+    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
+    install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
     enable_vtd_unit_os_after_root_verified, publish_and_verify_vtd_root_table,
     recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
-use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH};
+use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH, vtd_remapped_msi};
 use crate::{pci, pmm, serial};
 
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
@@ -502,12 +505,14 @@ fn verify_mapping_revocation(
 
 fn program_root_and_invalidate(
     hhdm: u64,
+    entries: &[&Entry],
     width: u8,
     device: PciFunction,
     edu_address: pci::PciAddress,
     edu_config: pci::QemuEduConfig,
     edu_mmio: *mut u8,
     window: &mut IommuMmioWindow<'_>,
+    mapper: &mut OffsetPageTable<'_>,
 ) -> bool {
     let initial_status = match window.read32(VTD_REG_GSTS) {
         Ok(status) => status,
@@ -817,7 +822,22 @@ fn program_root_and_invalidate(
                     edu_address, edu_config, edu_mmio, window, unit, &mut owner, root_token,
                 )
                 && verify_root_shutdown(window, unit, &mut owner)
-                && verify_interrupt_remapping(hhdm, window, unit, &mut owner)
+                && verify_interrupt_remapping(
+                    hhdm,
+                    window,
+                    unit,
+                    &mut owner,
+                    mapper,
+                    &IrMsiTarget {
+                        address: edu_address,
+                        config: edu_config,
+                        mmio: edu_mmio,
+                        requester_id: (u16::from(device.bus) << 8)
+                            | (u16::from(device.device) << 3)
+                            | u16::from(device.function),
+                        entries,
+                    },
+                )
         }
         Err(error) => {
             serial::write_fmt(format_args!(
@@ -950,6 +970,8 @@ fn verify_interrupt_remapping(
     window: &mut IommuMmioWindow<'_>,
     unit: DeclaredUnit,
     owner: &mut VtdUnitOwner,
+    mapper: &mut OffsetPageTable<'_>,
+    msi_target: &IrMsiTarget<'_>,
 ) -> bool {
     let pages = (|| -> Result<_, IommuError> {
         Ok([
@@ -1014,6 +1036,10 @@ fn verify_interrupt_remapping(
         return false;
     }
     serial::write_line("WOLFOS_QEMU_IOMMU_IR_REENABLE_REFUSED reason=UnitAlreadyEnabled ires=1");
+    if !verify_remapped_msi(mapper, &mut platform, owner, unit, &token, msi_target) {
+        let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+        return false;
+    }
     let proof = match disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS) {
         Ok(proof) => proof,
         Err(error) => {
@@ -1164,6 +1190,7 @@ pub fn verify(
     let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
     if mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
         || mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT)).is_some()
+        || mapper.translate_addr(VirtAddr::new(LAPIC_SLOT)).is_some()
         || mapper.translate_addr(hhdm_register_va).is_some()
         || mapper.translate_addr(hhdm_edu_va).is_some()
     {
@@ -1237,12 +1264,14 @@ pub fn verify(
                 };
                 if !program_root_and_invalidate(
                     hhdm,
+                    entries,
                     physical_address_width,
                     device,
                     pci_address,
                     edu,
                     EDU_TEST_SLOT as *mut u8,
                     &mut window,
+                    &mut mapper,
                 ) {
                     return Err(IommuError::InvalidMmioMapping);
                 }
@@ -1275,6 +1304,7 @@ pub fn verify(
         || !edu_mapping_ok
         || mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
         || mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT)).is_some()
+        || mapper.translate_addr(VirtAddr::new(LAPIC_SLOT)).is_some()
     {
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL mapping_rollback");
         return false;
@@ -1295,4 +1325,392 @@ pub fn verify(
         validated.minor_version,
     ));
     true
+}
+
+/// Vector the remapped EDU MSI is delivered on (ADR-0124). Installed
+/// in the IDT only in the qemu-iommu-smoke flavor.
+pub const IR_MSI_VECTOR: u8 = 0x61;
+/// xAPIC spurious vector used while the smoke software-enables the
+/// local APIC; spurious interrupts take no EOI.
+pub const IR_SPURIOUS_VECTOR: u8 = 0xff;
+const IR_MSI_INDEX: u16 = 7;
+const LAPIC_SLOT: u64 = 0x0000_4000_0000_8000;
+const LAPIC_TPR: usize = 0x80;
+const LAPIC_EOI: usize = 0xb0;
+const LAPIC_SVR: usize = 0xf0;
+const LAPIC_ISR: usize = 0x100;
+const LAPIC_IRR: usize = 0x200;
+const LAPIC_SVR_ENABLE: u32 = 1 << 8;
+const EDU_REG_IRQ_STATUS: usize = 0x24;
+const EDU_REG_IRQ_RAISE: usize = 0x60;
+const EDU_REG_IRQ_ACK: usize = 0x64;
+const PIC_MASTER_DATA: u16 = 0x21;
+const PIC_SLAVE_DATA: u16 = 0xa1;
+/// `VTD_FR_IR_ENTRY_P` and `VTD_FR_IR_SID_ERR` (QEMU
+/// intel_iommu_internal.h).
+const IR_FAULT_NOT_PRESENT: u8 = 0x22;
+const IR_FAULT_SOURCE_ID: u8 = 0x26;
+const IR_POLLS: usize = 100_000;
+
+static IR_MSI_COUNT: AtomicU32 = AtomicU32::new(0);
+static IR_SPURIOUS_COUNT: AtomicU32 = AtomicU32::new(0);
+static IR_LAPIC_EOI: AtomicU64 = AtomicU64::new(0);
+
+/// Remapped EDU MSI handler: count it and EOI through the smoke's
+/// own LAPIC mapping (published only while that mapping is live).
+pub extern "x86-interrupt" fn ir_msi_irq(_frame: InterruptStackFrame) {
+    IR_MSI_COUNT.fetch_add(1, Ordering::SeqCst);
+    let eoi = IR_LAPIC_EOI.load(Ordering::SeqCst);
+    if eoi != 0 {
+        // SAFETY: nonzero only while LAPIC_SLOT maps the BSP xAPIC
+        // page UC and writable; EOI is a 32-bit aligned register.
+        unsafe { (eoi as *mut u32).write_volatile(0) };
+    }
+}
+
+/// An xAPIC spurious interrupt has no in-service bit: no EOI.
+pub extern "x86-interrupt" fn ir_spurious(_frame: InterruptStackFrame) {
+    IR_SPURIOUS_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+fn port_out(port: u16, value: u8) {
+    // SAFETY: legacy PIC data ports, BSP-only QEMU smoke, ring 0.
+    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) };
+}
+
+fn port_in(port: u16) -> u8 {
+    let value: u8;
+    // SAFETY: as above.
+    unsafe { asm!("in al, dx", in("dx") port, lateout("al") value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+fn lapic_read(offset: usize) -> u32 {
+    // SAFETY: only called while LAPIC_SLOT maps the xAPIC page.
+    unsafe { ((LAPIC_SLOT as usize + offset) as *const u32).read_volatile() }
+}
+
+fn lapic_write(offset: usize, value: u32) {
+    // SAFETY: as above; the page is mapped writable and UC.
+    unsafe { ((LAPIC_SLOT as usize + offset) as *mut u32).write_volatile(value) };
+}
+
+fn lapic_vector_bit(bank: usize, vector: u8) -> bool {
+    lapic_read(bank + usize::from(vector / 32) * 0x10) & (1 << (vector % 32)) != 0
+}
+
+fn lapic_bank_empty(bank: usize) -> bool {
+    (0..8).all(|index| lapic_read(bank + index * 0x10) == 0)
+}
+
+fn map_lapic(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
+    let target = VirtAddr::new(LAPIC_SLOT);
+    if mapper.translate_addr(target).is_some() {
+        return false;
+    }
+    let page = Page::<Size4KiB>::containing_address(target);
+    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(base));
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::NO_EXECUTE;
+    // SAFETY: one vacant supervisor slot mapped UC to the BSP xAPIC
+    // page, which the caller checked is outside every RAM range.
+    match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
+        Ok(flush) => flush.flush(),
+        Err(_) => return false,
+    }
+    mapper.translate_addr(target).map(|address| address.as_u64()) == Some(base)
+}
+
+fn unmap_lapic(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(LAPIC_SLOT));
+    match mapper.unmap(page) {
+        Ok((frame, flush)) => {
+            flush.flush();
+            frame.start_address().as_u64() == base
+                && mapper.translate_addr(VirtAddr::new(LAPIC_SLOT)).is_none()
+        }
+        Err(_) => false,
+    }
+}
+
+/// EDU, its MMIO page and the memory map, for the remapped-MSI stage.
+struct IrMsiTarget<'e> {
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    mmio: *mut u8,
+    requester_id: u16,
+    entries: &'e [&'e Entry],
+}
+
+/// One fault record from FRCD 0 (`DMAR_FRCD_REG_NR` is 1 in QEMU):
+/// (FSTS, low qword with the IR index in 63:48, high qword with F,
+/// reason in 39:32 and source-id in 15:0).
+fn read_ir_fault<P: IommuUnitRegisters>(platform: &mut P) -> Result<(u32, u64, u64), IommuError> {
+    Ok((
+        platform.read32(VTD_REG_FSTS)?,
+        platform.read64(0x220)?,
+        platform.read64(0x228)?,
+    ))
+}
+
+fn clear_ir_fault<P: IommuUnitRegisters>(platform: &mut P) -> bool {
+    if platform.write64(0x228, VT_D_FRCD_PRESENT).is_err() {
+        return false;
+    }
+    matches!(read_ir_fault(platform), Ok((fsts, _, hi))
+        if fsts & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) == 0 && hi & VT_D_FRCD_PRESENT == 0)
+}
+
+/// Raise the EDU interrupt once and expect it blocked with `reason`
+/// recorded for this index and source, nothing latched at the LAPIC
+/// and nothing delivered. Clears the record and acknowledges EDU.
+fn expect_blocked_msi<P: IommuUnitRegisters>(
+    platform: &mut P,
+    target: &IrMsiTarget<'_>,
+    reason: u8,
+) -> Result<(u32, u64, u64), &'static str> {
+    let delivered = IR_MSI_COUNT.load(Ordering::SeqCst);
+    edu_write32(target.mmio, EDU_REG_IRQ_RAISE, 1);
+    let mut record = None;
+    for _ in 0..IR_POLLS {
+        let fault = read_ir_fault(platform).map_err(|_| "fault_read")?;
+        if fault.0 & VT_D_FSTS_PPF != 0 && fault.2 & VT_D_FRCD_PRESENT != 0 {
+            record = Some(fault);
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let latched = lapic_vector_bit(LAPIC_IRR, IR_MSI_VECTOR);
+    edu_write32(target.mmio, EDU_REG_IRQ_ACK, 1);
+    let acked = edu_read32(target.mmio, EDU_REG_IRQ_STATUS) == 0;
+    let (fsts, lo, hi) = record.ok_or("no_fault_record")?;
+    let cleared = clear_ir_fault(platform);
+    if fsts & VT_D_FSTS_PFO != 0
+        || (hi >> VT_D_FRCD_REASON_SHIFT) as u8 != reason
+        || hi as u16 != target.requester_id
+        || (lo >> 48) as u16 != IR_MSI_INDEX
+        || latched
+        || IR_MSI_COUNT.load(Ordering::SeqCst) != delivered
+        || !acked
+        || !cleared
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL ir_msi_blocked fsts={fsts:#x} lo={lo:#x} hi={hi:#x} want_reason={reason:#x} irr={} acked={} cleared={}\n",
+            u8::from(latched), u8::from(acked), u8::from(cleared),
+        ));
+        return Err("blocked_msi_mismatch");
+    }
+    Ok((fsts, lo, hi))
+}
+
+/// Saved state the remapped-MSI stage restores on every path.
+struct IrMsiSaved {
+    lapic_base: u64,
+    svr: u32,
+    pic_master: u8,
+    pic_slave: u8,
+    msi_cap: u8,
+}
+
+/// Remapped-MSI stage (ADR-0124), run while interrupt remapping is
+/// live and before it is disabled: one present IRTE delivers EDU's
+/// remappable-format MSI to the BSP at `IR_MSI_VECTOR`; then the
+/// same MSI is shown blocked with QEMU's fault reasons when the
+/// entry is not present (0x22) and when its source-id names another
+/// function (0x26). Restores MSI, bus mastering, the LAPIC SVR, the
+/// PIC masks and the LAPIC mapping before returning.
+fn verify_remapped_msi(
+    mapper: &mut OffsetPageTable<'_>,
+    platform: &mut SmokeIrPlatform<'_, '_>,
+    owner: &mut VtdUnitOwner,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+    target: &IrMsiTarget<'_>,
+) -> bool {
+    if x86_64::instructions::interrupts::are_enabled() {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL ir_msi_interrupts_enabled");
+        return false;
+    }
+    let Some((apic_id, lapic_base)) = crate::lapic_probe::current_bsp_xapic() else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL ir_msi_no_bsp_xapic");
+        return false;
+    };
+    if !crate::lapic_mmio::safe_mmio_region(lapic_base, target.entries) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL ir_msi_lapic_overlaps_ram");
+        return false;
+    }
+    let msi_cap = match crate::qemu_edu_msi::capability(target.address) {
+        Ok(cap) => cap,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_msi_cap={error}\n"));
+            return false;
+        }
+    };
+    match read_ir_fault(platform) {
+        Ok((fsts, _, hi)) if fsts & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) == 0 && hi & VT_D_FRCD_PRESENT == 0 => {}
+        other => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ir_msi_initial_fault={other:?}\n"));
+            return false;
+        }
+    }
+    if !map_lapic(mapper, lapic_base) {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL ir_msi_lapic_map");
+        return false;
+    }
+    let saved = IrMsiSaved {
+        lapic_base,
+        svr: lapic_read(LAPIC_SVR),
+        pic_master: port_in(PIC_MASTER_DATA),
+        pic_slave: port_in(PIC_SLAVE_DATA),
+        msi_cap,
+    };
+    let result = remapped_msi_body(platform, owner, unit, token, target, apic_id as u8, &saved);
+    // Read the slot itself, so the restore line never claims an
+    // empty slot that a failed step left present.
+    let irte_clear =
+        platform.read_irte(usize::from(IR_MSI_INDEX)) == crate::vtd_ir::VTD_IRTE_NOT_PRESENT;
+    let restored = restore_msi_state(mapper, target, &saved, irte_clear);
+    match result {
+        Ok(()) if restored => true,
+        Ok(()) => {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL ir_msi_restore");
+            false
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL ir_msi={error} restored={}\n",
+                u8::from(restored)
+            ));
+            false
+        }
+    }
+}
+
+fn remapped_msi_body(
+    platform: &mut SmokeIrPlatform<'_, '_>,
+    owner: &mut VtdUnitOwner,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+    target: &IrMsiTarget<'_>,
+    apic_id: u8,
+    saved: &IrMsiSaved,
+) -> Result<(), &'static str> {
+    if lapic_read(LAPIC_TPR) != 0 {
+        return Err("lapic_tpr_nonzero");
+    }
+    if !lapic_bank_empty(LAPIC_IRR) || !lapic_bank_empty(LAPIC_ISR) {
+        return Err("lapic_irr_or_isr_busy");
+    }
+    port_out(PIC_MASTER_DATA, 0xff);
+    port_out(PIC_SLAVE_DATA, 0xff);
+    if port_in(PIC_MASTER_DATA) != 0xff || port_in(PIC_SLAVE_DATA) != 0xff {
+        return Err("pic_mask");
+    }
+    IR_MSI_COUNT.store(0, Ordering::SeqCst);
+    IR_SPURIOUS_COUNT.store(0, Ordering::SeqCst);
+    IR_LAPIC_EOI.store(LAPIC_SLOT + LAPIC_EOI as u64, Ordering::SeqCst);
+    lapic_write(LAPIC_SVR, (saved.svr & !0xff) | LAPIC_SVR_ENABLE | u32::from(IR_SPURIOUS_VECTOR));
+    if lapic_read(LAPIC_SVR) & (LAPIC_SVR_ENABLE | 0xff) != LAPIC_SVR_ENABLE | u32::from(IR_SPURIOUS_VECTOR) {
+        return Err("lapic_svr");
+    }
+
+    let installed = install_vtd_irte(
+        owner, platform, unit, token, IR_MSI_INDEX, IR_MSI_VECTOR, apic_id,
+        target.requester_id, MAX_REGISTER_POLLS,
+    )
+    .map_err(|_| "irte_install")?;
+    let irte = installed.entry();
+    let (msi_address, msi_data) = vtd_remapped_msi(IR_MSI_INDEX);
+    if !crate::qemu_edu_msi::set(target.address, saved.msi_cap, true, msi_address, msi_data as u16) {
+        return Err("msi_program");
+    }
+    if !pci::qemu_edu_write_command(target.address, target.config.command | (1 << 1) | (1 << 2)) {
+        return Err("bus_master_on");
+    }
+
+    // Positive: latched at the LAPIC with IF clear, then taken once.
+    edu_write32(target.mmio, EDU_REG_IRQ_RAISE, 1);
+    let latched = (0..IR_POLLS).any(|_| lapic_vector_bit(LAPIC_IRR, IR_MSI_VECTOR));
+    let fault_after = read_ir_fault(platform).map_err(|_| "fault_read")?;
+    if !latched || fault_after.0 & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0 {
+        return Err("remapped_msi_not_latched");
+    }
+    x86_64::instructions::interrupts::enable();
+    for _ in 0..IR_POLLS {
+        if IR_MSI_COUNT.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    x86_64::instructions::interrupts::disable();
+    let delivered = IR_MSI_COUNT.load(Ordering::SeqCst);
+    let pending = lapic_vector_bit(LAPIC_IRR, IR_MSI_VECTOR) || lapic_vector_bit(LAPIC_ISR, IR_MSI_VECTOR);
+    edu_write32(target.mmio, EDU_REG_IRQ_ACK, 1);
+    let acked = edu_read32(target.mmio, EDU_REG_IRQ_STATUS) == 0;
+    if delivered != 1 || pending || IR_SPURIOUS_COUNT.load(Ordering::SeqCst) != 0 || !acked {
+        return Err("remapped_msi_delivery");
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_IR_MSI_REMAPPED edu={:02x}:{:02x}.{} sid={:#x} index={} msi_addr={:#x} msi_data={:#x} irte_lo={:#x} irte_hi={:#x} vector={:#x} apic_id={} irr_latched=1 delivered={} eoi=1 fsts={:#x}\n",
+        target.address.bus, target.address.device, target.address.function,
+        target.requester_id, IR_MSI_INDEX, msi_address, msi_data, irte[0], irte[1],
+        IR_MSI_VECTOR, apic_id, delivered, fault_after.0,
+    ));
+
+    // Negative 1: the entry made not present again.
+    remove_vtd_irte(owner, platform, unit, token, installed, MAX_REGISTER_POLLS)
+        .map_err(|_| "irte_remove")?;
+    let (fsts, lo, hi) = expect_blocked_msi(platform, target, IR_FAULT_NOT_PRESENT)?;
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_IR_MSI_BLOCKED reason={:#x} index={} sid={:#x} fsts={:#x} frcd_lo={:#x} frcd_hi={:#x} irr=0 delivered=0 fault_cleared=1\n",
+        (hi >> VT_D_FRCD_REASON_SHIFT) as u8, lo >> 48, hi as u16, fsts, lo, hi,
+    ));
+
+    // Negative 2: present, but bound to another requester.
+    let foreign = target.requester_id ^ 1;
+    let wrong = install_vtd_irte(
+        owner, platform, unit, token, IR_MSI_INDEX, IR_MSI_VECTOR, apic_id, foreign,
+        MAX_REGISTER_POLLS,
+    )
+    .map_err(|_| "irte_install_foreign")?;
+    let blocked = expect_blocked_msi(platform, target, IR_FAULT_SOURCE_ID);
+    let removed = remove_vtd_irte(owner, platform, unit, token, wrong, MAX_REGISTER_POLLS);
+    let (fsts, lo, hi) = blocked?;
+    removed.map_err(|_| "irte_remove_foreign")?;
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_IR_MSI_SID_BLOCKED reason={:#x} index={} sid={:#x} irte_sid={:#x} fsts={:#x} frcd_hi={:#x} irr=0 delivered=0 fault_cleared=1\n",
+        (hi >> VT_D_FRCD_REASON_SHIFT) as u8, lo >> 48, hi as u16, foreign, fsts, hi,
+    ));
+    Ok(())
+}
+
+/// Undo everything the remapped-MSI stage changed, in reverse order,
+/// and report whether each part reads back as it was.
+fn restore_msi_state(
+    mapper: &mut OffsetPageTable<'_>,
+    target: &IrMsiTarget<'_>,
+    saved: &IrMsiSaved,
+    irte_clear: bool,
+) -> bool {
+    let msi_off = crate::qemu_edu_msi::set(target.address, saved.msi_cap, false, 0, 0);
+    let command = pci::qemu_edu_write_command(target.address, target.config.command);
+    lapic_write(LAPIC_SVR, saved.svr);
+    let svr = lapic_read(LAPIC_SVR) == saved.svr;
+    let lapic_idle = !lapic_vector_bit(LAPIC_IRR, IR_MSI_VECTOR) && !lapic_vector_bit(LAPIC_ISR, IR_MSI_VECTOR);
+    IR_LAPIC_EOI.store(0, Ordering::SeqCst);
+    port_out(PIC_MASTER_DATA, saved.pic_master);
+    port_out(PIC_SLAVE_DATA, saved.pic_slave);
+    let pic = port_in(PIC_MASTER_DATA) == saved.pic_master && port_in(PIC_SLAVE_DATA) == saved.pic_slave;
+    let unmapped = unmap_lapic(mapper, saved.lapic_base);
+    let ok = msi_off && command && svr && lapic_idle && pic && unmapped && irte_clear;
+    if ok {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr={:#x} pic_restored=1 lapic_unmapped=1 irte_present=0\n",
+            saved.svr,
+        ));
+    }
+    ok
 }

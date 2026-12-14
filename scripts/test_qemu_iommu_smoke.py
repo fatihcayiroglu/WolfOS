@@ -21,6 +21,10 @@ DETECT_UNIT_LINE = (
     "interrupt_remapping=1 firmware_enabled=0 readonly=1 uc=1 unmapped=1"
 )
 
+IR_MSI_RESTORED_LINE = (
+    "WOLFOS_QEMU_IOMMU_IR_MSI_RESTORED msi=0 bme=0 svr=0xff pic_restored=1 "
+    "lapic_unmapped=1 irte_present=0"
+)
 IR_ENABLE_LINE = (
     f"{smoke.IR_ENABLE}base=0xfed90000 irta=0x6c007 iqa=0x6d000 entries=256 gsts=0x47000000 "
     "ecap_qi=1 ecap_ir=1 qies=1 irtps=1 ires=1 iec_global_queued=1 wait_status=1 iqh=0x20"
@@ -48,6 +52,10 @@ WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
 {smoke.SHUTDOWN}
 {IR_ENABLE_LINE}
 {smoke.IR_REFUSED}
+{smoke.IR_MSI_REMAPPED}
+{smoke.IR_MSI_BLOCKED}
+{smoke.IR_MSI_SID_BLOCKED}
+{IR_MSI_RESTORED_LINE}
 {smoke.IR_DISABLED}
 {smoke.IR_NEGATIVES}
 """
@@ -207,8 +215,43 @@ class TestIommuSmoke(unittest.TestCase):
             COMPLETE_SERIAL.replace(IR_ENABLE_LINE + "\n", "").replace(
                 smoke.SHUTDOWN, IR_ENABLE_LINE + "\n" + smoke.SHUTDOWN),
             # Disable reported before the refusal.
-            COMPLETE_SERIAL.replace(smoke.IR_REFUSED + "\n" + smoke.IR_DISABLED,
-                                    smoke.IR_DISABLED + "\n" + smoke.IR_REFUSED),
+            COMPLETE_SERIAL.replace(smoke.IR_REFUSED + "\n", "").replace(
+                smoke.IR_DISABLED, smoke.IR_DISABLED + "\n" + smoke.IR_REFUSED),
+        ]
+        msi_lines = (smoke.IR_MSI_REMAPPED, smoke.IR_MSI_BLOCKED, smoke.IR_MSI_SID_BLOCKED,
+                     IR_MSI_RESTORED_LINE)
+        # Each MSI stage line is required, once, with exact fields.
+        outputs += [COMPLETE_SERIAL.replace(line + "\n", "") for line in msi_lines]
+        outputs += [COMPLETE_SERIAL + line + "\n" for line in msi_lines]
+        outputs += [
+            COMPLETE_SERIAL.replace(smoke.IR_MSI_REMAPPED, smoke.IR_MSI_REMAPPED.replace(old, new))
+            for old, new in (("delivered=1", "delivered=0"), ("irr_latched=1", "irr_latched=0"),
+                             ("sid=0x10", "sid=0x11"), ("msi_addr=0xfee000f8", "msi_addr=0xfee00000"),
+                             ("irte_hi=0x40010", "irte_hi=0x10"), ("fsts=0x0", "fsts=0x2"),
+                             ("eoi=1", "eoi=0"))
+        ]
+        outputs += [
+            COMPLETE_SERIAL.replace(smoke.IR_MSI_BLOCKED, smoke.IR_MSI_BLOCKED.replace(old, new))
+            for old, new in (("reason=0x22", "reason=0x26"), ("irr=0", "irr=1"),
+                             ("delivered=0", "delivered=1"), ("fault_cleared=1", "fault_cleared=0"),
+                             ("frcd_lo=0x7000000000000", "frcd_lo=0x0"))
+        ]
+        outputs += [
+            COMPLETE_SERIAL.replace(smoke.IR_MSI_SID_BLOCKED, smoke.IR_MSI_SID_BLOCKED.replace(old, new))
+            for old, new in (("reason=0x26", "reason=0x22"), ("irte_sid=0x11", "irte_sid=0x10"),
+                             ("delivered=0", "delivered=1"))
+        ]
+        outputs += [
+            COMPLETE_SERIAL.replace(IR_MSI_RESTORED_LINE, IR_MSI_RESTORED_LINE.replace(old, new))
+            for old, new in (("svr=0xff", "svr=0x1ff"), ("msi=0", "msi=1"), ("bme=0", "bme=1"),
+                             ("lapic_unmapped=1", "lapic_unmapped=0"), ("irte_present=0", "irte_present=1"))
+        ]
+        outputs += [
+            # The MSI proof after IR was disabled, or blocked before remapped.
+            COMPLETE_SERIAL.replace(smoke.IR_MSI_REMAPPED + "\n", "").replace(
+                smoke.IR_DISABLED, smoke.IR_DISABLED + "\n" + smoke.IR_MSI_REMAPPED),
+            COMPLETE_SERIAL.replace(smoke.IR_MSI_BLOCKED + "\n", "").replace(
+                smoke.IR_MSI_REMAPPED, smoke.IR_MSI_BLOCKED + "\n" + smoke.IR_MSI_REMAPPED),
         ]
         for output in outputs:
             with self.subTest(output=output):

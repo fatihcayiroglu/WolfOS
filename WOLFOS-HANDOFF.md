@@ -298,6 +298,15 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   EDU MSI with not-present and source-id negatives (PROGRESS.md
   checkpoint 82).
 
+  Follow-up (2026-12-14, cloud session): feat/vtd-ir-msi-remap
+  (ADR-0124, stacked on #470) adds `install_vtd_irte` /
+  `remove_vtd_irte` and a QEMU stage where EDU's remappable MSI
+  reaches the BSP through IRTE 7, then is blocked with reason 0x22
+  (not present) and 0x26 (wrong requester-id). MSI config writes are
+  in the smoke-only `qemu_edu_msi.rs`. Next: sealed IR evidence in
+  the production validators in place of caller gate counts
+  (PROGRESS.md checkpoint 83).
+
 ## Local toolchain findings (2026-12-11, this machine)
 
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash

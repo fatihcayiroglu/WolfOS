@@ -364,6 +364,14 @@ pub fn initialize() {
                feature = "apic-preempt-smoke"))]
     idt[crate::apic_timer_smoke::SPURIOUS_VECTOR]
         .set_handler_fn(crate::apic_timer_smoke::spurious);
+    // The VT-d remapped-MSI smoke (ADR-0124) takes one EDU MSI on
+    // this vector and software-enables the xAPIC with this spurious
+    // vector only while that stage runs.
+    #[cfg(feature = "qemu-iommu-smoke")]
+    {
+        idt[crate::iommu_qemu_smoke::IR_MSI_VECTOR].set_handler_fn(crate::iommu_qemu_smoke::ir_msi_irq);
+        idt[crate::iommu_qemu_smoke::IR_SPURIOUS_VECTOR].set_handler_fn(crate::iommu_qemu_smoke::ir_spurious);
+    }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {
         idt.double_fault.set_handler_fn(double_fault)

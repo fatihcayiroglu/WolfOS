@@ -22,8 +22,8 @@ use super::{
 use crate::vtd_ir::{
     VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
     VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_GSTS_RTPS, VTD_GSTS_TES, VTD_IRTE_NOT_PRESENT,
-    VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, vtd_gcmd_level, vtd_gcmd_one_shot,
-    vtd_iec_global, vtd_iqa, vtd_iqa_entries, vtd_irta, vtd_irta_entries, vtd_queue_offset,
+    VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, VtdIrDelivery, VtdIrSourceCheck,
+    vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_irta, vtd_irta_entries, vtd_queue_offset,
     vtd_wait_status,
 };
 
@@ -455,6 +455,133 @@ pub fn disable_vtd_interrupt_remapping<P: VtdIrPlatform>(
         owner_epoch: owner.epoch,
         gsts,
     })
+}
+
+/// Proof that one IRTE of a live IR token was written, read back
+/// exactly, and its interrupt-entry cache entry invalidated through
+/// the queue (wait status observed, IQH caught up, no queue error).
+/// Fields are private; the only constructor is [`install_vtd_irte`],
+/// and [`remove_vtd_irte`] consumes it.
+#[derive(Debug, Eq, PartialEq)]
+pub struct VtdIrteInstalled {
+    register_base: u64,
+    owner_epoch: u64,
+    generation: u64,
+    index: u16,
+    entry: [u64; 2],
+}
+
+impl VtdIrteInstalled {
+    pub const fn index(&self) -> u16 {
+        self.index
+    }
+    pub const fn entry(&self) -> [u64; 2] {
+        self.entry
+    }
+}
+
+fn irte_preflight<P: VtdIrPlatform>(
+    owner: &VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+    index: u16,
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if usize::from(index) >= VTD_IR_TABLE_ENTRIES {
+        return Err(IommuError::InvalidPage);
+    }
+    recheck_vtd_ir_enabled(owner, platform, unit, token).map(|_| ())
+}
+
+fn write_irte_and_invalidate<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    index: u16,
+    entry: [u64; 2],
+    max_polls: usize,
+) -> Result<(), IommuError> {
+    let iec = vtd_iec_indexed(index, 0).map_err(|_| IommuError::InvalidPage)?;
+    platform.write_irte(usize::from(index), entry);
+    if platform.read_irte(usize::from(index)) != entry {
+        return Err(IommuError::CorruptTable);
+    }
+    let cookie = (owner.ir_generation as u32) | 1;
+    submit_and_wait(owner, platform, unit.physical_address_width, &[iec], cookie, max_polls)
+}
+
+/// Make IRTE `index` present: fixed, physical, edge delivery of
+/// `vector` to xAPIC `apic_id`, accepted only from `requester_id`
+/// (all 16 bits). Needs a live token (re-checked against the unit
+/// first) and a slot that reads not-present, so a live entry is
+/// never overwritten. A failed write or invalidation leaves the
+/// entry in an unknown state; the caller must not use the index and
+/// must shut IR down, which stops the table being used at all.
+pub fn install_vtd_irte<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+    index: u16,
+    vector: u8,
+    apic_id: u8,
+    requester_id: u16,
+    max_polls: usize,
+) -> Result<VtdIrteInstalled, IommuError> {
+    let entry = vtd_irte(
+        vector,
+        VtdIrDelivery::FixedPhysicalEdge { apic_id },
+        VtdIrSourceCheck::Exact { requester_id },
+    )
+    .map_err(|_| IommuError::InvalidPage)?;
+    irte_preflight(owner, platform, unit, token, index, max_polls)?;
+    if platform.read_irte(usize::from(index)) != VTD_IRTE_NOT_PRESENT {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    write_irte_and_invalidate(owner, platform, unit, index, entry, max_polls)?;
+    Ok(VtdIrteInstalled {
+        register_base: unit.register_base,
+        owner_epoch: owner.epoch,
+        generation: token.generation,
+        index,
+        entry,
+    })
+}
+
+/// Make an installed IRTE not-present again and invalidate its
+/// cache entry. The handle must come from this token and the slot
+/// must still hold exactly the installed entry. Returns the index.
+pub fn remove_vtd_irte<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    token: &VtdIrEnabled,
+    installed: VtdIrteInstalled,
+    max_polls: usize,
+) -> Result<u16, IommuError> {
+    if installed.register_base != token.register_base
+        || installed.owner_epoch != token.owner_epoch
+        || installed.generation != token.generation
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    irte_preflight(owner, platform, unit, token, installed.index, max_polls)?;
+    if platform.read_irte(usize::from(installed.index)) != installed.entry {
+        return Err(IommuError::CorruptTable);
+    }
+    write_irte_and_invalidate(
+        owner,
+        platform,
+        unit,
+        installed.index,
+        VTD_IRTE_NOT_PRESENT,
+        max_polls,
+    )?;
+    Ok(installed.index)
 }
 
 #[cfg(test)]
