@@ -470,6 +470,9 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   routes the domain to the applied tables; the VT-d producer needs the
   verified root table, the context table it names for the bus, and a
   context entry routing the domain to the applied tables.
+- feat/vtd-iotlb-drain (ADR-0155, stacked on ADR-0154): the VT-d domain
+  flush sets DR/DW when CAP.DRD/DWD say the unit can drain; evidence
+  records it; the VT-d smoke requires publish_drain=rw revoke_drain=rw.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

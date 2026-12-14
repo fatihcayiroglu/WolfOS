@@ -1808,6 +1808,29 @@ const VTD_IOTLB_ACTUAL_GLOBAL: u64 = 1 << 57;
 const VTD_IOTLB_ACTUAL_DOMAIN: u64 = 2 << 57;
 /// IOTLB register DID (bits 47:32).
 const VTD_IOTLB_DID_SHIFT: u32 = 32;
+/// Capability DWD (bit 54) and DRD (bit 55): the unit can drain pending
+/// DMA writes / reads as part of an IOTLB invalidation. Bit positions
+/// agree in QEMU 8.2.2 `intel_iommu_internal.h` (VTD_CAP_DRAIN_WRITE /
+/// _READ), Linux v6.12 `drivers/iommu/intel/iommu.h` (cap_write_drain /
+/// cap_read_drain) and FreeBSD 14.1 `sys/x86/iommu/intel_reg.h`
+/// (DMAR_CAP_DWD / DRD).
+const VTD_CAP_DRAIN_WRITE: u64 = 1 << 54;
+const VTD_CAP_DRAIN_READ: u64 = 1 << 55;
+/// IOTLB register DW (bit 48) and DR (bit 49): drain pending DMA writes
+/// / reads before reporting the invalidation complete. Linux v6.12
+/// (DMA_TLB_WRITE_DRAIN / READ_DRAIN) and FreeBSD 14.1 (DMAR_IOTLB_DW /
+/// DR) agree. Set only when the matching capability bit is set (ADR-0155).
+const VTD_IOTLB_DRAIN_WRITE: u64 = 1 << 48;
+const VTD_IOTLB_DRAIN_READ: u64 = 1 << 49;
+
+/// Which pending DMA the unit drained as part of an IOTLB invalidation
+/// (ADR-0155). Each is true only when the unit advertises the drain and
+/// the producer requested it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdDmaDrain {
+    pub reads: bool,
+    pub writes: bool,
+}
 
 /// Granularity at which hardware reported performing a
 /// domain-selective IOTLB invalidation. Global is a valid
@@ -1839,6 +1862,7 @@ pub struct VtdDomainIotlbFlushed {
     owner_epoch: u64,
     root_generation: u64,
     granularity: VtdIotlbGranularity,
+    drain: VtdDmaDrain,
 }
 
 impl VtdDomainIotlbFlushed {
@@ -1854,6 +1878,11 @@ impl VtdDomainIotlbFlushed {
         self.granularity
     }
 
+    /// Pending DMA the unit drained before completing (ADR-0155).
+    pub const fn drain(&self) -> VtdDmaDrain {
+        self.drain
+    }
+
     /// Host-test fixture for the DMA policy state machine, which is
     /// tested without a register model. Not compiled into the kernel.
     #[cfg(test)]
@@ -1864,6 +1893,7 @@ impl VtdDomainIotlbFlushed {
             owner_epoch: 0,
             root_generation: 0,
             granularity: VtdIotlbGranularity::Domain,
+            drain: VtdDmaDrain { reads: false, writes: false },
         }
     }
 }
@@ -1947,7 +1977,8 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
         return Err(IommuError::BasesVerificationFailed);
     }
-    let nd = regs.read64(VTD_REG_CAP)? & VTD_CAP_ND_MASK;
+    let cap = regs.read64(VTD_REG_CAP)?;
+    let nd = cap & VTD_CAP_ND_MASK;
     if nd == VTD_CAP_ND_MASK {
         return Err(IommuError::DeviceMismatch);
     }
@@ -1963,12 +1994,23 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     if regs.read64(offset)? & VTD_IOTLB_INVALIDATE != 0 {
         return Err(IommuError::DeviceMismatch);
     }
-    regs.write64(
-        offset,
-        VTD_IOTLB_INVALIDATE
-            | VTD_IOTLB_DOMAIN_REQUEST
-            | (u64::from(domain_id) << VTD_IOTLB_DID_SHIFT),
-    )?;
+    // ADR-0155: ask the unit to drain pending DMA reads and writes it
+    // can drain, so a revoke cannot complete while a request translated
+    // through the old entry is still in flight inside the unit.
+    let drain = VtdDmaDrain {
+        reads: cap & VTD_CAP_DRAIN_READ != 0,
+        writes: cap & VTD_CAP_DRAIN_WRITE != 0,
+    };
+    let mut command = VTD_IOTLB_INVALIDATE
+        | VTD_IOTLB_DOMAIN_REQUEST
+        | (u64::from(domain_id) << VTD_IOTLB_DID_SHIFT);
+    if drain.reads {
+        command |= VTD_IOTLB_DRAIN_READ;
+    }
+    if drain.writes {
+        command |= VTD_IOTLB_DRAIN_WRITE;
+    }
+    regs.write64(offset, command)?;
     let mut completed = None;
     for _ in 0..max_polls {
         let value = regs.read64(offset)?;
@@ -1990,6 +2032,7 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
         owner_epoch: owner.epoch,
         root_generation: root.generation,
         granularity,
+        drain,
     })
 }
 
@@ -8350,5 +8393,52 @@ mod tests {
                 assert_eq!(ring.tail(), tail_before);
             }
         }
+    }
+
+    #[test]
+    fn domain_iotlb_flush_drains_exactly_the_dma_the_unit_can_drain() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let base = VTD_IOTLB_INVALIDATE | VTD_IOTLB_DOMAIN_REQUEST | (5 << 32);
+        for (cap_bits, command_bits, reads, writes) in [
+            (0, 0, false, false),
+            (VTD_CAP_DRAIN_WRITE, VTD_IOTLB_DRAIN_WRITE, false, true),
+            (VTD_CAP_DRAIN_READ, VTD_IOTLB_DRAIN_READ, true, false),
+            (
+                VTD_CAP_DRAIN_READ | VTD_CAP_DRAIN_WRITE,
+                VTD_IOTLB_DRAIN_READ | VTD_IOTLB_DRAIN_WRITE,
+                true,
+                true,
+            ),
+        ] {
+            let (_, request) = pending_publish_on(0xfeda_0000, 5);
+            let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+            fake.cap |= cap_bits;
+            let evidence = flush_with_path(
+                &owner,
+                &root,
+                &mut fake,
+                DmaTablesApplied::host_test_fixture(request),
+                4,
+            )
+            .unwrap();
+            assert_eq!(fake.writes, [(IotlbFake::IOTLB, base | command_bits)]);
+            assert_eq!(evidence.drain(), VtdDmaDrain { reads, writes });
+        }
+        // Encodings as published by Linux v6.12 and FreeBSD 14.1 (IOTLB
+        // DR bit 49, DW bit 48) and QEMU 8.2.2 (CAP DRD bit 55, DWD 54).
+        assert_eq!(VTD_IOTLB_DRAIN_READ, 0x0002_0000_0000_0000);
+        assert_eq!(VTD_IOTLB_DRAIN_WRITE, 0x0001_0000_0000_0000);
+        assert_eq!(VTD_CAP_DRAIN_READ, 0x0080_0000_0000_0000);
+        assert_eq!(VTD_CAP_DRAIN_WRITE, 0x0040_0000_0000_0000);
+        // The drain bits sit outside DID, IIRG and IVT, so they cannot
+        // change which domain is invalidated.
+        assert_eq!(
+            (VTD_IOTLB_DRAIN_READ | VTD_IOTLB_DRAIN_WRITE)
+                & (VTD_IOTLB_INVALIDATE | (3 << 60) | (0xffff << VTD_IOTLB_DID_SHIFT)),
+            0
+        );
     }
 }

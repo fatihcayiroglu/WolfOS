@@ -57,7 +57,10 @@ DOMAIN_RETIRED_LINE = (f"{DOMAIN_RETIRED} domain=1 unit={{base}} outstanding=0 r
                        "released_only_after_revoke=1")
 IOTLB_EVIDENCE_FIELDS = re.compile(
     r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=(0x[0-9a-f]+) publish=(domain|global) "
-    r"revoke=(domain|global) sealed=1 caller_asserted=0"
+    r"revoke=(domain|global) sealed=1 caller_asserted=0 "
+    # ADR-0155: QEMU's dma-drain property defaults on, so the unit
+    # advertises read and write draining and both flushes must use it.
+    r"publish_drain=rw revoke_drain=rw"
 )
 FAULT_FIELDS = re.compile(
     rf"{STALE_FAULT} fsts=0x([0-9a-f]{{1,8}}) fault_addr=0x([0-9a-f]{{1,16}}) "

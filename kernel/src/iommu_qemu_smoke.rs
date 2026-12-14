@@ -31,7 +31,7 @@ use crate::iommu_backend::{
     install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
     enable_vtd_unit_os_after_root_verified, flush_vtd_domain_iotlb, publish_and_verify_vtd_root_table,
-    VtdIotlbGranularity,
+    VtdDmaDrain, VtdIotlbGranularity,
     recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
@@ -235,7 +235,7 @@ fn complete_test_invalidation<'w>(
         &mut IommuMmioWindow<'w>,
         &mut VtdUnitOwner,
     ) -> Result<(), SetupError>,
-) -> Result<(InvalidationCompletion, VtdIotlbGranularity), SetupError> {
+) -> Result<(InvalidationCompletion, VtdIotlbGranularity, VtdDmaDrain), SetupError> {
     let flushed = tables.apply(request).map_err(SetupError::from).and_then(|applied| {
         program(tables, window, owner)?;
         flush_vtd_domain_iotlb(owner, &root, window, paths.0, paths.1, applied, MAX_REGISTER_POLLS)
@@ -244,12 +244,23 @@ fn complete_test_invalidation<'w>(
     match flushed {
         Ok(evidence) => {
             let granularity = evidence.granularity();
-            Ok((domain.record_invalidation_complete(evidence)?, granularity))
+            let drain = evidence.drain();
+            Ok((domain.record_invalidation_complete(evidence)?, granularity, drain))
         }
         Err(error) => {
             domain.record_invalidation_failed(request)?;
             Err(error)
         }
+    }
+}
+
+/// ADR-0155: which pending DMA the unit drained with the flush.
+const fn drain_name(drain: VtdDmaDrain) -> &'static str {
+    match (drain.reads, drain.writes) {
+        (true, true) => "rw",
+        (true, false) => "r",
+        (false, true) => "w",
+        (false, false) => "none",
     }
 }
 
@@ -338,7 +349,7 @@ fn verify_mapping_revocation(
             PAGE_BYTES,
             policy_permissions,
         )?;
-        let (_, publish_granularity) = complete_test_invalidation(
+        let (_, publish_granularity, publish_drain) = complete_test_invalidation(
             &mut domain, publish, tables, (root_table, context_table), window, owner, root, |tables, window, owner| {
             // Audit readback before translation is enabled: the walk
             // must end at exactly the leaf the applied publish wrote.
@@ -393,7 +404,7 @@ fn verify_mapping_revocation(
         }
 
         let revoke = domain.unmap(lease)?;
-        let (InvalidationCompletion::Revoked(released), revoke_granularity) = complete_test_invalidation(
+        let (InvalidationCompletion::Revoked(released), revoke_granularity, revoke_drain) = complete_test_invalidation(
             &mut domain, revoke, tables, (root_table, context_table), window, owner, root, |tables, _, _| {
             // The applied revoke cleared exactly this leaf.
             if tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions) {
@@ -404,11 +415,13 @@ fn verify_mapping_revocation(
             return Err(SetupError::Device);
         };
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain={} unit={:#x} publish={} revoke={} sealed=1 caller_asserted=0\n",
+            "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain={} unit={:#x} publish={} revoke={} sealed=1 caller_asserted=0 publish_drain={} revoke_drain={}\n",
             TEST_DOMAIN,
             unit.register_base,
             granularity_name(publish_granularity),
             granularity_name(revoke_granularity),
+            drain_name(publish_drain),
+            drain_name(revoke_drain),
         ));
         if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
             return Err(SetupError::Device);

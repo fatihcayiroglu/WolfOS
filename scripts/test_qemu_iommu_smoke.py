@@ -13,7 +13,7 @@ FAULT = (
 )
 IOTLB_EVIDENCE_LINE = (
     "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain revoke=domain "
-    "sealed=1 caller_asserted=0"
+    "sealed=1 caller_asserted=0 publish_drain=rw revoke_drain=rw"
 )
 ENDPOINT_LINE = (
     "WOLFOS_QEMU_IOMMU_ENDPOINT_RESOLVED device=0000:00:02.0 unit=0xfed90000 claim=endpoint "
@@ -351,6 +351,9 @@ class TestIommuSmoke(unittest.TestCase):
             COMPLETE_SERIAL.replace(IOTLB_EVIDENCE_LINE + "\n", "")), 1)
         for bad in (
             IOTLB_EVIDENCE_LINE.replace("caller_asserted=0", "caller_asserted=1"),
+            IOTLB_EVIDENCE_LINE.replace("revoke_drain=rw", "revoke_drain=w"),
+            IOTLB_EVIDENCE_LINE.replace("publish_drain=rw", "publish_drain=none"),
+            IOTLB_EVIDENCE_LINE.replace(" publish_drain=rw revoke_drain=rw", ""),
             IOTLB_EVIDENCE_LINE.replace("sealed=1", "sealed=0"),
             IOTLB_EVIDENCE_LINE.replace("publish=domain", "publish=page"),
             IOTLB_EVIDENCE_LINE.replace("revoke=domain", "revoke=none"),
