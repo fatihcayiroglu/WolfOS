@@ -360,6 +360,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   bridge (`WOLFOS_PCIE_PATH ... dma=0`). The ACS smoke adds one EDU
   behind each root port; both must be refused for their port's reason.
   Diagnostics only: no claim, no count, no DMA.
+- feat/phantom-function-alias (ADR-0133, stacked on the kernel reader)
+  makes the group audit read every member's PCI Express Device Control
+  through legacy config reads and refuse the group when Phantom
+  Functions Enable is set (`PhantomFunctionsEnabled`) or the capability
+  list cannot be walked. Host tests only; nothing writes Device Control.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

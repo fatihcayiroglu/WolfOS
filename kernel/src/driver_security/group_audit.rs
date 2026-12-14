@@ -58,7 +58,9 @@ use crate::acpi_tables::{
     MAX_DMAR_GROUP_DEVICES, MAX_IVRS_GROUP_DEVICES,
 };
 use super::PciLocation;
-use super::pcie_acs::{AcsRefusal, ExtConfigRead, PathOrder, audit_hop};
+use super::pcie_acs::{
+    AcsRefusal, ExtConfigRead, PathOrder, PhantomFunctions, audit_hop, phantom_functions,
+};
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
 #[cfg(not(test))]
@@ -135,6 +137,50 @@ pub(super) enum GroupAuditRefusal {
     /// A member other than the target can master the bus, or its
     /// command register did not read back stable.
     MemberCanMaster,
+    /// A member has Phantom Functions enabled, so its requests can
+    /// carry requester IDs the claim does not name (ADR-0133).
+    PhantomFunctionsEnabled,
+    /// A member's capability list could not be walked to rule
+    /// phantom functions out.
+    CapabilityListMalformed,
+}
+
+/// One function's first 256 bytes through legacy configuration
+/// reads, for the checks that need nothing above 0x100. Offsets at
+/// or above 0x100 read as all ones (a refusal).
+struct LegacyHeader<'a, C: PciConfigRead> {
+    config: &'a C,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+}
+
+impl<C: PciConfigRead> ExtConfigRead for LegacyHeader<'_, C> {
+    fn read_u32(&self, offset: u16) -> u32 {
+        match u8::try_from(offset) {
+            Ok(offset) => self.config.read_u32(self.segment, self.bus, self.device, self.function, offset),
+            Err(_) => u32::MAX,
+        }
+    }
+}
+
+/// Refuse a member whose requests can use requester IDs other than
+/// its own. Read-only: Device Control is never written.
+fn audit_requester_aliases(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<(), GroupAuditRefusal> {
+    let header = LegacyHeader { config, segment, bus, device, function };
+    match phantom_functions(&header) {
+        Ok(PhantomFunctions::Conventional | PhantomFunctions::Disabled) => Ok(()),
+        Ok(PhantomFunctions::Enabled) => Err(GroupAuditRefusal::PhantomFunctionsEnabled),
+        Err(AcsRefusal::Absent) => Err(GroupAuditRefusal::MemberAbsent),
+        Err(_) => Err(GroupAuditRefusal::CapabilityListMalformed),
+    }
 }
 
 /// One firmware isolation group, normalised to requester IDs.
@@ -541,16 +587,18 @@ pub(super) fn audit_group(
         } else if function != 0 {
             return Err(GroupAuditRefusal::SiblingOutsideGroup);
         }
-        if id == target_id {
-            continue;
+        if id != target_id {
+            let first = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
+            let second = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
+            // Two equal reads with Bus Master Enable clear; equality
+            // also covers the second read's bit.
+            if first != second || first & COMMAND_BUS_MASTER != 0 {
+                return Err(GroupAuditRefusal::MemberCanMaster);
+            }
         }
-        let first = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
-        let second = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
-        // Two equal reads with Bus Master Enable clear; equality
-        // also covers the second read's bit.
-        if first != second || first & COMMAND_BUS_MASTER != 0 {
-            return Err(GroupAuditRefusal::MemberCanMaster);
-        }
+        // Every member, the target included: a phantom function of
+        // the target is a requester ID the claim does not name.
+        audit_requester_aliases(config, segment, bus, device, function)?;
     }
     u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)
 }
@@ -577,6 +625,9 @@ pub(super) mod fake {
         /// PCI Express Device/Port Type and optional ACS
         /// (capability, control); `None` is a conventional function.
         pub express: Option<(u8, Option<(u16, u16)>)>,
+        /// PCI Express Device Control dword (control low, status
+        /// high), served at capability + 0x08.
+        pub device_control: u32,
     }
 
     impl FakeFunction {
@@ -592,6 +643,7 @@ pub(super) mod fake {
                 bridge_buses: 0,
                 command_after_first: None,
                 express: None,
+                device_control: 0,
             }
         }
 
@@ -634,6 +686,7 @@ pub(super) mod fake {
                 dwords[0x34 / 4] = 0x40;
                 dwords[0x40 / 4] = 0x05 | (0x50 << 8);
                 dwords[0x50 / 4] = 0x10 | (u32::from(kind) << 20) | (0x2 << 16);
+                dwords[0x58 / 4] = function.device_control;
                 if let Some((capability, control)) = acs {
                     dwords[0x100 / 4] = 0x0001 | (1 << 16) | (0x148 << 20);
                     dwords[0x148 / 4] = 0x000d | (1 << 16);
@@ -709,14 +762,17 @@ pub(super) mod fake {
                     0x04 => {
                         let reads = self.command_reads[index].get();
                         self.command_reads[index].set(reads + 1);
-                        match (reads, f.command_after_first) {
+                        let command = match (reads, f.command_after_first) {
                             (0, _) | (_, None) => f.command,
                             (_, Some(later)) => later,
-                        }
+                        };
+                        // Status (high half) as the port serves it,
+                        // so the capability list is reachable.
+                        (command & 0xffff) | (FakePort::of(Some(f)).dwords[1] & 0xffff_0000)
                     }
                     0x0c => f.header,
                     0x18 => f.bridge_buses,
-                    _ => 0,
+                    other => FakePort::of(Some(f)).dwords[usize::from(other / 4)],
                 };
             }
             u32::MAX
@@ -1227,6 +1283,61 @@ mod tests {
         functions[1].command = 0x0003;
         functions[1].command_after_first = None;
         assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &FakeConfig::new(&functions)), Ok(2));
+    }
+
+    fn express(device_control: u32) -> [FakeFunction; 2] {
+        let mut functions = clean();
+        for function in &mut functions {
+            function.express = Some((0x0, None));
+            function.device_control = 0x0010_2810;
+        }
+        functions[1].device_control = device_control;
+        functions
+    }
+
+    #[test]
+    fn express_members_without_phantom_functions_audit() {
+        let config = FakeConfig::new(&express(0x0000_2810));
+        assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &config), Ok(2));
+        // Every other Device Control bit and a busy status.
+        let config = FakeConfig::new(&express(0x003f_fdff));
+        assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &config), Ok(2));
+        assert_eq!(config.writes.get(), 0);
+    }
+
+    #[test]
+    fn phantom_functions_on_any_member_refuse() {
+        let config = FakeConfig::new(&express(0x0000_0200));
+        assert_eq!(
+            audit(&vtd_group(&[(0, 3, 0), PEER]), &config),
+            Err(GroupAuditRefusal::PhantomFunctionsEnabled)
+        );
+        // The target too: its phantom functions are requester IDs
+        // the claim does not name.
+        let mut functions = express(0);
+        functions[0].device_control = 0x0000_0200;
+        assert_eq!(
+            audit(&vtd_group(&[(0, 3, 0), PEER]), &FakeConfig::new(&functions)),
+            Err(GroupAuditRefusal::PhantomFunctionsEnabled)
+        );
+        // A one-member group is checked as well.
+        assert_eq!(
+            audit(&vtd_group(&[(0, 3, 0)]), &FakeConfig::new(&functions[..1])),
+            Err(GroupAuditRefusal::PhantomFunctionsEnabled)
+        );
+        // A conventional member has no phantom functions, whatever
+        // sits where a Device Control would be.
+        let mut functions = clean();
+        functions[1].device_control = 0x0000_0200;
+        assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &FakeConfig::new(&functions)), Ok(2));
+    }
+
+    #[test]
+    fn unreadable_device_control_refuses() {
+        assert_eq!(
+            audit(&vtd_group(&[(0, 3, 0), PEER]), &FakeConfig::new(&express(u32::MAX))),
+            Err(GroupAuditRefusal::MemberAbsent)
+        );
     }
 
     #[test]

@@ -185,3 +185,53 @@ fn a_path_runs_root_then_whole_switches() {
     let bridge = Fake::port(0x7, FULL);
     assert_eq!(audit_path(&[&root, &up, &bridge]), Err(AcsRefusal::RequesterIdAlias));
 }
+
+#[test]
+fn phantom_functions_come_from_device_control_only() {
+    let endpoint = |control: u32| {
+        let mut fake = Fake::port(0x0, None);
+        fake.dwords[(0x50 + 0x08) / 4] = control;
+        fake
+    };
+    assert_eq!(phantom_functions(&endpoint(0)), Ok(PhantomFunctions::Disabled));
+    // Every Device Control bit except Phantom Functions Enable, and
+    // a busy Device Status: still disabled.
+    assert_eq!(phantom_functions(&endpoint(0x003f_fdff)), Ok(PhantomFunctions::Disabled));
+    assert_eq!(phantom_functions(&endpoint(EXP_DEVCTL_PHANTOM)), Ok(PhantomFunctions::Enabled));
+    // Supported in Device Capabilities but not enabled is not an alias.
+    let mut supported = endpoint(0);
+    supported.dwords[(0x50 + 0x04) / 4] = 0x18;
+    assert_eq!(phantom_functions(&supported), Ok(PhantomFunctions::Disabled));
+    // Device Control reading all ones: the function went away.
+    assert_eq!(phantom_functions(&endpoint(u32::MAX)), Err(AcsRefusal::Absent));
+}
+
+#[test]
+fn phantom_walk_keeps_conventional_and_refuses_unreadable_lists() {
+    let mut conventional = Fake::port(0x0, None);
+    conventional.dwords[0x40 / 4] = 0x05;
+    conventional.dwords[(0x50 + 0x08) / 4] = EXP_DEVCTL_PHANTOM;
+    assert_eq!(phantom_functions(&conventional), Ok(PhantomFunctions::Conventional));
+    let mut no_list = Fake::port(0x0, None);
+    no_list.dwords[1] = 0;
+    assert_eq!(phantom_functions(&no_list), Ok(PhantomFunctions::Conventional));
+
+    let mut absent = Fake::port(0x0, None);
+    absent.dwords[0] = u32::MAX;
+    assert_eq!(phantom_functions(&absent), Err(AcsRefusal::Absent));
+    let mut looped = Fake::port(0x0, None);
+    looped.dwords[0x40 / 4] = 0x05 | (0x40 << 8);
+    assert_eq!(phantom_functions(&looped), Err(AcsRefusal::MalformedCapabilityList));
+
+    // The capability at the highest place Device Control still fits
+    // below 0x100 is read; one dword higher is malformed.
+    let at = |pointer: u32| {
+        let mut fake = Fake::port(0x0, None);
+        fake.dwords[0x40 / 4] = 0x05 | (pointer << 8);
+        fake.dwords[pointer as usize / 4] = u32::from(CAP_ID_EXP) | (0x2 << 16);
+        fake.dwords[(pointer as usize + 8) % 1024 / 4] = EXP_DEVCTL_PHANTOM;
+        fake
+    };
+    assert_eq!(phantom_functions(&at(0xf4)), Ok(PhantomFunctions::Enabled));
+    assert_eq!(phantom_functions(&at(0xf8)), Err(AcsRefusal::MalformedCapabilityList));
+}

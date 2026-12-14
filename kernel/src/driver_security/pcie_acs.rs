@@ -29,6 +29,9 @@
 //!   requester ID, an alias no single-device claim names.
 //! - Any other role as a hop (an endpoint, an event collector, a
 //!   legacy endpoint) is a malformed path and refuses.
+//! - A group member with Phantom Functions Enable set in Device
+//!   Control refuses (ADR-0133): its requests can carry function
+//!   numbers no claim names. Conventional functions have none.
 
 /// One function's configuration space: 4096 bytes addressed as
 /// aligned dwords. Absent or unreachable reads return all ones,
@@ -45,6 +48,10 @@ const CAPABILITY_LIST: u16 = 0x34;
 const CAP_ID_EXP: u8 = 0x10;
 const EXP_FLAGS_TYPE_SHIFT: u32 = 4;
 const EXT_CAP_ID_ACS: u16 = 0x0d;
+/// Device Control (low half) and Device Status (high half), from
+/// the start of the PCI Express capability.
+const EXP_DEVCTL: u16 = 0x08;
+const EXP_DEVCTL_PHANTOM: u32 = 0x0200;
 const ACS_CAP: u16 = 0x04;
 
 /// Legacy list: at most 48 entries fit between 0x40 and 0x100.
@@ -118,6 +125,11 @@ pub(crate) enum AcsRefusal {
 
 /// Find the PCI Express capability and return the function's role.
 pub(crate) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusal> {
+    express_capability(cfg).map(|(_, role)| role)
+}
+
+/// Offset of the PCI Express capability and the function's role.
+fn express_capability<C: ExtConfigRead>(cfg: &C) -> Result<(u16, PcieRole), AcsRefusal> {
     if cfg.read_u32(0) == u32::MAX {
         return Err(AcsRefusal::Absent);
     }
@@ -138,11 +150,50 @@ pub(crate) fn pcie_role<C: ExtConfigRead>(cfg: &C) -> Result<PcieRole, AcsRefusa
         let header = cfg.read_u32(pointer);
         if header as u8 == CAP_ID_EXP {
             let kind = ((header >> 16 >> EXP_FLAGS_TYPE_SHIFT) & 0xf) as u8;
-            return Ok(PcieRole::from_type(kind));
+            return Ok((pointer, PcieRole::from_type(kind)));
         }
         pointer = ((header >> 8) & 0xff) as u16;
     }
     Err(AcsRefusal::MalformedCapabilityList)
+}
+
+/// Whether a function can issue requests under requester IDs other
+/// than its own through Phantom Functions (ADR-0133).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PhantomFunctions {
+    /// No PCI Express capability: conventional PCI has no phantom
+    /// functions.
+    Conventional,
+    /// Device Control's Phantom Functions Enable is clear.
+    Disabled,
+    /// Device Control's Phantom Functions Enable is set: requests
+    /// may carry unclaimed function numbers of the same device.
+    Enabled,
+}
+
+/// Read Phantom Functions Enable from Device Control. Uses only the
+/// first 256 bytes, so it also works through legacy configuration
+/// reads. Reads only; never touches Device Control.
+pub(crate) fn phantom_functions<C: ExtConfigRead>(cfg: &C) -> Result<PhantomFunctions, AcsRefusal> {
+    let pointer = match express_capability(cfg) {
+        Ok((pointer, _)) => pointer,
+        Err(AcsRefusal::NotPcie) => return Ok(PhantomFunctions::Conventional),
+        Err(refusal) => return Err(refusal),
+    };
+    // Device Control must lie inside the 256-byte space the legacy
+    // list addresses; a capability placed too high is malformed.
+    if pointer + EXP_DEVCTL + 4 > CFG_SPACE_SIZE {
+        return Err(AcsRefusal::MalformedCapabilityList);
+    }
+    let control = cfg.read_u32(pointer + EXP_DEVCTL);
+    if control == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    if control & EXP_DEVCTL_PHANTOM != 0 {
+        Ok(PhantomFunctions::Enabled)
+    } else {
+        Ok(PhantomFunctions::Disabled)
+    }
 }
 
 /// Offset of the first extended capability with `id`, or `None`
