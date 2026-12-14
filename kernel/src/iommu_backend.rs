@@ -4,7 +4,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
-use crate::dma_protection::InvalidationRequest;
+use crate::dma_protection::{
+    DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest, IommuFamily,
+};
 
 const PAGE_SIZE: u64 = 4096;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -1903,12 +1905,18 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
     regs: &mut R,
-    request: InvalidationRequest,
+    tables: DmaTablesApplied,
     max_polls: usize,
 ) -> Result<VtdDomainIotlbFlushed, IommuError> {
     if max_polls == 0 {
         return Err(IommuError::InvalidPollBudget);
     }
+    // ADR-0153: only a request already applied to VT-d tables may be
+    // flushed, so the flush cannot run ahead of the table change.
+    if tables.format() != DmaTableFormat::VtdSecondLevel {
+        return Err(IommuError::ForeignTable);
+    }
+    let request = tables.request();
     vtd_owner_is_live(owner)?;
     // ADR-0141: the accessor and the request's domain must both name
     // the owned unit; a flush on another unit proves nothing for it.
@@ -3342,12 +3350,18 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
     ring: &mut AmdViCommandBuffer<'_>,
     completion: &AmdViCompletionWord,
     completion_phys: u64,
-    request: InvalidationRequest,
+    tables: DmaTablesApplied,
     max_polls: usize,
 ) -> Result<AmdViDomainInvalidated, IommuError> {
     if max_polls == 0 {
         return Err(IommuError::InvalidPollBudget);
     }
+    // ADR-0153: only a request already applied to AMD-Vi tables may be
+    // invalidated, so the flush cannot run ahead of the table change.
+    if tables.format() != DmaTableFormat::AmdViMode4 {
+        return Err(IommuError::ForeignTable);
+    }
+    let request = tables.request();
     amdvi_owner_is_live(owner)?;
     if regs.register_base() != owner.register_base || request.unit_base() != owner.register_base {
         return Err(IommuError::DeviceMismatch);
@@ -3796,6 +3810,43 @@ impl DmaTableFormat {
     }
 }
 
+/// Proof that one ledger request is already reflected in a device's DMA
+/// page tables (ADR-0153). Only [`DmaPageTables::apply`] mints it, and the
+/// backend invalidation producers consume it, so an invalidation can only
+/// follow the table change it is meant to make visible. Not `Clone`.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct DmaTablesApplied {
+    request: InvalidationRequest,
+    root: u64,
+    format: DmaTableFormat,
+}
+
+impl DmaTablesApplied {
+    pub const fn request(&self) -> InvalidationRequest {
+        self.request
+    }
+
+    /// Physical address of the top-level table the change was made in.
+    pub const fn root_address(&self) -> u64 {
+        self.root
+    }
+
+    pub const fn format(&self) -> DmaTableFormat {
+        self.format
+    }
+
+    /// Host-test fixture for producer tests that do not exercise tables.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(request: InvalidationRequest) -> Self {
+        let format = match request.family() {
+            IommuFamily::IntelVtd => DmaTableFormat::VtdSecondLevel,
+            IommuFamily::AmdVi => DmaTableFormat::AmdViMode4,
+        };
+        Self { request, root: 0x1000, format }
+    }
+}
+
 /// Device-bound four-level DMA page-table builder. Supplied frames are
 /// caller-owned, pinned 4-KiB pages; this builder never activates them.
 pub struct DmaPageTables<'a> {
@@ -4006,6 +4057,94 @@ impl<'a> DmaPageTables<'a> {
         *leaf = 0;
         fence(Ordering::Release);
         Ok(())
+    }
+
+    /// Apply one ledger request to these tables (ADR-0153): map every
+    /// 4-KiB page of a publish, or clear every leaf of a revoke, then read
+    /// the walk back. Only the result of this call lets a backend
+    /// invalidation producer run, so the hardware is never told to flush
+    /// before the page tables say what the ledger promised. A request for
+    /// another device, another IOMMU family, an unaligned or empty range,
+    /// or a revoke whose leaves are not all exactly the published ones is
+    /// refused before any entry changes; a publish that runs out of table
+    /// pages part way removes the leaves it already wrote.
+    pub fn apply(&mut self, request: InvalidationRequest) -> Result<DmaTablesApplied, IommuError> {
+        let requested = request.device();
+        let device = PciFunction {
+            segment: requested.segment,
+            bus: requested.bus,
+            device: requested.device,
+            function: requested.function,
+        };
+        device.validate()?;
+        if device != self.device {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let family_matches = matches!(
+            (self.format, request.family()),
+            (DmaTableFormat::VtdSecondLevel, IommuFamily::IntelVtd)
+                | (DmaTableFormat::AmdViMode4, IommuFamily::AmdVi)
+        );
+        if !family_matches {
+            return Err(IommuError::ForeignTable);
+        }
+        let PolicyPermissions { device_read, device_write } = request.permissions();
+        let permissions = DmaPermissions { device_read, device_write };
+        let (iova, length) = request.range();
+        let physical = request.physical_base();
+        if length == 0 || length & (PAGE_SIZE - 1) != 0 {
+            return Err(IommuError::InvalidPage);
+        }
+        if iova.checked_add(length).is_none() || physical.checked_add(length).is_none() {
+            return Err(IommuError::InvalidPage);
+        }
+        let pages = length / PAGE_SIZE;
+        let page = |index: u64| (iova + index * PAGE_SIZE, physical + index * PAGE_SIZE);
+        match request.kind() {
+            InvalidationKind::PublishMapping => {
+                for index in 0..pages {
+                    let (page_iova, page_physical) = page(index);
+                    if let Err(error) = self.map_page(device, page_iova, page_physical, permissions) {
+                        for done in 0..index {
+                            let (done_iova, done_physical) = page(done);
+                            // These leaves were written by this call and
+                            // nothing else has run since, so they match.
+                            let _ = self.unmap_page(device, done_iova, done_physical, permissions);
+                        }
+                        return Err(error);
+                    }
+                }
+                if !(0..pages).all(|index| {
+                    let (page_iova, page_physical) = page(index);
+                    self.contains_mapping(device, page_iova, page_physical, permissions)
+                }) {
+                    return Err(IommuError::CorruptTable);
+                }
+            }
+            InvalidationKind::RevokeMapping => {
+                if !(0..pages).all(|index| {
+                    let (page_iova, page_physical) = page(index);
+                    self.contains_mapping(device, page_iova, page_physical, permissions)
+                }) {
+                    return Err(IommuError::MappingMismatch);
+                }
+                for index in 0..pages {
+                    let (page_iova, page_physical) = page(index);
+                    self.unmap_page(device, page_iova, page_physical, permissions)?;
+                }
+                if (0..pages).any(|index| {
+                    let (page_iova, page_physical) = page(index);
+                    self.contains_mapping(device, page_iova, page_physical, permissions)
+                }) {
+                    return Err(IommuError::CorruptTable);
+                }
+            }
+        }
+        Ok(DmaTablesApplied {
+            request,
+            root: self.root_address(),
+            format: self.format,
+        })
     }
 
     /// Audit readback: the complete walk for `iova` ends at exactly
@@ -5813,7 +5952,7 @@ mod tests {
         let device = request.device();
 
         let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).unwrap();
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         // Exactly one write: IVT | domain-selective | DID 5, at IRO*16+8.
         assert_eq!(
             fake.writes,
@@ -5829,7 +5968,7 @@ mod tests {
         let (mut second, request) = pending_publish_on(0xfeda_0000, 5);
         let mut global = IotlbFake::translating(0xfeda_0000, 0x30_000);
         global.actual = VTD_IOTLB_ACTUAL_GLOBAL;
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut global, request, 4).unwrap();
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut global, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         assert_eq!(evidence.granularity(), VtdIotlbGranularity::Global);
         // Evidence minted for the second domain's request is refused by
         // the first domain (another instance), and a fresh flush for that
@@ -5839,7 +5978,7 @@ mod tests {
             Err(DmaError::InvalidationOutOfOrder)
         );
         let mut third = IotlbFake::translating(0xfeda_0000, 0x30_000);
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut third, request, 4).unwrap();
+        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut third, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         assert_eq!(second.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
     }
 
@@ -5875,7 +6014,7 @@ mod tests {
             let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
             mutate(&mut fake);
             assert_eq!(
-                flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+                flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
                 Some(expected),
                 "{name}"
             );
@@ -5887,7 +6026,7 @@ mod tests {
         let (_elsewhere, foreign_unit) = pending_publish_on(0xfedc_0000, 5);
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, foreign_unit, 4).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(foreign_unit), 4).err(),
             Some(IommuError::DeviceMismatch)
         );
         assert!(fake.writes.is_empty());
@@ -5896,14 +6035,14 @@ mod tests {
         let mut narrow = IotlbFake::translating(0xfedb_0000, 0x30_000);
         narrow.cap = 0;
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut narrow, wide_request, 4).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut narrow, DmaTablesApplied::host_test_fixture(wide_request), 4).err(),
             Some(IommuError::InvalidDomain)
         );
         assert!(narrow.writes.is_empty());
 
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 0).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 0).err(),
             Some(IommuError::InvalidPollBudget)
         );
         assert!(fake.writes.is_empty());
@@ -5912,7 +6051,7 @@ mod tests {
         revoke_vtd_root_table_verified(&mut owner);
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::BasesVerificationFailed)
         );
         assert!(fake.writes.is_empty());
@@ -5929,7 +6068,7 @@ mod tests {
         let mut stuck = IotlbFake::translating(0xfedd_0000, 0x30_000);
         stuck.clear_after = None;
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut stuck, request, 8).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut stuck, DmaTablesApplied::host_test_fixture(request), 8).err(),
             Some(IommuError::EnableTimeout)
         );
         assert_eq!(stuck.writes.len(), 1);
@@ -5937,11 +6076,11 @@ mod tests {
         // Completion on the last allowed poll is accepted; one later is not.
         let mut slow = IotlbFake::translating(0xfedd_0000, 0x30_000);
         slow.clear_after = Some(3);
-        assert!(flush_vtd_domain_iotlb(&owner, &root, &mut slow, request, 4).is_ok());
+        assert!(flush_vtd_domain_iotlb(&owner, &root, &mut slow, DmaTablesApplied::host_test_fixture(request), 4).is_ok());
         let mut slower = IotlbFake::translating(0xfedd_0000, 0x30_000);
         slower.clear_after = Some(4);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut slower, request, 4).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut slower, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::EnableTimeout)
         );
 
@@ -5951,7 +6090,7 @@ mod tests {
             let mut fake = IotlbFake::translating(0xfedd_0000, 0x30_000);
             fake.actual = actual;
             assert_eq!(
-                flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+                flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
                 Some(IommuError::DeviceMismatch)
             );
         }
@@ -5969,7 +6108,7 @@ mod tests {
         VTD_OWNERSHIP.reset();
         let mut fake = IotlbFake::translating(0xfede_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, request, 4).err(),
+            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::UnitBusy)
         );
         assert!(fake.writes.is_empty());
@@ -7650,7 +7789,7 @@ mod tests {
         let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
 
         let evidence = invalidate_amdvi_domain(
-            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
         )
         .unwrap();
         // Exactly the two commands, in order: all pages of domain 5
@@ -7671,7 +7810,7 @@ mod tests {
         // A second invalidation on the now-idle ring works and its
         // evidence cannot complete a request that is no longer pending.
         let again = invalidate_amdvi_domain(
-            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
         )
         .unwrap();
         assert_eq!(fake.executed.len(), 4);
@@ -7734,7 +7873,7 @@ mod tests {
             let mut fake = fresh(&ring);
             knob(&mut fake);
             let result = invalidate_amdvi_domain(
-                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, request, 8,
+                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
             );
             assert_eq!(result.map(|_| ()), Err(expected), "{name}");
             assert_eq!((fake.writes, fake.executed.len(), ring.tail()), (0, 0, 0), "{name}");
@@ -7750,14 +7889,14 @@ mod tests {
             invalidate_amdvi_domain(owner, &bases, fake, ring, &completion, phys, request, polls)
                 .map(|_| ())
         };
-        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, request, 0), Err(IommuError::InvalidPollBudget));
-        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, foreign_request, 8), Err(IommuError::DeviceMismatch));
+        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 0), Err(IommuError::InvalidPollBudget));
+        assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(foreign_request), 8), Err(IommuError::DeviceMismatch));
         for phys in [0, COMPLETION_PHYS + 4, 1 << 48] {
-            assert_eq!(call(&owner, &mut fake, &mut ring, phys, request, 8), Err(IommuError::InvalidPage));
+            assert_eq!(call(&owner, &mut fake, &mut ring, phys, DmaTablesApplied::host_test_fixture(request), 8), Err(IommuError::InvalidPage));
         }
         let mut other_unit = fresh(&ring);
         other_unit.base = 0xfed8_1000;
-        assert_eq!(call(&owner, &mut other_unit, &mut ring, COMPLETION_PHYS, request, 8), Err(IommuError::DeviceMismatch));
+        assert_eq!(call(&owner, &mut other_unit, &mut ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8), Err(IommuError::DeviceMismatch));
         assert_eq!((fake.writes, other_unit.writes, ring.tail()), (0, 0, 0));
 
         // A ring other than the published one.
@@ -7765,7 +7904,7 @@ mod tests {
         let mut other_ring = AmdViCommandBuffer::new(&mut other_page, RING_PHYS + 0x1000, 1, 48, 0).unwrap();
         let mut fake = fresh(&other_ring);
         assert_eq!(
-            call(&owner, &mut fake, &mut other_ring, COMPLETION_PHYS, request, 8),
+            call(&owner, &mut fake, &mut other_ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!((fake.writes, other_ring.tail()), (0, 0));
@@ -7774,7 +7913,7 @@ mod tests {
         revoke_amdvi_bases_verified(&mut owner);
         let mut fake = fresh(&ring);
         assert_eq!(
-            call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, request, 8),
+            call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8),
             Err(IommuError::BasesVerificationFailed)
         );
         assert_eq!((fake.writes, ring.tail()), (0, 0));
@@ -7795,7 +7934,7 @@ mod tests {
         // A stale marker left in the word must not count: it is cleared first.
         unsafe { completion.as_ptr().write_volatile(AMDVI_DOMAIN_INVALIDATION_MARKER) };
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut stalled, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+            invalidate_amdvi_domain(&owner, &bases, &mut stalled, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
@@ -7807,7 +7946,7 @@ mod tests {
         let mut lost = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
         lost.stores_completion = false;
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut lost, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+            invalidate_amdvi_domain(&owner, &bases, &mut lost, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
@@ -7819,10 +7958,171 @@ mod tests {
         let mut stuck_head = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
         stuck_head.head_advances = false;
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut stuck_head, &mut ring, &completion, COMPLETION_PHYS, request, 16)
+            invalidate_amdvi_domain(&owner, &bases, &mut stuck_head, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
         assert_eq!(completion.load(), AMDVI_DOMAIN_INVALIDATION_MARKER);
+    }
+
+    fn ledger_request(
+        vtd: bool,
+        iova: u64,
+        length: u64,
+    ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::DmaMappingLease, crate::dma_protection::InvalidationRequest) {
+        use crate::dma_protection::{DmaDomain, DmaPermissions, DomainIdLease};
+        let lease = DomainIdLease::host_test_fixture(AMD_BASE, 7);
+        let endpoint = if vtd {
+            crate::acpi_tables::TranslatedEndpoint::host_test_fixture(1, 0, 3, 0, AMD_BASE)
+        } else {
+            crate::acpi_tables::TranslatedEndpoint::host_test_fixture_amdvi(1, 0, 3, 0, AMD_BASE)
+        };
+        let mut domain = DmaDomain::<2>::new(&endpoint, lease, 48).unwrap();
+        let (lease, request) = domain
+            .map(iova, 0x40_000, length, DmaPermissions { device_read: true, device_write: true })
+            .unwrap();
+        (domain, lease, request)
+    }
+
+    const LEDGER_DEVICE: PciFunction = PciFunction { segment: 1, bus: 0, device: 3, function: 0 };
+    const LEDGER_RW: DmaPermissions = DmaPermissions { device_read: true, device_write: true };
+
+    #[test]
+    fn applied_tables_publish_then_revoke_exactly_the_ledger_range() {
+        use crate::dma_protection::InvalidationCompletion;
+        let mut pages = [const { IommuTablePage::zeroed() }; 6];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000, 0x14_000, 0x15_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4, LEDGER_DEVICE, &mut frames, &physical, 48,
+        )
+        .unwrap();
+        // An unrelated mapping that the ledger request must not touch.
+        tables.map_page(LEDGER_DEVICE, 0x9000, 0x90_000, LEDGER_RW).unwrap();
+
+        let (mut domain, lease, publish) = ledger_request(false, 0x1000, 0x2000);
+        let applied = tables.apply(publish).unwrap();
+        assert_eq!(applied.request(), publish);
+        assert_eq!(applied.root_address(), 0x10_000);
+        assert_eq!(applied.format(), DmaTableFormat::AmdViMode4);
+        assert!(tables.contains_mapping(LEDGER_DEVICE, 0x1000, 0x40_000, LEDGER_RW));
+        assert!(tables.contains_mapping(LEDGER_DEVICE, 0x2000, 0x41_000, LEDGER_RW));
+        assert!(!tables.contains_mapping(LEDGER_DEVICE, 0x3000, 0x42_000, LEDGER_RW));
+        // Applying the same publish again finds the leaves present.
+        assert_eq!(tables.apply(publish).err(), Some(IommuError::EntryAlreadyPresent));
+        assert!(tables.contains_mapping(LEDGER_DEVICE, 0x2000, 0x41_000, LEDGER_RW));
+        domain
+            .record_invalidation_complete(AmdViDomainInvalidated::host_test_fixture(publish, AMD_BASE))
+            .unwrap();
+
+        let revoke = domain.unmap(lease).unwrap();
+        let applied = tables.apply(revoke).unwrap();
+        assert_eq!(applied.request(), revoke);
+        assert!(!tables.contains_mapping(LEDGER_DEVICE, 0x1000, 0x40_000, LEDGER_RW));
+        assert!(!tables.contains_mapping(LEDGER_DEVICE, 0x2000, 0x41_000, LEDGER_RW));
+        assert!(tables.contains_mapping(LEDGER_DEVICE, 0x9000, 0x90_000, LEDGER_RW));
+        // A second revoke finds no published leaves and changes nothing.
+        assert_eq!(tables.apply(revoke).err(), Some(IommuError::MappingMismatch));
+        assert!(matches!(
+            domain.record_invalidation_complete(AmdViDomainInvalidated::host_test_fixture(revoke, AMD_BASE)),
+            Ok(InvalidationCompletion::Revoked(_))
+        ));
+    }
+
+    #[test]
+    fn applied_tables_refuse_before_any_entry_changes() {
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+
+        // Another device's tables.
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut frames = pages.each_mut();
+        let other = PciFunction { function: 1, ..LEDGER_DEVICE };
+        let mut tables =
+            DmaPageTables::with_format(DmaTableFormat::AmdViMode4, other, &mut frames, &physical, 48)
+                .unwrap();
+        let (_, _, publish) = ledger_request(false, 0x1000, 0x1000);
+        assert_eq!(tables.apply(publish).err(), Some(IommuError::DeviceMismatch));
+        assert!(!tables.contains_mapping(other, 0x1000, 0x40_000, LEDGER_RW));
+
+        // The other family's table encoding, both ways round.
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut frames = pages.each_mut();
+        let mut vtd_tables = DmaPageTables::new(LEDGER_DEVICE, &mut frames, &physical, 48).unwrap();
+        assert_eq!(vtd_tables.apply(publish).err(), Some(IommuError::ForeignTable));
+        assert!(!vtd_tables.contains_mapping(LEDGER_DEVICE, 0x1000, 0x40_000, LEDGER_RW));
+        let (_, _, vtd_publish) = ledger_request(true, 0x1000, 0x1000);
+        assert!(vtd_tables.apply(vtd_publish).is_ok());
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut frames = pages.each_mut();
+        let mut amd_tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4, LEDGER_DEVICE, &mut frames, &physical, 48,
+        )
+        .unwrap();
+        assert_eq!(amd_tables.apply(vtd_publish).err(), Some(IommuError::ForeignTable));
+
+        // A revoke whose second leaf is not the published one clears
+        // neither leaf.
+        let (mut domain, lease, publish) = ledger_request(false, 0x1000, 0x2000);
+        amd_tables.map_page(LEDGER_DEVICE, 0x1000, 0x40_000, LEDGER_RW).unwrap();
+        amd_tables
+            .map_page(LEDGER_DEVICE, 0x2000, 0x41_000, DmaPermissions { device_read: true, device_write: false })
+            .unwrap();
+        domain
+            .record_invalidation_complete(AmdViDomainInvalidated::host_test_fixture(publish, AMD_BASE))
+            .unwrap();
+        let revoke = domain.unmap(lease).unwrap();
+        assert_eq!(amd_tables.apply(revoke).err(), Some(IommuError::MappingMismatch));
+        assert!(amd_tables.contains_mapping(LEDGER_DEVICE, 0x1000, 0x40_000, LEDGER_RW));
+    }
+
+    #[test]
+    fn applied_publish_that_runs_out_of_tables_removes_its_own_leaves() {
+        // Four table pages hold one complete walk; the second page of a
+        // range across a 2-MiB boundary needs a fifth.
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4, LEDGER_DEVICE, &mut frames, &physical, 48,
+        )
+        .unwrap();
+        let (_, _, publish) = ledger_request(false, 0x1f_f000, 0x2000);
+        assert_eq!(tables.apply(publish).err(), Some(IommuError::TableFull));
+        assert!(!tables.contains_mapping(LEDGER_DEVICE, 0x1f_f000, 0x40_000, LEDGER_RW));
+        assert!(!tables.contains_mapping(LEDGER_DEVICE, 0x20_0000, 0x41_000, LEDGER_RW));
+    }
+
+    #[test]
+    fn invalidation_producers_refuse_tables_of_the_other_family() {
+        let _state = amdvi_state_guard();
+        // AMD-Vi producer handed a request applied to VT-d tables.
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let (_, request) = amd_pending_publish(AMD_BASE, 5);
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        let foreign = DmaTablesApplied { request, root: 0x1000, format: DmaTableFormat::VtdSecondLevel };
+        assert_eq!(
+            invalidate_amdvi_domain(&owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, foreign, 8)
+                .err(),
+            Some(IommuError::ForeignTable)
+        );
+        assert!(fake.executed.is_empty());
+        assert_eq!(ring.tail(), 0);
+        drop(owner);
+
+        // VT-d producer handed a request applied to AMD-Vi tables.
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (vtd_owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (_, request) = pending_publish_on(0xfeda_0000, 5);
+        let mut iotlb = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        let foreign = DmaTablesApplied { request, root: 0x1000, format: DmaTableFormat::AmdViMode4 };
+        assert_eq!(
+            flush_vtd_domain_iotlb(&vtd_owner, &root, &mut iotlb, foreign, 4).err(),
+            Some(IommuError::ForeignTable)
+        );
+        assert!(iotlb.writes.is_empty());
     }
 }

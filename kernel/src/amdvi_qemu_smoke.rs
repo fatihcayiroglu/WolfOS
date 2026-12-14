@@ -31,7 +31,7 @@ use crate::iommu_backend::{
     AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
     AmdViBasesVerified, AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget,
-    AmdViUnitOwner, DeclaredUnit, DmaPageTables,
+    AmdViUnitOwner, DeclaredUnit, DmaPageTables, DmaTablesApplied,
     DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
     claim_amdvi_unit, enable_amdvi_unit_os_after_bases_verified, invalidate_amdvi_domain,
     publish_and_verify_amdvi_bases, revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
@@ -169,13 +169,13 @@ fn submit_with_completion(
         && unsafe { completion.read_volatile() } == marker
 }
 
-/// Complete one ledger request with sealed AMD-Vi domain-invalidation
-/// evidence (ADR-0152). A refused or timed-out invalidation is recorded
+/// Complete one ledger request, already applied to the page tables
+/// (ADR-0153), with sealed AMD-Vi domain-invalidation evidence (ADR-0152). A refused or timed-out invalidation is recorded
 /// failed, so the ledger keeps the range reserved and denies access.
 #[allow(clippy::too_many_arguments)]
 fn sealed_invalidate(
     domain: &mut DmaDomain<1>,
-    request: crate::dma_protection::InvalidationRequest,
+    applied: DmaTablesApplied,
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
     window: &mut IommuMmioWindow<'_>,
@@ -184,6 +184,7 @@ fn sealed_invalidate(
     completion_phys: u64,
     name: &str,
 ) -> Option<InvalidationCompletion> {
+    let request = applied.request();
     match invalidate_amdvi_domain(
         owner,
         bases,
@@ -191,7 +192,7 @@ fn sealed_invalidate(
         commands,
         completion,
         completion_phys,
-        request,
+        applied,
         MAX_REGISTER_POLLS,
     ) {
         Ok(evidence) => match domain.record_invalidation_complete(evidence) {
@@ -500,13 +501,13 @@ fn prove_dma_revocation(
         52,
     )
     .and_then(|mut tables| {
-        tables.map_page(device, REVOKED_IOVA, target_phys, read_write)?;
+        // ADR-0153: only the observer alias is mapped directly. The revoked
+        // IOVA is the ledgered mapping and reaches the tables through
+        // `DmaPageTables::apply`, right before its sealed invalidation.
         tables.map_page(device, OBSERVER_IOVA, target_phys, read_write)?;
-        // Audit readbacks: both walks must end at exactly the leaves
-        // map_page just wrote.
-        if !tables.contains_mapping(device, REVOKED_IOVA, target_phys, read_write)
-            || !tables.contains_mapping(device, OBSERVER_IOVA, target_phys, read_write)
-        {
+        // Audit readback: the walk must end at exactly the leaf map_page
+        // just wrote.
+        if !tables.contains_mapping(device, OBSERVER_IOVA, target_phys, read_write) {
             return Err(IommuError::CorruptTable);
         }
         Ok(tables)
@@ -672,10 +673,10 @@ fn prove_dma_revocation(
             |commands, head| commands.invalidate_device_table_entry(device, head),
         )
         && match (&mut ledger, &bases) {
-            (Ok((domain, _, request)), Ok(verified)) => {
-                sealed_invalidate(
+            (Ok((domain, _, request)), Ok(verified)) => match tables.apply(*request) {
+                Ok(applied) => sealed_invalidate(
                     domain,
-                    *request,
+                    applied,
                     &owner,
                     verified,
                     window,
@@ -684,8 +685,13 @@ fn prove_dma_revocation(
                     completion_phys,
                     "publish",
                 ) == Some(InvalidationCompletion::Published)
-                    && domain.permits_access(policy_device, REVOKED_IOVA, PAGE_BYTES, DmaAccess::DeviceRead)
-            }
+                    && domain.permits_access(policy_device, REVOKED_IOVA, PAGE_BYTES, DmaAccess::DeviceRead),
+                Err(error) => {
+                    let _ = domain.record_invalidation_failed(*request);
+                    serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL apply_publish={error:?}\n"));
+                    false
+                }
+            },
             _ => false,
         };
 
@@ -724,11 +730,18 @@ fn prove_dma_revocation(
     };
 
     // 2. Hazard control: clear the leaf without invalidating. A cached
-    // translation that is still used shows the proof is not vacuous.
-    let leaf_cleared = revoke_request.is_some()
-        && tables
-            .unmap_page(device, REVOKED_IOVA, target_phys, read_write)
-            .is_ok();
+    // translation that is still used shows the proof is not vacuous. The
+    // leaf is cleared by applying the ledger's revoke to the tables
+    // (ADR-0153), whose result is what the sealed invalidation consumes.
+    let revoke_applied = revoke_request.and_then(|request| match tables.apply(request) {
+        Ok(applied) => Some(applied),
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL apply_revoke={error:?}\n"));
+            None
+        }
+    });
+    let leaf_cleared = revoke_applied.is_some()
+        && !tables.contains_mapping(device, REVOKED_IOVA, target_phys, read_write);
     let hazard_observed = leaf_cleared
         && {
             target.write(SOURCE_OFFSET, pattern(HAZARD_SOURCE_KEY));
@@ -753,11 +766,11 @@ fn prove_dma_revocation(
     // ADR-0152: the revoke goes through the ledger; its sealed whole-domain
     // invalidation is what completes it.
     let invalidated = hazard_observed
-        && match (&mut ledger, &bases, revoke_request) {
-            (Ok((domain, _, _)), Ok(verified), Some(request)) => {
+        && match (&mut ledger, &bases, revoke_applied) {
+            (Ok((domain, _, _)), Ok(verified), Some(applied)) => {
                 let revoked = sealed_invalidate(
                     domain,
-                    request,
+                    applied,
                     &owner,
                     verified,
                     window,

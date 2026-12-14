@@ -165,6 +165,7 @@ impl From<AmdViDomainInvalidated> for InvalidationEvidence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidationRequest {
     kind: InvalidationKind,
+    family: IommuFamily,
     device: PciDevice,
     domain_id: u16,
     domain_instance: u64,
@@ -181,6 +182,11 @@ pub struct InvalidationRequest {
 impl InvalidationRequest {
     pub const fn kind(self) -> InvalidationKind {
         self.kind
+    }
+
+    /// The IOMMU family of the domain that issued the request (ADR-0153).
+    pub const fn family(self) -> IommuFamily {
+        self.family
     }
 
     pub const fn device(self) -> PciDevice {
@@ -502,6 +508,7 @@ impl<const N: usize> DmaDomain<N> {
     ) -> InvalidationRequest {
         InvalidationRequest {
             kind,
+            family: self.family,
             device: self.device,
             domain_id: self.domain_id,
             domain_instance: self.instance,

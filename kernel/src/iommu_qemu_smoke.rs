@@ -215,20 +215,29 @@ fn recover_edu_dma_controls(
     restored
 }
 
-/// Program one mapping change, then prove its invalidation through the
-/// sealed backend producer. The policy ledger accepts the completion only
-/// with that producer's evidence for this exact request (ADR-0140); any
-/// failure, before or after the flush write, records the request failed.
+/// Apply one ledger request to the page tables, run the caller's extra
+/// programming, then prove the invalidation through the sealed backend
+/// producer. The flush consumes the tables' proof that the change is
+/// already in place (ADR-0153), and the policy ledger accepts the
+/// completion only with that producer's evidence for this exact request
+/// (ADR-0140); any failure, before or after the flush write, records the
+/// request failed.
 fn complete_test_invalidation<'w>(
     domain: &mut DmaDomain<1>,
     request: InvalidationRequest,
+    tables: &mut DmaPageTables<'_>,
     window: &mut IommuMmioWindow<'w>,
     owner: &mut VtdUnitOwner,
     root: VtdRootTableVerified,
-    program: impl FnOnce(&mut IommuMmioWindow<'w>, &mut VtdUnitOwner) -> Result<(), SetupError>,
+    program: impl FnOnce(
+        &DmaPageTables<'_>,
+        &mut IommuMmioWindow<'w>,
+        &mut VtdUnitOwner,
+    ) -> Result<(), SetupError>,
 ) -> Result<(InvalidationCompletion, VtdIotlbGranularity), SetupError> {
-    let flushed = program(window, owner).and_then(|()| {
-        flush_vtd_domain_iotlb(owner, &root, window, request, MAX_REGISTER_POLLS)
+    let flushed = tables.apply(request).map_err(SetupError::from).and_then(|applied| {
+        program(tables, window, owner)?;
+        flush_vtd_domain_iotlb(owner, &root, window, applied, MAX_REGISTER_POLLS)
             .map_err(SetupError::from)
     });
     match flushed {
@@ -327,10 +336,9 @@ fn verify_mapping_revocation(
             policy_permissions,
         )?;
         let (_, publish_granularity) = complete_test_invalidation(
-            &mut domain, publish, window, owner, root, |window, owner| {
-            tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+            &mut domain, publish, tables, window, owner, root, |tables, window, owner| {
             // Audit readback before translation is enabled: the walk
-            // must end at exactly the leaf map_page just wrote.
+            // must end at exactly the leaf the applied publish wrote.
             if !tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)
             {
                 return Err(SetupError::Register(IommuError::CorruptTable));
@@ -383,8 +391,11 @@ fn verify_mapping_revocation(
 
         let revoke = domain.unmap(lease)?;
         let (InvalidationCompletion::Revoked(released), revoke_granularity) = complete_test_invalidation(
-            &mut domain, revoke, window, owner, root, |_, _| {
-            tables.unmap_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
+            &mut domain, revoke, tables, window, owner, root, |tables, _, _| {
+            // The applied revoke cleared exactly this leaf.
+            if tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions) {
+                return Err(SetupError::Register(IommuError::CorruptTable));
+            }
             Ok(())
         })? else {
             return Err(SetupError::Device);

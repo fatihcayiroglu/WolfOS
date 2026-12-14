@@ -461,6 +461,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   undrained ring or bad completion address); `DmaDomain` is family-bound
   and refuses cross-family evidence; the AMD-Vi QEMU proof publishes and
   revokes through the ledger.
+- feat/dma-tables-before-invalidation (ADR-0153, stacked on ADR-0152):
+  `DmaPageTables::apply(request)` mints sealed `DmaTablesApplied`; both
+  invalidation producers consume it, so a flush can only follow the table
+  change it publishes or revokes. Requests carry their IOMMU family.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
