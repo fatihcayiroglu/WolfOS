@@ -68,13 +68,17 @@ MCFG_REGION = re.compile(
 )
 
 
-OWNERSHIP = re.compile(r"WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=(\d+) iommu_units=(\d+)")
+OWNERSHIP = re.compile(
+    r"WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=(\d+) iommu_units=(\d+) hpet_blocks=(\d+)"
+)
 
 
 def validate_mcfg_ownership(output: str, iommu_units: int) -> bool:
     """ECAM was checked against every owned register window before any
     configuration read (ADR-0131). On q35 those are the local APIC, the
-    one I/O APIC and each declared IOMMU unit, so the count is exact."""
+    one I/O APIC, each declared IOMMU unit and the one HPET block QEMU
+    declares at the kernel clock's fixed address (ADR-0136), so the
+    count is exact."""
     lines = output.splitlines()
     owners = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_ACPI_MCFG_OWNERSHIP")]
     probes = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_ECAM_PROBE")]
@@ -82,7 +86,8 @@ def validate_mcfg_ownership(output: str, iommu_units: int) -> bool:
         return False
     match = OWNERSHIP.fullmatch(lines[owners[0]])
     return (match is not None and int(match.group(2)) == iommu_units
-            and int(match.group(1)) == 2 + iommu_units)
+            and int(match.group(3)) == 1
+            and int(match.group(1)) == 3 + iommu_units)
 
 
 ECAM_PROBE = re.compile(

@@ -33,7 +33,7 @@ IR_ENABLE_LINE = (
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
-WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=3 iommu_units=1
+WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=4 iommu_units=1 hpet_blocks=1
 WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=0x29c08086 legacy_class_rev=0x06000000 match=1 ext_header=0x00000000 readonly=1 unmapped=1
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
@@ -285,13 +285,16 @@ class TestIommuSmoke(unittest.TestCase):
 
     def test_ecam_must_be_checked_against_owned_registers_first(self):
         self.assertTrue(smoke.validate_mcfg_ownership(COMPLETE_SERIAL, 1))
-        owned = "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=3 iommu_units=1"
+        owned = "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=4 iommu_units=1 hpet_blocks=1"
         probe = next(line for line in COMPLETE_SERIAL.splitlines() if line.startswith("WOLFOS_ECAM_PROBE"))
         for output in (
             COMPLETE_SERIAL.replace(owned + "\n", ""),
             COMPLETE_SERIAL + owned + "\n",
             COMPLETE_SERIAL.replace(owned + "\n", "").replace(probe, probe + "\n" + owned),
-            COMPLETE_SERIAL.replace(owned, owned.replace("windows=3", "windows=2")),
+            COMPLETE_SERIAL.replace(owned, owned.replace("windows=4", "windows=3")),
+            COMPLETE_SERIAL.replace(owned, owned.replace("hpet_blocks=1", "hpet_blocks=0")),
+            COMPLETE_SERIAL.replace(owned, owned.replace("hpet_blocks=1", "hpet_blocks=2")),
+            COMPLETE_SERIAL.replace(owned, owned.replace(" hpet_blocks=1", "")),
             COMPLETE_SERIAL.replace(owned, owned.replace("iommu_units=1", "iommu_units=0")),
             COMPLETE_SERIAL.replace(owned, "WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=unrecorded_owner ecam=0"),
             COMPLETE_SERIAL.replace(owned, "WOLFOS_ACPI_MCFG_OWNERSHIP status=conflict segment=0 base=0xb0000000 window=0xb0000000+0x1000 ecam=0"),

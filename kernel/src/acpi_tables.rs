@@ -26,6 +26,7 @@ pub enum TableError {
     TooManyProcessors,
     InvalidTpm2,
     InvalidMcfg,
+    InvalidHpet,
 }
 
 pub struct Sdt<'a> {
@@ -809,9 +810,69 @@ impl MmioWindow {
     }
 }
 
+/// HPET event timer blocks kept from firmware; more refuses ECAM.
+pub const MAX_HPET_BLOCKS: usize = 8;
+
+/// One HPET event timer block's register space (IA-PC HPET: 1 KiB).
+pub const HPET_REGISTER_BLOCK: u64 = 0x400;
+
 /// Upper bound on owned register windows: one local APIC, the
-/// recorded I/O APICs and up to 32 IOMMU units (DMAR plus IVRS).
-pub const MAX_OWNED_WINDOWS: usize = 1 + MAX_RECORDED_IO_APICS + 32;
+/// recorded I/O APICs, up to 32 IOMMU units (DMAR plus IVRS), the
+/// firmware HPET blocks and the HPET block the kernel maps itself.
+pub const MAX_OWNED_WINDOWS: usize = 1 + MAX_RECORDED_IO_APICS + 32 + MAX_HPET_BLOCKS + 1;
+
+/// Parse an HPET table and return its event timer block's base.
+/// Layout from the ACPI table definitions saved as
+/// `refs/linux-v6.12/actbl1.h` (`struct acpi_table_hpet`, packed):
+/// ID at 36, a Generic Address Structure at 40 (address space at 40,
+/// 64-bit address at 44), sequence at 52, minimum tick at 53, flags
+/// at 55; 56 bytes. Only a system-memory address is accepted.
+pub fn parse_hpet(table: &Sdt<'_>) -> Result<u64, TableError> {
+    const SPACE_SYSTEM_MEMORY: u8 = 0;
+    if table.signature != *b"HPET" {
+        return Err(TableError::WrongSignature);
+    }
+    let bytes = table.bytes.get(..56).ok_or(TableError::InvalidHpet)?;
+    let base = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+    if bytes[40] != SPACE_SYSTEM_MEMORY || base == 0 || base.checked_add(HPET_REGISTER_BLOCK).is_none() {
+        return Err(TableError::InvalidHpet);
+    }
+    Ok(base)
+}
+
+/// Every HPET block the firmware declared, or a record that one
+/// could not be kept or read.
+pub struct HpetBlocks {
+    bases: [u64; MAX_HPET_BLOCKS],
+    count: usize,
+    unrecorded: bool,
+}
+
+impl HpetBlocks {
+    pub const fn new() -> Self {
+        Self { bases: [0; MAX_HPET_BLOCKS], count: 0, unrecorded: false }
+    }
+
+    pub fn observe(&mut self, table: &Sdt<'_>) {
+        match (parse_hpet(table), self.bases.get_mut(self.count)) {
+            (Ok(base), Some(slot)) => {
+                *slot = base;
+                self.count += 1;
+            }
+            _ => self.unrecorded = true,
+        }
+    }
+
+    /// The declared bases, or `None` when one was malformed or did
+    /// not fit.
+    pub fn bases(&self) -> Option<&[u64]> {
+        if self.unrecorded {
+            None
+        } else {
+            Some(&self.bases[..self.count])
+        }
+    }
+}
 
 /// Length assumed for one IOMMU unit's register set. VT-d declares at
 /// least one 4 KiB page and AMD-Vi more than one; 64 KiB is larger
@@ -849,6 +910,11 @@ impl OwnedWindows {
     /// One declared IOMMU unit's register set.
     pub fn add_iommu(&mut self, register_base: u64) {
         self.push(MmioWindow::pages(register_base, IOMMU_WINDOW_ASSUMED));
+    }
+
+    /// One HPET event timer block.
+    pub fn add_hpet(&mut self, base: u64) {
+        self.push(MmioWindow::pages(base, HPET_REGISTER_BLOCK));
     }
 
     /// Some owner could not be listed (for example a firmware table
@@ -1823,6 +1889,95 @@ mod tests {
         let over = build(MAX_RECORDED_IO_APICS + 1);
         assert_eq!(over.io_apics, MAX_RECORDED_IO_APICS + 1);
         assert_eq!(over.io_apic_bases(), None);
+    }
+
+    /// An HPET table as QEMU 8.2.2 `build_hpet` writes it: block ID
+    /// 0x8086a201, a system-memory GAS at 0xfed00000, then zeros.
+    fn hpet(space: u8, base: u64, length: usize) -> [u8; 128] {
+        let mut bytes = sdt(b"HPET", length);
+        bytes[8] = 1;
+        bytes[36..40].copy_from_slice(&0x8086_a201_u32.to_le_bytes());
+        bytes[40] = space;
+        bytes[44..52].copy_from_slice(&base.to_le_bytes());
+        checksum(&mut bytes[..length]);
+        bytes
+    }
+
+    fn hpet_table(bytes: &[u8], length: usize) -> Sdt<'_> {
+        Sdt { signature: *b"HPET", bytes: &bytes[..length] }
+    }
+
+    #[test]
+    fn hpet_as_qemu_builds_it_names_one_system_memory_block() {
+        let bytes = hpet(0, 0xfed0_0000, 56);
+        assert_eq!(parse_hpet(&hpet_table(&bytes, 56)), Ok(0xfed0_0000));
+        assert_eq!(
+            parse_hpet(&Sdt { signature: *b"HPEU", bytes: &bytes[..56] }),
+            Err(TableError::WrongSignature)
+        );
+        assert_eq!(parse_hpet(&hpet_table(&bytes, 55)), Err(TableError::InvalidHpet));
+        // I/O space, a zero base, or a block running off the top.
+        for (space, base) in [(1, 0xfed0_0000), (0, 0), (0, u64::MAX - 0x3ff)] {
+            let bad = hpet(space, base, 56);
+            assert_eq!(parse_hpet(&hpet_table(&bad, 56)), Err(TableError::InvalidHpet), "{space} {base:#x}");
+        }
+        assert_eq!(parse_hpet(&hpet_table(&hpet(0, u64::MAX - 0x400, 56), 56)), Ok(u64::MAX - 0x400));
+    }
+
+    #[test]
+    fn hpet_blocks_are_kept_or_the_set_is_unknown() {
+        let good = hpet(0, 0xfed0_0000, 56);
+        let mut blocks = HpetBlocks::new();
+        assert_eq!(blocks.bases(), Some(&[][..]));
+        blocks.observe(&hpet_table(&good, 56));
+        assert_eq!(blocks.bases(), Some(&[0xfed0_0000][..]));
+        let bad = hpet(1, 0xfed0_0000, 56);
+        blocks.observe(&hpet_table(&bad, 56));
+        assert_eq!(blocks.bases(), None);
+
+        let mut full = HpetBlocks::new();
+        for _ in 0..MAX_HPET_BLOCKS {
+            full.observe(&hpet_table(&good, 56));
+        }
+        assert_eq!(full.bases().map(<[u64]>::len), Some(MAX_HPET_BLOCKS));
+        full.observe(&hpet_table(&good, 56));
+        assert_eq!(full.bases(), None);
+    }
+
+    #[test]
+    fn ecam_must_not_alias_an_hpet_block() {
+        let madt = MadtSummary {
+            local_apic_phys: 0xfee0_0000,
+            flags: 0,
+            enabled_lapic: 1,
+            enabled_x2apic: 0,
+            online_capable: 0,
+            io_apics: 0,
+            entries: 1,
+            io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+        };
+        let mut owned = OwnedWindows::from_madt(&madt);
+        owned.add_hpet(0xfed0_0000);
+        assert_eq!(
+            owned.windows().unwrap()[1],
+            MmioWindow { base: 0xfed0_0000, length: 0x1000 }
+        );
+        // A block that straddles a page boundary owns both pages.
+        owned.add_hpet(0xfed1_0e00);
+        assert_eq!(
+            owned.windows().unwrap()[2],
+            MmioWindow { base: 0xfed1_0000, length: 0x2000 }
+        );
+        let clear = mcfg(&[(0xb000_0000, 0, 0, 255)]);
+        let clear = parse_mcfg_bytes(&clear, 60).unwrap();
+        assert_eq!(ecam_mmio_conflict(&clear, owned.windows().unwrap()), None);
+        // One bus of ECAM is 1 MiB: bus 0 at 0xfed00000 covers the block.
+        let alias = mcfg(&[(0xfed0_0000, 0, 0, 0)]);
+        let alias = parse_mcfg_bytes(&alias, 60).unwrap();
+        assert_eq!(
+            ecam_mmio_conflict(&alias, owned.windows().unwrap()).map(|(_, window)| window.base),
+            Some(0xfed0_0000)
+        );
     }
 
     #[test]

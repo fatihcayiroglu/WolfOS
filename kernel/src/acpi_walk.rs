@@ -11,7 +11,7 @@ use crate::acpi_layout::RsdpInfo;
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
-    ecam_mmio_conflict, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::iommu_backend::PciFunction;
@@ -119,6 +119,7 @@ fn discover_inner(
     let mut ivrs_declared = DeclaredUnits::ivrs();
     let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     let mut tpm2 = Tpm2Discovery::Absent;
+    let mut hpet = HpetBlocks::new();
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
@@ -139,6 +140,7 @@ fn discover_inner(
         };
         match &table.signature {
             b"TPM2" => tpm2.observe(&table),
+            b"HPET" => hpet.observe(&table),
             b"MCFG" => {
                 mcfg_tables += 1;
                 mcfg = Some(parse_mcfg(&table));
@@ -392,7 +394,7 @@ fn discover_inner(
             // ADR-0131: no configuration read goes through a region that
             // aliases interrupt or IOMMU registers, or while any owner
             // of such registers is unknown.
-            if ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared)
+            if ecam_clear_of_owned_mmio(&summary, madt.as_ref(), &dmar_declared, &ivrs_declared, &hpet)
                 && (!probe_host_bridge_ecam(hhdm, memmap, &summary)
                     || !crate::pcie_port_report::report(hhdm, memmap, &summary)
                     || !crate::driver_security::kernel_pci_config::report_endpoint_paths(
@@ -500,6 +502,7 @@ fn ecam_clear_of_owned_mmio(
     madt: Option<&MadtSummary>,
     dmar: &DeclaredUnits,
     ivrs: &DeclaredUnits,
+    hpet: &HpetBlocks,
 ) -> bool {
     let Some(madt) = madt else {
         serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=no_madt ecam=0");
@@ -514,6 +517,25 @@ fn ecam_clear_of_owned_mmio(
             owned.add_iommu(unit.register_base);
         }
     }
+    // Every firmware HPET block, and the block the kernel's clock maps
+    // at its fixed address whether or not firmware declared it
+    // (ADR-0136). A malformed or surplus HPET table leaves the set
+    // unknown.
+    let hpet_blocks = match hpet.bases() {
+        Some(bases) => {
+            for &base in bases {
+                owned.add_hpet(base);
+            }
+            if !bases.contains(&crate::hpet_clock::HPET_MMIO_BASE) {
+                owned.add_hpet(crate::hpet_clock::HPET_MMIO_BASE);
+            }
+            bases.len()
+        }
+        None => {
+            owned.mark_incomplete();
+            0
+        }
+    };
     let Some(windows) = owned.windows() else {
         serial::write_line("WOLFOS_ACPI_MCFG_OWNERSHIP status=unknown reason=unrecorded_owner ecam=0");
         return false;
@@ -528,8 +550,8 @@ fn ecam_clear_of_owned_mmio(
         }
         None => {
             serial::write_fmt(format_args!(
-                "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows={} iommu_units={}\n",
-                windows.len(), dmar.iter().count() + ivrs.iter().count(),
+                "WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows={} iommu_units={} hpet_blocks={}\n",
+                windows.len(), dmar.iter().count() + ivrs.iter().count(), hpet_blocks,
             ));
             true
         }

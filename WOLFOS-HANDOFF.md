@@ -376,6 +376,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `TableAudit` / `MappingAudit`, built only inside `dma_validator`
   after the `contains_*` readbacks pass. No gate takes a bare count in
   a kernel build any more.
+- feat/hpet-mmio-ownership (ADR-0136, stacked on sealed table audits)
+  adds every ACPI HPET block, plus the kernel clock's fixed HPET block,
+  to the windows that ECAM must not alias. The ownership line gains
+  `hpet_blocks=N`, and the q35 validators require `hpet_blocks=1`,
+  `windows = 3 + iommu_units`. TPM MMIO is still not covered.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
