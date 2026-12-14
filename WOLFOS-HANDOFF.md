@@ -465,6 +465,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   `DmaPageTables::apply(request)` mints sealed `DmaTablesApplied`; both
   invalidation producers consume it, so a flush can only follow the table
   change it publishes or revokes. Requests carry their IOMMU family.
+- feat/invalidation-live-translation (ADR-0154, stacked on ADR-0153): the
+  AMD-Vi producer needs the device table at the verified base whose entry
+  routes the domain to the applied tables; the VT-d producer needs the
+  verified root table, the context table it names for the bus, and a
+  context entry routing the domain to the applied tables.
 
 ## Local toolchain findings (2026-12-11, this machine)
 

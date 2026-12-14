@@ -226,6 +226,7 @@ fn complete_test_invalidation<'w>(
     domain: &mut DmaDomain<1>,
     request: InvalidationRequest,
     tables: &mut DmaPageTables<'_>,
+    paths: (&VtdRootTable<'_>, &VtdContextTable<'_>),
     window: &mut IommuMmioWindow<'w>,
     owner: &mut VtdUnitOwner,
     root: VtdRootTableVerified,
@@ -237,7 +238,7 @@ fn complete_test_invalidation<'w>(
 ) -> Result<(InvalidationCompletion, VtdIotlbGranularity), SetupError> {
     let flushed = tables.apply(request).map_err(SetupError::from).and_then(|applied| {
         program(tables, window, owner)?;
-        flush_vtd_domain_iotlb(owner, &root, window, applied, MAX_REGISTER_POLLS)
+        flush_vtd_domain_iotlb(owner, &root, window, paths.0, paths.1, applied, MAX_REGISTER_POLLS)
             .map_err(SetupError::from)
     });
     match flushed {
@@ -295,6 +296,8 @@ fn verify_mapping_revocation(
     unit: DeclaredUnit,
     owner: &mut VtdUnitOwner,
     root: VtdRootTableVerified,
+    root_table: &VtdRootTable<'_>,
+    context_table: &VtdContextTable<'_>,
 ) -> Result<(), SetupError> {
     if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
         return Err(SetupError::Device);
@@ -336,7 +339,7 @@ fn verify_mapping_revocation(
             policy_permissions,
         )?;
         let (_, publish_granularity) = complete_test_invalidation(
-            &mut domain, publish, tables, window, owner, root, |tables, window, owner| {
+            &mut domain, publish, tables, (root_table, context_table), window, owner, root, |tables, window, owner| {
             // Audit readback before translation is enabled: the walk
             // must end at exactly the leaf the applied publish wrote.
             if !tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)
@@ -391,7 +394,7 @@ fn verify_mapping_revocation(
 
         let revoke = domain.unmap(lease)?;
         let (InvalidationCompletion::Revoked(released), revoke_granularity) = complete_test_invalidation(
-            &mut domain, revoke, tables, window, owner, root, |tables, _, _| {
+            &mut domain, revoke, tables, (root_table, context_table), window, owner, root, |tables, _, _| {
             // The applied revoke cleared exactly this leaf.
             if tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions) {
                 return Err(SetupError::Register(IommuError::CorruptTable));
@@ -829,8 +832,8 @@ fn program_root_and_invalidate(
         if !context_table.contains_second_level(device, TEST_DOMAIN, tables.root_address()) {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
-        drop(root_table);
-        drop(context_table);
+        // ADR-0154: both tables stay borrowed for the revocation proof, so
+        // every flush can check the live root -> context -> table path.
 
         // Sealed publication: idle GSTS, RTADDR write, SRTP alone,
         // RTPS on two consecutive reads, RTADDR readback, global
@@ -849,7 +852,7 @@ fn program_root_and_invalidate(
         }
         verify_mapping_revocation(
             hhdm, endpoint, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
-            &mut owner, root_token,
+            &mut owner, root_token, &root_table, &context_table,
         )?;
         Ok((root.physical, context.physical, status, root_token))
     })();

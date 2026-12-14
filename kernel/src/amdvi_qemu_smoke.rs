@@ -176,6 +176,7 @@ fn submit_with_completion(
 fn sealed_invalidate(
     domain: &mut DmaDomain<1>,
     applied: DmaTablesApplied,
+    device_table: &AmdViDeviceTable<'_>,
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
     window: &mut IommuMmioWindow<'_>,
@@ -192,6 +193,7 @@ fn sealed_invalidate(
         commands,
         completion,
         completion_phys,
+        device_table,
         applied,
         MAX_REGISTER_POLLS,
     ) {
@@ -677,6 +679,7 @@ fn prove_dma_revocation(
                 Ok(applied) => sealed_invalidate(
                     domain,
                     applied,
+                    &device_table,
                     &owner,
                     verified,
                     window,
@@ -771,6 +774,7 @@ fn prove_dma_revocation(
                 let revoked = sealed_invalidate(
                     domain,
                     applied,
+                    &device_table,
                     &owner,
                     verified,
                     window,

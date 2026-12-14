@@ -1905,6 +1905,8 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
     regs: &mut R,
+    root_table: &VtdRootTable<'_>,
+    context: &VtdContextTable<'_>,
     tables: DmaTablesApplied,
     max_polls: usize,
 ) -> Result<VtdDomainIotlbFlushed, IommuError> {
@@ -1924,6 +1926,23 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     vtd_token_binds(owner, root)?;
+    // ADR-0154: the root table must be the verified one, its entry for the
+    // request's bus must name this context table, and the context entry
+    // must route the request's domain to the tables the change was
+    // applied in. Otherwise the flush would complete a request for tables
+    // the unit never walks for this device.
+    let device = request_function(request);
+    if root_table.physical_address() != root.root_table_address
+        || root_table.segment() != owner.segment
+        || context.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if !root_table.contains_context_table(device.bus, context.physical_address())
+        || !context.contains_second_level(device, request.domain_id(), tables.root_address())
+    {
+        return Err(IommuError::MappingMismatch);
+    }
     vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
     if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
         return Err(IommuError::BasesVerificationFailed);
@@ -3014,6 +3033,21 @@ impl<'a> AmdViDeviceTable<'a> {
         Ok(())
     }
 
+    /// The entry for `device` is exactly an `install_translation` entry
+    /// for this domain and table root, with any non-empty permission set
+    /// (ADR-0154). Used by the invalidation producer, which must know the
+    /// IOMMU walks these tables for this device, whatever the DTE allows.
+    pub fn routes(&self, device: PciFunction, domain_id: u16, root_address: u64) -> bool {
+        [(true, false), (false, true), (true, true)].into_iter().any(|(device_read, device_write)| {
+            self.contains_translation(
+                device,
+                domain_id,
+                root_address,
+                DmaPermissions { device_read, device_write },
+            )
+        })
+    }
+
     /// Audit readback: the device-table entry for `device` exactly
     /// matches the encoding `install_translation` would have written
     /// for this domain, root and permissions. The installer's
@@ -3350,6 +3384,7 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
     ring: &mut AmdViCommandBuffer<'_>,
     completion: &AmdViCompletionWord,
     completion_phys: u64,
+    device_table: &AmdViDeviceTable<'_>,
     tables: DmaTablesApplied,
     max_polls: usize,
 ) -> Result<AmdViDomainInvalidated, IommuError> {
@@ -3378,6 +3413,23 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
         || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base
     {
         return Err(IommuError::BasesVerificationFailed);
+    }
+    // ADR-0154: the device table must be the one the verified base
+    // register names, and its entry for the request's device must route
+    // the request's domain to the tables the change was applied in.
+    // Otherwise the flush would complete a request for tables the IOMMU
+    // never walks for this device.
+    if device_table.register_value() != bases.device_table_base
+        || device_table.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if !device_table.routes(
+        request_function(request),
+        request.domain_id(),
+        tables.root_address(),
+    ) {
+        return Err(IommuError::MappingMismatch);
     }
     let control = regs.read64(AMDVI_REG_CONTROL)?;
     let status = regs.read64(AMDVI_REG_STATUS)?;
@@ -3807,6 +3859,17 @@ impl DmaTableFormat {
             DmaAccess::DeviceRead => leaf & read != 0,
             DmaAccess::DeviceWrite => leaf & write != 0,
         }
+    }
+}
+
+/// The PCI function a ledger request names, in backend terms.
+fn request_function(request: InvalidationRequest) -> PciFunction {
+    let device = request.device();
+    PciFunction {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
     }
 }
 
@@ -5952,7 +6015,7 @@ mod tests {
         let device = request.device();
 
         let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
+        let evidence = flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         // Exactly one write: IVT | domain-selective | DID 5, at IRO*16+8.
         assert_eq!(
             fake.writes,
@@ -5968,7 +6031,7 @@ mod tests {
         let (mut second, request) = pending_publish_on(0xfeda_0000, 5);
         let mut global = IotlbFake::translating(0xfeda_0000, 0x30_000);
         global.actual = VTD_IOTLB_ACTUAL_GLOBAL;
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut global, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
+        let evidence = flush_with_path(&owner, &root, &mut global, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         assert_eq!(evidence.granularity(), VtdIotlbGranularity::Global);
         // Evidence minted for the second domain's request is refused by
         // the first domain (another instance), and a fresh flush for that
@@ -5978,7 +6041,7 @@ mod tests {
             Err(DmaError::InvalidationOutOfOrder)
         );
         let mut third = IotlbFake::translating(0xfeda_0000, 0x30_000);
-        let evidence = flush_vtd_domain_iotlb(&owner, &root, &mut third, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
+        let evidence = flush_with_path(&owner, &root, &mut third, DmaTablesApplied::host_test_fixture(request), 4).unwrap();
         assert_eq!(second.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
     }
 
@@ -6014,7 +6077,7 @@ mod tests {
             let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
             mutate(&mut fake);
             assert_eq!(
-                flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
+                flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
                 Some(expected),
                 "{name}"
             );
@@ -6026,7 +6089,7 @@ mod tests {
         let (_elsewhere, foreign_unit) = pending_publish_on(0xfedc_0000, 5);
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(foreign_unit), 4).err(),
+            flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(foreign_unit), 4).err(),
             Some(IommuError::DeviceMismatch)
         );
         assert!(fake.writes.is_empty());
@@ -6035,14 +6098,14 @@ mod tests {
         let mut narrow = IotlbFake::translating(0xfedb_0000, 0x30_000);
         narrow.cap = 0;
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut narrow, DmaTablesApplied::host_test_fixture(wide_request), 4).err(),
+            flush_with_path(&owner, &root, &mut narrow, DmaTablesApplied::host_test_fixture(wide_request), 4).err(),
             Some(IommuError::InvalidDomain)
         );
         assert!(narrow.writes.is_empty());
 
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 0).err(),
+            flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 0).err(),
             Some(IommuError::InvalidPollBudget)
         );
         assert!(fake.writes.is_empty());
@@ -6051,7 +6114,7 @@ mod tests {
         revoke_vtd_root_table_verified(&mut owner);
         let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
+            flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::BasesVerificationFailed)
         );
         assert!(fake.writes.is_empty());
@@ -6068,7 +6131,7 @@ mod tests {
         let mut stuck = IotlbFake::translating(0xfedd_0000, 0x30_000);
         stuck.clear_after = None;
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut stuck, DmaTablesApplied::host_test_fixture(request), 8).err(),
+            flush_with_path(&owner, &root, &mut stuck, DmaTablesApplied::host_test_fixture(request), 8).err(),
             Some(IommuError::EnableTimeout)
         );
         assert_eq!(stuck.writes.len(), 1);
@@ -6076,11 +6139,11 @@ mod tests {
         // Completion on the last allowed poll is accepted; one later is not.
         let mut slow = IotlbFake::translating(0xfedd_0000, 0x30_000);
         slow.clear_after = Some(3);
-        assert!(flush_vtd_domain_iotlb(&owner, &root, &mut slow, DmaTablesApplied::host_test_fixture(request), 4).is_ok());
+        assert!(flush_with_path(&owner, &root, &mut slow, DmaTablesApplied::host_test_fixture(request), 4).is_ok());
         let mut slower = IotlbFake::translating(0xfedd_0000, 0x30_000);
         slower.clear_after = Some(4);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut slower, DmaTablesApplied::host_test_fixture(request), 4).err(),
+            flush_with_path(&owner, &root, &mut slower, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::EnableTimeout)
         );
 
@@ -6090,7 +6153,7 @@ mod tests {
             let mut fake = IotlbFake::translating(0xfedd_0000, 0x30_000);
             fake.actual = actual;
             assert_eq!(
-                flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
+                flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
                 Some(IommuError::DeviceMismatch)
             );
         }
@@ -6108,7 +6171,7 @@ mod tests {
         VTD_OWNERSHIP.reset();
         let mut fake = IotlbFake::translating(0xfede_0000, 0x30_000);
         assert_eq!(
-            flush_vtd_domain_iotlb(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
+            flush_with_path(&owner, &root, &mut fake, DmaTablesApplied::host_test_fixture(request), 4).err(),
             Some(IommuError::UnitBusy)
         );
         assert!(fake.writes.is_empty());
@@ -7788,7 +7851,7 @@ mod tests {
         let device = request.device();
         let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
 
-        let evidence = invalidate_amdvi_domain(
+        let evidence = invalidate_with_path(
             &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
         )
         .unwrap();
@@ -7809,7 +7872,7 @@ mod tests {
 
         // A second invalidation on the now-idle ring works and its
         // evidence cannot complete a request that is no longer pending.
-        let again = invalidate_amdvi_domain(
+        let again = invalidate_with_path(
             &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
         )
         .unwrap();
@@ -7872,7 +7935,7 @@ mod tests {
         for (name, knob, expected) in cases {
             let mut fake = fresh(&ring);
             knob(&mut fake);
-            let result = invalidate_amdvi_domain(
+            let result = invalidate_with_path(
                 &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 8,
             );
             assert_eq!(result.map(|_| ()), Err(expected), "{name}");
@@ -7886,7 +7949,7 @@ mod tests {
                         phys: u64,
                         request,
                         polls| {
-            invalidate_amdvi_domain(owner, &bases, fake, ring, &completion, phys, request, polls)
+            invalidate_with_path(owner, &bases, fake, ring, &completion, phys, request, polls)
                 .map(|_| ())
         };
         assert_eq!(call(&owner, &mut fake, &mut ring, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 0), Err(IommuError::InvalidPollBudget));
@@ -7934,7 +7997,7 @@ mod tests {
         // A stale marker left in the word must not count: it is cleared first.
         unsafe { completion.as_ptr().write_volatile(AMDVI_DOMAIN_INVALIDATION_MARKER) };
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut stalled, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
+            invalidate_with_path(&owner, &bases, &mut stalled, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
@@ -7946,7 +8009,7 @@ mod tests {
         let mut lost = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
         lost.stores_completion = false;
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut lost, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
+            invalidate_with_path(&owner, &bases, &mut lost, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
@@ -7958,7 +8021,7 @@ mod tests {
         let mut stuck_head = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
         stuck_head.head_advances = false;
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut stuck_head, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
+            invalidate_with_path(&owner, &bases, &mut stuck_head, &mut ring, &completion, COMPLETION_PHYS, DmaTablesApplied::host_test_fixture(request), 16)
                 .map(|_| ()),
             Err(IommuError::EnableTimeout)
         );
@@ -8104,7 +8167,7 @@ mod tests {
         let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
         let foreign = DmaTablesApplied { request, root: 0x1000, format: DmaTableFormat::VtdSecondLevel };
         assert_eq!(
-            invalidate_amdvi_domain(&owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, foreign, 8)
+            invalidate_with_path(&owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, foreign, 8)
                 .err(),
             Some(IommuError::ForeignTable)
         );
@@ -8120,9 +8183,172 @@ mod tests {
         let mut iotlb = IotlbFake::translating(0xfeda_0000, 0x30_000);
         let foreign = DmaTablesApplied { request, root: 0x1000, format: DmaTableFormat::AmdViMode4 };
         assert_eq!(
-            flush_vtd_domain_iotlb(&vtd_owner, &root, &mut iotlb, foreign, 4).err(),
+            flush_with_path(&vtd_owner, &root, &mut iotlb, foreign, 4).err(),
             Some(IommuError::ForeignTable)
         );
         assert!(iotlb.writes.is_empty());
+    }
+
+    /// Run the VT-d producer with a root and context table that route the
+    /// request's device and domain to the applied tables (ADR-0154), so
+    /// the other checks can be tested on their own.
+    fn flush_with_path<R: IommuUnitRegisters>(
+        owner: &VtdUnitOwner,
+        root: &VtdRootTableVerified,
+        regs: &mut R,
+        applied: DmaTablesApplied,
+        max_polls: usize,
+    ) -> Result<VtdDomainIotlbFlushed, IommuError> {
+        let request = applied.request();
+        let device = request_function(request);
+        let mut root_page = IommuTablePage::zeroed();
+        let mut context_page = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_page, 0x7f_000, owner.segment, 48).unwrap();
+        let _ = context.install_second_level(device, request.domain_id(), applied.root_address());
+        let mut root_table =
+            VtdRootTable::new(&mut root_page, root.root_table_address, owner.segment, 48).unwrap();
+        let _ = root_table.install_context_table(device.bus, &context);
+        flush_vtd_domain_iotlb(owner, root, regs, &root_table, &context, applied, max_polls)
+    }
+
+    /// Run the AMD-Vi producer with a device table at the verified base
+    /// whose entry routes the request's device and domain to the applied
+    /// tables (ADR-0154).
+    #[allow(clippy::too_many_arguments)]
+    fn invalidate_with_path<R: IommuUnitRegisters>(
+        owner: &AmdViUnitOwner,
+        bases: &AmdViBasesVerified,
+        regs: &mut R,
+        ring: &mut AmdViCommandBuffer<'_>,
+        completion: &AmdViCompletionWord,
+        completion_phys: u64,
+        applied: DmaTablesApplied,
+        max_polls: usize,
+    ) -> Result<AmdViDomainInvalidated, IommuError> {
+        let request = applied.request();
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut device_table = AmdViDeviceTable::new(&mut pages, &physical, owner.segment, 48).unwrap();
+        let _ = device_table.install_translation(
+            request_function(request),
+            request.domain_id(),
+            applied.root_address(),
+            DmaPermissions { device_read: true, device_write: true },
+        );
+        invalidate_amdvi_domain(
+            owner, bases, regs, ring, completion, completion_phys, &device_table, applied, max_polls,
+        )
+    }
+
+    #[test]
+    fn vtd_flush_requires_the_live_context_path_to_the_applied_tables() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let (_, request) = pending_publish_on(0xfeda_0000, 5);
+        let device = request_function(request);
+        // (root table address, context entry domain, context entry root, bus routed)
+        let cases = [
+            (0x31_000, 5, 0x1000, true, Err(IommuError::BasesVerificationFailed)),
+            (0x30_000, 6, 0x1000, true, Err(IommuError::MappingMismatch)),
+            (0x30_000, 5, 0x2000, true, Err(IommuError::MappingMismatch)),
+            (0x30_000, 5, 0x1000, false, Err(IommuError::MappingMismatch)),
+            (0x30_000, 5, 0x1000, true, Ok(())),
+        ];
+        for (root_address, domain, table_root, routed, expected) in cases {
+            let mut root_page = IommuTablePage::zeroed();
+            let mut context_page = IommuTablePage::zeroed();
+            let mut context = VtdContextTable::new(&mut context_page, 0x7f_000, 0, 48).unwrap();
+            context.install_second_level(device, domain, table_root).unwrap();
+            let mut root_table = VtdRootTable::new(&mut root_page, root_address, 0, 48).unwrap();
+            if routed {
+                root_table.install_context_table(device.bus, &context).unwrap();
+            }
+            let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+            let result = flush_vtd_domain_iotlb(
+                &owner,
+                &root,
+                &mut fake,
+                &root_table,
+                &context,
+                DmaTablesApplied::host_test_fixture(request),
+                4,
+            );
+            assert_eq!(result.map(|_| ()), expected, "root={root_address:#x} domain={domain} table={table_root:#x} routed={routed}");
+            if expected.is_err() {
+                assert!(fake.writes.is_empty());
+            }
+        }
+        // A context entry for another function on the bus does not route.
+        let mut root_page = IommuTablePage::zeroed();
+        let mut context_page = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_page, 0x7f_000, 0, 48).unwrap();
+        context
+            .install_second_level(PciFunction { function: 1, ..device }, 5, 0x1000)
+            .unwrap();
+        let mut root_table = VtdRootTable::new(&mut root_page, 0x30_000, 0, 48).unwrap();
+        root_table.install_context_table(device.bus, &context).unwrap();
+        let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        assert_eq!(
+            flush_vtd_domain_iotlb(
+                &owner,
+                &root,
+                &mut fake,
+                &root_table,
+                &context,
+                DmaTablesApplied::host_test_fixture(request),
+                4,
+            )
+            .err(),
+            Some(IommuError::MappingMismatch)
+        );
+        assert!(fake.writes.is_empty());
+    }
+
+    #[test]
+    fn amdvi_invalidation_requires_the_live_device_table_entry_for_the_applied_tables() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let (_, request) = amd_pending_publish(AMD_BASE, 5);
+        let device = request_function(request);
+        let read_only = DmaPermissions { device_read: true, device_write: false };
+        // (device table address, entry device, entry domain, entry root)
+        let cases = [
+            (0x2000, device, 5, 0x1000, Err(IommuError::BasesVerificationFailed)),
+            (0x1000, device, 6, 0x1000, Err(IommuError::MappingMismatch)),
+            (0x1000, device, 5, 0x2000, Err(IommuError::MappingMismatch)),
+            (0x1000, PciFunction { function: 1, ..device }, 5, 0x1000, Err(IommuError::MappingMismatch)),
+            // A read-only DTE still routes the domain to these tables.
+            (0x1000, device, 5, 0x1000, Ok(())),
+        ];
+        for (table_address, entry_device, domain, table_root, expected) in cases {
+            let mut pages = [IommuTablePage::zeroed()];
+            let physical = [table_address];
+            let mut device_table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+            device_table.install_translation(entry_device, domain, table_root, read_only).unwrap();
+            let mut fake =
+                AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+            let tail_before = ring.tail();
+            let result = invalidate_amdvi_domain(
+                &owner,
+                &bases,
+                &mut fake,
+                &mut ring,
+                &completion,
+                COMPLETION_PHYS,
+                &device_table,
+                DmaTablesApplied::host_test_fixture(request),
+                8,
+            );
+            assert_eq!(result.map(|_| ()), expected, "table={table_address:#x} domain={domain} root={table_root:#x}");
+            if expected.is_err() {
+                assert!(fake.executed.is_empty());
+                assert_eq!(ring.tail(), tail_before);
+            }
+        }
     }
 }
