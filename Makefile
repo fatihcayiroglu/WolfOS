@@ -15,6 +15,8 @@ else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
+else ifeq ($(FLAVOR),qemu-qxl-rom)
+FEATURES := --features qemu-qxl-rom-smoke
 else ifeq ($(FLAVOR),qemu-iommu)
 FEATURES := --features qemu-iommu-smoke
 else ifeq ($(FLAVOR),acpi-poweroff)
@@ -396,6 +398,11 @@ qemu-tpm-crb-smoke:
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
 	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-pci.iso
+
+.PHONY: qemu-qxl-rom-smoke
+qemu-qxl-rom-smoke:
+	$(MAKE) iso FLAVOR=qemu-qxl-rom
+	python3 scripts/qemu_qxl_rom_smoke.py $(OUT)/wolfos-qemu-qxl-rom.iso
 
 .PHONY: qemu-virtio-gpu-bars-smoke
 qemu-virtio-gpu-bars-smoke:
@@ -1033,6 +1040,8 @@ test:
 	$(OUT)/terminal_keys_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/display_multi_host.rs -o $(OUT)/display_multi_tests
 	$(OUT)/display_multi_tests
+	rustc --edition=2024 --test kernel/src/qxl_rom_contract.rs -o $(OUT)/qxl_rom_contract_tests
+	$(OUT)/qxl_rom_contract_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
 	$(OUT)/gpu_sw_queue_contract_tests
 	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
@@ -1077,6 +1086,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_ist_overflow_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_tis_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_crb_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_qxl_rom_smoke.py' -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
