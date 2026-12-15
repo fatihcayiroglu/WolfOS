@@ -22,7 +22,7 @@ use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
     DetachTarget, DmaAccess, RetiredDomainId, DmaDomain, DmaError, DmaPermissions as PolicyPermissions,
-    InvalidationCompletion, DomainIdAllocator, InvalidationRequest, PciDevice, RevokedDmaRange,
+    InvalidationCompletion, DomainIdAllocator, DomainIdLease, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
@@ -33,6 +33,8 @@ use crate::iommu_backend::{
     detach_vtd_domain, enable_vtd_unit_os_after_root_verified, flush_vtd_domain_iotlb,
     publish_and_verify_vtd_root_table, VtdDmaDrain, VtdDomainDetached, VtdIotlbGranularity,
     recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
+    attach_vtd_domain_queued, detach_vtd_domain_queued, disable_vtd_translation_under_ir,
+    enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
 use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH, vtd_remapped_msi};
@@ -408,7 +410,7 @@ fn release_detached_domain_id(
     second_level_root: u64,
     retired: RetiredDomainId,
     domain_ids: &mut DomainIdAllocator<1>,
-) -> bool {
+) -> Option<DomainIdLease> {
     let retired_id = retired.domain_id();
     let released = prove_domain_detach(
         address, config, edu_mmio, device, window, unit, owner, root, root_table, context_table,
@@ -423,14 +425,14 @@ fn release_detached_domain_id(
                 retired_id,
                 unit.register_base,
             ));
-            true
+            Some(reused)
         }
         other => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_FAIL domain_release={:?}\n",
                 other.map(|lease| lease.domain_id()).err()
             ));
-            false
+            None
         }
     }
 }
@@ -1023,31 +1025,53 @@ fn program_root_and_invalidate(
                 device.device,
                 device.function,
             ));
-            status & GCMD_TRANSLATION_ENABLE == 0
-                && verify_edu_dma_fault(
+            if status & GCMD_TRANSLATION_ENABLE != 0
+                || !verify_edu_dma_fault(
                     edu_address, edu_config, edu_mmio, window, unit, &mut owner, root_token,
                 )
-                && release_detached_domain_id(
-                    edu_address, edu_config, edu_mmio, device, window, unit, &mut owner, root_token,
-                    &root_table, &mut context_table, second_level_root, retired, &mut domain_ids,
-                )
-                && verify_root_shutdown(window, unit, &mut owner)
-                && verify_interrupt_remapping(
-                    hhdm,
-                    window,
-                    unit,
-                    &mut owner,
-                    mapper,
-                    &IrMsiTarget {
-                        address: edu_address,
-                        config: edu_config,
-                        mmio: edu_mmio,
-                        requester_id: (u16::from(device.bus) << 8)
-                            | (u16::from(device.device) << 3)
-                            | u16::from(device.function),
-                        entries,
-                    },
-                )
+            {
+                return false;
+            }
+            let Some(lease) = release_detached_domain_id(
+                edu_address, edu_config, edu_mmio, device, window, unit, &mut owner, root_token,
+                &root_table, &mut context_table, second_level_root, retired, &mut domain_ids,
+            ) else {
+                return false;
+            };
+            // ADR-0166: IR runs while the root table is still live, so the
+            // translation-under-IR stage can use it; the root shutdown
+            // comes last and tolerates the IRTPS that IR left latched.
+            let under_ir = UnderIrStage {
+                hhdm,
+                width,
+                endpoint,
+                device,
+                edu_address,
+                edu_config,
+                edu_mmio,
+                root: root_token,
+                root_table: &root_table,
+                context_table: &mut context_table,
+                domain_ids: &mut domain_ids,
+            };
+            verify_interrupt_remapping(
+                hhdm,
+                window,
+                unit,
+                &mut owner,
+                mapper,
+                &IrMsiTarget {
+                    address: edu_address,
+                    config: edu_config,
+                    mmio: edu_mmio,
+                    requester_id: (u16::from(device.bus) << 8)
+                        | (u16::from(device.device) << 3)
+                        | u16::from(device.function),
+                    entries,
+                },
+                under_ir,
+                lease,
+            ) && verify_root_shutdown(window, unit, &mut owner)
         }
         Err(error) => {
             serial::write_fmt(format_args!(
@@ -1169,12 +1193,352 @@ impl VtdIrPlatform for SmokeIrPlatform<'_, '_> {
     }
 }
 
-/// Interrupt-remapping stage (ADR-0123), run after the root-table
-/// shutdown proof with the same owner: publish an empty table
-/// through queued invalidation, re-check it live, show a second
-/// enable refused, take it down, and show the old token and a
-/// re-enable (IRTPS latched) refused. No interrupt source is pointed
-/// at the table here. The three frames stay with the PMM owner.
+/// Inputs the translation-under-IR stage (ADR-0166) takes from the
+/// root-table stages: the still-live root token and its tables, the
+/// endpoint, and the id the retired test domain released (ADR-0156),
+/// leased again for this stage's domain.
+struct UnderIrStage<'t, 'p> {
+    hhdm: u64,
+    width: u8,
+    endpoint: TranslatedEndpoint,
+    device: PciFunction,
+    edu_address: pci::PciAddress,
+    edu_config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
+    root: VtdRootTableVerified,
+    root_table: &'t VtdRootTable<'p>,
+    context_table: &'t mut VtdContextTable<'p>,
+    domain_ids: &'t mut DomainIdAllocator<1>,
+}
+
+/// Read and clear one primary fault record, requiring it to be the
+/// test device's fault at `iova` with `reason`.
+fn take_fault<P: IommuUnitRegisters>(
+    platform: &mut P,
+    device: PciFunction,
+    iova: u64,
+    reason: u8,
+) -> Result<(u32, u64, u64), SetupError> {
+    let fsts = platform.read32(VTD_REG_FSTS)?;
+    let fault_address = platform.read64(0x220)?;
+    let record = platform.read64(0x228)?;
+    let sid = (u16::from(device.bus) << 8) | (u16::from(device.device) << 3) | u16::from(device.function);
+    let found = ((record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
+    if fsts & VT_D_FSTS_PPF == 0
+        || fsts & VT_D_FSTS_PFO != 0
+        || record & VT_D_FRCD_PRESENT == 0
+        || record as u16 != sid
+        || fault_address & VT_D_FRCD_ADDRESS_MASK != iova
+        || found != reason
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAIL qi_fault fsts={fsts:#x} fault_addr={fault_address:#x} frcd={record:#x} reason={found:#x} want={reason:#x}\n"
+        ));
+        return Err(SetupError::Device);
+    }
+    platform.write64(0x228, VT_D_FRCD_PRESENT)?;
+    if platform.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0
+        || platform.read64(0x228)? & VT_D_FRCD_PRESENT != 0
+    {
+        return Err(SetupError::Device);
+    }
+    Ok((fsts, fault_address & VT_D_FRCD_ADDRESS_MASK, record))
+}
+
+/// Apply one ledger request, then complete it through the queued
+/// domain-IOTLB producer (ADR-0164); any failure records it failed.
+#[allow(clippy::too_many_arguments)]
+fn complete_queued_invalidation(
+    domain: &mut DmaDomain<1>,
+    request: InvalidationRequest,
+    tables: &mut DmaPageTables<'_>,
+    platform: &mut SmokeIrPlatform<'_, '_>,
+    owner: &mut VtdUnitOwner,
+    unit: DeclaredUnit,
+    ir: &VtdIrEnabled,
+    stage: &UnderIrStage<'_, '_>,
+    before_flush: impl FnOnce(&DmaPageTables<'_>, &mut SmokeIrPlatform<'_, '_>, &mut VtdUnitOwner) -> Result<(), SetupError>,
+) -> Result<(InvalidationCompletion, VtdDmaDrain), SetupError> {
+    let flushed = tables.apply(request).map_err(SetupError::from).and_then(|applied| {
+        before_flush(tables, platform, owner)?;
+        flush_vtd_domain_iotlb_queued(
+            owner, platform, unit, &stage.root, ir, stage.root_table, &*stage.context_table, applied,
+            MAX_REGISTER_POLLS,
+        )
+        .map_err(SetupError::from)
+    });
+    match flushed {
+        Ok(evidence) if evidence.queued() && evidence.granularity() == VtdIotlbGranularity::Domain => {
+            let drain = evidence.drain();
+            Ok((domain.record_invalidation_complete(evidence)?, drain))
+        }
+        Ok(_) => {
+            domain.record_invalidation_failed(request)?;
+            Err(SetupError::Device)
+        }
+        Err(error) => {
+            domain.record_invalidation_failed(request)?;
+            Err(error)
+        }
+    }
+}
+
+/// ADR-0166: with interrupt remapping live (so register invalidation
+/// is gone), run one whole domain lifecycle on the EDU through the
+/// queued producers: attach the device (queued context-cache flush),
+/// enable translation keeping QIE and IRE, publish a mapping (queued
+/// domain IOTLB flush), copy through it, revoke it (queued flush) and
+/// show the stale read faulted and the stale write blocked, detach
+/// (queued context-cache then IOTLB flush) and show the next read
+/// faulted context-not-present, release the id only with that detach
+/// evidence, and switch translation off again with IR kept.
+fn verify_translation_under_ir(
+    platform: &mut SmokeIrPlatform<'_, '_>,
+    owner: &mut VtdUnitOwner,
+    unit: DeclaredUnit,
+    ir: &VtdIrEnabled,
+    stage: UnderIrStage<'_, '_>,
+    lease: DomainIdLease,
+) -> bool {
+    let device = stage.device;
+    let (address, config, edu_mmio) = (stage.edu_address, stage.edu_config, stage.edu_mmio);
+    let mut translating = false;
+    let mut bus_master = false;
+    let mut target_frame = None;
+    let attempt = (|| -> Result<_, SetupError> {
+        if platform.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0
+            || !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command)
+        {
+            return Err(SetupError::Device);
+        }
+        let second_level = [
+            allocate_test_table_page(stage.hhdm)?,
+            allocate_test_table_page(stage.hhdm)?,
+            allocate_test_table_page(stage.hhdm)?,
+            allocate_test_table_page(stage.hhdm)?,
+        ];
+        let physical_pages = second_level.each_ref().map(|frame| frame.physical);
+        // SAFETY: exclusive, aligned PMM pages reached through the HHDM,
+        // borrowed one by one so they need not be contiguous.
+        let mut pages = second_level.map(|frame| unsafe { &mut *frame.virtual_page.as_ptr() });
+        let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, stage.width)?;
+        let target = allocate_test_table_page(stage.hhdm)?;
+        target_frame = Some(target.physical);
+        let bytes = target.virtual_page.cast::<u8>().as_ptr();
+        for (index, value) in TEST_PAYLOAD.iter().copied().enumerate() {
+            // SAFETY: the exclusive target page is not yet mapped for DMA.
+            unsafe { bytes.add(index).write_volatile(value) };
+        }
+        if stage.endpoint.unit_base() != unit.register_base {
+            return Err(SetupError::Device);
+        }
+        let domain_id = lease.domain_id();
+        let mut domain = DmaDomain::<1>::new(&stage.endpoint, lease, 48)?;
+        let attach_gsts = platform.read32(VTD_REG_GSTS)?;
+        let attached = attach_vtd_domain_queued(
+            owner, platform, unit, &stage.root, ir, stage.root_table, stage.context_table, device,
+            domain_id, tables.root_address(), MAX_REGISTER_POLLS,
+        )?;
+        if attached.domain_id() != domain_id || attached.second_level_root() != tables.root_address() {
+            return Err(SetupError::Device);
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_QI_ATTACH domain={} unit={:#x} context_cache=global queued=1 sealed=1 gsts={:#x}\n",
+            domain_id, unit.register_base, attach_gsts,
+        ));
+        let permissions = PolicyPermissions { device_read: true, device_write: true };
+        let pte = DmaPermissions { device_read: true, device_write: true };
+        let (lease, publish) = domain.map(TEST_MAPPING_IOVA, target.physical, PAGE_BYTES, permissions)?;
+        let mut te_gsts = 0;
+        let (_, publish_drain) = complete_queued_invalidation(
+            &mut domain, publish, &mut tables, platform, owner, unit, ir, &stage,
+            |tables, platform, owner| {
+                if !tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte) {
+                    return Err(SetupError::Register(IommuError::CorruptTable));
+                }
+                translating = true;
+                enable_vtd_translation_under_ir(owner, platform, unit, &stage.root, ir, MAX_REGISTER_POLLS)?;
+                te_gsts = platform.read32(VTD_REG_GSTS)?;
+                Ok(())
+            },
+        )?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_TE_UNDER_IR gsts={:#x} tes=1 rtps=1 qies={} irtps={} ires={}\n",
+            te_gsts,
+            u8::from(te_gsts & VTD_GSTS_QIES != 0),
+            u8::from(te_gsts & VTD_GSTS_IRTPS != 0),
+            u8::from(te_gsts & VTD_GSTS_IRES != 0),
+        ));
+        let policy_device = PciDevice {
+            segment: device.segment,
+            bus: device.bus,
+            device: device.device,
+            function: device.function,
+        };
+        let copy_iova = TEST_MAPPING_IOVA + TEST_COPY_OFFSET as u64;
+        let length = TEST_PAYLOAD.len() as u64;
+        if !domain.permits_access(policy_device, TEST_MAPPING_IOVA, length, DmaAccess::DeviceRead)
+            || !domain.permits_access(policy_device, copy_iova, length, DmaAccess::DeviceWrite)
+        {
+            return Err(SetupError::Device);
+        }
+        let run_pair = |bus_master: &mut bool| -> Result<(), SetupError> {
+            *bus_master = true;
+            if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+                return Err(SetupError::Device);
+            }
+            transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+            transfer_test_payload(edu_mmio, EDU_DMA_BUFFER, copy_iova, EDU_DMA_TO_RAM)?;
+            if !pci::qemu_edu_write_command(address, config.command) {
+                return Err(SetupError::Device);
+            }
+            *bus_master = false;
+            Ok(())
+        };
+        run_pair(&mut bus_master)?;
+        // SAFETY: bus mastering is off; the page is still exclusively owned.
+        let copied = TEST_PAYLOAD.iter().copied().enumerate().all(|(index, value)| unsafe {
+            bytes.add(index).read_volatile() == value
+                && bytes.add(TEST_COPY_OFFSET + index).read_volatile() == value
+        });
+        if !copied || platform.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0 {
+            return Err(SetupError::Device);
+        }
+        serial::write_line("WOLFOS_QEMU_IOMMU_QI_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0");
+
+        let revoke = domain.unmap(lease)?;
+        let (InvalidationCompletion::Revoked(released), revoke_drain) = complete_queued_invalidation(
+            &mut domain, revoke, &mut tables, platform, owner, unit, ir, &stage,
+            |tables, _, _| {
+                if tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte) {
+                    return Err(SetupError::Register(IommuError::CorruptTable));
+                }
+                Ok(())
+            },
+        )?
+        else {
+            return Err(SetupError::Device);
+        };
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_QI_IOTLB_EVIDENCE domain={} unit={:#x} publish=domain revoke=domain queued=1 sealed=1 caller_asserted=0 publish_drain={} revoke_drain={}\n",
+            domain_id,
+            unit.register_base,
+            drain_name(publish_drain),
+            drain_name(revoke_drain),
+        ));
+        if domain.permits_access(policy_device, TEST_MAPPING_IOVA, PAGE_BYTES, DmaAccess::DeviceRead) {
+            return Err(SetupError::Device);
+        }
+        // The same pair again, translation still on: the unit itself must
+        // refuse it. Both regions are inverted first so a stale read or a
+        // stale write would show.
+        let inverted: [u8; TEST_PAYLOAD.len()] = core::array::from_fn(|index| !TEST_PAYLOAD[index]);
+        for (index, value) in inverted.iter().copied().enumerate() {
+            // SAFETY: as above; both offsets stay inside the page.
+            unsafe {
+                bytes.add(index).write_volatile(value);
+                bytes.add(TEST_COPY_OFFSET + index).write_volatile(value);
+            }
+        }
+        run_pair(&mut bus_master)?;
+        let (fsts, fault_address, record) =
+            take_fault(platform, device, TEST_MAPPING_IOVA, VT_D_FRCD_REASON_READ_PERMISSION)?;
+        // SAFETY: as above.
+        let blocked = inverted.iter().copied().enumerate().all(|(index, value)| unsafe {
+            bytes.add(TEST_COPY_OFFSET + index).read_volatile() == value
+        });
+        if !blocked || record & VT_D_FRCD_TYPE == 0 {
+            return Err(SetupError::Device);
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_QI_STALE_FAULT fsts={:#x} fault_addr={:#x} frcd={:#x} reason={:#x} read_type=1 stale_write_blocked=1 fault_cleared=1 bme=0\n",
+            fsts, fault_address, record, VT_D_FRCD_REASON_READ_PERMISSION,
+        ));
+        if released.into_physical_range() != (target.physical, PAGE_BYTES) {
+            return Err(SetupError::Device);
+        }
+
+        let retired = domain.retire().map_err(|(_, error)| error)?;
+        let detached = detach_vtd_domain_queued(
+            owner, platform, unit, &stage.root, ir, stage.root_table, stage.context_table,
+            retired.detach_target(), tables.root_address(), MAX_REGISTER_POLLS,
+        )?;
+        if !detached.queued() || !stage.context_table.is_absent(device) {
+            return Err(SetupError::Device);
+        }
+        bus_master = true;
+        if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+            return Err(SetupError::Device);
+        }
+        transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+        if !pci::qemu_edu_write_command(address, config.command) {
+            return Err(SetupError::Device);
+        }
+        bus_master = false;
+        let (fsts, fault_address, _) =
+            take_fault(platform, device, TEST_MAPPING_IOVA, VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_DETACHED domain={} unit={:#x} context_cache=global iotlb={} queued=1 sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0\n",
+            domain_id,
+            unit.register_base,
+            granularity_name(detached.granularity()),
+            fsts,
+            fault_address,
+            VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT,
+        ));
+        let _receipt = stage.domain_ids.release(retired, detached)?;
+        let reused = stage.domain_ids.allocate()?;
+        if reused.domain_id() != domain_id {
+            return Err(SetupError::Device);
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED domain={} outstanding=0 released_only_after_detach=1 reused=1\n",
+            domain_id,
+        ));
+        translating = false;
+        let gsts =
+            disable_vtd_translation_under_ir(owner, platform, unit, &stage.root, ir, MAX_REGISTER_POLLS)?;
+        Ok(gsts)
+    })();
+    // Recovery: bus mastering off first, then translation off with QIE
+    // and IRE kept, so the IR shutdown that follows still drains the
+    // queue. A failure here leaves the stage failed.
+    let bus_master_off = !bus_master || pci::qemu_edu_write_command(address, config.command);
+    let translation_off = !translating
+        || disable_vtd_translation_under_ir(owner, platform, unit, &stage.root, ir, MAX_REGISTER_POLLS)
+            .is_ok();
+    match attempt {
+        Ok(gsts) if bus_master_off && translation_off => {
+            let freed = target_frame.is_some_and(|frame| pmm::free_frame(frame).is_ok());
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_TE_OFF_UNDER_IR gsts={:#x} tes=0 qies={} irtps={} ires={} target_released={} bme=0\n",
+                gsts,
+                u8::from(gsts & VTD_GSTS_QIES != 0),
+                u8::from(gsts & VTD_GSTS_IRTPS != 0),
+                u8::from(gsts & VTD_GSTS_IRES != 0),
+                u8::from(freed),
+            ));
+            freed
+        }
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL under_ir={:?} bme_off={} te_off={}\n",
+                other.err(),
+                u8::from(bus_master_off),
+                u8::from(translation_off),
+            ));
+            false
+        }
+    }
+}
+
+/// Interrupt-remapping stage (ADR-0123), run with the same owner while
+/// its root table is still live and translation off (ADR-0166 moved it
+/// before the root shutdown): publish an empty table through queued
+/// invalidation, re-check it live, show a second enable refused, prove
+/// the remapped EDU MSI, run the translation-under-IR stage, take IR
+/// down, and show the old token and a re-enable (IRTPS latched)
+/// refused. The three frames stay with the PMM owner.
 fn verify_interrupt_remapping(
     hhdm: u64,
     window: &mut IommuMmioWindow<'_>,
@@ -1182,6 +1546,8 @@ fn verify_interrupt_remapping(
     owner: &mut VtdUnitOwner,
     mapper: &mut OffsetPageTable<'_>,
     msi_target: &IrMsiTarget<'_>,
+    under_ir: UnderIrStage<'_, '_>,
+    lease: DomainIdLease,
 ) -> bool {
     let pages = (|| -> Result<_, IommuError> {
         Ok([
@@ -1247,6 +1613,10 @@ fn verify_interrupt_remapping(
     }
     serial::write_line("WOLFOS_QEMU_IOMMU_IR_REENABLE_REFUSED reason=UnitAlreadyEnabled ires=1");
     if !verify_remapped_msi(mapper, &mut platform, owner, unit, &token, msi_target) {
+        let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+        return false;
+    }
+    if !verify_translation_under_ir(&mut platform, owner, unit, &token, under_ir, lease) {
         let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
         return false;
     }

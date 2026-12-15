@@ -1754,7 +1754,9 @@ pub use vtd_ir_runtime::{
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VtdIrteInstalled,
     VTD_IR_TABLE_ENTRIES, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
     install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, OsRemappedInterrupts,
-    vtd_interrupt_remapping_evidence,
+    vtd_interrupt_remapping_evidence, VtdDomainAttached, attach_vtd_domain_queued,
+    detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir,
+    flush_vtd_domain_iotlb_queued,
 };
 
 fn vtd_owner_binds<R: IommuUnitRegisters>(
@@ -2538,7 +2540,11 @@ impl VtdShutdownVerified {
 /// released and the owner dropped without poisoning). Requires TE
 /// clear and no status bit other than RTPS on two consecutive GSTS
 /// reads within `max_polls`; RTPS itself cannot be cleared by a
-/// command and is tolerated. Writes nothing.
+/// command and is tolerated. IRTPS latches the same way once an
+/// interrupt-remapping table was set, so it is tolerated too, but only
+/// when this owner verified its interrupt remapping down (ADR-0166);
+/// an owner still marked IR-live is refused before any access.
+/// Writes nothing.
 #[allow(dead_code)]
 pub fn verify_vtd_unit_shutdown<R: IommuUnitRegisters>(
     owner: &mut VtdUnitOwner,
@@ -2551,10 +2557,14 @@ pub fn verify_vtd_unit_shutdown<R: IommuUnitRegisters>(
     }
     vtd_owner_binds(owner, regs, unit)?;
     check_unit_identity(regs, unit)?;
+    if owner.ir_may_be_live {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    let latched = VTD_GSTS_ROOT_TABLE_SET | crate::vtd_ir::VTD_GSTS_IRTPS;
     let mut stable = 0usize;
     for _ in 0..max_polls {
         let gsts = regs.read32(VTD_REG_GSTS)?;
-        if gsts != u32::MAX && gsts & !VTD_GSTS_ROOT_TABLE_SET == 0 {
+        if gsts != u32::MAX && gsts & !latched == 0 {
             stable += 1;
             if stable >= 2 {
                 revoke_vtd_root_table_verified(owner);

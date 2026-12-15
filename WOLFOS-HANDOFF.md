@@ -529,6 +529,14 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   cleared, then global CC + wait, then domain IOTLB + wait), so a domain
   id can be freed on a unit with QI on. Register detach unchanged.
   Host-test evidence only; no kernel caller yet.
+- feat/vtd-ir-translation-smoke (ADR-0166, stacked on ADR-0165): queued
+  attach (`attach_vtd_domain_queued`), TE off with IR kept
+  (`disable_vtd_translation_under_ir`), root shutdown tolerating latched
+  IRTPS once IR is verified down. The VT-d QEMU smoke now runs IR before
+  the root shutdown and, inside it, a whole EDU domain lifecycle through
+  the queue (attach, translate, copy, revoke + stale fault, detach +
+  context-not-present fault, id release). CI QEMU run is the emulator
+  evidence.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

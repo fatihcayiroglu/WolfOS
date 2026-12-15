@@ -69,6 +69,7 @@ struct Fake {
     iotlb_side_effect: u32,
     queued_kinds: Vec<u64>,
     cc_refused: bool,
+    cc_side_effect: u32,
 }
 
 impl Fake {
@@ -119,6 +120,7 @@ impl Fake {
             iotlb_side_effect: 0,
             queued_kinds: Vec::new(),
             cc_refused: false,
+            cc_side_effect: 0,
         }
     }
 
@@ -145,10 +147,14 @@ impl Fake {
                     // granularity 0 refused, others accepted.
                     // `vtd_process_context_cache_desc`.
                     VTD_INV_DESC_CC => {
-                        lo & VTD_INV_DESC_CC_RSVD == 0
+                        let ok = lo & VTD_INV_DESC_CC_RSVD == 0
                             && hi == 0
                             && lo & VTD_INV_DESC_CC_G != 0
-                            && !self.cc_refused
+                            && !self.cc_refused;
+                        if ok {
+                            self.gsts ^= self.cc_side_effect;
+                        }
+                        ok
                     }
                     VTD_INV_DESC_IOTLB => {
                         let ok = lo & VTD_INV_DESC_IOTLB_RSVD_LO == 0
@@ -1643,5 +1649,331 @@ fn queued_detach_failures_after_the_clear_keep_the_device_blocked() {
         );
         assert!(context.is_absent(detach_device()), "{name}");
         assert_eq!(!fake.queued_iotlb.is_empty(), iotlb_ran, "{name}");
+    }
+}
+
+// ADR-0166: attach through the queue, translation off under IR, and
+// the root shutdown with IRTPS latched.
+
+const IR_LIVE_OFF: u32 = VTD_GSTS_RTPS | VTD_GSTS_QIES | VTD_GSTS_IRTPS | VTD_GSTS_IRES;
+
+/// Root table at `ROOT` routing the test device's bus to an empty
+/// context table at `CONTEXT`.
+fn attach_path<'a>(
+    root_page: &'a mut super::super::IommuTablePage,
+    context_page: &'a mut super::super::IommuTablePage,
+) -> (VtdRootTable<'a>, VtdContextTable<'a>) {
+    let context = VtdContextTable::new(context_page, CONTEXT, 0, 48).unwrap();
+    let mut root_table = VtdRootTable::new(root_page, ROOT, 0, 48).unwrap();
+    root_table.install_context_table(detach_device().bus, &context).unwrap();
+    (root_table, context)
+}
+
+#[test]
+fn queued_attach_installs_the_entry_then_flushes_the_context_cache() {
+    use super::super::IommuTablePage;
+    let _guard = amdvi_state_guard();
+    for translating in [false, true] {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        fake.cap = 6 | DRAIN_BOTH;
+        let (mut owner, root, ir) = if translating { translating_under_ir(&mut fake) } else { ir_live(&mut fake) };
+        let gsts = fake.gsts;
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let (root_table, mut context) = attach_path(&mut root_page, &mut context_page);
+        let kinds_before = fake.queued_kinds.len();
+        let head = fake.iq_head as usize;
+        let attached = attach_vtd_domain_queued(
+            &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), 5, 0x1000, 8,
+        )
+        .unwrap();
+        assert_eq!(attached.register_base(), BASE);
+        assert_eq!(attached.domain_id(), 5);
+        assert_eq!(attached.second_level_root(), 0x1000);
+        assert!(context.contains_second_level(detach_device(), 5, 0x1000));
+        let cookie = (ir.generation() as u32) | 1;
+        assert_eq!(fake.queue[head], vtd_cc_global());
+        assert_eq!(fake.queue[head + 1], vtd_wait_status(FRAMES.status, cookie, 48).unwrap());
+        assert_eq!(fake.queued_kinds[kinds_before..], [VTD_INV_DESC_CC, VTD_INV_DESC_WAIT]);
+        assert_eq!(fake.gsts, gsts);
+        // A second attach of the same device refuses: the live entry
+        // must be detached, never overwritten.
+        let accesses = fake.accesses;
+        assert_eq!(
+            attach_vtd_domain_queued(
+                &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), 6, 0x2000, 8,
+            ),
+            Err(IommuError::MappingMismatch)
+        );
+        assert_eq!(fake.accesses, accesses);
+        assert!(context.contains_second_level(detach_device(), 5, 0x1000));
+    }
+}
+
+#[test]
+fn queued_attach_then_detach_round_trips_through_the_queue() {
+    use super::super::IommuTablePage;
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    fake.cap = 6 | DRAIN_BOTH;
+    let (mut owner, root, ir) = ir_live(&mut fake);
+    let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+    let (root_table, mut context) = attach_path(&mut root_page, &mut context_page);
+    attach_vtd_domain_queued(
+        &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), 5, 0x1000, 8,
+    )
+    .unwrap();
+    enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8).unwrap();
+    let _ = detach_vtd_domain_queued(
+        &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_target(5), 0x1000, 8,
+    )
+    .unwrap();
+    assert!(context.is_absent(detach_device()));
+    // Absent again, so the same device may be attached again.
+    attach_vtd_domain_queued(
+        &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), 5, 0x1000, 8,
+    )
+    .unwrap();
+}
+
+#[test]
+fn queued_attach_refuses_bad_inputs_before_any_register_access() {
+    use super::super::IommuTablePage;
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = ir_live(&mut fake);
+    let stale_root = VtdRootTableVerified { generation: root.generation + 1, ..root };
+    let other_root = VtdRootTableVerified { root_table_address: ROOT + 0x1000, ..root };
+    let stale_ir = VtdIrEnabled { generation: ir.generation + 1, ..ir };
+    let foreign_ir = VtdIrEnabled { register_base: BASE + 0x1000, ..ir };
+    // (name, root token, IR token, domain, table root, budget, routed, error)
+    type Case<'a> = (&'a str, &'a VtdRootTableVerified, &'a VtdIrEnabled, u16, u64, usize, bool, IommuError);
+    let cases: [Case; 10] = [
+        ("zero budget", &root, &ir, 5, 0x1000, 0, true, IommuError::InvalidPollBudget),
+        ("stale root token", &stale_root, &ir, 5, 0x1000, 8, true, IommuError::BasesVerificationFailed),
+        ("stale IR token", &root, &stale_ir, 5, 0x1000, 8, true, IommuError::BasesVerificationFailed),
+        ("foreign IR token", &root, &foreign_ir, 5, 0x1000, 8, true, IommuError::DeviceMismatch),
+        ("root table not the token's", &other_root, &ir, 5, 0x1000, 8, true, IommuError::BasesVerificationFailed),
+        ("domain 0", &root, &ir, 0, 0x1000, 8, true, IommuError::InvalidDomain),
+        ("unaligned table root", &root, &ir, 5, 0x1008, 8, true, IommuError::InvalidPage),
+        ("table root beyond the width", &root, &ir, 5, 1 << 48, 8, true, IommuError::InvalidPage),
+        ("bus not routed to the context table", &root, &ir, 5, 0x1000, 8, false, IommuError::MappingMismatch),
+        ("accessor of another unit", &root, &ir, 5, 0x1000, 8, true, IommuError::DeviceMismatch),
+    ];
+    for (name, root, ir, domain, table_root, budget, routed, error) in cases {
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let mut context = VtdContextTable::new(&mut context_page, CONTEXT, 0, 48).unwrap();
+        let mut root_table = VtdRootTable::new(&mut root_page, ROOT, 0, 48).unwrap();
+        if routed {
+            root_table.install_context_table(detach_device().bus, &context).unwrap();
+        }
+        fake.base = if name == "accessor of another unit" { BASE + 0x1000 } else { BASE };
+        let before = fake.accesses;
+        assert_eq!(
+            attach_vtd_domain_queued(
+                &mut owner, &mut fake, unit(), root, ir, &root_table, &mut context, detach_device(), domain,
+                table_root, budget,
+            )
+            .err(),
+            Some(error),
+            "{name}"
+        );
+        assert_eq!(fake.accesses, before, "{name}");
+        assert!(context.is_absent(detach_device()), "{name}");
+    }
+    // A unit the owner was not claimed for.
+    fake.base = BASE;
+    let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+    let (root_table, mut context) = attach_path(&mut root_page, &mut context_page);
+    let before = fake.accesses;
+    assert_eq!(
+        attach_vtd_domain_queued(
+            &mut owner, &mut fake, second_unit(), &root, &ir, &root_table, &mut context, detach_device(), 5,
+            0x1000, 8,
+        )
+        .err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.accesses, before);
+    assert!(context.is_absent(detach_device()));
+}
+
+#[test]
+fn queued_attach_refuses_an_unexpected_unit_before_writing_the_entry() {
+    use super::super::IommuTablePage;
+    let _guard = amdvi_state_guard();
+    type Inject = fn(&mut Fake);
+    let cases: [(&str, Inject, u16, IommuError); 10] = [
+        ("IR off", |f| f.gsts &= !VTD_GSTS_IRES, 5, IommuError::DeviceMismatch),
+        ("QI off", |f| f.gsts &= !VTD_GSTS_QIES, 5, IommuError::DeviceMismatch),
+        ("compatibility format on", |f| f.gsts |= VTD_GSTS_CFIS, 5, IommuError::DeviceMismatch),
+        ("dead registers", |f| f.gsts = u32::MAX, 5, IommuError::UnresponsiveRegisters),
+        ("other root table", |f| f.rtaddr = ROOT + 0x1000, 5, IommuError::BasesVerificationFailed),
+        ("other IR table", |f| f.irta_xor = 1 << 12, 5, IommuError::BasesVerificationFailed),
+        ("other queue", |f| f.iqa_xor = 1 << 12, 5, IommuError::BasesVerificationFailed),
+        ("reserved CAP.ND", |f| f.cap = 7, 5, IommuError::DeviceMismatch),
+        ("domain beyond CAP.ND", |f| f.cap = 0, 16, IommuError::InvalidDomain),
+        ("queue error pending", |f| f.fsts |= 1 << 4, 5, IommuError::InvalidationQueueError),
+    ];
+    for (name, inject, domain, error) in cases {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = ir_live(&mut fake);
+        inject(&mut fake);
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let (root_table, mut context) = attach_path(&mut root_page, &mut context_page);
+        let tail = fake.iq_tail;
+        assert_eq!(
+            attach_vtd_domain_queued(
+                &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), domain, 0x1000, 8,
+            )
+            .err(),
+            Some(error),
+            "{name}"
+        );
+        assert!(context.is_absent(detach_device()), "{name}");
+        assert_eq!(fake.iq_tail, tail, "{name}");
+    }
+}
+
+#[test]
+fn queued_attach_failures_after_the_write_leave_the_entry_for_a_detach() {
+    use super::super::IommuTablePage;
+    let _guard = amdvi_state_guard();
+    type Inject = fn(&mut Fake);
+    let cases: [(&str, Inject, IommuError); 5] = [
+        ("context-cache descriptor refused", |f| f.cc_refused = true, IommuError::InvalidationQueueError),
+        ("wait status never written", |f| f.drop_wait_writes = true, IommuError::EnableTimeout),
+        ("head never catches up", |f| f.iqh_stale = true, IommuError::EnableTimeout),
+        ("descriptor readback", |f| f.descriptor_stuck = Some(3), IommuError::CorruptTable),
+        ("IR drops during the flush", |f| f.cc_side_effect = VTD_GSTS_IRES, IommuError::DeviceMismatch),
+    ];
+    for (name, inject, error) in cases {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = ir_live(&mut fake);
+        inject(&mut fake);
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let (root_table, mut context) = attach_path(&mut root_page, &mut context_page);
+        assert_eq!(
+            attach_vtd_domain_queued(
+                &mut owner, &mut fake, unit(), &root, &ir, &root_table, &mut context, detach_device(), 5, 0x1000, 8,
+            )
+            .err(),
+            Some(error),
+            "{name}"
+        );
+        assert!(context.contains_second_level(detach_device(), 5, 0x1000), "{name}");
+    }
+}
+
+#[test]
+fn translation_off_under_ir_keeps_ir_then_the_root_shutdown_tolerates_latched_irtps() {
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    // IR still live: the root shutdown refuses before any access.
+    let before = fake.accesses;
+    assert_eq!(
+        super::super::verify_vtd_unit_shutdown(&mut owner, &mut fake, unit(), 8).err(),
+        Some(IommuError::UnitAlreadyEnabled)
+    );
+    assert_eq!(fake.accesses, before);
+    assert_eq!(disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8), Ok(IR_LIVE_OFF));
+    // One GCMD write: TE clear, QIE and IRE kept as levels.
+    assert_eq!(fake.gcmd_writes.last(), Some(&(VTD_GCMD_QIE | VTD_GCMD_IRE)));
+    // IR is untouched and still checks out.
+    assert_eq!(recheck_vtd_ir_enabled(&owner, &mut fake, unit(), &ir), Ok(IR_LIVE_OFF));
+    // A second disable refuses unwritten.
+    let writes = fake.register_writes();
+    assert_eq!(
+        disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8),
+        Err(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.register_writes(), writes);
+    let down = disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(down.gsts(), VTD_GSTS_RTPS | VTD_GSTS_IRTPS);
+    let proof = super::super::verify_vtd_unit_shutdown(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(proof.register_base(), BASE);
+    assert!(!owner.root_may_be_live());
+    // The root token died with the shutdown.
+    assert_eq!(
+        enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8),
+        Err(IommuError::BasesVerificationFailed)
+    );
+    // Any other status bit still refuses the shutdown.
+    super::super::VTD_OWNERSHIP.reset();
+    let mut fake = Fake::new();
+    let (mut owner, _, _) = ir_live(&mut fake);
+    disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    fake.gsts |= VTD_GSTS_CFIS;
+    assert_eq!(
+        super::super::verify_vtd_unit_shutdown(&mut owner, &mut fake, unit(), 8).err(),
+        Some(IommuError::ShutdownNotVerified)
+    );
+}
+
+#[test]
+fn translation_off_under_ir_refuses_bad_tokens_and_unexpected_status() {
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    let stale_root = VtdRootTableVerified { generation: root.generation + 1, ..root };
+    let stale_ir = VtdIrEnabled { generation: ir.generation + 1, ..ir };
+    let foreign_ir = VtdIrEnabled { register_base: BASE + 0x1000, ..ir };
+    let cases: [(&VtdRootTableVerified, &VtdIrEnabled, usize, IommuError); 4] = [
+        (&root, &ir, 0, IommuError::InvalidPollBudget),
+        (&stale_root, &ir, 8, IommuError::BasesVerificationFailed),
+        (&root, &stale_ir, 8, IommuError::BasesVerificationFailed),
+        (&root, &foreign_ir, 8, IommuError::DeviceMismatch),
+    ];
+    for (root, ir, budget, error) in cases {
+        let before = fake.accesses;
+        assert_eq!(disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), root, ir, budget), Err(error));
+        assert_eq!(fake.accesses, before);
+    }
+    fake.base = BASE + 0x1000;
+    let before = fake.accesses;
+    assert_eq!(
+        disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8),
+        Err(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.accesses, before);
+    // Accessor and unit agree, but the owner was claimed for another.
+    assert_eq!(
+        disable_vtd_translation_under_ir(&mut owner, &mut fake, second_unit(), &root, &ir, 8),
+        Err(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.accesses, before);
+    fake.base = BASE;
+
+    type Inject = fn(&mut Fake);
+    let unwritten: [(&str, Inject, IommuError); 4] = [
+        ("translation off", |f| f.gsts &= !VTD_GSTS_TES, IommuError::DeviceMismatch),
+        ("IR off", |f| f.gsts &= !VTD_GSTS_IRES, IommuError::DeviceMismatch),
+        ("compatibility format on", |f| f.gsts |= VTD_GSTS_CFIS, IommuError::DeviceMismatch),
+        ("dead registers", |f| f.gsts = u32::MAX, IommuError::UnresponsiveRegisters),
+    ];
+    for (name, inject, error) in unwritten {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = translating_under_ir(&mut fake);
+        inject(&mut fake);
+        let writes = fake.register_writes();
+        assert_eq!(disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8), Err(error), "{name}");
+        assert_eq!(fake.register_writes(), writes, "{name}");
+    }
+    let written: [(&str, Inject, IommuError); 3] = [
+        ("TE never falls", |f| f.te_ignored = true, IommuError::EnableTimeout),
+        ("TE drops IR", |f| f.te_side_effect = VTD_GSTS_IRES, IommuError::DeviceMismatch),
+        ("TE drops the root table", |f| f.te_side_effect = VTD_GSTS_RTPS, IommuError::DeviceMismatch),
+    ];
+    for (name, inject, error) in written {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = translating_under_ir(&mut fake);
+        inject(&mut fake);
+        assert_eq!(disable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8), Err(error), "{name}");
+        assert_eq!(fake.gcmd_writes.last(), Some(&(VTD_GCMD_QIE | VTD_GCMD_IRE)), "{name}");
     }
 }

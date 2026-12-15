@@ -47,6 +47,18 @@ IR_ENABLE_LINE = (
     "ecap_qi=1 ecap_ir=1 qies=1 irtps=1 ires=1 iec_global_queued=1 wait_status=1 iqh=0x20"
 )
 
+QI_STALE_LINE = (
+    f"{smoke.QI_STALE_FAULT} fsts=0x2 fault_addr=0x2000 frcd=0xc0ffff0600000010 reason=0x6 "
+    "read_type=1 stale_write_blocked=1 fault_cleared=1 bme=0"
+)
+QI_DETACHED_LINE = (
+    f"{smoke.QI_DETACHED} domain=1 unit=0xfed90000 context_cache=global iotlb=domain queued=1 "
+    "sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 context_not_present=1 fault_cleared=1 bme=0"
+)
+UNDER_IR_LINES = (smoke.QI_ATTACH_LINE, smoke.TE_UNDER_IR, smoke.QI_COPY, smoke.QI_IOTLB,
+                  QI_STALE_LINE, QI_DETACHED_LINE, smoke.QI_RETIRED, smoke.TE_OFF_LINE)
+UNDER_IR = "\n".join(UNDER_IR_LINES)
+
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
@@ -74,15 +86,16 @@ WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu=00:02.0 iova=0x1000 fsts=0x2 fault_addr=0
 WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
 {DETACHED_LINE}
 {RETIRED_LINE}
-{smoke.SHUTDOWN}
 {IR_ENABLE_LINE}
 {smoke.IR_REFUSED}
 {smoke.IR_MSI_REMAPPED}
 {smoke.IR_MSI_BLOCKED}
 {smoke.IR_MSI_SID_BLOCKED}
 {IR_MSI_RESTORED_LINE}
+{UNDER_IR}
 {smoke.IR_DISABLED}
 {smoke.IR_NEGATIVES}
+{smoke.SHUTDOWN}
 """
 
 # The exact output a pre-stale-rejection build (PR #372 era) produced:
@@ -238,9 +251,18 @@ class TestIommuSmoke(unittest.TestCase):
             COMPLETE_SERIAL.replace(smoke.IR_DISABLED, smoke.IR_DISABLED.replace("ir_live=0", "ir_live=1")),
             COMPLETE_SERIAL.replace(smoke.IR_DISABLED, smoke.IR_DISABLED.replace("qies=0", "qies=1")),
             COMPLETE_SERIAL.replace(smoke.IR_NEGATIVES, smoke.IR_NEGATIVES.replace("DeviceMismatch", "Ok")),
-            # Enable before the root shutdown proof.
+            # Enable after the root shutdown proof, as before ADR-0166.
             COMPLETE_SERIAL.replace(IR_ENABLE_LINE + "\n", "").replace(
-                smoke.SHUTDOWN, IR_ENABLE_LINE + "\n" + smoke.SHUTDOWN),
+                smoke.SHUTDOWN, smoke.SHUTDOWN + "\n" + IR_ENABLE_LINE),
+            # Root shutdown before IR is down.
+            COMPLETE_SERIAL.replace(smoke.SHUTDOWN + "\n", "").replace(
+                smoke.IR_DISABLED, smoke.SHUTDOWN + "\n" + smoke.IR_DISABLED),
+            # IR enabled before the first domain was detached.
+            COMPLETE_SERIAL.replace(IR_ENABLE_LINE + "\n", "").replace(
+                DETACHED_LINE, IR_ENABLE_LINE + "\n" + DETACHED_LINE),
+            # The translation-under-IR stage after IR went down.
+            COMPLETE_SERIAL.replace(UNDER_IR + "\n", "").replace(
+                smoke.IR_NEGATIVES, smoke.IR_NEGATIVES + "\n" + UNDER_IR),
             # Disable reported before the refusal.
             COMPLETE_SERIAL.replace(smoke.IR_REFUSED + "\n", "").replace(
                 smoke.IR_DISABLED, smoke.IR_DISABLED + "\n" + smoke.IR_REFUSED),
@@ -283,6 +305,47 @@ class TestIommuSmoke(unittest.TestCase):
         for output in outputs:
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_interrupt_remapping(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_translation_under_ir_stage_is_required_in_order_with_exact_fields(self):
+        self.assertTrue(smoke.validate_translation_under_ir(COMPLETE_SERIAL))
+        outputs = [COMPLETE_SERIAL.replace(line + "\n", "") for line in UNDER_IR_LINES]
+        outputs += [COMPLETE_SERIAL + line + "\n" for line in UNDER_IR_LINES]
+        # Each adjacent pair swapped.
+        for first, second in zip(UNDER_IR_LINES, UNDER_IR_LINES[1:]):
+            outputs.append(COMPLETE_SERIAL.replace(first + "\n" + second, second + "\n" + first))
+        changes = [
+            (smoke.QI_ATTACH_LINE, "queued=1", "queued=0"),
+            (smoke.QI_ATTACH_LINE, "gsts=0x47000000", "gsts=0x40000000"),
+            (smoke.QI_ATTACH_LINE, "unit=0xfed90000", "unit=0xfed91000"),
+            (smoke.TE_UNDER_IR, "gsts=0xc7000000", "gsts=0xc0000000"),
+            (smoke.TE_UNDER_IR, "ires=1", "ires=0"),
+            (smoke.QI_COPY, "data_verified=1", "data_verified=0"),
+            (smoke.QI_IOTLB, "queued=1", "queued=0"),
+            (smoke.QI_IOTLB, "revoke=domain", "revoke=global"),
+            (smoke.QI_IOTLB, "caller_asserted=0", "caller_asserted=1"),
+            (smoke.QI_IOTLB, "revoke_drain=rw", "revoke_drain=none"),
+            (QI_STALE_LINE, "fault_addr=0x2000", "fault_addr=0x3000"),
+            (QI_STALE_LINE, "frcd=0xc0ffff0600000010", "frcd=0xc0ffff0600000011"),
+            (QI_STALE_LINE, "frcd=0xc0ffff0600000010", "frcd=0x80ffff0600000010"),
+            (QI_STALE_LINE, "frcd=0xc0ffff0600000010", "frcd=0xc0ffff0500000010"),
+            (QI_STALE_LINE, "fsts=0x2", "fsts=0x3"),
+            (QI_STALE_LINE, "stale_write_blocked=1", "stale_write_blocked=0"),
+            (QI_DETACHED_LINE, "reason=0x2", "reason=0x6"),
+            (QI_DETACHED_LINE, "fsts=0x2", "fsts=0x0"),
+            (QI_DETACHED_LINE, "queued=1", "queued=0"),
+            (QI_DETACHED_LINE, "fault_cleared=1", "fault_cleared=0"),
+            (smoke.QI_RETIRED, "released_only_after_detach=1", "released_only_after_detach=0"),
+            (smoke.QI_RETIRED, "reused=1", "reused=0"),
+            (smoke.TE_OFF_LINE, "gsts=0x47000000", "gsts=0x41000000"),
+            (smoke.TE_OFF_LINE, "ires=1", "ires=0"),
+            (smoke.TE_OFF_LINE, "target_released=1", "target_released=0"),
+        ]
+        outputs += [COMPLETE_SERIAL.replace(line, line.replace(old, new)) for line, old, new in changes]
+        for output in outputs:
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_translation_under_ir(output)
+                                 and smoke.validate_interrupt_remapping(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_mcfg_must_parse_with_a_segment_zero_region(self):

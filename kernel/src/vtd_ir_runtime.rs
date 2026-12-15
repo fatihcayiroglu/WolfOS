@@ -639,6 +639,174 @@ pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
     })
 }
 
+/// GSTS of a unit whose interrupt remapping this OS enabled, with a
+/// verified root table and translation off (ADR-0166).
+const IR_LIVE_UNTRANSLATED: u32 = TRANSLATING_UNDER_IR & !VTD_GSTS_TES;
+
+/// Sealed proof that one device's absent context entry was installed
+/// for one domain on a unit with queued invalidation enabled, read
+/// back exactly, and the context cache invalidated through the queue
+/// (ADR-0166). Fields are private; the only constructor is
+/// [`attach_vtd_domain_queued`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VtdDomainAttached {
+    register_base: u64,
+    owner_epoch: u64,
+    root_generation: u64,
+    device: super::PciFunction,
+    domain_id: u16,
+    second_level_root: u64,
+}
+
+impl VtdDomainAttached {
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+    pub const fn domain_id(&self) -> u16 {
+        self.domain_id
+    }
+    pub const fn second_level_root(&self) -> u64 {
+        self.second_level_root
+    }
+}
+
+/// Attach a device to a domain on a unit with queued invalidation
+/// enabled (ADR-0166): the inverse of [`detach_vtd_domain_queued`].
+/// The root-table publication's context-cache flush uses CCMD, which
+/// QEMU ignores while QI is on, so an entry installed after IR came up
+/// needs its context-cache invalidation through the queue. With
+/// caching mode set a unit may cache not-present entries, so the
+/// not-present to present change is invalidated, not assumed visible.
+///
+/// Refuses before any register access: zero budget, a dead owner, an
+/// owner or accessor not bound to `unit`, a stale or foreign root or IR token, a
+/// root table or context table that is not the token's path for the
+/// device's bus, domain 0, a second-level root that is not a valid
+/// table page, and a device whose entry is not absent (a live entry is
+/// detached first, never overwritten). Then, before the entry is
+/// written: GSTS must read exactly RTPS, QIES, IRTPS and IRES, with or
+/// without TES; RTADDR, IRTA and IQA must read back the tokens' values;
+/// CAP.ND must bound the id; FSTS.IQE must be clear. Then the entry is
+/// installed and read back, and a global context-cache invalidation is
+/// queued and waited for (status write, IQH caught up, FSTS.IQE clear).
+/// GSTS must read the same afterwards. On a refusal after the entry was
+/// written the caller must treat the device as attached: keep its bus
+/// mastering off and detach it before the domain id is reused.
+#[allow(clippy::too_many_arguments)]
+pub fn attach_vtd_domain_queued<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    root_table: &VtdRootTable<'_>,
+    context: &mut VtdContextTable<'_>,
+    device: super::PciFunction,
+    domain_id: u16,
+    second_level_root: u64,
+    max_polls: usize,
+) -> Result<VtdDomainAttached, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_is_live(owner)?;
+    vtd_owner_binds(owner, platform, unit)?;
+    vtd_token_binds(owner, root)?;
+    token_binds(owner, ir)?;
+    if root_table.physical_address() != root.root_table_address
+        || root_table.segment() != owner.segment
+        || context.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if domain_id == 0 {
+        return Err(IommuError::InvalidDomain);
+    }
+    super::validate_table_page(second_level_root, context.physical_width)?;
+    if !root_table.contains_context_table(device.bus, context.physical_address())
+        || !context.is_absent(device)
+    {
+        return Err(IommuError::MappingMismatch);
+    }
+    let gsts = read_gsts(platform)?;
+    if gsts != IR_LIVE_UNTRANSLATED && gsts != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if platform.read64(VTD_REG_RTADDR)? != root.root_table_address
+        || platform.read64(VTD_REG_IRTA)? != ir.irta
+        || platform.read64(VTD_REG_IQA)? != ir.iqa
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    vtd_cap_bounds_domain(platform, domain_id)?;
+    if platform.read32(VTD_REG_FSTS)? & FSTS_IQE != 0 {
+        return Err(IommuError::InvalidationQueueError);
+    }
+    context.install_second_level(device, domain_id, second_level_root)?;
+    if !context.contains_second_level(device, domain_id, second_level_root) {
+        return Err(IommuError::CorruptTable);
+    }
+    fence(Ordering::SeqCst);
+    let cookie = (owner.ir_generation() as u32) | 1;
+    submit_and_wait(owner, platform, unit.physical_address_width, &[vtd_cc_global()], cookie, max_polls)?;
+    if read_gsts(platform)? != gsts {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(VtdDomainAttached {
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        device,
+        domain_id,
+        second_level_root,
+    })
+}
+
+/// Switch DMA translation off on a unit that translates under
+/// interrupt remapping (ADR-0166): the inverse of
+/// [`enable_vtd_translation_under_ir`]. Writing GCMD as 0, as the
+/// root-only recovery does, would also clear QIE and IRE; this keeps
+/// both as levels, so interrupt remapping stays up and can be taken
+/// down through [`disable_vtd_interrupt_remapping`] afterwards.
+///
+/// The caller must have stopped bus mastering first: with TE clear the
+/// unit passes DMA through untranslated.
+///
+/// Zero budget, an unbound owner or accessor, and a stale or foreign
+/// root or IR token refuse before any register access. GSTS must read
+/// exactly TES, RTPS, QIES, IRTPS and IRES. GCMD is written once with
+/// TE clear and QIE and IRE set; TES must then read clear on two
+/// consecutive polls, and the final GSTS must be exactly RTPS, QIES,
+/// IRTPS and IRES. Returns that GSTS.
+pub fn disable_vtd_translation_under_ir<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    max_polls: usize,
+) -> Result<u32, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_binds(owner, platform, unit)?;
+    check_unit_identity(platform, unit)?;
+    vtd_token_binds(owner, root)?;
+    token_binds(owner, ir)?;
+    let gsts = read_gsts(platform)?;
+    if gsts != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_TE, false).map_err(|_| IommuError::DeviceMismatch)?;
+    platform.write32(VTD_REG_GCMD, gcmd)?;
+    poll_gsts(platform, VTD_GSTS_TES, false, 0, max_polls)?;
+    let gsts = read_gsts(platform)?;
+    if gsts != IR_LIVE_UNTRANSLATED {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(gsts)
+}
+
 /// Take interrupt remapping down on `unit` and revoke this owner's
 /// IR tokens. Also the rollback for a partial enable.
 ///

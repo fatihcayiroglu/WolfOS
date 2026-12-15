@@ -208,7 +208,11 @@ IR_MSI_RESTORED = re.compile(
 
 
 def validate_interrupt_remapping(output: str) -> bool:
-    """IR enable, refusal, the remapped-MSI proof, disable and negatives come once each, in order, after the root shutdown."""
+    """IR enable, refusal, the remapped-MSI proof, the translation-under-IR
+    stage, disable and negatives come once each, in order, after the
+    domain detach and before the root shutdown (ADR-0166: IR runs while
+    the root table is still live, and the shutdown tolerates the IRTPS
+    it leaves latched)."""
     lines = output.splitlines()
 
     def only(predicate):
@@ -216,15 +220,19 @@ def validate_interrupt_remapping(output: str) -> bool:
         return found[0] if len(found) == 1 else None
 
     root = only(lambda line: line == SHUTDOWN)
+    detached = only(lambda line: line.startswith(DOMAIN_DETACHED + " "))
     enable = only(lambda line: "IR_ENABLE_OK" in line)
     refused = only(lambda line: "IR_REENABLE_REFUSED" in line)
     remapped = only(lambda line: "IR_MSI_REMAPPED" in line)
     blocked = only(lambda line: "IR_MSI_BLOCKED" in line)
     sid_blocked = only(lambda line: "IR_MSI_SID_BLOCKED" in line)
     restored = only(lambda line: "IR_MSI_RESTORED" in line)
+    under_ir = only(lambda line: line.startswith(QI_ATTACH + " "))
+    te_off = only(lambda line: line.startswith(TE_OFF_UNDER_IR + " "))
     disabled = only(lambda line: "IR_DISABLE_VERIFIED" in line)
     negatives = only(lambda line: "IR_NEGATIVES_OK" in line)
-    stages = (root, enable, refused, remapped, blocked, sid_blocked, restored, disabled, negatives)
+    stages = (detached, enable, refused, remapped, blocked, sid_blocked, restored, under_ir, te_off,
+              disabled, negatives, root)
     if None in stages or list(stages) != sorted(stages):
         return False
     svr = IR_MSI_RESTORED.fullmatch(lines[restored])
@@ -248,6 +256,79 @@ def validate_interrupt_remapping(output: str) -> bool:
         and lines[disabled] == IR_DISABLED
         and lines[negatives] == IR_NEGATIVES
     )
+
+
+# ADR-0166: one whole domain lifecycle on the EDU with interrupt
+# remapping live, so every invalidation goes through the queue. GSTS
+# 0x47000000 is RTPS, QIES, IRES and IRTPS; 0xc7000000 adds TES.
+QI_ATTACH = "WOLFOS_QEMU_IOMMU_QI_ATTACH"
+QI_ATTACH_LINE = (f"{QI_ATTACH} domain=1 unit=0xfed90000 context_cache=global queued=1 sealed=1 "
+                  "gsts=0x47000000")
+TE_UNDER_IR = "WOLFOS_QEMU_IOMMU_TE_UNDER_IR gsts=0xc7000000 tes=1 rtps=1 qies=1 irtps=1 ires=1"
+QI_COPY = "WOLFOS_QEMU_IOMMU_QI_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0"
+QI_IOTLB = ("WOLFOS_QEMU_IOMMU_QI_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain "
+            "revoke=domain queued=1 sealed=1 caller_asserted=0 publish_drain=rw revoke_drain=rw")
+QI_STALE_FAULT = "WOLFOS_QEMU_IOMMU_QI_STALE_FAULT"
+QI_STALE_FIELDS = re.compile(
+    rf"{QI_STALE_FAULT} fsts=0x([0-9a-f]{{1,8}}) fault_addr=0x2000 frcd=0x([0-9a-f]{{1,16}}) "
+    r"reason=0x6 read_type=1 stale_write_blocked=1 fault_cleared=1 bme=0"
+)
+QI_DETACHED = "WOLFOS_QEMU_IOMMU_QI_DOMAIN_DETACHED"
+QI_DETACHED_FIELDS = re.compile(
+    rf"{QI_DETACHED} domain=1 unit=0xfed90000 context_cache=global iotlb=domain queued=1 "
+    r"sealed=1 fsts=0x([0-9a-f]{1,8}) fault_addr=0x2000 reason=0x2 context_not_present=1 "
+    r"fault_cleared=1 bme=0"
+)
+QI_RETIRED = ("WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED domain=1 outstanding=0 "
+              "released_only_after_detach=1 reused=1")
+TE_OFF_UNDER_IR = "WOLFOS_QEMU_IOMMU_TE_OFF_UNDER_IR"
+TE_OFF_LINE = (f"{TE_OFF_UNDER_IR} gsts=0x47000000 tes=0 qies=1 irtps=1 ires=1 "
+               "target_released=1 bme=0")
+
+
+def validate_translation_under_ir(output: str) -> bool:
+    """ADR-0166: with IR live, the EDU was attached through a queued
+    context-cache flush, translation came up with QIE and IRE kept, the
+    mapping was published and revoked through queued domain-IOTLB
+    flushes, the stale read faulted at the revoked IOVA from the EDU's
+    requester id and the stale write was blocked, the queued detach made
+    the next read fault as context-not-present, the id was released only
+    with that detach, and translation went off with IR kept. Each line
+    once, in that order, with exact fields."""
+    lines = output.splitlines()
+
+    def only(predicate):
+        found = [i for i, line in enumerate(lines) if predicate(line)]
+        return found[0] if len(found) == 1 else None
+
+    order = (
+        only(lambda line: line.startswith(QI_ATTACH + " ")),
+        only(lambda line: line.startswith("WOLFOS_QEMU_IOMMU_TE_UNDER_IR ")),
+        only(lambda line: line.startswith("WOLFOS_QEMU_IOMMU_QI_AUTHORIZED_COPY_OK ")),
+        only(lambda line: line.startswith("WOLFOS_QEMU_IOMMU_QI_IOTLB_EVIDENCE ")),
+        only(lambda line: line.startswith(QI_STALE_FAULT + " ")),
+        only(lambda line: line.startswith(QI_DETACHED + " ")),
+        only(lambda line: line.startswith("WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED ")),
+        only(lambda line: line.startswith(TE_OFF_UNDER_IR + " ")),
+    )
+    programs = [PROGRAM_FIELDS.fullmatch(line) for line in lines if line.startswith(PROGRAM)]
+    if None in order or list(order) != sorted(order) or len(programs) != 1 or programs[0] is None:
+        return False
+    attach, te_on, copy, iotlb, stale, detached, retired, te_off = (lines[i] for i in order)
+    stale_fields = QI_STALE_FIELDS.fullmatch(stale)
+    detached_fields = QI_DETACHED_FIELDS.fullmatch(detached)
+    if stale_fields is None or detached_fields is None:
+        return False
+    bus, device, function = (int(value, 16) for value in programs[0].groups())
+    sid = (bus << 8) | (device << 3) | function
+    fsts, record = (int(value, 16) for value in stale_fields.groups())
+    # FRCD F and T (a present read fault), the EDU's requester id and
+    # reason 6 (read permission) from the raw record itself.
+    return (attach == QI_ATTACH_LINE and te_on == TE_UNDER_IR and copy == QI_COPY
+            and iotlb == QI_IOTLB and retired == QI_RETIRED and te_off == TE_OFF_LINE
+            and fsts & 0x3 == 0x2 and record >> 62 == 0x3 and record & 0xffff == sid
+            and (record >> 32) & 0xff == 6
+            and int(detached_fields.group(1), 16) & 0x3 == 0x2)
 
 
 def validate_stale_fault(output: str) -> bool:
@@ -381,6 +462,7 @@ def main(argv=None) -> int:
             or not validate_endpoint_resolved(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
+            or not validate_translation_under_ir(output)
             or not validate_mcfg(output)
             or not validate_ecam_probe(output)
             or not validate_mcfg_ownership(output, 1)
@@ -398,8 +480,11 @@ def main(argv=None) -> int:
           "hardware stale-translation rejection, plus an EDU DMA fault record; the retired domain "
           "id released only after a sealed context-entry detach whose next EDU read faulted as "
           "context-not-present; EDU bus mastering "
-          "and translation restored off; the unit owner's shutdown proof revoked its root token; "
-          "interrupt remapping enabled through queued invalidation and verified disabled.")
+          "and translation restored off; interrupt remapping enabled through queued invalidation; "
+          "with it live, a second EDU domain attached, translated, revoked with a stale-read fault, "
+          "detached with a context-not-present fault and released, all through queued "
+          "invalidation, translation switched off with remapping kept; remapping verified "
+          "disabled; the unit owner's shutdown proof revoked its root token.")
     return 0
 
 
