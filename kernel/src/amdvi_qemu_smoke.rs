@@ -55,7 +55,7 @@ const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
-const PROBE_FRAME_COUNT: usize = 10;
+const PROBE_FRAME_COUNT: usize = 11;
 /// Two contiguous device-table pages cover every bus-0 requester ID
 /// (0x00..=0xff). QEMU does not bound the device ID by the table size, so a
 /// one-page table would let a 00:1f.x requester read past it.
@@ -505,9 +505,11 @@ fn release_detached_domain_id(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn prove_dma_revocation(
     hhdm: u64,
-    mapper: &OffsetPageTable<'_>,
+    mapper: &mut OffsetPageTable<'_>,
+    entries: &[&Entry],
     device: PciFunction,
     endpoint: TranslatedEndpoint,
     edu_address: pci::PciAddress,
@@ -538,6 +540,7 @@ fn prove_dma_revocation(
         completion_phys,
         event_phys,
         target_phys,
+        irt_phys,
     ] = *frames.frames();
     let mut pointers = [NonNull::<u8>::dangling(); PROBE_FRAME_COUNT];
     for (&physical, pointer) in frames.frames().iter().zip(&mut pointers) {
@@ -575,6 +578,7 @@ fn prove_dma_revocation(
         completion_ptr,
         event_ptr,
         target_ptr,
+        irt_ptr,
     ] = pointers;
 
     let physical_pages = [device_table_phys, device_table_next_phys];
@@ -981,11 +985,33 @@ fn prove_dma_revocation(
     let events_clean =
         stale_denied && event_log_is_clean(window, &mut event_log, event_page.as_ptr(), device);
 
+    // ADR-0178: with the EDU's translation still live, show its MSI
+    // passing untranslated while IV=0, remapped through one valid
+    // IRTE, and blocked once that IRTE is invalid.
+    let msi_ok = events_clean
+        && prove_msi_remapping(
+            mapper,
+            entries,
+            &mut MsiStage {
+                window,
+                commands: &mut commands,
+                device_table: &mut device_table,
+                completion,
+                completion_phys,
+                device,
+                edu_address,
+                edu_command,
+                edu_mmio,
+                irt: irt_ptr.cast::<u32>().as_ptr(),
+                irt_phys,
+            },
+        );
+
     // ADR-0156: retire the domain, detach the EDU through the sealed
     // producer, and show the unit denies a write to the observer IOVA that
     // the tables still map and that was written moments ago. Only then
     // does the id return to the allocator.
-    let id_released = events_clean
+    let id_released = msi_ok
         && match (ledger, &mut domain_ids, &bases) {
             (Ok((domain, _, _)), Ok(ids), Ok(verified)) => release_detached_domain_id(
                 domain,
@@ -1120,7 +1146,7 @@ fn prove_dma_revocation(
     ));
     if !id_released {
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL enable={} published={} authorized={} hazard={} invalidated={} stale_denied={} events_clean={} released={}\n",
+            "WOLFOS_QEMU_AMDVI_FAIL enable={} published={} authorized={} hazard={} invalidated={} stale_denied={} events_clean={} msi={} released={}\n",
             u8::from(setup_ok),
             u8::from(published),
             u8::from(authorized),
@@ -1128,6 +1154,7 @@ fn prove_dma_revocation(
             u8::from(invalidated),
             u8::from(stale_denied),
             u8::from(events_clean),
+            u8::from(msi_ok),
             u8::from(id_released),
         ));
         return false;
@@ -1145,6 +1172,357 @@ fn prove_dma_revocation(
         REVOKED_IOVA,
     ));
     true
+}
+
+// ADR-0178: EDU MSI through AMD-Vi interrupt remapping. The vectors,
+// handlers, counters and xAPIC/PIC helpers are shared with the VT-d
+// stage (ADR-0124) in `qemu_lapic_msi`.
+use crate::qemu_lapic_msi::{
+    IR_LAPIC_EOI, IR_MSI_COUNT, IR_MSI_VECTOR, IR_SPURIOUS_COUNT, IR_SPURIOUS_VECTOR, LAPIC_EOI,
+    LAPIC_IRR, LAPIC_ISR, LAPIC_SVR, LAPIC_SVR_ENABLE, LAPIC_TPR, PIC_MASTER_DATA,
+    PIC_SLAVE_DATA, port_in, port_out,
+};
+
+/// Vacant slot after the EDU page for the temporary xAPIC mapping.
+const MSI_LAPIC_SLOT: u64 = EDU_TEST_SLOT + PAGE_BYTES;
+/// 2^8 legacy IRTEs (1 KiB) in one frame.
+const IRT_LEN_FIELD: u8 = 8;
+/// IRTE the remappable MSI selects. Its data value (0x62) differs from
+/// the vector the entry delivers (0x61), so an MSI that bypassed the
+/// table would latch 0x62 and is caught before interrupts are enabled.
+const IRT_INDEX: u32 = 0x62;
+const EDU_REG_IRQ_STATUS: usize = 0x24;
+const EDU_REG_IRQ_RAISE: usize = 0x60;
+const EDU_REG_IRQ_ACK: usize = 0x64;
+const IR_POLLS: usize = 100_000;
+const _: () = assert!(IRT_INDEX as u8 != IR_MSI_VECTOR);
+const _: () = assert!(
+    crate::amdvi_ir::amdvi_irt_bytes(IRT_LEN_FIELD) <= PAGE_BYTES
+);
+
+fn lapic_read(offset: usize) -> u32 {
+    crate::qemu_lapic_msi::read(MSI_LAPIC_SLOT, offset)
+}
+
+fn lapic_write(offset: usize, value: u32) {
+    crate::qemu_lapic_msi::write(MSI_LAPIC_SLOT, offset, value)
+}
+
+fn lapic_bank_empty(bank: usize) -> bool {
+    crate::qemu_lapic_msi::bank_empty(MSI_LAPIC_SLOT, bank)
+}
+
+/// True when IRR holds exactly `vector` and nothing else.
+fn lapic_irr_only(vector: u8) -> bool {
+    (0..8).all(|bank| {
+        let expected = if usize::from(vector / 32) == bank { 1 << (vector % 32) } else { 0 };
+        lapic_read(LAPIC_IRR + bank * 0x10) == expected
+    })
+}
+
+/// Everything the MSI stage needs from the DMA proof, borrowed.
+struct MsiStage<'s, 'w, 'c, 'd> {
+    window: &'s mut IommuMmioWindow<'w>,
+    commands: &'s mut AmdViCommandBuffer<'c>,
+    device_table: &'s mut AmdViDeviceTable<'d>,
+    completion: *mut u64,
+    completion_phys: u64,
+    device: PciFunction,
+    edu_address: pci::PciAddress,
+    edu_command: u16,
+    edu_mmio: *mut u8,
+    irt: *mut u32,
+    irt_phys: u64,
+}
+
+struct MsiSaved {
+    lapic_base: u64,
+    svr: u32,
+    pic_master: u8,
+    pic_slave: u8,
+    msi_cap: u8,
+}
+
+impl MsiStage<'_, '_, '_, '_> {
+    fn write_irte(&self, value: u32) {
+        // SAFETY: `irt` is the stage's PMM-owned, HHDM-mapped table
+        // frame and IRT_INDEX lies inside 2^IRT_LEN_FIELD entries.
+        unsafe { self.irt.add(IRT_INDEX as usize).write_volatile(value) };
+        fence(Ordering::SeqCst);
+    }
+
+    fn read_irte(&self) -> u32 {
+        // SAFETY: as in `write_irte`.
+        unsafe { self.irt.add(IRT_INDEX as usize).read_volatile() }
+    }
+
+    /// Submit one command with a completion wait (ADR-0178: every
+    /// table change is relied on only after its completion).
+    fn submit(
+        &mut self,
+        name: &str,
+        command: impl FnOnce(&mut AmdViCommandBuffer<'_>, u16) -> Result<u16, IommuError>,
+    ) -> bool {
+        submit_with_completion(
+            self.window,
+            self.commands,
+            self.completion,
+            self.completion_phys,
+            COMPLETION_MARKER,
+            name,
+            command,
+        )
+    }
+
+    fn invalidate_dte_and_irt(&mut self) -> bool {
+        let device = self.device;
+        self.submit("invalidate_device_table", |commands, head| {
+            commands.invalidate_device_table_entry(device, head)
+        }) && self.submit("invalidate_interrupt_table", |commands, head| {
+            commands.invalidate_interrupt_table(device, head)
+        })
+    }
+
+    fn bus_master(&self, on: bool) -> bool {
+        let command = if on {
+            self.edu_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER
+        } else {
+            self.edu_command
+        };
+        pci::qemu_edu_write_command(self.edu_address, command)
+            && pci::qemu_edu_config(self.edu_address).is_ok_and(|config| config.command == command)
+    }
+
+    fn ack_edu(&self) -> bool {
+        edu_write32(self.edu_mmio, EDU_REG_IRQ_ACK, 1);
+        edu_read32(self.edu_mmio, EDU_REG_IRQ_STATUS) == 0
+    }
+
+    /// Raise the EDU interrupt once. Expected delivered: it must
+    /// latch alone at IR_MSI_VECTOR with IF clear, then be taken once
+    /// and EOIed. Expected blocked: nothing latches, nothing is taken
+    /// while IF is briefly set, and the count stays unchanged.
+    fn raise(&self, delivered: bool) -> Result<(), &'static str> {
+        let before = IR_MSI_COUNT.load(Ordering::SeqCst);
+        edu_write32(self.edu_mmio, EDU_REG_IRQ_RAISE, 1);
+        let latched = (0..IR_POLLS).any(|_| !lapic_bank_empty(LAPIC_IRR));
+        if delivered {
+            if !latched || !lapic_irr_only(IR_MSI_VECTOR) {
+                let _ = self.ack_edu();
+                return Err("msi_not_latched_alone");
+            }
+        } else if latched {
+            let _ = self.ack_edu();
+            return Err("blocked_msi_latched");
+        }
+        x86_64::instructions::interrupts::enable();
+        for _ in 0..IR_POLLS {
+            if IR_MSI_COUNT.load(Ordering::SeqCst) != before {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        let taken = IR_MSI_COUNT.load(Ordering::SeqCst) - before;
+        let idle = lapic_bank_empty(LAPIC_IRR) && lapic_bank_empty(LAPIC_ISR);
+        let acked = self.ack_edu();
+        if taken != u32::from(delivered)
+            || !idle
+            || IR_SPURIOUS_COUNT.load(Ordering::SeqCst) != 0
+            || !acked
+        {
+            return Err(if delivered { "msi_delivery" } else { "blocked_msi_delivered" });
+        }
+        Ok(())
+    }
+
+    fn body(&mut self, apic_id: u8, saved: &MsiSaved) -> Result<(), &'static str> {
+        if lapic_read(LAPIC_TPR) != 0 {
+            return Err("lapic_tpr_nonzero");
+        }
+        if !lapic_bank_empty(LAPIC_IRR) || !lapic_bank_empty(LAPIC_ISR) {
+            return Err("lapic_irr_or_isr_busy");
+        }
+        port_out(PIC_MASTER_DATA, 0xff);
+        port_out(PIC_SLAVE_DATA, 0xff);
+        if port_in(PIC_MASTER_DATA) != 0xff || port_in(PIC_SLAVE_DATA) != 0xff {
+            return Err("pic_mask");
+        }
+        IR_MSI_COUNT.store(0, Ordering::SeqCst);
+        IR_SPURIOUS_COUNT.store(0, Ordering::SeqCst);
+        IR_LAPIC_EOI.store(MSI_LAPIC_SLOT + LAPIC_EOI as u64, Ordering::SeqCst);
+        lapic_write(LAPIC_SVR, (saved.svr & !0xff) | LAPIC_SVR_ENABLE | u32::from(IR_SPURIOUS_VECTOR));
+        if lapic_read(LAPIC_SVR) & (LAPIC_SVR_ENABLE | 0xff)
+            != LAPIC_SVR_ENABLE | u32::from(IR_SPURIOUS_VECTOR)
+        {
+            return Err("lapic_svr");
+        }
+        if !self.bus_master(true) {
+            return Err("bus_master_on");
+        }
+
+        // Baseline: the EDU's DTE has IV=0 (word 2 zero), as every
+        // default-deny DTE does (ADR-0175). A compatibility-format MSI
+        // then reaches the LAPIC untranslated: this is the gap the
+        // interrupt table closes.
+        if self.device_table.interrupt_table(self.device).is_some() {
+            return Err("dte_interrupt_table_present");
+        }
+        let compat_address = 0xfee0_0000 | (u32::from(apic_id) << 12);
+        if !crate::qemu_edu_msi::set(self.edu_address, saved.msi_cap, true, compat_address, u16::from(IR_MSI_VECTOR)) {
+            return Err("msi_program_compat");
+        }
+        self.raise(true)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED iv=0 msi_addr={compat_address:#x} msi_data={IR_MSI_VECTOR:#x} vector={IR_MSI_VECTOR:#x} apic_id={apic_id} delivered=1\n",
+        ));
+
+        // Remapped: one valid IRTE, the table published in DTE word 2,
+        // the DTE and the table invalidated with completion waits, and
+        // a remappable MSI that names only the index.
+        let irte = crate::amdvi_ir::amdvi_irte(IR_MSI_VECTOR, apic_id).map_err(|_| "irte_encode")?;
+        let (msi_address, msi_data) =
+            crate::amdvi_ir::amdvi_remappable_msi(IRT_INDEX, IRT_LEN_FIELD).map_err(|_| "msi_encode")?;
+        if !crate::qemu_edu_msi::set(self.edu_address, saved.msi_cap, false, 0, 0) {
+            return Err("msi_disable_compat");
+        }
+        self.write_irte(irte);
+        self.device_table
+            .set_interrupt_table(self.device, self.irt_phys, IRT_LEN_FIELD)
+            .map_err(|_| "dte_set_interrupt_table")?;
+        if self.device_table.interrupt_table(self.device) != Some((self.irt_phys, IRT_LEN_FIELD)) {
+            return Err("dte_interrupt_table_readback");
+        }
+        if !self.invalidate_dte_and_irt() {
+            return Err("invalidate_remap");
+        }
+        let msi_address = u32::try_from(msi_address).map_err(|_| "msi_address_width")?;
+        if !crate::qemu_edu_msi::set(self.edu_address, saved.msi_cap, true, msi_address, msi_data as u16) {
+            return Err("msi_program_remappable");
+        }
+        self.raise(true)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table={:#x} len_field={IRT_LEN_FIELD} index={IRT_INDEX:#x} irte={irte:#x} msi_addr={msi_address:#x} msi_data={msi_data:#x} vector={IR_MSI_VECTOR:#x} apic_id={apic_id} delivered=1 completion_wait=1\n",
+            self.irt_phys,
+        ));
+
+        // Blocked: the same MSI after the IRTE is made invalid
+        // (RemapEn=0) and the table invalidated with a completion wait.
+        self.write_irte(crate::amdvi_ir::AMDVI_IRTE_BLOCKED);
+        let device = self.device;
+        if !self.submit("invalidate_interrupt_table", |commands, head| {
+            commands.invalidate_interrupt_table(device, head)
+        }) {
+            return Err("invalidate_block");
+        }
+        self.raise(false)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_MSI_BLOCKED index={IRT_INDEX:#x} irte={:#x} completion_wait=1 irr=0 delivered=0 total_delivered={}\n",
+            self.read_irte(),
+            IR_MSI_COUNT.load(Ordering::SeqCst),
+        ));
+        Ok(())
+    }
+
+    /// Undo the stage: MSI and bus mastering off, the table removed
+    /// from the DTE and both invalidated, the IRTE zero.
+    fn teardown(&mut self, msi_cap: u8) -> bool {
+        let msi_off = crate::qemu_edu_msi::set(self.edu_address, msi_cap, false, 0, 0);
+        let bme_off = self.bus_master(false);
+        let table = match self.device_table.interrupt_table(self.device) {
+            None => true,
+            Some((table, _)) => {
+                self.device_table.clear_interrupt_table(self.device, table).is_ok()
+                    && self.invalidate_dte_and_irt()
+            }
+        };
+        self.write_irte(0);
+        msi_off
+            && bme_off
+            && table
+            && self.device_table.interrupt_table(self.device).is_none()
+            && self.read_irte() == 0
+    }
+}
+
+/// ADR-0178 stage, run while the unit is enabled and the EDU's DTE
+/// holds its translation: an untranslated baseline with IV=0, one MSI
+/// remapped through a valid IRTE, and the same MSI blocked once the
+/// IRTE is invalid. Restores MSI, bus mastering, the DTE word 2, the
+/// LAPIC SVR, the PIC masks and the LAPIC mapping on every path.
+fn prove_msi_remapping(
+    mapper: &mut OffsetPageTable<'_>,
+    entries: &[&Entry],
+    stage: &mut MsiStage<'_, '_, '_, '_>,
+) -> bool {
+    if x86_64::instructions::interrupts::are_enabled() {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_interrupts_enabled");
+        return false;
+    }
+    // Legacy 32-bit IRTEs are valid only while GA mode is off.
+    if !matches!(stage.window.read64(AMDVI_REG_CONTROL),
+        Ok(control) if control & crate::amdvi_ir::AMDVI_CONTROL_GA_ENABLE == 0)
+    {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_ga_mode");
+        return false;
+    }
+    let Some((apic_id, lapic_base)) = crate::lapic_probe::current_bsp_xapic() else {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_no_bsp_xapic");
+        return false;
+    };
+    if !crate::lapic_mmio::safe_mmio_region(lapic_base, entries) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_lapic_overlaps_ram");
+        return false;
+    }
+    let msi_cap = match crate::qemu_edu_msi::capability(stage.edu_address) {
+        Ok(cap) => cap,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL msi_cap={error}\n"));
+            return false;
+        }
+    };
+    if !crate::qemu_lapic_msi::map(mapper, MSI_LAPIC_SLOT, lapic_base, &mut PmmFrames) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_lapic_map");
+        return false;
+    }
+    let saved = MsiSaved {
+        lapic_base,
+        svr: lapic_read(LAPIC_SVR),
+        pic_master: port_in(PIC_MASTER_DATA),
+        pic_slave: port_in(PIC_SLAVE_DATA),
+        msi_cap,
+    };
+    let result = stage.body(apic_id as u8, &saved);
+    let torn_down = stage.teardown(saved.msi_cap);
+    lapic_write(LAPIC_SVR, saved.svr);
+    let svr_restored = lapic_read(LAPIC_SVR);
+    let lapic_idle = lapic_bank_empty(LAPIC_IRR) && lapic_bank_empty(LAPIC_ISR);
+    IR_LAPIC_EOI.store(0, Ordering::SeqCst);
+    port_out(PIC_MASTER_DATA, saved.pic_master);
+    port_out(PIC_SLAVE_DATA, saved.pic_slave);
+    let pic = port_in(PIC_MASTER_DATA) == saved.pic_master && port_in(PIC_SLAVE_DATA) == saved.pic_slave;
+    let unmapped = crate::qemu_lapic_msi::unmap(mapper, MSI_LAPIC_SLOT, saved.lapic_base);
+    let restored = torn_down && svr_restored == saved.svr && lapic_idle && pic && unmapped;
+    match result {
+        Ok(()) if restored => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 svr_saved={:#x} svr_restored={svr_restored:#x} pic_restored=1 lapic_unmapped=1\n",
+                saved.svr,
+            ));
+            true
+        }
+        Ok(()) => {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_restore");
+            false
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL msi={error} restored={}\n",
+                u8::from(restored)
+            ));
+            false
+        }
+    }
 }
 
 fn aperture_is_not_ram(base: u64, length: u64, entries: &[&Entry]) -> bool {
@@ -1429,7 +1807,8 @@ pub fn verify(
                         && pci_device_safe
                         && prove_dma_revocation(
                             hhdm,
-                            &mapper,
+                            &mut mapper,
+                            entries,
                             device,
                             endpoint,
                             edu_address,

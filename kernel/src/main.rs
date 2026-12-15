@@ -47,8 +47,10 @@ mod amdvi_ir;
 mod iommu_detect;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
-#[cfg(feature = "qemu-iommu-smoke")]
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_edu_msi;
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+mod qemu_lapic_msi;
 #[cfg(feature = "qemu-amdvi-smoke")]
 mod amdvi_qemu_smoke;
 #[cfg(any(

@@ -69,7 +69,7 @@ def validate_endpoint_resolved(output: str) -> bool:
 
 
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
-FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=10 pmm_restored=1"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=11 pmm_restored=1"
 SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_revoked=1 live_frames=0"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
@@ -147,6 +147,65 @@ def validate_ioapic_sources(output: str) -> bool:
         and len(registers) >= 1
         and specials[0] < sources[0] < registers[0]
         and "WOLFOS_ACPI_IVRS_SPECIAL_ERROR" not in output
+    )
+
+
+# ADR-0178: the EDU MSI with IV=0, remapped through IRTE 0x62 of a
+# 256-entry table, then blocked once that IRTE is invalid. QEMU's BSP
+# has xAPIC id 0; the IRTE is valid | vector 0x61 << 16.
+MSI_UNTRANSLATED = ("WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED iv=0 msi_addr=0xfee00000 msi_data=0x61 "
+                    "vector=0x61 apic_id=0 delivered=1")
+MSI_REMAPPED = re.compile(
+    r"WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table=0x[0-9a-f]*[1-9a-f][0-9a-f]*000 "
+    r"len_field=8 index=0x62 irte=0x610001 msi_addr=0xfee00000 msi_data=0x62 vector=0x61 "
+    r"apic_id=0 delivered=1 completion_wait=1"
+)
+MSI_BLOCKED = ("WOLFOS_QEMU_AMDVI_MSI_BLOCKED index=0x62 irte=0x0 completion_wait=1 irr=0 "
+               "delivered=0 total_delivered=2")
+MSI_RESTORED = re.compile(
+    r"WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 "
+    r"svr_saved=(0x[0-9a-f]+) svr_restored=(0x[0-9a-f]+) pic_restored=1 lapic_unmapped=1"
+)
+MSI_PREFIXES = ("WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED ", "WOLFOS_QEMU_AMDVI_MSI_REMAPPED ",
+                "WOLFOS_QEMU_AMDVI_MSI_BLOCKED ", "WOLFOS_QEMU_AMDVI_MSI_RESTORED ")
+SUBMIT_PREFIX = "WOLFOS_QEMU_AMDVI_SUBMIT command="
+
+
+def _submitted(lines: list[str], start: int, end: int) -> list[str]:
+    return [line[len(SUBMIT_PREFIX):].split(" ", 1)[0]
+            for line in lines[start + 1:end] if line.startswith(SUBMIT_PREFIX)]
+
+
+def validate_msi_remapping(output: str) -> bool:
+    """ADR-0178: after the event-log check and before the detach, the
+    EDU MSI reached the LAPIC untranslated with IV=0, was delivered
+    through a valid IRTE only after the DTE and its interrupt table
+    were invalidated with completion waits, was blocked after the IRTE
+    was made invalid and the table invalidated again, and everything
+    the stage changed was restored."""
+    lines = output.splitlines()
+    stage = [index for index, line in enumerate(lines) if line.startswith(MSI_PREFIXES)]
+    if len(stage) != 4:
+        return False
+    untranslated, remapped, blocked, restored = stage
+    restored_fields = MSI_RESTORED.fullmatch(lines[restored])
+    if (lines[untranslated] != MSI_UNTRANSLATED
+            or MSI_REMAPPED.fullmatch(lines[remapped]) is None
+            or lines[blocked] != MSI_BLOCKED
+            or restored_fields is None
+            or restored_fields.group(1) != restored_fields.group(2)):
+        return False
+    event_log = [index for index, line in enumerate(lines) if line.startswith(EVENT_LOG_PREFIX)]
+    if DOMAIN_DETACHED not in lines or len(event_log) != 1:
+        return False
+    if not event_log[0] < untranslated < remapped < blocked < restored < lines.index(DOMAIN_DETACHED):
+        return False
+    return (
+        _submitted(lines, untranslated, remapped)
+        == ["invalidate_device_table", "invalidate_interrupt_table"]
+        and _submitted(lines, remapped, blocked) == ["invalidate_interrupt_table"]
+        and _submitted(lines, blocked, restored)
+        == ["invalidate_device_table", "invalidate_interrupt_table"]
     )
 
 
@@ -282,6 +341,7 @@ def main(argv: list[str] | None = None) -> int:
             or not validate_domain_release(output)
             or not validate_default_deny(output)
             or not validate_ioapic_sources(output)
+            or not validate_msi_remapping(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
@@ -297,7 +357,9 @@ def main(argv: list[str] | None = None) -> int:
     print("PASS: AMD-Vi translated an authorized EDU DMA, a cleared leaf alone left a usable "
           "stale translation, and after a sealed domain invalidation and completion wait the "
           "IOMMU denied the same stale read and write; the DmaDomain ledger published and "
-          "revoked the mapping only with that evidence; the EDU was then detached with sealed "
+          "revoked the mapping only with that evidence; the EDU MSI passed untranslated with "
+          "IV=0, was delivered through a valid IRTE and was blocked once that IRTE was invalid; "
+          "the EDU was then detached with sealed "
           "evidence, a write to a still-mapped IOVA was denied, and only then was the domain id "
           "released and reused; registers, bus mastering and PMM frames were restored.")
     return 0

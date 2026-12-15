@@ -7,8 +7,7 @@
 
 use core::arch::asm;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use x86_64::structures::idt::InterruptStackFrame;
+use core::sync::atomic::Ordering;
 use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
     MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
@@ -1991,113 +1990,46 @@ pub fn verify(
     true
 }
 
-/// Vector the remapped EDU MSI is delivered on (ADR-0124). Installed
-/// in the IDT only in the qemu-iommu-smoke flavor.
-pub const IR_MSI_VECTOR: u8 = 0x61;
-/// xAPIC spurious vector used while the smoke software-enables the
-/// local APIC; spurious interrupts take no EOI.
-pub const IR_SPURIOUS_VECTOR: u8 = 0xff;
+// The vectors, handlers, counters and xAPIC/PIC helpers are shared
+// with the AMD-Vi MSI stage (ADR-0178) in `qemu_lapic_msi`.
+use crate::qemu_lapic_msi::{
+    IR_LAPIC_EOI, IR_MSI_COUNT, IR_MSI_VECTOR, IR_SPURIOUS_COUNT, IR_SPURIOUS_VECTOR,
+    LAPIC_EOI, LAPIC_IRR, LAPIC_ISR, LAPIC_SVR, LAPIC_SVR_ENABLE, LAPIC_TPR, PIC_MASTER_DATA,
+    PIC_SLAVE_DATA, port_in, port_out,
+};
 const IR_MSI_INDEX: u16 = 7;
 const LAPIC_SLOT: u64 = 0x0000_4000_0000_8000;
-const LAPIC_TPR: usize = 0x80;
-const LAPIC_EOI: usize = 0xb0;
-const LAPIC_SVR: usize = 0xf0;
-const LAPIC_ISR: usize = 0x100;
-const LAPIC_IRR: usize = 0x200;
-const LAPIC_SVR_ENABLE: u32 = 1 << 8;
 const EDU_REG_IRQ_STATUS: usize = 0x24;
 const EDU_REG_IRQ_RAISE: usize = 0x60;
 const EDU_REG_IRQ_ACK: usize = 0x64;
-const PIC_MASTER_DATA: u16 = 0x21;
-const PIC_SLAVE_DATA: u16 = 0xa1;
 /// `VTD_FR_IR_ENTRY_P` and `VTD_FR_IR_SID_ERR` (QEMU
 /// intel_iommu_internal.h).
 const IR_FAULT_NOT_PRESENT: u8 = 0x22;
 const IR_FAULT_SOURCE_ID: u8 = 0x26;
 const IR_POLLS: usize = 100_000;
 
-static IR_MSI_COUNT: AtomicU32 = AtomicU32::new(0);
-static IR_SPURIOUS_COUNT: AtomicU32 = AtomicU32::new(0);
-static IR_LAPIC_EOI: AtomicU64 = AtomicU64::new(0);
-
-/// Remapped EDU MSI handler: count it and EOI through the smoke's
-/// own LAPIC mapping (published only while that mapping is live).
-pub extern "x86-interrupt" fn ir_msi_irq(_frame: InterruptStackFrame) {
-    IR_MSI_COUNT.fetch_add(1, Ordering::SeqCst);
-    let eoi = IR_LAPIC_EOI.load(Ordering::SeqCst);
-    if eoi != 0 {
-        // SAFETY: nonzero only while LAPIC_SLOT maps the BSP xAPIC
-        // page UC and writable; EOI is a 32-bit aligned register.
-        unsafe { (eoi as *mut u32).write_volatile(0) };
-    }
-}
-
-/// An xAPIC spurious interrupt has no in-service bit: no EOI.
-pub extern "x86-interrupt" fn ir_spurious(_frame: InterruptStackFrame) {
-    IR_SPURIOUS_COUNT.fetch_add(1, Ordering::SeqCst);
-}
-
-fn port_out(port: u16, value: u8) {
-    // SAFETY: legacy PIC data ports, BSP-only QEMU smoke, ring 0.
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) };
-}
-
-fn port_in(port: u16) -> u8 {
-    let value: u8;
-    // SAFETY: as above.
-    unsafe { asm!("in al, dx", in("dx") port, lateout("al") value, options(nomem, nostack, preserves_flags)) };
-    value
-}
-
 fn lapic_read(offset: usize) -> u32 {
-    // SAFETY: only called while LAPIC_SLOT maps the xAPIC page.
-    unsafe { ((LAPIC_SLOT as usize + offset) as *const u32).read_volatile() }
+    crate::qemu_lapic_msi::read(LAPIC_SLOT, offset)
 }
 
 fn lapic_write(offset: usize, value: u32) {
-    // SAFETY: as above; the page is mapped writable and UC.
-    unsafe { ((LAPIC_SLOT as usize + offset) as *mut u32).write_volatile(value) };
+    crate::qemu_lapic_msi::write(LAPIC_SLOT, offset, value)
 }
 
 fn lapic_vector_bit(bank: usize, vector: u8) -> bool {
-    lapic_read(bank + usize::from(vector / 32) * 0x10) & (1 << (vector % 32)) != 0
+    crate::qemu_lapic_msi::vector_bit(LAPIC_SLOT, bank, vector)
 }
 
 fn lapic_bank_empty(bank: usize) -> bool {
-    (0..8).all(|index| lapic_read(bank + index * 0x10) == 0)
+    crate::qemu_lapic_msi::bank_empty(LAPIC_SLOT, bank)
 }
 
 fn map_lapic(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
-    let target = VirtAddr::new(LAPIC_SLOT);
-    if mapper.translate_addr(target).is_some() {
-        return false;
-    }
-    let page = Page::<Size4KiB>::containing_address(target);
-    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(base));
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::NO_CACHE
-        | PageTableFlags::WRITE_THROUGH
-        | PageTableFlags::NO_EXECUTE;
-    // SAFETY: one vacant supervisor slot mapped UC to the BSP xAPIC
-    // page, which the caller checked is outside every RAM range.
-    match unsafe { mapper.map_to(page, frame, flags, &mut TableAllocator) } {
-        Ok(flush) => flush.flush(),
-        Err(_) => return false,
-    }
-    mapper.translate_addr(target).map(|address| address.as_u64()) == Some(base)
+    crate::qemu_lapic_msi::map(mapper, LAPIC_SLOT, base, &mut TableAllocator)
 }
 
 fn unmap_lapic(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
-    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(LAPIC_SLOT));
-    match mapper.unmap(page) {
-        Ok((frame, flush)) => {
-            flush.flush();
-            frame.start_address().as_u64() == base
-                && mapper.translate_addr(VirtAddr::new(LAPIC_SLOT)).is_none()
-        }
-        Err(_) => false,
-    }
+    crate::qemu_lapic_msi::unmap(mapper, LAPIC_SLOT, base)
 }
 
 /// EDU, its MMIO page and the memory map, for the remapped-MSI stage.

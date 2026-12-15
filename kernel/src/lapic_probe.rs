@@ -123,7 +123,7 @@ pub fn verify(cpus: &[&MpInfo], bsp_index: usize) -> Option<Summary> {
 
 /// The current CPU's xAPIC ID and MMIO base, only if it is the BSP
 /// in xAPIC (not x2APIC) mode. Read-only: CPUID and IA32_APIC_BASE.
-#[cfg(feature = "qemu-iommu-smoke")]
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 pub fn current_bsp_xapic() -> Option<(u32, u64)> {
     let (id, raw) = read_snapshot()?;
     let base = lapic_layout::parse_apic_base(raw).ok()?;

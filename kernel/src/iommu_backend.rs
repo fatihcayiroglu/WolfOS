@@ -3977,6 +3977,26 @@ impl<'a> AmdViCommandBuffer<'a> {
         )
     }
 
+    /// INVALIDATE_INTERRUPT_TABLE for one requester (ADR-0178): drops
+    /// any cached remapping entries of its interrupt table, so a
+    /// changed IRTE or DTE word 2 takes effect. Encoding from
+    /// `amdvi_cmd_invalidate_interrupt_table` (ADR-0174). Must be
+    /// followed by a completion wait before the change is relied on.
+    pub fn invalidate_interrupt_table(
+        &mut self,
+        device: PciFunction,
+        hardware_head: u16,
+    ) -> Result<u16, IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let device_id = (u16::from(device.bus) << 8)
+            | (u16::from(device.device) << 3)
+            | u16::from(device.function);
+        self.push(crate::amdvi_ir::amdvi_cmd_invalidate_interrupt_table(device_id), hardware_head)
+    }
+
     /// Invalidate one 4-KiB IOVA page, including cached page-directory
     /// entries, for `domain_id`. Revocation must follow this with a
     /// completion wait before the backing frame is reused. This flushes only
@@ -8536,6 +8556,34 @@ mod tests {
             );
         }
         assert_eq!(commands.tail(), 32);
+    }
+
+    #[test]
+    fn amd_vi_interrupt_table_invalidation_names_the_requester_only() {
+        let mut page = AmdViCommandPage::zeroed();
+        let mut commands = AmdViCommandBuffer::new(&mut page, 0x70_000, 2, 48, 0).unwrap();
+        // 40:03.1 is requester 0x4019; QEMU refuses bits 59:16 or a
+        // nonzero second quadword, so nothing else may be set.
+        assert_eq!(commands.invalidate_interrupt_table(DEVICE, 0), Ok(16));
+        assert_eq!(commands.page.entries[0].words, [(0x5 << 60) | 0x4019, 0]);
+        assert_eq!(
+            commands.invalidate_interrupt_table(PciFunction { segment: 3, ..DEVICE }, 0),
+            Err(IommuError::DeviceMismatch),
+        );
+        assert_eq!(
+            commands.invalidate_interrupt_table(PciFunction { function: 8, ..DEVICE }, 0),
+            Err(IommuError::InvalidDevice),
+        );
+        // A full ring refuses rather than overwriting an unconsumed
+        // command: the next slot is the hardware head.
+        assert_eq!(
+            commands.invalidate_interrupt_table(DEVICE, 32),
+            Err(IommuError::TableFull),
+        );
+        assert_eq!(commands.tail(), 16);
+        let mut full = AmdViCommandPage::zeroed();
+        let mut full = AmdViCommandBuffer::new(&mut full, 0x70_000, 2, 48, 4080).unwrap();
+        assert_eq!(full.invalidate_interrupt_table(DEVICE, 0), Err(IommuError::TableFull));
     }
 
     fn io_page_fault_record(address: u64, flags: u32) -> [u8; 16] {

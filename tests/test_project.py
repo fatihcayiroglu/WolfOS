@@ -88,12 +88,16 @@ class WolfP0ContractTests(unittest.TestCase):
         self.assertIn('"-vga", "std"', smoke)
 
     def test_edu_msi_writes_stay_out_of_discovery(self):
-        """The remapped-MSI smoke's config writes live in a module compiled only for that smoke."""
+        """The MSI smokes' config writes live in a module compiled only for the QEMU IOMMU smokes."""
         main = (ROOT / "kernel/src/main.rs").read_text()
         pci = (ROOT / "kernel/src/pci.rs").read_text()
         msi = (ROOT / "kernel/src/qemu_edu_msi.rs").read_text()
-        self.assertIn('#[cfg(feature = "qemu-iommu-smoke")]\nmod qemu_edu_msi;', main)
+        smokes_only = '#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]\n'
+        self.assertIn(smokes_only + "mod qemu_edu_msi;", main)
         self.assertEqual(main.count("mod qemu_edu_msi;"), 1)
+        # The shared xAPIC harness (ADR-0178) is compiled for the same smokes only.
+        self.assertIn(smokes_only + "mod qemu_lapic_msi;", main)
+        self.assertEqual(main.count("mod qemu_lapic_msi;"), 1)
         self.assertNotIn("qemu_edu_msi", pci)
         # Every write path checks EDU's exact identity first.
         self.assertIn("EDU_IDENTITY: u32 = 0x11e8_1234", msi)

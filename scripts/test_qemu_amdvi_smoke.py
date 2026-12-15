@@ -63,6 +63,11 @@ class TestAmdViSmoke(unittest.TestCase):
             "readonly=1 uc=1 unmapped=1")
     ENDPOINT = ("WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device=0000:00:03.0 unit=0xfed80000 "
                 "claim=specific source=ivrs")
+    MSI_REMAPPED = ("WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table=0x7e5b000 len_field=8 "
+                    "index=0x62 irte=0x610001 msi_addr=0xfee00000 msi_data=0x62 vector=0x61 "
+                    "apic_id=0 delivered=1 completion_wait=1")
+    MSI_RESTORED = ("WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 "
+                    "svr_saved=0x1ff svr_restored=0x1ff pic_restored=1 lapic_unmapped=1")
     # Serial order of a real run: detection and endpoint, the proof, the
     # detach and id release, then the unit's shutdown proof and frames.
     COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
@@ -74,6 +79,15 @@ class TestAmdViSmoke(unittest.TestCase):
                 smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
                 smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
                 "WOLFOS_QEMU_AMDVI_EVENT_LOG sample",
+                smoke.MSI_UNTRANSLATED,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0x60",
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0x80",
+                MSI_REMAPPED,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0xa0",
+                smoke.MSI_BLOCKED,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0xc0",
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0xe0",
+                MSI_RESTORED,
                 smoke.DOMAIN_DETACHED, smoke.DOMAIN_RETIRED,
                 smoke.SHUTDOWN_VERIFIED, smoke.FRAMES_RELEASED,
                 "WOLFOS_QEMU_AMDVI_REVOKE_OK sample",
@@ -233,6 +247,49 @@ class TestAmdViSmoke(unittest.TestCase):
             replace(smoke.IOAPIC_SOURCES, "tied=1", "tied=0"),
             replace(smoke.IOAPIC_SOURCES, "hpets=0", "hpets=1"),
             replace(smoke.IOAPIC_SOURCES, "intremap=0", "intremap=1"),
+        ]
+        for lines in bad:
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_the_msi_must_be_remapped_then_blocked_after_invalidations(self):
+        def replace(line, old, new):
+            return [entry.replace(old, new) if entry == line else entry
+                    for entry in self.COMPLETE]
+
+        def without(line):
+            return [entry for entry in self.COMPLETE if entry != line]
+
+        submits = [entry for entry in self.COMPLETE if entry.startswith(smoke.SUBMIT_PREFIX)]
+        swapped = [*self.COMPLETE]
+        first, second = (swapped.index(self.MSI_REMAPPED), swapped.index(smoke.MSI_BLOCKED))
+        swapped[first], swapped[second] = swapped[second], swapped[first]
+        late = without(self.MSI_RESTORED)
+        late.insert(late.index(smoke.DOMAIN_DETACHED) + 1, self.MSI_RESTORED)
+        early = without(smoke.MSI_UNTRANSLATED)
+        early.insert(early.index("WOLFOS_QEMU_AMDVI_EVENT_LOG sample"), smoke.MSI_UNTRANSLATED)
+        bad = [
+            swapped,
+            late,
+            early,
+            [*self.COMPLETE, smoke.MSI_BLOCKED],
+            # Each invalidation the stage relies on is required.
+            *[without(entry) for entry in submits],
+            replace(submits[0], "invalidate_device_table", "invalidate_interrupt_table"),
+            replace(smoke.MSI_UNTRANSLATED, "delivered=1", "delivered=0"),
+            replace(self.MSI_REMAPPED, "delivered=1", "delivered=0"),
+            replace(self.MSI_REMAPPED, "iv=1", "iv=0"),
+            replace(self.MSI_REMAPPED, "msi_data=0x62", "msi_data=0x61"),
+            replace(self.MSI_REMAPPED, "irte=0x610001", "irte=0x620001"),
+            replace(self.MSI_REMAPPED, "table=0x7e5b000", "table=0x0"),
+            replace(self.MSI_REMAPPED, "table=0x7e5b000", "table=0x7e5b080"),
+            replace(smoke.MSI_BLOCKED, "delivered=0 total", "delivered=1 total"),
+            replace(smoke.MSI_BLOCKED, "irr=0", "irr=1"),
+            replace(smoke.MSI_BLOCKED, "irte=0x0", "irte=0x610001"),
+            replace(smoke.MSI_BLOCKED, "total_delivered=2", "total_delivered=3"),
+            replace(self.MSI_RESTORED, "svr_restored=0x1ff", "svr_restored=0x0"),
+            replace(self.MSI_RESTORED, "dte_interrupt_table=0", "dte_interrupt_table=1"),
+            replace(self.MSI_RESTORED, "bme=0", "bme=1"),
         ]
         for lines in bad:
             with self.subTest(lines=lines):

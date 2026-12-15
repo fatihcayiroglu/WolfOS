@@ -1,6 +1,6 @@
 //! QEMU-only MSI programming for the EDU test device, used by the
-//! VT-d remapped-MSI smoke (ADR-0124). Compiled only with the
-//! `qemu-iommu-smoke` feature and kept out of `pci.rs`, whose
+//! VT-d (ADR-0124) and AMD-Vi (ADR-0178) MSI smokes. Compiled only
+//! with a QEMU IOMMU smoke feature and kept out of `pci.rs`, whose
 //! discovery path stays read-only. Never used on physical devices:
 //! every call first checks EDU's exact 1234:11e8 identity.
 
