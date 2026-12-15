@@ -994,6 +994,7 @@ test:
 	python3 -m unittest discover -s tests -v
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
+	python3 -m unittest discover -s scripts -p test_acpi_fadt_evidence.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v

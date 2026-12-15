@@ -29,7 +29,14 @@ pub enum TableError {
     InvalidTpm2,
     InvalidMcfg,
     InvalidHpet,
+    /// A FACP table shorter than the ACPI 1.0 layout (ADR-0191).
+    InvalidFadt,
 }
+
+/// The FADT's PM timer (ADR-0191). A child module so it reads `Sdt` the way
+/// the other parsers here do.
+#[path = "acpi_fadt.rs"]
+pub mod fadt;
 
 /// A checksummed ACPI table. Only `parse_sdt` builds one, so holding an
 /// `Sdt` means its length and checksum were checked (ADR-0150).

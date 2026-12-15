@@ -8,6 +8,7 @@ use limine::memmap::{Entry, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_ACPI_NVS, MEMMAP_MAP
 use x86_64::VirtAddr;
 
 use crate::acpi_layout::RsdpInfo;
+use crate::acpi_tables::fadt::{parse_fadt, FadtSummary, Register};
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
@@ -138,6 +139,9 @@ fn discover_inner(
     let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     let mut tpm2 = Tpm2Discovery::Absent;
     let mut hpet = HpetBlocks::new();
+    // ADR-0191: every FACP seen; more than one is reported, never chosen.
+    let mut fadt_tables = 0_usize;
+    let mut fadt = None;
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -161,6 +165,10 @@ fn discover_inner(
         match &table.signature() {
             b"TPM2" => tpm2.observe(&table),
             b"HPET" => hpet.observe(&table),
+            b"FACP" => {
+                fadt_tables += 1;
+                fadt = Some(parse_fadt(&table));
+            }
             b"MCFG" => {
                 mcfg_tables += 1;
                 mcfg = Some(parse_mcfg(&table));
@@ -539,6 +547,9 @@ fn discover_inner(
     let _ = tpm_clear_of_ecam;
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
+        return false;
+    }
+    if !report_fadt(fadt_tables, fadt) {
         return false;
     }
     match tpm2 {
@@ -965,6 +976,48 @@ fn ecam_clear_of_owned_mmio(
             true
         }
     }
+}
+
+/// `io:0x608/4`, `memory:0x…/4`, `absent` or `refused:<reason>`.
+struct RegisterText(Register);
+
+impl core::fmt::Display for RegisterText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Register::Absent => f.write_str("absent"),
+            Register::Io { port, bytes } => write!(f, "io:{port:#x}/{bytes}"),
+            Register::Memory { address, bytes } => write!(f, "memory:{address:#x}/{bytes}"),
+            Register::Refused(reason) => write!(f, "refused:{}", reason.label()),
+        }
+    }
+}
+
+/// ADR-0191: report the PM timer the FADT declares, then read (only
+/// read) it. A missing, invalid or duplicated FADT is reported and does
+/// not stop the boot. A declared timer that does not count does.
+fn report_fadt(tables: usize, fadt: Option<Result<FadtSummary, crate::acpi_tables::TableError>>) -> bool {
+    let summary = match (tables, fadt) {
+        (0, _) => {
+            serial::write_line("WOLFOS_ACPI_FADT status=absent pm_timer=0");
+            return true;
+        }
+        (1, Some(Ok(summary))) => summary,
+        (1, Some(Err(error))) => {
+            serial::write_fmt(format_args!("WOLFOS_ACPI_FADT status=invalid error={error:?} pm_timer=0\n"));
+            return true;
+        }
+        _ => {
+            serial::write_line("WOLFOS_ACPI_FADT status=duplicate pm_timer=0");
+            return true;
+        }
+    };
+    let timer = summary.pm_timer.map_or(RegisterText(Register::Absent), |timer| RegisterText(timer.register));
+    let timer_bits = summary.pm_timer.map_or(0, |timer| timer.width_bits);
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_FADT_OK revision={} length={} flags={:#x} hw_reduced={} pm_timer={} timer_bits={}\n",
+        summary.revision, summary.length, summary.flags, u8::from(summary.hw_reduced), timer, timer_bits,
+    ));
+    crate::acpi_pm_timer::report(summary.pm_timer)
 }
 
 fn probe_host_bridge_ecam(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -> bool {

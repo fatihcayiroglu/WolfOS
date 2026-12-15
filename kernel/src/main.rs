@@ -296,6 +296,7 @@ mod user_vm_multi_smoke;
 mod acpi;
 mod acpi_layout;
 mod acpi_tables;
+mod acpi_pm_timer;
 mod acpi_walk;
 mod ecam_window;
 #[cfg(feature = "qemu-tpm-crb-smoke")]

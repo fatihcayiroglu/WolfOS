@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from display_driver_evidence import validate_display_evidence
+from acpi_fadt_evidence import validate_fadt_evidence
 
 MARKERS = (
     "WOLFOS: Rust kernel entered",
@@ -85,6 +86,10 @@ def main() -> int:
         if missing:
             print(f"FAIL: missing boot markers: {missing}")
             print(run.stderr.decode(errors="replace"))
+            return 1
+        fadt_problem = validate_fadt_evidence(output)
+        if fadt_problem is not None:
+            print(f"FAIL: FADT / PM timer evidence: {fadt_problem}")
             return 1
         if not validate_display_evidence(output):
             print("FAIL: display policy evidence missing or invalid")
