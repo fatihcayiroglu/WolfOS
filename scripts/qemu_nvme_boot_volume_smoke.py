@@ -24,6 +24,13 @@ unknown word, a non-ASCII line, an overlong line between two "power off"
 lines, then "poweroff") and requires the exact transcript, including that
 an interrupted confirmation does not act and that the final line returns
 the power-off act.
+
+The disk also carries the optional data partition with a WolfFS volume the
+validator writes: a text note, a small binary file and a file larger than
+Recovery shows. The typed script lists the files and asks to show each of
+them and a missing one; the console must print the note whole (its long
+line cut at 72 characters), refuse the binary and the large file and name
+the missing one, read exactly the blocks that takes, and try no write.
 """
 from pathlib import Path
 import hashlib
@@ -49,6 +56,7 @@ SERIAL = "wolfos-boot0"
 RECORD = (40, 41)
 SLOT_A = (64, 1023)
 SLOT_B = (1024, 1983)
+DATA = (1984, 2014)
 A_VERSION, A_LEN = 7, 100_000
 B_VERSION, B_LEN = 8, 200_000
 KEY_ID = 1
@@ -61,6 +69,23 @@ def guid(a: int, b: int, c: int, d: bytes) -> bytes:
 RECORD_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f30"))
 SLOT_A_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f31"))
 SLOT_B_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f32"))
+DATA_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f33"))
+
+# The WolfFS volume on the data partition (kernel/src/wolffs.rs layout).
+WOLFFS_MAGIC = b"WOLFFS01"
+WOLFFS_GENERATION = 4
+SHOW_MAX = 4096
+SHOW_WIDTH = 72
+NOTE_LINES = (
+    "WolfOS notes",
+    "",
+    "Wi-Fi: home-5g, router in the hall cupboard.",
+    "Backup disk: blue USB drive, labelled 2026; keep it away from the cat at all times please ok",
+)
+NOTE = ("\n".join(NOTE_LINES) + "\n").encode()
+PHOTO = bytes([0x89]) + b"PNG\r\n\x1a\n" + bytes(range(56))
+BACKUP = bytes((i * 7 + 3) & 0xFF for i in range(5000))
+DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), ("backup.tar", BACKUP))
 
 FORBIDDEN = (
     "WOLFOS_NVME_ERROR",
@@ -78,7 +103,8 @@ FORBIDDEN = (
 BEGIN = re.compile(r"(?m)^WOLFOS_NVME_BEGIN bdf=00:[0-9a-f]{2}\.[0-7] vendor=0x1b36 device=0x0010 ")
 LAYOUT = re.compile(
     r"(?m)^WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=([0-9]+) blocks=([0-9]+) "
-    r"record=([0-9]+)-([0-9]+) a=([0-9]+)-([0-9]+) b=([0-9]+)-([0-9]+)\r?$"
+    r"record=([0-9]+)-([0-9]+) a=([0-9]+)-([0-9]+) b=([0-9]+)-([0-9]+) "
+    r"data=([0-9]+)-([0-9]+)\r?$"
 )
 RECORD_LINE = re.compile(
     r"(?m)^WOLFOS_BOOT_VOLUME_RECORD generation=([0-9]+) active=([ab]) floor=([0-9]+) "
@@ -108,13 +134,43 @@ HELP = (
     "retry     check the disk and the system slots again",
     "reboot    restart the machine (type it twice)",
     "power off turn the machine off (type it twice)",
+    "files     list your files on the data partition",
+    "show NAME print a small text file (read only)",
 )
+
+
+def shown(lines: tuple[str, ...]) -> tuple[str, ...]:
+    """A shown text file: each line, cut into SHOW_WIDTH pieces."""
+    out = []
+    for line in lines:
+        if not line:
+            out.append("")
+        out.extend(line[i:i + SHOW_WIDTH] for i in range(0, len(line), SHOW_WIDTH))
+    return tuple(out)
+
+
+FILES_ANSWER = (
+    *(f"{name}  {len(data)} bytes" for name, data in DATA_FILES),
+    f"3 files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
+    f"volume generation {WOLFFS_GENERATION}.",
+)
+SHOW_NOTE = (*shown(NOTE_LINES), f"(end of notes.txt, {len(NOTE)} bytes)")
+SHOW_PHOTO = (f"photo.png is not plain text ({len(PHOTO)} bytes), so it is not shown.",)
+SHOW_BACKUP = (
+    f"backup.tar has {len(BACKUP)} bytes; Recovery shows files of at most {SHOW_MAX} bytes.",
+)
+SHOW_MISSING = ("There is no file named diary.txt.",)
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
 # What the validator types, and the exact console transcript it requires.
 CONSOLE_SCRIPT = (
     (b"help\r\n", "help", HELP),
+    (b"files\r", "files", FILES_ANSWER),
+    (b"show notes.txt\r", "show notes.txt", SHOW_NOTE),
+    (b"show photo.png\r", "show photo.png", SHOW_PHOTO),
+    (b"show backup.tar\r", "show backup.tar", SHOW_BACKUP),
+    (b"show diary.txt\r", "show diary.txt", SHOW_MISSING),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
     (b"Frobnicate\n", "Frobnicate", (UNKNOWN,)),
     ("\u00e7\r".encode(), "not_ascii=1", (UNKNOWN,)),
@@ -140,6 +196,53 @@ def expected_transcript() -> list[tuple[str, str]]:
             want.extend(("WOLFOS_RECOVERY_OUT", line) for line in answer)
             want.append(("WOLFOS_RECOVERY_OUT_END", f"lines={len(answer)}"))
     return want
+
+
+DATA_LINE = re.compile(
+    r"(?m)^WOLFOS_RECOVERY_DATA reads=([0-9]+) writes_refused=([0-9]+) "
+    r"volume_writes_refused=([0-9]+)\r?$"
+)
+
+
+def expected_data_reads() -> int:
+    """Each data command mounts afresh: both superblock slots and the
+    directory. show then reads a file's blocks only if it fits SHOW_MAX
+    and exists."""
+    mount = 3
+    reads = 0
+    for _, echoed, _ in CONSOLE_SCRIPT:
+        if echoed == "files":
+            reads += mount
+        elif echoed.startswith("show "):
+            reads += mount
+            data = dict(DATA_FILES).get(echoed[5:])
+            if data is not None and len(data) <= SHOW_MAX:
+                reads += -(-len(data) // BLOCK)
+    return reads
+
+
+def wolffs_volume(blocks: int) -> bytes:
+    """A committed WolfFS volume: superblock slot 0 empty, slot 1 at
+    WOLFFS_GENERATION, directory in block 2, files packed from block 3."""
+    volume = bytearray(blocks * BLOCK)
+    directory = bytearray(BLOCK)
+    lba = 3
+    for index, (name, data) in enumerate(DATA_FILES):
+        count = -(-len(data) // BLOCK)
+        entry_bytes = name.encode().ljust(32, b"\0") + struct.pack(
+            "<QQQI", len(data), lba, count, zlib.crc32(data)) + bytes(4)
+        directory[index * 64:(index + 1) * 64] = entry_bytes
+        volume[lba * BLOCK:lba * BLOCK + len(data)] = data
+        lba += count
+    assert lba <= blocks
+    volume[2 * BLOCK:3 * BLOCK] = directory
+    head = WOLFFS_MAGIC + struct.pack(
+        "<QIIQQII", WOLFFS_GENERATION, BLOCK, 0, blocks, 2, zlib.crc32(bytes(directory)),
+        len(DATA_FILES))
+    assert len(head) == 48
+    head += struct.pack("<I", zlib.crc32(head))
+    volume[BLOCK:BLOCK + len(head)] = head
+    return bytes(volume)
 
 
 OK_RECOVERY = re.compile(
@@ -223,6 +326,7 @@ def make_disk() -> bytes:
         entry(RECORD_TYPE, 0, *RECORD, "wolfos-record"),
         entry(SLOT_A_TYPE, 1, *SLOT_A, "wolfos-a"),
         entry(SLOT_B_TYPE, 2, *SLOT_B, "wolfos-b"),
+        entry(DATA_TYPE, 3, *DATA, "wolfos-data"),
     ])
     array += bytes(ENTRIES * ENTRY_BYTES - len(array))
     crc = zlib.crc32(array)
@@ -243,6 +347,8 @@ def make_disk() -> bytes:
     staged = record(2, 1, A_VERSION, [(2, 0, A_VERSION, a_digest), (1, 3, B_VERSION, b_digest)])
     disk[RECORD[0] * BLOCK:RECORD[0] * BLOCK + 128] = installed
     disk[RECORD[1] * BLOCK:RECORD[1] * BLOCK + 128] = staged
+    data_blocks = DATA[1] - DATA[0] + 1
+    disk[DATA[0] * BLOCK:(DATA[1] + 1) * BLOCK] = wolffs_volume(data_blocks)
     return bytes(disk)
 
 
@@ -284,8 +390,8 @@ def check_evidence(output: str) -> str | None:
     if set(slots) != {"a", "b"}:
         return "a slot was not measured"
 
-    got = tuple(int(layout.group(i)) for i in range(1, 9))
-    want = (BLOCK, BLOCKS, *RECORD, *SLOT_A, *SLOT_B)
+    got = tuple(int(layout.group(i)) for i in range(1, 11))
+    want = (BLOCK, BLOCKS, *RECORD, *SLOT_A, *SLOT_B, *DATA)
     if got != want:
         return f"layout {got}, wrote {want}"
     got = (int(rec.group(1)), rec.group(2), int(rec.group(3)), int(rec.group(4)),
@@ -322,8 +428,14 @@ def check_evidence(output: str) -> str | None:
     got = [(m.group(1), m.group(2)) for m in console]
     if got != expected_transcript():
         return f"console transcript {got!r}, want {expected_transcript()!r}"
+    data, problem = one(DATA_LINE, output, "RECOVERY_DATA")
+    if problem:
+        return problem
+    got = tuple(int(data.group(i)) for i in range(1, 4))
+    if got != (expected_data_reads(), 0, 0):
+        return f"data reads/writes refused {got}, want ({expected_data_reads()}, 0, 0)"
     order = [m.start() for m in (begin, layout, rec, slots["a"], slots["b"], ok, *said, end,
-                                 *console)]
+                                 *console, data)]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof"
@@ -398,8 +510,8 @@ def run(iso: Path) -> bool:
             "WolfOS partitions, loaded the staged record, measured both images to the host's "
             "SHA-256 and length, refused both with no provisioned keys and chose Recovery, "
             "the disk is unchanged, Recovery explained it in the exact expected words, and "
-            "its COM1 console answered the typed script exactly, acting only on a confirmed "
-            "power off"
+            "its COM1 console answered the typed script exactly, listing and showing the "
+            "WolfFS data partition read-only and acting only on a confirmed power off"
         )
         return True
 

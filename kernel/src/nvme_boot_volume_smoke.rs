@@ -24,6 +24,13 @@
 //! as `WOLFOS_RECOVERY_OUT` lines, and stops at the first act the console
 //! returns (`WOLFOS_RECOVERY_ACT`). The smoke carries the act out no
 //! further than printing it: QEMU then exits as every smoke does.
+//!
+//! The disk also has a data partition holding a WolfFS volume the
+//! validator wrote. The console runs while the NVMe controller is still up,
+//! so its `files` and `show` commands read that volume from the disk
+//! through `recovery_data`; `WOLFOS_RECOVERY_DATA` then counts the blocks
+//! they read and the writes refused (none may be tried), and the validator
+//! checks again that the disk did not change.
 
 use limine::memmap::Entry;
 
@@ -33,7 +40,8 @@ use crate::boot_volume::{self, Extent, GptError, Layout, Prepared, SlotReadError
 use crate::nvme_driver_smoke::{self, Frames, Volume};
 use crate::line_input::{Line, LineInput};
 use crate::prefixed_lines::PrefixedLines;
-use crate::recovery::{self, Act, Console, Reply, MAX_LINE};
+use crate::recovery::{self, Act, Console, Reply, UserFiles, MAX_LINE};
+use crate::recovery_data::DataFiles;
 use crate::serial;
 
 struct Evidence {
@@ -125,7 +133,7 @@ fn hex<'a>(bytes: &[u8; 32], out: &'a mut [u8; 64]) -> &'a str {
     core::str::from_utf8(out).unwrap_or("?")
 }
 
-fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
+fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<bool, &'static str> {
     let mut controller = nvme_driver_smoke::bring_up_polled(frames, controller_was_enabled)?;
     let outcome = (|| {
         let mut volume = Volume::new(&mut controller, frames);
@@ -146,7 +154,7 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
         if prepared.layout != layout {
             return Err("layout_changed");
         }
-        Ok(Evidence {
+        let evidence = Evidence {
             block_bytes,
             blocks,
             layout,
@@ -156,13 +164,16 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             prepared,
             reads: volume.reads,
             writes_refused: volume.writes_refused,
-        })
+        };
+        // Report, and run Recovery, while the controller is up, so the
+        // console can read the data partition.
+        Ok(report(&evidence, &mut volume))
     })();
     // Shut down whatever the proof reached.
     let shut_down = controller.shut_down();
-    let evidence = outcome?;
+    let passed = outcome?;
     shut_down?;
-    Ok(evidence)
+    Ok(passed)
 }
 
 fn extent(extent: Extent) -> (u64, u64) {
@@ -171,18 +182,23 @@ fn extent(extent: Extent) -> (u64, u64) {
 
 /// BSP only, interrupts disabled, after the APs park.
 pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
-    let Some((evidence, _)) = nvme_driver_smoke::session(hhdm, entries, prove) else {
-        return false;
-    };
+    nvme_driver_smoke::session(hhdm, entries, prove).is_some_and(|(passed, _)| passed)
+}
+
+fn report(evidence: &Evidence, volume: &mut Volume<'_>) -> bool {
     let (record, (a_first, a_last), (b_first, b_last)) = (
         extent(evidence.layout.record),
         extent(evidence.layout.slots[0]),
         extent(evidence.layout.slots[1]),
     );
     serial::write_fmt(format_args!(
-        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes={} blocks={} record={}-{} a={}-{} b={}-{}\n",
+        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes={} blocks={} record={}-{} a={}-{} b={}-{}",
         evidence.block_bytes, evidence.blocks, record.0, record.1, a_first, a_last, b_first, b_last,
     ));
+    match evidence.layout.data {
+        Some(data) => serial::write_fmt(format_args!(" data={}-{}\n", data.first, data.last)),
+        None => serial::write_line(" data=none"),
+    }
     let r = &evidence.record;
     let (a_state, a_tries) = state(r.slot(Slot::A).state);
     let (b_state, b_tries) = state(r.slot(Slot::B).state);
@@ -263,7 +279,14 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             return false;
         }
         serial::write_fmt(format_args!("WOLFOS_RECOVERY_SAY_END lines={}\n", say.lines));
-        return console(Console::new(cause, TRUSTED_IMAGE_KEYS.len()));
+        let mut files = DataFiles::new(volume, evidence.layout.data);
+        let passed = console(Console::new(cause, TRUSTED_IMAGE_KEYS.len()), &mut files);
+        let (reads, refused) = files.counts();
+        serial::write_fmt(format_args!(
+            "WOLFOS_RECOVERY_DATA reads={reads} writes_refused={refused} volume_writes_refused={}\n",
+            volume.writes_refused,
+        ));
+        return passed && refused == 0 && volume.writes_refused == 0;
     }
     true
 }
@@ -281,7 +304,7 @@ const OVERLONG: &str = match core::str::from_utf8(&[b'x'; MAX_LINE + 1]) {
 };
 
 /// The Recovery console on COM1, polled on the BSP.
-fn console(mut console: Console) -> bool {
+fn console(mut console: Console, files: &mut dyn UserFiles) -> bool {
     serial::write_line("WOLFOS_RECOVERY_CONSOLE_READY input=COM1");
     let mut input = LineInput::<{ MAX_LINE + 1 }>::new();
     let mut idle = 0u64;
@@ -318,7 +341,7 @@ fn console(mut console: Console) -> bool {
         let mut out = PrefixedLines::<160, _>::new("WOLFOS_RECOVERY_OUT ", |text| {
             serial::write_fmt(format_args!("{text}"));
         });
-        let reply = console.handle(text, &mut out);
+        let reply = console.handle_with(text, &mut out, Some(&mut *files));
         if !out.finished() {
             serial::write_line("WOLFOS_RECOVERY_CONSOLE_ERROR reason=output");
             return false;

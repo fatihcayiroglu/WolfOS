@@ -9,6 +9,11 @@
 //!   slot header (magic, format, the signed manifest and its signature,
 //!   zero padding); the image follows from block 1, `image_len` bytes.
 //!
+//! One more partition is optional, at most once: user data (`DATA_TYPE`),
+//! a WolfFS volume that Recovery can list and show read-only. It must not
+//! overlap the other three, so writes to it can never reach a slot or the
+//! record. The boot decision itself never reads it.
+//!
 //! `prepare_boot` reads the GPT (the primary header, else the backup in
 //! the last block), loads the record, measures both slot images by
 //! streaming them through SHA-256, asks `boot_slots::decide` with the
@@ -93,6 +98,13 @@ pub const SLOT_B_TYPE: [u8; 16] = guid(
     0x4f61,
     [0x8e, 0x47, 0x1d, 0x0c, 0x6a, 0x2b, 0x9f, 0x32],
 );
+/// 5a3c1e70-9b2d-4f61-8e47-1d0c6a2b9f33
+pub const DATA_TYPE: [u8; 16] = guid(
+    0x5a3c_1e70,
+    0x9b2d,
+    0x4f61,
+    [0x8e, 0x47, 0x1d, 0x0c, 0x6a, 0x2b, 0x9f, 0x33],
+);
 
 const GPT_SIGNATURE: [u8; 8] = *b"EFI PART";
 const GPT_REVISION: u32 = 0x0001_0000;
@@ -161,6 +173,8 @@ impl Extent {
 pub struct Layout {
     pub record: Extent,
     pub slots: [Extent; 2],
+    /// The optional user data partition.
+    pub data: Option<Extent>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +314,7 @@ fn read_layout(
     let size = dev.block_size();
     let entry_size = header.entry_size as usize;
     let per_block = size / entry_size;
-    let mut found: [Option<Extent>; 3] = [None; 3];
+    let mut found: [Option<Extent>; 4] = [None; 4];
     let mut crc = Crc32::new();
     let mut seen = 0u32;
     let mut lba = header.entries_lba;
@@ -327,6 +341,8 @@ fn read_layout(
                 1
             } else if entry[0..16] == SLOT_B_TYPE {
                 2
+            } else if entry[0..16] == DATA_TYPE {
+                3
             } else {
                 continue;
             };
@@ -352,15 +368,18 @@ fn read_layout(
             backup: GptError::EntriesCrc,
         });
     }
-    let [Some(record), Some(a), Some(b)] = found else {
+    let [Some(record), Some(a), Some(b), data] = found else {
         return Err(VolumeError::PartitionMissing);
     };
-    if record.overlaps(&a) || record.overlaps(&b) || a.overlaps(&b) {
+    let apart = |x: &Extent, others: &[Extent]| others.iter().all(|o| !x.overlaps(o));
+    if !apart(&record, &[a, b]) || !apart(&a, &[b]) || data.is_some_and(|d| !apart(&d, &[record, a, b]))
+    {
         return Err(VolumeError::PartitionOverlap);
     }
     Ok(Layout {
         record,
         slots: [a, b],
+        data,
     })
 }
 
@@ -922,6 +941,7 @@ mod tests {
             Layout {
                 record: RECORD,
                 slots: [A, B],
+                data: None,
             }
         );
         assert_eq!(prepared.unread, [None, None]);
@@ -1165,6 +1185,60 @@ mod tests {
             assert_eq!(prepare(&mut disk), Err(why));
             assert!(disk.writes.is_empty());
         }
+    }
+
+    const DATA: Extent = Extent {
+        first: 192,
+        last: 222,
+    };
+
+    #[test]
+    fn the_optional_data_partition_is_found_and_does_not_change_the_decision() {
+        let mut plain = disk();
+        let without = prepare(&mut plain).unwrap();
+        let mut disk = disk();
+        edit_entries(&mut disk, |a| a[512..640].copy_from_slice(&entry(DATA_TYPE, DATA)));
+        let mut scratch = [0u8; 4096];
+        assert_eq!(find_layout(&mut disk, &mut scratch).unwrap().data, Some(DATA));
+        let with = prepare(&mut disk).unwrap();
+        assert_eq!(with.layout.data, Some(DATA));
+        assert_eq!(without.layout.data, None);
+        assert_eq!((with.decision, with.unread), (without.decision, without.unread));
+        assert_eq!(disk.writes, plain.writes);
+        assert_eq!(
+            DATA_TYPE[..15],
+            SLOT_A_TYPE[..15],
+            "the data type differs from the slot types in its last byte only"
+        );
+        assert_eq!(DATA_TYPE[15], 0x33);
+    }
+
+    #[test]
+    fn the_data_partition_must_be_unique_in_bounds_and_apart_from_the_rest() {
+        let at = |first, last| Extent { first, last };
+        let cases = [
+            (vec![DATA, at(200, 210)], VolumeError::PartitionDuplicate),
+            (vec![at(192, 230)], VolumeError::PartitionBounds),
+            (vec![at(41, 63)], VolumeError::PartitionOverlap),
+            (vec![at(100, 110)], VolumeError::PartitionOverlap),
+            (vec![at(191, 200)], VolumeError::PartitionOverlap),
+            (vec![at(34, 222)], VolumeError::PartitionOverlap),
+        ];
+        for (extents, why) in cases {
+            let mut disk = disk();
+            edit_entries(&mut disk, |a| {
+                for (index, extent) in extents.iter().enumerate() {
+                    let start = 512 + index * 128;
+                    a[start..start + 128].copy_from_slice(&entry(DATA_TYPE, *extent));
+                }
+            });
+            assert_eq!(prepare(&mut disk), Err(why), "{extents:?}");
+            assert!(disk.writes.is_empty());
+        }
+        // Right next to slot B and to the usable end is fine.
+        let mut disk = disk();
+        edit_entries(&mut disk, |a| a[512..640].copy_from_slice(&entry(DATA_TYPE, at(192, 222))));
+        assert!(prepare(&mut disk).is_ok());
     }
 
     #[test]

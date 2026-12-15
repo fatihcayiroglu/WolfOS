@@ -227,6 +227,7 @@ mod boot_image_check;
 mod boot_slots;
 mod boot_volume;
 mod recovery;
+mod recovery_data;
 // WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
 mod wolffs;
 // The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
