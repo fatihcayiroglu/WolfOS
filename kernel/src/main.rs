@@ -362,6 +362,8 @@ mod fx_bootstrap_image;
 mod ap_local_timer_smoke;
 mod ap_stack;
 mod bsp_stack;
+mod hhdm_alias;
+mod hhdm_stack_alias;
 mod scheduler;
 mod thread_scheduler;
 mod context_switch;
@@ -719,6 +721,19 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             halt_forever();
         }
     }
+    // ADR-0198: the static kernel stacks' HHDM aliases become read-only
+    // while the BSP is still the only CPU (IF=0, no AP started).
+    // SAFETY: BSP only, after the PMM, before smp::boot_aps.
+    let stack_alias = unsafe { hhdm_stack_alias::protect(hhdm.offset) };
+    serial::write_fmt(format_args!(
+        "WOLFOS_HHDM_STACK_ALIAS cr0_wp={} stacks={} read_only_pages={} split_1g={} split_2m={} first_refusal={}\n",
+        u8::from(stack_alias.cr0_wp),
+        stack_alias.stacks,
+        stack_alias.totals.read_only,
+        stack_alias.totals.split_1g,
+        stack_alias.totals.split_2m,
+        hhdm_stack_alias::refusal_name(stack_alias.first_refusal),
+    ));
     let pci_summary = pci::discover();
     if pci_summary.devices == 0 || pci_summary.displays == 0 {
         serial::write_line("WOLFOS_PCI_TEST_FAILED no supported QEMU VGA/PCI devices");

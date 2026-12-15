@@ -966,6 +966,8 @@ test:
 	$(OUT)/virtio_gpu_notify_contract_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_display_info_contract.rs -o $(OUT)/virtio_gpu_display_info_contract_tests
 	$(OUT)/virtio_gpu_display_info_contract_tests
+	rustc --edition=2024 --test kernel/src/hhdm_alias.rs -o $(OUT)/hhdm_alias_tests
+	$(OUT)/hhdm_alias_tests
 	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
 	$(OUT)/display_driver_policy_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
@@ -995,6 +997,7 @@ test:
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_acpi_fadt_evidence.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_hhdm_stack_alias_evidence.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v

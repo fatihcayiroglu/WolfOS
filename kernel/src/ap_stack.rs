@@ -61,6 +61,12 @@ fn stack_bottom(index: usize) -> Option<usize> {
     guard_page(index)?.checked_add(GUARD_SIZE)
 }
 
+/// AP slot `index`'s kernel stack: its first byte and size, for
+/// ADR-0198's HHDM alias.
+pub(crate) fn stack_range(index: usize) -> Option<(usize, usize)> {
+    Some((stack_bottom(index)?, KERNEL_STACK_SIZE))
+}
+
 /// Why one slot's guard page was not installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardRefusal {

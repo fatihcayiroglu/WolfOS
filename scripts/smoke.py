@@ -7,6 +7,7 @@ import sys
 import tempfile
 from display_driver_evidence import validate_display_evidence
 from acpi_fadt_evidence import validate_fadt_evidence
+from hhdm_stack_alias_evidence import validate_hhdm_stack_alias_evidence
 
 MARKERS = (
     "WOLFOS: Rust kernel entered",
@@ -90,6 +91,10 @@ def main() -> int:
         fadt_problem = validate_fadt_evidence(output)
         if fadt_problem is not None:
             print(f"FAIL: FADT / PM timer evidence: {fadt_problem}")
+            return 1
+        alias_problem = validate_hhdm_stack_alias_evidence(output)
+        if alias_problem is not None:
+            print(f"FAIL: HHDM stack alias evidence: {alias_problem}")
             return 1
         if not validate_display_evidence(output):
             print("FAIL: display policy evidence missing or invalid")

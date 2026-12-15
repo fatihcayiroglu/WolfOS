@@ -59,6 +59,11 @@ fn bottom() -> usize {
     guard_address() + BSP_GUARD_SIZE
 }
 
+/// The BSP stack's first byte and size, for ADR-0198's HHDM alias.
+pub(crate) fn stack_range() -> (usize, usize) {
+    (bottom(), BSP_STACK_SIZE)
+}
+
 fn top() -> usize {
     bottom() + BSP_STACK_SIZE
 }

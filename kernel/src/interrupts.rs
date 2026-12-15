@@ -75,6 +75,16 @@ fn ap_ist_bottom(index: usize) -> Option<usize> {
     ap_ist_guard(index)?.checked_add(IST_GUARD_SIZE)
 }
 
+/// The #DF IST stack of the BSP (`None`) or of AP slot `index`: its first
+/// byte and size, for ADR-0198's HHDM alias.
+pub(crate) fn ist_stack_range(index: Option<usize>) -> Option<(usize, usize)> {
+    let bottom = match index {
+        None => bsp_ist_bottom(),
+        Some(index) => ap_ist_bottom(index)?,
+    };
+    Some((bottom, DOUBLE_FAULT_STACK_SIZE))
+}
+
 /// ADR-0180: remove the guard page under the BSP's #DF IST stack from
 /// the active page tables and read back that it is gone and the stack's
 /// first and last pages are still mapped. The HHDM alias of the same
