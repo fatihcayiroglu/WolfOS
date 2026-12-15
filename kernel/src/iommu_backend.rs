@@ -4463,6 +4463,11 @@ impl DmaTablesApplied {
     }
 }
 
+/// Most table pages one [`DmaPageTables`] may own, so that
+/// [`DmaPageTables::installed_exactly`] can keep its reach bitmap on
+/// the stack.
+pub const MAX_DMA_TABLE_PAGES: usize = 4096;
+
 /// Device-bound four-level DMA page-table builder. Supplied frames are
 /// caller-owned, pinned 4-KiB pages; this builder never activates them.
 pub struct DmaPageTables<'a> {
@@ -4501,6 +4506,10 @@ impl<'a> DmaPageTables<'a> {
         device.validate()?;
         if pages.is_empty() || pages.len() != physical_pages.len() {
             return Err(IommuError::InvalidPage);
+        }
+        // `installed_exactly` keeps one reach bit per page on the stack.
+        if pages.len() > MAX_DMA_TABLE_PAGES {
+            return Err(IommuError::TableFull);
         }
         for (index, address) in physical_pages.iter().copied().enumerate() {
             validate_table_page(address, physical_width)?;
@@ -4786,6 +4795,79 @@ impl<'a> DmaPageTables<'a> {
             }
         }
         self.pages[table].entries[indices[3]] == expected
+    }
+
+    /// Audit readback of the whole table set (ADR-0167). Every entry
+    /// reachable from the root must be zero, a canonical directory
+    /// entry to a page of this set that no other entry reaches, or a
+    /// leaf equal to exactly the leaf [`Self::map_page`] writes for the
+    /// claim at that IOVA; and every claim must be installed. Where
+    /// [`Self::contains_mapping`] proves claimed ⊆ installed, this
+    /// proves installed = claimed: an unclaimed leaf, a leaf with other
+    /// bits or permissions, a subtree reached twice (which would map
+    /// it at two IOVAs), a directory back to the root, or a page
+    /// outside the set refuses. Claims must name distinct IOVAs.
+    pub fn installed_exactly(
+        &self,
+        device: PciFunction,
+        claimed: &[(u64, u64, DmaPermissions)],
+    ) -> Result<(), IommuError> {
+        device.validate()?;
+        if device != self.device {
+            return Err(IommuError::DeviceMismatch);
+        }
+        for &(iova, physical, permissions) in claimed {
+            self.leaf_value(device, iova, physical, permissions)?;
+        }
+        let mut reached = [0_u64; MAX_DMA_TABLE_PAGES / 64];
+        // The root is reached already: a directory back to it refuses.
+        reached[0] = 1;
+        let mut leaves = 0;
+        self.audit_exact_level(0, 0, 0, claimed, &mut reached, &mut leaves)?;
+        // Each counted leaf sits at its own IOVA and matched a claim
+        // there, so the count equals the claims only when every claim
+        // is installed and no two claims name one IOVA.
+        if leaves != claimed.len() {
+            return Err(IommuError::MappingMismatch);
+        }
+        Ok(())
+    }
+
+    fn audit_exact_level(
+        &self,
+        table: usize,
+        depth: usize,
+        prefix: u64,
+        claimed: &[(u64, u64, DmaPermissions)],
+        reached: &mut [u64; MAX_DMA_TABLE_PAGES / 64],
+        leaves: &mut usize,
+    ) -> Result<(), IommuError> {
+        let shift = 39 - 9 * depth as u32;
+        for (index, &entry) in self.pages[table].entries.iter().enumerate() {
+            if entry == 0 {
+                continue;
+            }
+            let iova = prefix | ((index as u64) << shift);
+            if depth == 3 {
+                let &(_, physical, permissions) = claimed
+                    .iter()
+                    .find(|&&(candidate, _, _)| candidate == iova)
+                    .ok_or(IommuError::MappingMismatch)?;
+                if entry != self.leaf_value(self.device, iova, physical, permissions)? {
+                    return Err(IommuError::MappingMismatch);
+                }
+                *leaves += 1;
+                continue;
+            }
+            let next = self.next_table(entry, depth)?.ok_or(IommuError::CorruptTable)?;
+            let (word, bit) = (next / 64, 1_u64 << (next % 64));
+            if reached[word] & bit != 0 {
+                return Err(IommuError::CorruptTable);
+            }
+            reached[word] |= bit;
+            self.audit_exact_level(next, depth + 1, iova, claimed, reached, leaves)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -8022,6 +8104,163 @@ mod tests {
         assert!(tables.contains_mapping(DEVICE, iova, 0x8765_4000, read_write));
         assert!(!tables.contains_mapping(DEVICE, iova, 0x8765_4000, read_only));
         assert!(!tables.contains_mapping(DEVICE, iova, 0x8765_5000, read_write));
+    }
+
+    const EXACT_RO: DmaPermissions = DmaPermissions { device_read: true, device_write: false };
+    const EXACT_RW: DmaPermissions = DmaPermissions { device_read: true, device_write: true };
+    const EXACT_CLAIMS: [(u64, u64, DmaPermissions); 3] = [
+        (0x1_2345_000, 0x8_7654_000, EXACT_RO),
+        (0x1_2346_000, 0x8_7655_000, EXACT_RW),
+        (0x80_4020_3000, 0x8_7656_000, EXACT_RW),
+    ];
+
+    fn exact_tables<'a>(
+        format: DmaTableFormat,
+        frames: &'a mut [&'a mut IommuTablePage],
+        physical: &'a [u64],
+    ) -> DmaPageTables<'a> {
+        let mut tables = DmaPageTables::with_format(format, DEVICE, frames, physical, 48).unwrap();
+        for (iova, target, permissions) in EXACT_CLAIMS {
+            tables.map_page(DEVICE, iova, target, permissions).unwrap();
+        }
+        tables
+    }
+
+    #[test]
+    fn exact_audit_accepts_only_the_claimed_set() {
+        for format in [DmaTableFormat::VtdSecondLevel, DmaTableFormat::AmdViMode4] {
+            let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000, 0x14_000, 0x15_000, 0x16_000, 0x17_000];
+            let mut pages = [const { IommuTablePage::zeroed() }; 8];
+            let mut frames = pages.each_mut();
+            let mut tables = exact_tables(format, &mut frames, &physical);
+            assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS), Ok(()));
+            // Claim order does not matter.
+            let reversed = [EXACT_CLAIMS[2], EXACT_CLAIMS[0], EXACT_CLAIMS[1]];
+            assert_eq!(tables.installed_exactly(DEVICE, &reversed), Ok(()));
+            // A claim left out: its leaf is extra.
+            for skip in 0..3 {
+                let mut fewer = [EXACT_CLAIMS[0]; 2];
+                let mut at = 0;
+                for (index, claim) in EXACT_CLAIMS.iter().enumerate() {
+                    if index != skip {
+                        fewer[at] = *claim;
+                        at += 1;
+                    }
+                }
+                assert_eq!(tables.installed_exactly(DEVICE, &fewer), Err(IommuError::MappingMismatch));
+            }
+            // A claim not installed.
+            let mut more = [EXACT_CLAIMS[0]; 4];
+            more[..3].copy_from_slice(&EXACT_CLAIMS);
+            more[3] = (0x1_2347_000, 0x8_7657_000, EXACT_RO);
+            assert_eq!(tables.installed_exactly(DEVICE, &more), Err(IommuError::MappingMismatch));
+            // Same IOVA, other frame or other permissions.
+            let mut other = EXACT_CLAIMS;
+            other[1].1 = 0x8_7660_000;
+            assert_eq!(tables.installed_exactly(DEVICE, &other), Err(IommuError::MappingMismatch));
+            let mut other = EXACT_CLAIMS;
+            other[0].2 = EXACT_RW;
+            assert_eq!(tables.installed_exactly(DEVICE, &other), Err(IommuError::MappingMismatch));
+            let mut other = EXACT_CLAIMS;
+            other[1].2 = EXACT_RO;
+            assert_eq!(tables.installed_exactly(DEVICE, &other), Err(IommuError::MappingMismatch));
+            // Two claims for one IOVA.
+            let duplicate = [EXACT_CLAIMS[0], EXACT_CLAIMS[1], EXACT_CLAIMS[2], EXACT_CLAIMS[0]];
+            assert_eq!(tables.installed_exactly(DEVICE, &duplicate), Err(IommuError::MappingMismatch));
+            // An invalid claim refuses before the walk.
+            let mut invalid = EXACT_CLAIMS;
+            invalid[2].0 |= 1;
+            assert_eq!(tables.installed_exactly(DEVICE, &invalid), Err(IommuError::InvalidPage));
+            let none = DmaPermissions { device_read: false, device_write: false };
+            let mut invalid = EXACT_CLAIMS;
+            invalid[2].2 = none;
+            assert_eq!(tables.installed_exactly(DEVICE, &invalid), Err(IommuError::InvalidPermissions));
+            // Another device.
+            let other_device = PciFunction { function: 2, ..DEVICE };
+            assert_eq!(
+                tables.installed_exactly(other_device, &EXACT_CLAIMS),
+                Err(IommuError::DeviceMismatch),
+            );
+            assert_eq!(tables.installed_exactly(other_device, &[]), Err(IommuError::DeviceMismatch));
+            // Once a leaf is cleared, its directories may stay.
+            tables.unmap_page(DEVICE, EXACT_CLAIMS[2].0, EXACT_CLAIMS[2].1, EXACT_CLAIMS[2].2).unwrap();
+            assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS[..2]), Ok(()));
+            assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS), Err(IommuError::MappingMismatch));
+            for (iova, target, permissions) in &EXACT_CLAIMS[..2] {
+                tables.unmap_page(DEVICE, *iova, *target, *permissions).unwrap();
+            }
+            assert_eq!(tables.installed_exactly(DEVICE, &[]), Ok(()));
+            assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS[..1]), Err(IommuError::MappingMismatch));
+        }
+    }
+
+    #[test]
+    fn page_tables_refuse_more_pages_than_the_audit_can_track() {
+        let count = MAX_DMA_TABLE_PAGES + 1;
+        let mut pages: Vec<IommuTablePage> = (0..count).map(|_| IommuTablePage::zeroed()).collect();
+        let physical: Vec<u64> = (0..count as u64).map(|index| 0x100_000 + index * 0x1000).collect();
+        {
+            let mut frames: Vec<&mut IommuTablePage> = pages.iter_mut().collect();
+            assert!(matches!(
+                DmaPageTables::new(DEVICE, &mut frames, &physical, 48),
+                Err(IommuError::TableFull)
+            ));
+        }
+        let mut frames: Vec<&mut IommuTablePage> = pages.iter_mut().take(MAX_DMA_TABLE_PAGES).collect();
+        assert!(DmaPageTables::new(DEVICE, &mut frames, &physical[..MAX_DMA_TABLE_PAGES], 48).is_ok());
+    }
+
+    #[test]
+    fn exact_audit_refuses_tampered_structure() {
+        for format in [DmaTableFormat::VtdSecondLevel, DmaTableFormat::AmdViMode4] {
+            let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000, 0x14_000, 0x15_000, 0x16_000, 0x17_000];
+            let mut pages = [const { IommuTablePage::zeroed() }; 8];
+            let mut frames = pages.each_mut();
+            let mut tables = exact_tables(format, &mut frames, &physical);
+            // EXACT_CLAIMS[0] and [1] share one leaf table; walk to it.
+            let leaf_table = {
+                let mut table = 0;
+                let indices = DmaPageTables::indices(EXACT_CLAIMS[0].0);
+                for (depth, index) in indices[..3].iter().enumerate() {
+                    table = tables.next_table(tables.pages[table].entries[*index], depth).unwrap().unwrap();
+                }
+                table
+            };
+            let leaf_index = DmaPageTables::indices(EXACT_CLAIMS[0].0)[3];
+            let check = |tables: &mut DmaPageTables<'_>, table: usize, entry: usize, value: u64, want: IommuError| {
+                let saved = tables.pages[table].entries[entry];
+                tables.pages[table].entries[entry] = value;
+                assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS), Err(want), "{format:?} {table} {entry} {value:#x}");
+                tables.pages[table].entries[entry] = saved;
+                assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS), Ok(()));
+            };
+            let claimed_leaf = tables.pages[leaf_table].entries[leaf_index];
+            // An unclaimed leaf beside the claimed ones, copied from one.
+            check(&mut tables, leaf_table, leaf_index + 7, claimed_leaf, IommuError::MappingMismatch);
+            // An extra bit on a claimed leaf.
+            check(&mut tables, leaf_table, leaf_index, claimed_leaf | 1 << 11, IommuError::MappingMismatch);
+            // A leaf that is not present but not zero.
+            check(&mut tables, leaf_table, leaf_index, claimed_leaf & ADDRESS_MASK, IommuError::MappingMismatch);
+            // The same, where no claim is: `map_page` would call it corrupt.
+            check(&mut tables, leaf_table, leaf_index + 7, claimed_leaf & ADDRESS_MASK, IommuError::MappingMismatch);
+            let root_entry = tables.pages[0].entries[0];
+            // The first subtree reached a second time from the root.
+            check(&mut tables, 0, 5, root_entry, IommuError::CorruptTable);
+            // A directory back to the root.
+            check(&mut tables, 0, 5, format.directory(physical[0], 0), IommuError::CorruptTable);
+            // A directory to a page of the set that is not in use yet.
+            check(&mut tables, 0, 5, format.directory(physical[7], 0), IommuError::ForeignTable);
+            // A directory to a page outside the set.
+            check(&mut tables, 0, 5, format.directory(0x40_000, 0), IommuError::ForeignTable);
+            // A non-canonical directory entry.
+            check(&mut tables, 0, 0, root_entry ^ (1 << 11), IommuError::CorruptTable);
+            check(&mut tables, 0, 0, root_entry & ADDRESS_MASK, IommuError::CorruptTable);
+            // A directory where a leaf table's own directory should be.
+            let middle = tables.next_table(root_entry, 0).unwrap().unwrap();
+            let middle_index = DmaPageTables::indices(EXACT_CLAIMS[0].0)[1];
+            let middle_entry = tables.pages[middle].entries[middle_index];
+            check(&mut tables, middle, middle_index + 1, middle_entry, IommuError::CorruptTable);
+        }
     }
 
     #[test]

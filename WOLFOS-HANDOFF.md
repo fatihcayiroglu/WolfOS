@@ -537,6 +537,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   the queue (attach, translate, copy, revoke + stale fault, detach +
   context-not-present fault, id release). CI QEMU run is the emulator
   evidence.
+- feat/dma-exact-mapping-audit (ADR-0167, stacked on ADR-0166):
+  `DmaPageTables::installed_exactly` walks the whole table and refuses
+  any leaf or structure the claims do not account for; the DMA
+  validator now proves installed = claimed, not only claimed ⊆
+  installed. Tables refuse more than 4096 pages. Host tests only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

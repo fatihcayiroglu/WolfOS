@@ -47,13 +47,12 @@
 //! independently and never tie them together (see `iommu_backend`).
 //!
 //! Completeness contract: audits prove every *claimed* mapping is
-//! installed exactly (claimed ⊆ installed). They cannot prove no
-//! *extra* mapping exists — `DmaPageTables` exposes no leaf
-//! enumeration. Wiring must therefore construct the tables itself
-//! and install exactly the claimed set (no other `map_page`
-//! calls), treating any other installed leaf as disqualifying at
-//! the caller level; an omitted rogue leaf is otherwise
-//! undetectable by this validator.
+//! installed exactly, and since ADR-0167 that nothing else is:
+//! `DmaPageTables::installed_exactly` walks every entry reachable
+//! from the root and refuses an unclaimed leaf, a leaf with other
+//! bits, a subtree reached twice or a page outside the set
+//! (installed = claimed). Pages of the set that no entry reaches are
+//! not walked; the hardware never reads them through this root.
 //!
 //! Build note: the table types are imported from
 //! `crate::iommu_backend` in the kernel build and from the
@@ -129,7 +128,8 @@ fn location_of(device: PciFunction) -> PciLocation {
 
 /// Audit every claimed mapping; returns the audited count. Any
 /// mapping whose walk does not end at exactly the installed leaf
-/// refuses the whole validation.
+/// refuses the whole validation, and so does any installed leaf or
+/// table structure the claims do not account for (ADR-0167).
 fn mappings_audited(
     tables: &DmaPageTables<'_>,
     device: PciFunction,
@@ -147,6 +147,11 @@ fn mappings_audited(
             return Err(DriverError::IsolationUnavailable);
         }
     }
+    // Claimed ⊆ installed is not enough: a leaf nobody claimed would
+    // give the device access the bundle never names (ADR-0167).
+    tables
+        .installed_exactly(device, mappings)
+        .map_err(|_| DriverError::IsolationUnavailable)?;
     Ok(MappingAudit { mappings: count })
 }
 
@@ -486,6 +491,23 @@ mod tests {
             &vtd_group(), &config(), &vtd_remap(),
         )
         .is_err());
+        // A leaf nobody claimed refuses (ADR-0167): claimed ⊆
+        // installed is not enough. Removing it restores the mint.
+        tables.map_page(DEVICE, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+        )
+        .is_err());
+        let both = [mappings[0], (0x21_000, 0x9_0000, READ_WRITE)];
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &both, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+        )
+        .is_ok());
+        tables.unmap_page(DEVICE, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+        )
+        .is_ok());
         // AMD-encoded tables under the VT-d validator refuse on
         // format, even though every encoding audit would pass.
         let mut amd_pages = [const { IommuTablePage::zeroed() }; 4];
@@ -785,6 +807,19 @@ mod tests {
         assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
             .unwrap()
             .permits_dma());
+        // A leaf nobody claimed refuses here too (ADR-0167).
+        tables.map_page(amd_device, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
+        assert!(validate_amdvi(
+            &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
+            &amd_units(), &amd_group(), &amd_config(), &amd_remap(),
+        )
+        .is_err());
+        tables.unmap_page(amd_device, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
+        assert!(validate_amdvi(
+            &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
+            &amd_units(), &amd_group(), &amd_config(), &amd_remap(),
+        )
+        .is_ok());
         // VT-d interrupt-remapping evidence never satisfies AMD-Vi,
         // and only host-test fixtures carry an AMD-Vi family: no
         // AMD-Vi IR producer exists, so AMD-Vi DMA stays denied.
