@@ -268,10 +268,12 @@ pub const VTD_IRTE_NOT_PRESENT: [u64; 2] = [0, 0];
 /// index[15] in bit 2. With SHV set the data word is the sub-handle,
 /// which WolfOS keeps at 0, so the data word is 0.
 pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
-    let low = (index as u32) & 0x7fff;
-    let high = ((index as u32) >> 15) & 1;
-    (0xfee0_0000 | (low << 5) | (1 << 4) | (1 << 3) | (high << 2), 0)
+    (msi_address::remappable(index), 0)
 }
+
+#[path = "msi_address.rs"]
+#[allow(dead_code)]
+mod msi_address;
 
 /// IQA value for a 128-bit-descriptor queue of `2^(qs + 8)` entries
 /// at `queue`. The queue must be aligned to its size (at least

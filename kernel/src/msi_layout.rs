@@ -20,9 +20,9 @@ const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
 const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
 
-/// xAPIC message address window and fields (Intel SDM 10.11.1).
-pub const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
-const MSI_DESTINATION_SHIFT: u32 = 12;
+#[path = "msi_address.rs"]
+#[allow(dead_code)]
+mod msi_address;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsiError {
@@ -437,18 +437,11 @@ pub const fn msix_pending_bit(entry: u16) -> (u32, u32) {
 /// Encode a fixed, edge-triggered message to one xAPIC in physical
 /// destination mode: (address low, address high, data).
 pub fn xapic_message(vector: u8, destination_apic_id: u32) -> Result<(u32, u32, u16), MsiError> {
-    if !(0x20..=0xfe).contains(&vector) {
-        return Err(MsiError::InvalidVector);
+    match msi_address::fixed_physical(vector, destination_apic_id) {
+        Ok((address, vector)) => Ok((address, 0, u16::from(vector))),
+        Err(msi_address::MessageError::InvalidVector) => Err(MsiError::InvalidVector),
+        Err(msi_address::MessageError::InvalidDestination) => Err(MsiError::InvalidDestination),
     }
-    // 0xff is broadcast in physical mode; only 0..=0xfe names one CPU.
-    if destination_apic_id > 0xfe {
-        return Err(MsiError::InvalidDestination);
-    }
-    Ok((
-        MSI_ADDRESS_BASE | (destination_apic_id << MSI_DESTINATION_SHIFT),
-        0,
-        u16::from(vector),
-    ))
 }
 
 #[cfg(test)]

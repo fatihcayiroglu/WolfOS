@@ -1303,6 +1303,8 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests
+	rustc --edition=2024 --test kernel/src/msi_address.rs -o $(OUT)/msi_address_tests
+	$(OUT)/msi_address_tests
 	rustc --edition=2024 --test kernel/src/msi_layout.rs -o $(OUT)/msi_layout_tests
 	$(OUT)/msi_layout_tests
 	rustc --edition=2024 --test kernel/src/msix_affinity_plan.rs -o $(OUT)/msix_affinity_plan_tests

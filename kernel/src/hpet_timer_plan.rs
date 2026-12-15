@@ -44,8 +44,10 @@ pub const TN_FSB_CAP: u32 = 1 << 15;
 pub const TN_WRITABLE: u32 =
     TN_LEVEL | TN_ENABLE | TN_PERIODIC | TN_SET_VALUE | TN_32BIT | TN_ROUTE_MASK | TN_FSB_ENABLE;
 
-const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
-const MSI_DESTINATION_SHIFT: u32 = 12;
+#[path = "msi_address.rs"]
+#[allow(dead_code)]
+mod msi_address;
+
 const FEMTOSECONDS_PER_MICROSECOND: u128 = 1_000_000_000;
 
 pub const fn timer_config(timer: usize) -> usize {
@@ -141,17 +143,11 @@ pub const fn enabled(config: u32) -> u32 {
 /// The FSB route for a fixed, edge, physical-destination message to one
 /// xAPIC ID: (address, data).
 pub fn fsb_message(destination_apic_id: u32, vector: u8) -> Result<(u32, u32), PlanError> {
-    if !(0x20..=0xfe).contains(&vector) {
-        return Err(PlanError::InvalidVector);
+    match msi_address::fixed_physical(vector, destination_apic_id) {
+        Ok((address, vector)) => Ok((address, u32::from(vector))),
+        Err(msi_address::MessageError::InvalidVector) => Err(PlanError::InvalidVector),
+        Err(msi_address::MessageError::InvalidDestination) => Err(PlanError::InvalidDestination),
     }
-    // 0xff is broadcast in physical mode; only 0..=0xfe names one CPU.
-    if destination_apic_id > 0xfe {
-        return Err(PlanError::InvalidDestination);
-    }
-    Ok((
-        MSI_ADDRESS_BASE | (destination_apic_id << MSI_DESTINATION_SHIFT),
-        u32::from(vector),
-    ))
 }
 
 /// Counter ticks covering at least `microseconds`, from the device's own

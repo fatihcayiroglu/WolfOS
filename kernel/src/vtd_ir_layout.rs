@@ -9,6 +9,10 @@
 //! References are to the Intel VT-d specification (rev. 4.x), chapters 5, 6.5,
 //! 9.9, 9.10 and 11.4.
 
+#[path = "msi_address.rs"]
+#[allow(dead_code)]
+mod msi_address;
+
 /// Invalidation Queue Head, Tail and Address registers.
 pub const REG_IQH: u64 = 0x80;
 pub const REG_IQT: u64 = 0x88;
@@ -66,9 +70,6 @@ const DESC_WAIT: u64 = 0x5;
 const IEC_INDEX_SELECTIVE: u64 = 1 << 4;
 const IEC_MASK_MAX: u8 = 0x1f;
 const WAIT_STATUS_WRITE: u64 = 1 << 5;
-const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
-const MSI_REMAPPABLE: u32 = 1 << 4;
-const MSI_SUBHANDLE_VALID: u32 = 1 << 3;
 const IRTE_PRESENT: u64 = 1;
 const SVT_ALL_BITS: u64 = 1 << 18;
 
@@ -251,20 +252,13 @@ impl Irte {
 /// upper 16 bits are reserved, so a caller sends data 0 to reach `handle`.
 /// Without SHV the unit would compare the data's vector with the entry's.
 pub fn remappable_msi_address(handle: u16) -> u32 {
-    MSI_ADDRESS_BASE
-        | (u32::from(handle) & 0x7fff) << 5
-        | MSI_REMAPPABLE
-        | MSI_SUBHANDLE_VALID
-        | (u32::from(handle) >> 15) << 2
+    msi_address::remappable(handle)
 }
 
 /// The handle a remappable-format MSI address names; None for an address
 /// in compatibility format or outside the interrupt window.
 pub fn remappable_handle(address: u32) -> Option<u16> {
-    if address & 0xfff0_0000 != MSI_ADDRESS_BASE || address & MSI_REMAPPABLE == 0 {
-        return None;
-    }
-    Some(((address >> 5) & 0x7fff) as u16 | (((address >> 2) & 1) as u16) << 15)
+    msi_address::remappable_handle(address)
 }
 
 const DESC_IOTLB: u64 = 0x2;
