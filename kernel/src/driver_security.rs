@@ -396,6 +396,48 @@ impl SelectedDriver {
     }
 }
 
+/// Sealed admission of one authorized driver for one bound device
+/// (ADR-0159). Not `Clone` or `Copy`; the only production constructor is
+/// [`admit_selected_driver`], which runs every gate of
+/// [`authorize_selected_driver`]. The driver supervisor consumes one per
+/// load and one per restart, so each epoch re-verifies the package, the
+/// release anchor, the resource leases and the DMA proof.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct DriverAdmission {
+    location: PciLocation,
+    selected: SelectedDriver,
+    evidence: AuthorizationEvidence,
+}
+
+impl DriverAdmission {
+    pub const fn location(&self) -> PciLocation {
+        self.location
+    }
+
+    pub const fn driver(&self) -> SelectedDriver {
+        self.selected
+    }
+
+    pub(crate) const fn evidence(&self) -> AuthorizationEvidence {
+        self.evidence
+    }
+
+    /// Host-test fixture for supervisor tests. Not compiled into the kernel.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(
+        location: PciLocation,
+        driver_id: u32,
+        evidence: AuthorizationEvidence,
+    ) -> Self {
+        Self {
+            location,
+            selected: SelectedDriver { driver_id, release_sequence: 1, abi_version: 1 },
+            evidence,
+        }
+    }
+}
+
 /// A verified package bound to one exact physical device. Fields are
 /// private: the only constructor is [`Self::bind`], which requires the
 /// package's signed manifest hardware tuple to equal the queried device
@@ -481,6 +523,39 @@ pub fn authorize_selected_driver<const N: usize>(
     leases: &[ResourceLease],
     dma_proof: Option<&DmaProofBundle>,
 ) -> Result<SelectedDriver, DriverError> {
+    authorize_selected(registry, binding, package, release, store, ledger, leases, dma_proof)
+        .map(|(selected, _)| selected)
+}
+
+/// Runs every gate of [`authorize_selected_driver`] and returns the
+/// sealed admission the driver supervisor needs to load or restart this
+/// driver on this device (ADR-0159).
+#[allow(dead_code)]
+pub(crate) fn admit_selected_driver<const N: usize>(
+    registry: &[TrustedDriver],
+    binding: &DeviceBinding,
+    package: &VerifiedDriverPackage<'_>,
+    release: &driver_release::ReleaseAuthorization,
+    store: &mut impl driver_release::DriverReleaseStore,
+    ledger: &ResourceLedger<N>,
+    leases: &[ResourceLease],
+    dma_proof: Option<&DmaProofBundle>,
+) -> Result<DriverAdmission, DriverError> {
+    let (selected, evidence) =
+        authorize_selected(registry, binding, package, release, store, ledger, leases, dma_proof)?;
+    Ok(DriverAdmission { location: binding.location, selected, evidence })
+}
+
+fn authorize_selected<const N: usize>(
+    registry: &[TrustedDriver],
+    binding: &DeviceBinding,
+    package: &VerifiedDriverPackage<'_>,
+    release: &driver_release::ReleaseAuthorization,
+    store: &mut impl driver_release::DriverReleaseStore,
+    ledger: &ResourceLedger<N>,
+    leases: &[ResourceLease],
+    dma_proof: Option<&DmaProofBundle>,
+) -> Result<(SelectedDriver, AuthorizationEvidence), DriverError> {
     let selected = match select_driver(registry, binding.hardware) {
         DriverSelection::Selected {
             driver_id,
@@ -547,15 +622,16 @@ pub fn authorize_selected_driver<const N: usize>(
     let Some(dma) = DmaIsolationEvidence::from_validated_runtime(bundle) else {
         return Err(DriverError::IsolationUnavailable);
     };
-    authorize_native_driver(AuthorizationEvidence {
+    let evidence = AuthorizationEvidence {
         exact_registry_match: true,
         manifest_integrity_verified: true,
         manifest_signature_verified: true,
         release_sequence_verified: true,
         exclusive_resources_owned: true,
         dma,
-    })?;
-    Ok(selected)
+    };
+    authorize_native_driver(evidence)?;
+    Ok((selected, evidence))
 }
 
 pub fn trusted_registry() -> &'static [TrustedDriver] {
@@ -2140,6 +2216,36 @@ mod tests {
         assert_eq!(authorized.release_sequence(), 1);
         assert_eq!(authorized.abi_version(), 1);
         assert_eq!(token.generation(), 1);
+
+        // The same gates yield the sealed admission the supervisor loads
+        // from; it names the bound function and the selected driver
+        // (ADR-0159).
+        let admission = admit_selected_driver(
+            &[trusted], &binding, &verified, &token, &mut store, &ledger,
+            &[lease, domain_lease],
+            Some(&bundle),
+        )
+        .unwrap();
+        assert_eq!(admission.location(), DEVICE_A);
+        assert_eq!(admission.driver(), authorized);
+        let instance = driver_lifecycle::DriverInstance::load(admission, 0).unwrap();
+        assert_eq!((instance.device(), instance.driver_id()), (DEVICE_A, 7));
+        assert_eq!(
+            admit_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger,
+                &[lease],
+                Some(&bundle),
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
+        assert_eq!(
+            admit_selected_driver(
+                &[trusted], &binding, &verified, &token, &mut store, &ledger,
+                &[lease, domain_lease],
+                None,
+            ),
+            Err(DriverError::IsolationUnavailable),
+        );
 
         // Full-manifest registry equality: a registry entry colliding on
         // the driver/release/ABI triple and hardware but carrying a

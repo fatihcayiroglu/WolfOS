@@ -496,6 +496,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   attached domain's `DetachTarget` (same PCI function only) and completes
   the DMA teardown step only with the allocator's sealed
   `DomainIdReleased` receipt for that domain and epoch. Host-tested only.
+- feat/driver-admission-token (ADR-0159, stacked on ADR-0158): the driver
+  supervisor loads and restarts only from a sealed `DriverAdmission`
+  minted by `admit_selected_driver` (same gates as
+  `authorize_selected_driver`). A restart needs a fresh admission for the
+  same PCI function and driver. Host-tested only; production mints none.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
