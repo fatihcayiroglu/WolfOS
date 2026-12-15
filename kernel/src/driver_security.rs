@@ -29,6 +29,10 @@ mod iommu_backend;
 #[cfg(test)]
 #[path = "vtd_ir.rs"]
 mod vtd_ir;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "amdvi_ir.rs"]
+mod amdvi_ir;
 #[cfg(test)]
 #[path = "tpm_tis.rs"]
 mod tpm_tis;

@@ -574,6 +574,7 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   cache (CCMD device-selective / QI descriptor granularity 11b with
   source id and domain id); CAIG 00b still refuses; the detach lines
   report `context_cache=device` under QEMU.
+- `feat/amdvi-ir-encodings` (ADR-0174): AMD-Vi interrupt-remapping encodings (DTE quadword 2, legacy IRTE, remappable MSI, INVALIDATE_INTERRUPT_TABLE) taken only where QEMU 8.2.2 and Linux 6.12 agree; AMD spec still unreachable. Records that blocked DTEs (IV=0) do not yet contain MSIs; the producer is next.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
