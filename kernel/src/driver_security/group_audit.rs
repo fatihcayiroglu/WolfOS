@@ -686,8 +686,16 @@ pub(super) fn function_removal(config: &impl PciConfigRead, location: PciLocatio
     if requester_id(bus, device, function).is_none() {
         return FunctionRemoval::Unprovable;
     }
-    if present(config.read_u32(segment, bus, device, function, CONFIG_ID)) {
-        return FunctionRemoval::FunctionAnswers;
+    // A vendor-id sentinel alone is sufficient for enumeration to skip
+    // a function, but not to prove physical removal. Require the full
+    // all-ones ID dword at both observation points (ADR-0196).
+    let id = config.read_u32(segment, bus, device, function, CONFIG_ID);
+    if id != u32::MAX {
+        return if present(id) {
+            FunctionRemoval::FunctionAnswers
+        } else {
+            FunctionRemoval::Unprovable
+        };
     }
     let mut bridges = [Bridge { bus: 0, device: 0, function: 0, cardbus: false, secondary: 0, subordinate: 0 };
         MAX_BRIDGES];
@@ -710,8 +718,16 @@ pub(super) fn function_removal(config: &impl PciConfigRead, location: PciLocatio
         Some(Ok(SlotPresence::Occupied)) => return FunctionRemoval::SlotOccupied,
         None | Some(Err(_)) => return FunctionRemoval::Unprovable,
     }
-    if present(config.read_u32(segment, bus, device, function, CONFIG_ID)) {
-        return FunctionRemoval::FunctionAnswers;
+    // A vendor-id sentinel alone is sufficient for enumeration to skip
+    // a function, but not to prove physical removal. Require the full
+    // all-ones ID dword at both observation points (ADR-0196).
+    let id = config.read_u32(segment, bus, device, function, CONFIG_ID);
+    if id != u32::MAX {
+        return if present(id) {
+            FunctionRemoval::FunctionAnswers
+        } else {
+            FunctionRemoval::Unprovable
+        };
     }
     FunctionRemoval::Removed
 }
@@ -2017,6 +2033,31 @@ mod tests {
         ) -> Option<R> {
             self.inner.with_port(segment, bus, device, function, check)
         }
+    }
+
+    #[test]
+    fn partial_absence_id_is_not_removal_evidence() {
+        // A vendor-id sentinel can make enumeration skip the function,
+        // but a mixed ID dword does not establish a full absence read.
+        let mut partial = FakeFunction::endpoint(0, 3, 0, 0);
+        partial.id = 0x1234_ffff;
+        let config = FakeConfig::new(&[slot_port(false), partial]);
+        assert_eq!(function_removal(&config, REMOVED), FunctionRemoval::Unprovable);
+        assert_eq!(config.ports_opened.get(), 0);
+        assert_eq!(config.writes.get(), 0);
+
+        // The initial observation and the bridge scan see all ones.
+        // The final read after the empty-slot observation sees a mixed
+        // dword. The final gate must reject it independently.
+        let changing = Arriving {
+            inner: FakeConfig::new(&[slot_port(false), partial]),
+            absent_reads: 2,
+            id_reads: core::cell::Cell::new(0),
+        };
+        assert_eq!(function_removal(&changing, REMOVED), FunctionRemoval::Unprovable);
+        assert_eq!(changing.id_reads.get(), 3);
+        assert_eq!(changing.inner.ports_opened.get(), 1);
+        assert_eq!(changing.inner.writes.get(), 0);
     }
 
     #[test]
