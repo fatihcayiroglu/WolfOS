@@ -680,6 +680,91 @@ pub(super) fn bus_master_state(
     }
 }
 
+/// Whether one function can raise an interrupt, as its own
+/// configuration space reports it (ADR-0186).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InterruptMaskState {
+    /// INTx disabled, every MSI capability disabled and every MSI-X
+    /// capability disabled or function-masked.
+    Masked,
+    /// At least one of those sources can signal.
+    Unmasked,
+    /// Absent function, out-of-range address, an all-ones word, a
+    /// command word that changed during the read, or a capability
+    /// list that cannot be walked. Proves nothing.
+    Unreadable,
+}
+
+const COMMAND_INTX_DISABLE: u32 = 0x0400;
+const STATUS_CAP_LIST: u32 = 0x10 << 16;
+const CONFIG_CAPABILITY_LIST: u8 = 0x34;
+const CAP_ID_MSI: u32 = 0x05;
+const CAP_ID_MSIX: u32 = 0x11;
+/// Message Control is the high half of each capability's first dword.
+const MSI_FLAGS_ENABLE: u32 = 0x0001;
+const MSIX_FLAGS_MASKALL: u32 = 0x4000;
+const MSIX_FLAGS_ENABLE: u32 = 0x8000;
+/// At most 48 legacy capabilities fit between 0x40 and 0x100.
+const MAX_LEGACY_CAPABILITIES: usize = 48;
+
+/// Reads one function's interrupt sources without writing anything:
+/// INTx Disable (`PCI_COMMAND_INTX_DISABLE` 0x400), MSI Enable
+/// (`PCI_MSI_FLAGS_ENABLE` 0x1 in capability 0x05) and MSI-X Enable /
+/// Function Mask (`PCI_MSIX_FLAGS_ENABLE` 0x8000 /
+/// `PCI_MSIX_FLAGS_MASKALL` 0x4000 in capability 0x11), as both
+/// QEMU 8.2.2 and Linux 6.12 define them. The command word is read
+/// before and after the walk and must not change.
+pub(super) fn interrupt_mask_state(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> InterruptMaskState {
+    if requester_id(bus, device, function).is_none()
+        || !present(config.read_u32(segment, bus, device, function, CONFIG_ID))
+    {
+        return InterruptMaskState::Unreadable;
+    }
+    let status_command = config.read_u32(segment, bus, device, function, CONFIG_COMMAND);
+    if status_command == u32::MAX || status_command & 0xffff == 0xffff {
+        return InterruptMaskState::Unreadable;
+    }
+    let mut unmasked = status_command & COMMAND_INTX_DISABLE == 0;
+    if status_command & STATUS_CAP_LIST != 0 {
+        let mut pointer = config.read_u32(segment, bus, device, function, CONFIG_CAPABILITY_LIST) & 0xff;
+        let mut walked = 0;
+        while pointer != 0 {
+            if walked == MAX_LEGACY_CAPABILITIES || pointer < 0x40 || pointer & 0x3 != 0 {
+                return InterruptMaskState::Unreadable;
+            }
+            walked += 1;
+            let header = config.read_u32(segment, bus, device, function, pointer as u8);
+            if header == u32::MAX {
+                return InterruptMaskState::Unreadable;
+            }
+            let control = header >> 16;
+            match header & 0xff {
+                CAP_ID_MSI if control & MSI_FLAGS_ENABLE != 0 => unmasked = true,
+                CAP_ID_MSIX if control & (MSIX_FLAGS_ENABLE | MSIX_FLAGS_MASKALL) == MSIX_FLAGS_ENABLE => {
+                    unmasked = true
+                }
+                _ => {}
+            }
+            pointer = (header >> 8) & 0xff;
+        }
+    }
+    let again = config.read_u32(segment, bus, device, function, CONFIG_COMMAND);
+    if again & 0xffff != status_command & 0xffff {
+        return InterruptMaskState::Unreadable;
+    }
+    if unmasked {
+        InterruptMaskState::Unmasked
+    } else {
+        InterruptMaskState::Masked
+    }
+}
+
 #[cfg(test)]
 pub(super) mod fake {
     use super::PciConfigRead;
@@ -705,6 +790,9 @@ pub(super) mod fake {
         /// PCI Express Device Control dword (control low, status
         /// high), served at capability + 0x08.
         pub device_control: u32,
+        /// Dwords (offset, value) written over the layout last, for
+        /// capability lists a test builds by hand.
+        pub overrides: &'static [(u16, u32)],
     }
 
     impl FakeFunction {
@@ -721,6 +809,7 @@ pub(super) mod fake {
                 command_after_first: None,
                 express: None,
                 device_control: 0,
+                overrides: &[],
             }
         }
 
@@ -769,6 +858,9 @@ pub(super) mod fake {
                     dwords[0x148 / 4] = 0x000d | (1 << 16);
                     dwords[0x14c / 4] = u32::from(capability) | (u32::from(control) << 16);
                 }
+            }
+            for (offset, value) in function.overrides {
+                dwords[usize::from(*offset / 4)] = *value;
             }
             Self { dwords }
         }
@@ -866,7 +958,8 @@ mod tests {
     };
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
-        audit_function_path, audit_group, audit_member_paths, bus_master_state, phantom_state, BusMasterState,
+        audit_function_path, audit_group, audit_member_paths, bus_master_state, interrupt_mask_state,
+        phantom_state, BusMasterState, InterruptMaskState,
         FirmwareIsolationGroup, GroupAuditRefusal,
         PathRefusal, MAX_PATH_DEPTH,
     };
@@ -1514,5 +1607,100 @@ mod tests {
         let config = FakeConfig::new(&[function]);
         assert_eq!(bus_master_state(&config, SEGMENT, 0, 3, 0), BusMasterState::Enabled);
         assert_eq!(config.writes.get(), 0);
+    }
+
+    fn mask_of(function: FakeFunction) -> InterruptMaskState {
+        let config = FakeConfig::new(&[function]);
+        let state = interrupt_mask_state(&config, SEGMENT, 0, 3, 0);
+        assert_eq!(config.writes.get(), 0);
+        state
+    }
+
+    /// A conventional function whose capability list is built by hand:
+    /// status advertises a list starting at `first`.
+    fn with_caps(command: u32, overrides: &'static [(u16, u32)]) -> FakeFunction {
+        let mut function = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        function.command = command;
+        function.overrides = overrides;
+        function
+    }
+
+    #[test]
+    fn interrupt_mask_state_needs_intx_off_and_every_msi_source_off() {
+        use InterruptMaskState::{Masked, Unmasked, Unreadable};
+        let mut function = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        for (command, state) in [(0x0400, Masked), (0x0406, Masked), (0x0000, Unmasked), (0x0006, Unmasked), (0xffff, Unreadable)] {
+            function.command = command;
+            assert_eq!(mask_of(function), state, "{command:#x}");
+        }
+        // The default PCI Express fake has MSI at 0x40 with MSI Enable clear.
+        let mut express = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        express.express = Some((0, None));
+        express.command = 0x400;
+        assert_eq!(mask_of(express), Masked);
+        express.overrides = &[(0x40, 0x05 | (0x50 << 8) | (0x0001 << 16))];
+        assert_eq!(mask_of(express), Unmasked);
+        express.command = 0;
+        express.overrides = &[];
+        assert_eq!(mask_of(express), Unmasked);
+
+        // MSI-X: enabled and not function-masked is the only open state.
+        for (overrides, state) in [
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0x8000 << 16))][..], Unmasked),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0xc000 << 16))][..], Masked),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0x4000 << 16))][..], Masked),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0x7fff << 16))][..], Masked),
+            // A second capability is reached through the first's pointer.
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x05 | (0x70 << 8)), (0x70, 0x11 | (0x8000 << 16))][..], Unmasked),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x05 | (0x70 << 8)), (0x70, 0x05 | (0x0001 << 16))][..], Unmasked),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x09 | (0x70 << 8) | (0x8001 << 16)), (0x70, 0x11)][..], Masked),
+            // Without the status bit the list is not walked.
+            (&[(0x34, 0x60), (0x60, 0x11 | (0x8000 << 16))][..], Masked),
+            // A list that cannot be walked proves nothing.
+            (&[(0x04, 0x10 << 16), (0x34, 0x3c)][..], Unreadable),
+            (&[(0x04, 0x10 << 16), (0x34, 0x62)][..], Unreadable),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x05 | (0x60 << 8))][..], Unreadable),
+            (&[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0xffff_ffff)][..], Unreadable),
+        ] {
+            assert_eq!(mask_of(with_caps(0x400, overrides)), state, "{overrides:x?}");
+        }
+        // A chain of 48 capabilities is walked; a 49th is a loop.
+        static CHAIN_48: [(u16, u32); 50] = {
+            let mut list = [(0x04, 0x10 << 16); 50];
+            list[1] = (0x34, 0x40);
+            let mut index = 0;
+            while index < 48 {
+                let at = 0x40 + 4 * index as u16;
+                let next = if index == 47 { 0 } else { at + 4 };
+                list[2 + index] = (at, 0x09 | ((next as u32) << 8));
+                index += 1;
+            }
+            list
+        };
+        assert_eq!(mask_of(with_caps(0x400, &CHAIN_48)), Masked);
+        static CHAIN_49: [(u16, u32); 50] = {
+            let mut list = CHAIN_48;
+            list[49] = (0xfc, 0x09 | (0x40 << 8));
+            list
+        };
+        assert_eq!(mask_of(with_caps(0x400, &CHAIN_49)), Unreadable);
+
+        // A command word that changes during the walk proves nothing.
+        function.command = 0x400;
+        function.command_after_first = Some(0x000);
+        assert_eq!(mask_of(function), Unreadable);
+        function.command_after_first = Some(0x404);
+        assert_eq!(mask_of(function), Unreadable);
+        function.command_after_first = None;
+        function.id = 0x1234_ffff;
+        assert_eq!(mask_of(function), Unreadable);
+        for (device, func) in [(32, 0), (3, 8)] {
+            let mut odd = FakeFunction::endpoint(SEGMENT, 0, device, func);
+            odd.command = 0x400;
+            assert_eq!(
+                interrupt_mask_state(&FakeConfig::new(&[odd]), SEGMENT, 0, device, func),
+                Unreadable,
+            );
+        }
     }
 }

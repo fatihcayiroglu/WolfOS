@@ -12,7 +12,9 @@
 //! be loaded or restarted.
 
 use super::driver_release::DriverReleaseStore;
-use super::group_audit::{bus_master_state, BusMasterState, PciConfigRead};
+use super::group_audit::{
+    bus_master_state, interrupt_mask_state, BusMasterState, InterruptMaskState, PciConfigRead,
+};
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
     RollbackPlan,
@@ -125,6 +127,16 @@ pub(crate) enum LifecycleError {
     /// The readback shows Bus Master Enable still set during teardown.
     /// The teardown step stays open; the DMA domain cannot go yet.
     BusMasterStillEnabled,
+    /// The interrupts-masked step, on init and on teardown, is recorded
+    /// only by the supervisor's own read of the function's interrupt
+    /// sources ([`DriverInstance::confirm_interrupts_masked`]), never by
+    /// a bare report (ADR-0186).
+    InterruptMaskNeedsReadback,
+    /// The interrupt sources could not be read reliably. Nothing changed.
+    InterruptMaskUnreadable,
+    /// INTx, an MSI or an MSI-X capability can still signal. The step
+    /// stays open.
+    InterruptsNotMasked,
     /// The heartbeat came after the deadline: the watchdog had already
     /// expired, so the instance is now stopping instead of renewed.
     HeartbeatLate,
@@ -241,7 +253,43 @@ impl DriverInstance {
         if step == InitStep::BusMasterEnabled {
             return Err(LifecycleError::BusMasterNeedsReadback);
         }
+        if step == InitStep::InterruptsMasked {
+            return Err(LifecycleError::InterruptMaskNeedsReadback);
+        }
         self.record_init_step(step)
+    }
+
+    /// Records the interrupts-masked step only when this instance's own
+    /// PCI function reads back with INTx disabled, every MSI disabled and
+    /// every MSI-X disabled or function-masked (ADR-0186). While loading
+    /// it is the first init step; while stopping it is the last teardown
+    /// step, so a stopped device is left unable to interrupt. Out of
+    /// order, the journal refuses before any read.
+    pub(super) fn confirm_interrupts_masked(
+        &mut self,
+        config: &impl PciConfigRead,
+    ) -> Result<(), LifecycleError> {
+        let in_order = match self.phase {
+            Phase::Loading => self.applied == 0,
+            Phase::Stopping => self.next_teardown() == Some(InitStep::InterruptsMasked),
+            phase => return Err(LifecycleError::WrongPhase(phase)),
+        };
+        if !in_order {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        }
+        let device = self.device;
+        match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
+            InterruptMaskState::Masked => {}
+            InterruptMaskState::Unmasked => return Err(LifecycleError::InterruptsNotMasked),
+            InterruptMaskState::Unreadable => return Err(LifecycleError::InterruptMaskUnreadable),
+        }
+        if self.phase == Phase::Loading {
+            return self.record_init_step(InitStep::InterruptsMasked);
+        }
+        match self.teardown.as_mut() {
+            Some(plan) => plan.record_completed(InitStep::InterruptsMasked).map_err(LifecycleError::Journal),
+            None => Err(LifecycleError::WrongPhase(self.phase)),
+        }
     }
 
     /// Records the bus-master init step only when this instance's own
@@ -482,6 +530,9 @@ impl DriverInstance {
         if step == InitStep::BusMasterEnabled {
             return Err(LifecycleError::BusMasterNeedsReadback);
         }
+        if step == InitStep::InterruptsMasked {
+            return Err(LifecycleError::InterruptMaskNeedsReadback);
+        }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
@@ -690,6 +741,20 @@ mod tests {
         instance.confirm_bus_master_disabled(&config_for(instance.device(), 0x2)).unwrap();
     }
 
+    /// The interrupts-masked step, confirmed by a readback with INTx
+    /// disabled on a function with no MSI or MSI-X capability.
+    fn mask(instance: &mut DriverInstance) {
+        instance.confirm_interrupts_masked(&config_for(instance.device(), 0x400)).unwrap();
+    }
+
+    /// The four init steps before the DMA domain.
+    fn first_four(instance: &mut DriverInstance) {
+        mask(instance);
+        for step in &INIT_SEQUENCE[1..4] {
+            instance.record_init(*step).unwrap();
+        }
+    }
+
     /// Records every init step; the DMA step with a domain for `DEVICE`.
     fn init_all(instance: &mut DriverInstance) {
         for step in INIT_SEQUENCE {
@@ -697,6 +762,8 @@ mod tests {
                 instance.record_dma_attached(target(PCI, 1)).unwrap();
             } else if step == InitStep::BusMasterEnabled {
                 enable(instance);
+            } else if step == InitStep::InterruptsMasked {
+                mask(instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -773,6 +840,8 @@ mod tests {
                     .unwrap();
             } else if step == InitStep::BusMasterEnabled {
                 enable(&mut instance);
+            } else if step == InitStep::InterruptsMasked {
+                mask(&mut instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -811,6 +880,8 @@ mod tests {
                 instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
             } else if step == InitStep::BusMasterEnabled {
                 disable(instance);
+            } else if step == InitStep::InterruptsMasked {
+                mask(instance);
             } else {
                 instance.record_teardown(step).unwrap();
             }
@@ -839,9 +910,7 @@ mod tests {
             instance.confirm_bus_master_enabled(&config_for(DEVICE, 0x6)),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
-        for step in &INIT_SEQUENCE[..4] {
-            instance.record_init(*step).unwrap();
-        }
+        first_four(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
         enable(&mut instance);
@@ -864,7 +933,7 @@ mod tests {
         assert!(!instance.handle_is_live(1));
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(
-            instance.record_teardown(InitStep::InterruptsMasked),
+            instance.confirm_interrupts_masked(&config_for(DEVICE, 0x400)),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         assert_eq!(instance.finish_stop(&ledger, 21), Err(LifecycleError::TeardownIncomplete));
@@ -879,7 +948,7 @@ mod tests {
     fn a_crash_during_loading_rolls_back_only_what_was_applied() {
         let ledger = ResourceLedger::<1>::new();
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
-        instance.record_init(InitStep::InterruptsMasked).unwrap();
+        mask(&mut instance);
         instance.record_init(InitStep::DeviceQuiesced).unwrap();
         instance.stop(StopCause::Fault(FaultKind::Panic), 5).unwrap();
         assert_eq!(instance.next_teardown(), Some(InitStep::DeviceQuiesced));
@@ -1112,9 +1181,7 @@ mod tests {
     #[test]
     fn the_dma_step_is_never_recorded_from_a_bare_report() {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
-        for step in &INIT_SEQUENCE[..4] {
-            instance.record_init(*step).unwrap();
-        }
+        first_four(&mut instance);
         assert_eq!(
             instance.record_init(InitStep::DmaDomainAttached),
             Err(LifecycleError::DmaStepNeedsEvidence),
@@ -1193,9 +1260,7 @@ mod tests {
         // Runs one epoch up to the DMA teardown step and returns the
         // allocator's receipt for that epoch's domain.
         let mut epoch = |instance: &mut DriverInstance, now: u64| {
-            for step in &INIT_SEQUENCE[..4] {
-                instance.record_init(*step).unwrap();
-            }
+            first_four(instance);
             let domain = DmaDomain::<1>::new(&endpoint, ids.allocate().unwrap(), 48).unwrap();
             let attached = domain.detach_target();
             instance.record_dma_attached(attached).unwrap();
@@ -1264,9 +1329,7 @@ mod tests {
         instance
             .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT), &mut fresh(), 1)
             .unwrap();
-        for step in &INIT_SEQUENCE[..4] {
-            instance.record_init(*step).unwrap();
-        }
+        first_four(&mut instance);
         assert_eq!(
             instance.record_dma_attached(target(PCI, 1)),
             Err(LifecycleError::DmaDomainNotAdmitted),
@@ -1291,9 +1354,7 @@ mod tests {
         instance
             .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT + 0x1000), &mut fresh(), 2)
             .unwrap();
-        for step in &INIT_SEQUENCE[..4] {
-            instance.record_init(*step).unwrap();
-        }
+        first_four(&mut instance);
         assert_eq!(
             instance.record_dma_attached(target(PCI, 2)),
             Err(LifecycleError::DmaDomainNotAdmitted),
@@ -1429,9 +1490,7 @@ mod tests {
     #[test]
     fn bus_mastering_is_recorded_only_from_the_functions_own_readback() {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
-        for step in &INIT_SEQUENCE[..4] {
-            instance.record_init(*step).unwrap();
-        }
+        first_four(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         // A bare report records nothing (ADR-0185).
         assert_eq!(
@@ -1555,13 +1614,116 @@ mod tests {
             0,
         )
         .unwrap();
-        for step in &INIT_SEQUENCE[..4] {
-            loading.record_init(*step).unwrap();
-        }
+        first_four(&mut loading);
         let pci = PciDevice { segment: 2, bus: 7, device: 5, function: 1 };
         loading
             .record_dma_attached(DetachTarget::host_test_fixture(UNIT, IommuFamily::AmdVi, pci, 1))
             .unwrap();
         assert_eq!(loading.confirm_bus_master_enabled(&config), Err(LifecycleError::BusMasterNotEnabled));
+    }
+
+    #[test]
+    fn interrupts_masked_is_recorded_only_from_the_functions_own_readback() {
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        assert_eq!(
+            instance.record_init(InitStep::InterruptsMasked),
+            Err(LifecycleError::InterruptMaskNeedsReadback),
+        );
+        assert_eq!(instance.confirm_interrupts_masked(&config_for(DEVICE, 0x0)), Err(LifecycleError::InterruptsNotMasked));
+        assert_eq!(
+            instance.confirm_interrupts_masked(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400)),
+            Err(LifecycleError::InterruptMaskUnreadable),
+        );
+        let mut msi = FakeFunction::endpoint(0, 3, 0, 0);
+        msi.express = Some((0, None));
+        msi.command = 0x400;
+        msi.overrides = &[(0x40, 0x05 | (0x50 << 8) | (0x0001 << 16))];
+        assert_eq!(instance.confirm_interrupts_masked(&FakeConfig::new(&[msi])), Err(LifecycleError::InterruptsNotMasked));
+        assert_eq!(
+            instance.record_init(InitStep::DeviceQuiesced),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        let masked = config_for(DEVICE, 0x400);
+        instance.confirm_interrupts_masked(&masked).unwrap();
+        assert_eq!(masked.command_reads[0].get(), 2);
+        // Once applied, a second confirmation is out of order and reads nothing.
+        let unread = config_for(DEVICE, 0x400);
+        assert_eq!(
+            instance.confirm_interrupts_masked(&unread),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(unread.command_reads[0].get(), 0);
+        for step in &INIT_SEQUENCE[1..4] {
+            instance.record_init(*step).unwrap();
+        }
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+        assert_eq!(
+            instance.confirm_interrupts_masked(&masked),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+    }
+
+    #[test]
+    fn a_stopped_device_is_left_unable_to_interrupt() {
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = running(0);
+        instance.stop(StopCause::Unload, 1).unwrap();
+        let early = config_for(DEVICE, 0x400);
+        assert_eq!(
+            instance.confirm_interrupts_masked(&early),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(early.command_reads[0].get(), 0);
+        disable(&mut instance);
+        let domain = instance.attached_domain().unwrap();
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+        for step in [InitStep::InterruptHandlerInstalled, InitStep::RegistersConfigured, InitStep::DeviceQuiesced] {
+            instance.record_teardown(step).unwrap();
+        }
+        assert_eq!(instance.next_teardown(), Some(InitStep::InterruptsMasked));
+        assert_eq!(
+            instance.record_teardown(InitStep::InterruptsMasked),
+            Err(LifecycleError::InterruptMaskNeedsReadback),
+        );
+        let mut msix = FakeFunction::endpoint(0, 3, 0, 0);
+        msix.command = 0x400;
+        msix.overrides = &[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0x8000 << 16))];
+        assert_eq!(instance.confirm_interrupts_masked(&FakeConfig::new(&[msix])), Err(LifecycleError::InterruptsNotMasked));
+        let mut flapping = FakeFunction::endpoint(0, 3, 0, 0);
+        flapping.command = 0x400;
+        flapping.command_after_first = Some(0x0);
+        assert_eq!(instance.confirm_interrupts_masked(&FakeConfig::new(&[flapping])), Err(LifecycleError::InterruptMaskUnreadable));
+        assert_eq!(instance.finish_stop(&ledger, 2), Err(LifecycleError::TeardownIncomplete));
+        msix.overrides = &[(0x04, 0x10 << 16), (0x34, 0x60), (0x60, 0x11 | (0xc000 << 16))];
+        instance.confirm_interrupts_masked(&FakeConfig::new(&[msix])).unwrap();
+        assert_eq!(instance.next_teardown(), None);
+        assert_eq!(instance.finish_stop(&ledger, 3), Ok(Phase::Stopped));
+        assert_eq!(
+            instance.confirm_interrupts_masked(&config_for(DEVICE, 0x400)),
+            Err(LifecycleError::WrongPhase(Phase::Stopped)),
+        );
+    }
+
+    #[test]
+    fn the_mask_readback_names_the_instances_exact_segment_and_function() {
+        let device = PciLocation { segment: 2, bus: 7, device: 5, function: 1 };
+        let admission = DriverAdmission::host_test_fixture(device, 7, raw_evidence(true), 1, UNIT);
+        let mut instance = DriverInstance::load(admission, &mut fresh(), 0).unwrap();
+        let mut own = FakeFunction::endpoint(2, 7, 5, 1);
+        own.command = 0x0;
+        let mut neighbours = [
+            FakeFunction::endpoint(2, 7, 5, 0),
+            FakeFunction::endpoint(0, 7, 5, 1),
+            FakeFunction::endpoint(2, 3, 5, 1),
+            FakeFunction::endpoint(2, 7, 0, 1),
+        ];
+        for neighbour in &mut neighbours {
+            neighbour.command = 0x400;
+        }
+        let [a, b, c, d] = neighbours;
+        let config = FakeConfig::new(&[a, b, c, d, own]);
+        assert_eq!(instance.confirm_interrupts_masked(&config), Err(LifecycleError::InterruptsNotMasked));
     }
 }

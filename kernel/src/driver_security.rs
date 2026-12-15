@@ -2312,8 +2312,15 @@ mod tests {
         assert_eq!((instance.device(), instance.driver_id()), (DEVICE_A, 7));
         // Only the domain id the DMA proof covered may be attached
         // (ADR-0160).
+        let mut masked = group_audit::fake::FakeFunction::endpoint(
+            DEVICE_A.segment,
+            DEVICE_A.bus,
+            DEVICE_A.device,
+            DEVICE_A.function,
+        );
+        masked.command = 0x400;
+        instance.confirm_interrupts_masked(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
         for step in [
-            InitStep::InterruptsMasked,
             InitStep::DeviceQuiesced,
             InitStep::RegistersConfigured,
             InitStep::InterruptHandlerInstalled,
