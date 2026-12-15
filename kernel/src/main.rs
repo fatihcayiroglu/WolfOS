@@ -184,6 +184,7 @@ mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
 mod display_mode_catalog;
+mod display_multi_connector;
 mod display_mode_transaction;
 mod hpet_clock;
 mod virtio_gpu_desktop_wire;

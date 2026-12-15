@@ -1031,6 +1031,8 @@ test:
 	$(OUT)/terminal_render_tests --skip terminal::
 	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
 	$(OUT)/terminal_keys_tests --skip terminal::
+	rustc --edition=2024 --test kernel/src/display_multi_host.rs -o $(OUT)/display_multi_tests
+	$(OUT)/display_multi_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
 	$(OUT)/gpu_sw_queue_contract_tests
 	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
