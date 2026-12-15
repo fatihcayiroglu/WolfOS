@@ -12,6 +12,7 @@
 //! be loaded or restarted.
 
 use super::driver_release::DriverReleaseStore;
+use super::group_audit::{bus_master_state, BusMasterState, PciConfigRead};
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
     RollbackPlan,
@@ -110,6 +111,20 @@ pub(crate) enum LifecycleError {
     FaultNeedsMeasurement,
     /// The handle is not the current epoch of a running instance.
     StaleEpoch,
+    /// Bus mastering is recorded only by the supervisor's own read of
+    /// the function's command register ([`DriverInstance::confirm_bus_master_enabled`],
+    /// [`DriverInstance::confirm_bus_master_disabled`]), never by a
+    /// bare report (ADR-0185).
+    BusMasterNeedsReadback,
+    /// The command register could not be read reliably (absent
+    /// function, all ones, or two reads that disagree). Nothing changed.
+    BusMasterUnreadable,
+    /// The readback shows Bus Master Enable clear after init said it
+    /// was set. The init step stays open.
+    BusMasterNotEnabled,
+    /// The readback shows Bus Master Enable still set during teardown.
+    /// The teardown step stays open; the DMA domain cannot go yet.
+    BusMasterStillEnabled,
     /// The heartbeat came after the deadline: the watchdog had already
     /// expired, so the instance is now stopping instead of renewed.
     HeartbeatLate,
@@ -223,7 +238,31 @@ impl DriverInstance {
         if step == InitStep::DmaDomainAttached {
             return Err(LifecycleError::DmaStepNeedsEvidence);
         }
+        if step == InitStep::BusMasterEnabled {
+            return Err(LifecycleError::BusMasterNeedsReadback);
+        }
         self.record_init_step(step)
+    }
+
+    /// Records the bus-master init step only when this instance's own
+    /// PCI function reads back with Bus Master Enable set (ADR-0185).
+    pub(super) fn confirm_bus_master_enabled(
+        &mut self,
+        config: &impl PciConfigRead,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Loading {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        match self.read_bus_master(config) {
+            BusMasterState::Enabled => self.record_init_step(InitStep::BusMasterEnabled),
+            BusMasterState::Disabled => Err(LifecycleError::BusMasterNotEnabled),
+            BusMasterState::Unreadable => Err(LifecycleError::BusMasterUnreadable),
+        }
+    }
+
+    fn read_bus_master(&self, config: &impl PciConfigRead) -> BusMasterState {
+        let device = self.device;
+        bus_master_state(config, device.segment, device.bus, device.device, device.function)
     }
 
     fn record_init_step(&mut self, step: InitStep) -> Result<(), LifecycleError> {
@@ -440,9 +479,38 @@ impl DriverInstance {
         if step == InitStep::DmaDomainAttached {
             return Err(LifecycleError::DmaStepNeedsEvidence);
         }
+        if step == InitStep::BusMasterEnabled {
+            return Err(LifecycleError::BusMasterNeedsReadback);
+        }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
+        }
+    }
+
+    /// Completes the bus-master teardown step only when this instance's
+    /// own PCI function reads back with Bus Master Enable clear
+    /// (ADR-0185). Out of order, the journal refuses before any read.
+    pub(super) fn confirm_bus_master_disabled(
+        &mut self,
+        config: &impl PciConfigRead,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Stopping {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        if self.next_teardown() != Some(InitStep::BusMasterEnabled) {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        }
+        let state = self.read_bus_master(config);
+        let Some(plan) = self.teardown.as_mut() else {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        };
+        match state {
+            BusMasterState::Disabled => plan
+                .record_completed(InitStep::BusMasterEnabled)
+                .map_err(LifecycleError::Journal),
+            BusMasterState::Enabled => Err(LifecycleError::BusMasterStillEnabled),
+            BusMasterState::Unreadable => Err(LifecycleError::BusMasterUnreadable),
         }
     }
 
@@ -593,6 +661,7 @@ mod tests {
     use super::*;
     use crate::dma_protection::{DmaDomain, DomainIdAllocator, IommuFamily};
     use crate::iommu_backend::AmdViLoggedFault;
+    use super::super::group_audit::fake::{FakeConfig, FakeFunction};
     use super::super::driver_release as release;
 
     const DEVICE: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
@@ -603,11 +672,31 @@ mod tests {
         DetachTarget::host_test_fixture(UNIT, IommuFamily::IntelVtd, device, domain_id)
     }
 
+    /// One present endpoint at `device` whose command register reads
+    /// `command` (Bus Master Enable is bit 2).
+    fn config_for(device: PciLocation, command: u32) -> FakeConfig {
+        let mut function = FakeFunction::endpoint(device.segment, device.bus, device.device, device.function);
+        function.command = command;
+        FakeConfig::new(&[function])
+    }
+
+    /// The bus-master init step, confirmed by a readback with BME set.
+    fn enable(instance: &mut DriverInstance) {
+        instance.confirm_bus_master_enabled(&config_for(instance.device(), 0x6)).unwrap();
+    }
+
+    /// The bus-master teardown step, confirmed by a readback with BME clear.
+    fn disable(instance: &mut DriverInstance) {
+        instance.confirm_bus_master_disabled(&config_for(instance.device(), 0x2)).unwrap();
+    }
+
     /// Records every init step; the DMA step with a domain for `DEVICE`.
     fn init_all(instance: &mut DriverInstance) {
         for step in INIT_SEQUENCE {
             if step == InitStep::DmaDomainAttached {
                 instance.record_dma_attached(target(PCI, 1)).unwrap();
+            } else if step == InitStep::BusMasterEnabled {
+                enable(instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -682,6 +771,8 @@ mod tests {
                 instance
                     .record_dma_attached(DetachTarget::host_test_fixture(UNIT, IommuFamily::AmdVi, pci, domain))
                     .unwrap();
+            } else if step == InitStep::BusMasterEnabled {
+                enable(&mut instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -718,6 +809,8 @@ mod tests {
             if step == InitStep::DmaDomainAttached {
                 let domain = instance.attached_domain().unwrap();
                 instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+            } else if step == InitStep::BusMasterEnabled {
+                disable(instance);
             } else {
                 instance.record_teardown(step).unwrap();
             }
@@ -743,7 +836,7 @@ mod tests {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
         assert_eq!(
-            instance.record_init(InitStep::BusMasterEnabled),
+            instance.confirm_bus_master_enabled(&config_for(DEVICE, 0x6)),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         for step in &INIT_SEQUENCE[..4] {
@@ -751,7 +844,7 @@ mod tests {
         }
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
-        instance.record_init(InitStep::BusMasterEnabled).unwrap();
+        enable(&mut instance);
         instance.mark_running(0).unwrap();
         assert_eq!(instance.phase(), Phase::Running);
         assert_eq!(
@@ -1042,7 +1135,7 @@ mod tests {
         assert_eq!(instance.attached_domain(), None);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         assert_eq!(instance.attached_domain(), Some(target(PCI, 1)));
-        instance.record_init(InitStep::BusMasterEnabled).unwrap();
+        enable(&mut instance);
         instance.mark_running(0).unwrap();
         assert_eq!(
             instance.record_dma_attached(target(PCI, 1)),
@@ -1066,7 +1159,7 @@ mod tests {
             instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
-        instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+        disable(&mut instance);
         assert_eq!(instance.next_teardown(), Some(InitStep::DmaDomainAttached));
         assert_eq!(
             instance.record_teardown(InitStep::DmaDomainAttached),
@@ -1106,10 +1199,10 @@ mod tests {
             let domain = DmaDomain::<1>::new(&endpoint, ids.allocate().unwrap(), 48).unwrap();
             let attached = domain.detach_target();
             instance.record_dma_attached(attached).unwrap();
-            instance.record_init(InitStep::BusMasterEnabled).unwrap();
+            enable(instance);
             instance.mark_running(now).unwrap();
             instance.stop(StopCause::Unload, now).unwrap();
-            instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+            disable(instance);
             let retired = domain.retire().unwrap();
             let detached = VtdDomainDetached::host_test_fixture(retired.detach_target(), UNIT);
             let receipt = ids.release(retired, detached).unwrap();
@@ -1190,7 +1283,7 @@ mod tests {
 
         // A later epoch admitted behind another unit refuses the earlier
         // epoch's unit.
-        instance.record_init(InitStep::BusMasterEnabled).unwrap();
+        enable(&mut instance);
         instance.mark_running(2).unwrap();
         instance.stop(StopCause::Unload, 2).unwrap();
         tear_down(&mut instance);
@@ -1254,7 +1347,7 @@ mod tests {
         // A second owned record while stopping counts and keeps the plan.
         instance.dma_fault(logged(PCI, UNIT, 1), 3).unwrap();
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
-        instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+        disable(&mut instance);
         let domain = instance.attached_domain().unwrap();
         instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
         // Once the domain is released, nothing owns a late record.
@@ -1331,5 +1424,144 @@ mod tests {
         assert_eq!(instances[0].phase(), Phase::Running);
         assert_eq!(attribute_dma_fault(&mut instances, logged(PCI, UNIT, 1), 7), Ok(Some(0)));
         assert_eq!(instances[0].phase(), Phase::Stopping);
+    }
+
+    #[test]
+    fn bus_mastering_is_recorded_only_from_the_functions_own_readback() {
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        for step in &INIT_SEQUENCE[..4] {
+            instance.record_init(*step).unwrap();
+        }
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        // A bare report records nothing (ADR-0185).
+        assert_eq!(
+            instance.record_init(InitStep::BusMasterEnabled),
+            Err(LifecycleError::BusMasterNeedsReadback),
+        );
+        assert_eq!(instance.confirm_bus_master_enabled(&config_for(DEVICE, 0x2)), Err(LifecycleError::BusMasterNotEnabled));
+        // Another function with BME set proves nothing about this one:
+        // absent alone, clear beside it.
+        let sibling = PciLocation { function: 1, ..DEVICE };
+        assert_eq!(instance.confirm_bus_master_enabled(&config_for(sibling, 0x6)), Err(LifecycleError::BusMasterUnreadable));
+        for foreign in [
+            PciLocation { segment: 1, ..DEVICE },
+            PciLocation { bus: 4, ..DEVICE },
+            PciLocation { device: 1, ..DEVICE },
+        ] {
+            assert_eq!(instance.confirm_bus_master_enabled(&config_for(foreign, 0x6)), Err(LifecycleError::BusMasterUnreadable));
+        }
+        let mut own = FakeFunction::endpoint(0, 3, 0, 0);
+        own.command = 0x2;
+        let mut other = FakeFunction::endpoint(0, 3, 0, 1);
+        other.command = 0x6;
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[other, own])), Err(LifecycleError::BusMasterNotEnabled));
+        // Two reads that disagree, or an all-ones command word, prove nothing.
+        own.command = 0x6;
+        own.command_after_first = Some(0x2);
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        own.command_after_first = Some(0x6 | 0x8);
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        own.command = 0xffff;
+        own.command_after_first = None;
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        // An absent ID dword proves nothing even with BME set.
+        own.command = 0x6;
+        own.id = 0xffff_ffff;
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
+        let enabled = config_for(DEVICE, 0x6);
+        instance.confirm_bus_master_enabled(&enabled).unwrap();
+        assert_eq!(enabled.command_reads[0].get(), 2);
+        instance.mark_running(0).unwrap();
+        assert_eq!(
+            instance.confirm_bus_master_enabled(&enabled),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+        assert_eq!(
+            instance.confirm_bus_master_disabled(&config_for(DEVICE, 0x2)),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+    }
+
+    #[test]
+    fn the_dma_domain_cannot_go_until_bus_mastering_reads_back_off() {
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = running(0);
+        instance.stop(StopCause::Unload, 1).unwrap();
+        assert_eq!(
+            instance.record_teardown(InitStep::BusMasterEnabled),
+            Err(LifecycleError::BusMasterNeedsReadback),
+        );
+        assert_eq!(
+            instance.confirm_bus_master_disabled(&config_for(DEVICE, 0x6)),
+            Err(LifecycleError::BusMasterStillEnabled),
+        );
+        let mut own = FakeFunction::endpoint(0, 3, 0, 0);
+        own.command = 0x2;
+        own.command_after_first = Some(0x6);
+        assert_eq!(instance.confirm_bus_master_disabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        assert_eq!(
+            instance.confirm_bus_master_disabled(&config_for(PciLocation { function: 1, ..DEVICE }, 0x2)),
+            Err(LifecycleError::BusMasterUnreadable),
+        );
+        assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
+        assert_eq!(
+            instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(instance.finish_stop(&ledger, 2), Err(LifecycleError::TeardownIncomplete));
+        let disabled = config_for(DEVICE, 0x2);
+        instance.confirm_bus_master_disabled(&disabled).unwrap();
+        assert_eq!(disabled.command_reads[0].get(), 2);
+        assert_eq!(instance.next_teardown(), Some(InitStep::DmaDomainAttached));
+        // Out of order now: refused before any read.
+        let unread = config_for(DEVICE, 0x2);
+        assert_eq!(
+            instance.confirm_bus_master_disabled(&unread),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(unread.command_reads[0].get(), 0);
+        tear_down(&mut instance);
+        assert_eq!(instance.finish_stop(&ledger, 3), Ok(Phase::Stopped));
+    }
+
+    #[test]
+    fn the_readback_names_the_instances_exact_segment_and_function() {
+        let device = PciLocation { segment: 2, bus: 7, device: 5, function: 1 };
+        let mut instance = running_amd(device, 1, 0);
+        // Its neighbours on another function, segment, bus or device all
+        // read with BME set; this function reads it clear.
+        let mut own = FakeFunction::endpoint(2, 7, 5, 1);
+        own.command = 0x2;
+        let mut neighbours = [
+            FakeFunction::endpoint(2, 7, 5, 0),
+            FakeFunction::endpoint(0, 7, 5, 1),
+            FakeFunction::endpoint(2, 3, 5, 1),
+            FakeFunction::endpoint(2, 7, 0, 1),
+        ];
+        for neighbour in &mut neighbours {
+            neighbour.command = 0x6;
+        }
+        let [a, b, c, d] = neighbours;
+        let config = FakeConfig::new(&[a, b, c, d, own]);
+        instance.stop(StopCause::Unload, 1).unwrap();
+        instance.confirm_bus_master_disabled(&config).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::DmaDomainAttached));
+        // Loading again on the same function: the init readback is the
+        // same function's, so the clear BME refuses.
+        let mut loading = DriverInstance::load(
+            DriverAdmission::host_test_fixture(device, 7, raw_evidence(true), 1, UNIT),
+            &mut fresh(),
+            0,
+        )
+        .unwrap();
+        for step in &INIT_SEQUENCE[..4] {
+            loading.record_init(*step).unwrap();
+        }
+        let pci = PciDevice { segment: 2, bus: 7, device: 5, function: 1 };
+        loading
+            .record_dma_attached(DetachTarget::host_test_fixture(UNIT, IommuFamily::AmdVi, pci, 1))
+            .unwrap();
+        assert_eq!(loading.confirm_bus_master_enabled(&config), Err(LifecycleError::BusMasterNotEnabled));
     }
 }

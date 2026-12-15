@@ -641,6 +641,45 @@ pub(super) fn audit_group(
     Ok(AuditedGroup { segment, register_base: group.register_base, members })
 }
 
+/// Bus Master Enable as one function's own command register reports
+/// it (ADR-0185). The driver supervisor reads this itself after the
+/// caller says it set or cleared the bit; it is never a caller's word.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BusMasterState {
+    Enabled,
+    Disabled,
+    /// Absent function, out-of-range address, an all-ones command
+    /// word, or two command reads that disagree. Proves nothing.
+    Unreadable,
+}
+
+/// Reads one function's Bus Master Enable (command register bit 2,
+/// PCI_COMMAND_MASTER in QEMU and Linux): the ID dword must show a
+/// present function and two command reads must agree.
+pub(super) fn bus_master_state(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> BusMasterState {
+    if requester_id(bus, device, function).is_none()
+        || !present(config.read_u32(segment, bus, device, function, CONFIG_ID))
+    {
+        return BusMasterState::Unreadable;
+    }
+    let first = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
+    let second = config.read_u32(segment, bus, device, function, CONFIG_COMMAND) & 0xffff;
+    if first != second || first == 0xffff {
+        return BusMasterState::Unreadable;
+    }
+    if first & COMMAND_BUS_MASTER != 0 {
+        BusMasterState::Enabled
+    } else {
+        BusMasterState::Disabled
+    }
+}
+
 #[cfg(test)]
 pub(super) mod fake {
     use super::PciConfigRead;
@@ -827,7 +866,8 @@ mod tests {
     };
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
-        audit_function_path, audit_group, audit_member_paths, phantom_state, FirmwareIsolationGroup, GroupAuditRefusal,
+        audit_function_path, audit_group, audit_member_paths, bus_master_state, phantom_state, BusMasterState,
+        FirmwareIsolationGroup, GroupAuditRefusal,
         PathRefusal, MAX_PATH_DEPTH,
     };
     use super::super::pcie_acs::{AcsRefusal, PcieRole, PhantomFunctions, ACS_REQUIRED, ACS_UF};
@@ -1445,5 +1485,34 @@ mod tests {
         }
         // An AMD claim never satisfies a VT-d audit.
         assert_eq!(audit(&specific, &config), Err(GroupAuditRefusal::ClaimMismatch));
+    }
+
+    #[test]
+    fn bus_master_state_reads_bit_two_of_a_present_function_only() {
+        let mut function = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        for (command, state) in [
+            (0x0004, BusMasterState::Enabled),
+            (0x0007, BusMasterState::Enabled),
+            (0x0003, BusMasterState::Disabled),
+            (0xfffb, BusMasterState::Disabled),
+            (0xffff, BusMasterState::Unreadable),
+        ] {
+            function.command = command;
+            assert_eq!(bus_master_state(&FakeConfig::new(&[function]), SEGMENT, 0, 3, 0), state, "{command:#x}");
+        }
+        // Out-of-range addresses are refused even where a reader would answer.
+        for (device, func) in [(32, 0), (3, 8)] {
+            let mut odd = FakeFunction::endpoint(SEGMENT, 0, device, func);
+            odd.command = 0x4;
+            assert_eq!(bus_master_state(&FakeConfig::new(&[odd]), SEGMENT, 0, device, func), BusMasterState::Unreadable);
+        }
+        function.command = 0x4;
+        function.id = 0x1234_ffff;
+        assert_eq!(bus_master_state(&FakeConfig::new(&[function]), SEGMENT, 0, 3, 0), BusMasterState::Unreadable);
+        function.id = 0xffff_8086;
+        assert_eq!(bus_master_state(&FakeConfig::new(&[function]), SEGMENT, 0, 3, 0), BusMasterState::Enabled);
+        let config = FakeConfig::new(&[function]);
+        assert_eq!(bus_master_state(&config, SEGMENT, 0, 3, 0), BusMasterState::Enabled);
+        assert_eq!(config.writes.get(), 0);
     }
 }
