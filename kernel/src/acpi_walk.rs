@@ -168,7 +168,15 @@ fn discover_inner(
         };
         match &table.signature() {
             b"TPM2" => tpm2.observe(&table),
-            b"HPET" => hpet.observe(&table),
+            b"HPET" => {
+                hpet.observe(&table);
+                // The HPET timer proof takes its register window from the
+                // firmware's declaration, never from a fixed address.
+                #[cfg(feature = "hpet-ap-timer-smoke")]
+                if !crate::hpet_ap_timer_smoke::record_acpi(&table) {
+                    return false;
+                }
+            }
             b"FACP" => {
                 fadt_tables += 1;
                 fadt = Some(parse_fadt(&table));
@@ -597,10 +605,6 @@ fn discover_inner(
                     qemu_amdvi_endpoint.unit_base(),
                 ));
             }
-            // The HPET timer proof takes its register window from the
-            // firmware's declaration, never from a fixed address.
-            #[cfg(feature = "hpet-ap-timer-smoke")]
-            b"HPET" if !crate::hpet_ap_timer_smoke::record_acpi(&table) => return false,
             _ => {}
         }
     }
