@@ -62,7 +62,9 @@ def validate(case: Case, output: str, events: list[dict], returncode: int, cpu_l
         raise ValueError("no FADT line at boot")
     if count(output, "WOLFOS_ACPI_S5_OK") != 1:
         raise ValueError("expected one S5 line at boot")
-    if output.index("WOLFOS_ACPI_FADT_OK") > output.index("WOLFOS_SHELL_READY"):
+    # The power path's own FADT line, not the PM timer report (ADR-0191),
+    # which shares its prefix and is printed earlier on every boot.
+    if fadt.start() > output.index("WOLFOS_SHELL_READY"):
         raise ValueError("FADT read after the shell started")
     shutdowns = [e for e in events if e.get("event") == "SHUTDOWN"]
     if len(shutdowns) != 1:
