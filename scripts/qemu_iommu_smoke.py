@@ -54,7 +54,8 @@ ENDPOINT_RESOLVED_FIELDS = re.compile(
 PROGRAM_DEVICE = re.compile(r"WOLFOS_QEMU_IOMMU_PROGRAM_OK .*\bdevice=(\S+) ")
 DOMAIN_RETIRED = "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED"
 DOMAIN_RETIRED_LINE = (f"{DOMAIN_RETIRED} domain=1 unit={{base}} outstanding=0 released=1 "
-                       "released_only_after_revoke=1 released_only_after_detach=1")
+                       "released_only_after_revoke=1 released_only_after_detach=1 "
+                       "table_frames_released=4")
 DOMAIN_DETACHED = "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED"
 # ADR-0156: the retired device's context entry was cleared through the
 # sealed producer (global context-cache, then domain IOTLB invalidation),

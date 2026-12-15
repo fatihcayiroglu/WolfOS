@@ -446,6 +446,7 @@ fn release_detached_domain_id(
     second_level_root: u64,
     retired: RetiredDomainId,
     domain_ids: &mut DomainIdAllocator<1>,
+    second_level: PinnedTableFrames<4>,
 ) -> Option<DomainIdLease> {
     let retired_id = retired.domain_id();
     let released = prove_domain_detach(
@@ -453,20 +454,30 @@ fn release_detached_domain_id(
         retired.detach_target(), second_level_root,
     )
     .and_then(|detached| Ok(domain_ids.release(retired, detached)?))
-    .and_then(|_receipt| Ok(domain_ids.allocate()?));
+    .and_then(|receipt| {
+        // ADR-0172: only now can the IOMMU no longer reach the
+        // second-level frames, so only this receipt frees them.
+        let freed = second_level
+            .release(&mut pmm::KernelFrames, &receipt)
+            .map_err(|_| SetupError::Device)?;
+        Ok((domain_ids.allocate()?, freed))
+    });
     match released {
-        Ok(reused) if retired_id == TEST_DOMAIN && reused.domain_id() == TEST_DOMAIN => {
+        Ok((reused, freed))
+            if retired_id == TEST_DOMAIN && reused.domain_id() == TEST_DOMAIN && freed == 4 =>
+        {
             serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain={} unit={:#x} outstanding=0 released=1 released_only_after_revoke=1 released_only_after_detach=1\n",
+                "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain={} unit={:#x} outstanding=0 released=1 released_only_after_revoke=1 released_only_after_detach=1 table_frames_released={}\n",
                 retired_id,
                 unit.register_base,
+                freed,
             ));
             Some(reused)
         }
         other => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_FAIL domain_release={:?}\n",
-                other.map(|lease| lease.domain_id()).err()
+                other.map(|(lease, freed)| (lease.domain_id(), freed)).err()
             ));
             None
         }
@@ -475,7 +486,8 @@ fn release_detached_domain_id(
 
 fn verify_mapping_revocation(
     hhdm: u64,
-    endpoint: TranslatedEndpoint,
+    mut domain: DmaDomain<1>,
+    mut domain_ids: DomainIdAllocator<1>,
     device: PciFunction,
     address: pci::PciAddress,
     config: pci::QemuEduConfig,
@@ -512,13 +524,6 @@ fn verify_mapping_revocation(
         device_read: true,
         device_write: true,
     };
-    // ADR-0141/0143: the domain is bound to the unit the DMAR resolution
-    // assigned to this endpoint, which must be the unit this smoke owns.
-    let mut domain_ids = DomainIdAllocator::<1>::new(unit.register_base, TEST_DOMAIN)?;
-    if unit.register_base != endpoint.unit_base() {
-        return Err(SetupError::Device);
-    }
-    let mut domain = DmaDomain::<1>::new(&endpoint, domain_ids.allocate()?, 48)?;
     let mut bus_master_may_be_enabled = false;
     let result = (|| -> Result<RevokedDmaRange, SetupError> {
         let (lease, publish) = domain.map(
@@ -984,17 +989,25 @@ fn program_root_and_invalidate(
     let result = (|| -> Result<_, SetupError> {
         let root = allocate_test_table_page(hhdm)?;
         let context = allocate_test_table_page(hhdm)?;
-        let second_level = [
-            allocate_test_table_page(hhdm)?,
-            allocate_test_table_page(hhdm)?,
-            allocate_test_table_page(hhdm)?,
-            allocate_test_table_page(hhdm)?,
-        ];
-        let physical_pages = second_level.each_ref().map(|frame| frame.physical);
-        // SAFETY: the PMM provides exclusive, aligned pages in its HHDM.
-        // Borrow each frame separately so the frames need not be contiguous.
-        let mut pages = second_level.map(|frame| unsafe { &mut *frame.virtual_page.as_ptr() });
-        let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, width)?;
+        // ADR-0141/0143: the domain is bound to the unit the DMAR
+        // resolution assigned to this endpoint, which must be the unit
+        // this smoke owns. ADR-0172: it exists before its tables, so the
+        // second-level frames are pinned for it and go back to the PMM
+        // only with its id's release receipt.
+        let mut domain_ids = DomainIdAllocator::<1>::new(unit.register_base, TEST_DOMAIN)?;
+        if unit.register_base != endpoint.unit_base() {
+            return Err(SetupError::Device);
+        }
+        let domain = DmaDomain::<1>::new(&endpoint, domain_ids.allocate()?, 48)?;
+        let mut second_level =
+            PinnedTableFrames::<4>::acquire(&mut pmm::KernelFrames, domain.detach_target())?;
+        let physical_pages = *second_level.physical();
+        let mut pages = second_level.pages_mut();
+        let mut tables =
+            DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, device, &mut pages, width)?;
+        if tables.pinned_for() != Some(domain.detach_target()) {
+            return Err(SetupError::Device);
+        }
 
         // Set up the validated device's context while translation is disabled.
         let context_page = unsafe { &mut *context.virtual_page.as_ptr() };
@@ -1044,20 +1057,20 @@ fn program_root_and_invalidate(
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
         let (retired, domain_ids) = verify_mapping_revocation(
-            hhdm, endpoint, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
+            hhdm, domain, domain_ids, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
             &mut owner, root_token, &root_table, &context_table,
         )?;
         let second_level_root = tables.root_address();
         Ok((
             root.physical, context.physical, status, root_token, root_table, context_table,
-            second_level_root, retired, domain_ids,
+            second_level_root, retired, domain_ids, second_level,
         ))
     })();
 
     match result {
         Ok((
             root, context, status, root_token, root_table, mut context_table, second_level_root,
-            retired, mut domain_ids,
+            retired, mut domain_ids, second_level,
         )) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_PROGRAM_OK root={:#x} context={:#x} device={:04x}:{:02x}:{:02x}.{} root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0\n",
@@ -1078,6 +1091,7 @@ fn program_root_and_invalidate(
             let Some(lease) = release_detached_domain_id(
                 edu_address, edu_config, edu_mmio, device, window, unit, &mut owner, root_token,
                 &root_table, &mut context_table, second_level_root, retired, &mut domain_ids,
+                second_level,
             ) else {
                 return false;
             };

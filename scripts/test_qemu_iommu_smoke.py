@@ -21,7 +21,7 @@ ENDPOINT_LINE = (
 )
 RETIRED_LINE = (
     "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain=1 unit=0xfed90000 outstanding=0 released=1 "
-    "released_only_after_revoke=1 released_only_after_detach=1"
+    "released_only_after_revoke=1 released_only_after_detach=1 table_frames_released=4"
 )
 DETACHED_LINE = (
     "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain=1 unit=0xfed90000 context_cleared=1 "
@@ -456,6 +456,8 @@ class TestIommuSmoke(unittest.TestCase):
             RETIRED_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
             RETIRED_LINE.replace("released_only_after_revoke=1", "released_only_after_revoke=0"),
             RETIRED_LINE.replace(" released_only_after_detach=1", ""),
+            RETIRED_LINE.replace("table_frames_released=4", "table_frames_released=3"),
+            RETIRED_LINE.replace(" table_frames_released=4", ""),
             RETIRED_LINE + " extra=1",
         ):
             with self.subTest(bad=bad):
