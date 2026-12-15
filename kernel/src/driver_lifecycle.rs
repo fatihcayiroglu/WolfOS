@@ -11,6 +11,7 @@
 //! never minted (no keys, no DMA isolation evidence), so no instance can
 //! be loaded or restarted.
 
+use super::driver_release::DriverReleaseStore;
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
     RollbackPlan,
@@ -117,9 +118,14 @@ impl DriverInstance {
     /// Starts loading the driver and device named by a sealed admission
     /// (ADR-0159). The admission is consumed; its evidence is checked
     /// again here as defence in depth.
-    pub(crate) fn load(admission: DriverAdmission, now: u64) -> Result<Self, LifecycleError> {
+    pub(crate) fn load(
+        admission: DriverAdmission,
+        store: &mut impl DriverReleaseStore,
+        now: u64,
+    ) -> Result<Self, LifecycleError> {
         let evidence = admission.evidence();
         super::authorize_native_driver(evidence).map_err(LifecycleError::Unauthorized)?;
+        check_fresh(&admission, store)?;
         Ok(Self {
             device: admission.location(),
             driver_id: admission.driver().driver_id(),
@@ -361,6 +367,7 @@ impl DriverInstance {
     pub(crate) fn restart(
         &mut self,
         admission: DriverAdmission,
+        store: &mut impl DriverReleaseStore,
         now: u64,
     ) -> Result<u64, LifecycleError> {
         if self.phase != Phase::Stopped {
@@ -375,6 +382,7 @@ impl DriverInstance {
         }
         let evidence = admission.evidence();
         super::authorize_native_driver(evidence).map_err(LifecycleError::Unauthorized)?;
+        check_fresh(&admission, store)?;
         self.epoch = self.epoch.checked_add(1).ok_or(LifecycleError::WrongPhase(self.phase))?;
         self.init = DriverInitTransaction::new(evidence);
         self.applied = 0;
@@ -392,6 +400,22 @@ impl DriverInstance {
     }
 }
 
+/// Refuses an admission minted against an earlier release anchor: a
+/// newer release was committed since, so the admitted one may be rolled
+/// back (ADR-0162).
+fn check_fresh(
+    admission: &DriverAdmission,
+    store: &mut impl DriverReleaseStore,
+) -> Result<(), LifecycleError> {
+    let anchor = store
+        .read_anchor(admission.driver().driver_id())
+        .map_err(LifecycleError::Unauthorized)?;
+    if anchor.generation != admission.release_generation() {
+        return Err(LifecycleError::Unauthorized(DriverError::RollbackUnverified));
+    }
+    Ok(())
+}
+
 fn same_function(domain: PciDevice, device: PciLocation) -> bool {
     domain.segment == device.segment
         && domain.bus == device.bus
@@ -404,6 +428,7 @@ mod tests {
     use super::super::{AuthorizationEvidence, DmaIsolationEvidence, HardwareResource};
     use super::*;
     use crate::dma_protection::{DmaDomain, DomainIdAllocator, IommuFamily};
+    use super::super::driver_release as release;
 
     const DEVICE: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
     const PCI: PciDevice = PciDevice { segment: 0, bus: 3, device: 0, function: 0 };
@@ -422,6 +447,34 @@ mod tests {
                 instance.record_init(step).unwrap();
             }
         }
+    }
+
+    /// A release store whose anchor is at generation 1, the generation
+    /// the admission fixture was minted against.
+    struct AnchorStore(u64);
+
+    impl DriverReleaseStore for AnchorStore {
+        fn read_anchor(&mut self, _: u32) -> Result<release::ReleaseAnchor, DriverError> {
+            Ok(release::ReleaseAnchor { generation: self.0, digest: [0; 32] })
+        }
+        fn read_slot(&mut self, _: u32, _: usize) -> Result<[u8; release::RECORD_BYTES], DriverError> {
+            Err(DriverError::RollbackUnverified)
+        }
+        fn write_slot_durable(&mut self, _: u32, _: usize, _: &[u8; release::RECORD_BYTES]) -> Result<(), DriverError> {
+            Err(DriverError::RollbackUnverified)
+        }
+        fn commit_anchor(
+            &mut self,
+            _: u32,
+            _: release::ReleaseAnchor,
+            _: release::ReleaseAnchor,
+        ) -> Result<(), DriverError> {
+            Err(DriverError::RollbackUnverified)
+        }
+    }
+
+    fn fresh() -> AnchorStore {
+        AnchorStore(1)
     }
 
     fn evidence(signed: bool) -> DriverAdmission {
@@ -447,7 +500,7 @@ mod tests {
     }
 
     fn running(now: u64) -> DriverInstance {
-        let mut instance = DriverInstance::load(evidence(true), now).unwrap();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), now).unwrap();
         init_all(&mut instance);
         instance.mark_running().unwrap();
         instance
@@ -469,20 +522,20 @@ mod tests {
     #[test]
     fn unauthorized_drivers_never_load_and_production_evidence_denies() {
         assert_eq!(
-            DriverInstance::load(evidence(false), 0).err(),
+            DriverInstance::load(evidence(false), &mut fresh(), 0).err(),
             Some(LifecycleError::Unauthorized(DriverError::SignatureUnverified)),
         );
         let mut production = raw_evidence(true);
         production.dma = DmaIsolationEvidence::denies_all();
         assert_eq!(
-            DriverInstance::load(DriverAdmission::host_test_fixture(DEVICE, 7, production, 1, UNIT), 0).err(),
+            DriverInstance::load(DriverAdmission::host_test_fixture(DEVICE, 7, production, 1, UNIT), &mut fresh(), 0).err(),
             Some(LifecycleError::Unauthorized(DriverError::IsolationUnavailable)),
         );
     }
 
     #[test]
     fn running_needs_every_init_step_in_order() {
-        let mut instance = DriverInstance::load(evidence(true), 0).unwrap();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         assert_eq!(instance.mark_running(), Err(LifecycleError::InitIncomplete));
         assert_eq!(
             instance.record_init(InitStep::BusMasterEnabled),
@@ -527,7 +580,7 @@ mod tests {
     #[test]
     fn a_crash_during_loading_rolls_back_only_what_was_applied() {
         let ledger = ResourceLedger::<1>::new();
-        let mut instance = DriverInstance::load(evidence(true), 0).unwrap();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         instance.record_init(InitStep::InterruptsMasked).unwrap();
         instance.record_init(InitStep::DeviceQuiesced).unwrap();
         instance.stop(StopCause::Fault(FaultKind::Panic), 5).unwrap();
@@ -546,14 +599,14 @@ mod tests {
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 100).unwrap();
         assert_eq!(
-            instance.restart(evidence(true), 100 + BASE_RESTART_DELAY_TICKS - 1),
+            instance.restart(evidence(true), &mut fresh(), 100 + BASE_RESTART_DELAY_TICKS - 1),
             Err(LifecycleError::Backoff { not_before: 100 + BASE_RESTART_DELAY_TICKS }),
         );
         assert_eq!(
-            instance.restart(evidence(false), 100 + BASE_RESTART_DELAY_TICKS),
+            instance.restart(evidence(false), &mut fresh(), 100 + BASE_RESTART_DELAY_TICKS),
             Err(LifecycleError::Unauthorized(DriverError::SignatureUnverified)),
         );
-        let new = instance.restart(evidence(true), 100 + BASE_RESTART_DELAY_TICKS).unwrap();
+        let new = instance.restart(evidence(true), &mut fresh(), 100 + BASE_RESTART_DELAY_TICKS).unwrap();
         assert_eq!(new, old + 1);
         init_all(&mut instance);
         instance.mark_running().unwrap();
@@ -565,7 +618,7 @@ mod tests {
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 2_000).unwrap();
         assert_eq!(
-            instance.restart(evidence(true), 2_000 + BASE_RESTART_DELAY_TICKS),
+            instance.restart(evidence(true), &mut fresh(), 2_000 + BASE_RESTART_DELAY_TICKS),
             Err(LifecycleError::Backoff { not_before: 2_000 + 2 * BASE_RESTART_DELAY_TICKS }),
         );
     }
@@ -583,7 +636,7 @@ mod tests {
             if round + 1 < MAX_FAULTS_IN_WINDOW {
                 assert_eq!(phase, Phase::Stopped);
                 now += BASE_RESTART_DELAY_TICKS << round;
-                instance.restart(evidence(true), now).unwrap();
+                instance.restart(evidence(true), &mut fresh(), now).unwrap();
                 init_all(&mut instance);
                 instance.mark_running().unwrap();
             } else {
@@ -591,7 +644,7 @@ mod tests {
             }
         }
         assert_eq!(
-            instance.restart(evidence(true), now + FAULT_WINDOW_TICKS * 10),
+            instance.restart(evidence(true), &mut fresh(), now + FAULT_WINDOW_TICKS * 10),
             Err(LifecycleError::WrongPhase(Phase::Quarantined)),
         );
     }
@@ -607,7 +660,7 @@ mod tests {
             tear_down(&mut instance);
             assert_eq!(instance.finish_stop(&ledger, now), Ok(Phase::Stopped));
             now += BASE_RESTART_DELAY_TICKS;
-            instance.restart(evidence(true), now).unwrap();
+            instance.restart(evidence(true), &mut fresh(), now).unwrap();
             init_all(&mut instance);
             instance.mark_running().unwrap();
         }
@@ -624,7 +677,7 @@ mod tests {
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 8).unwrap();
         assert_eq!(
-            instance.restart(evidence(true), 8),
+            instance.restart(evidence(true), &mut fresh(), 8),
             Err(LifecycleError::Backoff { not_before: 8 + BASE_RESTART_DELAY_TICKS }),
         );
 
@@ -632,7 +685,7 @@ mod tests {
         clean.stop(StopCause::Unload, 5).unwrap();
         tear_down(&mut clean);
         clean.finish_stop(&ledger, 5).unwrap();
-        assert_eq!(clean.restart(evidence(true), 5), Ok(2));
+        assert_eq!(clean.restart(evidence(true), &mut fresh(), 5), Ok(2));
         assert_eq!(clean.driver_id(), 7);
         assert_eq!(clean.device(), DEVICE);
     }
@@ -649,7 +702,7 @@ mod tests {
 
     #[test]
     fn the_dma_step_is_never_recorded_from_a_bare_report() {
-        let mut instance = DriverInstance::load(evidence(true), 0).unwrap();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         for step in &INIT_SEQUENCE[..4] {
             instance.record_init(*step).unwrap();
         }
@@ -720,7 +773,7 @@ mod tests {
         let endpoint = TranslatedEndpoint::host_test_fixture(0, 3, 0, 0, UNIT);
         let mut ids = DomainIdAllocator::<1>::new(UNIT, 1).unwrap();
         let ledger = ResourceLedger::<1>::new();
-        let mut instance = DriverInstance::load(evidence(true), 0).unwrap();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
 
         // Runs one epoch up to the DMA teardown step and returns the
         // allocator's receipt for that epoch's domain.
@@ -747,7 +800,7 @@ mod tests {
         instance.record_dma_released(first).unwrap();
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 0).unwrap();
-        instance.restart(evidence(true), 0).unwrap();
+        instance.restart(evidence(true), &mut fresh(), 0).unwrap();
 
         let second = epoch(&mut instance, 1);
         // The same id, device and unit leased again is another lease, so
@@ -776,10 +829,10 @@ mod tests {
             DriverAdmission::host_test_fixture(other_function, 7, raw_evidence(true), 1, UNIT),
             DriverAdmission::host_test_fixture(DEVICE, 8, raw_evidence(true), 1, UNIT),
         ] {
-            assert_eq!(instance.restart(foreign, 1), Err(LifecycleError::AdmissionForeign));
+            assert_eq!(instance.restart(foreign, &mut fresh(), 1), Err(LifecycleError::AdmissionForeign));
         }
         assert_eq!(instance.phase(), Phase::Stopped);
-        assert_eq!(instance.restart(evidence(true), 1), Ok(2));
+        assert_eq!(instance.restart(evidence(true), &mut fresh(), 1), Ok(2));
         assert_eq!((instance.device(), instance.driver_id()), (DEVICE, 7));
     }
 
@@ -794,7 +847,7 @@ mod tests {
         // The new epoch's proof covers domain 2; the earlier epoch's id
         // is no longer admitted.
         instance
-            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT), 1)
+            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT), &mut fresh(), 1)
             .unwrap();
         for step in &INIT_SEQUENCE[..4] {
             instance.record_init(*step).unwrap();
@@ -821,7 +874,7 @@ mod tests {
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 2).unwrap();
         instance
-            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT + 0x1000), 2)
+            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT + 0x1000), &mut fresh(), 2)
             .unwrap();
         for step in &INIT_SEQUENCE[..4] {
             instance.record_init(*step).unwrap();
@@ -831,5 +884,26 @@ mod tests {
             Err(LifecycleError::DmaDomainNotAdmitted),
         );
         instance.record_dma_attached(other_unit).unwrap();
+    }
+
+    #[test]
+    fn an_admission_older_than_the_release_anchor_neither_loads_nor_restarts() {
+        assert_eq!(
+            DriverInstance::load(evidence(true), &mut AnchorStore(2), 0).err(),
+            Some(LifecycleError::Unauthorized(DriverError::RollbackUnverified)),
+        );
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = running(0);
+        instance.stop(StopCause::Unload, 1).unwrap();
+        tear_down(&mut instance);
+        instance.finish_stop(&ledger, 1).unwrap();
+        for anchor in [0, 2] {
+            assert_eq!(
+                instance.restart(evidence(true), &mut AnchorStore(anchor), 1),
+                Err(LifecycleError::Unauthorized(DriverError::RollbackUnverified)),
+            );
+        }
+        assert_eq!(instance.phase(), Phase::Stopped);
+        assert_eq!(instance.restart(evidence(true), &mut fresh(), 1), Ok(2));
     }
 }

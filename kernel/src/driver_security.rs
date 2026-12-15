@@ -413,6 +413,10 @@ pub struct DriverAdmission {
     dma_domain: u16,
     /// The IOMMU unit that proof found translating the device (ADR-0161).
     dma_unit: u64,
+    /// The authenticated release anchor generation the admission was
+    /// minted against; the supervisor re-reads the anchor on use
+    /// (ADR-0162).
+    release_generation: u64,
 }
 
 impl DriverAdmission {
@@ -439,6 +443,11 @@ impl DriverAdmission {
         self.dma_unit
     }
 
+    /// The release anchor generation this admission was minted against.
+    pub const fn release_generation(&self) -> u64 {
+        self.release_generation
+    }
+
     /// Host-test fixture for supervisor tests. Not compiled into the kernel.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(
@@ -454,6 +463,7 @@ impl DriverAdmission {
             evidence,
             dma_domain,
             dma_unit,
+            release_generation: 1,
         }
     }
 }
@@ -573,6 +583,7 @@ pub(crate) fn admit_selected_driver<const N: usize>(
         evidence,
         dma_domain: bundle.domain(),
         dma_unit: bundle.unit_base(),
+        release_generation: release.generation(),
     })
 }
 
@@ -2275,7 +2286,22 @@ mod tests {
         assert_eq!(admission.driver(), authorized);
         assert_eq!(admission.dma_domain(), 3);
         assert_eq!(admission.dma_unit(), PROOF_UNIT);
-        let mut instance = driver_lifecycle::DriverInstance::load(admission, 0).unwrap();
+        assert_eq!(admission.release_generation(), token.generation());
+        // The anchor advancing after minting (a newer release committed)
+        // makes the admission stale before it is used (ADR-0162).
+        let stale = admit_selected_driver(
+            &[trusted], &binding, &verified, &token, &mut store, &ledger,
+            &[lease, domain_lease],
+            Some(&bundle),
+        )
+        .unwrap();
+        store.anchor.generation += 1;
+        assert_eq!(
+            driver_lifecycle::DriverInstance::load(stale, &mut store, 0).err(),
+            Some(driver_lifecycle::LifecycleError::Unauthorized(DriverError::RollbackUnverified)),
+        );
+        store.anchor.generation -= 1;
+        let mut instance = driver_lifecycle::DriverInstance::load(admission, &mut store, 0).unwrap();
         assert_eq!((instance.device(), instance.driver_id()), (DEVICE_A, 7));
         // Only the domain id the DMA proof covered may be attached
         // (ADR-0160).

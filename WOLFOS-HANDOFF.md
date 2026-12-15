@@ -509,6 +509,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   audit and its proof keep the translating unit's register base, the
   admission carries it, and the supervisor attaches only a domain behind
   that unit. Closes ADR-0160's open item. Host-tested only.
+- feat/driver-admission-freshness (ADR-0162, stacked on ADR-0161): the
+  admission records its release anchor generation, and `load`/`restart`
+  take the release store and refuse if the anchor moved since minting
+  (`RollbackUnverified`). Host-tested only; no production store yet.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
