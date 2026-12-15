@@ -19,12 +19,15 @@ use super::{
     MAX_DETECTED_IOMMU_UNITS, OsEnabledUnits, UNBOUND_UNIT, UnitBinding, VTD_OWNERSHIP,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VtdUnitOwner, check_unit_identity,
     materialize_declared, vtd_owner_binds, vtd_owner_is_live,
+    DmaTablesApplied, VTD_CAP_DRAIN_READ, VTD_CAP_DRAIN_WRITE, VTD_REG_RTADDR, VtdContextTable,
+    VtdDmaDrain, VtdDomainIotlbFlushed, VtdIotlbGranularity, VtdRootTable, VtdRootTableVerified,
+    VtdUnitState, poll_vtd_enabled, vtd_cap_bounds_domain, vtd_flush_preflight, vtd_token_binds,
 };
 use crate::vtd_ir::{
-    VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
+    VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
     VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_GSTS_RTPS, VTD_GSTS_TES, VTD_IRTE_NOT_PRESENT,
     VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, VtdIrDelivery, VtdIrSourceCheck,
-    vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_irta, vtd_irta_entries, vtd_queue_offset,
+    vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_iotlb_domain, vtd_irta, vtd_irta_entries, vtd_queue_offset,
     vtd_wait_status,
 };
 
@@ -403,6 +406,145 @@ pub fn recheck_vtd_ir_enabled<P: VtdIrPlatform>(
         return Err(IommuError::BasesVerificationFailed);
     }
     Ok(gsts)
+}
+
+/// GSTS this OS's producers leave on a unit that translates with a
+/// verified root table and has interrupt remapping live (ADR-0164).
+const TRANSLATING_UNDER_IR: u32 =
+    VTD_GSTS_TES | VTD_GSTS_RTPS | VTD_GSTS_QIES | VTD_GSTS_IRTPS | VTD_GSTS_IRES;
+
+/// Enable DMA translation on a unit whose interrupt remapping this
+/// owner enabled (ADR-0164). The root-table path
+/// (`enable_vtd_unit_os_after_root_verified`) requires GSTS to show
+/// only RTPS, so it refuses such a unit; this one keeps QIE and IRE
+/// as levels in the single GCMD write.
+///
+/// Zero budget, an unbound owner or accessor, and a stale or foreign
+/// root or IR token refuse before any register access. Then GSTS
+/// must read exactly RTPS, QIES, IRTPS and IRES (TE already set
+/// refuses as already enabled), and RTADDR, IRTA and IQA must read
+/// back the tokens' values. GCMD is written once with TE, QIE and
+/// IRE; TE must then read set on two consecutive polls with RTPS
+/// held, and the final GSTS must be the starting value plus TES.
+/// On a refusal after the write the caller must treat the unit as
+/// possibly translating and keep DMA denied.
+pub fn enable_vtd_translation_under_ir<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    max_polls: usize,
+) -> Result<VtdUnitState, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_binds(owner, platform, unit)?;
+    check_unit_identity(platform, unit)?;
+    vtd_token_binds(owner, root)?;
+    token_binds(owner, ir)?;
+    let gsts = read_gsts(platform)?;
+    if gsts & VTD_GSTS_TES != 0 {
+        return Err(IommuError::UnitAlreadyEnabled);
+    }
+    let ir_live = TRANSLATING_UNDER_IR & !VTD_GSTS_TES;
+    if gsts != ir_live {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if platform.read64(VTD_REG_RTADDR)? != root.root_table_address
+        || platform.read64(VTD_REG_IRTA)? != ir.irta
+        || platform.read64(VTD_REG_IQA)? != ir.iqa
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let before = VtdUnitState::from_snapshot(
+        unit.register_base,
+        unit.physical_address_width,
+        unit.segment,
+        gsts,
+    )?;
+    let gcmd = vtd_gcmd_level(gsts, VTD_GCMD_TE, true).map_err(|_| IommuError::DeviceMismatch)?;
+    platform.write32(VTD_REG_GCMD, gcmd)?;
+    let after = poll_vtd_enabled(platform, unit, before, max_polls)?;
+    if read_gsts(platform)? != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(after)
+}
+
+/// Domain-selective IOTLB invalidation through the invalidation
+/// queue, for a unit with queued invalidation enabled (ADR-0164).
+/// Register-based invalidation is unavailable there: QEMU ignores
+/// IOTLB and CCMD register writes while QI is enabled, and
+/// [`super::flush_vtd_domain_iotlb`] refuses such a unit.
+///
+/// Refuses before any register access everything the register path
+/// refuses before access (budget, table format, live owner, unit
+/// match, root token, root and context path), an owner or accessor
+/// not bound to `unit`, and a stale or foreign IR token. Then GSTS
+/// must read exactly TES, RTPS, QIES, IRTPS and IRES, RTADDR, IRTA
+/// and IQA must read back the tokens' values, and CAP.ND must bound
+/// the domain id. One IOTLB descriptor (domain granularity, DR/DW as
+/// CAP allows) and a status-write wait are queued; completion needs
+/// the wait status, IQH caught up and FSTS.IQE clear, and GSTS must
+/// still read the same afterwards. The queue reports no actual
+/// granularity, so the evidence records the requested one (domain).
+/// On a refusal after IQT was written the caller must record the
+/// invalidation as failed.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_vtd_domain_iotlb_queued<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    root_table: &VtdRootTable<'_>,
+    context: &VtdContextTable<'_>,
+    tables: DmaTablesApplied,
+    max_polls: usize,
+) -> Result<VtdDomainIotlbFlushed, IommuError> {
+    let request = vtd_flush_preflight(
+        owner,
+        root,
+        platform.register_base(),
+        root_table,
+        context,
+        tables,
+        max_polls,
+    )?;
+    vtd_owner_binds(owner, platform, unit)?;
+    token_binds(owner, ir)?;
+    if read_gsts(platform)? != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if platform.read64(VTD_REG_RTADDR)? != root.root_table_address
+        || platform.read64(VTD_REG_IRTA)? != ir.irta
+        || platform.read64(VTD_REG_IQA)? != ir.iqa
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let domain_id = request.domain_id();
+    let cap = vtd_cap_bounds_domain(platform, domain_id)?;
+    let drain = VtdDmaDrain {
+        reads: cap & VTD_CAP_DRAIN_READ != 0,
+        writes: cap & VTD_CAP_DRAIN_WRITE != 0,
+    };
+    let descriptor =
+        vtd_iotlb_domain(domain_id, drain.reads, drain.writes).map_err(|_| IommuError::InvalidDomain)?;
+    let cookie = (owner.ir_generation() as u32) | 1;
+    submit_and_wait(owner, platform, unit.physical_address_width, &[descriptor], cookie, max_polls)?;
+    if read_gsts(platform)? != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(VtdDomainIotlbFlushed {
+        request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        granularity: VtdIotlbGranularity::Domain,
+        drain,
+        queued: true,
+    })
 }
 
 /// Take interrupt remapping down on `unit` and revoke this owner's

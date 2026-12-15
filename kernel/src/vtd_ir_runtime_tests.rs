@@ -9,7 +9,8 @@ use super::super::{DeclaredUnit, IommuError, IommuUnitRegisters, VTD_REG_ECAP, V
     VTD_REG_GCMD, VTD_REG_GSTS, claim_vtd_unit};
 use super::*;
 use crate::vtd_ir::{VTD_GCMD_SRTP, VTD_GCMD_TE, VTD_GSTS_CFIS, VTD_INV_DESC_IEC,
-    VTD_INV_DESC_WAIT};
+    VTD_INV_DESC_IOTLB, VTD_INV_DESC_IOTLB_G, VTD_INV_DESC_IOTLB_RSVD_HI,
+    VTD_INV_DESC_IOTLB_RSVD_LO, VTD_INV_DESC_WAIT};
 
 const BASE: u64 = 0xfed9_0000;
 const ECAP: u64 = 0xf0_0f4a; // QEMU intremap=on, as CI reports it
@@ -57,6 +58,14 @@ struct Fake {
     reads_since_ire: Option<usize>,
     indexed_iec: Vec<u16>,
     irte_write_corrupts: bool,
+    // Root table, CAP, CCMD and queued IOTLB (ADR-0164).
+    rtaddr: u64,
+    cap: u64,
+    ccmd: u64,
+    queued_iotlb: Vec<u64>,
+    te_ignored: bool,
+    te_side_effect: u32,
+    iotlb_side_effect: u32,
 }
 
 impl Fake {
@@ -98,6 +107,13 @@ impl Fake {
             reads_since_ire: None,
             indexed_iec: Vec::new(),
             irte_write_corrupts: false,
+            rtaddr: 0,
+            cap: 6,
+            ccmd: 0,
+            queued_iotlb: Vec::new(),
+            te_ignored: false,
+            te_side_effect: 0,
+            iotlb_side_effect: 0,
         }
     }
 
@@ -117,6 +133,18 @@ impl Fake {
                             self.queued_global_iec += 1;
                         } else if ok {
                             self.indexed_iec.push((lo >> 32) as u16);
+                        }
+                        ok
+                    }
+                    // `vtd_process_iotlb_desc`: reserved bits refused,
+                    // granularity 0 refused, others accepted.
+                    VTD_INV_DESC_IOTLB => {
+                        let ok = lo & VTD_INV_DESC_IOTLB_RSVD_LO == 0
+                            && hi & VTD_INV_DESC_IOTLB_RSVD_HI == 0
+                            && lo & VTD_INV_DESC_IOTLB_G != 0;
+                        if ok {
+                            self.queued_iotlb.push(lo);
+                            self.gsts ^= self.iotlb_side_effect;
                         }
                         ok
                     }
@@ -144,8 +172,8 @@ impl Fake {
         self.gcmd_writes.push(val);
         let status = self.gsts;
         let changed = status ^ val;
-        if changed & VTD_GCMD_TE != 0 {
-            self.gsts ^= VTD_GSTS_TES;
+        if changed & VTD_GCMD_TE != 0 && !self.te_ignored {
+            self.gsts ^= VTD_GSTS_TES | self.te_side_effect;
         }
         if val & VTD_GCMD_SRTP != 0 {
             self.gsts |= VTD_GSTS_RTPS;
@@ -258,6 +286,9 @@ impl IommuUnitRegisters for Fake {
             VTD_REG_IRTA => Ok(self.irta ^ self.irta_xor),
             VTD_REG_IQA => Ok((self.iq | (self.iqa_raw & 7)) ^ self.iqa_xor),
             VTD_REG_IQH => Ok(if self.iqh_stale { 0 } else { self.iq_head << 4 }),
+            super::super::VTD_REG_RTADDR => Ok(self.rtaddr),
+            super::super::VTD_REG_CAP => Ok(self.cap),
+            super::super::VTD_REG_CCMD => Ok(self.ccmd),
             _ => Err(IommuError::RegisterOutOfRange),
         }
     }
@@ -266,6 +297,12 @@ impl IommuUnitRegisters for Fake {
         match offset {
             VTD_REG_IRTA => self.irta = value & 0xffff_ffff_ffff_f80f,
             VTD_REG_IQA => self.iqa_raw = value & 0xffff_ffff_ffff_f807,
+            super::super::VTD_REG_RTADDR => self.rtaddr = value,
+            // QEMU ignores register-based invalidation while QI is on.
+            super::super::VTD_REG_CCMD if !self.qi_enabled => {
+                use super::super::{VTD_CCMD_ACTUAL_GLOBAL, VTD_CCMD_ACTUAL_MASK, VTD_CCMD_INVALIDATE};
+                self.ccmd = (value & !VTD_CCMD_INVALIDATE & !VTD_CCMD_ACTUAL_MASK) | VTD_CCMD_ACTUAL_GLOBAL;
+            }
             VTD_REG_IQT => {
                 self.iq_tail = (value & 0x7fff0) >> 4;
                 if self.qi_enabled && self.fsts & (1 << 4) == 0 {
@@ -1126,4 +1163,296 @@ fn ir_evidence_without_vtd_units_is_never_current() {
     let foreign = OsRemappedInterrupts { family: FirmwareIommuBackend::AmdVi, ..live };
     assert!(!foreign.is_current());
     disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+}
+
+// ADR-0164: translation under interrupt remapping, and the queued
+// domain IOTLB flush that replaces the register flush once QI is on.
+
+const ROOT: u64 = 0x30_000;
+const CONTEXT: u64 = 0x7f_000;
+const DRAIN_BOTH: u64 = VTD_CAP_DRAIN_READ | VTD_CAP_DRAIN_WRITE;
+
+/// Claim, publish the root table, enable IR: TE still off.
+fn ir_live(fake: &mut Fake) -> (VtdUnitOwner, VtdRootTableVerified, VtdIrEnabled) {
+    let mut owner = claim_vtd_unit(unit()).unwrap();
+    let root = super::super::publish_and_verify_vtd_root_table(&mut owner, fake, unit(), ROOT, 8).unwrap();
+    let ir = enable_vtd_interrupt_remapping(&mut owner, fake, unit(), 8).unwrap();
+    (owner, root, ir)
+}
+
+/// [`ir_live`] then translation enabled under IR.
+fn translating_under_ir(fake: &mut Fake) -> (VtdUnitOwner, VtdRootTableVerified, VtdIrEnabled) {
+    let (mut owner, root, ir) = ir_live(fake);
+    enable_vtd_translation_under_ir(&mut owner, fake, unit(), &root, &ir, 8).unwrap();
+    (owner, root, ir)
+}
+
+/// Run the queued flush with a root and context table at `ROOT` that
+/// route the request's device to `routed_domain` and the applied tables.
+fn queued_flush(
+    owner: &mut VtdUnitOwner,
+    fake: &mut Fake,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    applied: DmaTablesApplied,
+    max_polls: usize,
+    routed_domain: Option<u16>,
+) -> Result<VtdDomainIotlbFlushed, IommuError> {
+    use super::super::IommuTablePage;
+    let request = applied.request();
+    let device = super::super::request_function(request);
+    let mut root_page = IommuTablePage::zeroed();
+    let mut context_page = IommuTablePage::zeroed();
+    let mut context = VtdContextTable::new(&mut context_page, CONTEXT, 0, 48).unwrap();
+    let domain = routed_domain.unwrap_or(request.domain_id());
+    let _ = context.install_second_level(device, domain, applied.root_address());
+    let mut root_table = VtdRootTable::new(&mut root_page, ROOT, 0, 48).unwrap();
+    let _ = root_table.install_context_table(device.bus, &context);
+    flush_vtd_domain_iotlb_queued(owner, fake, unit(), root, ir, &root_table, &context, applied, max_polls)
+}
+
+fn applied(domain: u16) -> DmaTablesApplied {
+    DmaTablesApplied::host_test_fixture(super::super::tests::pending_publish_on(BASE, domain).1)
+}
+
+#[test]
+fn translation_under_ir_then_a_queued_flush_completes_exactly_its_request() {
+    use crate::dma_protection::{DmaAccess, InvalidationCompletion};
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    fake.cap = 6 | DRAIN_BOTH;
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    assert_eq!(fake.gsts, TRANSLATING_UNDER_IR);
+    // One TE write that keeps QIE and IRE as levels.
+    assert_eq!(fake.gcmd_writes.last(), Some(&(VTD_GCMD_TE | VTD_GCMD_QIE | VTD_GCMD_IRE)));
+
+    // The register flush refuses a unit with QI on.
+    let (mut domain, request) = super::super::tests::pending_publish_on(BASE, 5);
+    let device = request.device();
+    {
+        use super::super::IommuTablePage;
+        let function = super::super::request_function(request);
+        let mut root_page = IommuTablePage::zeroed();
+        let mut context_page = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_page, CONTEXT, 0, 48).unwrap();
+        context.install_second_level(function, 5, 0x1000).unwrap();
+        let mut root_table = VtdRootTable::new(&mut root_page, ROOT, 0, 48).unwrap();
+        root_table.install_context_table(function.bus, &context).unwrap();
+        assert_eq!(
+            super::super::flush_vtd_domain_iotlb(
+                &owner,
+                &root,
+                &mut fake,
+                &root_table,
+                &context,
+                DmaTablesApplied::host_test_fixture(request),
+                8,
+            )
+            .err(),
+            Some(IommuError::DeviceMismatch)
+        );
+    }
+
+    let cookie = (ir.generation() as u32) | 1;
+    let evidence =
+        queued_flush(&mut owner, &mut fake, &root, &ir, DmaTablesApplied::host_test_fixture(request), 8, None)
+            .unwrap();
+    let descriptor = vtd_iotlb_domain(5, true, true).unwrap();
+    assert_eq!(fake.queued_iotlb, [descriptor[0]]);
+    assert_eq!(fake.queue[2], descriptor);
+    assert_eq!(fake.queue[3], vtd_wait_status(FRAMES.status, cookie, 48).unwrap());
+    assert_eq!(fake.iq_head, 4);
+    assert_eq!(fake.status, cookie);
+    assert!(evidence.queued());
+    assert_eq!(evidence.request(), request);
+    assert_eq!(evidence.register_base(), BASE);
+    assert_eq!(evidence.granularity(), VtdIotlbGranularity::Domain);
+    assert_eq!(evidence.drain(), VtdDmaDrain { reads: true, writes: true });
+    assert_eq!(domain.record_invalidation_complete(evidence), Ok(InvalidationCompletion::Published));
+    assert!(domain.permits_access(device, 0x1000, 0x1000, DmaAccess::DeviceRead));
+    assert_eq!(fake.gsts, TRANSLATING_UNDER_IR);
+
+    // Without drain support the descriptor asks for none.
+    fake.cap = 6;
+    let evidence = queued_flush(&mut owner, &mut fake, &root, &ir, applied(7), 8, None).unwrap();
+    assert_eq!(fake.queued_iotlb[1], vtd_iotlb_domain(7, false, false).unwrap()[0]);
+    assert_eq!(evidence.drain(), VtdDmaDrain { reads: false, writes: false });
+
+    // Taking IR down keeps translation on and kills the IR token
+    // before any register access.
+    let proof = disable_vtd_interrupt_remapping(&mut owner, &mut fake, unit(), 8).unwrap();
+    assert_eq!(proof.gsts(), VTD_GSTS_TES | VTD_GSTS_RTPS | VTD_GSTS_IRTPS);
+    let before = fake.accesses;
+    assert_eq!(
+        queued_flush(&mut owner, &mut fake, &root, &ir, applied(5), 8, None).err(),
+        Some(IommuError::BasesVerificationFailed)
+    );
+    assert_eq!(fake.accesses, before);
+}
+
+#[test]
+fn queued_flush_refuses_bad_inputs_before_any_register_access() {
+    let _guard = amdvi_state_guard();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    let request = applied(5).request();
+    let amd = DmaTablesApplied { request, root: 0x1000, format: super::super::DmaTableFormat::AmdViMode4 };
+    let stale_root = VtdRootTableVerified { generation: root.generation + 1, ..root };
+    let foreign_root = VtdRootTableVerified { register_base: BASE + 0x1000, ..root };
+    let stale_ir = VtdIrEnabled { generation: ir.generation + 1, ..ir };
+    let old_epoch_ir = VtdIrEnabled { owner_epoch: ir.owner_epoch + 1, ..ir };
+    let foreign_ir = VtdIrEnabled { register_base: BASE + 0x1000, ..ir };
+    let other_unit = DmaTablesApplied::host_test_fixture(super::super::tests::pending_publish_on(BASE + 0x1000, 5).1);
+    let cases: [(&str, &VtdRootTableVerified, &VtdIrEnabled, DmaTablesApplied, usize, Option<u16>, IommuError); 9] = [
+        ("zero budget", &root, &ir, applied(5), 0, None, IommuError::InvalidPollBudget),
+        ("AMD-Vi tables", &root, &ir, amd, 8, None, IommuError::ForeignTable),
+        ("request on another unit", &root, &ir, other_unit, 8, None, IommuError::DeviceMismatch),
+        ("stale root token", &stale_root, &ir, applied(5), 8, None, IommuError::BasesVerificationFailed),
+        ("foreign root token", &foreign_root, &ir, applied(5), 8, None, IommuError::DeviceMismatch),
+        ("context routes another domain", &root, &ir, applied(5), 8, Some(6), IommuError::MappingMismatch),
+        ("stale IR token", &root, &stale_ir, applied(5), 8, None, IommuError::BasesVerificationFailed),
+        ("IR token of an old epoch", &root, &old_epoch_ir, applied(5), 8, None, IommuError::BasesVerificationFailed),
+        ("foreign IR token", &root, &foreign_ir, applied(5), 8, None, IommuError::DeviceMismatch),
+    ];
+    for (name, root, ir, applied, budget, routed, error) in cases {
+        let before = fake.accesses;
+        assert_eq!(queued_flush(&mut owner, &mut fake, root, ir, applied, budget, routed).err(), Some(error), "{name}");
+        assert_eq!(fake.accesses, before, "{name}");
+    }
+    // An accessor for another unit.
+    fake.base = BASE + 0x1000;
+    let before = fake.accesses;
+    assert_eq!(
+        queued_flush(&mut owner, &mut fake, &root, &ir, applied(5), 8, None).err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.accesses, before);
+    assert!(fake.queued_iotlb.is_empty());
+}
+
+#[test]
+fn queued_flush_refuses_an_unexpected_unit_before_queueing() {
+    let _guard = amdvi_state_guard();
+    type Inject = fn(&mut Fake);
+    let cases: [(&str, Inject, u16, IommuError); 12] = [
+        ("translation off", |f| f.gsts &= !VTD_GSTS_TES, 5, IommuError::DeviceMismatch),
+        ("IR off", |f| f.gsts &= !VTD_GSTS_IRES, 5, IommuError::DeviceMismatch),
+        ("QI off", |f| f.gsts &= !VTD_GSTS_QIES, 5, IommuError::DeviceMismatch),
+        ("compatibility format on", |f| f.gsts |= VTD_GSTS_CFIS, 5, IommuError::DeviceMismatch),
+        ("dead registers", |f| f.gsts = u32::MAX, 5, IommuError::UnresponsiveRegisters),
+        ("other root table", |f| f.rtaddr = ROOT + 0x1000, 5, IommuError::BasesVerificationFailed),
+        ("other IR table", |f| f.irta_xor = 1 << 12, 5, IommuError::BasesVerificationFailed),
+        ("other queue", |f| f.iqa_xor = 1 << 12, 5, IommuError::BasesVerificationFailed),
+        ("reserved CAP.ND", |f| f.cap = 7, 5, IommuError::DeviceMismatch),
+        ("domain beyond CAP.ND", |f| f.cap = 0, 16, IommuError::InvalidDomain),
+        ("queue error pending", |f| f.fsts |= 1 << 4, 5, IommuError::InvalidationQueueError),
+        ("descriptor readback", |f| f.descriptor_stuck = Some(2), 5, IommuError::CorruptTable),
+    ];
+    for (name, inject, domain, error) in cases {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = translating_under_ir(&mut fake);
+        inject(&mut fake);
+        let tail = fake.iq_tail;
+        let owner_tail = owner.queue_tail;
+        assert_eq!(
+            queued_flush(&mut owner, &mut fake, &root, &ir, applied(domain), 8, None).err(),
+            Some(error),
+            "{name}"
+        );
+        assert_eq!(fake.iq_tail, tail, "{name}");
+        assert_eq!(owner.queue_tail, owner_tail, "{name}");
+        assert!(fake.queued_iotlb.is_empty(), "{name}");
+    }
+    // The largest id CAP.ND allows still goes through.
+    super::super::VTD_OWNERSHIP.reset();
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = translating_under_ir(&mut fake);
+    fake.cap = 0;
+    assert!(queued_flush(&mut owner, &mut fake, &root, &ir, applied(15), 8, None).is_ok());
+    assert_eq!(fake.queued_iotlb, [vtd_iotlb_domain(15, false, false).unwrap()[0]]);
+}
+
+#[test]
+fn queued_flush_needs_wait_status_head_and_unchanged_status() {
+    let _guard = amdvi_state_guard();
+    type Inject = fn(&mut Fake);
+    let cases: [(&str, Inject, IommuError); 4] = [
+        ("unit refuses the descriptor", |f| f.queue_error = true, IommuError::InvalidationQueueError),
+        ("wait status never written", |f| f.drop_wait_writes = true, IommuError::EnableTimeout),
+        ("head never catches up", |f| f.iqh_stale = true, IommuError::EnableTimeout),
+        ("translation drops during the flush", |f| f.iotlb_side_effect = VTD_GSTS_TES, IommuError::DeviceMismatch),
+    ];
+    for (name, inject, error) in cases {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = translating_under_ir(&mut fake);
+        inject(&mut fake);
+        assert_eq!(
+            queued_flush(&mut owner, &mut fake, &root, &ir, applied(5), 8, None).err(),
+            Some(error),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn translation_under_ir_checks_tokens_status_and_bases() {
+    let _guard = amdvi_state_guard();
+    // Bad budget or tokens: no register access.
+    let mut fake = Fake::new();
+    let (mut owner, root, ir) = ir_live(&mut fake);
+    let stale_root = VtdRootTableVerified { generation: root.generation + 1, ..root };
+    let stale_ir = VtdIrEnabled { generation: ir.generation + 1, ..ir };
+    let cases: [(&VtdRootTableVerified, &VtdIrEnabled, usize, IommuError); 3] = [
+        (&root, &ir, 0, IommuError::InvalidPollBudget),
+        (&stale_root, &ir, 8, IommuError::BasesVerificationFailed),
+        (&root, &stale_ir, 8, IommuError::BasesVerificationFailed),
+    ];
+    for (root, ir, budget, error) in cases {
+        let before = fake.accesses;
+        assert_eq!(enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), root, ir, budget), Err(error));
+        assert_eq!(fake.accesses, before);
+    }
+    // The root-only path still refuses a unit with IR live, unwritten.
+    let writes = fake.register_writes();
+    assert_eq!(
+        super::super::enable_vtd_unit_os_after_root_verified(&mut owner, &mut fake, unit(), 8, root).err(),
+        Some(IommuError::DeviceMismatch)
+    );
+    assert_eq!(fake.register_writes(), writes);
+
+    type Inject = fn(&mut Fake);
+    // Refused before the GCMD write.
+    let unwritten: [(&str, Inject, IommuError); 6] = [
+        ("already translating", |f| f.gsts |= VTD_GSTS_TES, IommuError::UnitAlreadyEnabled),
+        ("compatibility format on", |f| f.gsts |= VTD_GSTS_CFIS, IommuError::DeviceMismatch),
+        ("IR off", |f| f.gsts &= !VTD_GSTS_IRES, IommuError::DeviceMismatch),
+        ("other root table", |f| f.rtaddr = ROOT + 0x1000, IommuError::BasesVerificationFailed),
+        ("other IR table", |f| f.irta_xor = 1 << 12, IommuError::BasesVerificationFailed),
+        ("other queue", |f| f.iqa_xor = 1 << 12, IommuError::BasesVerificationFailed),
+    ];
+    for (name, inject, error) in unwritten {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = ir_live(&mut fake);
+        inject(&mut fake);
+        let writes = fake.register_writes();
+        assert_eq!(enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8), Err(error), "{name}");
+        assert_eq!(fake.register_writes(), writes, "{name}");
+    }
+    // Refused after the write.
+    let written: [(&str, Inject, IommuError); 3] = [
+        ("TE never rises", |f| f.te_ignored = true, IommuError::EnableTimeout),
+        ("TE drops the root table", |f| f.te_side_effect = VTD_GSTS_RTPS, IommuError::DeviceMismatch),
+        ("TE drops IR", |f| f.te_side_effect = VTD_GSTS_IRES, IommuError::DeviceMismatch),
+    ];
+    for (name, inject, error) in written {
+        super::super::VTD_OWNERSHIP.reset();
+        let mut fake = Fake::new();
+        let (mut owner, root, ir) = ir_live(&mut fake);
+        inject(&mut fake);
+        assert_eq!(enable_vtd_translation_under_ir(&mut owner, &mut fake, unit(), &root, &ir, 8), Err(error), "{name}");
+        assert_eq!(fake.gcmd_writes.last(), Some(&(VTD_GCMD_TE | VTD_GCMD_QIE | VTD_GCMD_IRE)), "{name}");
+    }
 }

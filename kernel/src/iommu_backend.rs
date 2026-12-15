@@ -1880,6 +1880,7 @@ pub struct VtdDomainIotlbFlushed {
     root_generation: u64,
     granularity: VtdIotlbGranularity,
     drain: VtdDmaDrain,
+    queued: bool,
 }
 
 impl VtdDomainIotlbFlushed {
@@ -1900,6 +1901,12 @@ impl VtdDomainIotlbFlushed {
         self.drain
     }
 
+    /// True when the flush went through the invalidation queue
+    /// (ADR-0164) rather than the IOTLB register.
+    pub const fn queued(&self) -> bool {
+        self.queued
+    }
+
     /// Host-test fixture for the DMA policy state machine, which is
     /// tested without a register model. Not compiled into the kernel.
     #[cfg(test)]
@@ -1911,6 +1918,7 @@ impl VtdDomainIotlbFlushed {
             root_generation: 0,
             granularity: VtdIotlbGranularity::Domain,
             drain: VtdDmaDrain { reads: false, writes: false },
+            queued: false,
         }
     }
 }
@@ -1957,6 +1965,41 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     tables: DmaTablesApplied,
     max_polls: usize,
 ) -> Result<VtdDomainIotlbFlushed, IommuError> {
+    let request = vtd_flush_preflight(owner, root, regs.register_base(), root_table, context, tables, max_polls)?;
+    vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
+    if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let domain_id = request.domain_id();
+    let (cap, offset) = vtd_iotlb_ready(regs, domain_id)?;
+    let (granularity, drain) = vtd_domain_iotlb_issue(regs, cap, offset, domain_id, max_polls)?;
+    Ok(VtdDomainIotlbFlushed {
+        request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        granularity,
+        drain,
+        queued: false,
+    })
+}
+
+/// Checks every VT-d domain IOTLB producer (register or queued) makes
+/// before any register access, and returns the request to flush: a
+/// non-zero poll budget, a request applied to VT-d tables (ADR-0153), a
+/// live owner, an accessor and request naming the owned unit
+/// (ADR-0141), a root token bound to the owner, and a root and context
+/// table that route the request's device and domain to the applied
+/// tables (ADR-0154).
+fn vtd_flush_preflight(
+    owner: &VtdUnitOwner,
+    root: &VtdRootTableVerified,
+    accessor_base: u64,
+    root_table: &VtdRootTable<'_>,
+    context: &VtdContextTable<'_>,
+    tables: DmaTablesApplied,
+    max_polls: usize,
+) -> Result<InvalidationRequest, IommuError> {
     if max_polls == 0 {
         return Err(IommuError::InvalidPollBudget);
     }
@@ -1969,7 +2012,7 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     vtd_owner_is_live(owner)?;
     // ADR-0141: the accessor and the request's domain must both name
     // the owned unit; a flush on another unit proves nothing for it.
-    if regs.register_base() != owner.register_base || request.unit_base() != owner.register_base {
+    if accessor_base != owner.register_base || request.unit_base() != owner.register_base {
         return Err(IommuError::DeviceMismatch);
     }
     vtd_token_binds(owner, root)?;
@@ -1990,21 +2033,7 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     {
         return Err(IommuError::MappingMismatch);
     }
-    vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
-    if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
-        return Err(IommuError::BasesVerificationFailed);
-    }
-    let domain_id = request.domain_id();
-    let (cap, offset) = vtd_iotlb_ready(regs, domain_id)?;
-    let (granularity, drain) = vtd_domain_iotlb_issue(regs, cap, offset, domain_id, max_polls)?;
-    Ok(VtdDomainIotlbFlushed {
-        request,
-        register_base: owner.register_base,
-        owner_epoch: owner.epoch,
-        root_generation: root.generation,
-        granularity,
-        drain,
-    })
+    Ok(request)
 }
 
 /// Checks every domain-selective IOTLB producer makes before its first
@@ -2015,14 +2044,7 @@ fn vtd_iotlb_ready<R: IommuUnitRegisters>(
     regs: &mut R,
     domain_id: u16,
 ) -> Result<(u64, u64), IommuError> {
-    let cap = regs.read64(VTD_REG_CAP)?;
-    let nd = cap & VTD_CAP_ND_MASK;
-    if nd == VTD_CAP_ND_MASK {
-        return Err(IommuError::DeviceMismatch);
-    }
-    if u32::from(domain_id) >= 1_u32 << (4 + 2 * nd) {
-        return Err(IommuError::InvalidDomain);
-    }
+    let cap = vtd_cap_bounds_domain(regs, domain_id)?;
     let iro = (regs.read64(VTD_REG_ECAP)? >> VTD_ECAP_IRO_SHIFT) & VTD_ECAP_IRO_MASK;
     let offset = iro * 16 + 8;
     if offset < VTD_IOTLB_MIN_OFFSET {
@@ -2032,6 +2054,20 @@ fn vtd_iotlb_ready<R: IommuUnitRegisters>(
         return Err(IommuError::DeviceMismatch);
     }
     Ok((cap, offset))
+}
+
+/// Read CAP and refuse a reserved CAP.ND or a domain id beyond the
+/// number of domains it reports. Returns CAP.
+fn vtd_cap_bounds_domain<R: IommuUnitRegisters>(regs: &mut R, domain_id: u16) -> Result<u64, IommuError> {
+    let cap = regs.read64(VTD_REG_CAP)?;
+    let nd = cap & VTD_CAP_ND_MASK;
+    if nd == VTD_CAP_ND_MASK {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if u32::from(domain_id) >= 1_u32 << (4 + 2 * nd) {
+        return Err(IommuError::InvalidDomain);
+    }
+    Ok(cap)
 }
 
 /// Issue one domain-selective IOTLB invalidation (with the DR/DW drain
@@ -6468,7 +6504,7 @@ mod tests {
         }
     }
 
-    fn pending_publish_on(
+    pub(super) fn pending_publish_on(
         unit_base: u64,
         domain_id: u16,
     ) -> (crate::dma_protection::DmaDomain<2>, crate::dma_protection::InvalidationRequest) {

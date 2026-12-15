@@ -518,6 +518,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   inside the owned locality-0 page. New QEMU flavour `qemu-tpm-crb-smoke`
   runs GetRandom and the NV anti-rollback counter over CRB across two
   boots. Emulator evidence only.
+- feat/vtd-queued-iotlb-flush (ADR-0164, stacked on ADR-0163): VT-d
+  translation can be enabled with interrupt remapping live
+  (`enable_vtd_translation_under_ir`), and a domain IOTLB flush goes
+  through the invalidation queue (`flush_vtd_domain_iotlb_queued`,
+  evidence `queued() == true`) where register invalidation is ignored.
+  Host-test evidence only; no kernel caller yet.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

@@ -94,6 +94,7 @@ pub const VTD_IQA_QS_MASK: u64 = 0x7;
 pub const VTD_QI_DESCRIPTOR_BYTES: u64 = 16;
 
 /// Invalidation descriptor types (`VTD_INV_DESC_*`).
+pub const VTD_INV_DESC_IOTLB: u64 = 0x2;
 pub const VTD_INV_DESC_IEC: u64 = 0x4;
 pub const VTD_INV_DESC_WAIT: u64 = 0x5;
 /// IEC descriptor granularity: set = index-selective, clear = global
@@ -102,6 +103,24 @@ pub const VTD_INV_DESC_IEC_INDEXED: u64 = 1 << 4;
 /// Wait descriptor Status Write (`VTD_INV_DESC_WAIT_SW`). QEMU 8.2.2
 /// asserts that SW and IF are never both set, so WolfOS sets SW only.
 pub const VTD_INV_DESC_WAIT_SW: u64 = 1 << 5;
+
+/// IOTLB descriptor granularity field (`VTD_INV_DESC_IOTLB_G`) and
+/// its domain-selective value (`VTD_INV_DESC_IOTLB_DOMAIN`).
+pub const VTD_INV_DESC_IOTLB_G: u64 = 3 << 4;
+pub const VTD_INV_DESC_IOTLB_DOMAIN: u64 = 2 << 4;
+/// IOTLB descriptor domain id position (`VTD_INV_DESC_IOTLB_DID`:
+/// bits 31:16 of the low quadword).
+pub const VTD_INV_DESC_IOTLB_DID_SHIFT: u32 = 16;
+/// IOTLB descriptor drain-reads and drain-writes bits. QEMU does not
+/// decode them but leaves them outside `VTD_INV_DESC_IOTLB_RSVD_LO`;
+/// the positions are Linux v6.12's `QI_IOTLB_DR` (bit 7) and
+/// `QI_IOTLB_DW` (bit 6) in `drivers/iommu/intel/iommu.h`.
+pub const VTD_INV_DESC_IOTLB_DR: u64 = 1 << 7;
+pub const VTD_INV_DESC_IOTLB_DW: u64 = 1 << 6;
+/// Reserved bits QEMU refuses in an IOTLB descriptor
+/// (`VTD_INV_DESC_IOTLB_RSVD_LO`, `VTD_INV_DESC_IOTLB_RSVD_HI`).
+pub const VTD_INV_DESC_IOTLB_RSVD_LO: u64 = 0xffff_ffff_0000_f100;
+pub const VTD_INV_DESC_IOTLB_RSVD_HI: u64 = 0xf80;
 
 /// Why an encoding was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +302,29 @@ pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdI
     ])
 }
 
+/// Domain-selective IOTLB invalidation descriptor for `domain`,
+/// asking the unit to drain pending DMA reads and/or writes first.
+/// Domain id 0 is refused: WolfOS never leases it.
+pub const fn vtd_iotlb_domain(
+    domain: u16,
+    drain_reads: bool,
+    drain_writes: bool,
+) -> Result<[u64; 2], VtdIrEncodingError> {
+    if domain == 0 {
+        return Err(VtdIrEncodingError::InvalidField);
+    }
+    let mut low = VTD_INV_DESC_IOTLB
+        | VTD_INV_DESC_IOTLB_DOMAIN
+        | ((domain as u64) << VTD_INV_DESC_IOTLB_DID_SHIFT);
+    if drain_reads {
+        low |= VTD_INV_DESC_IOTLB_DR;
+    }
+    if drain_writes {
+        low |= VTD_INV_DESC_IOTLB_DW;
+    }
+    Ok([low, 0])
+}
+
 /// Invalidation wait descriptor that writes `data` to the 4-byte
 /// aligned `status` address when every earlier descriptor completed.
 pub const fn vtd_wait_status(status: u64, data: u32, address_width: u8) -> Result<[u64; 2], VtdIrEncodingError> {
@@ -299,6 +341,32 @@ mod tests {
     /// QEMU's `VTD_INV_DESC_TYPE`: bits 11:9 extend bits 3:0.
     fn descriptor_type(low: u64) -> u64 {
         ((low >> 5) & 0x70) | (low & 0xf)
+    }
+
+    #[test]
+    fn domain_iotlb_descriptor_matches_qemu_and_linux() {
+        assert_eq!(vtd_iotlb_domain(5, false, false), Ok([0x0005_0022, 0]));
+        assert_eq!(vtd_iotlb_domain(0xffff, true, true), Ok([0xffff_00e2, 0]));
+        assert_eq!(vtd_iotlb_domain(1, true, false), Ok([0x0001_00a2, 0]));
+        assert_eq!(vtd_iotlb_domain(1, false, true), Ok([0x0001_0062, 0]));
+        assert_eq!(vtd_iotlb_domain(0, false, false), Err(VtdIrEncodingError::InvalidField));
+        for domain in [1u16, 2, 0x80, 0x1234, 0xffff] {
+            for (reads, writes) in [(false, false), (true, false), (false, true), (true, true)] {
+                let [low, high] = vtd_iotlb_domain(domain, reads, writes).unwrap();
+                // QEMU's `vtd_process_iotlb_desc` accepts it as domain-selective
+                // for exactly this id.
+                assert_eq!(descriptor_type(low), VTD_INV_DESC_IOTLB);
+                assert_eq!(low & VTD_INV_DESC_IOTLB_RSVD_LO, 0);
+                assert_eq!(high & VTD_INV_DESC_IOTLB_RSVD_HI, 0);
+                assert_eq!(low & VTD_INV_DESC_IOTLB_G, VTD_INV_DESC_IOTLB_DOMAIN);
+                assert_eq!((low >> 16) & 0xffff, u64::from(domain));
+                // Linux `qi_flush_iotlb` bits: DR 7, DW 6, granularity
+                // `DMA_TLB_DSI_FLUSH >> (60 - 4)` = 2 << 4.
+                assert_eq!(low & (1 << 7) != 0, reads);
+                assert_eq!(low & (1 << 6) != 0, writes);
+                assert_eq!(low & (3 << 4), (2u64 << 60) >> 56);
+            }
+        }
     }
 
     #[test]
