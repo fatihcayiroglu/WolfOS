@@ -58,6 +58,19 @@ class AcpiResetTests(unittest.TestCase):
             validate(output([RESET_LINE, "garbage"], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
         with self.assertRaisesRegex(ValueError, "power-off path"):
             validate(output([FADT, RESET_LINE], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
+        for line in (S5, poweroff()):
+            with self.assertRaisesRegex(ValueError, "power-off path"):
+                validate(output([line, RESET_LINE], [RETURNED, FADT, S5, poweroff()]), [RESET, SHUTDOWN], 0, CPU_LOG)
+
+    def test_pm_timer_report_is_not_the_power_off_path(self) -> None:
+        # ADR-0191: every boot reports the FADT's PM timer before the reset.
+        timer = ("WOLFOS_ACPI_FADT_OK revision=3 length=244 flags=0x84a5 hw_reduced=0 "
+                 "pm_timer=io:0x608/4 timer_bits=24")
+        evidence = validate(
+            output([timer, RESET_LINE], [timer, RETURNED, FADT, S5, poweroff()]),
+            [RESET, SHUTDOWN], 0, CPU_LOG,
+        )
+        self.assertEqual(evidence.resets, 1)
 
     def test_second_boot_must_see_and_clear_the_mark(self) -> None:
         with self.assertRaisesRegex(ValueError, "reset-returned"):

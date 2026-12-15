@@ -78,7 +78,11 @@ def validate(output: str, events: list[dict], returncode: int, cpu_log: str) -> 
         raise ValueError("expected exactly one reset-returned line, in the second boot")
     if returned[0][1] != "1":
         raise ValueError("CMOS reset mark was not cleared")
-    if any(line.startswith("WOLFOS_ACPI_FADT_OK") for line in first):
+    # The power-off path's own lines (ADR-0191's PM timer report shares the
+    # WOLFOS_ACPI_FADT_OK prefix but is printed on every boot, before the
+    # reset, so the prefix alone can't tell the two apart).
+    power_off_path = (s5.FADT, s5.S5, s5.POWEROFF)
+    if any(regex.match(line) for line in first for regex in power_off_path):
         raise ValueError("first boot reached the power-off path")
 
     reset = resets[0]
