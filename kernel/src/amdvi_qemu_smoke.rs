@@ -33,13 +33,14 @@ use crate::iommu_backend::{
     AmdViBasesVerified, AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget,
     AmdViUnitOwner, DeclaredUnit, DmaPageTables, DmaTablesApplied,
     DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
-    claim_amdvi_unit, enable_amdvi_unit_os_after_bases_verified, invalidate_amdvi_domain,
+    claim_amdvi_unit, detach_amdvi_domain, enable_amdvi_unit_os_after_bases_verified,
+    invalidate_amdvi_domain,
     publish_and_verify_amdvi_bases, revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
     AmdViCompletionWord,
 };
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::dma_protection::{
-    DmaAccess, DmaDomain, DmaPermissions as PolicyPermissions, DomainIdAllocator,
+    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, DomainIdAllocator,
     InvalidationCompletion, PciDevice,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
@@ -87,6 +88,7 @@ const HAZARD_COPY_KEY: u8 = 0xaa;
 const STALE_SOURCE_KEY: u8 = 0x0f;
 const STALE_COPY_KEY: u8 = 0xf0;
 const OBSERVER_KEY: u8 = 0x33;
+const DETACH_OBSERVER_KEY: u8 = 0x5a;
 const _: () = assert!(OBSERVER_OFFSET + PATTERN_BYTES <= PAGE_BYTES as usize);
 
 /// Register state the probe must restore exactly.
@@ -382,6 +384,126 @@ fn event_log_is_clean(
     clean
 }
 
+/// ADR-0156: retire the revoked domain, detach the EDU with the sealed
+/// AMD-Vi producer, and return the id only with that evidence. The
+/// observer IOVA is still mapped in the I/O page tables and was written by
+/// the EDU just before, so its translation is likely in the unit's IOTLB;
+/// after the detach a write to it must change nothing. With the whole
+/// device blocked a denied read cannot be observed (the EDU buffer is not
+/// readable from the CPU), so only the write is checked here; the DTE
+/// encoding that denies both is pinned by host tests.
+#[allow(clippy::too_many_arguments)]
+fn release_detached_domain_id(
+    domain: DmaDomain<1>,
+    ids: &mut DomainIdAllocator<1>,
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    window: &mut IommuMmioWindow<'_>,
+    commands: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device_table: &mut AmdViDeviceTable<'_>,
+    tables: &DmaPageTables<'_>,
+    device: PciFunction,
+    target_phys: u64,
+    read_write: DmaPermissions,
+    target: &TargetFrame,
+    edu_address: pci::PciAddress,
+    edu_command: u16,
+    edu_mmio: *mut u8,
+) -> bool {
+    // While the id is leased the one-id allocator has nothing to give.
+    if ids.allocate() != Err(DmaError::DomainIdsExhausted) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL domain_release=allocator_not_exhausted");
+        return false;
+    }
+    let retired = match domain.retire() {
+        Ok(retired) if retired.domain_id() == DOMAIN_ID => retired,
+        Ok(_) => {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL domain_release=wrong_id");
+            return false;
+        }
+        Err((_, error)) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL domain_retire={error:?}\n"));
+            return false;
+        }
+    };
+    let detached = match detach_amdvi_domain(
+        owner,
+        bases,
+        window,
+        commands,
+        completion,
+        completion_phys,
+        device_table,
+        retired.detach_target(),
+        tables.root_address(),
+        MAX_REGISTER_POLLS,
+    ) {
+        Ok(detached) => detached,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL detach={error:?}\n"));
+            return false;
+        }
+    };
+    let blocked = device_table.is_blocked(device);
+    let still_mapped = tables.contains_mapping(device, OBSERVER_IOVA, target_phys, read_write);
+    // The EDU buffer still holds what the stale-rejection step wrote to the
+    // observer; a write that got through would replace the new key with it.
+    let buffered = target.read(OBSERVER_OFFSET);
+    let key = pattern(DETACH_OBSERVER_KEY);
+    target.write(OBSERVER_OFFSET, key);
+    let enabled = pci::qemu_edu_write_command(
+        edu_address,
+        edu_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER,
+    );
+    let transferred = enabled
+        && edu_transfer(
+            edu_mmio,
+            EDU_DMA_BUFFER,
+            OBSERVER_IOVA + OBSERVER_OFFSET as u64,
+            EDU_DMA_TO_RAM,
+        );
+    let restored = pci::qemu_edu_write_command(edu_address, edu_command)
+        && pci::qemu_edu_config(edu_address).is_ok_and(|current| current.command == edu_command);
+    let write_denied = buffered != key && target.read(OBSERVER_OFFSET) == key;
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_AMDVI_DOMAIN_DETACHED domain={} unit={:#x} dte_blocked={} invalidate_devtab=1 invalidate_pages=1 completion_wait=1 sealed=1 table_still_maps_observer={} observer_write_denied={} bus_master=0\n",
+        retired.domain_id(),
+        detached.register_base(),
+        u8::from(blocked),
+        u8::from(still_mapped),
+        u8::from(write_denied),
+    ));
+    if !(blocked && still_mapped && transferred && restored && write_denied) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_FAIL detach_proof blocked={} still_mapped={} transferred={} restored={} write_denied={}\n",
+            u8::from(blocked),
+            u8::from(still_mapped),
+            u8::from(transferred),
+            u8::from(restored),
+            u8::from(write_denied),
+        ));
+        return false;
+    }
+    if let Err(error) = ids.release(retired, detached) {
+        serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL domain_release={error:?}\n"));
+        return false;
+    }
+    match ids.allocate() {
+        Ok(reused) if reused.domain_id() == DOMAIN_ID => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_DOMAIN_RETIRED domain={DOMAIN_ID} outstanding=0 released=1 released_only_after_detach=1 reused=1\n",
+            ));
+            true
+        }
+        other => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL domain_reuse={other:?}\n"));
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_dma_revocation(
     hhdm: u64,
@@ -646,8 +768,13 @@ fn prove_dma_revocation(
         device: device.device,
         function: device.function,
     };
-    let mut ledger = DomainIdAllocator::<1>::new(unit.register_base, DOMAIN_ID)
-        .and_then(|mut ids| ids.allocate())
+    // ADR-0156: the allocator outlives the domain, so the id can be
+    // returned only with detach evidence once the device is blocked.
+    let mut domain_ids = DomainIdAllocator::<1>::new(unit.register_base, DOMAIN_ID);
+    let mut ledger = domain_ids
+        .as_mut()
+        .map_err(|error| *error)
+        .and_then(|ids| ids.allocate())
         .and_then(|lease| DmaDomain::<1>::new(&endpoint, lease, 48))
         .and_then(|mut domain| {
             let (lease, request) = domain.map(
@@ -838,6 +965,34 @@ fn prove_dma_revocation(
     let events_clean =
         stale_denied && event_log_is_clean(window, &mut event_log, event_page.as_ptr(), device);
 
+    // ADR-0156: retire the domain, detach the EDU through the sealed
+    // producer, and show the unit denies a write to the observer IOVA that
+    // the tables still map and that was written moments ago. Only then
+    // does the id return to the allocator.
+    let id_released = events_clean
+        && match (ledger, &mut domain_ids, &bases) {
+            (Ok((domain, _, _)), Ok(ids), Ok(verified)) => release_detached_domain_id(
+                domain,
+                ids,
+                &owner,
+                verified,
+                window,
+                &mut commands,
+                completion_word,
+                completion_phys,
+                &mut device_table,
+                &tables,
+                device,
+                target_phys,
+                read_write,
+                &target,
+                edu_address,
+                edu_command,
+                edu_mmio,
+            ),
+            _ => false,
+        };
+
     // Never turn translation off while the device may still master the bus:
     // force the EDU command register back first, and keep the unit enabled
     // and every frame pinned if that cannot be verified.
@@ -947,9 +1102,9 @@ fn prove_dma_revocation(
     serial::write_fmt(format_args!(
         "WOLFOS_QEMU_AMDVI_FRAMES_OK released={PROBE_FRAME_COUNT} pmm_restored=1\n"
     ));
-    if !events_clean {
+    if !id_released {
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_FAIL enable={} published={} authorized={} hazard={} invalidated={} stale_denied={} events_clean={}\n",
+            "WOLFOS_QEMU_AMDVI_FAIL enable={} published={} authorized={} hazard={} invalidated={} stale_denied={} events_clean={} released={}\n",
             u8::from(setup_ok),
             u8::from(published),
             u8::from(authorized),
@@ -957,6 +1112,7 @@ fn prove_dma_revocation(
             u8::from(invalidated),
             u8::from(stale_denied),
             u8::from(events_clean),
+            u8::from(id_released),
         ));
         return false;
     }

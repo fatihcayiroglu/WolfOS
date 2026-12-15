@@ -63,11 +63,19 @@ class TestAmdViSmoke(unittest.TestCase):
             "readonly=1 uc=1 unmapped=1")
     ENDPOINT = ("WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device=0000:00:03.0 unit=0xfed80000 "
                 "claim=specific source=ivrs")
-    COMPLETE = [ENDPOINT, UNIT, smoke.DETECT, smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY, smoke.SHUTDOWN_VERIFIED,
-                smoke.FRAMES_RELEASED,
+    # Serial order of a real run: detection and endpoint, the proof, the
+    # detach and id release, then the unit's shutdown proof and frames.
+    COMPLETE = [ENDPOINT, UNIT, smoke.DETECT,
+                "WOLFOS_ACPI_IVRS_OK sample",
+                "WOLFOS_QEMU_AMDVI_REGS sample",
+                "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK sample",
                 smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
                 smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
-                *(f"{prefix}sample" for prefix in smoke.REQUIRED_PREFIXES)]
+                "WOLFOS_QEMU_AMDVI_EVENT_LOG sample",
+                smoke.DOMAIN_DETACHED, smoke.DOMAIN_RETIRED,
+                smoke.SHUTDOWN_VERIFIED, smoke.FRAMES_RELEASED,
+                "WOLFOS_QEMU_AMDVI_REVOKE_OK sample",
+                smoke.SUCCESS, smoke.PCI_SAFE, smoke.FAIL_CLOSED_POLICY]
 
     def run_with_serial(self, lines, exit_code=None):
         with tempfile.TemporaryDirectory() as directory:
@@ -88,6 +96,8 @@ class TestAmdViSmoke(unittest.TestCase):
                 return smoke.main([str(iso), "--serial-log", str(serial_log)])
 
     def test_complete_revocation_proof_passes(self):
+        for prefix in smoke.REQUIRED_PREFIXES:
+            self.assertTrue(any(line.startswith(prefix) for line in self.COMPLETE), prefix)
         self.assertEqual(self.run_with_serial(self.COMPLETE), 0)
 
     def test_every_required_marker_is_needed(self):
@@ -125,6 +135,54 @@ class TestAmdViSmoke(unittest.TestCase):
             [line.replace("domain=1", "domain=2") if line == smoke.DOMAIN_PUBLISHED else line
              for line in self.COMPLETE],
         ):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_domain_id_returns_only_after_a_sealed_detach_denied_a_mapped_write(self):
+        def replace(line, old, new):
+            return [entry.replace(old, new) if entry == line else entry for entry in self.COMPLETE]
+
+        def without(line):
+            return [entry for entry in self.COMPLETE if entry != line]
+
+        bad = [
+            without(smoke.DOMAIN_DETACHED),
+            without(smoke.DOMAIN_RETIRED),
+            [*self.COMPLETE[:-1], smoke.DOMAIN_RETIRED, self.COMPLETE[-1]],
+            [smoke.DOMAIN_DETACHED, *self.COMPLETE],
+            replace(smoke.DOMAIN_DETACHED, "dte_blocked=1", "dte_blocked=0"),
+            replace(smoke.DOMAIN_DETACHED, "invalidate_devtab=1", "invalidate_devtab=0"),
+            replace(smoke.DOMAIN_DETACHED, "invalidate_pages=1", "invalidate_pages=0"),
+            replace(smoke.DOMAIN_DETACHED, "completion_wait=1", "completion_wait=0"),
+            replace(smoke.DOMAIN_DETACHED, "sealed=1", "sealed=0"),
+            replace(smoke.DOMAIN_DETACHED, "table_still_maps_observer=1",
+                    "table_still_maps_observer=0"),
+            replace(smoke.DOMAIN_DETACHED, "observer_write_denied=1", "observer_write_denied=0"),
+            replace(smoke.DOMAIN_DETACHED, "unit=0xfed80000", "unit=0xfed81000"),
+            replace(smoke.DOMAIN_DETACHED, "bus_master=0", "bus_master=1"),
+            replace(smoke.DOMAIN_RETIRED, "released_only_after_detach=1",
+                    "released_only_after_detach=0"),
+            replace(smoke.DOMAIN_RETIRED, "reused=1", "reused=0"),
+            replace(smoke.DOMAIN_RETIRED, "outstanding=0", "outstanding=1"),
+        ]
+        # Released before the detach.
+        swapped = [*self.COMPLETE]
+        detached, retired = swapped.index(smoke.DOMAIN_DETACHED), swapped.index(smoke.DOMAIN_RETIRED)
+        swapped[detached], swapped[retired] = swapped[retired], swapped[detached]
+        bad.append(swapped)
+        # Detached before the stale rejection or the event-log check.
+        early = without(smoke.DOMAIN_DETACHED)
+        early.insert(early.index(smoke.STALE_REJECT), smoke.DOMAIN_DETACHED)
+        bad.append(early)
+        before_log = without(smoke.DOMAIN_DETACHED)
+        before_log.insert(before_log.index("WOLFOS_QEMU_AMDVI_EVENT_LOG sample"),
+                          smoke.DOMAIN_DETACHED)
+        bad.append(before_log)
+        # Released after the unit's shutdown proof.
+        late = without(smoke.DOMAIN_RETIRED)
+        late.insert(late.index(smoke.SHUTDOWN_VERIFIED) + 1, smoke.DOMAIN_RETIRED)
+        bad.append(late)
+        for lines in bad:
             with self.subTest(lines=lines):
                 self.assertEqual(self.run_with_serial(lines), 1)
 

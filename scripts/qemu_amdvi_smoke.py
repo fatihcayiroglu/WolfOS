@@ -97,6 +97,32 @@ def validate_domain_ledger(output: str) -> bool:
     return order == sorted(order)
 
 
+DOMAIN_DETACHED = ("WOLFOS_QEMU_AMDVI_DOMAIN_DETACHED domain=1 unit=0xfed80000 dte_blocked=1 "
+                   "invalidate_devtab=1 invalidate_pages=1 completion_wait=1 sealed=1 "
+                   "table_still_maps_observer=1 observer_write_denied=1 bus_master=0")
+DOMAIN_RETIRED = ("WOLFOS_QEMU_AMDVI_DOMAIN_RETIRED domain=1 outstanding=0 released=1 "
+                  "released_only_after_detach=1 reused=1")
+EVENT_LOG_PREFIX = "WOLFOS_QEMU_AMDVI_EVENT_LOG "
+
+
+def validate_domain_release(output: str) -> bool:
+    """ADR-0156: after the stale rejection and the event-log check, the EDU
+    was detached with sealed evidence, a write to the observer IOVA the
+    tables still map was denied, and only then was the domain id returned
+    and reused, all before the unit's shutdown proof."""
+    lines = output.splitlines()
+    if lines.count(DOMAIN_DETACHED) != 1 or lines.count(DOMAIN_RETIRED) != 1:
+        return False
+    for prefix in ("WOLFOS_QEMU_AMDVI_DOMAIN_DETACHED ", "WOLFOS_QEMU_AMDVI_DOMAIN_RETIRED ",
+                   EVENT_LOG_PREFIX, STALE_REJECT, SHUTDOWN_VERIFIED):
+        if sum(line.startswith(prefix) for line in lines) != 1:
+            return False
+    event_log = next(index for index, line in enumerate(lines) if line.startswith(EVENT_LOG_PREFIX))
+    order = [lines.index(STALE_REJECT), event_log, lines.index(DOMAIN_DETACHED),
+             lines.index(DOMAIN_RETIRED), lines.index(SHUTDOWN_VERIFIED)]
+    return order == sorted(order)
+
+
 REQUIRED_PREFIXES = (
     "WOLFOS_QEMU_AMDVI_REGS ",
     "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK ",
@@ -208,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             or STALE_HAZARD not in output
             or STALE_REJECT not in output
             or not validate_domain_ledger(output)
+            or not validate_domain_release(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
@@ -223,8 +250,9 @@ def main(argv: list[str] | None = None) -> int:
     print("PASS: AMD-Vi translated an authorized EDU DMA, a cleared leaf alone left a usable "
           "stale translation, and after a sealed domain invalidation and completion wait the "
           "IOMMU denied the same stale read and write; the DmaDomain ledger published and "
-          "revoked the mapping only with that evidence; registers, bus mastering and PMM frames "
-          "were restored.")
+          "revoked the mapping only with that evidence; the EDU was then detached with sealed "
+          "evidence, a write to a still-mapped IOVA was denied, and only then was the domain id "
+          "released and reused; registers, bus mastering and PMM frames were restored.")
     return 0
 
 

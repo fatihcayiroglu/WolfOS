@@ -485,6 +485,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   COMPLETION_WAIT. The VT-d QEMU proof releases the id only after a
   detach whose next EDU read faults as context-not-present (reason 2).
   AMD-Vi detach is host-tested only.
+- feat/amdvi-detach-smoke (ADR-0157, stacked on ADR-0156): the AMD-Vi
+  QEMU proof keeps its domain-id allocator, retires the revoked domain,
+  detaches the EDU with `detach_amdvi_domain`, shows a write to the
+  still-mapped observer IOVA is denied, then releases and reuses the id.
+  New serial lines DOMAIN_DETACHED and DOMAIN_RETIRED are required in
+  order by `scripts/qemu_amdvi_smoke.py`. Read denial is host-tested only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
