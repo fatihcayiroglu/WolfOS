@@ -149,7 +149,7 @@ pub fn refusal_name(refusal: Option<GuardRefusal>) -> &'static str {
 /// stack bottom into the guard page. The CPU cannot store the #PF frame on
 /// the guard, so it takes #DF on the BSP's IST stack; that handler checks
 /// what it saw and ends the run.
-#[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+#[cfg(any(feature = "bsp-stack-guard-overflow-smoke", feature = "bsp-ist-guard-overflow-smoke"))]
 pub mod overflow {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

@@ -239,6 +239,12 @@ class WolfP0ContractTests(unittest.TestCase):
         self.assertIn("ParentEntryHugePage => GuardRefusal::HugeLeaf", stacks)
         self.assertIn("WOLFOS_AP_STACK_GUARD slots=0 guarded=0 refused=0", smoke)
         self.assertIn("validate_guards(output)", topo)
+        # ADR-0180: the #DF IST stacks get guard pages as well.
+        self.assertIn("WOLFOS_AP_IST_GUARD slots=0 guarded=0 refused=0", smoke)
+        self.assertIn("WOLFOS_BSP_IST_GUARD guarded=1 first_refusal=none", smoke)
+        self.assertIn("validate_ist_guards(output)", topo)
+        self.assertIn("guard_ap_ists(", smp)
+        self.assertLess(smp.index("guard_ap_ists("), smp.index("cpu.bootstrap(secondary_entry"))
 
     def test_cooperative_job_dispatcher_contract(self):
         main = (ROOT / "kernel/src/main.rs").read_text()

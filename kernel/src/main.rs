@@ -598,10 +598,24 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "exception-smoke")]
     interrupts::trigger_invalid_opcode();
 
+    let hhdm_offset = HHDM_REQUEST.response().map(|response| response.offset);
+    // ADR-0180: the page under the BSP's #DF IST stack leaves the live
+    // mapping before anything can overflow that stack.
+    // SAFETY: BSP only, IF=0, after interrupts::initialize, no AP started.
+    let ist_guard = unsafe { interrupts::guard_bsp_ist(hhdm_offset) };
+    #[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+    interrupts::record_bsp_ist_guard(ist_guard.is_ok());
+    serial::write_fmt(format_args!(
+        "WOLFOS_BSP_IST_GUARD guarded={} first_refusal={} ist_kib={} guard_kib={} hhdm_alias=unguarded\n",
+        u8::from(ist_guard.is_ok()),
+        bsp_stack::refusal_name(ist_guard.err()),
+        interrupts::DOUBLE_FAULT_STACK_SIZE / 1024,
+        interrupts::IST_GUARD_SIZE / 1024,
+    ));
+
     // ADR-0145: leave the bootloader stack for a guarded WolfOS stack now
     // that the IDT and its #DF IST stack are live. IF is still 0 and no AP
     // has started. Nothing below this call returns to the Limine stack.
-    let hhdm_offset = HHDM_REQUEST.response().map(|response| response.offset);
     // SAFETY: BSP only, IF=0, called once, after interrupts::initialize and
     // before any AP; kmain holds no reference into the old stack.
     unsafe { bsp_stack::enter(hhdm_offset, kmain_on_guarded_stack) }
@@ -624,6 +638,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     {
         if !report.guarded {
             serial::write_line("WOLFOS_BSP_STACK_OVERFLOW_FAIL reason=not_guarded");
+            halt_forever();
+        }
+        bsp_stack::overflow::run();
+    }
+    // ADR-0180: the same overflow reaches the #DF handler, which then
+    // overflows its own IST stack into the IST guard page.
+    #[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+    {
+        if !report.guarded || !interrupts::bsp_ist_guarded() {
+            serial::write_line("WOLFOS_BSP_IST_OVERFLOW_FAIL reason=not_guarded");
             halt_forever();
         }
         bsp_stack::overflow::run();

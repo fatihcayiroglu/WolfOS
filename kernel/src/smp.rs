@@ -216,6 +216,24 @@ pub fn boot_aps(mp: &MpRespData, hhdm_offset: u64) -> bool {
         },
         ap_stack::GUARD_SIZE / 1024
     ));
+    // ADR-0180: each AP's #DF IST slot gets its guard the same way, before
+    // the AP can take a fault.
+    // SAFETY: BSP only, IF=0, no AP started yet.
+    let ist_guards = unsafe {
+        crate::interrupts::guard_ap_ists(
+            hhdm_offset,
+            cpus.iter().enumerate().filter(|(_, cpu)| cpu.lapic_id != bsp_lapic_id).map(|(index, _)| index),
+        )
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_IST_GUARD slots={} guarded={} refused={} first_refusal={} ist_kib={} guard_kib={} hhdm_alias=unguarded\n",
+        ist_guards.slots,
+        ist_guards.guarded,
+        ist_guards.slots - ist_guards.guarded,
+        crate::bsp_stack::refusal_name(ist_guards.first_refusal),
+        crate::interrupts::DOUBLE_FAULT_STACK_SIZE / 1024,
+        crate::interrupts::IST_GUARD_SIZE / 1024,
+    ));
     #[cfg(feature = "ap-stack-guard-overflow-smoke")]
     if let Some((index, _)) = cpus.iter().enumerate().find(|(_, cpu)| cpu.lapic_id != bsp_lapic_id) {
         ap_stack::overflow::choose(index);

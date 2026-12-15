@@ -24,14 +24,97 @@ use crate::serial;
 use crate::smp::MAX_BOOT_CPUS;
 
 const DOUBLE_FAULT_IST_INDEX: u16 = 0;
-const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
+pub const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
 
-#[repr(align(16))]
-struct AlignedStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+pub const IST_GUARD_SIZE: usize = crate::ap_stack::GUARD_SIZE;
+
+/// One #DF IST slot (ADR-0180): a page-aligned guard page, then the
+/// stack. The guard is removed from the live kernel mapping before the
+/// stack can be used, so a #DF handler that overflows faults on the
+/// guard instead of writing into the slot below.
+#[repr(C, align(4096))]
+struct AlignedStack {
+    guard: [u8; IST_GUARD_SIZE],
+    stack: [u8; DOUBLE_FAULT_STACK_SIZE],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<AlignedStack>() == IST_GUARD_SIZE + DOUBLE_FAULT_STACK_SIZE);
+    assert!(core::mem::offset_of!(AlignedStack, stack) == IST_GUARD_SIZE);
+    assert!(DOUBLE_FAULT_STACK_SIZE % IST_GUARD_SIZE == 0);
+};
+
+impl AlignedStack {
+    const fn new() -> Self {
+        Self { guard: [0; IST_GUARD_SIZE], stack: [0; DOUBLE_FAULT_STACK_SIZE] }
+    }
+}
 
 // SAFETY: the stack is referenced only by its raw address. It is exclusively
 // used by the CPU for double-fault handling; never read/written through Rust.
-static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
+static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack::new();
+
+/// Lowest byte of the BSP's #DF IST stack (just above its guard page).
+fn bsp_ist_bottom() -> usize {
+    // SAFETY: address calculation only; no reference to the live stack.
+    unsafe { core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.stack) }.cast::<u8>() as usize
+}
+
+fn bsp_ist_guard() -> usize {
+    // SAFETY: address calculation only; the guard page is never accessed.
+    unsafe { core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.guard) }.cast::<u8>() as usize
+}
+
+fn ap_ist_guard(index: usize) -> Option<usize> {
+    if index >= MAX_BOOT_CPUS { return None; }
+    // SAFETY: address calculation only; the guard page is never accessed.
+    Some(unsafe { core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index].guard) }.cast::<u8>() as usize)
+}
+
+fn ap_ist_bottom(index: usize) -> Option<usize> {
+    ap_ist_guard(index)?.checked_add(IST_GUARD_SIZE)
+}
+
+/// ADR-0180: remove the guard page under the BSP's #DF IST stack from
+/// the active page tables and read back that it is gone and the stack's
+/// first and last pages are still mapped. The HHDM alias of the same
+/// frame stays mapped and is not guarded.
+///
+/// # Safety
+/// BSP only, IF=0, before any AP is started, after `initialize`.
+pub unsafe fn guard_bsp_ist(hhdm_offset: Option<u64>) -> Result<(), crate::ap_stack::GuardRefusal> {
+    let offset = hhdm_offset.ok_or(crate::ap_stack::GuardRefusal::BadSlot)?;
+    // SAFETY: forwarded contract; the guard page is BSS nothing uses.
+    unsafe { crate::ap_stack::guard_below_stack(offset, bsp_ist_guard(), DOUBLE_FAULT_STACK_SIZE) }
+}
+
+/// ADR-0180: the same for each listed AP's #DF IST slot.
+///
+/// # Safety
+/// BSP only, IF=0, before any AP is started.
+pub unsafe fn guard_ap_ists(
+    hhdm_offset: u64,
+    slots: impl Iterator<Item = usize>,
+) -> crate::ap_stack::GuardReport {
+    let mut report = crate::ap_stack::GuardReport { slots: 0, guarded: 0, first_refusal: None };
+    for index in slots {
+        report.slots += 1;
+        let result = match ap_ist_guard(index) {
+            // SAFETY: forwarded contract; each guard page is BSS nothing uses.
+            Some(guard) => unsafe {
+                crate::ap_stack::guard_below_stack(hhdm_offset, guard, DOUBLE_FAULT_STACK_SIZE)
+            },
+            None => Err(crate::ap_stack::GuardRefusal::BadSlot),
+        };
+        match result {
+            Ok(()) => report.guarded += 1,
+            Err(refusal) => {
+                report.first_refusal.get_or_insert(refusal);
+            }
+        }
+    }
+    report
+}
 
 /// One-time boot storage. No other CPU or interrupt handler may initialize it.
 struct BootCell<T>(UnsafeCell<MaybeUninit<T>>);
@@ -92,7 +175,7 @@ struct ApIstBank(UnsafeCell<[AlignedStack; MAX_BOOT_CPUS]>);
 unsafe impl Sync for ApIstBank {}
 
 static AP_IST_BANK: ApIstBank =
-    ApIstBank(UnsafeCell::new([const { AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]) }; MAX_BOOT_CPUS]));
+    ApIstBank(UnsafeCell::new([const { AlignedStack::new() }; MAX_BOOT_CPUS]));
 static AP_TSS: [BootCell<TaskStateSegment>; MAX_BOOT_CPUS] =
     [const { BootCell::new() }; MAX_BOOT_CPUS];
 static AP_GDT: [BootCell<GlobalDescriptorTable>; MAX_BOOT_CPUS] =
@@ -127,8 +210,8 @@ pub fn initialize_secondary(index: usize) -> bool {
 
     // SAFETY: index validated, each AP owns one slot and writes only its
     // private exception stack. Address belongs to permanent kernel BSS.
-    let stack_address = unsafe {
-        core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index]) as usize
+    let Some(stack_address) = ap_ist_bottom(index) else {
+        return false;
     };
     let stack_top = stack_address + DOUBLE_FAULT_STACK_SIZE;
     let mut tss = TaskStateSegment::new();
@@ -264,7 +347,7 @@ pub fn initialize() {
     // Interrupts remain off until an APIC/PIC routing/EOI design exists.
     x86_64::instructions::interrupts::disable();
 
-    let stack_base = (&raw mut DOUBLE_FAULT_STACK).cast::<u8>() as usize;
+    let stack_base = bsp_ist_bottom();
     let stack_top = stack_base + DOUBLE_FAULT_STACK_SIZE;
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
@@ -509,8 +592,8 @@ fn stack_top_check(base: usize, top: usize) -> bool {
     base != 0 && base % 16 == 0 && top % 16 == 0
         && top > base && top - base == USER_RSP0_STACK_SIZE
         && {
-            let ist = (&raw const DOUBLE_FAULT_STACK).cast::<u8>() as usize;
-            let ist_end = ist + DOUBLE_FAULT_STACK_SIZE;
+            let ist = bsp_ist_guard();
+            let ist_end = bsp_ist_bottom() + DOUBLE_FAULT_STACK_SIZE;
             top <= ist || base >= ist_end
         }
 }
@@ -598,6 +681,10 @@ extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) ->
     if crate::bsp_stack::overflow::armed() {
         bsp_stack_overflow_report(&frame, code);
     }
+    #[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+    if crate::bsp_stack::overflow::armed() {
+        bsp_ist_overflow(&frame, code);
+    }
     serial::write_fmt(format_args!(
         "WOLFOS_EXCEPTION_DF vector=8 error={:#x} rip={:?}\n",
         code, frame.instruction_pointer
@@ -621,7 +708,7 @@ fn bsp_stack_overflow_report(frame: &InterruptStackFrame, code: u64) -> ! {
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
     let (guard, bottom) = crate::bsp_stack::overflow::guard_range();
     let saved_rsp = frame.stack_pointer.as_u64();
-    let ist_start = (&raw const DOUBLE_FAULT_STACK).cast::<u8>() as u64;
+    let ist_start = bsp_ist_bottom() as u64;
     let ist_end = ist_start + DOUBLE_FAULT_STACK_SIZE as u64;
     if code != 0 { fail("error_code") }
     if !(guard <= cr2 && cr2 < bottom) { fail("cr2_outside_guard") }
@@ -632,6 +719,75 @@ fn bsp_stack_overflow_report(frame: &InterruptStackFrame, code: u64) -> ! {
         cr2 - guard, saved_rsp - bottom
     ));
     serial::qemu_exit_success()
+}
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+static BSP_IST_GUARDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+pub fn record_bsp_ist_guard(guarded: bool) {
+    BSP_IST_GUARDED.store(guarded, Ordering::Release);
+}
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+pub fn bsp_ist_guarded() -> bool {
+    BSP_IST_GUARDED.load(Ordering::Acquire)
+}
+
+/// ADR-0180 smoke. First #DF (the BSP stack overflowed into its guard,
+/// as in ADR-0145): check it, then push from just above the IST stack
+/// bottom into the IST guard page. The #PF for that push cannot be
+/// delivered on the same stack, so the CPU takes #DF again, on a fresh
+/// IST top. Second #DF: pass only for error 0, CR2 inside the IST
+/// guard, the saved RSP at the IST bottom and this handler on the IST
+/// stack. Ends the QEMU run either way.
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+fn bsp_ist_overflow(frame: &InterruptStackFrame, code: u64) -> ! {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_BSP_IST_OVERFLOW_FAIL reason={}\n", reason));
+        crate::halt_forever()
+    };
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
+    let handler_rsp: u64;
+    // SAFETY: reading RSP changes no processor or memory state.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+    let ist_guard = bsp_ist_guard() as u64;
+    let ist_bottom = bsp_ist_bottom() as u64;
+    let ist_top = ist_bottom + DOUBLE_FAULT_STACK_SIZE as u64;
+    let saved_rsp = frame.stack_pointer.as_u64();
+    if code != 0 { fail("error_code") }
+    if !(ist_bottom < handler_rsp && handler_rsp < ist_top) { fail("handler_not_on_ist") }
+    match crate::bsp_stack::overflow::count_fault() {
+        0 => {
+            let (guard, bottom) = crate::bsp_stack::overflow::guard_range();
+            if !(guard <= cr2 && cr2 < bottom) { fail("first_cr2_outside_stack_guard") }
+            let start = ist_bottom + 16;
+            // SAFETY: the handler abandons this frame for good; the second
+            // #DF, delivered on the IST top, ends the run. Only the two
+            // words above the IST bottom are written before the third push
+            // hits the non-present IST guard.
+            unsafe {
+                core::arch::asm!(
+                    "mov rsp, {start}",
+                    "2:",
+                    "push rax",
+                    "jmp 2b",
+                    start = in(reg) start,
+                    options(noreturn)
+                );
+            }
+        }
+        1 => {
+            if !(ist_guard <= cr2 && cr2 < ist_bottom) { fail("cr2_outside_ist_guard") }
+            if !(ist_bottom <= saved_rsp && saved_rsp <= ist_bottom + 16) { fail("saved_rsp_not_at_ist_bottom") }
+            serial::write_fmt(format_args!(
+                "WOLFOS_BSP_IST_OVERFLOW_OK vector=8 error=0 cr2_ist_guard_offset={:#x} saved_rsp_ist_bottom_offset={:#x} handler_on_fresh_ist=1 double_faults=2\n",
+                cr2 - ist_guard, saved_rsp - ist_bottom
+            ));
+            serial::qemu_exit_success()
+        }
+        _ => fail("repeated_double_fault"),
+    }
 }
 
 #[cfg(feature = "exception-smoke")]
@@ -686,7 +842,6 @@ extern "x86-interrupt" fn ap_double_fault(
 #[cfg(feature = "ap-stack-guard-overflow-smoke")]
 pub fn ap_ist_range(index: usize) -> Option<(u64, u64)> {
     if index >= MAX_BOOT_CPUS { return None; }
-    // SAFETY: address calculation only; no reference to the live stack.
-    let start = unsafe { core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index]) as u64 };
+    let start = ap_ist_bottom(index)? as u64;
     Some((start, start + DOUBLE_FAULT_STACK_SIZE as u64))
 }
