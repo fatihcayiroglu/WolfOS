@@ -39,3 +39,13 @@ QEMU IOMMU proof stages, which decode rather than compose messages.
   builds for every feature that compiles these modules. Host tests only;
   emulator evidence comes from the existing MSI, MSI-X, HPET and VT-d IR
   smokes in CI. No hardware claim.
+
+## Update (2026-12-16): AMD-Vi users
+`amdvi_ir::AMDVI_MSI_ADDRESS` is now `msi_address::MSI_ADDRESS_BASE`, with a
+compile-time check that destination mode stays physical (QEMU refuses
+bit 2 set). The AMD-Vi QEMU smoke's compatibility-format message comes from
+`msi_address::fixed_physical`, so its vector and destination are checked by
+the same rule as every other fixed MSI; an APIC ID of 0xff is now refused
+instead of encoded. `vtd_ioapic_stage` keeps its own expression: it decodes
+an I/O APIC remappable RTE (handle bits and format bit, no SHV) and is not
+the same encoding as `msi_address::remappable`.

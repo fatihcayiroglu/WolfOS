@@ -84,7 +84,19 @@ pub const AMDVI_MSI_INDEX_MASK: u32 = 0x7ff;
 /// MSI address Linux programs (`X86_MSI_BASE_ADDRESS_LOW`, high 0):
 /// the start of the window QEMU accepts (`AMDVI_INT_ADDR_FIRST`),
 /// with destination-mode bit 2 clear (QEMU refuses it set).
-pub const AMDVI_MSI_ADDRESS: u64 = 0xfee0_0000;
+pub const AMDVI_MSI_ADDRESS: u64 = msi_address::MSI_ADDRESS_BASE as u64;
+const _: () = assert!(AMDVI_MSI_ADDRESS & 0b100 == 0, "destination mode must be physical");
+
+// The one MSI address encoder (ADR-0202), shared with msi_layout,
+// hpet_timer_plan and the VT-d layouts.
+#[path = "msi_address.rs"]
+#[allow(dead_code)]
+mod msi_address;
+/// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
+/// smoke uses it to show that such a message is dropped by the blocking
+/// table.
+#[allow(unused_imports)]
+pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS
 /// keeps those bits zero, so it uses indices below 256 only.
