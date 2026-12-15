@@ -201,12 +201,18 @@ fn audit_requester_aliases(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct AuditedGroup {
     segment: u16,
+    register_base: u64,
     members: u32,
 }
 
 impl AuditedGroup {
     pub(super) const fn segment(&self) -> u16 {
         self.segment
+    }
+
+    /// The OS-enabled unit that translates every member (ADR-0161).
+    pub(super) const fn register_base(&self) -> u64 {
+        self.register_base
     }
 
     pub(super) const fn members(&self) -> u32 {
@@ -632,7 +638,7 @@ pub(super) fn audit_group(
         audit_requester_aliases(config, segment, bus, device, function)?;
     }
     let members = u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)?;
-    Ok(AuditedGroup { segment, members })
+    Ok(AuditedGroup { segment, register_base: group.register_base, members })
 }
 
 #[cfg(test)]
@@ -882,6 +888,16 @@ mod tests {
         let config = FakeConfig::new(&functions);
         assert_eq!(audit(&vtd_group(&[(0, 3, 0), PEER]), &config), Ok(2));
         assert_eq!(config.writes.get(), 0);
+        // The audit names the unit that translates the group (ADR-0161).
+        let audited = audit_group(
+            &vtd_group(&[(0, 3, 0), PEER]),
+            FirmwareIommuBackend::IntelVtd,
+            TARGET,
+            &units(FirmwareIommuBackend::IntelVtd),
+            &config,
+        )
+        .unwrap();
+        assert_eq!((audited.segment(), audited.register_base()), (SEGMENT, BASE));
     }
 
     #[test]

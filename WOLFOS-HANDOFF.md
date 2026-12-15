@@ -505,6 +505,10 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   admission carries its DMA proof bundle's domain id and the supervisor
   attaches only that id for the epoch (`DmaDomainNotAdmitted`).
   Host-tested only. Open: bind the admission to the IOMMU unit too.
+- feat/driver-admitted-unit (ADR-0161, stacked on ADR-0160): the group
+  audit and its proof keep the translating unit's register base, the
+  admission carries it, and the supervisor attaches only a domain behind
+  that unit. Closes ADR-0160's open item. Host-tested only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

@@ -79,8 +79,8 @@ pub(crate) enum LifecycleError {
     AdmissionForeign,
     /// The attached domain translates another PCI function.
     DmaDomainForeign,
-    /// The attached domain's id is not the one this epoch's admission
-    /// proved isolated (ADR-0160).
+    /// The attached domain's id or IOMMU unit is not the one this epoch's
+    /// admission proved isolated (ADR-0160, ADR-0161).
     DmaDomainNotAdmitted,
     /// The release receipt is for another domain, instance or epoch.
     DmaReleaseMismatch,
@@ -105,6 +105,8 @@ pub(crate) struct DriverInstance {
     dma: Option<DetachTarget>,
     /// The domain id this epoch's admission proved isolated.
     admitted_domain: u16,
+    /// The unit that admission's proof found translating the device.
+    admitted_unit: u64,
     cause: Option<StopCause>,
     faults: [Option<u64>; MAX_FAULTS_IN_WINDOW],
     last_tick: u64,
@@ -128,6 +130,7 @@ impl DriverInstance {
             teardown: None,
             dma: None,
             admitted_domain: admission.dma_domain(),
+            admitted_unit: admission.dma_unit(),
             cause: None,
             faults: [None; MAX_FAULTS_IN_WINDOW],
             last_tick: now,
@@ -205,7 +208,7 @@ impl DriverInstance {
         if !same_function(domain.device(), self.device) {
             return Err(LifecycleError::DmaDomainForeign);
         }
-        if domain.domain_id() != self.admitted_domain {
+        if domain.domain_id() != self.admitted_domain || domain.unit_base() != self.admitted_unit {
             return Err(LifecycleError::DmaDomainNotAdmitted);
         }
         self.record_init_step(InitStep::DmaDomainAttached)?;
@@ -376,6 +379,7 @@ impl DriverInstance {
         self.init = DriverInitTransaction::new(evidence);
         self.applied = 0;
         self.admitted_domain = admission.dma_domain();
+        self.admitted_unit = admission.dma_unit();
         self.cause = None;
         self.phase = Phase::Loading;
         Ok(self.epoch)
@@ -421,7 +425,7 @@ mod tests {
     }
 
     fn evidence(signed: bool) -> DriverAdmission {
-        DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(signed), 1)
+        DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(signed), 1, UNIT)
     }
 
     fn raw_evidence(signed: bool) -> AuthorizationEvidence {
@@ -471,7 +475,7 @@ mod tests {
         let mut production = raw_evidence(true);
         production.dma = DmaIsolationEvidence::denies_all();
         assert_eq!(
-            DriverInstance::load(DriverAdmission::host_test_fixture(DEVICE, 7, production, 1), 0).err(),
+            DriverInstance::load(DriverAdmission::host_test_fixture(DEVICE, 7, production, 1, UNIT), 0).err(),
             Some(LifecycleError::Unauthorized(DriverError::IsolationUnavailable)),
         );
     }
@@ -769,8 +773,8 @@ mod tests {
         instance.finish_stop(&ledger, 1).unwrap();
         let other_function = PciLocation { function: 1, ..DEVICE };
         for foreign in [
-            DriverAdmission::host_test_fixture(other_function, 7, raw_evidence(true), 1),
-            DriverAdmission::host_test_fixture(DEVICE, 8, raw_evidence(true), 1),
+            DriverAdmission::host_test_fixture(other_function, 7, raw_evidence(true), 1, UNIT),
+            DriverAdmission::host_test_fixture(DEVICE, 8, raw_evidence(true), 1, UNIT),
         ] {
             assert_eq!(instance.restart(foreign, 1), Err(LifecycleError::AdmissionForeign));
         }
@@ -790,7 +794,7 @@ mod tests {
         // The new epoch's proof covers domain 2; the earlier epoch's id
         // is no longer admitted.
         instance
-            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2), 1)
+            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT), 1)
             .unwrap();
         for step in &INIT_SEQUENCE[..4] {
             instance.record_init(*step).unwrap();
@@ -799,8 +803,33 @@ mod tests {
             instance.record_dma_attached(target(PCI, 1)),
             Err(LifecycleError::DmaDomainNotAdmitted),
         );
+        // The admitted id behind another IOMMU unit is not admitted.
+        let other_unit = DetachTarget::host_test_fixture(UNIT + 0x1000, IommuFamily::IntelVtd, PCI, 2);
+        assert_eq!(
+            instance.record_dma_attached(other_unit),
+            Err(LifecycleError::DmaDomainNotAdmitted),
+        );
         assert_eq!(instance.attached_domain(), None);
         instance.record_dma_attached(target(PCI, 2)).unwrap();
         assert_eq!(instance.attached_domain(), Some(target(PCI, 2)));
+
+        // A later epoch admitted behind another unit refuses the earlier
+        // epoch's unit.
+        instance.record_init(InitStep::BusMasterEnabled).unwrap();
+        instance.mark_running().unwrap();
+        instance.stop(StopCause::Unload, 2).unwrap();
+        tear_down(&mut instance);
+        instance.finish_stop(&ledger, 2).unwrap();
+        instance
+            .restart(DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 2, UNIT + 0x1000), 2)
+            .unwrap();
+        for step in &INIT_SEQUENCE[..4] {
+            instance.record_init(*step).unwrap();
+        }
+        assert_eq!(
+            instance.record_dma_attached(target(PCI, 2)),
+            Err(LifecycleError::DmaDomainNotAdmitted),
+        );
+        instance.record_dma_attached(other_unit).unwrap();
     }
 }

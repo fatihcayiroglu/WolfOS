@@ -411,6 +411,8 @@ pub struct DriverAdmission {
     /// The DMA domain id the admission's proof bundle was collected for
     /// (ADR-0160).
     dma_domain: u16,
+    /// The IOMMU unit that proof found translating the device (ADR-0161).
+    dma_unit: u64,
 }
 
 impl DriverAdmission {
@@ -432,6 +434,11 @@ impl DriverAdmission {
         self.dma_domain
     }
 
+    /// The unit whose translation the DMA proof covered (ADR-0161).
+    pub const fn dma_unit(&self) -> u64 {
+        self.dma_unit
+    }
+
     /// Host-test fixture for supervisor tests. Not compiled into the kernel.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(
@@ -439,12 +446,14 @@ impl DriverAdmission {
         driver_id: u32,
         evidence: AuthorizationEvidence,
         dma_domain: u16,
+        dma_unit: u64,
     ) -> Self {
         Self {
             location,
             selected: SelectedDriver { driver_id, release_sequence: 1, abi_version: 1 },
             evidence,
             dma_domain,
+            dma_unit,
         }
     }
 }
@@ -563,6 +572,7 @@ pub(crate) fn admit_selected_driver<const N: usize>(
         selected,
         evidence,
         dma_domain: bundle.domain(),
+        dma_unit: bundle.unit_base(),
     })
 }
 
@@ -1059,11 +1069,13 @@ mod dma_proof {
         }
     }
 
-    /// Isolation-group proof bound to one segment: every device in the
-    /// group was checked to be isolated in that segment's IOMMU.
+    /// Isolation-group proof bound to one segment and the one IOMMU unit
+    /// that translates the group (ADR-0161): every device in the group
+    /// was checked to be isolated behind that unit.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) struct GroupIsolationProof {
         segment: u16,
+        register_base: u64,
         isolated: u32,
         checked: u32,
     }
@@ -1072,24 +1084,30 @@ mod dma_proof {
         /// Mint only from a passed group audit: the segment and the
         /// member count come from the audit, not from the caller.
         pub(super) const fn from_audit(audit: &AuditedGroup) -> Result<Self, DriverError> {
-            Self::mint(audit.segment(), audit.members(), audit.members())
+            Self::mint(audit.segment(), audit.register_base(), audit.members(), audit.members())
         }
 
         /// Host-test fixtures only (ADR-0134).
         #[cfg(test)]
         pub(super) const fn validate(
             segment: u16,
+            register_base: u64,
             isolated: u32,
             checked: u32,
         ) -> Result<Self, DriverError> {
-            Self::mint(segment, isolated, checked)
+            Self::mint(segment, register_base, isolated, checked)
         }
 
-        const fn mint(segment: u16, isolated: u32, checked: u32) -> Result<Self, DriverError> {
-            if !complete(isolated, checked) {
+        const fn mint(
+            segment: u16,
+            register_base: u64,
+            isolated: u32,
+            checked: u32,
+        ) -> Result<Self, DriverError> {
+            if register_base == 0 || !complete(isolated, checked) {
                 return Err(DriverError::IsolationUnavailable);
             }
-            Ok(Self { segment, isolated, checked })
+            Ok(Self { segment, register_base, isolated, checked })
         }
 
         const fn is_complete(&self) -> bool {
@@ -1177,6 +1195,11 @@ mod dma_proof {
 
         pub const fn domain(&self) -> u16 {
             self.domain
+        }
+
+        /// The unit that translates the bound device's isolation group.
+        pub const fn unit_base(&self) -> u64 {
+            self.group.register_base
         }
 
         pub const fn ledger_id(&self) -> u64 {
@@ -2158,6 +2181,8 @@ mod tests {
         }
     }
 
+    const PROOF_UNIT: u64 = 0xfec1_0000;
+
     fn full_proof_bundle<const N: usize>(
         ledger: &ResourceLedger<N>,
         domain_lease: ResourceLease,
@@ -2172,7 +2197,7 @@ mod tests {
             TablesValidated::validate(1, 1).unwrap(),
             UnitEnableProof::validate(1, 1).unwrap(),
             InterruptRemapProof::validate(1, 1).unwrap(),
-            GroupIsolationProof::validate(domain_lease.owner().segment, 1, 1).unwrap(),
+            GroupIsolationProof::validate(domain_lease.owner().segment, PROOF_UNIT, 1, 1).unwrap(),
             MappingsValidated::validate(1, 1).unwrap(),
         )
         .unwrap()
@@ -2249,6 +2274,7 @@ mod tests {
         assert_eq!(admission.location(), DEVICE_A);
         assert_eq!(admission.driver(), authorized);
         assert_eq!(admission.dma_domain(), 3);
+        assert_eq!(admission.dma_unit(), PROOF_UNIT);
         let mut instance = driver_lifecycle::DriverInstance::load(admission, 0).unwrap();
         assert_eq!((instance.device(), instance.driver_id()), (DEVICE_A, 7));
         // Only the domain id the DMA proof covered may be attached
@@ -2267,19 +2293,21 @@ mod tests {
             device: DEVICE_A.device,
             function: DEVICE_A.function,
         };
-        let attached = |id| {
+        let attached = |unit, id| {
             crate::dma_protection::DetachTarget::host_test_fixture(
-                0xfed9_0000,
+                unit,
                 crate::dma_protection::IommuFamily::IntelVtd,
                 pci,
                 id,
             )
         };
-        assert_eq!(
-            instance.record_dma_attached(attached(4)),
-            Err(driver_lifecycle::LifecycleError::DmaDomainNotAdmitted),
-        );
-        instance.record_dma_attached(attached(3)).unwrap();
+        for (unit, id) in [(PROOF_UNIT, 4), (PROOF_UNIT + 0x1000, 3)] {
+            assert_eq!(
+                instance.record_dma_attached(attached(unit, id)),
+                Err(driver_lifecycle::LifecycleError::DmaDomainNotAdmitted),
+            );
+        }
+        instance.record_dma_attached(attached(PROOF_UNIT, 3)).unwrap();
         assert_eq!(
             admit_selected_driver(
                 &[trusted], &binding, &verified, &token, &mut store, &ledger,
@@ -2574,8 +2602,11 @@ mod tests {
         assert!(UnitEnableProof::validate(1, 0).is_err());
         assert!(InterruptRemapProof::validate(2, 1).is_err());
         assert!(MappingsValidated::validate(1, 2).is_err());
-        assert!(GroupIsolationProof::validate(0, 0, 1).is_err());
-        assert!(GroupIsolationProof::validate(0, 1, 2).is_err());
+        assert!(GroupIsolationProof::validate(0, PROOF_UNIT, 0, 1).is_err());
+        assert!(GroupIsolationProof::validate(0, PROOF_UNIT, 1, 2).is_err());
+        // A proof that names no translating unit is refused (ADR-0161).
+        assert!(GroupIsolationProof::validate(0, 0, 1, 1).is_err());
+        assert!(GroupIsolationProof::validate(0, PROOF_UNIT, 1, 1).is_ok());
 
         // Kernel minting goes through the sealed producers only
         // (ADR-0134): a stale or partial token refuses.
@@ -2612,7 +2643,7 @@ mod tests {
                 TablesValidated::validate(1, 1).unwrap(),
                 UnitEnableProof::validate(1, 1).unwrap(),
                 InterruptRemapProof::validate(1, 1).unwrap(),
-                GroupIsolationProof::validate(DEVICE_A.segment, 1, 1).unwrap(),
+                GroupIsolationProof::validate(DEVICE_A.segment, PROOF_UNIT, 1, 1).unwrap(),
                 MappingsValidated::validate(1, 1).unwrap(),
             )
         };
@@ -2650,7 +2681,7 @@ mod tests {
                 t,
                 u,
                 i,
-                GroupIsolationProof::validate(DEVICE_A.segment + 1, 1, 1).unwrap(),
+                GroupIsolationProof::validate(DEVICE_A.segment + 1, PROOF_UNIT, 1, 1).unwrap(),
                 m,
             ),
             Err(DriverError::IsolationUnavailable),
