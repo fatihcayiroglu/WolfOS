@@ -85,6 +85,63 @@ compile_error!("ioapic-ap-irq-smoke must be built alone: it owns vector 0x41, th
     )
 ))]
 compile_error!("msix-affinity-smoke must be built alone: it owns vectors 0x51..=0x54, the device slots and the AP wait loop");
+// The work-stealing proof owns the APs after boot through the same
+// `secondary_wait` continuation.
+#[cfg(all(
+    feature = "ap-steal-smoke",
+    any(
+        feature = "msix-affinity-smoke",
+        feature = "ioapic-ap-irq-smoke",
+        feature = "ioapic-irq-smoke",
+        feature = "edu-msi-smoke",
+        feature = "ps2-graphics-ioapic-smoke",
+        feature = "ap-ipi-smoke",
+        feature = "tlb-shootdown-hardware-smoke",
+        feature = "smp-retirement-ipi-hardware-smoke",
+        feature = "user-elf-smp-ipi-retire-smoke",
+        feature = "ap-local-timer-smoke",
+        feature = "ap-smp-preempt-smoke",
+        feature = "ap-remote-work-smoke",
+        feature = "ap-handoff-smoke",
+        feature = "ap-stack-migrate-smoke",
+        feature = "ap-irq-migrate-smoke",
+        feature = "ap-runqueue-smoke",
+        feature = "ap-ring3-hardware-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "timer-smoke",
+        feature = "ps2-graphics-irq-smoke"
+    )
+))]
+compile_error!("ap-steal-smoke must be built alone: it owns the AP time after boot and the one secondary_wait continuation");
+// The preemptive work-stealing scheduler proof owns the APs, their local
+// timers and the AP-migrate timer entry after boot.
+#[cfg(all(
+    feature = "ap-sched-smoke",
+    any(
+        feature = "ap-steal-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "ioapic-ap-irq-smoke",
+        feature = "ioapic-irq-smoke",
+        feature = "edu-msi-smoke",
+        feature = "ps2-graphics-ioapic-smoke",
+        feature = "ap-ipi-smoke",
+        feature = "tlb-shootdown-hardware-smoke",
+        feature = "smp-retirement-ipi-hardware-smoke",
+        feature = "user-elf-smp-ipi-retire-smoke",
+        feature = "ap-local-timer-smoke",
+        feature = "ap-smp-preempt-smoke",
+        feature = "ap-remote-work-smoke",
+        feature = "ap-handoff-smoke",
+        feature = "ap-stack-migrate-smoke",
+        feature = "ap-irq-migrate-smoke",
+        feature = "ap-runqueue-smoke",
+        feature = "ap-ring3-hardware-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "timer-smoke",
+        feature = "ps2-graphics-irq-smoke"
+    )
+))]
+compile_error!("ap-sched-smoke must be built alone: it owns the AP time, the AP-local timers and the AP-migrate timer entry after boot");
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -146,6 +203,16 @@ mod msix_affinity_smoke;
 mod msix_affinity_plan;
 #[cfg(feature = "msix-affinity-smoke")]
 mod irq_affinity;
+#[cfg(feature = "ap-steal-smoke")]
+mod ap_steal_smoke;
+// Each proof uses part of the deque's API; host tests cover all of it.
+#[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
+#[allow(dead_code)]
+mod steal_deque;
+#[cfg(feature = "ap-sched-smoke")]
+mod smp_sched;
+#[cfg(feature = "ap-sched-smoke")]
+mod ap_sched_smoke;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
@@ -465,12 +532,12 @@ mod ap_ring3_hardware_smoke;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
 mod ipi_layout;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
 mod ap_ipi_smoke;
 #[cfg(feature = "tlb-shootdown-hardware-smoke")]
 mod tlb_shootdown_hardware_smoke;
@@ -479,11 +546,11 @@ mod user_elf_smp_ipi_retire_smoke;
 #[cfg(any(feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke",
            feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
 mod task_handoff;
-#[cfg(any(feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+#[cfg(any(feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
 mod migrating_stack_contract;
 #[cfg(feature = "ap-stack-migrate-smoke")]
 mod ap_stack_migrate_smoke;
-#[cfg(feature = "ap-irq-migrate-smoke")]
+#[cfg(any(feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke"))]
 mod ap_irq_migrate_entry;
 #[cfg(feature = "ap-irq-migrate-smoke")]
 mod ap_irq_migrate_smoke;
@@ -531,13 +598,13 @@ mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
-           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
 mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -547,7 +614,7 @@ mod apic_timer_smoke;
 mod irq_frame_observation;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-smp-preempt-smoke",
-           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
 mod kernel_trap_frame;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1446,7 +1513,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
     if !ap_ipi_smoke::prepare_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
         serial::write_line("WOLFOS_AP_IPI_ERROR cannot_prepare_xapic");
         halt_forever();
@@ -1475,6 +1542,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "msix-affinity-smoke")]
     if !msix_affinity_smoke::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
         serial::write_line("WOLFOS_MSIX_AFFINITY_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ap-steal-smoke")]
+    if !ap_steal_smoke::verify_bsp(mp.bsp_lapic_id, mp.cpus()) {
+        serial::write_line("WOLFOS_AP_STEAL_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ap-sched-smoke")]
+    if !ap_sched_smoke::verify_bsp(mp.bsp_lapic_id, mp.cpus()) {
+        serial::write_line("WOLFOS_AP_SCHED_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "smp-address-space-retirement-smoke")]
