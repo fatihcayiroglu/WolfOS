@@ -331,6 +331,33 @@ impl crate::iommu_backend::TableFrameOracle for KernelFrames {
     }
 }
 
+// SAFETY: each page is a fresh frame the allocator just marked used,
+// reached at the HHDM offset Limine mapped all usable RAM at, so it is
+// valid, page-aligned and touched by nobody else until `free_frame`
+// takes it back; `free_frame` refuses unmanaged and already-free frames.
+unsafe impl crate::iommu_backend::TablePageSource for KernelFrames {
+    fn allocate(
+        &mut self,
+    ) -> Option<(core::ptr::NonNull<crate::iommu_backend::IommuTablePage>, u64)> {
+        let (physical, hhdm) = FRAMES.with(|state| {
+            let physical = state.allocate()?;
+            Some((physical, state.hhdm_offset))
+        })?;
+        let page = hhdm
+            .checked_add(physical)
+            .and_then(|address| usize::try_from(address).ok())
+            .and_then(|address| core::ptr::NonNull::new(address as *mut _));
+        if page.is_none() {
+            let _ = free_frame(physical);
+        }
+        Some((page?, physical))
+    }
+
+    fn release(&mut self, physical: u64) -> bool {
+        free_frame(physical).is_ok()
+    }
+}
+
 pub fn statistics() -> Statistics {
     FRAMES.with(|state| state.stats())
 }

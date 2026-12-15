@@ -308,7 +308,7 @@ QI_DETACHED_FIELDS = re.compile(
     r"fault_cleared=1 bme=0"
 )
 QI_RETIRED = ("WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED domain=1 outstanding=0 "
-              "released_only_after_detach=1 reused=1")
+              "released_only_after_detach=1 reused=1 table_frames_released=4")
 TE_OFF_UNDER_IR = "WOLFOS_QEMU_IOMMU_TE_OFF_UNDER_IR"
 TE_OFF_LINE = (f"{TE_OFF_UNDER_IR} gsts=0x47000000 tes=0 qies=1 irtps=1 ires=1 "
                "target_released=1 bme=0")

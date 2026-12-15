@@ -26,7 +26,7 @@ use crate::dma_protection::{
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
-    PciFunction, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
+    PciFunction, PinnedTableFrames, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
     VtdRootTableVerified,
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
     install_vtd_irte, remove_vtd_irte,
@@ -1354,16 +1354,17 @@ fn verify_translation_under_ir(
         {
             return Err(SetupError::Device);
         }
-        let second_level = [
-            allocate_test_table_page(stage.hhdm)?,
-            allocate_test_table_page(stage.hhdm)?,
-            allocate_test_table_page(stage.hhdm)?,
-            allocate_test_table_page(stage.hhdm)?,
-        ];
-        let physical_pages = second_level.each_ref().map(|frame| frame.physical);
-        // SAFETY: exclusive, aligned PMM pages reached through the HHDM,
-        // borrowed one by one so they need not be contiguous.
-        let mut pages = second_level.map(|frame| unsafe { &mut *frame.virtual_page.as_ptr() });
+        if stage.endpoint.unit_base() != unit.register_base {
+            return Err(SetupError::Device);
+        }
+        let domain_id = lease.domain_id();
+        let mut domain = DmaDomain::<1>::new(&stage.endpoint, lease, 48)?;
+        // ADR-0170: the second-level frames are pinned for this domain and
+        // go back to the PMM only with its id's release receipt.
+        let mut second_level =
+            PinnedTableFrames::<4>::acquire(&mut pmm::KernelFrames, domain.detach_target())?;
+        let physical_pages = *second_level.physical();
+        let mut pages = second_level.pages_mut();
         let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, stage.width)?;
         let target = allocate_test_table_page(stage.hhdm)?;
         target_frame = Some(target.physical);
@@ -1372,11 +1373,6 @@ fn verify_translation_under_ir(
             // SAFETY: the exclusive target page is not yet mapped for DMA.
             unsafe { bytes.add(index).write_volatile(value) };
         }
-        if stage.endpoint.unit_base() != unit.register_base {
-            return Err(SetupError::Device);
-        }
-        let domain_id = lease.domain_id();
-        let mut domain = DmaDomain::<1>::new(&stage.endpoint, lease, 48)?;
         let attach_gsts = platform.read32(VTD_REG_GSTS)?;
         let attached = attach_vtd_domain_queued(
             owner, platform, unit, &stage.root, ir, stage.root_table, stage.context_table, device,
@@ -1529,14 +1525,21 @@ fn verify_translation_under_ir(
             fault_address,
             VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT,
         ));
-        let _receipt = stage.domain_ids.release(retired, detached)?;
+        let receipt = stage.domain_ids.release(retired, detached)?;
+        // Only now can the IOMMU no longer reach the second-level frames.
+        let frames_released = second_level
+            .release(&mut pmm::KernelFrames, &receipt)
+            .map_err(|_| SetupError::Device)?;
+        if frames_released != physical_pages.len() {
+            return Err(SetupError::Device);
+        }
         let reused = stage.domain_ids.allocate()?;
         if reused.domain_id() != domain_id {
             return Err(SetupError::Device);
         }
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED domain={} outstanding=0 released_only_after_detach=1 reused=1\n",
-            domain_id,
+            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_RETIRED domain={} outstanding=0 released_only_after_detach=1 reused=1 table_frames_released={}\n",
+            domain_id, frames_released,
         ));
         translating = false;
         let gsts =

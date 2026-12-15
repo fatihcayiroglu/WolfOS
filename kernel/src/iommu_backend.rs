@@ -5,8 +5,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
 use crate::dma_protection::{
-    DetachTarget, DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest,
-    IommuFamily, PciDevice,
+    DetachTarget, DmaPermissions as PolicyPermissions, DomainIdReleased, InvalidationKind,
+    InvalidationRequest, IommuFamily, PciDevice,
 };
 
 const PAGE_SIZE: u64 = 4096;
@@ -3302,6 +3302,110 @@ impl IommuTablePage {
 impl Default for IommuTablePage {
     fn default() -> Self {
         Self::zeroed()
+    }
+}
+
+/// Where IOMMU table pages come from (ADR-0170). In the kernel this is
+/// the physical frame allocator, reached through its direct map.
+///
+/// # Safety
+///
+/// Each page `allocate` returns must be a valid, page-aligned
+/// `IommuTablePage` that nothing else reads or writes until it is
+/// passed back to `release`, and the returned physical address must be
+/// the frame behind it. `release` must refuse a frame it does not
+/// currently hold as allocated, so a second release of one frame fails.
+pub unsafe trait TablePageSource {
+    fn allocate(&mut self) -> Option<(NonNull<IommuTablePage>, u64)>;
+    fn release(&mut self, physical: u64) -> bool;
+}
+
+/// `N` table pages held for one DMA domain for as long as the IOMMU may
+/// walk them (ADR-0170). The frames go back to their source only with
+/// the release receipt of that domain's id ([`DomainIdReleased`]),
+/// which exists only after the device was detached and the unit's
+/// context and translation caches were flushed. Dropping the set
+/// without that receipt keeps the frames out of the allocator for
+/// good: a frame the IOMMU might still reach is never reused.
+#[must_use = "table frames are pinned until released with the domain's receipt"]
+pub struct PinnedTableFrames<const N: usize> {
+    pages: [NonNull<IommuTablePage>; N],
+    physical: [u64; N],
+    target: DetachTarget,
+}
+
+impl<const N: usize> PinnedTableFrames<N> {
+    /// Take `N` zeroed pages from `source` for the domain `target`
+    /// names. All or nothing: on a short or inconsistent source the
+    /// pages already taken (never published) go straight back.
+    pub fn acquire(
+        source: &mut impl TablePageSource,
+        target: DetachTarget,
+    ) -> Result<Self, IommuError> {
+        if N == 0 {
+            return Err(IommuError::InvalidPage);
+        }
+        let mut pages = [NonNull::<IommuTablePage>::dangling(); N];
+        let mut physical = [0_u64; N];
+        for index in 0..N {
+            let taken = source.allocate();
+            let refusal = match taken {
+                None => Some(IommuError::TableFull),
+                Some((page, address)) => {
+                    let duplicate = (0..index)
+                        .any(|seen| physical[seen] == address || pages[seen] == page);
+                    if address == 0 || address & (PAGE_SIZE - 1) != 0 || duplicate {
+                        // The source broke its contract: this page is
+                        // neither kept nor handed back, since giving it
+                        // back could free a frame another page still is.
+                        Some(IommuError::InvalidPage)
+                    } else {
+                        pages[index] = page;
+                        physical[index] = address;
+                        None
+                    }
+                }
+            };
+            if let Some(error) = refusal {
+                for &address in &physical[..index] {
+                    source.release(address);
+                }
+                return Err(error);
+            }
+            // SAFETY: the source hands out each page exclusively.
+            unsafe { pages[index].as_ptr().write(IommuTablePage::zeroed()) };
+        }
+        Ok(Self { pages, physical, target })
+    }
+
+    pub const fn physical(&self) -> &[u64; N] {
+        &self.physical
+    }
+
+    pub const fn target(&self) -> DetachTarget {
+        self.target
+    }
+
+    /// The pages, to build tables over. Borrowing the set keeps it
+    /// alive, and released, for as long as any table uses them.
+    pub fn pages_mut(&mut self) -> [&mut IommuTablePage; N] {
+        // SAFETY: the pages are distinct (checked at acquire) and owned
+        // by this set, and `&mut self` excludes every other borrow.
+        self.pages.map(|page| unsafe { &mut *page.as_ptr() })
+    }
+
+    /// Give the frames back, only for this domain's release receipt.
+    /// A receipt for any other domain returns the set unchanged. Yields
+    /// the number of frames the source accepted.
+    pub fn release(
+        self,
+        source: &mut impl TablePageSource,
+        receipt: &DomainIdReleased,
+    ) -> Result<usize, Self> {
+        if receipt.target() != self.target {
+            return Err(self);
+        }
+        Ok(self.physical.iter().filter(|&&address| source.release(address)).count())
     }
 }
 
@@ -8394,6 +8498,158 @@ mod tests {
         assert!(!device_table.frames_identified(&first_only));
         let moved = FakeFrames { offset: 0, held: &physical };
         assert!(!device_table.frames_identified(&moved));
+    }
+
+    /// Table pages from a fixed pool; records every release.
+    struct PoolSource {
+        pool: Vec<Box<IommuTablePage>>,
+        next: usize,
+        /// Physical address handed out with each pool page.
+        addresses: Vec<u64>,
+        held: Vec<u64>,
+        released: Vec<u64>,
+        /// Hand out the first page object again in place of the second.
+        alias_second: bool,
+    }
+
+    impl PoolSource {
+        fn new(count: usize) -> Self {
+            Self {
+                pool: (0..count).map(|_| Box::new(IommuTablePage::zeroed())).collect(),
+                next: 0,
+                addresses: (0..count as u64).map(|index| 0x40_000 + index * 0x1000).collect(),
+                held: Vec::new(),
+                released: Vec::new(),
+                alias_second: false,
+            }
+        }
+    }
+
+    // SAFETY: each boxed page is handed out once and never touched by
+    // the pool again until released.
+    unsafe impl TablePageSource for PoolSource {
+        fn allocate(&mut self) -> Option<(NonNull<IommuTablePage>, u64)> {
+            let slot = if self.alias_second && self.next == 1 { 0 } else { self.next };
+            if self.next >= self.pool.len() {
+                return None;
+            }
+            let page = &mut self.pool[slot];
+            page.entries[7] = 0xdead_beef; // dirty: acquire must zero it
+            let taken = (NonNull::from(&mut **page), self.addresses[self.next]);
+            self.held.push(taken.1);
+            self.next += 1;
+            Some(taken)
+        }
+        fn release(&mut self, physical: u64) -> bool {
+            let Some(index) = self.held.iter().position(|&held| held == physical) else {
+                return false;
+            };
+            self.held.remove(index);
+            self.released.push(physical);
+            true
+        }
+    }
+
+    fn pin_target(domain_id: u16) -> DetachTarget {
+        DetachTarget::host_test_fixture(
+            0xfed9_0000,
+            IommuFamily::IntelVtd,
+            PciDevice { segment: 0, bus: 0, device: 2, function: 0 },
+            domain_id,
+        )
+    }
+
+    #[test]
+    fn pinned_frames_go_back_only_with_their_own_domains_receipt() {
+        let mut source = PoolSource::new(4);
+        let mut frames = PinnedTableFrames::<4>::acquire(&mut source, pin_target(1)).unwrap();
+        assert_eq!(frames.physical(), &[0x40_000, 0x41_000, 0x42_000, 0x43_000]);
+        assert_eq!(frames.target(), pin_target(1));
+        // Zeroed on acquire, usable as tables, and the tables see them.
+        let physical = *frames.physical();
+        {
+            let mut pages = frames.pages_mut();
+            assert!(pages.iter().all(|page| page.entries.iter().all(|&entry| entry == 0)));
+            let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical, 48).unwrap();
+            tables.map_page(DEVICE, 0x2000, 0x8_0000, DmaPermissions { device_read: true, device_write: false }).unwrap();
+            assert_eq!(tables.root_address(), 0x40_000);
+        }
+        assert_ne!(frames.pages_mut()[0].entries, [0; 512]);
+        // Another domain's receipt, or the same id on another device or
+        // unit, gives the set back untouched and frees nothing.
+        let other_device = DetachTarget::host_test_fixture(
+            0xfed9_0000,
+            IommuFamily::IntelVtd,
+            PciDevice { segment: 0, bus: 0, device: 3, function: 0 },
+            1,
+        );
+        let other_unit = DetachTarget::host_test_fixture(
+            0xfed9_1000,
+            IommuFamily::IntelVtd,
+            PciDevice { segment: 0, bus: 0, device: 2, function: 0 },
+            1,
+        );
+        let mut frames = frames;
+        for target in [pin_target(2), other_device, other_unit] {
+            frames = frames
+                .release(&mut source, &DomainIdReleased::host_test_fixture(target))
+                .unwrap_err();
+            assert!(source.released.is_empty());
+        }
+        // Its own receipt returns every frame, once.
+        assert!(matches!(
+            frames.release(&mut source, &DomainIdReleased::host_test_fixture(pin_target(1))),
+            Ok(4)
+        ));
+        assert_eq!(source.released, [0x40_000, 0x41_000, 0x42_000, 0x43_000]);
+        assert!(source.held.is_empty());
+    }
+
+    #[test]
+    fn pinned_frames_dropped_without_a_receipt_stay_out_of_the_allocator() {
+        let mut source = PoolSource::new(2);
+        drop(PinnedTableFrames::<2>::acquire(&mut source, pin_target(1)).unwrap());
+        assert!(source.released.is_empty());
+        assert_eq!(source.held, [0x40_000, 0x41_000]);
+    }
+
+    #[test]
+    fn pinned_frames_acquire_all_or_nothing() {
+        // A short source: the pages already taken go straight back.
+        let mut source = PoolSource::new(3);
+        assert!(matches!(
+            PinnedTableFrames::<4>::acquire(&mut source, pin_target(1)),
+            Err(IommuError::TableFull)
+        ));
+        assert_eq!(source.released, [0x40_000, 0x41_000, 0x42_000]);
+        assert!(source.held.is_empty());
+        // No frames at all.
+        let mut source = PoolSource::new(1);
+        assert!(matches!(
+            PinnedTableFrames::<0>::acquire(&mut source, pin_target(1)),
+            Err(IommuError::InvalidPage)
+        ));
+        assert_eq!(source.next, 0);
+        // A source repeating a frame, or handing out one that is not a
+        // page: the earlier pages go back, the bad one is not freed.
+        for bad in [0x40_000, 0x41_800, 0] {
+            let mut source = PoolSource::new(3);
+            source.addresses[1] = bad;
+            assert!(matches!(
+                PinnedTableFrames::<3>::acquire(&mut source, pin_target(1)),
+                Err(IommuError::InvalidPage)
+            ));
+            assert_eq!(source.released, [0x40_000], "{bad:#x}");
+            assert_eq!(source.next, 2);
+        }
+        // A source handing out one page object under two frames.
+        let mut source = PoolSource::new(3);
+        source.alias_second = true;
+        assert!(matches!(
+            PinnedTableFrames::<3>::acquire(&mut source, pin_target(1)),
+            Err(IommuError::InvalidPage)
+        ));
+        assert_eq!(source.released, [0x40_000]);
     }
 
     #[test]

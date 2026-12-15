@@ -342,6 +342,7 @@ class TestIommuSmoke(unittest.TestCase):
             (QI_DETACHED_LINE, "fault_cleared=1", "fault_cleared=0"),
             (smoke.QI_RETIRED, "released_only_after_detach=1", "released_only_after_detach=0"),
             (smoke.QI_RETIRED, "reused=1", "reused=0"),
+            (smoke.QI_RETIRED, "table_frames_released=4", "table_frames_released=3"),
             (smoke.TE_OFF_LINE, "gsts=0x47000000", "gsts=0x41000000"),
             (smoke.TE_OFF_LINE, "ires=1", "ires=0"),
             (smoke.TE_OFF_LINE, "target_released=1", "target_released=0"),
