@@ -25,6 +25,12 @@ pub(crate) const MAX_FAULTS_IN_WINDOW: usize = 3;
 pub(crate) const FAULT_WINDOW_TICKS: u64 = 60_000;
 /// Delay before the first restart after a fault; doubles per extra fault.
 pub(crate) const BASE_RESTART_DELAY_TICKS: u64 = 1_000;
+/// A running instance must heartbeat at least this often (ADR-0184).
+pub(crate) const WATCHDOG_TIMEOUT_TICKS: u64 = 5_000;
+/// Width of one interrupt-storm window, in ticks (ADR-0184).
+pub(crate) const STORM_WINDOW_TICKS: u64 = 1_000;
+/// More interrupts than this inside one storm window is a storm.
+pub(crate) const STORM_MAX_INTERRUPTS: u32 = 10_000;
 
 const INIT_SEQUENCE: [InitStep; 6] = [
     InitStep::InterruptsMasked,
@@ -97,6 +103,16 @@ pub(crate) enum LifecycleError {
     /// The logged fault is not this epoch's: another unit, requester or
     /// domain id, or no domain is attached. Nothing changed.
     DmaFaultForeign,
+    /// A watchdog expiry or an interrupt storm is decided by the
+    /// supervisor's own measurement ([`DriverInstance::check_watchdog`],
+    /// [`DriverInstance::interrupt`]), never by a caller's report
+    /// (ADR-0184).
+    FaultNeedsMeasurement,
+    /// The handle is not the current epoch of a running instance.
+    StaleEpoch,
+    /// The heartbeat came after the deadline: the watchdog had already
+    /// expired, so the instance is now stopping instead of renewed.
+    HeartbeatLate,
 }
 
 /// One driver bound to one PCI function. Not `Clone`: there is exactly
@@ -120,6 +136,11 @@ pub(crate) struct DriverInstance {
     faults: [Option<u64>; MAX_FAULTS_IN_WINDOW],
     last_tick: u64,
     restart_not_before: u64,
+    /// While running: the tick after which the watchdog expires.
+    watchdog_deadline: u64,
+    /// While running: start tick and count of the current storm window.
+    storm_window_start: u64,
+    storm_interrupts: u32,
 }
 
 impl DriverInstance {
@@ -149,6 +170,9 @@ impl DriverInstance {
             faults: [None; MAX_FAULTS_IN_WINDOW],
             last_tick: now,
             restart_not_before: 0,
+            watchdog_deadline: 0,
+            storm_window_start: 0,
+            storm_interrupts: 0,
         })
     }
 
@@ -230,15 +254,75 @@ impl DriverInstance {
         Ok(())
     }
 
-    pub(crate) fn mark_running(&mut self) -> Result<(), LifecycleError> {
+    /// Declares the instance running once every init step took effect,
+    /// and arms its watchdog and a fresh storm window from `now`
+    /// (ADR-0184).
+    pub(crate) fn mark_running(&mut self, now: u64) -> Result<(), LifecycleError> {
         if self.phase != Phase::Loading {
             return Err(LifecycleError::WrongPhase(self.phase));
         }
         if self.applied != INIT_SEQUENCE.len() {
             return Err(LifecycleError::InitIncomplete);
         }
+        self.tick(now)?;
+        self.watchdog_deadline = now.saturating_add(WATCHDOG_TIMEOUT_TICKS);
+        self.storm_window_start = now;
+        self.storm_interrupts = 0;
         self.phase = Phase::Running;
         Ok(())
+    }
+
+    /// The driver's proof of life for the current epoch. Renews the
+    /// watchdog only while it has not expired; a late heartbeat stops the
+    /// instance for `WatchdogExpired` instead of reviving it.
+    pub(crate) fn heartbeat(&mut self, epoch: u64, now: u64) -> Result<(), LifecycleError> {
+        if !self.handle_is_live(epoch) {
+            return Err(LifecycleError::StaleEpoch);
+        }
+        self.tick(now)?;
+        if now > self.watchdog_deadline {
+            self.stop_for(StopCause::Fault(FaultKind::WatchdogExpired), now)?;
+            return Err(LifecycleError::HeartbeatLate);
+        }
+        self.watchdog_deadline = now.saturating_add(WATCHDOG_TIMEOUT_TICKS);
+        Ok(())
+    }
+
+    /// The supervisor's periodic check. `Ok(true)` means the deadline had
+    /// passed and the instance is now stopping for `WatchdogExpired`.
+    /// Only a running instance has a watchdog.
+    pub(crate) fn check_watchdog(&mut self, now: u64) -> Result<bool, LifecycleError> {
+        if self.phase != Phase::Running {
+            return Ok(false);
+        }
+        self.tick(now)?;
+        if now <= self.watchdog_deadline {
+            return Ok(false);
+        }
+        self.stop_for(StopCause::Fault(FaultKind::WatchdogExpired), now)?;
+        Ok(true)
+    }
+
+    /// One interrupt the kernel dispatched to this epoch's handler.
+    /// `Ok(true)` means it was more than `STORM_MAX_INTERRUPTS` in the
+    /// current window and the instance is now stopping for
+    /// `InterruptStorm`. An interrupt for a stale epoch or a stopped
+    /// instance is not counted against any driver.
+    pub(crate) fn interrupt(&mut self, epoch: u64, now: u64) -> Result<bool, LifecycleError> {
+        if !self.handle_is_live(epoch) {
+            return Ok(false);
+        }
+        self.tick(now)?;
+        if now - self.storm_window_start >= STORM_WINDOW_TICKS {
+            self.storm_window_start = now;
+            self.storm_interrupts = 0;
+        }
+        self.storm_interrupts += 1;
+        if self.storm_interrupts <= STORM_MAX_INTERRUPTS {
+            return Ok(false);
+        }
+        self.stop_for(StopCause::Fault(FaultKind::InterruptStorm), now)?;
+        Ok(true)
     }
 
     fn faults_in_window(&self, now: u64) -> usize {
@@ -271,12 +355,17 @@ impl DriverInstance {
     /// current teardown plan continues).
     ///
     /// A DMA fault is refused here (`DmaFaultNeedsRecord`); it goes through
-    /// [`Self::dma_fault`] with the IOMMU's own record.
+    /// [`Self::dma_fault`] with the IOMMU's own record. A watchdog expiry
+    /// or interrupt storm is refused too (`FaultNeedsMeasurement`); the
+    /// supervisor decides those from its own measurement (ADR-0184).
     pub(crate) fn stop(&mut self, cause: StopCause, now: u64) -> Result<(), LifecycleError> {
-        if cause == StopCause::Fault(FaultKind::DmaFault) {
-            return Err(LifecycleError::DmaFaultNeedsRecord);
+        match cause {
+            StopCause::Fault(FaultKind::DmaFault) => Err(LifecycleError::DmaFaultNeedsRecord),
+            StopCause::Fault(FaultKind::WatchdogExpired | FaultKind::InterruptStorm) => {
+                Err(LifecycleError::FaultNeedsMeasurement)
+            }
+            _ => self.stop_for(cause, now),
         }
-        self.stop_for(cause, now)
     }
 
     /// Whether `fault` was raised by this instance's device through the
@@ -578,7 +667,7 @@ mod tests {
     fn running(now: u64) -> DriverInstance {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), now).unwrap();
         init_all(&mut instance);
-        instance.mark_running().unwrap();
+        instance.mark_running(now).unwrap();
         instance
     }
 
@@ -597,7 +686,7 @@ mod tests {
                 instance.record_init(step).unwrap();
             }
         }
-        instance.mark_running().unwrap();
+        instance.mark_running(now).unwrap();
         instance
     }
 
@@ -652,7 +741,7 @@ mod tests {
     #[test]
     fn running_needs_every_init_step_in_order() {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
-        assert_eq!(instance.mark_running(), Err(LifecycleError::InitIncomplete));
+        assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
         assert_eq!(
             instance.record_init(InitStep::BusMasterEnabled),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
@@ -661,9 +750,9 @@ mod tests {
             instance.record_init(*step).unwrap();
         }
         instance.record_dma_attached(target(PCI, 1)).unwrap();
-        assert_eq!(instance.mark_running(), Err(LifecycleError::InitIncomplete));
+        assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
         instance.record_init(InitStep::BusMasterEnabled).unwrap();
-        instance.mark_running().unwrap();
+        instance.mark_running(0).unwrap();
         assert_eq!(instance.phase(), Phase::Running);
         assert_eq!(
             instance.record_init(InitStep::InterruptsMasked),
@@ -711,7 +800,7 @@ mod tests {
         let mut instance = running(0);
         let old = instance.epoch();
         assert!(instance.handle_is_live(old));
-        instance.stop(StopCause::Fault(FaultKind::WatchdogExpired), 100).unwrap();
+        instance.stop(StopCause::Fault(FaultKind::Panic), 100).unwrap();
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 100).unwrap();
         assert_eq!(
@@ -725,7 +814,7 @@ mod tests {
         let new = instance.restart(evidence(true), &mut fresh(), 100 + BASE_RESTART_DELAY_TICKS).unwrap();
         assert_eq!(new, old + 1);
         init_all(&mut instance);
-        instance.mark_running().unwrap();
+        instance.mark_running(100 + BASE_RESTART_DELAY_TICKS).unwrap();
         assert!(!instance.handle_is_live(old));
         assert!(instance.handle_is_live(new));
 
@@ -739,6 +828,117 @@ mod tests {
         );
     }
 
+    /// Dispatches interrupts to the current epoch at `now` until the
+    /// supervisor calls it a storm; true when it did at exactly one past
+    /// the limit.
+    fn storm(instance: &mut DriverInstance, now: u64) -> bool {
+        let epoch = instance.epoch();
+        for _ in 0..STORM_MAX_INTERRUPTS {
+            if instance.interrupt(epoch, now) != Ok(false) {
+                return false;
+            }
+        }
+        instance.interrupt(epoch, now) == Ok(true)
+            && instance.cause() == Some(StopCause::Fault(FaultKind::InterruptStorm))
+    }
+
+    #[test]
+    fn watchdog_and_storm_faults_come_only_from_the_supervisors_measurement() {
+        let mut instance = running(10);
+        for kind in [FaultKind::WatchdogExpired, FaultKind::InterruptStorm] {
+            assert_eq!(
+                instance.stop(StopCause::Fault(kind), 11),
+                Err(LifecycleError::FaultNeedsMeasurement),
+            );
+            assert_eq!(instance.phase(), Phase::Running);
+        }
+        // Not running yet: no watchdog, and interrupts are not counted.
+        let mut loading = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        assert_eq!(loading.check_watchdog(1_000_000), Ok(false));
+        assert_eq!(loading.interrupt(loading.epoch(), 1), Ok(false));
+        assert_eq!(loading.heartbeat(loading.epoch(), 1), Err(LifecycleError::StaleEpoch));
+        assert_eq!(loading.phase(), Phase::Loading);
+    }
+
+    #[test]
+    fn the_watchdog_expires_only_after_its_deadline_and_heartbeats_renew_it() {
+        let mut instance = running(10);
+        let epoch = instance.epoch();
+        let deadline = 10 + WATCHDOG_TIMEOUT_TICKS;
+        assert_eq!(instance.check_watchdog(deadline), Ok(false));
+        // A heartbeat at the deadline renews it from that tick.
+        instance.heartbeat(epoch, deadline).unwrap();
+        assert_eq!(instance.check_watchdog(deadline + WATCHDOG_TIMEOUT_TICKS), Ok(false));
+        assert_eq!(instance.heartbeat(epoch + 1, deadline + 1), Err(LifecycleError::StaleEpoch));
+        assert_eq!(instance.check_watchdog(deadline + WATCHDOG_TIMEOUT_TICKS + 1), Ok(true));
+        assert_eq!(instance.phase(), Phase::Stopping);
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::WatchdogExpired)));
+        // Expired once: a later check or heartbeat does not count it again.
+        assert_eq!(instance.check_watchdog(deadline + 2 * WATCHDOG_TIMEOUT_TICKS + 2), Ok(false));
+        assert_eq!(instance.heartbeat(epoch, deadline + 2 * WATCHDOG_TIMEOUT_TICKS + 2), Err(LifecycleError::StaleEpoch));
+        assert_eq!(instance.check_watchdog(0), Ok(false));
+
+        // A heartbeat that comes late stops the instance instead of reviving it.
+        let mut late = running(0);
+        let epoch = late.epoch();
+        assert_eq!(late.heartbeat(epoch, WATCHDOG_TIMEOUT_TICKS + 1), Err(LifecycleError::HeartbeatLate));
+        assert_eq!(late.cause(), Some(StopCause::Fault(FaultKind::WatchdogExpired)));
+        assert_eq!(late.phase(), Phase::Stopping);
+        // And the clock must not run backwards.
+        let mut regressed = running(50);
+        assert_eq!(regressed.check_watchdog(49), Err(LifecycleError::ClockRegressed));
+        assert_eq!(regressed.heartbeat(regressed.epoch(), 49), Err(LifecycleError::ClockRegressed));
+        assert_eq!(regressed.interrupt(regressed.epoch(), 49), Err(LifecycleError::ClockRegressed));
+        assert_eq!(regressed.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn an_interrupt_storm_is_more_than_the_limit_inside_one_window() {
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = running(0);
+        let epoch = instance.epoch();
+        // Exactly the limit in one window is not a storm; the window rolls
+        // over at its width, so the count starts again.
+        for _ in 0..STORM_MAX_INTERRUPTS {
+            assert_eq!(instance.interrupt(epoch, STORM_WINDOW_TICKS - 1), Ok(false));
+        }
+        for _ in 0..STORM_MAX_INTERRUPTS {
+            assert_eq!(instance.interrupt(epoch, STORM_WINDOW_TICKS), Ok(false));
+        }
+        // A stale epoch's interrupt is never counted against the driver.
+        assert_eq!(instance.interrupt(epoch + 1, STORM_WINDOW_TICKS), Ok(false));
+        assert_eq!(instance.phase(), Phase::Running);
+        assert_eq!(instance.interrupt(epoch, 2 * STORM_WINDOW_TICKS - 1), Ok(true));
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::InterruptStorm)));
+        // Once stopping, further interrupts are not counted either.
+        assert_eq!(instance.interrupt(epoch, 2 * STORM_WINDOW_TICKS), Ok(false));
+        tear_down(&mut instance);
+        assert_eq!(instance.finish_stop(&ledger, 2 * STORM_WINDOW_TICKS), Ok(Phase::Stopped));
+        // A restart arms a fresh window and watchdog for the new epoch.
+        let now = 2 * STORM_WINDOW_TICKS + BASE_RESTART_DELAY_TICKS;
+        instance.restart(evidence(true), &mut fresh(), now).unwrap();
+        init_all(&mut instance);
+        instance.mark_running(now).unwrap();
+        assert_eq!(instance.interrupt(instance.epoch(), now), Ok(false));
+        assert_eq!(instance.check_watchdog(now + WATCHDOG_TIMEOUT_TICKS), Ok(false));
+        assert_eq!(instance.check_watchdog(now + WATCHDOG_TIMEOUT_TICKS + 1), Ok(true));
+
+        // The window starts when the instance starts running, not where
+        // an earlier epoch's window left off.
+        let mut instance = running(0);
+        instance.stop(StopCause::Unload, 500).unwrap();
+        tear_down(&mut instance);
+        instance.finish_stop(&ledger, 500).unwrap();
+        instance.restart(evidence(true), &mut fresh(), 500).unwrap();
+        init_all(&mut instance);
+        instance.mark_running(500).unwrap();
+        let epoch = instance.epoch();
+        for _ in 0..STORM_MAX_INTERRUPTS {
+            assert_eq!(instance.interrupt(epoch, 999), Ok(false));
+        }
+        assert_eq!(instance.interrupt(epoch, 500 + STORM_WINDOW_TICKS - 1), Ok(true));
+    }
+
     #[test]
     fn repeated_faults_quarantine_for_the_rest_of_the_boot() {
         let ledger = ResourceLedger::<1>::new();
@@ -746,7 +946,7 @@ mod tests {
         let mut now = 0;
         for round in 0..MAX_FAULTS_IN_WINDOW {
             now += 10;
-            instance.stop(StopCause::Fault(FaultKind::InterruptStorm), now).unwrap();
+            assert!(storm(&mut instance, now));
             tear_down(&mut instance);
             let phase = instance.finish_stop(&ledger, now).unwrap();
             if round + 1 < MAX_FAULTS_IN_WINDOW {
@@ -754,7 +954,7 @@ mod tests {
                 now += BASE_RESTART_DELAY_TICKS << round;
                 instance.restart(evidence(true), &mut fresh(), now).unwrap();
                 init_all(&mut instance);
-                instance.mark_running().unwrap();
+                instance.mark_running(now).unwrap();
             } else {
                 assert_eq!(phase, Phase::Quarantined);
             }
@@ -778,7 +978,7 @@ mod tests {
             now += BASE_RESTART_DELAY_TICKS;
             instance.restart(evidence(true), &mut fresh(), now).unwrap();
             init_all(&mut instance);
-            instance.mark_running().unwrap();
+            instance.mark_running(now).unwrap();
         }
     }
 
@@ -843,7 +1043,7 @@ mod tests {
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         assert_eq!(instance.attached_domain(), Some(target(PCI, 1)));
         instance.record_init(InitStep::BusMasterEnabled).unwrap();
-        instance.mark_running().unwrap();
+        instance.mark_running(0).unwrap();
         assert_eq!(
             instance.record_dma_attached(target(PCI, 1)),
             Err(LifecycleError::WrongPhase(Phase::Running)),
@@ -907,7 +1107,7 @@ mod tests {
             let attached = domain.detach_target();
             instance.record_dma_attached(attached).unwrap();
             instance.record_init(InitStep::BusMasterEnabled).unwrap();
-            instance.mark_running().unwrap();
+            instance.mark_running(now).unwrap();
             instance.stop(StopCause::Unload, now).unwrap();
             instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
             let retired = domain.retire().unwrap();
@@ -991,7 +1191,7 @@ mod tests {
         // A later epoch admitted behind another unit refuses the earlier
         // epoch's unit.
         instance.record_init(InitStep::BusMasterEnabled).unwrap();
-        instance.mark_running().unwrap();
+        instance.mark_running(2).unwrap();
         instance.stop(StopCause::Unload, 2).unwrap();
         tear_down(&mut instance);
         instance.finish_stop(&ledger, 2).unwrap();
