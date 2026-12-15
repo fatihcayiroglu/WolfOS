@@ -21,7 +21,12 @@ ENDPOINT_LINE = (
 )
 RETIRED_LINE = (
     "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain=1 unit=0xfed90000 outstanding=0 released=1 "
-    "released_only_after_revoke=1"
+    "released_only_after_revoke=1 released_only_after_detach=1"
+)
+DETACHED_LINE = (
+    "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain=1 unit=0xfed90000 context_cleared=1 "
+    "context_cache=global iotlb=domain sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 "
+    "context_not_present=1 fault_cleared=1 bme=0 te=0"
 )
 PROGRAM = (
     "WOLFOS_QEMU_IOMMU_PROGRAM_OK root=0x65000 context=0x66000 device=0000:00:02.0 "
@@ -60,7 +65,6 @@ WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:1f.2
 WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0
 {IOTLB_EVIDENCE_LINE}
 {FAULT}
-{RETIRED_LINE}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
 WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0
 {smoke.STALE_SUMMARY}
@@ -68,6 +72,8 @@ WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme
 WOLFOS_QEMU_IOMMU_EDU_DMA_COMPLETE completed=1 polls=1 command=0x0
 WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK edu=00:02.0 iova=0x1000 fsts=0x2 fault_addr=0x1000 frcd=0x... reason=0x6 bme_disabled=1 te_disabled=1 fault_cleared=1
 WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
+{DETACHED_LINE}
+{RETIRED_LINE}
 {smoke.SHUTDOWN}
 {IR_ENABLE_LINE}
 {smoke.IR_REFUSED}
@@ -380,6 +386,7 @@ class TestIommuSmoke(unittest.TestCase):
             RETIRED_LINE.replace("released=1 ", "released=0 "),
             RETIRED_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
             RETIRED_LINE.replace("released_only_after_revoke=1", "released_only_after_revoke=0"),
+            RETIRED_LINE.replace(" released_only_after_detach=1", ""),
             RETIRED_LINE + " extra=1",
         ):
             with self.subTest(bad=bad):
@@ -389,7 +396,36 @@ class TestIommuSmoke(unittest.TestCase):
             RETIRED_LINE, RETIRED_LINE + "\n" + RETIRED_LINE)), 1)
         # Retired before the stale-translation proof: out of order.
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
-            FAULT + "\n" + RETIRED_LINE, RETIRED_LINE + "\n" + FAULT)), 1)
+            RETIRED_LINE + "\n", "").replace(FAULT, RETIRED_LINE + "\n" + FAULT)), 1)
+
+    def test_domain_id_must_be_released_only_after_its_device_was_detached(self):
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(DETACHED_LINE + "\n", "")), 1)
+        for bad in (
+            DETACHED_LINE.replace("reason=0x2", "reason=0x6"),
+            DETACHED_LINE.replace("context_not_present=1", "context_not_present=0"),
+            DETACHED_LINE.replace("context_cache=global", "context_cache=device"),
+            DETACHED_LINE.replace("iotlb=domain", "iotlb=page"),
+            DETACHED_LINE.replace("sealed=1", "sealed=0"),
+            DETACHED_LINE.replace("fault_addr=0x2000", "fault_addr=0x1000"),
+            DETACHED_LINE.replace("fsts=0x2", "fsts=0x3"),
+            DETACHED_LINE.replace("fsts=0x2", "fsts=0x0"),
+            DETACHED_LINE.replace("unit=0xfed90000", "unit=0xfed91000"),
+            DETACHED_LINE.replace("te=0", "te=1"),
+            DETACHED_LINE + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_with_serial(
+                    COMPLETE_SERIAL.replace(DETACHED_LINE, bad)), 1)
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            DETACHED_LINE, DETACHED_LINE + "\n" + DETACHED_LINE)), 1)
+        # Released before the detach, or detached before the isolation
+        # stage that still needs the device's context entry.
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            DETACHED_LINE + "\n" + RETIRED_LINE, RETIRED_LINE + "\n" + DETACHED_LINE)), 1)
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(
+            DETACHED_LINE + "\n", "").replace(PROGRAM, DETACHED_LINE + "\n" + PROGRAM)), 1)
 
     def test_dma_domain_endpoint_must_come_from_the_dmar_resolution(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)

@@ -21,8 +21,8 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
-    DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, InvalidationCompletion,
-    DomainIdAllocator, InvalidationRequest, PciDevice, RevokedDmaRange,
+    DetachTarget, DmaAccess, RetiredDomainId, DmaDomain, DmaError, DmaPermissions as PolicyPermissions,
+    InvalidationCompletion, DomainIdAllocator, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
@@ -30,8 +30,8 @@ use crate::iommu_backend::{
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
     install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
-    enable_vtd_unit_os_after_root_verified, flush_vtd_domain_iotlb, publish_and_verify_vtd_root_table,
-    VtdDmaDrain, VtdIotlbGranularity,
+    detach_vtd_domain, enable_vtd_unit_os_after_root_verified, flush_vtd_domain_iotlb,
+    publish_and_verify_vtd_root_table, VtdDmaDrain, VtdDomainDetached, VtdIotlbGranularity,
     recheck_vtd_ir_enabled, verify_vtd_unit_shutdown, IommuUnitRegisters, VTD_REG_CAP,
     VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_VERSION,
 };
@@ -69,6 +69,9 @@ const VT_D_FRCD_PRESENT: u64 = 1 << 63;
 const VT_D_FRCD_TYPE: u64 = 1 << 62;
 const VT_D_FRCD_REASON_SHIFT: u32 = 32;
 const VT_D_FRCD_REASON_READ_PERMISSION: u8 = 6;
+/// Fault reason 2: the context entry used for the request is not present
+/// (QEMU 8.2.2 `VTD_FR_CONTEXT_ENTRY_P`; read from the fault record only).
+const VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT: u8 = 2;
 const VT_D_FRCD_ADDRESS_MASK: u64 = !0xfff;
 
 struct TableAllocator;
@@ -295,6 +298,143 @@ fn transfer_test_payload(
     Err(SetupError::Timeout)
 }
 
+/// ADR-0156 runtime stage: with translation enabled, detach the retired
+/// domain's device through the sealed producer, then have the EDU read the
+/// IOVA it was once allowed to read. The unit must record a
+/// context-not-present fault for the EDU at that IOVA: a cached copy of
+/// the old context entry would instead give a read-permission fault from
+/// the revoked tables. The fault is cleared, bus mastering and translation
+/// are switched off, and the evidence is returned for the allocator.
+#[allow(clippy::too_many_arguments)]
+fn prove_domain_detach(
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
+    device: PciFunction,
+    window: &mut IommuMmioWindow<'_>,
+    unit: DeclaredUnit,
+    owner: &mut VtdUnitOwner,
+    root: VtdRootTableVerified,
+    root_table: &VtdRootTable<'_>,
+    context_table: &mut VtdContextTable<'_>,
+    target: DetachTarget,
+    second_level_root: u64,
+) -> Result<VtdDomainDetached, SetupError> {
+    let mut translation_may_be_enabled = false;
+    let mut bus_master_may_be_enabled = false;
+    let attempt = (|| -> Result<(VtdDomainDetached, u32, u64, u8), SetupError> {
+        if window.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0 {
+            return Err(SetupError::Device);
+        }
+        translation_may_be_enabled = true;
+        enable_vtd_unit_os_after_root_verified(owner, window, unit, MAX_REGISTER_POLLS, root)?;
+        let detached = detach_vtd_domain(
+            owner, &root, window, root_table, context_table, target, second_level_root,
+            MAX_REGISTER_POLLS,
+        )?;
+        if !context_table.is_absent(device) {
+            return Err(SetupError::Register(IommuError::CorruptTable));
+        }
+        bus_master_may_be_enabled = true;
+        if !pci::qemu_edu_write_command(address, config.command | (1 << 1) | (1 << 2)) {
+            return Err(SetupError::Device);
+        }
+        transfer_test_payload(edu_mmio, TEST_MAPPING_IOVA, EDU_DMA_BUFFER, 0)?;
+        if !pci::qemu_edu_write_command(address, config.command) {
+            return Err(SetupError::Device);
+        }
+        bus_master_may_be_enabled = false;
+        let fsts = window.read32(VTD_REG_FSTS)?;
+        let fault_address = window.read64(0x220)?;
+        let record = window.read64(0x228)?;
+        let expected_sid = (u16::from(device.bus) << 8)
+            | (u16::from(device.device) << 3)
+            | u16::from(device.function);
+        let reason = ((record >> VT_D_FRCD_REASON_SHIFT) & 0xff) as u8;
+        if fsts & VT_D_FSTS_PPF == 0
+            || fsts & VT_D_FSTS_PFO != 0
+            || record & VT_D_FRCD_PRESENT == 0
+            || record as u16 != expected_sid
+            || fault_address & VT_D_FRCD_ADDRESS_MASK != TEST_MAPPING_IOVA
+            || reason != VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT
+        {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL detach_fault fsts={fsts:#x} fault_addr={fault_address:#x} frcd={record:#x} reason={reason:#x}\n"
+            ));
+            return Err(SetupError::Device);
+        }
+        Ok((detached, fsts, fault_address, reason))
+    })();
+    let restored = recover_edu_dma_controls(
+        address, config, window, bus_master_may_be_enabled, translation_may_be_enabled,
+    );
+    let (detached, fsts, fault_address, reason) = attempt?;
+    if !restored {
+        return Err(SetupError::Device);
+    }
+    window.write64(0x228, VT_D_FRCD_PRESENT)?;
+    if window.read32(VTD_REG_FSTS)? & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0
+        || window.read64(0x228)? & VT_D_FRCD_PRESENT != 0
+    {
+        return Err(SetupError::Device);
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain={} unit={:#x} context_cleared=1 context_cache=global iotlb={} sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0 te=0\n",
+        target.domain_id(),
+        unit.register_base,
+        granularity_name(detached.granularity()),
+        fsts,
+        fault_address & VT_D_FRCD_ADDRESS_MASK,
+        reason,
+    ));
+    Ok(detached)
+}
+
+/// ADR-0142/0156: the retired test domain's id goes back to its
+/// allocator only with the sealed detach evidence for that retirement,
+/// and is then the id leased again.
+#[allow(clippy::too_many_arguments)]
+fn release_detached_domain_id(
+    address: pci::PciAddress,
+    config: pci::QemuEduConfig,
+    edu_mmio: *mut u8,
+    device: PciFunction,
+    window: &mut IommuMmioWindow<'_>,
+    unit: DeclaredUnit,
+    owner: &mut VtdUnitOwner,
+    root: VtdRootTableVerified,
+    root_table: &VtdRootTable<'_>,
+    context_table: &mut VtdContextTable<'_>,
+    second_level_root: u64,
+    retired: RetiredDomainId,
+    domain_ids: &mut DomainIdAllocator<1>,
+) -> bool {
+    let retired_id = retired.domain_id();
+    let released = prove_domain_detach(
+        address, config, edu_mmio, device, window, unit, owner, root, root_table, context_table,
+        retired.detach_target(), second_level_root,
+    )
+    .and_then(|detached| Ok(domain_ids.release(retired, detached)?))
+    .and_then(|()| Ok(domain_ids.allocate()?));
+    match released {
+        Ok(reused) if retired_id == TEST_DOMAIN && reused.domain_id() == TEST_DOMAIN => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain={} unit={:#x} outstanding=0 released=1 released_only_after_revoke=1 released_only_after_detach=1\n",
+                retired_id,
+                unit.register_base,
+            ));
+            true
+        }
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_IOMMU_FAIL domain_release={:?}\n",
+                other.map(|lease| lease.domain_id()).err()
+            ));
+            false
+        }
+    }
+}
+
 fn verify_mapping_revocation(
     hhdm: u64,
     endpoint: TranslatedEndpoint,
@@ -309,7 +449,7 @@ fn verify_mapping_revocation(
     root: VtdRootTableVerified,
     root_table: &VtdRootTable<'_>,
     context_table: &VtdContextTable<'_>,
-) -> Result<(), SetupError> {
+) -> Result<(RetiredDomainId, DomainIdAllocator<1>), SetupError> {
     if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
         return Err(SetupError::Device);
     }
@@ -521,22 +661,17 @@ fn verify_mapping_revocation(
     {
         return Err(SetupError::Device);
     }
-    // ADR-0142: the domain id returns only as a retirement minted with no
-    // mapping outstanding, and only to the allocator that leased it. The
-    // id is then the one leased again; while leased, none is free.
-    let exhausted_while_leased = domain_ids.allocate().is_err();
-    let retired = domain.retire().map_err(|(_, error)| error)?;
-    let retired_id = retired.domain_id();
-    domain_ids.release(retired)?;
-    let reused = domain_ids.allocate()?;
-    if !exhausted_while_leased || retired_id != TEST_DOMAIN || reused.domain_id() != TEST_DOMAIN {
+    // ADR-0142: the domain retires only with no mapping outstanding. The
+    // id goes back to its allocator later (ADR-0156), once the device is
+    // detached from it, after the isolation stages that still use the
+    // device's context entry; while it is leased, none is free.
+    if domain_ids.allocate().is_ok() {
         return Err(SetupError::Device);
     }
-    serial::write_fmt(format_args!(
-        "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED domain={} unit={:#x} outstanding=0 released=1 released_only_after_revoke=1\n",
-        retired_id,
-        unit.register_base,
-    ));
+    let retired = domain.retire().map_err(|(_, error)| error)?;
+    if retired.domain_id() != TEST_DOMAIN {
+        return Err(SetupError::Device);
+    }
     serial::write_line(
         "WOLFOS_QEMU_IOMMU_STALE_REJECT_OK stale_read_fault=1 stale_write_blocked=1 fault_cleared=1 bme=0 te=0",
     );
@@ -546,7 +681,7 @@ fn verify_mapping_revocation(
     serial::write_line(
         "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0",
     );
-    Ok(())
+    Ok((retired, domain_ids))
 }
 
 fn program_root_and_invalidate(
@@ -863,15 +998,22 @@ fn program_root_and_invalidate(
         if status & GCMD_TRANSLATION_ENABLE != 0 {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
-        verify_mapping_revocation(
+        let (retired, domain_ids) = verify_mapping_revocation(
             hhdm, endpoint, device, edu_address, edu_config, edu_mmio, &mut tables, window, unit,
             &mut owner, root_token, &root_table, &context_table,
         )?;
-        Ok((root.physical, context.physical, status, root_token))
+        let second_level_root = tables.root_address();
+        Ok((
+            root.physical, context.physical, status, root_token, root_table, context_table,
+            second_level_root, retired, domain_ids,
+        ))
     })();
 
     match result {
-        Ok((root, context, status, root_token)) => {
+        Ok((
+            root, context, status, root_token, root_table, mut context_table, second_level_root,
+            retired, mut domain_ids,
+        )) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_IOMMU_PROGRAM_OK root={:#x} context={:#x} device={:04x}:{:02x}:{:02x}.{} root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0\n",
                 root,
@@ -884,6 +1026,10 @@ fn program_root_and_invalidate(
             status & GCMD_TRANSLATION_ENABLE == 0
                 && verify_edu_dma_fault(
                     edu_address, edu_config, edu_mmio, window, unit, &mut owner, root_token,
+                )
+                && release_detached_domain_id(
+                    edu_address, edu_config, edu_mmio, device, window, unit, &mut owner, root_token,
+                    &root_table, &mut context_table, second_level_root, retired, &mut domain_ids,
                 )
                 && verify_root_shutdown(window, unit, &mut owner)
                 && verify_interrupt_remapping(

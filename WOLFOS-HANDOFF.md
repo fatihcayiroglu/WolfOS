@@ -476,6 +476,15 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
 
 ## Local toolchain findings (2026-12-11, this machine)
 
+- feat/domain-id-reuse-flush (ADR-0156, stacked on ADR-0155):
+  `DomainIdAllocator::release` now needs sealed detach evidence for the
+  exact retirement. VT-d `detach_vtd_domain` clears the context entry,
+  then global context-cache and domain IOTLB invalidation; AMD-Vi
+  `detach_amdvi_domain` writes the V|TV blocking DTE, then
+  INVALIDATE_DEVTAB_ENTRY, domain INVALIDATE_IOMMU_PAGES and
+  COMPLETION_WAIT. The VT-d QEMU proof releases the id only after a
+  detach whose next EDU read faults as context-not-present (reason 2).
+  AMD-Vi detach is host-tested only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

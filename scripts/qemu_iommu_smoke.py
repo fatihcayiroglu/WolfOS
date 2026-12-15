@@ -54,7 +54,17 @@ ENDPOINT_RESOLVED_FIELDS = re.compile(
 PROGRAM_DEVICE = re.compile(r"WOLFOS_QEMU_IOMMU_PROGRAM_OK .*\bdevice=(\S+) ")
 DOMAIN_RETIRED = "WOLFOS_QEMU_IOMMU_DOMAIN_RETIRED"
 DOMAIN_RETIRED_LINE = (f"{DOMAIN_RETIRED} domain=1 unit={{base}} outstanding=0 released=1 "
-                       "released_only_after_revoke=1")
+                       "released_only_after_revoke=1 released_only_after_detach=1")
+DOMAIN_DETACHED = "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED"
+# ADR-0156: the retired device's context entry was cleared through the
+# sealed producer (global context-cache, then domain IOTLB invalidation),
+# and the EDU's next read of the once-mapped IOVA faulted as
+# context-not-present (reason 2) rather than hitting a cached entry.
+DOMAIN_DETACHED_FIELDS = re.compile(
+    rf"{DOMAIN_DETACHED} domain=1 unit=(0x[0-9a-f]+) context_cleared=1 context_cache=global "
+    r"iotlb=(domain|global) sealed=1 fsts=0x([0-9a-f]{1,8}) fault_addr=0x2000 reason=0x2 "
+    r"context_not_present=1 fault_cleared=1 bme=0 te=0"
+)
 IOTLB_EVIDENCE_FIELDS = re.compile(
     r"WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=(0x[0-9a-f]+) publish=(domain|global) "
     r"revoke=(domain|global) sealed=1 caller_asserted=0 "
@@ -305,13 +315,24 @@ def validate_endpoint_resolved(output: str) -> bool:
 
 
 def validate_domain_retired(output: str) -> bool:
-    """ADR-0142: the test domain's id went back to its allocator exactly
-    once, after the revocation and its stale-fault proof, with nothing
-    outstanding, on the detected unit."""
+    """ADR-0142/0156: the test domain's id went back to its allocator
+    exactly once, after the revocation and its stale-fault proof, with
+    nothing outstanding, on the detected unit, and only after the device
+    was detached from it: the detach comes after the last stage that
+    uses the device's context entry and before the owner's shutdown."""
     lines = output.splitlines()
     retired = [i for i, line in enumerate(lines) if DOMAIN_RETIRED in line]
+    detached = [i for i, line in enumerate(lines) if DOMAIN_DETACHED in line]
     faults = [i for i, line in enumerate(lines) if STALE_FAULT in line]
-    return (len(retired) == 1 and len(faults) == 1 and faults[0] < retired[0]
+    isolation = [i for i, line in enumerate(lines) if line.startswith(ISOLATION)]
+    shutdown = [i for i, line in enumerate(lines) if "SHUTDOWN_VERIFIED" in line]
+    if (len(retired) != 1 or len(detached) != 1 or len(faults) != 1 or len(isolation) != 1
+            or len(shutdown) != 1):
+        return False
+    fields = DOMAIN_DETACHED_FIELDS.fullmatch(lines[detached[0]])
+    return (fields is not None and fields.group(1) == DETECTED_VTD_BASE
+            and int(fields.group(3), 16) & 0x3 == 0x2
+            and faults[0] < isolation[0] < detached[0] < retired[0] < shutdown[0]
             and lines[retired[0]] == DOMAIN_RETIRED_LINE.format(base=DETECTED_VTD_BASE))
 
 
@@ -374,7 +395,9 @@ def main(argv=None) -> int:
             return 1
 
     print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, "
-          "hardware stale-translation rejection, plus an EDU DMA fault record; EDU bus mastering "
+          "hardware stale-translation rejection, plus an EDU DMA fault record; the retired domain "
+          "id released only after a sealed context-entry detach whose next EDU read faulted as "
+          "context-not-present; EDU bus mastering "
           "and translation restored off; the unit owner's shutdown proof revoked its root token; "
           "interrupt remapping enabled through queued invalidation and verified disabled.")
     return 0

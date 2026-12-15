@@ -5,7 +5,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
 use crate::dma_protection::{
-    DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest, IommuFamily,
+    DetachTarget, DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest,
+    IommuFamily, PciDevice,
 };
 
 const PAGE_SIZE: u64 = 4096;
@@ -35,6 +36,14 @@ const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
 const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
 const AMDVI_DTE_READ: u64 = 1 << 61;
 const AMDVI_DTE_WRITE: u64 = 1 << 62;
+/// Device-table entry word 0 that blocks a device (ADR-0156): V=1 and
+/// TV=1 with paging mode 0 and IR=IW=0, so the IOMMU translates nothing
+/// and permits neither read nor write. Cross-checked against Linux
+/// v6.12 `clear_dte_entry` (data[0] = DTE_FLAG_V | DTE_FLAG_TV) and QEMU
+/// 8.2.2 `amdvi_page_walk` (TV=1, mode 0: permissions from IR/IW only).
+/// V=0 is never used to detach: QEMU 8.2.2 `amdvi_do_translate` passes a
+/// V=0 device through untranslated with read and write allowed.
+const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
@@ -1656,6 +1665,14 @@ pub const VTD_GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 pub const VTD_CCMD_INVALIDATE: u64 = 1 << 63;
 /// VT-d Context Command CIRG = global invalidation request.
 pub const VTD_CCMD_GLOBAL: u64 = 1 << 61;
+/// VT-d Context Command CAIG field (bits 60:59): the granularity the
+/// unit actually invalidated at. Global is 01b. Cross-checked against
+/// QEMU 8.2.2 `intel_iommu_internal.h` (VTD_CCMD_CAIG_MASK,
+/// VTD_CCMD_GLOBAL_INVL_A) and FreeBSD 14.1 `intel_reg.h`
+/// (DMAR_CCMD_CAIG, DMAR_CCMD_CAIG_GLOB), both in the project
+/// reference set (ADR-0156).
+pub const VTD_CCMD_ACTUAL_MASK: u64 = 0b11 << 59;
+pub const VTD_CCMD_ACTUAL_GLOBAL: u64 = 0b01 << 59;
 
 /// Exclusive ownership of one VT-d unit's root-table publication
 /// state: the VT-d counterpart of [`AmdViUnitOwner`], kept in its
@@ -1977,12 +1994,32 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
         return Err(IommuError::BasesVerificationFailed);
     }
+    let domain_id = request.domain_id();
+    let (cap, offset) = vtd_iotlb_ready(regs, domain_id)?;
+    let (granularity, drain) = vtd_domain_iotlb_issue(regs, cap, offset, domain_id, max_polls)?;
+    Ok(VtdDomainIotlbFlushed {
+        request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        granularity,
+        drain,
+    })
+}
+
+/// Checks every domain-selective IOTLB producer makes before its first
+/// write: CAP.ND bounds the domain id, ECAP.IRO places the IOTLB
+/// register past the architectural minimum, and no IOTLB invalidation
+/// is already in flight. Returns CAP and the IOTLB register offset.
+fn vtd_iotlb_ready<R: IommuUnitRegisters>(
+    regs: &mut R,
+    domain_id: u16,
+) -> Result<(u64, u64), IommuError> {
     let cap = regs.read64(VTD_REG_CAP)?;
     let nd = cap & VTD_CAP_ND_MASK;
     if nd == VTD_CAP_ND_MASK {
         return Err(IommuError::DeviceMismatch);
     }
-    let domain_id = request.domain_id();
     if u32::from(domain_id) >= 1_u32 << (4 + 2 * nd) {
         return Err(IommuError::InvalidDomain);
     }
@@ -1994,6 +2031,19 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     if regs.read64(offset)? & VTD_IOTLB_INVALIDATE != 0 {
         return Err(IommuError::DeviceMismatch);
     }
+    Ok((cap, offset))
+}
+
+/// Issue one domain-selective IOTLB invalidation (with the DR/DW drain
+/// CAP allows, ADR-0155) and poll it to completion. Refuses a poll
+/// timeout and an actual granularity other than domain or global.
+fn vtd_domain_iotlb_issue<R: IommuUnitRegisters>(
+    regs: &mut R,
+    cap: u64,
+    offset: u64,
+    domain_id: u16,
+    max_polls: usize,
+) -> Result<(VtdIotlbGranularity, VtdDmaDrain), IommuError> {
     // ADR-0155: ask the unit to drain pending DMA reads and writes it
     // can drain, so a revoke cannot complete while a request translated
     // through the old entry is still in flight inside the unit.
@@ -2026,8 +2076,154 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
         VTD_IOTLB_ACTUAL_GLOBAL => VtdIotlbGranularity::Global,
         _ => return Err(IommuError::DeviceMismatch),
     };
-    Ok(VtdDomainIotlbFlushed {
-        request,
+    Ok((granularity, drain))
+}
+
+/// Sealed proof that this OS detached one retired domain's device on the
+/// VT-d unit it owns (ADR-0156): the context entry that routed the device
+/// to the retired id and tables was cleared and read back all zero, then
+/// a global context-cache invalidation completed with global actual
+/// granularity, then a domain-selective IOTLB invalidation for the id
+/// completed, all while the unit translated with the verified root
+/// table. Neither `Clone` nor `Copy`; the only production constructor is
+/// [`detach_vtd_domain`], and only the allocator that leased the id
+/// accepts it, for exactly the retirement it names.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct VtdDomainDetached {
+    target: DetachTarget,
+    register_base: u64,
+    owner_epoch: u64,
+    root_generation: u64,
+    granularity: VtdIotlbGranularity,
+    drain: VtdDmaDrain,
+}
+
+impl VtdDomainDetached {
+    pub const fn target(&self) -> DetachTarget {
+        self.target
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    pub const fn granularity(&self) -> VtdIotlbGranularity {
+        self.granularity
+    }
+
+    pub const fn drain(&self) -> VtdDmaDrain {
+        self.drain
+    }
+
+    /// Host-test fixture for the allocator. Not compiled into the kernel.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(target: DetachTarget, register_base: u64) -> Self {
+        Self {
+            target,
+            register_base,
+            owner_epoch: 0,
+            root_generation: 0,
+            granularity: VtdIotlbGranularity::Domain,
+            drain: VtdDmaDrain { reads: false, writes: false },
+        }
+    }
+}
+
+fn function_of(device: PciDevice) -> PciFunction {
+    PciFunction {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    }
+}
+
+/// Detach a retired domain's device from its id on the owned VT-d unit
+/// and return sealed evidence (ADR-0156).
+///
+/// Refuses, without writing anything: a zero poll budget; a target of
+/// another IOMMU family; an owner that is no longer live; an accessor or
+/// target for another unit; a stale or foreign root-table token; a root
+/// table or context table other than the verified path for the device's
+/// bus; a context entry that does not route the device to the target id
+/// and `second_level_root`; a unit not translating with that root table
+/// or with queued invalidation enabled; a domain id beyond CAP.ND; a
+/// corrupt ECAP.IRO; and a context-cache or IOTLB invalidation already
+/// in flight. Then it clears the context entry, invalidates the context
+/// cache globally and the IOTLB for the id. Any refusal after the entry
+/// was cleared leaves the device blocked and returns no evidence, so the
+/// id stays leased.
+///
+/// Encodings: CCMD at 0x28 with ICC bit 63 and CIRG global 01b at 62:61
+/// (already used by root publication), CAIG at 60:59; the IOTLB command
+/// is the one [`flush_vtd_domain_iotlb`] uses.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn detach_vtd_domain<R: IommuUnitRegisters>(
+    owner: &VtdUnitOwner,
+    root: &VtdRootTableVerified,
+    regs: &mut R,
+    root_table: &VtdRootTable<'_>,
+    context: &mut VtdContextTable<'_>,
+    target: DetachTarget,
+    second_level_root: u64,
+    max_polls: usize,
+) -> Result<VtdDomainDetached, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if target.family() != IommuFamily::IntelVtd {
+        return Err(IommuError::ForeignTable);
+    }
+    vtd_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base || target.unit_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    vtd_token_binds(owner, root)?;
+    let device = function_of(target.device());
+    let domain_id = target.domain_id();
+    if root_table.physical_address() != root.root_table_address
+        || root_table.segment() != owner.segment
+        || context.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if !root_table.contains_context_table(device.bus, context.physical_address())
+        || !context.contains_second_level(device, domain_id, second_level_root)
+    {
+        return Err(IommuError::MappingMismatch);
+    }
+    vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
+    if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let (cap, offset) = vtd_iotlb_ready(regs, domain_id)?;
+    if regs.read64(VTD_REG_CCMD)? & VTD_CCMD_INVALIDATE != 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    context.remove_second_level(device, domain_id, second_level_root)?;
+    if !context.is_absent(device) {
+        return Err(IommuError::CorruptTable);
+    }
+    fence(Ordering::SeqCst);
+    regs.write64(VTD_REG_CCMD, VTD_CCMD_INVALIDATE | VTD_CCMD_GLOBAL)?;
+    let mut completed = None;
+    for _ in 0..max_polls {
+        let value = regs.read64(VTD_REG_CCMD)?;
+        if value & VTD_CCMD_INVALIDATE == 0 {
+            completed = Some(value);
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let value = completed.ok_or(IommuError::EnableTimeout)?;
+    if value & VTD_CCMD_ACTUAL_MASK != VTD_CCMD_ACTUAL_GLOBAL {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let (granularity, drain) = vtd_domain_iotlb_issue(regs, cap, offset, domain_id, max_polls)?;
+    Ok(VtdDomainDetached {
+        target,
         register_base: owner.register_base,
         owner_epoch: owner.epoch,
         root_generation: root.generation,
@@ -3141,6 +3337,53 @@ impl<'a> AmdViDeviceTable<'a> {
             && self.pages[page_index].entries[word_index + 2] == 0
             && self.pages[page_index].entries[word_index + 3] == 0
     }
+
+    /// Replace the entry that routes `device` to `domain_id` through the
+    /// tables at `root_address` with the blocking entry (ADR-0156). Word 0
+    /// is written first, so a concurrent walk sees either the old entry or
+    /// one that grants nothing; the domain id word is cleared after it.
+    /// Refuses, writing nothing, unless the entry is exactly such a route.
+    /// The device-table cache still holds the old entry until an
+    /// INVALIDATE_DEVTAB_ENTRY completes.
+    pub fn block_translation(
+        &mut self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+    ) -> Result<(), IommuError> {
+        if !self.routes(device, domain_id, root_address) {
+            return Err(IommuError::MappingMismatch);
+        }
+        let (page_index, word_index) = self.entry_slot(device).ok_or(IommuError::InvalidDevice)?;
+        self.pages[page_index].entries[word_index] = AMDVI_DTE_BLOCKED;
+        fence(Ordering::Release);
+        self.pages[page_index].entries[word_index + 1] = 0;
+        self.pages[page_index].entries[word_index + 2] = 0;
+        self.pages[page_index].entries[word_index + 3] = 0;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Audit readback: the entry for `device` is exactly the blocking
+    /// entry, with no domain id and no table root.
+    pub fn is_blocked(&self, device: PciFunction) -> bool {
+        if device.validate().is_err() || device.segment != self.segment {
+            return false;
+        }
+        self.entry_slot(device).is_some_and(|(page_index, word_index)| {
+            self.pages[page_index].entries[word_index] == AMDVI_DTE_BLOCKED
+                && self.pages[page_index].entries[word_index + 1..word_index + 4] == [0, 0, 0]
+        })
+    }
+
+    fn entry_slot(&self, device: PciFunction) -> Option<(usize, usize)> {
+        let device_id = (usize::from(device.bus) << 8)
+            | (usize::from(device.device) << 3)
+            | usize::from(device.function);
+        let entry_offset = device_id * 4;
+        let page_index = entry_offset / 512;
+        (page_index < self.pages.len()).then_some((page_index, entry_offset % 512))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3524,6 +3767,153 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
     })
 }
 
+/// Value the detach's completion wait stores ("WOLFDETA").
+const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
+
+/// Sealed proof that this OS detached one retired domain's device on the
+/// AMD-Vi unit it owns (ADR-0156): the device-table entry that routed
+/// the device to the retired id and tables was replaced by the blocking
+/// entry and read back, then INVALIDATE_DEVTAB_ENTRY for the device and
+/// INVALIDATE_IOMMU_PAGES for every page of the id were issued and a
+/// COMPLETION_WAIT after them stored its marker, while the unit
+/// translated with the bases its token attests. Neither `Clone` nor
+/// `Copy`; the only production constructor is [`detach_amdvi_domain`].
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct AmdViDomainDetached {
+    target: DetachTarget,
+    register_base: u64,
+    owner_epoch: u64,
+    generation: u64,
+}
+
+impl AmdViDomainDetached {
+    pub const fn target(&self) -> DetachTarget {
+        self.target
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    /// Host-test fixture for the allocator. Not compiled into the kernel.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(target: DetachTarget, register_base: u64) -> Self {
+        Self { target, register_base, owner_epoch: 0, generation: 0 }
+    }
+}
+
+/// Detach a retired domain's device from its id on the owned AMD-Vi unit
+/// and return sealed evidence (ADR-0156).
+///
+/// Refuses, without writing anything, everything
+/// [`invalidate_amdvi_domain`] refuses (owner, unit, token, ring, base
+/// registers, translating and idle command ring, completion address),
+/// a target of another IOMMU family, and a device-table entry that does
+/// not route the device to the target id and `root_address`. Then it
+/// writes the blocking entry and submits the three commands. Any
+/// refusal after the entry was written leaves the device blocked and
+/// returns no evidence, so the id stays leased.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    ring: &mut AmdViCommandBuffer<'_>,
+    completion: &AmdViCompletionWord,
+    completion_phys: u64,
+    device_table: &mut AmdViDeviceTable<'_>,
+    target: DetachTarget,
+    root_address: u64,
+    max_polls: usize,
+) -> Result<AmdViDomainDetached, IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if target.family() != IommuFamily::AmdVi {
+        return Err(IommuError::ForeignTable);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base || target.unit_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let domain_id = target.domain_id();
+    if domain_id == 0 {
+        return Err(IommuError::InvalidDomain);
+    }
+    amdvi_token_binds(owner, bases)?;
+    if ring.register_value() != bases.command_buffer_base || ring.segment != owner.segment {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if regs.read64(AMDVI_REG_DEVICE_TABLE_BASE)? != bases.device_table_base
+        || regs.read64(AMDVI_REG_COMMAND_BUFFER_BASE)? != bases.command_buffer_base
+        || regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if device_table.register_value() != bases.device_table_base
+        || device_table.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let device = function_of(target.device());
+    if !device_table.routes(device, domain_id, root_address) {
+        return Err(IommuError::MappingMismatch);
+    }
+    let control = regs.read64(AMDVI_REG_CONTROL)?;
+    let status = regs.read64(AMDVI_REG_STATUS)?;
+    if control == u64::MAX || status == u64::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let running = AMDVI_CONTROL_IOMMU_ENABLE | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE;
+    if control & running != running || status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING == 0 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let head = regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)?;
+    let tail = regs.read64(AMDVI_REG_COMMAND_BUFFER_TAIL)?;
+    if head != tail || tail != u64::from(ring.tail()) {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if completion_phys == 0
+        || completion_phys & 7 != 0
+        || completion_phys >> ring.physical_width != 0
+    {
+        return Err(IommuError::InvalidPage);
+    }
+    device_table.block_translation(device, domain_id, root_address)?;
+    if !device_table.is_blocked(device) {
+        return Err(IommuError::CorruptTable);
+    }
+    let head = ring.tail();
+    completion.store(0);
+    ring.invalidate_device_table_entry(device, head)?;
+    ring.invalidate_iommu_domain(domain_id, head)?;
+    let new_tail = ring.completion_wait(completion_phys, AMDVI_DOMAIN_DETACH_MARKER, head)?;
+    fence(Ordering::SeqCst);
+    regs.write64(AMDVI_REG_COMMAND_BUFFER_TAIL, u64::from(new_tail))?;
+    let mut done = false;
+    for _ in 0..max_polls {
+        if regs.read64(AMDVI_REG_COMMAND_BUFFER_HEAD)? == u64::from(new_tail)
+            && completion.load() == AMDVI_DOMAIN_DETACH_MARKER
+        {
+            done = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !done {
+        return Err(IommuError::EnableTimeout);
+    }
+    fence(Ordering::SeqCst);
+    Ok(AmdViDomainDetached {
+        target,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        generation: bases.generation,
+    })
+}
+
 /// One page of 16-byte AMD-Vi event-log records written by the IOMMU.
 #[repr(C, align(4096))]
 pub struct AmdViEventPage {
@@ -3834,6 +4224,41 @@ impl<'a> VtdContextTable<'a> {
         let slot = (usize::from(device.device) * 8 + usize::from(device.function)) * 2;
         self.page.entries[slot] == (root_address & ADDRESS_MASK) | ENTRY_PRESENT
             && self.page.entries[slot + 1] == 2 | (u64::from(domain_id) << 8)
+    }
+
+    /// Clear the context entry that routes `device` to `domain_id`
+    /// through the second-level tables at `root_address` (ADR-0156). The
+    /// present bit is cleared first, so a concurrent walk sees either the
+    /// old entry or a not-present one; the domain id word is cleared
+    /// after it. Refuses, writing nothing, unless the entry is exactly
+    /// such a route. The context cache still holds the old entry until a
+    /// context-cache invalidation completes.
+    pub fn remove_second_level(
+        &mut self,
+        device: PciFunction,
+        domain_id: u16,
+        root_address: u64,
+    ) -> Result<(), IommuError> {
+        if !self.contains_second_level(device, domain_id, root_address) {
+            return Err(IommuError::MappingMismatch);
+        }
+        let slot = (usize::from(device.device) * 8 + usize::from(device.function)) * 2;
+        self.page.entries[slot] &= !ENTRY_PRESENT;
+        fence(Ordering::Release);
+        self.page.entries[slot + 1] = 0;
+        self.page.entries[slot] = 0;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Audit readback: the context entry for `device` is all zero (not
+    /// present, no domain id, no table root).
+    pub fn is_absent(&self, device: PciFunction) -> bool {
+        if device.validate().is_err() || device.segment != self.segment {
+            return false;
+        }
+        let slot = (usize::from(device.device) * 8 + usize::from(device.function)) * 2;
+        self.page.entries[slot] == 0 && self.page.entries[slot + 1] == 0
     }
 }
 
@@ -5956,6 +6381,11 @@ mod tests {
         pending_reads: usize,
         actual: u64,
         writes: Vec<(u64, u64)>,
+        /// Context command register (ADR-0156): a write completes at once
+        /// with `ccmd_actual` as CAIG unless `ccmd_completes` is false.
+        ccmd: u64,
+        ccmd_completes: bool,
+        ccmd_actual: u64,
     }
 
     impl IotlbFake {
@@ -5973,6 +6403,9 @@ mod tests {
                 pending_reads: 0,
                 actual: VTD_IOTLB_ACTUAL_DOMAIN,
                 writes: Vec::new(),
+                ccmd: 0,
+                ccmd_completes: true,
+                ccmd_actual: VTD_CCMD_ACTUAL_GLOBAL,
             }
         }
     }
@@ -5998,6 +6431,7 @@ mod tests {
                 VTD_REG_RTADDR => Ok(self.rtaddr),
                 VTD_REG_CAP => Ok(self.cap),
                 VTD_REG_ECAP => Ok(self.ecap),
+                VTD_REG_CCMD => Ok(self.ccmd),
                 Self::IOTLB => {
                     if self.iotlb & VTD_IOTLB_INVALIDATE != 0 {
                         if self.clear_after == Some(self.pending_reads) {
@@ -6019,6 +6453,14 @@ mod tests {
                 Self::IOTLB => {
                     self.iotlb = value;
                     self.pending_reads = 0;
+                    Ok(())
+                }
+                VTD_REG_CCMD => {
+                    self.ccmd = if self.ccmd_completes {
+                        (value & !VTD_CCMD_INVALIDATE & !VTD_CCMD_ACTUAL_MASK) | self.ccmd_actual
+                    } else {
+                        value
+                    };
                     Ok(())
                 }
                 _ => Err(IommuError::RegisterOutOfRange),
@@ -8440,5 +8882,228 @@ mod tests {
                 & (VTD_IOTLB_INVALIDATE | (3 << 60) | (0xffff << VTD_IOTLB_DID_SHIFT)),
             0
         );
+    }
+
+    const DETACH_DEVICE: crate::dma_protection::PciDevice =
+        crate::dma_protection::PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
+
+    /// Root -> context path for `DETACH_DEVICE` routing `domain` to
+    /// `table_root`, built in the given pages (ADR-0156 tests).
+    fn detach_path<'a>(
+        root_page: &'a mut IommuTablePage,
+        context_page: &'a mut IommuTablePage,
+        root_address: u64,
+        domain: u16,
+        table_root: u64,
+        routed: bool,
+    ) -> (VtdRootTable<'a>, VtdContextTable<'a>) {
+        let device = function_of(DETACH_DEVICE);
+        let mut context = VtdContextTable::new(context_page, 0x7f_000, 0, 48).unwrap();
+        context.install_second_level(device, domain, table_root).unwrap();
+        let mut root_table = VtdRootTable::new(root_page, root_address, 0, 48).unwrap();
+        if routed {
+            root_table.install_context_table(device.bus, &context).unwrap();
+        }
+        (root_table, context)
+    }
+
+    #[test]
+    fn vtd_detach_clears_the_entry_then_flushes_context_cache_then_domain_iotlb() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let target = DetachTarget::host_test_fixture(0xfeda_0000, IommuFamily::IntelVtd, DETACH_DEVICE, 5);
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let (root_table, mut context) =
+            detach_path(&mut root_page, &mut context_page, 0x30_000, 5, 0x1000, true);
+        let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+        fake.cap |= VTD_CAP_DRAIN_READ | VTD_CAP_DRAIN_WRITE;
+        let detached =
+            detach_vtd_domain(&owner, &root, &mut fake, &root_table, &mut context, target, 0x1000, 4)
+                .unwrap();
+        assert_eq!(detached.target(), target);
+        assert_eq!(detached.register_base(), 0xfeda_0000);
+        assert_eq!(detached.granularity(), VtdIotlbGranularity::Domain);
+        assert_eq!(detached.drain(), VtdDmaDrain { reads: true, writes: true });
+        assert!(context.is_absent(function_of(DETACH_DEVICE)));
+        // Literal encodings: CCMD ICC|CIRG=global, then IOTLB IVT|IIRG=domain|DR|DW|DID.
+        assert_eq!(
+            fake.writes,
+            vec![
+                (0x28, (1 << 63) | (1 << 61)),
+                (IotlbFake::IOTLB, (1 << 63) | (2 << 60) | (1 << 49) | (1 << 48) | (5 << 32)),
+            ]
+        );
+    }
+
+    #[test]
+    fn vtd_detach_refuses_before_any_write_unless_it_detaches_exactly_the_target() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let target = DetachTarget::host_test_fixture(0xfeda_0000, IommuFamily::IntelVtd, DETACH_DEVICE, 5);
+        let amd = DetachTarget::host_test_fixture(0xfeda_0000, IommuFamily::AmdVi, DETACH_DEVICE, 5);
+        let other_unit = DetachTarget::host_test_fixture(0xfedb_0000, IommuFamily::IntelVtd, DETACH_DEVICE, 5);
+        // (target, root address, entry domain, entry table root, routed,
+        //  table root asked, polls, ccmd busy, queued invalidation, expected)
+        let cases = [
+            (amd, 0x30_000, 5, 0x1000, true, 0x1000, 4, false, false, IommuError::ForeignTable),
+            (other_unit, 0x30_000, 5, 0x1000, true, 0x1000, 4, false, false, IommuError::DeviceMismatch),
+            (target, 0x31_000, 5, 0x1000, true, 0x1000, 4, false, false, IommuError::BasesVerificationFailed),
+            (target, 0x30_000, 6, 0x1000, true, 0x1000, 4, false, false, IommuError::MappingMismatch),
+            (target, 0x30_000, 5, 0x2000, true, 0x1000, 4, false, false, IommuError::MappingMismatch),
+            (target, 0x30_000, 5, 0x1000, false, 0x1000, 4, false, false, IommuError::MappingMismatch),
+            (target, 0x30_000, 5, 0x1000, true, 0x1000, 0, false, false, IommuError::InvalidPollBudget),
+            (target, 0x30_000, 5, 0x1000, true, 0x1000, 4, true, false, IommuError::DeviceMismatch),
+            (target, 0x30_000, 5, 0x1000, true, 0x1000, 4, false, true, IommuError::DeviceMismatch),
+        ];
+        for (target, root_address, domain, table_root, routed, asked, polls, busy, queued, expected) in cases {
+            let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+            let (root_table, mut context) =
+                detach_path(&mut root_page, &mut context_page, root_address, domain, table_root, routed);
+            let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+            if busy {
+                fake.ccmd = VTD_CCMD_INVALIDATE;
+            }
+            if queued {
+                fake.gsts |= VTD_GSTS_QUEUED_INVALIDATION;
+            }
+            let result =
+                detach_vtd_domain(&owner, &root, &mut fake, &root_table, &mut context, target, asked, polls);
+            assert_eq!(result.err(), Some(expected));
+            assert!(fake.writes.is_empty());
+            assert!(context.contains_second_level(function_of(DETACH_DEVICE), domain, table_root));
+        }
+    }
+
+    #[test]
+    fn vtd_detach_that_fails_after_clearing_the_entry_leaves_the_device_blocked_without_evidence() {
+        let _state = amdvi_state_guard();
+        let unit = declared_vtd(0xfeda_0000);
+        let mut publisher = FakeUnitRegisters::vtd(0xfeda_0000, 0, None);
+        let (owner, root) = vtd_owned_published(&mut publisher, unit, 0x30_000);
+        let target = DetachTarget::host_test_fixture(0xfeda_0000, IommuFamily::IntelVtd, DETACH_DEVICE, 5);
+        // (context cache completes, its actual granularity, IOTLB completes, expected, IOTLB written)
+        let cases = [
+            (false, VTD_CCMD_ACTUAL_GLOBAL, true, IommuError::EnableTimeout, false),
+            (true, 0b11 << 59, true, IommuError::DeviceMismatch, false),
+            (true, 0, true, IommuError::DeviceMismatch, false),
+            (true, VTD_CCMD_ACTUAL_GLOBAL, false, IommuError::EnableTimeout, true),
+        ];
+        for (cc_completes, cc_actual, iotlb_completes, expected, iotlb_written) in cases {
+            let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+            let (root_table, mut context) =
+                detach_path(&mut root_page, &mut context_page, 0x30_000, 5, 0x1000, true);
+            let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+            fake.ccmd_completes = cc_completes;
+            fake.ccmd_actual = cc_actual;
+            if !iotlb_completes {
+                fake.clear_after = None;
+            }
+            let result =
+                detach_vtd_domain(&owner, &root, &mut fake, &root_table, &mut context, target, 0x1000, 4);
+            assert_eq!(result.err(), Some(expected));
+            assert!(context.is_absent(function_of(DETACH_DEVICE)));
+            assert_eq!(fake.writes.iter().any(|(offset, _)| *offset == IotlbFake::IOTLB), iotlb_written);
+        }
+    }
+
+    #[test]
+    fn amdvi_detach_blocks_the_entry_then_invalidates_it_and_the_domain_before_its_completion_wait() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let device = PciDevice { segment: 1, bus: 0, device: 3, function: 0 };
+        let target = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::AmdVi, device, 5);
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        table
+            .install_translation(function_of(device), 5, 0x1000, DmaPermissions { device_read: true, device_write: false })
+            .unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        let detached = detach_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, 0x1000, 8,
+        )
+        .unwrap();
+        assert_eq!((detached.target(), detached.register_base()), (target, AMD_BASE));
+        assert!(table.is_blocked(function_of(device)));
+        // Literal encodings: DTE word 0 V|TV, nothing else; then
+        // INVALIDATE_DEVTAB_ENTRY(devid 0x18), INVALIDATE_IOMMU_PAGES S=1
+        // PDE=1 all pages of domain 5, COMPLETION_WAIT S=1 with the marker.
+        assert_eq!(pages[0].entries[0x18 * 4..0x18 * 4 + 4], [0b11, 0, 0, 0]);
+        assert_eq!(
+            fake.executed,
+            vec![
+                [(0x2 << 60) | 0x18, 0],
+                [(0x3 << 60) | (5 << 32), 0x7fff_ffff_ffff_f000 | 0b11],
+                [(0x1 << 60) | COMPLETION_PHYS | 1, AMDVI_DOMAIN_DETACH_MARKER],
+            ]
+        );
+    }
+
+    #[test]
+    fn amdvi_detach_refuses_before_any_write_unless_it_detaches_exactly_the_target() {
+        let _state = amdvi_state_guard();
+        let device = PciDevice { segment: 1, bus: 0, device: 3, function: 0 };
+        let target = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::AmdVi, device, 5);
+        let vtd = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::IntelVtd, device, 5);
+        let other_unit = DetachTarget::host_test_fixture(AMD_BASE + 0x1000, IommuFamily::AmdVi, device, 5);
+        // (target, entry domain, entry root, root asked, ring busy, polls, expected)
+        let cases = [
+            (vtd, 5, 0x1000, 0x1000, false, 8, IommuError::ForeignTable),
+            (other_unit, 5, 0x1000, 0x1000, false, 8, IommuError::DeviceMismatch),
+            (target, 6, 0x1000, 0x1000, false, 8, IommuError::MappingMismatch),
+            (target, 5, 0x2000, 0x1000, false, 8, IommuError::MappingMismatch),
+            (target, 5, 0x1000, 0x1000, true, 8, IommuError::DeviceMismatch),
+            (target, 5, 0x1000, 0x1000, false, 0, IommuError::InvalidPollBudget),
+        ];
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        for (target, domain, entry_root, asked, busy, polls, expected) in cases {
+            let mut pages = [IommuTablePage::zeroed()];
+            let physical = [bases.device_table_base & !0xfff];
+            let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+            table.install_translation(function_of(device), domain, entry_root, LEDGER_RW).unwrap();
+            let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+            if busy {
+                fake.head = 0x10;
+            }
+            let result = detach_amdvi_domain(
+                &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, asked,
+                polls,
+            );
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!((fake.writes, ring.tail()), (0, 0));
+            assert!(table.routes(function_of(device), domain, entry_root));
+        }
+    }
+
+    #[test]
+    fn amdvi_detach_without_its_completion_marker_leaves_the_device_blocked_without_evidence() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViCommandPage::zeroed();
+        let mut ring = AmdViCommandBuffer::new(&mut page, RING_PHYS, 1, 48, 0).unwrap();
+        let completion = AmdViCompletionWord::new();
+        let (owner, bases) = amd_owned_with_ring(&ring);
+        let device = PciDevice { segment: 1, bus: 0, device: 3, function: 0 };
+        let target = DetachTarget::host_test_fixture(AMD_BASE, IommuFamily::AmdVi, device, 5);
+        let mut pages = [IommuTablePage::zeroed()];
+        let physical = [bases.device_table_base & !0xfff];
+        let mut table = AmdViDeviceTable::new(&mut pages, &physical, 1, 48).unwrap();
+        table.install_translation(function_of(device), 5, 0x1000, LEDGER_RW).unwrap();
+        let mut fake = AmdRingFake::translating(AMD_BASE, bases, &ring, &completion, COMPLETION_PHYS);
+        fake.stores_completion = false;
+        let result = detach_amdvi_domain(
+            &owner, &bases, &mut fake, &mut ring, &completion, COMPLETION_PHYS, &mut table, target, 0x1000, 8,
+        );
+        assert_eq!(result.err(), Some(IommuError::EnableTimeout));
+        assert!(table.is_blocked(function_of(device)));
     }
 }

@@ -8,7 +8,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acpi_tables::{TranslatedEndpoint, TranslationClaim};
-use crate::iommu_backend::{AmdViDomainInvalidated, VtdDomainIotlbFlushed};
+use crate::iommu_backend::{
+    AmdViDomainDetached, AmdViDomainInvalidated, VtdDomainDetached, VtdDomainIotlbFlushed,
+};
 
 const PAGE_SIZE: u64 = 4096;
 static NEXT_DOMAIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -36,6 +38,10 @@ pub enum DmaError {
     MappingsOutstanding,
     /// A retired id was returned to an allocator that did not lease it.
     ForeignDomainId,
+    /// A retired id was returned without evidence that its device was
+    /// detached from it on its unit and the unit's caches flushed
+    /// (ADR-0156), so a stale context entry could still tag the id.
+    DomainNotDetached,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,6 +166,99 @@ impl From<AmdViDomainInvalidated> for InvalidationEvidence {
     }
 }
 
+/// What a detach producer must take off the hardware before a retired
+/// domain id may be handed out again (ADR-0156): the one device the
+/// retired domain translated, its unit and IOMMU family, the id, and
+/// the retirement it belongs to. Only [`RetiredDomainId::detach_target`]
+/// builds one, so a producer can be asked to detach exactly what was
+/// retired and nothing a caller merely names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DetachTarget {
+    allocator: u64,
+    instance: u64,
+    unit_base: u64,
+    family: IommuFamily,
+    device: PciDevice,
+    domain_id: u16,
+}
+
+impl DetachTarget {
+    pub const fn unit_base(&self) -> u64 {
+        self.unit_base
+    }
+
+    pub const fn family(&self) -> IommuFamily {
+        self.family
+    }
+
+    pub const fn device(&self) -> PciDevice {
+        self.device
+    }
+
+    pub const fn domain_id(&self) -> u16 {
+        self.domain_id
+    }
+
+    /// Host-test fixture for backend producer tests.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(
+        unit_base: u64,
+        family: IommuFamily,
+        device: PciDevice,
+        domain_id: u16,
+    ) -> Self {
+        Self { allocator: 0, instance: 0, unit_base, family, device, domain_id }
+    }
+}
+
+/// Sealed backend proof that a retired domain's device no longer
+/// reaches the id and that the unit's caches were flushed afterwards
+/// (ADR-0156). Each variant is minted only by its family's producer.
+#[derive(Debug, Eq, PartialEq)]
+pub enum DetachEvidence {
+    /// VT-d: context entry cleared, global context-cache invalidation
+    /// and domain-selective IOTLB flush completed.
+    Vtd(VtdDomainDetached),
+    /// AMD-Vi: device-table entry set to block, INVALIDATE_DEVTAB_ENTRY
+    /// and domain INVALIDATE_IOMMU_PAGES completed by COMPLETION_WAIT.
+    AmdVi(AmdViDomainDetached),
+}
+
+impl DetachEvidence {
+    const fn family(&self) -> IommuFamily {
+        match self {
+            Self::Vtd(_) => IommuFamily::IntelVtd,
+            Self::AmdVi(_) => IommuFamily::AmdVi,
+        }
+    }
+
+    const fn target(&self) -> DetachTarget {
+        match self {
+            Self::Vtd(evidence) => evidence.target(),
+            Self::AmdVi(evidence) => evidence.target(),
+        }
+    }
+
+    const fn register_base(&self) -> u64 {
+        match self {
+            Self::Vtd(evidence) => evidence.register_base(),
+            Self::AmdVi(evidence) => evidence.register_base(),
+        }
+    }
+}
+
+impl From<VtdDomainDetached> for DetachEvidence {
+    fn from(evidence: VtdDomainDetached) -> Self {
+        Self::Vtd(evidence)
+    }
+}
+
+impl From<AmdViDomainDetached> for DetachEvidence {
+    fn from(evidence: AmdViDomainDetached) -> Self {
+        Self::AmdVi(evidence)
+    }
+}
+
 /// Opaque request for a backend to publish or revoke one device/domain range.
 /// Its fields cannot be forged outside this module.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -264,18 +363,34 @@ impl DomainIdLease {
 
 /// Proof that a domain retired with no mapping outstanding. Only
 /// [`DmaDomain::retire`] constructs it; only the allocator that leased
-/// the id accepts it.
+/// the id accepts it, and only together with detach evidence for it.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct RetiredDomainId {
     allocator: u64,
+    instance: u64,
     unit_base: u64,
+    family: IommuFamily,
+    device: PciDevice,
     domain_id: u16,
 }
 
 impl RetiredDomainId {
     pub const fn domain_id(&self) -> u16 {
         self.domain_id
+    }
+
+    /// The device, unit and id a detach producer must clear for this
+    /// retirement (ADR-0156).
+    pub const fn detach_target(&self) -> DetachTarget {
+        DetachTarget {
+            allocator: self.allocator,
+            instance: self.instance,
+            unit_base: self.unit_base,
+            family: self.family,
+            device: self.device,
+            domain_id: self.domain_id,
+        }
     }
 }
 
@@ -318,10 +433,27 @@ impl<const N: usize> DomainIdAllocator<N> {
     }
 
     /// Return a retired id. Refused (and left leased) unless it was
-    /// leased by this allocator on this unit and is still leased.
-    pub fn release(&mut self, retired: RetiredDomainId) -> Result<(), DmaError> {
+    /// leased by this allocator on this unit and is still leased, and
+    /// `detached` is sealed evidence, minted for this very retirement on
+    /// this unit by the family's producer, that the retired device no
+    /// longer reaches the id and the unit's context and translation
+    /// caches were flushed afterwards (ADR-0156). Without it a cached
+    /// context entry could still tag the id, and the next device leased
+    /// it would share that device's cached translations.
+    pub fn release(
+        &mut self,
+        retired: RetiredDomainId,
+        detached: impl Into<DetachEvidence>,
+    ) -> Result<(), DmaError> {
         if retired.allocator != self.allocator || retired.unit_base != self.unit_base {
             return Err(DmaError::ForeignDomainId);
+        }
+        let detached = detached.into();
+        if detached.target() != retired.detach_target()
+            || detached.family() != retired.family
+            || detached.register_base() != self.unit_base
+        {
+            return Err(DmaError::DomainNotDetached);
         }
         let index = usize::from(retired.domain_id.wrapping_sub(self.first_id));
         match self.slots.get(index) {
@@ -691,7 +823,10 @@ impl<const N: usize> DmaDomain<N> {
         }
         Ok(RetiredDomainId {
             allocator: self.allocator,
+            instance: self.instance,
             unit_base: self.unit_base,
+            family: self.family,
+            device: self.device,
             domain_id: self.domain_id,
         })
     }
@@ -731,6 +866,12 @@ mod tests {
     /// model; the backend's own tests cover how the evidence is minted.
     fn flushed(request: InvalidationRequest) -> VtdDomainIotlbFlushed {
         VtdDomainIotlbFlushed::host_test_fixture(request, request.unit_base())
+    }
+
+    /// Detach evidence for exactly this retirement (ADR-0156).
+    fn detached(retired: &RetiredDomainId) -> VtdDomainDetached {
+        let target = retired.detach_target();
+        VtdDomainDetached::host_test_fixture(target, target.unit_base())
     }
 
     const UNIT: u64 = 0xfed9_0000;
@@ -1147,7 +1288,8 @@ mod tests {
         let retired = domain.retire().unwrap();
         assert_eq!(retired.domain_id(), 5);
         assert_eq!(ids.leased(), 2);
-        ids.release(retired).unwrap();
+        let evidence = detached(&retired);
+        ids.release(retired, evidence).unwrap();
         assert_eq!(ids.leased(), 1);
         // The id comes back, and only then.
         assert_eq!(ids.allocate().unwrap().domain_id(), 5);
@@ -1179,19 +1321,72 @@ mod tests {
         let retired = domain.retire().unwrap();
         // Same id and unit, but another allocator instance; then the
         // same id from an allocator on another unit.
-        assert_eq!(twin.release(retired), Err(DmaError::ForeignDomainId));
+        let evidence = detached(&retired);
+        assert_eq!(twin.release(retired, evidence), Err(DmaError::ForeignDomainId));
         let elsewhere = DmaDomain::<1>::new(&at(DEVICE_A, UNIT + 0x1000), other_unit.allocate().unwrap(), 48).unwrap();
-        assert_eq!(ids.release(elsewhere.retire().unwrap()), Err(DmaError::ForeignDomainId));
+        let retired = elsewhere.retire().unwrap();
+        let evidence = detached(&retired);
+        assert_eq!(ids.release(retired, evidence), Err(DmaError::ForeignDomainId));
         // An id this allocator never leased is refused too.
         let unleased = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), DomainIdLease::host_test_fixture(UNIT, 3), 48)
             .unwrap();
-        assert_eq!(ids.release(unleased.retire().unwrap()), Err(DmaError::ForeignDomainId));
+        let retired = unleased.retire().unwrap();
+        let evidence = detached(&retired);
+        assert_eq!(ids.release(retired, evidence), Err(DmaError::ForeignDomainId));
         assert_eq!((ids.leased(), twin.leased(), other_unit.leased()), (1, 1, 1));
 
         for (unit, first) in [(0, 1), (UNIT + 0x800, 1), (UNIT, 0), (UNIT, u16::MAX)] {
             assert!(DomainIdAllocator::<2>::new(unit, first).is_err());
         }
         assert!(DomainIdAllocator::<1>::new(UNIT, u16::MAX).is_ok());
+    }
+
+    #[test]
+    fn a_retired_id_returns_only_with_detach_evidence_minted_for_that_very_retirement() {
+        use crate::iommu_backend::AmdViDomainDetached;
+        let mut ids = DomainIdAllocator::<2>::new(UNIT, 5).unwrap();
+        let first = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48).unwrap();
+        let second = DmaDomain::<1>::new(&at(DEVICE_B, UNIT), ids.allocate().unwrap(), 48).unwrap();
+        let (first, second) = (first.retire().unwrap(), second.retire().unwrap());
+        let target = first.detach_target();
+        assert_eq!(
+            (target.unit_base(), target.family(), target.device(), target.domain_id()),
+            (UNIT, IommuFamily::IntelVtd, DEVICE_A, 5)
+        );
+        // The other retirement's evidence, the other family's evidence,
+        // and evidence minted on another unit are all refused, and each
+        // refusal keeps the id leased.
+        let swapped = detached(&second);
+        assert_eq!(ids.release(first, swapped), Err(DmaError::DomainNotDetached));
+        let amd = AmdViDomainDetached::host_test_fixture(second.detach_target(), UNIT);
+        assert_eq!(ids.release(second, amd), Err(DmaError::DomainNotDetached));
+        assert_eq!(ids.leased(), 2);
+
+        let mut ids = DomainIdAllocator::<1>::new(UNIT, 5).unwrap();
+        let retired = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48)
+            .unwrap()
+            .retire()
+            .unwrap();
+        let elsewhere = VtdDomainDetached::host_test_fixture(retired.detach_target(), UNIT + 0x1000);
+        assert_eq!(ids.release(retired, elsewhere), Err(DmaError::DomainNotDetached));
+        assert_eq!(ids.leased(), 1);
+
+        // Evidence for an earlier retirement of the same id, device and
+        // unit does not release a later one.
+        let mut ids = DomainIdAllocator::<1>::new(UNIT, 5).unwrap();
+        let earlier = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48)
+            .unwrap()
+            .retire()
+            .unwrap();
+        let (used, kept) = (detached(&earlier), detached(&earlier));
+        ids.release(earlier, used).unwrap();
+        let later = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48)
+            .unwrap()
+            .retire()
+            .unwrap();
+        assert_eq!(later.domain_id(), 5);
+        assert_eq!(ids.release(later, kept), Err(DmaError::DomainNotDetached));
+        assert_eq!(ids.allocate().err(), Some(DmaError::DomainIdsExhausted));
     }
 
     #[test]
