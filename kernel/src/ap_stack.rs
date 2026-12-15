@@ -235,6 +235,16 @@ pub mod overflow {
     static SAVED_RSP: AtomicU64 = AtomicU64::new(0);
     static HANDLER_RSP: AtomicU64 = AtomicU64::new(0);
     static ERROR_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
+    // ADR-0183: the second #DF, raised when the first handler pushes from
+    // just above its IST bottom into the IST guard.
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    static IST_CR2: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    static IST_SAVED_RSP: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    static IST_HANDLER_RSP: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    static IST_ERROR_CODE: AtomicU64 = AtomicU64::new(u64::MAX);
 
     /// BSP, before any AP starts: the one AP that will overflow.
     pub fn choose(index: usize) {
@@ -248,14 +258,26 @@ pub mod overflow {
         }
     }
 
-    /// AP #DF handler only. Publishes once; later faults only count.
-    pub fn record(cr2: u64, saved_rsp: u64, handler_rsp: u64, error_code: u64) {
-        if FAULTS.fetch_add(1, Ordering::AcqRel) == 0 {
+    /// AP #DF handler only (one AP faults in this smoke). Publishes the
+    /// first fault, and with ADR-0183 the second, before counting it, so
+    /// the BSP never sees a count without its fields. Later faults only
+    /// count. Returns how many faults came before this one.
+    pub fn record(cr2: u64, saved_rsp: u64, handler_rsp: u64, error_code: u64) -> usize {
+        let before = FAULTS.load(Ordering::Acquire);
+        if before == 0 {
             CR2.store(cr2, Ordering::Relaxed);
             SAVED_RSP.store(saved_rsp, Ordering::Relaxed);
             HANDLER_RSP.store(handler_rsp, Ordering::Relaxed);
-            ERROR_CODE.store(error_code, Ordering::Release);
+            ERROR_CODE.store(error_code, Ordering::Relaxed);
         }
+        #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+        if before == 1 {
+            IST_CR2.store(cr2, Ordering::Relaxed);
+            IST_SAVED_RSP.store(saved_rsp, Ordering::Relaxed);
+            IST_HANDLER_RSP.store(handler_rsp, Ordering::Relaxed);
+            IST_ERROR_CODE.store(error_code, Ordering::Relaxed);
+        }
+        FAULTS.fetch_add(1, Ordering::AcqRel)
     }
 
     /// What the BSP observed, after a bounded wait.
@@ -265,11 +287,23 @@ pub mod overflow {
         pub saved_rsp: u64,
         pub handler_rsp: u64,
         pub error_code: u64,
+        #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+        pub ist: Fault,
     }
 
-    pub fn wait(spins: u64) -> Observation {
+    /// The second #DF's view (ADR-0183).
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    pub struct Fault {
+        pub cr2: u64,
+        pub saved_rsp: u64,
+        pub handler_rsp: u64,
+        pub error_code: u64,
+    }
+
+    /// Wait until `faults` #DFs were recorded or the budget runs out.
+    pub fn wait(faults: usize, spins: u64) -> Observation {
         let mut left = spins;
-        while FAULTS.load(Ordering::Acquire) == 0 && left > 0 {
+        while FAULTS.load(Ordering::Acquire) < faults && left > 0 {
             core::hint::spin_loop();
             left -= 1;
         }
@@ -280,6 +314,13 @@ pub mod overflow {
             saved_rsp: SAVED_RSP.load(Ordering::Relaxed),
             handler_rsp: HANDLER_RSP.load(Ordering::Relaxed),
             error_code,
+            #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+            ist: Fault {
+                cr2: IST_CR2.load(Ordering::Relaxed),
+                saved_rsp: IST_SAVED_RSP.load(Ordering::Relaxed),
+                handler_rsp: IST_HANDLER_RSP.load(Ordering::Relaxed),
+                error_code: IST_ERROR_CODE.load(Ordering::Relaxed),
+            },
         }
     }
 

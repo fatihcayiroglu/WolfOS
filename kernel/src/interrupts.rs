@@ -833,7 +833,34 @@ extern "x86-interrupt" fn ap_double_fault(
         let handler_rsp: u64;
         // SAFETY: reading RSP changes no processor or memory state.
         unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
-        crate::ap_stack::overflow::record(cr2, _frame.stack_pointer.as_u64(), handler_rsp, _code);
+        let before = crate::ap_stack::overflow::record(cr2, _frame.stack_pointer.as_u64(), handler_rsp, _code);
+        // ADR-0183: the first #DF (boot stack into its guard) now overflows
+        // this AP's own IST stack into the IST guard. The second #DF is
+        // delivered on a fresh IST top; the BSP checks what it recorded.
+        #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+        if before == 0 {
+            let start = crate::ap_stack::overflow::target()
+                .and_then(ap_ist_bottom)
+                .map(|bottom| bottom as u64 + 16);
+            if let Some(start) = start {
+                // SAFETY: QEMU-only negative test on this AP's own IST
+                // stack. This handler's frame is abandoned for good; only
+                // the two words above the IST bottom are written before
+                // the third push hits the non-present IST guard.
+                unsafe {
+                    core::arch::asm!(
+                        "mov rsp, {start}",
+                        "2:",
+                        "push rax",
+                        "jmp 2b",
+                        start = in(reg) start,
+                        options(noreturn)
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "ap-ist-guard-overflow-smoke"))]
+        let _ = before;
     }
     crate::halt_forever()
 }
@@ -844,4 +871,10 @@ pub fn ap_ist_range(index: usize) -> Option<(u64, u64)> {
     if index >= MAX_BOOT_CPUS { return None; }
     let start = ap_ist_bottom(index)? as u64;
     Some((start, start + DOUBLE_FAULT_STACK_SIZE as u64))
+}
+
+/// The IST guard page range [guard, IST bottom) of an AP slot (ADR-0183).
+#[cfg(feature = "ap-ist-guard-overflow-smoke")]
+pub fn ap_ist_guard_range(index: usize) -> Option<(u64, u64)> {
+    Some((ap_ist_guard(index)? as u64, ap_ist_bottom(index)? as u64))
 }

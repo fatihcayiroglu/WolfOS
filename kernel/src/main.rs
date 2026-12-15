@@ -1418,16 +1418,38 @@ fn ap_stack_overflow_check() {
     let Some(target) = ap_stack::overflow::target() else { fail("no_target") };
     let Some((guard, bottom)) = ap_stack::overflow::guard_range(target) else { fail("bad_slot") };
     let Some((ist_start, ist_end)) = interrupts::ap_ist_range(target) else { fail("bad_ist") };
-    let seen = ap_stack::overflow::wait(200_000_000);
+    // ADR-0183: in the IST build the first handler overflows its IST, so
+    // exactly two #DFs are expected.
+    let expected = if cfg!(feature = "ap-ist-guard-overflow-smoke") { 2 } else { 1 };
+    let seen = ap_stack::overflow::wait(expected, 200_000_000);
     if seen.faults == 0 { fail("no_double_fault") }
-    if seen.faults != 1 { fail("repeated_double_fault") }
+    if seen.faults < expected { fail("no_ist_double_fault") }
+    if seen.faults != expected { fail("repeated_double_fault") }
     if !(guard <= seen.cr2 && seen.cr2 < bottom) { fail("cr2_outside_guard") }
     if !(bottom <= seen.saved_rsp && seen.saved_rsp <= bottom + 16) { fail("saved_rsp_not_at_bottom") }
     if !(ist_start < seen.handler_rsp && seen.handler_rsp < ist_end) { fail("handler_not_on_ist") }
     if seen.error_code != 0 { fail("error_code") }
+    #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+    {
+        let Some((ist_guard, ist_bottom)) = interrupts::ap_ist_guard_range(target) else { fail("bad_ist_guard") };
+        let ist = &seen.ist;
+        if !(ist_guard <= ist.cr2 && ist.cr2 < ist_bottom) { fail("cr2_outside_ist_guard") }
+        if !(ist_bottom <= ist.saved_rsp && ist.saved_rsp <= ist_bottom + 16) { fail("saved_rsp_not_at_ist_bottom") }
+        // Delivered on a fresh IST top: the second handler runs in the
+        // stack's top page, far above the bottom the first one pushed to.
+        if !(ist_end - 0x1000 <= ist.handler_rsp && ist.handler_rsp < ist_end) { fail("second_handler_not_on_fresh_ist") }
+        if ist.error_code != 0 { fail("ist_error_code") }
+        serial::write_fmt(format_args!(
+            "WOLFOS_AP_IST_OVERFLOW_OK cpu={} vector=8 error=0 cr2_ist_guard_offset={:#x} saved_rsp_ist_bottom_offset={:#x} handler_on_fresh_ist=1 double_faults=2\n",
+            target, ist.cr2 - ist_guard, ist.saved_rsp - ist_bottom
+        ));
+        serial::qemu_exit_success();
+    }
+    #[cfg(not(feature = "ap-ist-guard-overflow-smoke"))]
     serial::write_fmt(format_args!(
         "WOLFOS_AP_STACK_OVERFLOW_OK cpu={} vector=8 error=0 cr2_guard_offset={:#x} saved_rsp_bottom_offset={:#x} handler_on_ist=1\n",
         target, seen.cr2 - guard, seen.saved_rsp - bottom
     ));
+    #[cfg(not(feature = "ap-ist-guard-overflow-smoke"))]
     serial::qemu_exit_success();
 }

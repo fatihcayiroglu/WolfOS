@@ -224,6 +224,7 @@ bsp-stack-guard-overflow-smoke = ["smoke-exit"]
 # QEMU-only: the BSP's #DF handler pushes into the guard page under its
 # own IST stack (ADR-0180), after the same BSP stack overflow.
 bsp-ist-guard-overflow-smoke = ["smoke-exit"]
+ap-ist-guard-overflow-smoke = ["ap-stack-guard-overflow-smoke"]
 high-half-stack-arena-smoke = ["smoke-exit"]
 high-half-stack-arena-lower-fault-smoke = ["smoke-exit"]
 high-half-stack-arena-upper-fault-smoke = ["smoke-exit"]

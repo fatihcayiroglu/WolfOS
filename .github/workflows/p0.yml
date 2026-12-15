@@ -235,6 +235,8 @@ jobs:
         run: make bsp-stack-guard-overflow-smoke
       - name: P1 real BSP #DF handler overflows its IST stack into the unmapped IST guard page
         run: make bsp-ist-guard-overflow-smoke
+      - name: P1 real AP #DF handler overflows its IST stack into the unmapped IST guard page
+        run: make ap-ist-guard-overflow-smoke
       - name: P2 high-half supervisor arena two PID stacks and guarded PMM cleanup
         run: make high-half-stack-arena-smoke
       - name: P2 real high-half PID1 lower guard supervisor #PF
