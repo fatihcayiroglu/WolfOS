@@ -1519,7 +1519,11 @@ fn queued_detach_clears_the_entry_then_flushes_context_cache_then_domain_iotlb()
     assert_eq!(detached.drain(), VtdDmaDrain { reads: true, writes: true });
     assert!(context.is_absent(detach_device()));
     let wait = vtd_wait_status(FRAMES.status, cookie, 48).unwrap();
-    assert_eq!(fake.queue[2], vtd_cc_global());
+    // ADR-0173: device-selective for 00:04.0 (source id 0x20) in domain
+    // 5, literally type 1 | device 11b << 4 | DID << 16 | SID << 32.
+    assert_eq!(detached.context_cache(), VtdContextCacheGranularity::Device);
+    assert_eq!(fake.queue[2], [0x1 | (3 << 4) | (5 << 16) | (0x20 << 32), 0]);
+    assert_eq!(fake.queue[2], vtd_cc_device(5, 0x20).unwrap());
     assert_eq!(fake.queue[3], wait);
     assert_eq!(fake.queue[4], vtd_iotlb_domain(5, true, true).unwrap());
     assert_eq!(fake.queue[5], wait);

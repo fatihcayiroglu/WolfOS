@@ -62,7 +62,7 @@ DOMAIN_DETACHED = "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED"
 # and the EDU's next read of the once-mapped IOVA faulted as
 # context-not-present (reason 2) rather than hitting a cached entry.
 DOMAIN_DETACHED_FIELDS = re.compile(
-    rf"{DOMAIN_DETACHED} domain=1 unit=(0x[0-9a-f]+) context_cleared=1 context_cache=global "
+    rf"{DOMAIN_DETACHED} domain=1 unit=(0x[0-9a-f]+) context_cleared=1 context_cache=device "
     r"iotlb=(domain|global) sealed=1 fsts=0x([0-9a-f]{1,8}) fault_addr=0x2000 reason=0x2 "
     r"context_not_present=1 fault_cleared=1 bme=0 te=0"
 )
@@ -304,7 +304,7 @@ QI_STALE_FIELDS = re.compile(
 )
 QI_DETACHED = "WOLFOS_QEMU_IOMMU_QI_DOMAIN_DETACHED"
 QI_DETACHED_FIELDS = re.compile(
-    rf"{QI_DETACHED} domain=1 unit=0xfed90000 context_cache=global iotlb=domain queued=1 "
+    rf"{QI_DETACHED} domain=1 unit=0xfed90000 context_cache=device iotlb=domain queued=1 "
     r"sealed=1 fsts=0x([0-9a-f]{1,8}) fault_addr=0x2000 reason=0x2 context_not_present=1 "
     r"fault_cleared=1 bme=0"
 )

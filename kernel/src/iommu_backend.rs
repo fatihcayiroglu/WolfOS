@@ -1673,6 +1673,44 @@ pub const VTD_CCMD_GLOBAL: u64 = 1 << 61;
 /// reference set (ADR-0156).
 pub const VTD_CCMD_ACTUAL_MASK: u64 = 0b11 << 59;
 pub const VTD_CCMD_ACTUAL_GLOBAL: u64 = 0b01 << 59;
+/// Device-selective CIRG (11b at 62:61) with the source id at 31:16,
+/// the function mask at 33:32 (left 0) and the domain id at 15:0, and
+/// the domain (10b) and device (11b) CAIG values. Cross-checked
+/// against QEMU 8.2.2 `intel_iommu_internal.h` (VTD_CCMD_DEVICE_INVL,
+/// VTD_CCMD_SID, VTD_CCMD_FM, VTD_CCMD_DID, VTD_CCMD_*_INVL_A), Linux
+/// v6.12 `intel-iommu.h` (DMA_CCMD_DEVICE_INVL, DMA_CCMD_SID,
+/// DMA_CCMD_FM, DMA_CCMD_DID) and FreeBSD 14.1 `intel_reg.h`
+/// (DMAR_CCMD_CIRG_DEV, DMAR_CCMD_SID, DMAR_CCMD_DID, DMAR_CCMD_CAIG_*),
+/// all in the project reference set (ADR-0173).
+pub const VTD_CCMD_DEVICE: u64 = 0b11 << 61;
+pub const VTD_CCMD_ACTUAL_DOMAIN: u64 = 0b10 << 59;
+pub const VTD_CCMD_ACTUAL_DEVICE: u64 = 0b11 << 59;
+
+/// The CCMD value requesting device-selective invalidation of
+/// `device`'s context entry in `domain_id`.
+pub const fn vtd_ccmd_device(device: PciFunction, domain_id: u16) -> u64 {
+    VTD_CCMD_INVALIDATE
+        | VTD_CCMD_DEVICE
+        | ((vtd_source_id(device) as u64) << 16)
+        | domain_id as u64
+}
+
+/// The PCI source id (requester id) of `device`: bus 15:8, device
+/// 7:3, function 2:0.
+pub const fn vtd_source_id(device: PciFunction) -> u16 {
+    ((device.bus as u16) << 8) | (((device.device & 0x1f) as u16) << 3) | ((device.function & 0x7) as u16)
+}
+
+/// What CCMD.CAIG says the unit invalidated; `None` for 00b (no
+/// invalidation performed).
+pub const fn vtd_ccmd_actual(value: u64) -> Option<VtdContextCacheGranularity> {
+    match value & VTD_CCMD_ACTUAL_MASK {
+        VTD_CCMD_ACTUAL_DEVICE => Some(VtdContextCacheGranularity::Device),
+        VTD_CCMD_ACTUAL_DOMAIN => Some(VtdContextCacheGranularity::Domain),
+        VTD_CCMD_ACTUAL_GLOBAL => Some(VtdContextCacheGranularity::Global),
+        _ => None,
+    }
+}
 
 /// Exclusive ownership of one VT-d unit's root-table publication
 /// state: the VT-d counterpart of [`AmdViUnitOwner`], kept in its
@@ -1856,6 +1894,17 @@ pub struct VtdDmaDrain {
 /// escalation: it covers the requested domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VtdIotlbGranularity {
+    Domain,
+    Global,
+}
+
+/// The granularity a detach's context-cache invalidation covered
+/// (ADR-0173): device-selective as requested, or a coarser domain or
+/// global invalidation the unit reported instead. Each covers the
+/// detached device's entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VtdContextCacheGranularity {
+    Device,
     Domain,
     Global,
 }
@@ -2134,11 +2183,19 @@ pub struct VtdDomainDetached {
     owner_epoch: u64,
     root_generation: u64,
     granularity: VtdIotlbGranularity,
+    context_cache: VtdContextCacheGranularity,
     drain: VtdDmaDrain,
     queued: bool,
 }
 
 impl VtdDomainDetached {
+    /// The context-cache invalidation's granularity: what CCMD.CAIG
+    /// reported for the register path, the descriptor submitted for
+    /// the queued one (ADR-0173).
+    pub const fn context_cache(&self) -> VtdContextCacheGranularity {
+        self.context_cache
+    }
+
     pub const fn target(&self) -> DetachTarget {
         self.target
     }
@@ -2170,6 +2227,7 @@ impl VtdDomainDetached {
             owner_epoch: 0,
             root_generation: 0,
             granularity: VtdIotlbGranularity::Domain,
+            context_cache: VtdContextCacheGranularity::Device,
             drain: VtdDmaDrain { reads: false, writes: false },
             queued: false,
         }
@@ -2197,13 +2255,14 @@ fn function_of(device: PciDevice) -> PciFunction {
 /// or with queued invalidation enabled; a domain id beyond CAP.ND; a
 /// corrupt ECAP.IRO; and a context-cache or IOTLB invalidation already
 /// in flight. Then it clears the context entry, invalidates the context
-/// cache globally and the IOTLB for the id. Any refusal after the entry
+/// cache for the device (ADR-0173) and the IOTLB for the id. Any refusal after the entry
 /// was cleared leaves the device blocked and returns no evidence, so the
 /// id stays leased.
 ///
-/// Encodings: CCMD at 0x28 with ICC bit 63 and CIRG global 01b at 62:61
-/// (already used by root publication), CAIG at 60:59; the IOTLB command
-/// is the one [`flush_vtd_domain_iotlb`] uses.
+/// Encodings: CCMD at 0x28 with ICC bit 63, CIRG device 11b at 62:61,
+/// the source id at 31:16 and the domain id at 15:0 ([`vtd_ccmd_device`],
+/// ADR-0173), CAIG at 60:59; the IOTLB command is the one
+/// [`flush_vtd_domain_iotlb`] uses.
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn detach_vtd_domain<R: IommuUnitRegisters>(
@@ -2239,7 +2298,8 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
         return Err(IommuError::CorruptTable);
     }
     fence(Ordering::SeqCst);
-    regs.write64(VTD_REG_CCMD, VTD_CCMD_INVALIDATE | VTD_CCMD_GLOBAL)?;
+    // ADR-0173: only this device's cached context, not every device's.
+    regs.write64(VTD_REG_CCMD, vtd_ccmd_device(device, domain_id))?;
     let mut completed = None;
     for _ in 0..max_polls {
         let value = regs.read64(VTD_REG_CCMD)?;
@@ -2250,9 +2310,9 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
         core::hint::spin_loop();
     }
     let value = completed.ok_or(IommuError::EnableTimeout)?;
-    if value & VTD_CCMD_ACTUAL_MASK != VTD_CCMD_ACTUAL_GLOBAL {
-        return Err(IommuError::DeviceMismatch);
-    }
+    // CAIG 00b means nothing was invalidated; any other value covers
+    // the device (the unit may widen a device-selective request).
+    let context_cache = vtd_ccmd_actual(value).ok_or(IommuError::DeviceMismatch)?;
     let (granularity, drain) = vtd_domain_iotlb_issue(regs, cap, offset, domain_id, max_polls)?;
     Ok(VtdDomainDetached {
         target,
@@ -2260,6 +2320,7 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
         owner_epoch: owner.epoch,
         root_generation: root.generation,
         granularity,
+        context_cache,
         drain,
         queued: false,
     })
@@ -9777,14 +9838,56 @@ mod tests {
         assert_eq!(detached.granularity(), VtdIotlbGranularity::Domain);
         assert_eq!(detached.drain(), VtdDmaDrain { reads: true, writes: true });
         assert!(context.is_absent(function_of(DETACH_DEVICE)));
-        // Literal encodings: CCMD ICC|CIRG=global, then IOTLB IVT|IIRG=domain|DR|DW|DID.
+        // Literal encodings (ADR-0173): CCMD ICC|CIRG=device|SID 00:04.0
+        // (0x20) at 31:16|DID, then IOTLB IVT|IIRG=domain|DR|DW|DID.
         assert_eq!(
             fake.writes,
             vec![
-                (0x28, (1 << 63) | (1 << 61)),
+                (0x28, (1 << 63) | (3 << 61) | (0x20 << 16) | 5),
                 (IotlbFake::IOTLB, (1 << 63) | (2 << 60) | (1 << 49) | (1 << 48) | (5 << 32)),
             ]
         );
+        // The fake widened the request to global, which still covers it.
+        assert_eq!(detached.context_cache(), VtdContextCacheGranularity::Global);
+        // Device and domain CAIG are reported as such.
+        for (actual, granularity) in [
+            (VTD_CCMD_ACTUAL_DEVICE, VtdContextCacheGranularity::Device),
+            (VTD_CCMD_ACTUAL_DOMAIN, VtdContextCacheGranularity::Domain),
+        ] {
+            let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+            let (root_table, mut context) =
+                detach_path(&mut root_page, &mut context_page, 0x30_000, 5, 0x1000, true);
+            let mut fake = IotlbFake::translating(0xfeda_0000, 0x30_000);
+            fake.ccmd_actual = actual;
+            let detached =
+                detach_vtd_domain(&owner, &root, &mut fake, &root_table, &mut context, target, 0x1000, 4)
+                    .unwrap();
+            assert_eq!(detached.context_cache(), granularity);
+        }
+    }
+
+    #[test]
+    fn vtd_device_context_command_matches_qemu_linux_and_freebsd() {
+        let device = PciFunction { segment: 0, bus: 0x41, device: 0x1f, function: 7 };
+        assert_eq!(vtd_source_id(device), 0x41ff);
+        assert_eq!(vtd_source_id(PciFunction { segment: 0, bus: 0, device: 2, function: 0 }), 0x10);
+        assert_eq!(vtd_source_id(PciFunction { segment: 0, bus: 3, device: 0, function: 1 }), 0x301);
+        let value = vtd_ccmd_device(device, 0x1234);
+        assert_eq!(value, 0xe000_0000_41ff_1234);
+        // QEMU: CIRG, VTD_CCMD_SID, VTD_CCMD_FM, VTD_CCMD_DID.
+        assert_eq!(value & (3 << 61), 3 << 61);
+        assert_eq!((value >> 16) & 0xffff, 0x41ff);
+        assert_eq!((value >> 32) & 3, 0);
+        assert_eq!(value & 0xffff, 0x1234);
+        // Linux DMA_CCMD_ICC | DMA_CCMD_DEVICE_INVL | DMA_CCMD_SID(sid)
+        // | DMA_CCMD_FM(0) | DMA_CCMD_DID(did).
+        assert_eq!(value, (1 << 63) | (3 << 61) | (0x41ff << 16) | 0x1234);
+        // CAIG decoding: QEMU *_INVL_A and FreeBSD DMAR_CCMD_CAIG_*.
+        assert_eq!(vtd_ccmd_actual(1 << 59), Some(VtdContextCacheGranularity::Global));
+        assert_eq!(vtd_ccmd_actual(2 << 59), Some(VtdContextCacheGranularity::Domain));
+        assert_eq!(vtd_ccmd_actual(3 << 59), Some(VtdContextCacheGranularity::Device));
+        assert_eq!(vtd_ccmd_actual(0), None);
+        assert_eq!(vtd_ccmd_actual(!(3 << 59)), None);
     }
 
     #[test]
@@ -9849,7 +9952,6 @@ mod tests {
         // (context cache completes, its actual granularity, IOTLB completes, expected, IOTLB written)
         let cases = [
             (false, VTD_CCMD_ACTUAL_GLOBAL, true, IommuError::EnableTimeout, false),
-            (true, 0b11 << 59, true, IommuError::DeviceMismatch, false),
             (true, 0, true, IommuError::DeviceMismatch, false),
             (true, VTD_CCMD_ACTUAL_GLOBAL, false, IommuError::EnableTimeout, true),
         ];

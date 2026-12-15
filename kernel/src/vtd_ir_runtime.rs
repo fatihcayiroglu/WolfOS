@@ -22,7 +22,7 @@ use super::{
     DmaTablesApplied, VTD_CAP_DRAIN_READ, VTD_CAP_DRAIN_WRITE, VTD_REG_RTADDR, VtdContextTable,
     VtdDmaDrain, VtdDomainIotlbFlushed, VtdIotlbGranularity, VtdRootTable, VtdRootTableVerified,
     VtdUnitState, poll_vtd_enabled, vtd_cap_bounds_domain, vtd_flush_preflight, vtd_token_binds,
-    VtdDomainDetached, vtd_detach_preflight,
+    VtdDomainDetached, vtd_detach_preflight, VtdContextCacheGranularity, vtd_source_id,
 };
 use crate::dma_protection::DetachTarget;
 use core::sync::atomic::{Ordering, fence};
@@ -30,7 +30,7 @@ use crate::vtd_ir::{
     VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
     VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_GSTS_RTPS, VTD_GSTS_TES, VTD_IRTE_NOT_PRESENT,
     VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, VtdIrDelivery, VtdIrSourceCheck,
-    vtd_cc_global, vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_iotlb_domain, vtd_irta, vtd_irta_entries, vtd_queue_offset,
+    vtd_cc_device, vtd_cc_global, vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_iotlb_domain, vtd_irta, vtd_irta_entries, vtd_queue_offset,
     vtd_wait_status,
 };
 
@@ -623,7 +623,10 @@ pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
     // The context cache first and on its own, as the register detach
     // does: no IOTLB entry may be refilled through the old context entry
     // after the IOTLB flush.
-    submit_and_wait(owner, platform, width, &[vtd_cc_global()], cookie, max_polls)?;
+    // ADR-0173: device-selective, for this device's entry only.
+    let context_cache =
+        vtd_cc_device(domain_id, vtd_source_id(device)).map_err(|_| IommuError::InvalidDomain)?;
+    submit_and_wait(owner, platform, width, &[context_cache], cookie, max_polls)?;
     submit_and_wait(owner, platform, width, &[iotlb], cookie, max_polls)?;
     if read_gsts(platform)? != TRANSLATING_UNDER_IR {
         return Err(IommuError::DeviceMismatch);
@@ -634,6 +637,7 @@ pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
         owner_epoch: owner.epoch,
         root_generation: root.generation,
         granularity: VtdIotlbGranularity::Domain,
+        context_cache: VtdContextCacheGranularity::Device,
         drain,
         queued: true,
     })

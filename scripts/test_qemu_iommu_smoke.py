@@ -25,7 +25,7 @@ RETIRED_LINE = (
 )
 DETACHED_LINE = (
     "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain=1 unit=0xfed90000 context_cleared=1 "
-    "context_cache=global iotlb=domain sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 "
+    "context_cache=device iotlb=domain sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 "
     "context_not_present=1 fault_cleared=1 bme=0 te=0"
 )
 FRAMES_LINE = (
@@ -56,7 +56,7 @@ QI_STALE_LINE = (
     "read_type=1 stale_write_blocked=1 fault_cleared=1 bme=0"
 )
 QI_DETACHED_LINE = (
-    f"{smoke.QI_DETACHED} domain=1 unit=0xfed90000 context_cache=global iotlb=domain queued=1 "
+    f"{smoke.QI_DETACHED} domain=1 unit=0xfed90000 context_cache=device iotlb=domain queued=1 "
     "sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 context_not_present=1 fault_cleared=1 bme=0"
 )
 UNDER_IR_LINES = (smoke.QI_ATTACH_LINE, smoke.TE_UNDER_IR, smoke.QI_COPY, smoke.QI_IOTLB,
@@ -340,6 +340,7 @@ class TestIommuSmoke(unittest.TestCase):
             (QI_DETACHED_LINE, "fsts=0x2", "fsts=0x0"),
             (QI_DETACHED_LINE, "queued=1", "queued=0"),
             (QI_DETACHED_LINE, "fault_cleared=1", "fault_cleared=0"),
+            (QI_DETACHED_LINE, "context_cache=device", "context_cache=global"),
             (smoke.QI_RETIRED, "released_only_after_detach=1", "released_only_after_detach=0"),
             (smoke.QI_RETIRED, "reused=1", "reused=0"),
             (smoke.QI_RETIRED, "table_frames_released=4", "table_frames_released=3"),
@@ -476,7 +477,7 @@ class TestIommuSmoke(unittest.TestCase):
         for bad in (
             DETACHED_LINE.replace("reason=0x2", "reason=0x6"),
             DETACHED_LINE.replace("context_not_present=1", "context_not_present=0"),
-            DETACHED_LINE.replace("context_cache=global", "context_cache=device"),
+            DETACHED_LINE.replace("context_cache=device", "context_cache=global"),
             DETACHED_LINE.replace("iotlb=domain", "iotlb=page"),
             DETACHED_LINE.replace("sealed=1", "sealed=0"),
             DETACHED_LINE.replace("fault_addr=0x2000", "fault_addr=0x1000"),

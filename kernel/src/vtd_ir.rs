@@ -111,6 +111,13 @@ pub const VTD_INV_DESC_WAIT_SW: u64 = 1 << 5;
 /// quadword must be zero).
 pub const VTD_INV_DESC_CC_G: u64 = 3 << 4;
 pub const VTD_INV_DESC_CC_GLOBAL: u64 = 1 << 4;
+/// Device-selective granularity (`VTD_INV_DESC_CC_DEVICE`, 11b at 5:4),
+/// with the domain id at 31:16 (`VTD_INV_DESC_CC_DID`), the source id
+/// at 47:32 (`VTD_INV_DESC_CC_SID`) and the function mask at 49:48
+/// (`VTD_INV_DESC_CC_FM`). Cross-checked against Linux v6.12
+/// `QI_CC_DID`/`QI_CC_SID`/`QI_CC_FM`/`QI_CC_GRAN` and FreeBSD 14.1
+/// `DMAR_IQ_DESCR_CTX_DEV`/`_DID`/`_SRC`/`_FM` (ADR-0173).
+pub const VTD_INV_DESC_CC_DEVICE: u64 = 3 << 4;
 pub const VTD_INV_DESC_CC_RSVD: u64 = 0xfffc_0000_0000_ffc0;
 
 /// IOTLB descriptor granularity field (`VTD_INV_DESC_IOTLB_G`) and
@@ -316,6 +323,23 @@ pub const fn vtd_cc_global() -> [u64; 2] {
     [VTD_INV_DESC_CC | VTD_INV_DESC_CC_GLOBAL, 0]
 }
 
+/// Device-selective context-cache invalidation of the one function
+/// `source_id` (bus << 8 | device << 3 | function; function mask 0)
+/// in `domain` (ADR-0173). Domain id 0 is refused: WolfOS never leases
+/// it.
+pub const fn vtd_cc_device(domain: u16, source_id: u16) -> Result<[u64; 2], VtdIrEncodingError> {
+    if domain == 0 {
+        return Err(VtdIrEncodingError::InvalidField);
+    }
+    Ok([
+        VTD_INV_DESC_CC
+            | VTD_INV_DESC_CC_DEVICE
+            | ((domain as u64) << 16)
+            | ((source_id as u64) << 32),
+        0,
+    ])
+}
+
 /// Domain-selective IOTLB invalidation descriptor for `domain`,
 /// asking the unit to drain pending DMA reads and/or writes first.
 /// Domain id 0 is refused: WolfOS never leases it.
@@ -369,6 +393,31 @@ mod tests {
         // Linux `QI_CC_TYPE | QI_CC_GRAN(DMA_CCMD_GLOBAL_INVL)`:
         // 0x1 | ((1 << 61) >> (61 - 4)).
         assert_eq!(low, 0x1 | ((1u64 << 61) >> 57));
+    }
+
+    #[test]
+    fn device_context_cache_descriptor_matches_qemu_linux_and_freebsd() {
+        // 00:02.0 in domain 1, and 0x41:03.1 in domain 0xffff.
+        assert_eq!(vtd_cc_device(1, 0x0010), Ok([0x0000_0010_0001_0031, 0]));
+        assert_eq!(vtd_cc_device(0xffff, 0x4119), Ok([0x4119_ffff_0031, 0]));
+        assert_eq!(vtd_cc_device(0, 0x0010), Err(VtdIrEncodingError::InvalidField));
+        let [low, high] = vtd_cc_device(0x1234, 0xbeef).unwrap();
+        assert_eq!(high, 0);
+        // QEMU `vtd_process_context_cache_desc`: type, no reserved bit,
+        // device granularity, `VTD_INV_DESC_CC_SID(lo)` = (lo >> 32) &
+        // 0xffff, `VTD_INV_DESC_CC_FM(lo)` = (lo >> 48) & 3 = 0.
+        assert_eq!(descriptor_type(low), VTD_INV_DESC_CC);
+        assert_eq!(low & VTD_INV_DESC_CC_RSVD, 0);
+        assert_eq!(low & VTD_INV_DESC_CC_G, VTD_INV_DESC_CC_DEVICE);
+        assert_eq!((low >> 32) & 0xffff, 0xbeef);
+        assert_eq!((low >> 48) & 3, 0);
+        assert_eq!((low >> 16) & 0xffff, 0x1234);
+        // Linux `QI_CC_FM(0) | QI_CC_SID(sid) | QI_CC_DID(did) |
+        // QI_CC_GRAN(DMA_CCMD_DEVICE_INVL) | QI_CC_TYPE`.
+        assert_eq!(low, (0xbeef_u64 << 32) | (0x1234_u64 << 16) | ((3u64 << 61) >> 57) | 0x1);
+        // FreeBSD `DMAR_IQ_DESCR_CTX_INV | DMAR_IQ_DESCR_CTX_DEV |
+        // DMAR_IQ_DESCR_CTX_DID(did) | DMAR_IQ_DESCR_CTX_SRC(sid)`.
+        assert_eq!(low, 0x1 | (0x3 << 4) | (0x1234_u64 << 16) | (0xbeef_u64 << 32));
     }
 
     #[test]

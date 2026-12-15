@@ -25,7 +25,7 @@ use crate::dma_protection::{
     InvalidationCompletion, DomainIdAllocator, DomainIdLease, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
-    DeclaredUnit, DmaPageTables, DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage,
+    DeclaredUnit, DmaPageTables, DmaPermissions, DmaTableFormat, VtdContextCacheGranularity, IommuError, IommuMmioWindow, IommuTablePage,
     PciFunction, PinnedTableFrames, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
     VtdRootTableVerified,
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
@@ -305,6 +305,15 @@ const fn drain_name(drain: VtdDmaDrain) -> &'static str {
     }
 }
 
+/// ADR-0173: the context-cache granularity a detach covered.
+const fn context_cache_name(granularity: VtdContextCacheGranularity) -> &'static str {
+    match granularity {
+        VtdContextCacheGranularity::Device => "device",
+        VtdContextCacheGranularity::Domain => "domain",
+        VtdContextCacheGranularity::Global => "global",
+    }
+}
+
 const fn granularity_name(granularity: VtdIotlbGranularity) -> &'static str {
     match granularity {
         VtdIotlbGranularity::Domain => "domain",
@@ -417,9 +426,10 @@ fn prove_domain_detach(
         return Err(SetupError::Device);
     }
     serial::write_fmt(format_args!(
-        "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain={} unit={:#x} context_cleared=1 context_cache=global iotlb={} sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0 te=0\n",
+        "WOLFOS_QEMU_IOMMU_DOMAIN_DETACHED domain={} unit={:#x} context_cleared=1 context_cache={} iotlb={} sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0 te=0\n",
         target.domain_id(),
         unit.register_base,
+        context_cache_name(detached.context_cache()),
         granularity_name(detached.granularity()),
         fsts,
         fault_address & VT_D_FRCD_ADDRESS_MASK,
@@ -1536,9 +1546,10 @@ fn verify_translation_under_ir(
         let (fsts, fault_address, _) =
             take_fault(platform, device, TEST_MAPPING_IOVA, VT_D_FRCD_REASON_CONTEXT_NOT_PRESENT)?;
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_DETACHED domain={} unit={:#x} context_cache=global iotlb={} queued=1 sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0\n",
+            "WOLFOS_QEMU_IOMMU_QI_DOMAIN_DETACHED domain={} unit={:#x} context_cache={} iotlb={} queued=1 sealed=1 fsts={:#x} fault_addr={:#x} reason={:#x} context_not_present=1 fault_cleared=1 bme=0\n",
             domain_id,
             unit.register_base,
+            context_cache_name(detached.context_cache()),
             granularity_name(detached.granularity()),
             fsts,
             fault_address,

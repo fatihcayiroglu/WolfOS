@@ -569,6 +569,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   four second-level frames for it, and frees them only with the
   domain's release receipt after detach; `DOMAIN_RETIRED` gains
   `table_frames_released=4`.
+- feat/vtd-device-context-invalidation (ADR-0173, stacked on ADR-0172):
+  both VT-d detach paths invalidate only the detached device's context
+  cache (CCMD device-selective / QI descriptor granularity 11b with
+  source id and domain id); CAIG 00b still refuses; the detach lines
+  report `context_cache=device` under QEMU.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
