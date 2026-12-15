@@ -1,5 +1,5 @@
-//! I/O APIC redirection-entry encodings for AMD-Vi interrupt
-//! remapping (ADR-0188). Pure functions only: nothing here touches a
+//! I/O APIC redirection-entry encodings for AMD-Vi (ADR-0188) and
+//! VT-d (ADR-0190) interrupt remapping. Pure functions only: nothing here touches a
 //! register. A producer that writes these values must read each one
 //! back.
 //!
@@ -168,6 +168,67 @@ pub const fn amdvi_remapped_rte_index(entry: u64) -> Option<u32> {
     Some((data & 0x7ff) as u32)
 }
 
+/// The VT-d remappable entry (ADR-0190) for IRTE `index`: IR format
+/// (bit 48) set, index bits 14:0 in bits 63:49 and index bit 15 in bit
+/// 11, fixed delivery (0), and `subhandle` in the vector field (Linux
+/// v6.12 `struct IO_APIC_route_entry` IR view and
+/// `ioapic_setup_msg_from_msi`: "DMAR/IR: 8bit subhandle (ioapic.pin)",
+/// "Delivery mode (for DMAR/IR all 0)", "DMAR/IR index bit 15",
+/// "DMAR/IR: 1"). QEMU v8.2.2 `ioapic_entry_parse` sends entry bits
+/// 63:48 as MSI address bits 19:4 and bit 11 as address bit 2, and the
+/// vector, delivery mode and trigger as data. The I/O APIC never sets
+/// address bit 3 (SHV), so `vtd_interrupt_remap_msi` selects the IRTE
+/// at index_h << 15 | index_l and does not add the subhandle; it only
+/// traces a vector that differs from the IRTE's. The CPU receives the
+/// IRTE's vector.
+pub const fn vtd_remapped_rte(index: u16, subhandle: u8, active_low: bool, level: bool, masked: bool) -> u64 {
+    let mut entry = subhandle as u64
+        | VTD_RTE_IR_FORMAT
+        | (((index & 0x7fff) as u64) << VTD_RTE_INDEX_LOW_SHIFT);
+    if index & 0x8000 != 0 {
+        entry |= VTD_RTE_INDEX_15;
+    }
+    if active_low {
+        entry |= IOAPIC_RTE_ACTIVE_LOW;
+    }
+    if level {
+        entry |= IOAPIC_RTE_LEVEL;
+    }
+    if masked {
+        entry |= IOAPIC_RTE_MASKED;
+    }
+    entry
+}
+
+/// IR format bit and index fields of a VT-d remappable entry.
+const VTD_RTE_IR_FORMAT: u64 = 1 << 48;
+const VTD_RTE_INDEX_LOW_SHIFT: u32 = 49;
+const VTD_RTE_INDEX_15: u64 = 1 << 11;
+
+/// The IRTE index QEMU 8.2.2's VT-d unit selects for `entry`, for an
+/// entry in the VT-d remappable format only: `None` unless the
+/// read-write bits are exactly a [`vtd_remapped_rte`] value. The
+/// read-only bits are ignored.
+pub const fn vtd_remapped_rte_index(entry: u64) -> Option<u16> {
+    let rw = entry & !IOAPIC_RTE_READ_ONLY;
+    let index = ((rw >> VTD_RTE_INDEX_LOW_SHIFT) & 0x7fff) as u16
+        | if rw & VTD_RTE_INDEX_15 != 0 { 0x8000 } else { 0 };
+    let expected = vtd_remapped_rte(
+        index,
+        (rw & IOAPIC_RTE_VECTOR_MASK) as u8,
+        rw & IOAPIC_RTE_ACTIVE_LOW != 0,
+        rw & IOAPIC_RTE_LEVEL != 0,
+        rw & IOAPIC_RTE_MASKED != 0,
+    );
+    if rw != expected {
+        return None;
+    }
+    // QEMU: address bits 19:4 = entry bits 63:48, bit 2 = entry bit
+    // 11; index_l = address bits 19:5, index_h = address bit 2.
+    let address = ((entry >> 48) & 0xffff) << 4 | ((entry >> 11) & 1) << 2;
+    Some((((address >> 2) & 1) << 15 | (address >> 5) & 0x7fff) as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +263,35 @@ mod tests {
         for reserved in [0x2, 0x8, 0xa, 0x6, 0xe, 0x10, 0x8000] {
             assert_eq!(isa_inti(reserved), Err(IoApicRteError::InvalidFlags), "{reserved:#x}");
         }
+    }
+
+    #[test]
+    fn vtd_entry_carries_the_index_in_the_ir_fields_and_the_pin_as_vector() {
+        // Index 0x2a, subhandle (pin) 4, edge, active high: IR format
+        // bit 48, index << 49, vector 4, delivery 0.
+        assert_eq!(vtd_remapped_rte(0x2a, 4, false, false, false), 0x0055_0000_0000_0004);
+        assert_eq!(vtd_remapped_rte(0x2a, 4, false, false, true), 0x0055_0000_0001_0004);
+        assert_eq!(vtd_remapped_rte(0, 0, false, false, false), 1 << 48);
+        assert_eq!(vtd_remapped_rte(0x7fff, 0, false, false, false), 0xffff_0000_0000_0000);
+        assert_eq!(vtd_remapped_rte(0x8000, 0, false, false, false), (1 << 48) | (1 << 11));
+        assert_eq!(vtd_remapped_rte(0xffff, 0xff, true, true, true), 0xffff_0000_0001_a8ff);
+        for (index, pin, low, level, masked) in
+            [(0x2a, 4, false, false, false), (0, 0, true, false, true), (0x8001, 23, false, true, false), (0xffff, 0xff, true, true, true)]
+        {
+            let entry = vtd_remapped_rte(index, pin, low, level, masked);
+            assert_eq!(vtd_remapped_rte_index(entry), Some(index), "{entry:#x}");
+            assert_eq!(vtd_remapped_rte_index(entry | IOAPIC_RTE_READ_ONLY), Some(index));
+            // Not the AMD-Vi format, and the AMD-Vi entry is not this one.
+            assert_eq!(amdvi_remapped_rte_index(entry), None);
+        }
+        assert_eq!(vtd_remapped_rte_index(amdvi_remapped_rte(4, false, false, false).unwrap()), None);
+        // A delivery mode, a reserved bit or a missing IR format bit is
+        // not decoded.
+        let base = vtd_remapped_rte(0x2a, 4, false, false, false);
+        for extra in [1 << 8, 1 << 9, 1 << 10, 1 << 17, 1 << 31, 1 << 32, 1 << 47] {
+            assert_eq!(vtd_remapped_rte_index(base | extra), None, "{extra:#x}");
+        }
+        assert_eq!(vtd_remapped_rte_index(base & !(1 << 48)), None);
     }
 
     #[test]

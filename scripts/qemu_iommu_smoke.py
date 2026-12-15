@@ -294,6 +294,77 @@ def validate_interrupt_remapping(output: str) -> bool:
     )
 
 
+# ADR-0190: the I/O APIC's interrupt through VT-d remapping. QEMU
+# 8.2.2's DMAR lists the I/O APIC (id 0) at bus 0xff, devfn 00.0
+# (`build_dmar_q35`), so its source-id is 0xff00. COM1's IRQ 4 has no
+# override (GSI 4, pin 4 of the I/O APIC at 0xfec00000). The IRTE at
+# index 0x2a holds vector 0x61, xAPIC destination 0 and SVT=1/SQ=0 with
+# sid 0xff00; the entry is the remappable form of index 0x2a (bit 48,
+# 0x2a << 49) with the pin as subhandle in the vector field, which QEMU
+# sends as address 0xfee00550, data 0x4. QEMU gives the I/O APIC's
+# write no requester id, so the fault record's source-id is reported
+# and only checked to agree with the raw record.
+DMAR_IOAPIC_SCOPES = "WOLFOS_QEMU_IOMMU_DMAR_IOAPIC_SCOPES count=1"
+IOAPIC_ROUTE = re.compile(
+    r"WOLFOS_QEMU_IOMMU_IOAPIC_ROUTE isa_irq=4 gsi=4 flags=0x0 ioapic_id=0 base=0xfec00000 "
+    r"gsi_base=0 pin=4 entries=24 sid=0xff00 source=dmar unit=0xfed90000 active_low=0 level=0 "
+    r"pins_masked=24 rte_saved=0x([0-9a-f]{1,16})"
+)
+IOAPIC_REMAPPED = ("WOLFOS_QEMU_IOMMU_IOAPIC_REMAPPED pin=4 index=0x2a sid=0xff00 "
+                   "irte_lo=0x610001 irte_hi=0x4ff00 rte=0x55000000000004 msi_addr=0xfee00550 "
+                   "msi_data=0x4 vector=0x61 apic_id=0 delivered=1 fsts=0x0")
+IOAPIC_BLOCKED = re.compile(
+    r"WOLFOS_QEMU_IOMMU_IOAPIC_BLOCKED reason=0x22 index=0x2a fsts=0x2 "
+    r"frcd_lo=0x2a000000000000 frcd_hi=0x80000022([0-9a-f]{8}) fault_sid=0x([0-9a-f]{1,4}) "
+    r"irr=0 delivered=0 total_delivered=1 fault_cleared=1"
+)
+IOAPIC_RESTORED = re.compile(
+    r"WOLFOS_QEMU_IOMMU_IOAPIC_RESTORED rte=0x([0-9a-f]{1,16}) pins_masked=24 uart_ier=0 "
+    r"irte_present=0 svr_restored=1 pic_restored=1 lapic_unmapped=1 ioapic_unmapped=1"
+)
+
+
+def validate_ioapic_remapping(output: str) -> bool:
+    """ADR-0190: the DMAR's I/O APIC scope is read once during the ACPI
+    walk; with IR live and after the EDU MSI stage, COM1's I/O APIC
+    entry is delivered through the IRTE for the DMAR source-id, then
+    blocked with a not-present fault for that index once the IRTE is
+    gone, and the entry, still masked, is restored to its saved value,
+    before the translation-under-IR stage."""
+    lines = output.splitlines()
+
+    def only(predicate):
+        found = [i for i, line in enumerate(lines) if predicate(line)]
+        return found[0] if len(found) == 1 else None
+
+    scopes = only(lambda line: "DMAR_IOAPIC_SCOPES" in line)
+    enable = only(lambda line: "IR_ENABLE_OK" in line)
+    msi_restored = only(lambda line: "IR_MSI_RESTORED" in line)
+    route = only(lambda line: "IOAPIC_ROUTE" in line)
+    remapped = only(lambda line: "IOAPIC_REMAPPED" in line)
+    blocked = only(lambda line: "IOAPIC_BLOCKED" in line)
+    restored = only(lambda line: "IOAPIC_RESTORED" in line)
+    under_ir = only(lambda line: line.startswith(QI_ATTACH + " "))
+    stages = (scopes, enable, msi_restored, route, remapped, blocked, restored, under_ir)
+    if None in stages or list(stages) != sorted(stages):
+        return False
+    route_fields = IOAPIC_ROUTE.fullmatch(lines[route])
+    blocked_fields = IOAPIC_BLOCKED.fullmatch(lines[blocked])
+    restored_fields = IOAPIC_RESTORED.fullmatch(lines[restored])
+    if (lines[scopes] != DMAR_IOAPIC_SCOPES or route_fields is None or blocked_fields is None
+            or restored_fields is None or lines[remapped] != IOAPIC_REMAPPED):
+        return False
+    saved = int(route_fields.group(1), 16)
+    record_low, fault_sid = (int(value, 16) for value in blocked_fields.groups())
+    # The saved entry was masked; the restore brought it back exactly
+    # (read-only delivery-status and remote-IRR bits 12 and 14 aside).
+    return (
+        saved & (1 << 16) != 0
+        and int(restored_fields.group(1), 16) & ~0x5000 == saved & ~0x5000
+        and record_low >> 16 == 0 and record_low == fault_sid
+    )
+
+
 # ADR-0166: one whole domain lifecycle on the EDU with interrupt
 # remapping live, so every invalidation goes through the queue. GSTS
 # 0x47000000 is RTPS, QIES, IRES and IRTPS; 0xc7000000 adds TES.
@@ -521,6 +592,7 @@ def main(argv=None) -> int:
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_translation_under_ir(output)
+            or not validate_ioapic_remapping(output)
             or not validate_mcfg(output)
             or not validate_ecam_probe(output)
             or not validate_mcfg_ownership(output, 1)
@@ -539,7 +611,8 @@ def main(argv=None) -> int:
           "id released only after a sealed context-entry detach whose next EDU read faulted as "
           "context-not-present; EDU bus mastering "
           "and translation restored off; interrupt remapping enabled through queued invalidation; "
-          "with it live, a second EDU domain attached, translated, revoked with a stale-read fault, "
+          "with it live, COM1's I/O APIC interrupt remapped through the IRTE for its DMAR source-id and "
+          "blocked once that IRTE was removed, a second EDU domain attached, translated, revoked with a stale-read fault, "
           "detached with a context-not-present fault and released, all through queued "
           "invalidation, translation switched off with remapping kept; remapping verified "
           "disabled; the unit owner's shutdown proof revoked its root token.")

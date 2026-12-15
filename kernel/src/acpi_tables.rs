@@ -252,8 +252,12 @@ impl MadtSummary {
     /// when there is none, as Linux v6.12 assumes for an ISA IRQ the
     /// MADT does not override. `None` when the summary lost an override
     /// or lists two for `irq`, so the route cannot be known.
-    // Read by the AMD-Vi smoke (ADR-0188) and the host tests.
-    #[cfg_attr(not(any(test, feature = "qemu-amdvi-smoke")), allow(dead_code))]
+    // Read by the AMD-Vi (ADR-0188) and VT-d (ADR-0190) smokes and the
+    // host tests.
+    #[cfg_attr(
+        not(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")),
+        allow(dead_code)
+    )]
     pub fn isa_irq_route(&self, irq: u8) -> Option<(u32, u16)> {
         if self.isa_overrides_incomplete || irq >= 16 {
             return None;
@@ -277,8 +281,12 @@ impl MadtSummary {
     /// APIC's version register, not from the MADT. `None` when the
     /// MADT listed more I/O APICs than were kept, none starts at or
     /// below `gsi`, or two start at the same GSI.
-    // Read by the AMD-Vi smoke (ADR-0188) and the host tests.
-    #[cfg_attr(not(any(test, feature = "qemu-amdvi-smoke")), allow(dead_code))]
+    // Read by the AMD-Vi (ADR-0188) and VT-d (ADR-0190) smokes and the
+    // host tests.
+    #[cfg_attr(
+        not(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")),
+        allow(dead_code)
+    )]
     pub fn io_apic_for_gsi(&self, gsi: u32) -> Option<(usize, u8, u64, u32)> {
         let bases = self.io_apic_bases()?;
         let firsts = &self.io_apic_gsi_bases[..bases.len()];
@@ -1032,6 +1040,132 @@ pub fn dmar_units<'a>(table: &Sdt<'a>) -> Result<DmarUnitIter<'a>, TableError> {
         bytes: &table.bytes[IOMMU_TABLE_FIXED_LEN..],
         cursor: 0,
     })
+}
+
+/// I/O APIC device scopes kept from one DMAR.
+pub const MAX_DMAR_IOAPIC_SCOPES: usize = 16;
+
+/// Where a DMAR places one I/O APIC (ADR-0190): the remapping unit
+/// that serves it and the source-id its interrupt requests carry
+/// (bus << 8 | device << 3 | function), as Linux v6.12
+/// `ir_parse_one_ioapic_scope` and `set_ioapic_sid` read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarIoApicSource {
+    pub segment: u16,
+    pub register_base: u64,
+    pub source_id: u16,
+}
+
+/// Why no source-id could be given for an I/O APIC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmarIoApicError {
+    /// The DMAR listed more I/O APIC scopes than were kept, so a
+    /// second scope for the same I/O APIC could be among those lost.
+    Incomplete,
+    /// No I/O APIC scope names this enumeration id.
+    NotListed,
+    /// Two scopes name it, on one unit or on two.
+    Duplicate,
+    /// Its path crosses a bridge. Linux reads each bridge's secondary
+    /// bus number from configuration space to find the final bus;
+    /// this table-only resolver does not, and refuses instead.
+    BridgedPath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DmarIoApicScope {
+    enumeration_id: u8,
+    source: DmarIoApicSource,
+    bridged: bool,
+}
+
+/// Every I/O APIC device scope (type 3) of a DMAR, in table order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarIoApicScopes {
+    scopes: [Option<DmarIoApicScope>; MAX_DMAR_IOAPIC_SCOPES],
+    count: usize,
+    incomplete: bool,
+}
+
+/// ACPI DMAR device scope type 3 (Linux v6.12 `actbl1.h`
+/// `ACPI_DMAR_SCOPE_TYPE_IOAPIC`).
+const DMAR_SCOPE_TYPE_IOAPIC: u8 = 3;
+
+/// Collect the I/O APIC scopes of every DRHD (ADR-0190). The scope's
+/// enumeration id is the I/O APIC's MADT id; a single-entry path gives
+/// the source-id directly from the scope's start bus and that entry
+/// (QEMU 8.2.2 `build_dmar_q35`: bus 0xff, device 0, function 0 for
+/// `Q35_PSEUDO_DEVFN_IOAPIC`). A malformed scope fails the whole table.
+// Read by the VT-d smoke (ADR-0190) and the host tests.
+#[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
+pub fn dmar_ioapic_scopes(units: DmarUnitIter<'_>) -> Result<DmarIoApicScopes, TableError> {
+    let mut found = DmarIoApicScopes {
+        scopes: [None; MAX_DMAR_IOAPIC_SCOPES],
+        count: 0,
+        incomplete: false,
+    };
+    for unit in units {
+        let unit = unit?;
+        for scope in unit.scopes() {
+            let scope = scope?;
+            if scope.scope_type != DMAR_SCOPE_TYPE_IOAPIC {
+                continue;
+            }
+            let Some(&last) = scope.path_length.checked_sub(1).and_then(|index| scope.path.get(index))
+            else {
+                return Err(TableError::InvalidDmar);
+            };
+            let entry = DmarIoApicScope {
+                enumeration_id: scope.enumeration_id,
+                source: DmarIoApicSource {
+                    segment: unit.segment(),
+                    register_base: unit.register_base(),
+                    source_id: (u16::from(scope.start_bus) << 8)
+                        | (u16::from(last.device) << 3)
+                        | u16::from(last.function),
+                },
+                bridged: scope.path_length != 1,
+            };
+            match found.scopes.get_mut(found.count) {
+                Some(slot) => {
+                    *slot = Some(entry);
+                    found.count += 1;
+                }
+                None => found.incomplete = true,
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl DmarIoApicScopes {
+    /// The unit and source-id of the I/O APIC whose MADT id is
+    /// `ioapic_id`: exactly one scope must name it, with a one-entry
+    /// path, and none may have been lost.
+    #[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
+    pub fn source_for(&self, ioapic_id: u8) -> Result<DmarIoApicSource, DmarIoApicError> {
+        if self.incomplete {
+            return Err(DmarIoApicError::Incomplete);
+        }
+        let mut named = self.scopes[..self.count]
+            .iter()
+            .flatten()
+            .filter(|scope| scope.enumeration_id == ioapic_id);
+        let scope = named.next().ok_or(DmarIoApicError::NotListed)?;
+        if named.next().is_some() {
+            return Err(DmarIoApicError::Duplicate);
+        }
+        if scope.bridged {
+            return Err(DmarIoApicError::BridgedPath);
+        }
+        Ok(scope.source)
+    }
+
+    /// I/O APIC scopes kept.
+    #[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
 }
 
 fn count_dmar_scopes(bytes: &[u8], mut cursor: usize) -> Result<usize, TableError> {
@@ -3422,6 +3556,118 @@ mod tests {
             .unwrap();
         assert_eq!(group.member_count, 64);
         assert!(group.group_complete);
+    }
+
+    /// Set the enumeration id of every device scope, in table order.
+    fn set_scope_ids(bytes: &mut [u8], ids: &[u8]) {
+        let mut ids = ids.iter();
+        let mut off = 48;
+        while off < bytes.len() {
+            let len = usize::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
+            let mut cur = off + 16;
+            while cur < off + len {
+                bytes[cur + 4] = *ids.next().unwrap();
+                cur += usize::from(bytes[cur + 1]);
+            }
+            off += len;
+        }
+        assert!(ids.next().is_none());
+        checksum(bytes);
+    }
+
+    fn ioapic_scopes(units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])], ids: &[u8]) -> DmarIoApicScopes {
+        let mut bytes = dmar_bytes(units);
+        set_scope_ids(&mut bytes, ids);
+        let table = parse_sdt(&bytes).unwrap();
+        dmar_ioapic_scopes(dmar_units(&table).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dmar_ioapic_source_id_comes_from_one_single_hop_scope() {
+        // QEMU 8.2.2 `build_dmar_q35`: the EDU endpoint, then the I/O
+        // APIC scope (type 3, id 0, start bus 0xff, path 00.0), giving
+        // Linux's sid 0xff00.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] =
+            &[(0, 0xfed9_0000, true, &[(1, 0, &[(2, 0)][..]), (3, 0xff, &[(0, 0)][..])])];
+        let scopes = ioapic_scopes(units, &[0, 0]);
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(
+            scopes.source_for(0),
+            Ok(DmarIoApicSource { segment: 0, register_base: 0xfed9_0000, source_id: 0xff00 }),
+        );
+        // The endpoint scope with the same enumeration id is not one.
+        assert_eq!(scopes.source_for(1), Err(DmarIoApicError::NotListed));
+
+        // Device and function both reach the source-id, on the unit
+        // and segment that list the scope.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] = &[
+            (0, 0x1000, false, &[(3, 0x00, &[(0x1e, 0x7)][..])]),
+            (2, 0x2000, false, &[(3, 0xf0, &[(0x1f, 0x5)][..])]),
+        ];
+        let scopes = ioapic_scopes(units, &[8, 9]);
+        assert_eq!(
+            scopes.source_for(8),
+            Ok(DmarIoApicSource { segment: 0, register_base: 0x1000, source_id: 0x00f7 }),
+        );
+        assert_eq!(
+            scopes.source_for(9),
+            Ok(DmarIoApicSource { segment: 2, register_base: 0x2000, source_id: 0xf0fd }),
+        );
+        // HPET (type 4) and namespace (type 5) scopes are not I/O APICs.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] =
+            &[(0, 0x1000, false, &[(4, 0, &[(0x1f, 0)][..]), (5, 0, &[(0, 0)][..])])];
+        let scopes = ioapic_scopes(units, &[0, 0]);
+        assert_eq!(scopes.len(), 0);
+        assert_eq!(scopes.source_for(0), Err(DmarIoApicError::NotListed));
+    }
+
+    #[test]
+    fn dmar_ioapic_source_refuses_duplicates_bridges_and_lost_scopes() {
+        // Two scopes for one id, on one unit or on two.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] =
+            &[(0, 0x1000, false, &[(3, 0xff, &[(0, 0)][..]), (3, 0xfe, &[(0, 0)][..])])];
+        assert_eq!(ioapic_scopes(units, &[0, 0]).source_for(0), Err(DmarIoApicError::Duplicate));
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] = &[
+            (0, 0x1000, false, &[(3, 0xff, &[(0, 0)][..])]),
+            (0, 0x2000, false, &[(3, 0xff, &[(0, 0)][..])]),
+        ];
+        let scopes = ioapic_scopes(units, &[5, 5]);
+        assert_eq!(scopes.source_for(5), Err(DmarIoApicError::Duplicate));
+        // A duplicate of another id does not hide this one.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] = &[(
+            0,
+            0x1000,
+            false,
+            &[(3, 0xff, &[(0, 0)][..]), (3, 0xff, &[(0, 1)][..]), (3, 0xff, &[(0, 2)][..])],
+        )];
+        let scopes = ioapic_scopes(units, &[1, 1, 2]);
+        assert_eq!(scopes.source_for(1), Err(DmarIoApicError::Duplicate));
+        assert_eq!(scopes.source_for(2).map(|s| s.source_id), Ok(0xff02));
+
+        // A path through a bridge needs configuration reads; refused.
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] =
+            &[(0, 0x1000, false, &[(3, 0, &[(0x1c, 0), (0, 0)][..])])];
+        assert_eq!(ioapic_scopes(units, &[0]).source_for(0), Err(DmarIoApicError::BridgedPath));
+
+        // Exactly the cap is complete; one more is not, for every id.
+        let paths: Vec<[(u8, u8); 1]> = (0..17u8).map(|i| [(i, 0)]).collect();
+        let all: Vec<(u8, u8, &[(u8, u8)])> = paths.iter().map(|p| (3, 0xff, &p[..])).collect();
+        let ids: Vec<u8> = (0..17u8).collect();
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] = &[(0, 0x1000, false, &all[..16])];
+        let scopes = ioapic_scopes(units, &ids[..16]);
+        assert_eq!(scopes.len(), MAX_DMAR_IOAPIC_SCOPES);
+        assert_eq!(scopes.source_for(15).map(|s| s.source_id), Ok(0xff78));
+        let units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])] = &[(0, 0x1000, false, &all[..])];
+        let scopes = ioapic_scopes(units, &ids);
+        assert_eq!(scopes.source_for(0), Err(DmarIoApicError::Incomplete));
+        assert_eq!(scopes.source_for(16), Err(DmarIoApicError::Incomplete));
+
+        // A malformed scope fails the whole table.
+        let mut bytes = dmar_bytes(&[(0, 0x1000, false, &[(3, 0xff, &[(0, 0)][..])])]);
+        bytes[64 + 6] = 32;
+        checksum(&mut bytes);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(dmar_ioapic_scopes(dmar_units(&table).unwrap()), Err(TableError::InvalidDmar));
     }
 
     #[test]

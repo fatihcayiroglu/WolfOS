@@ -63,6 +63,21 @@ QI_DETACHED_LINE = (
     f"{smoke.QI_DETACHED} domain=1 unit=0xfed90000 context_cache=device iotlb=domain queued=1 "
     "sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 context_not_present=1 fault_cleared=1 bme=0"
 )
+IOAPIC_ROUTE_LINE = (
+    "WOLFOS_QEMU_IOMMU_IOAPIC_ROUTE isa_irq=4 gsi=4 flags=0x0 ioapic_id=0 base=0xfec00000 "
+    "gsi_base=0 pin=4 entries=24 sid=0xff00 source=dmar unit=0xfed90000 active_low=0 level=0 "
+    "pins_masked=24 rte_saved=0x10000"
+)
+IOAPIC_BLOCKED_LINE = (
+    "WOLFOS_QEMU_IOMMU_IOAPIC_BLOCKED reason=0x22 index=0x2a fsts=0x2 frcd_lo=0x2a000000000000 "
+    "frcd_hi=0x800000220000ffff fault_sid=0xffff irr=0 delivered=0 total_delivered=1 fault_cleared=1"
+)
+IOAPIC_RESTORED_LINE = (
+    "WOLFOS_QEMU_IOMMU_IOAPIC_RESTORED rte=0x10000 pins_masked=24 uart_ier=0 irte_present=0 "
+    "svr_restored=1 pic_restored=1 lapic_unmapped=1 ioapic_unmapped=1"
+)
+IOAPIC_LINES = (IOAPIC_ROUTE_LINE, smoke.IOAPIC_REMAPPED, IOAPIC_BLOCKED_LINE, IOAPIC_RESTORED_LINE)
+IOAPIC = "\n".join(IOAPIC_LINES)
 UNDER_IR_LINES = (smoke.QI_ATTACH_LINE, smoke.TE_UNDER_IR, smoke.QI_COPY, smoke.QI_IOTLB,
                   QI_STALE_LINE, QI_DETACHED_LINE, smoke.QI_RETIRED, smoke.TE_OFF_LINE)
 UNDER_IR = "\n".join(UNDER_IR_LINES)
@@ -72,6 +87,7 @@ WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
 WOLFOS_ACPI_MCFG_OWNERSHIP status=clear windows=4 iommu_units=1 hpet_blocks=1 tpm=none
 WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=0x29c08086 legacy_class_rev=0x06000000 match=1 ext_header=0x00000000 readonly=1 unmapped=1
+{smoke.DMAR_IOAPIC_SCOPES}
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
 {ENDPOINT_LINE}
@@ -102,6 +118,7 @@ WOLFOS_QEMU_IOMMU_TIMEOUT_RECOVERY_OK injected=zero_budget te=0 bme=0
 {smoke.IR_MSI_BLOCKED}
 {smoke.IR_MSI_SID_BLOCKED}
 {IR_MSI_RESTORED_LINE}
+{IOAPIC}
 {UNDER_IR}
 {smoke.IR_DISABLED}
 {smoke.IR_NEGATIVES}
@@ -339,6 +356,62 @@ class TestIommuSmoke(unittest.TestCase):
         for output in outputs:
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_interrupt_remapping(output))
+                self.assertEqual(self.run_with_serial(output), 1)
+
+    def test_ioapic_remapping_stage_is_required_in_order_with_exact_fields(self):
+        self.assertTrue(smoke.validate_ioapic_remapping(COMPLETE_SERIAL))
+        lines = (smoke.DMAR_IOAPIC_SCOPES,) + IOAPIC_LINES
+        outputs = [COMPLETE_SERIAL.replace(line + "\n", "") for line in lines]
+        outputs += [COMPLETE_SERIAL + line + "\n" for line in lines]
+        edits = [
+            (smoke.DMAR_IOAPIC_SCOPES, "count=1", "count=2"),
+            (IOAPIC_ROUTE_LINE, "sid=0xff00", "sid=0xf8"),
+            (IOAPIC_ROUTE_LINE, "source=dmar", "source=assumed"),
+            (IOAPIC_ROUTE_LINE, "pins_masked=24", "pins_masked=23"),
+            (IOAPIC_ROUTE_LINE, "rte_saved=0x10000", "rte_saved=0x0"),
+            (IOAPIC_ROUTE_LINE, "gsi=4 ", "gsi=2 "),
+            (smoke.IOAPIC_REMAPPED, "delivered=1", "delivered=0"),
+            (smoke.IOAPIC_REMAPPED, "index=0x2a", "index=0x4"),
+            (smoke.IOAPIC_REMAPPED, "irte_hi=0x4ff00", "irte_hi=0x4ff01"),
+            (smoke.IOAPIC_REMAPPED, "rte=0x55000000000004", "rte=0x2a"),
+            (smoke.IOAPIC_REMAPPED, "msi_addr=0xfee00550", "msi_addr=0xfee00000"),
+            (smoke.IOAPIC_REMAPPED, "fsts=0x0", "fsts=0x2"),
+            (IOAPIC_BLOCKED_LINE, "reason=0x22", "reason=0x26"),
+            (IOAPIC_BLOCKED_LINE, "index=0x2a", "index=0x7"),
+            (IOAPIC_BLOCKED_LINE, "frcd_lo=0x2a000000000000", "frcd_lo=0x7000000000000"),
+            (IOAPIC_BLOCKED_LINE, "fault_sid=0xffff", "fault_sid=0xff00"),
+            (IOAPIC_BLOCKED_LINE, "frcd_hi=0x800000220000ffff", "frcd_hi=0x80000022ffffffff"),
+            (IOAPIC_BLOCKED_LINE, "delivered=0 ", "delivered=1 "),
+            (IOAPIC_BLOCKED_LINE, "total_delivered=1", "total_delivered=2"),
+            (IOAPIC_BLOCKED_LINE, "fault_cleared=1", "fault_cleared=0"),
+            (IOAPIC_RESTORED_LINE, "rte=0x10000", "rte=0x0"),
+            (IOAPIC_RESTORED_LINE, "irte_present=0", "irte_present=1"),
+            (IOAPIC_RESTORED_LINE, "uart_ier=0", "uart_ier=2"),
+            (IOAPIC_RESTORED_LINE, "ioapic_unmapped=1", "ioapic_unmapped=0"),
+        ]
+        for line, old, new in edits:
+            self.assertIn(old, line)
+            outputs.append(COMPLETE_SERIAL.replace(line, line.replace(old, new)))
+        # An entry that was not masked before the stage, restored as it was.
+        outputs.append(COMPLETE_SERIAL.replace(IOAPIC_ROUTE_LINE, IOAPIC_ROUTE_LINE.replace(
+            "rte_saved=0x10000", "rte_saved=0x0")).replace(
+            IOAPIC_RESTORED_LINE, IOAPIC_RESTORED_LINE.replace("rte=0x10000", "rte=0x0")))
+        outputs += [
+            # The stage before the EDU MSI stage, or after translation
+            # under IR started, or blocked before remapped.
+            COMPLETE_SERIAL.replace(IOAPIC + "\n", "").replace(
+                smoke.IR_MSI_REMAPPED, IOAPIC + "\n" + smoke.IR_MSI_REMAPPED),
+            COMPLETE_SERIAL.replace(IOAPIC + "\n", "").replace(
+                smoke.TE_UNDER_IR, smoke.TE_UNDER_IR + "\n" + IOAPIC),
+            COMPLETE_SERIAL.replace(IOAPIC_BLOCKED_LINE + "\n", "").replace(
+                smoke.IOAPIC_REMAPPED, IOAPIC_BLOCKED_LINE + "\n" + smoke.IOAPIC_REMAPPED),
+        ]
+        # The read-only bits may differ; nothing else may.
+        self.assertTrue(smoke.validate_ioapic_remapping(
+            COMPLETE_SERIAL.replace(IOAPIC_RESTORED_LINE, IOAPIC_RESTORED_LINE.replace("rte=0x10000", "rte=0x15000"))))
+        for output in outputs:
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_ioapic_remapping(output))
                 self.assertEqual(self.run_with_serial(output), 1)
 
     def test_translation_under_ir_stage_is_required_in_order_with_exact_fields(self):

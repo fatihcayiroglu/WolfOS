@@ -41,6 +41,10 @@ use crate::vtd_ir::{VTD_GSTS_IRES, VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_REG_IQH, v
 use crate::acpi_tables::TranslatedEndpoint;
 use crate::{pci, pmm, serial};
 
+#[path = "vtd_ioapic_stage.rs"]
+mod vtd_ioapic_stage;
+use vtd_ioapic_stage::VtdIoApicRoute;
+
 const TEST_SLOT: u64 = 0x0000_4000_0000_6000;
 const EDU_TEST_SLOT: u64 = TEST_SLOT + PAGE_BYTES;
 const PAGE_BYTES: u64 = 4096;
@@ -792,6 +796,7 @@ fn program_root_and_invalidate(
     edu_mmio: *mut u8,
     window: &mut IommuMmioWindow<'_>,
     mapper: &mut OffsetPageTable<'_>,
+    ioapic: &VtdIoApicRoute,
 ) -> bool {
     let initial_status = match window.read32(VTD_REG_GSTS) {
         Ok(status) => status,
@@ -1182,6 +1187,7 @@ fn program_root_and_invalidate(
                 },
                 under_ir,
                 lease,
+                ioapic,
             ) && verify_root_shutdown(window, unit, &mut owner)
         }
         Err(error) => {
@@ -1668,6 +1674,7 @@ fn verify_interrupt_remapping(
     msi_target: &IrMsiTarget<'_>,
     under_ir: UnderIrStage<'_, '_>,
     lease: DomainIdLease,
+    ioapic: &VtdIoApicRoute,
 ) -> bool {
     let pages = (|| -> Result<_, IommuError> {
         Ok([
@@ -1733,6 +1740,19 @@ fn verify_interrupt_remapping(
     }
     serial::write_line("WOLFOS_QEMU_IOMMU_IR_REENABLE_REFUSED reason=UnitAlreadyEnabled ires=1");
     if !verify_remapped_msi(mapper, &mut platform, owner, unit, &token, msi_target) {
+        let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
+        return false;
+    }
+    // ADR-0190: the I/O APIC's messages through the same live unit.
+    if !vtd_ioapic_stage::prove_vtd_ioapic_remapping(
+        mapper,
+        &mut platform,
+        owner,
+        unit,
+        &token,
+        msi_target.entries,
+        ioapic,
+    ) {
         let _ = disable_vtd_interrupt_remapping(owner, &mut platform, unit, MAX_REGISTER_POLLS);
         return false;
     }
@@ -1823,6 +1843,8 @@ pub fn verify(
     entries: &[&Entry],
     physical_address_width: u8,
     endpoint: TranslatedEndpoint,
+    madt: Option<&crate::acpi_tables::MadtSummary>,
+    ioapic_scopes: Option<&crate::acpi_tables::DmarIoApicScopes>,
 ) -> bool {
     // ADR-0143: the register window and the device both come from the
     // firmware resolution, not from separate caller-supplied values.
@@ -1837,6 +1859,16 @@ pub fn verify(
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL unsupported_segment_or_aperture");
         return false;
     }
+    // ADR-0190: COM1's I/O APIC and its DMAR source-id on this unit,
+    // resolved before any register is touched.
+    let ioapic = match VtdIoApicRoute::resolve(madt, ioapic_scopes, device.segment, register_base) {
+        Ok(route) => route,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_IOMMU_FAIL ioapic_route={error}
+"));
+            return false;
+        }
+    };
     if x86_64::instructions::interrupts::are_enabled() {
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL interrupts_enabled");
         return false;
@@ -1980,6 +2012,7 @@ pub fn verify(
                     EDU_TEST_SLOT as *mut u8,
                     &mut window,
                     &mut mapper,
+                    &ioapic,
                 ) {
                     return Err(IommuError::InvalidMmioMapping);
                 }

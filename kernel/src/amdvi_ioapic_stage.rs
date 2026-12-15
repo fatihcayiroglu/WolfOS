@@ -11,31 +11,21 @@
 //! UART, the device-table entry (back to IV=0) and the LAPIC state.
 
 use super::*;
+// COM1 registers and the I/O APIC page access are shared with the
+// VT-d stage (ADR-0190) in `qemu_ioapic_uart`.
 use crate::ioapic_rte::{
-    IOAPIC_IOREGSEL, IOAPIC_IOWIN, IOAPIC_REG_VERSION, IOAPIC_RTE_MASKED, IOAPIC_RTE_READ_ONLY,
-    amdvi_remapped_rte, amdvi_remapped_rte_index, ioapic_redirection_entries,
-    ioapic_rte_registers,
+    IOAPIC_REG_VERSION, IOAPIC_RTE_READ_ONLY, amdvi_remapped_rte, amdvi_remapped_rte_index,
+    ioapic_redirection_entries,
 };
 
 /// Vacant slot after the xAPIC slot for the I/O APIC page.
 const IOAPIC_SLOT: u64 = MSI_LAPIC_SLOT + PAGE_BYTES;
 /// 2^8 legacy IRTEs; the I/O APIC selects index = pin (< 256).
 const IOAPIC_IRT_LEN_FIELD: u8 = 8;
-/// COM1 and the 16550 registers the stage uses (Linux
-/// `serial_reg.h`, QEMU `serial.c`): IER (THRI bit 1), IIR (bit 0 set
-/// when no interrupt is pending), LCR (DLAB bit 7), LSR (THRE 0x20,
-/// TEMT 0x40).
-const COM1: u16 = 0x3f8;
-const UART_IER: u16 = COM1 + 1;
-const UART_IIR: u16 = COM1 + 2;
-const UART_LCR: u16 = COM1 + 3;
-const UART_LSR: u16 = COM1 + 5;
-const UART_IER_THRI: u8 = 0x02;
-const UART_IIR_NO_INT: u8 = 0x01;
-const UART_LCR_DLAB: u8 = 0x80;
-const UART_LSR_EMPTY: u8 = 0x60;
-/// The ISA IRQ the stage raises: COM1's.
-pub(super) const COM1_ISA_IRQ: u8 = 4;
+use crate::qemu_ioapic_uart::{
+    COM1_ISA_IRQ, UART_IER, UART_IER_THRI, UART_LCR, UART_LCR_DLAB, UART_LSR, UART_LSR_EMPTY,
+    uart_quiet,
+};
 const _: () = assert!(IOAPIC_SLOT != MSI_LAPIC_SLOT && IOAPIC_SLOT != EDU_TEST_SLOT);
 
 /// Where ISA IRQ 4 arrives, resolved from the MADT and IVRS before the
@@ -133,47 +123,19 @@ struct Saved {
 }
 
 fn ioapic_read(offset: usize, register: u32) -> u32 {
-    crate::qemu_lapic_msi::write(IOAPIC_SLOT, offset + IOAPIC_IOREGSEL, register);
-    crate::qemu_lapic_msi::read(IOAPIC_SLOT, offset + IOAPIC_IOWIN)
-}
-
-fn ioapic_write(offset: usize, register: u32, value: u32) {
-    crate::qemu_lapic_msi::write(IOAPIC_SLOT, offset + IOAPIC_IOREGSEL, register);
-    crate::qemu_lapic_msi::write(IOAPIC_SLOT, offset + IOAPIC_IOWIN, value);
+    crate::qemu_ioapic_uart::ioapic_read(IOAPIC_SLOT, offset, register)
 }
 
 fn read_rte(offset: usize, pin: u32, entries: u32) -> Option<u64> {
-    let (low, high) = ioapic_rte_registers(pin, entries)?;
-    Some(u64::from(ioapic_read(offset, low)) | (u64::from(ioapic_read(offset, high)) << 32))
+    crate::qemu_ioapic_uart::read_rte(IOAPIC_SLOT, offset, pin, entries)
 }
 
-/// Write `pin`'s entry. When the new entry is masked, the low half
-/// (which holds the mask) goes first; otherwise the high half does, so
-/// the entry is never unmasked with a stale destination.
 fn write_rte(offset: usize, pin: u32, entries: u32, value: u64) -> bool {
-    let Some((low, high)) = ioapic_rte_registers(pin, entries) else {
-        return false;
-    };
-    if value & IOAPIC_RTE_MASKED != 0 {
-        ioapic_write(offset, low, value as u32);
-        ioapic_write(offset, high, (value >> 32) as u32);
-    } else {
-        ioapic_write(offset, high, (value >> 32) as u32);
-        ioapic_write(offset, low, value as u32);
-    }
-    read_rte(offset, pin, entries)
-        .is_some_and(|read| read & !IOAPIC_RTE_READ_ONLY == value & !IOAPIC_RTE_READ_ONLY)
+    crate::qemu_ioapic_uart::write_rte(IOAPIC_SLOT, offset, pin, entries, value)
 }
 
-/// How many of the I/O APIC's entries read back masked.
 fn masked_pins(offset: usize, entries: u32) -> u32 {
-    (0..entries)
-        .filter(|&pin| read_rte(offset, pin, entries).is_some_and(|rte| rte & IOAPIC_RTE_MASKED != 0))
-        .count() as u32
-}
-
-fn uart_quiet() -> bool {
-    port_in(UART_IER) == 0 && port_in(UART_IIR) & UART_IIR_NO_INT != 0
+    crate::qemu_ioapic_uart::masked_pins(IOAPIC_SLOT, offset, entries)
 }
 
 impl IoApicStage<'_, '_, '_, '_> {

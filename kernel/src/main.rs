@@ -44,8 +44,12 @@ mod iommu_backend;
 mod vtd_ir;
 #[allow(dead_code)]
 mod amdvi_ir;
-#[cfg(feature = "qemu-amdvi-smoke")]
+// Shared by both QEMU IOMMU smokes; each uses its own unit's format.
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg_attr(not(all(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")), allow(dead_code))]
 mod ioapic_rte;
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+mod qemu_ioapic_uart;
 mod iommu_detect;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;

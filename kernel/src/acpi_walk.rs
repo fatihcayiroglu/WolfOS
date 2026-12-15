@@ -140,6 +140,8 @@ fn discover_inner(
     let mut hpet = HpetBlocks::new();
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
+    #[cfg(feature = "qemu-iommu-smoke")]
+    let mut qemu_vtd_ioapics = None;
     #[cfg(feature = "qemu-amdvi-smoke")]
     let mut qemu_amdvi_unit = None;
     for index in 0..root.len() {
@@ -313,6 +315,23 @@ fn discover_inner(
                         endpoint.unit_base(),
                     ));
                     qemu_vtd_unit = Some((summary.host_address_width.saturating_add(1), endpoint));
+                    // ADR-0190: the I/O APIC device scopes, matched to
+                    // the MADT's I/O APIC ids by the smoke.
+                    match dmar_units(&table).and_then(crate::acpi_tables::dmar_ioapic_scopes) {
+                        Ok(scopes) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_QEMU_IOMMU_DMAR_IOAPIC_SCOPES count={}\n",
+                                scopes.len(),
+                            ));
+                            qemu_vtd_ioapics = Some(scopes);
+                        }
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_QEMU_IOMMU_FAIL dmar_ioapic_scopes={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    }
                 }
             }
             b"IVRS" => {
@@ -584,7 +603,14 @@ fn discover_inner(
             serial::write_line("WOLFOS_QEMU_IOMMU_FAIL no_unambiguous_scoped_dmar_unit");
             return false;
         };
-        if !crate::iommu_qemu_smoke::verify(hhdm, memmap, width, endpoint) {
+        if !crate::iommu_qemu_smoke::verify(
+            hhdm,
+            memmap,
+            width,
+            endpoint,
+            madt.as_ref(),
+            qemu_vtd_ioapics.as_ref(),
+        ) {
             return false;
         }
     }
