@@ -4,7 +4,7 @@ import unittest
 from nvme_msix_ap_smoke import check_evidence, last_phase
 
 PHASES = ("enable", "bring_up", "affinity", "batch", "migration", "out_of_range",
-          "shut_down", "teardown")
+          "shut_down", "admin_messages", "acknowledged", "teardown")
 
 
 def log(cpus=3, admin_cpu=1, io_cpu=2, moved_cpu=None, admin=6, admin_messages=6,
@@ -104,6 +104,13 @@ class PhaseTests(unittest.TestCase):
         cut += "WOLFOS_NVME_MSIX_PHASE name=batch\n"
         self.assertEqual(last_phase(cut), "batch")
         self.assertIsNone(last_phase("WOLFOS_NVME_MSIX_BEGIN bdf=00:03.0\n"))
+
+    def test_a_run_cut_short_after_shut_down_names_the_wait(self):
+        for wait in ("admin_messages", "acknowledged"):
+            cut = log().split(f"WOLFOS_NVME_MSIX_PHASE name={wait}")[0]
+            cut += f"WOLFOS_NVME_MSIX_PHASE name={wait}\n"
+            self.assertEqual(last_phase(cut), wait)
+            self.assertIsNotNone(check_evidence(cut, 3))
 
 
 if __name__ == "__main__":

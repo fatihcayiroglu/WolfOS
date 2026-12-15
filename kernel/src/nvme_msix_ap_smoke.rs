@@ -825,9 +825,14 @@ fn run(
     // CQ) can be seen before their messages reach the admin AP. Wait for
     // one message per admin command before counting acknowledgements;
     // `wait_acknowledged` alone only covers messages already taken.
+    // Each wait below is bounded by spins, not time; under TCG with four
+    // vCPUs a bound can outlast the host's QEMU timeout. Naming each wait
+    // lets a run cut short by the host show which one it was in.
+    phase("admin_messages");
     if !wait_admin_messages(admin.commands) {
         return Err("teardown_admin_message_missing");
     }
+    phase("acknowledged");
     if !wait_acknowledged() {
         return Err("teardown_eoi_missing");
     }
