@@ -172,6 +172,17 @@ mod driver_security;
 mod display_mode_policy;
 #[allow(dead_code)]
 mod display_scale;
+// WolfTerminal core; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal;
+#[allow(dead_code)]
+mod terminal_render;
+// Keyboard encoding for the terminal: key presses to the bytes a program
+// reads. Host-tested; used once the terminal has a live keyboard.
+#[allow(dead_code)]
+mod terminal_keys;
+#[cfg(feature = "qemu-stdvga-terminal-smoke")]
+mod terminal_smoke;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -256,6 +267,19 @@ mod gpu_sw_queue_contract;
 mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-raster-smoke")]
 mod gfx_raster_smoke;
+// WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
+mod compositor;
+// WolfDesktop input routing over the compositor; host-tested, no caller yet.
+#[allow(dead_code)]
+mod desktop_input;
+// Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
+#[allow(dead_code)]
+mod hid_keymap;
+// WolfTerminal as an editable desktop window; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal_window;
+#[cfg(feature = "qemu-stdvga-compositor-smoke")]
+mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
@@ -1136,6 +1160,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         #[cfg(feature = "qemu-stdvga-raster-smoke")]
         if !gfx_raster_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
             serial::write_line("WOLFOS_GFX_RASTER_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-compositor-smoke")]
+        if !compositor_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_COMPOSITOR_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-terminal-smoke")]
+        if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
             halt_forever();
         }
     }
