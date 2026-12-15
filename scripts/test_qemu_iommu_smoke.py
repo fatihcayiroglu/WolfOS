@@ -87,6 +87,11 @@ READBACK_LINE = (
     "mismatch_refused=1 foreign_window_refused=1 overlong_refused=1 mmio_reads=4 command_restored=1"
 )
 
+PRESENCE_LINE = (
+    "WOLFOS_FUNCTION_PRESENCE edu=00:02.0 admitted=present other_identity=changed "
+    "vacant=00:03.0 vacant_result=absent"
+)
+
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
@@ -97,6 +102,7 @@ WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=
 {smoke.DETECT}
 {ENDPOINT_LINE}
 {READBACK_LINE}
+{PRESENCE_LINE}
 WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
 WOLFOS_BOOT_OK
 WOLFOS_QEMU_IOMMU_CAPS_OK version=16 cap=... ecap=...
@@ -678,6 +684,31 @@ class TestIommuSmoke(unittest.TestCase):
         smoke_reader = COMPLETE_SERIAL.replace("reader=bar_window", "reader=mapped_slot")
         self.assertNotEqual(self.run_with_serial(smoke_reader), 0)
         trailing = COMPLETE_SERIAL.replace(READBACK_LINE, READBACK_LINE + " extra=1")
+        self.assertNotEqual(self.run_with_serial(trailing), 0)
+
+    def test_function_presence_is_required_once_between_readback_and_unit_registers(self):
+        self.assertTrue(smoke.validate_function_presence(COMPLETE_SERIAL))
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)
+        self.assertNotEqual(self.run_with_serial(COMPLETE_SERIAL.replace(PRESENCE_LINE + "\n", "")), 0)
+        for field, wrong in (("admitted=present", "admitted=changed"),
+                             ("admitted=present", "admitted=absent"),
+                             ("other_identity=changed", "other_identity=present"),
+                             ("other_identity=changed", "other_identity=absent"),
+                             ("vacant_result=absent", "vacant_result=present"),
+                             ("vacant_result=absent", "vacant_result=changed"),
+                             ("edu=00:02.0 admitted", "edu=00:04.0 admitted"),
+                             ("vacant=00:03.0", "vacant=00:02.0")):
+            broken = COMPLETE_SERIAL.replace(PRESENCE_LINE, PRESENCE_LINE.replace(field, wrong))
+            self.assertNotEqual(self.run_with_serial(broken), 0, wrong)
+        twice = COMPLETE_SERIAL.replace(PRESENCE_LINE, PRESENCE_LINE + "\n" + PRESENCE_LINE)
+        self.assertNotEqual(self.run_with_serial(twice), 0)
+        early = COMPLETE_SERIAL.replace(PRESENCE_LINE + "\n", "").replace(
+            READBACK_LINE, PRESENCE_LINE + "\n" + READBACK_LINE)
+        self.assertNotEqual(self.run_with_serial(early), 0)
+        late = COMPLETE_SERIAL.replace(PRESENCE_LINE + "\n", "").replace(
+            "WOLFOS_BOOT_OK", "WOLFOS_BOOT_OK\n" + PRESENCE_LINE)
+        self.assertNotEqual(self.run_with_serial(late), 0)
+        trailing = COMPLETE_SERIAL.replace(PRESENCE_LINE, PRESENCE_LINE + " extra=1")
         self.assertNotEqual(self.run_with_serial(trailing), 0)
 
     def test_wrong_debug_exit_code_fails(self):

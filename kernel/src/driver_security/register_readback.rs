@@ -214,7 +214,7 @@ const QEMU_EDU_IDENTIFICATION: u32 = 0x0100_00ed;
 /// Config reads through legacy mechanism #1 only. No extended space is
 /// reachable, which the readback never asks for.
 #[cfg(feature = "qemu-iommu-smoke")]
-struct LegacyConfig;
+pub(super) struct LegacyConfig;
 
 #[cfg(feature = "qemu-iommu-smoke")]
 impl PciConfigRead for LegacyConfig {

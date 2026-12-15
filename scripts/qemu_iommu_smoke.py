@@ -121,6 +121,26 @@ def validate_register_readback(output: str) -> bool:
             and readbacks[0] < registers[0])
 
 
+FUNCTION_PRESENCE = re.compile(
+    r"WOLFOS_FUNCTION_PRESENCE edu=00:02\.0 admitted=present other_identity=changed "
+    r"vacant=00:03\.0 vacant_result=absent"
+)
+
+
+def validate_function_presence(output: str) -> bool:
+    """ADR-0194: once, after the register readback and before the unit
+    registers, the kernel read EDU's configuration space and found it
+    present against QEMU's documented edu identity, changed against the
+    same tuple with another device id, and an empty slot absent."""
+    lines = output.splitlines()
+    presences = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_FUNCTION_PRESENCE")]
+    readbacks = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_REGISTER_READBACK")]
+    registers = [i for i, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (len(presences) == 1 and len(readbacks) == 1 and len(registers) == 1
+            and FUNCTION_PRESENCE.fullmatch(lines[presences[0]]) is not None
+            and readbacks[0] < presences[0] < registers[0])
+
+
 def validate_frames_identified(output: str) -> bool:
     """ADR-0169: before any line that reports hardware programming or
     DMA, the kernel proved once, against the physical frame allocator,
@@ -612,6 +632,7 @@ def main(argv=None) -> int:
             or not validate_endpoint_resolved(output)
             or not validate_frames_identified(output)
             or not validate_register_readback(output)
+            or not validate_function_presence(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_translation_under_ir(output)
@@ -640,7 +661,9 @@ def main(argv=None) -> int:
           "invalidation, translation switched off with remapping kept; remapping verified "
           "disabled; the unit owner's shutdown proof revoked its root token; the driver register "
           "readback matched EDU's identification register through its own BAR0 and refused "
-          "decode-off, mismatch, foreign-window and overlong checks.")
+          "decode-off, mismatch, foreign-window and overlong checks; the function presence read "
+          "found EDU present against QEMU's edu identity, changed against another device id, and "
+          "an empty slot absent.")
     return 0
 
 

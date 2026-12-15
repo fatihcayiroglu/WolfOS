@@ -13,13 +13,14 @@
 
 use super::driver_release::DriverReleaseStore;
 use super::register_readback::{verify_registers, MmioRead32, RegisterCheck, RegisterRefusal};
+use super::function_presence::{function_presence, FunctionPresence};
 use super::group_audit::{
     bus_master_state, interrupt_mask_state, quiesce_state, BusMasterState, InterruptMaskState,
     PciConfigRead, QuiesceState,
 };
 use super::{
-    DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLease,
-    ResourceLedger, RollbackPlan,
+    DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciIdentity, PciLocation,
+    ResourceLease, ResourceLedger, RollbackPlan,
 };
 use crate::dma_protection::{DetachTarget, DomainIdReleased, PciDevice};
 use crate::iommu_backend::LoggedDmaFault;
@@ -52,6 +53,9 @@ pub(crate) enum FaultKind {
     WatchdogExpired,
     DmaFault,
     InterruptStorm,
+    /// The supervisor's own read found the function gone or replaced
+    /// (ADR-0194).
+    FunctionLost,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,10 +112,11 @@ pub(crate) enum LifecycleError {
     /// The logged fault is not this epoch's: another unit, requester or
     /// domain id, or no domain is attached. Nothing changed.
     DmaFaultForeign,
-    /// A watchdog expiry or an interrupt storm is decided by the
-    /// supervisor's own measurement ([`DriverInstance::check_watchdog`],
-    /// [`DriverInstance::interrupt`]), never by a caller's report
-    /// (ADR-0184).
+    /// A watchdog expiry, an interrupt storm or a lost function is
+    /// decided by the supervisor's own measurement
+    /// ([`DriverInstance::check_watchdog`], [`DriverInstance::interrupt`],
+    /// [`DriverInstance::check_presence`]), never by a caller's report
+    /// (ADR-0184, ADR-0194).
     FaultNeedsMeasurement,
     /// The handle is not the current epoch of a running instance.
     StaleEpoch,
@@ -201,6 +206,8 @@ pub(crate) struct DriverInstance {
     admitted_domain: u16,
     /// The unit that admission's proof found translating the device.
     admitted_unit: u64,
+    /// The identity tuple this epoch's admission was bound with.
+    hardware: PciIdentity,
     cause: Option<StopCause>,
     faults: [Option<u64>; MAX_FAULTS_IN_WINDOW],
     last_tick: u64,
@@ -236,6 +243,7 @@ impl DriverInstance {
             vector: None,
             admitted_domain: admission.dma_domain(),
             admitted_unit: admission.dma_unit(),
+            hardware: admission.hardware(),
             cause: None,
             faults: [None; MAX_FAULTS_IN_WINDOW],
             last_tick: now,
@@ -614,6 +622,28 @@ impl DriverInstance {
         Ok(true)
     }
 
+    /// The supervisor's read of this instance's own PCI function against
+    /// the identity it was admitted for (ADR-0194). Anything but
+    /// [`FunctionPresence::Present`] stops a loading or running instance
+    /// for `FunctionLost`; the reading is returned either way. A stopping
+    /// or stopped instance is not measured (`WrongPhase`): its teardown
+    /// already reads the function at every step.
+    pub(super) fn check_presence(
+        &mut self,
+        config: &impl PciConfigRead,
+        now: u64,
+    ) -> Result<FunctionPresence, LifecycleError> {
+        if !matches!(self.phase, Phase::Loading | Phase::Running) {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        self.tick(now)?;
+        let presence = function_presence(config, self.device, self.hardware);
+        if presence != FunctionPresence::Present {
+            self.stop_for(StopCause::Fault(FaultKind::FunctionLost), now)?;
+        }
+        Ok(presence)
+    }
+
     fn faults_in_window(&self, now: u64) -> usize {
         self.faults
             .iter()
@@ -650,9 +680,9 @@ impl DriverInstance {
     pub(crate) fn stop(&mut self, cause: StopCause, now: u64) -> Result<(), LifecycleError> {
         match cause {
             StopCause::Fault(FaultKind::DmaFault) => Err(LifecycleError::DmaFaultNeedsRecord),
-            StopCause::Fault(FaultKind::WatchdogExpired | FaultKind::InterruptStorm) => {
-                Err(LifecycleError::FaultNeedsMeasurement)
-            }
+            StopCause::Fault(
+                FaultKind::WatchdogExpired | FaultKind::InterruptStorm | FaultKind::FunctionLost,
+            ) => Err(LifecycleError::FaultNeedsMeasurement),
             _ => self.stop_for(cause, now),
         }
     }
@@ -866,6 +896,7 @@ impl DriverInstance {
         self.applied = 0;
         self.admitted_domain = admission.dma_domain();
         self.admitted_unit = admission.dma_unit();
+        self.hardware = admission.hardware();
         self.cause = None;
         self.phase = Phase::Loading;
         Ok(self.epoch)
@@ -2399,5 +2430,75 @@ mod tests {
         assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe2, 3), Ok(Some((0, false))));
         ledger.release(lease).unwrap();
         assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe2, 4), Ok(None));
+    }
+
+    #[test]
+    fn a_function_that_leaves_or_is_replaced_stops_its_driver_by_measurement() {
+        let present = config_for(DEVICE, 0x6);
+        let mut instance = running(0);
+        assert_eq!(instance.check_presence(&present, 1), Ok(FunctionPresence::Present));
+        assert_eq!(instance.phase(), Phase::Running);
+        // Only the supervisor's own read decides a lost function.
+        assert_eq!(
+            instance.stop(StopCause::Fault(FaultKind::FunctionLost), 2),
+            Err(LifecycleError::FaultNeedsMeasurement),
+        );
+        assert_eq!(instance.phase(), Phase::Running);
+
+        // Removed: nothing answers at the admitted address.
+        let removed = FakeConfig::new(&[]);
+        assert_eq!(instance.check_presence(&removed, 3), Ok(FunctionPresence::Absent));
+        assert_eq!(instance.phase(), Phase::Stopping);
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::FunctionLost)));
+        // A stopping instance is not measured again; its teardown reads
+        // the function at every step.
+        assert_eq!(instance.check_presence(&removed, 4), Err(LifecycleError::WrongPhase(Phase::Stopping)));
+
+        // Replaced: another function answers at the same address.
+        let mut other = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        other.id = 0x4321_8086;
+        let mut instance = running(0);
+        assert_eq!(instance.check_presence(&FakeConfig::new(&[other]), 5), Ok(FunctionPresence::Changed));
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::FunctionLost)));
+
+        // A function elsewhere on the bus is not this instance's.
+        let elsewhere = config_for(PciLocation { device: 1, ..DEVICE }, 0x6);
+        let mut instance = running(0);
+        assert_eq!(instance.check_presence(&elsewhere, 6), Ok(FunctionPresence::Absent));
+        assert_eq!(instance.phase(), Phase::Stopping);
+
+        // While loading, a lost function stops the init before it runs.
+        let mut loading = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        assert_eq!(loading.check_presence(&present, 1), Ok(FunctionPresence::Present));
+        assert_eq!(loading.phase(), Phase::Loading);
+        assert_eq!(loading.check_presence(&removed, 2), Ok(FunctionPresence::Absent));
+        assert_eq!(loading.cause(), Some(StopCause::Fault(FaultKind::FunctionLost)));
+
+        // A clock that went backwards is refused before any read, whatever
+        // the read would find.
+        let mut instance = running(10);
+        assert_eq!(instance.check_presence(&present, 9), Err(LifecycleError::ClockRegressed));
+        assert_eq!(instance.check_presence(&removed, 9), Err(LifecycleError::ClockRegressed));
+        assert_eq!(instance.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn a_restart_measures_against_the_identity_its_own_admission_was_bound_with() {
+        let ledger = ResourceLedger::<1>::new();
+        let replacement = PciIdentity::from_config_words(0x4321_8086, 0, 0);
+        let mut function = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        function.id = 0x4321_8086;
+        let replaced = FakeConfig::new(&[function]);
+        let mut instance = running(0);
+        assert_eq!(instance.check_presence(&replaced, 1), Ok(FunctionPresence::Changed));
+        tear_down(&mut instance);
+        instance.finish_stop(&ledger, 1).unwrap();
+        let admission = evidence(true).host_test_with_hardware(replacement);
+        instance.restart(admission, &mut fresh(), 1 + BASE_RESTART_DELAY_TICKS).unwrap();
+        assert_eq!(
+            instance.check_presence(&replaced, 1 + BASE_RESTART_DELAY_TICKS),
+            Ok(FunctionPresence::Present),
+        );
+        assert_eq!(instance.phase(), Phase::Loading);
     }
 }

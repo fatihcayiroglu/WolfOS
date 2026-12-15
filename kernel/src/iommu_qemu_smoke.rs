@@ -1976,7 +1976,9 @@ pub fn verify(
     // ADR-0192/0193: the supervisor's register readback, against EDU's own
     // BAR0 through the kernel's read-only BAR window. Memory Space Enable is turned off and on
     // around it on EDU alone (bus mastering stays off) and then restored.
-    let readback_ok = edu_mapping_ok && register_readback_stage(hhdm, entries, pci_address, edu);
+    let readback_ok = edu_mapping_ok
+        && register_readback_stage(hhdm, entries, pci_address, edu)
+        && function_presence_stage(pci_address);
     let snapshot = if iommu_mapping_ok && edu_mapping_ok && readback_ok {
         // SAFETY: the live page is exactly one supervisor-only, NX, UC
         // register aperture with no HHDM alias. The wrapper bounds all reads.
@@ -2070,6 +2072,46 @@ pub fn verify(
         validated.minor_version,
     ));
     true
+}
+
+/// ADR-0194 stage: `function_presence` on EDU's configuration space
+/// against the identity QEMU 8.2.2 gives `edu`, against the same tuple
+/// with another device id, and on a device number nothing occupies. The
+/// smoke's command line is `-M q35 -nodefaults -vga std -device edu`:
+/// host bridge 00:00.0, VGA 00:01.0, EDU 00:02.0 and ICH9 at 00:1f, so
+/// 00:03.0 is empty. Read-only.
+fn function_presence_stage(address: pci::PciAddress) -> bool {
+    use crate::driver_security::FunctionPresence;
+    const VACANT_DEVICE: u8 = 0x03;
+    let name = |presence| match presence {
+        FunctionPresence::Present => "present",
+        FunctionPresence::Absent => "absent",
+        FunctionPresence::Changed => "changed",
+    };
+    if address.device == VACANT_DEVICE {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL function_presence=edu_at_vacant_slot");
+        return false;
+    }
+    let result =
+        crate::driver_security::qemu_edu_presence(address.bus, address.device, address.function, VACANT_DEVICE);
+    serial::write_fmt(format_args!(
+        "WOLFOS_FUNCTION_PRESENCE edu={:02x}:{:02x}.{} admitted={} other_identity={} vacant={:02x}:{:02x}.0 vacant_result={}\n",
+        address.bus,
+        address.device,
+        address.function,
+        name(result.present),
+        name(result.other_identity),
+        address.bus,
+        VACANT_DEVICE,
+        name(result.vacant),
+    ));
+    let ok = result.present == FunctionPresence::Present
+        && result.other_identity == FunctionPresence::Changed
+        && result.vacant == FunctionPresence::Absent;
+    if !ok {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL function_presence");
+    }
+    ok
 }
 
 /// ADR-0192 stage: `verify_registers` against EDU's identification

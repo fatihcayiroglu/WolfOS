@@ -428,6 +428,9 @@ pub struct DriverAdmission {
     /// minted against; the supervisor re-reads the anchor on use
     /// (ADR-0162).
     release_generation: u64,
+    /// The exact identity tuple the binding was made for; the supervisor
+    /// measures the function against it while the driver runs (ADR-0194).
+    hardware: PciIdentity,
 }
 
 impl DriverAdmission {
@@ -459,6 +462,11 @@ impl DriverAdmission {
         self.release_generation
     }
 
+    /// The identity tuple the device was bound with (ADR-0194).
+    pub const fn hardware(&self) -> PciIdentity {
+        self.hardware
+    }
+
     /// Host-test fixture for supervisor tests. Not compiled into the kernel.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(
@@ -475,9 +483,23 @@ impl DriverAdmission {
             dma_domain,
             dma_unit,
             release_generation: 1,
+            hardware: HOST_TEST_IDENTITY,
         }
     }
+
+    /// Host-test fixture: the same admission bound with another identity.
+    #[cfg(test)]
+    pub(crate) fn host_test_with_hardware(mut self, hardware: PciIdentity) -> Self {
+        self.hardware = hardware;
+        self
+    }
 }
+
+/// The identity host-test admissions carry: what the group-audit fake's
+/// default endpoint answers (id dword 0x1234_8086, zero class and
+/// subsystem dwords).
+#[cfg(test)]
+pub(crate) const HOST_TEST_IDENTITY: PciIdentity = PciIdentity::from_config_words(0x1234_8086, 0, 0);
 
 /// A verified package bound to one exact physical device. Fields are
 /// private: the only constructor is [`Self::bind`], which requires the
@@ -595,6 +617,7 @@ pub(crate) fn admit_selected_driver<const N: usize>(
         dma_domain: bundle.domain(),
         dma_unit: bundle.unit_base(),
         release_generation: release.generation(),
+        hardware: binding.hardware,
     })
 }
 
@@ -1258,6 +1281,13 @@ mod register_readback;
 pub(crate) use register_readback::qemu_edu_readback;
 #[cfg(not(test))]
 pub(crate) use register_readback::MmioRead32;
+/// Measured presence of a driver's PCI function (ADR-0194). No production
+/// caller: no driver loads without keys and DMA isolation evidence.
+#[allow(dead_code)]
+#[path = "driver_security/function_presence.rs"]
+mod function_presence;
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) use function_presence::{qemu_edu_presence, FunctionPresence};
 
 /// PCIe capability walk and ACS path policy (ADR-0126). Pure and
 /// read-only; no production caller and no ECAM reader yet, so the
