@@ -18,6 +18,18 @@
 //! Recovery is chosen. Nothing here trusts the GPT for authenticity: its
 //! CRCs detect damage, the signature decides what may start.
 //!
+//! `install_update` writes a new system image into the inactive slot
+//! (WolfUpdate's disk step). It checks the policy and that a trusted key
+//! signed the manifest before writing anything, records the inactive slot
+//! as Empty, writes the header and the image while measuring it, reads the
+//! slot back and verifies it exactly as boot would, and only then stores
+//! the record that stages it. A failure or power loss at any write leaves
+//! a record that never names a partly written or unverified image, so the
+//! confirmed slot still starts.
+//!
+//! `confirm_started` stores the record that marks the slot the running
+//! system started from as Good and raises the anti-rollback floor.
+//!
 //! No allocation: the caller supplies one scratch block.
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -29,10 +41,12 @@ mod boot_image_check;
 mod boot_slots;
 
 use crate::boot_image_check::{
-    ImageKey, MANIFEST_BYTES, Measure, SignatureCheck, SignedImage, SlotEvidence,
-    TRUSTED_IMAGE_KEYS,
+    self as image_check, ImageKey, ImageRefusal, MANIFEST_BYTES, Measure, Measurement,
+    SignatureCheck, SignedImage, SlotEvidence, SystemImageManifest, TRUSTED_IMAGE_KEYS,
 };
-use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
+use crate::boot_slots::{
+    self as slots, Decision, Manifest, PolicyError, RECORD_BYTES, Record, Slot,
+};
 
 pub trait BlockDevice {
     /// Bytes per block: 512 or 4096.
@@ -529,6 +543,166 @@ pub(crate) fn prepare_boot_with_keys(
     })
 }
 
+/// Where an update's image bytes come from (a download buffer, another
+/// disk, a package).
+pub trait ImageSource {
+    /// Fill `out` with the image bytes that start at `offset`.
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), IoError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    Volume(VolumeError),
+    /// Refused by the slot policy (rollback, unconfirmed active slot,
+    /// worn-out record) before anything was written.
+    Policy(PolicyError),
+    /// The manifest is not signed by a trusted key; nothing was written.
+    Untrusted(ImageRefusal),
+    /// The image does not fit the inactive slot; nothing was written.
+    TooLarge,
+    /// The source could not be read; the slot stays recorded as Empty.
+    Source,
+    /// A slot block could not be written; the slot stays recorded as Empty.
+    SlotWrite,
+    /// What was written, or read back, is not the signed image; the slot
+    /// stays recorded as Empty.
+    Mismatch(ImageRefusal),
+    /// The written slot could not be read back; it stays recorded as Empty.
+    ReadBack(SlotReadError),
+}
+
+/// The slot that now holds the update and the record that stages it,
+/// already stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub slot: Slot,
+    pub record: Record,
+}
+
+const fn slot_index(slot: Slot) -> usize {
+    match slot {
+        Slot::A => 0,
+        Slot::B => 1,
+    }
+}
+
+/// The production path: only provisioned keys may sign an update, so
+/// with none provisioned every update is refused before any write.
+pub fn install_update(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    signed: &SignedImage,
+    source: &mut impl ImageSource,
+) -> Result<Installed, UpdateError> {
+    install_update_with_keys(dev, scratch, &TRUSTED_IMAGE_KEYS, signed, source)
+}
+
+pub(crate) fn install_update_with_keys(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    keys: &[ImageKey],
+    signed: &SignedImage,
+    source: &mut impl ImageSource,
+) -> Result<Installed, UpdateError> {
+    let size = check_block_size(dev, scratch).map_err(UpdateError::Volume)?;
+    let layout = find_layout(dev, scratch).map_err(UpdateError::Volume)?;
+    let (record, loaded_from) =
+        load_record(dev, scratch, &layout).map_err(UpdateError::Volume)?;
+    let manifest = SystemImageManifest::parse(&signed.manifest)
+        .map_err(|error| UpdateError::Untrusted(ImageRefusal::Manifest(error)))?;
+    let claimed = Manifest {
+        version: manifest.version,
+        digest: manifest.image_sha256,
+    };
+    // Both records are decided before the first write.
+    let cleared = slots::clear_inactive(&record).map_err(UpdateError::Policy)?;
+    let staged = slots::stage(&cleared, claimed).map_err(UpdateError::Policy)?;
+    // The signature covers the manifest; the image is checked against it
+    // as it is written and again when it is read back.
+    let promised = SlotEvidence {
+        signed: *signed,
+        measured: Measurement {
+            len: manifest.image_len,
+            sha256: manifest.image_sha256,
+        },
+    };
+    image_check::verify(keys, &claimed, Some(&promised)).map_err(UpdateError::Untrusted)?;
+    let target = record.active.other();
+    let extent = layout.slots[slot_index(target)];
+    let room = (extent.blocks() - 1).saturating_mul(size as u64);
+    if manifest.image_len > room {
+        return Err(UpdateError::TooLarge);
+    }
+
+    // 1. No record names the inactive slot while it is overwritten.
+    store_record(dev, scratch, &layout, &cleared, loaded_from).map_err(UpdateError::Volume)?;
+    let newest = slots::write_target(loaded_from);
+
+    // 2. Header, then the image, measured as it goes.
+    let block = &mut scratch[..size];
+    block.fill(0);
+    block[0..4].copy_from_slice(&SLOT_MAGIC);
+    block[4] = SLOT_FORMAT;
+    block[SLOT_MANIFEST_AT..SLOT_SIGNATURE_AT].copy_from_slice(&signed.manifest);
+    block[SLOT_SIGNATURE_AT..SLOT_HEADER_BYTES].copy_from_slice(&signed.signature);
+    dev.write(extent.first, block).map_err(|_| UpdateError::SlotWrite)?;
+    let mut measure = Measure::new();
+    let mut offset = 0u64;
+    let mut lba = extent.first + 1;
+    while offset < manifest.image_len {
+        let take = (manifest.image_len - offset).min(size as u64) as usize;
+        let block = &mut scratch[..size];
+        block.fill(0);
+        source
+            .read_at(offset, &mut block[..take])
+            .map_err(|_| UpdateError::Source)?;
+        measure.update(&block[..take]);
+        dev.write(lba, block).map_err(|_| UpdateError::SlotWrite)?;
+        offset += take as u64;
+        lba += 1;
+    }
+    // The loop wrote exactly `image_len` bytes; stop early if the source
+    // did not hold the signed image. The read back below checks the disk.
+    if measure.finish().sha256 != manifest.image_sha256 {
+        return Err(UpdateError::Mismatch(ImageRefusal::DigestMismatch));
+    }
+
+    // 3. Read the slot back and verify it exactly as boot will.
+    let evidence = read_slot(dev, scratch, extent).map_err(UpdateError::ReadBack)?;
+    image_check::verify(keys, &claimed, Some(&evidence)).map_err(UpdateError::Mismatch)?;
+
+    // 4. Only now may a record name it.
+    store_record(dev, scratch, &layout, &staged, newest).map_err(UpdateError::Volume)?;
+    Ok(Installed {
+        slot: target,
+        record: staged,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmError {
+    Volume(VolumeError),
+    /// `slot` is not the active, Pending slot; nothing was written.
+    Policy(PolicyError),
+}
+
+/// The system started from `slot` has proven itself: store the record in
+/// which that slot is Good and the anti-rollback floor rises to its
+/// version. Until this write lands, the slot stays Pending and keeps
+/// spending its tries, so a power loss here only means one more boot
+/// before it is confirmed.
+pub fn confirm_started(
+    dev: &mut impl BlockDevice,
+    scratch: &mut [u8],
+    slot: Slot,
+) -> Result<Record, ConfirmError> {
+    let layout = find_layout(dev, scratch).map_err(ConfirmError::Volume)?;
+    let (record, loaded_from) = load_record(dev, scratch, &layout).map_err(ConfirmError::Volume)?;
+    let next = slots::confirm(&record, slot).map_err(ConfirmError::Policy)?;
+    store_record(dev, scratch, &layout, &next, loaded_from).map_err(ConfirmError::Volume)?;
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,6 +732,8 @@ mod tests {
         fail_read: Option<u64>,
         fail_write: bool,
         writes: Vec<u64>,
+        /// Writes that may still succeed before the "power" goes.
+        writes_left: Option<usize>,
     }
 
     impl BlockDevice for Disk {
@@ -578,6 +754,12 @@ mod tests {
         fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
             if self.fail_write || lba >= self.blocks() || block.len() != self.size {
                 return Err(IoError);
+            }
+            if let Some(left) = self.writes_left.as_mut() {
+                if *left == 0 {
+                    return Err(IoError);
+                }
+                *left -= 1;
             }
             self.writes.push(lba);
             let at = lba as usize * self.size;
@@ -700,6 +882,7 @@ mod tests {
             fail_read: None,
             fail_write: false,
             writes: Vec::new(),
+            writes_left: None,
         }
     }
 
@@ -1050,5 +1233,367 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    // ---- install_update ----
+
+    /// `disk()` with only the install record: A confirmed at v7 (floor 7),
+    /// B recorded Empty although its old v8 bytes are still there.
+    fn installed_disk() -> Disk {
+        let mut disk = disk();
+        let at = (RECORD.first + 1) as usize * BS;
+        disk.bytes[at..at + BS].fill(0);
+        disk
+    }
+
+    struct Bytes {
+        data: Vec<u8>,
+        fail_at: Option<u64>,
+    }
+
+    impl ImageSource for Bytes {
+        fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), IoError> {
+            if self.fail_at.is_some_and(|at| at >= offset && at < offset + out.len() as u64) {
+                return Err(IoError);
+            }
+            let start = offset as usize;
+            let end = start.checked_add(out.len()).ok_or(IoError)?;
+            out.copy_from_slice(self.data.get(start..end).ok_or(IoError)?);
+            Ok(())
+        }
+    }
+
+    fn signed(data: &[u8], version: u64, seed: u8, key_id: u32) -> SignedImage {
+        let mut measure = Measure::new();
+        measure.update(data);
+        let measured = measure.finish();
+        let manifest = SystemImageManifest {
+            version,
+            image_len: measured.len,
+            image_sha256: measured.sha256,
+            key_id,
+        };
+        SignedImage {
+            manifest: manifest.canonical_bytes(),
+            signature: signer(seed).sign(&manifest.signed_message()).to_bytes(),
+        }
+    }
+
+    fn update(
+        disk: &mut Disk,
+        signed: &SignedImage,
+        source: &mut Bytes,
+    ) -> Result<Installed, UpdateError> {
+        let mut scratch = [0u8; 4096];
+        install_update_with_keys(disk, &mut scratch, &test_keys(), signed, source)
+    }
+
+    fn source(data: &[u8]) -> Bytes {
+        Bytes {
+            data: data.to_vec(),
+            fail_at: None,
+        }
+    }
+
+    fn boots(disk: &mut Disk) -> Slot {
+        disk.writes_left = None;
+        match prepare(disk).unwrap().decision {
+            Decision::Boot { slot, .. } => slot,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_update_is_written_verified_and_then_staged_to_start_next() {
+        let mut disk = installed_disk();
+        let new = image(9, 4321);
+        let installed = update(&mut disk, &signed(&new, 9, 41, 1), &mut source(&new)).unwrap();
+        assert_eq!(installed.slot, Slot::B);
+        assert_eq!(installed.record.active, Slot::B);
+        assert_eq!(installed.record.floor, 7);
+        assert_eq!(
+            installed.record.slot(Slot::B).state,
+            SlotState::Pending { tries: 3 }
+        );
+        assert_eq!(installed.record.slot(Slot::B).manifest.version, 9);
+        // Cleared record, header, 9 image blocks, staged record: the two
+        // record writes alternate copies, the slot writes are in order.
+        let mut want = vec![RECORD.first + 1, B.first];
+        want.extend(B.first + 1..=B.first + 9);
+        want.push(RECORD.first);
+        assert_eq!(disk.writes, want);
+        assert_eq!(reload(&mut disk), (installed.record, 0));
+        // Boot now starts the update, as its first try.
+        disk.writes.clear();
+        let prepared = prepare(&mut disk).unwrap();
+        assert!(matches!(
+            prepared.decision,
+            Decision::Boot {
+                slot: Slot::B,
+                record: Some(_),
+                fallback_from: None
+            }
+        ));
+    }
+
+    #[test]
+    fn power_loss_at_any_write_leaves_the_confirmed_slot_starting() {
+        let new = image(9, 4321);
+        let total = {
+            let mut disk = installed_disk();
+            update(&mut disk, &signed(&new, 9, 41, 1), &mut source(&new)).unwrap();
+            disk.writes.len()
+        };
+        assert_eq!(total, 12);
+        for allowed in 0..total {
+            let mut disk = installed_disk();
+            disk.writes_left = Some(allowed);
+            let result = update(&mut disk, &signed(&new, 9, 41, 1), &mut source(&new));
+            assert!(result.is_err(), "write {allowed}");
+            assert_eq!(boots(&mut disk), Slot::A, "power lost after {allowed} writes");
+            let (record, _) = reload(&mut disk);
+            assert_eq!(record.slot(Slot::A).state, SlotState::Good);
+            assert_ne!(record.active, Slot::B, "write {allowed}");
+        }
+    }
+
+    #[test]
+    fn production_keys_refuse_every_update_before_any_write() {
+        let mut disk = installed_disk();
+        let before = disk.bytes.clone();
+        let new = image(9, 4321);
+        let mut scratch = [0u8; 4096];
+        assert_eq!(
+            install_update(&mut disk, &mut scratch, &signed(&new, 9, 41, 1), &mut source(&new)),
+            Err(UpdateError::Untrusted(ImageRefusal::UnknownKey))
+        );
+        assert!(disk.writes.is_empty());
+        assert_eq!(disk.bytes, before);
+    }
+
+    #[test]
+    fn policy_and_signature_refusals_write_nothing() {
+        let new = image(9, 4321);
+        let cases: [(Disk, SignedImage, UpdateError); 5] = [
+            // Below the anti-rollback floor (7).
+            (
+                installed_disk(),
+                signed(&image(6, 4321), 6, 41, 1),
+                UpdateError::Policy(PolicyError::Rollback),
+            ),
+            // The active slot (B, staged) is not confirmed yet.
+            (
+                disk(),
+                signed(&new, 9, 41, 1),
+                UpdateError::Policy(PolicyError::ActiveUnconfirmed),
+            ),
+            // Signed by a key that is not trusted under this key id.
+            (
+                installed_disk(),
+                signed(&new, 9, 42, 1),
+                UpdateError::Untrusted(ImageRefusal::BadSignature),
+            ),
+            (
+                installed_disk(),
+                signed(&new, 9, 41, 2),
+                UpdateError::Untrusted(ImageRefusal::UnknownKey),
+            ),
+            // B holds 63 image blocks.
+            (
+                installed_disk(),
+                signed(&image(9, 63 * BS + 1), 9, 41, 1),
+                UpdateError::TooLarge,
+            ),
+        ];
+        for (index, (mut disk, signed, want)) in cases.into_iter().enumerate() {
+            let before = disk.bytes.clone();
+            assert_eq!(update(&mut disk, &signed, &mut source(&new)), Err(want), "{index}");
+            assert!(disk.writes.is_empty(), "{index}");
+            assert_eq!(disk.bytes, before, "{index}");
+        }
+        let mut disk = installed_disk();
+        let mut bad = signed(&new, 9, 41, 1);
+        bad.manifest[0] ^= 1;
+        assert!(matches!(
+            update(&mut disk, &bad, &mut source(&new)),
+            Err(UpdateError::Untrusted(ImageRefusal::Manifest(_)))
+        ));
+        assert!(disk.writes.is_empty());
+    }
+
+    #[test]
+    fn bytes_that_are_not_the_signed_image_are_never_staged() {
+        let new = image(9, 4321);
+        let signed = signed(&new, 9, 41, 1);
+        let mut other = new.clone();
+        other[4000] ^= 0x80;
+        let mut disk = installed_disk();
+        assert_eq!(
+            update(&mut disk, &signed, &mut source(&other)),
+            Err(UpdateError::Mismatch(ImageRefusal::DigestMismatch))
+        );
+        assert_eq!(boots(&mut disk), Slot::A);
+        assert_eq!(reload(&mut disk).0.slot(Slot::B).state, SlotState::Empty);
+
+        let mut disk = installed_disk();
+        let mut failing = source(&new);
+        failing.fail_at = Some(2000);
+        assert_eq!(update(&mut disk, &signed, &mut failing), Err(UpdateError::Source));
+        assert_eq!(boots(&mut disk), Slot::A);
+        assert_eq!(reload(&mut disk).0.slot(Slot::B).state, SlotState::Empty);
+    }
+
+    #[test]
+    fn a_read_back_that_differs_from_what_was_written_is_not_staged() {
+        let new = image(9, 4321);
+        let mut disk = installed_disk();
+        // A disk that silently drops the 5th image block keeps the old v8
+        // bytes there: the write "succeeds", the read back does not match.
+        struct Dropping(Disk, u64);
+        impl BlockDevice for Dropping {
+            fn block_size(&self) -> usize {
+                self.0.block_size()
+            }
+            fn blocks(&self) -> u64 {
+                self.0.blocks()
+            }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+                self.0.read(lba, block)
+            }
+            fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+                if lba == self.1 {
+                    return Ok(());
+                }
+                self.0.write(lba, block)
+            }
+        }
+        let mut dropping = Dropping(installed_disk(), B.first + 5);
+        let mut scratch = [0u8; 4096];
+        assert_eq!(
+            install_update_with_keys(
+                &mut dropping,
+                &mut scratch,
+                &test_keys(),
+                &signed(&new, 9, 41, 1),
+                &mut source(&new)
+            ),
+            Err(UpdateError::Mismatch(ImageRefusal::DigestMismatch))
+        );
+        disk.bytes = dropping.0.bytes;
+        assert_eq!(boots(&mut disk), Slot::A);
+        assert_eq!(reload(&mut disk).0.slot(Slot::B).state, SlotState::Empty);
+    }
+
+    #[test]
+    fn an_image_that_fills_the_slot_exactly_installs() {
+        let new = image(9, 63 * BS);
+        let mut disk = installed_disk();
+        let installed = update(&mut disk, &signed(&new, 9, 41, 1), &mut source(&new)).unwrap();
+        assert_eq!(installed.slot, Slot::B);
+        assert_eq!(boots(&mut disk), Slot::B);
+    }
+
+    #[test]
+    fn after_the_update_is_confirmed_the_next_one_goes_to_the_old_slot() {
+        let mut disk = installed_disk();
+        let v9 = image(9, 1000);
+        update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
+        assert_eq!(boots(&mut disk), Slot::B);
+        let mut scratch = [0u8; 4096];
+        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
+        assert_eq!(reload(&mut disk).0, confirmed);
+        assert_eq!(reload(&mut disk).0.floor, 9);
+        // v8 is now below the floor; v10 goes to A.
+        let v8 = image(8, 1000);
+        assert_eq!(
+            update(&mut disk, &signed(&v8, 8, 41, 1), &mut source(&v8)),
+            Err(UpdateError::Policy(PolicyError::Rollback))
+        );
+        let v10 = image(10, 2000);
+        let installed = update(&mut disk, &signed(&v10, 10, 41, 1), &mut source(&v10)).unwrap();
+        assert_eq!(installed.slot, Slot::A);
+        assert_eq!(boots(&mut disk), Slot::A);
+    }
+
+    #[test]
+    fn a_slot_being_overwritten_is_never_named_by_the_stored_record() {
+        // After v9 in B is confirmed, A still records a Good v7. Installing
+        // v10 overwrites A: from the first slot write on, A must be Empty.
+        let base = {
+            let mut disk = installed_disk();
+            let v9 = image(9, 1000);
+            update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
+            let mut scratch = [0u8; 4096];
+            confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+            disk.writes.clear();
+            disk
+        };
+        let v10 = image(10, 2000);
+        let total = 1 + 1 + 4 + 1;
+        for allowed in 0..total {
+            let mut disk = Disk {
+                bytes: base.bytes.clone(),
+                size: BS,
+                fail_read: None,
+                fail_write: false,
+                writes: Vec::new(),
+                writes_left: Some(allowed),
+            };
+            assert!(update(&mut disk, &signed(&v10, 10, 41, 1), &mut source(&v10)).is_err());
+            let (record, _) = reload(&mut disk);
+            let a = record.slot(Slot::A);
+            if allowed == 0 {
+                assert_eq!((a.state, a.manifest.version), (SlotState::Good, 7));
+            } else {
+                assert_eq!(a.state, SlotState::Empty, "after {allowed} writes");
+            }
+            assert_eq!(boots(&mut disk), Slot::B, "after {allowed} writes");
+        }
+    }
+
+    #[test]
+    fn confirming_needs_the_active_pending_slot_and_a_lost_write_only_costs_a_try() {
+        let mut disk = installed_disk();
+        let v9 = image(9, 1000);
+        update(&mut disk, &signed(&v9, 9, 41, 1), &mut source(&v9)).unwrap();
+        let mut scratch = [0u8; 4096];
+        // Not yet started: still confirmable (Pending, active), but A is not.
+        disk.writes.clear();
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::A),
+            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
+        );
+        assert!(disk.writes.is_empty());
+        // Started once, then the confirmation write is lost.
+        assert_eq!(boots(&mut disk), Slot::B);
+        let started = reload(&mut disk).0;
+        assert_eq!(started.slot(Slot::B).state, SlotState::Pending { tries: 2 });
+        disk.writes_left = Some(0);
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::B),
+            Err(ConfirmError::Volume(VolumeError::RecordWrite))
+        );
+        assert_eq!(reload(&mut disk).0, started);
+        // The next boot still starts B and spends one more try.
+        assert_eq!(boots(&mut disk), Slot::B);
+        assert_eq!(
+            reload(&mut disk).0.slot(Slot::B).state,
+            SlotState::Pending { tries: 1 }
+        );
+        let confirmed = confirm_started(&mut disk, &mut scratch, Slot::B).unwrap();
+        assert_eq!(confirmed.slot(Slot::B).state, SlotState::Good);
+        assert_eq!(confirmed.floor, 9);
+        assert_eq!(reload(&mut disk).0, confirmed);
+        // Confirmed already: a second confirmation is refused and writes nothing.
+        disk.writes.clear();
+        assert_eq!(
+            confirm_started(&mut disk, &mut scratch, Slot::B),
+            Err(ConfirmError::Policy(PolicyError::NotPendingActive))
+        );
+        assert!(disk.writes.is_empty());
+        // A Good active slot keeps starting without writing a new record.
+        assert_eq!(boots(&mut disk), Slot::B);
+        assert!(disk.writes.is_empty());
     }
 }
