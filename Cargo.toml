@@ -145,6 +145,8 @@ ps2-graphics-edit-smoke = ["ps2-graphics-demo"]
 ps2-graphics-irq-smoke = ["ps2-graphics-help-smoke"]
 # Deliberately tiny queue only in a separate QEMU IRQ overflow proof.
 ps2-graphics-overflow-smoke = ["ps2-graphics-irq-smoke"]
+# ISA IRQ1 through the verified I/O APIC route; PIC fully masked.
+ps2-graphics-ioapic-smoke = ["ps2-graphics-irq-smoke"]
 # Isolated two-row QEMU framebuffer scroll and pixel-readback proof.
 framebuffer-console-smoke = ["smoke-exit"]
 address-space-retirement-smoke = ["smoke-exit"]
@@ -158,6 +160,13 @@ paging-fault-smoke = ["smoke-exit"]
 hhdm-alias-fault-smoke = ["smoke-exit"]
 timer-smoke = ["smoke-exit"]
 apic-timer-smoke = ["smoke-exit"]
+# QEMU-only: PIT IRQ0 delivered to the BSP through the verified I/O APIC route.
+ioapic-irq-smoke = ["smoke-exit"]
+# QEMU-only: QEMU EDU PCI function delivers MSIs to the BSP local APIC.
+edu-msi-smoke = ["smoke-exit"]
+# QEMU-only: PIT IRQ0 routed by the verified I/O APIC to each AP in turn.
+ioapic-ap-irq-smoke = ["smoke-exit"]
+msix-affinity-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

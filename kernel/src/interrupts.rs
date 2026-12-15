@@ -284,11 +284,24 @@ pub fn initialize_secondary(index: usize) -> bool {
     // only on secondary CPUs. Its handler EOIs the *receiving* local APIC.
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
-               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
     {
         idt[crate::ap_ipi_smoke::VECTOR].set_handler_fn(crate::ap_ipi_smoke::irq);
         idt[crate::ap_ipi_smoke::SPURIOUS]
             .set_handler_fn(crate::ap_ipi_smoke::spurious);
+    }
+    // AP-targeted I/O APIC proof: only the APs ever take this vector.
+    #[cfg(feature = "ioapic-ap-irq-smoke")]
+    idt[crate::ioapic_ap_irq_smoke::VECTOR]
+        .set_handler_fn(crate::ioapic_ap_irq_smoke::irq);
+    // MSI-X affinity proof: one handler per MSI-X entry, on the APs only.
+    #[cfg(feature = "msix-affinity-smoke")]
+    for (vector, handler) in crate::msix_affinity_smoke::VECTORS
+        .iter()
+        .zip(crate::msix_affinity_smoke::HANDLERS)
+    {
+        idt[*vector].set_handler_fn(handler);
     }
     #[cfg(feature = "ap-local-timer-smoke")]
     idt[crate::ap_local_timer_smoke::VECTOR]
@@ -444,6 +457,9 @@ pub fn initialize() {
     // Only the dedicated QEMU BSP PS/2 IRQ experiment owns PIC IRQ1.
     #[cfg(feature = "ps2-graphics-irq-smoke")]
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
+    // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
+    #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+    idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);
     #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
                feature = "apic-preempt-smoke"))]
     // SAFETY: custom x86-64 long-mode interrupt-gate entry saves all GPRs
@@ -464,6 +480,20 @@ pub fn initialize() {
     {
         idt[crate::qemu_lapic_msi::IR_MSI_VECTOR].set_handler_fn(crate::qemu_lapic_msi::ir_msi_irq);
         idt[crate::qemu_lapic_msi::IR_SPURIOUS_VECTOR].set_handler_fn(crate::qemu_lapic_msi::ir_spurious);
+    }
+    // Only the isolated I/O APIC routing proof owns this vector pair.
+    #[cfg(feature = "ioapic-irq-smoke")]
+    {
+        idt[crate::ioapic_irq_smoke::VECTOR].set_handler_fn(crate::ioapic_irq_smoke::irq);
+        idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::ioapic_irq_smoke::spurious);
+    }
+    // Only the isolated PCI MSI delivery proof owns this vector pair.
+    #[cfg(feature = "edu-msi-smoke")]
+    {
+        idt[crate::edu_msi_smoke::VECTOR].set_handler_fn(crate::edu_msi_smoke::msi);
+        idt[crate::edu_msi_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::edu_msi_smoke::spurious);
     }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {

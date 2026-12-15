@@ -97,6 +97,8 @@ else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
 FEATURES := --features ps2-graphics-irq-smoke
+else ifeq ($(FLAVOR),ps2-graphics-ioapic)
+FEATURES := --features ps2-graphics-ioapic-smoke
 else ifeq ($(FLAVOR),ps2-graphics-edit)
 FEATURES := --features ps2-graphics-edit-smoke
 else ifeq ($(FLAVOR),ps2-graphics-info)
@@ -121,6 +123,14 @@ else ifeq ($(FLAVOR),hhdm-alias-fault)
 FEATURES := --features hhdm-alias-fault-smoke
 else ifeq ($(FLAVOR),timer)
 FEATURES := --features timer-smoke
+else ifeq ($(FLAVOR),edu-msi)
+FEATURES := --features edu-msi-smoke
+else ifeq ($(FLAVOR),ioapic-irq)
+FEATURES := --features ioapic-irq-smoke
+else ifeq ($(FLAVOR),ioapic-ap-irq)
+FEATURES := --features ioapic-ap-irq-smoke
+else ifeq ($(FLAVOR),msix-affinity)
+FEATURES := --features msix-affinity-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -269,7 +279,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke
 all: iso
 
 limine/limine:
@@ -334,6 +344,11 @@ ps2-graphics-edit-smoke:
 ps2-graphics-irq-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-irq
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-irq.iso --irq-mode
+
+.PHONY: ps2-graphics-ioapic-smoke
+ps2-graphics-ioapic-smoke:
+	$(MAKE) iso FLAVOR=ps2-graphics-ioapic
+	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-ioapic.iso --ioapic-mode
 
 .PHONY: ps2-graphics-overflow-smoke
 ps2-graphics-overflow-smoke:
@@ -693,6 +708,22 @@ topology-smoke:
 timer-smoke:
 	$(MAKE) iso FLAVOR=timer
 	python3 scripts/timer_smoke.py $(OUT)/wolfos-timer.iso
+
+ioapic-irq-smoke:
+	$(MAKE) iso FLAVOR=ioapic-irq
+	python3 scripts/ioapic_irq_smoke.py $(OUT)/wolfos-ioapic-irq.iso
+
+ioapic-ap-irq-smoke:
+	$(MAKE) iso FLAVOR=ioapic-ap-irq
+	python3 scripts/ioapic_ap_irq_smoke.py $(OUT)/wolfos-ioapic-ap-irq.iso
+
+msix-affinity-smoke:
+	$(MAKE) iso FLAVOR=msix-affinity
+	python3 scripts/msix_affinity_smoke.py $(OUT)/wolfos-msix-affinity.iso
+
+edu-msi-smoke:
+	$(MAKE) iso FLAVOR=edu-msi
+	python3 scripts/edu_msi_smoke.py $(OUT)/wolfos-edu-msi.iso
 
 apic-timer-smoke:
 	$(MAKE) iso FLAVOR=apic-timer
@@ -1108,6 +1139,11 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_ring_prep_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_irq_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_ap_irq_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_msix_affinity_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ps2_ioapic_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_smp_retirement_ipi_hardware_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_retire_smoke.py' -v
@@ -1148,6 +1184,12 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests
+	rustc --edition=2024 --test kernel/src/msi_layout.rs -o $(OUT)/msi_layout_tests
+	$(OUT)/msi_layout_tests
+	rustc --edition=2024 --test kernel/src/msix_affinity_plan.rs -o $(OUT)/msix_affinity_plan_tests
+	$(OUT)/msix_affinity_plan_tests
+	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
+	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
 	$(OUT)/lapic_layout_tests
 	rustc --edition=2024 --test kernel/src/user_apic_mmio_shadow.rs -o $(OUT)/user_apic_mmio_shadow_tests

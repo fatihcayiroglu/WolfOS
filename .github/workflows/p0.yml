@@ -143,6 +143,8 @@ jobs:
         run: make ps2-graphics-overflow-smoke
       - name: Real PIC IRQ1 keyboard interrupts queued for foreground framebuffer HELP (QEMU)
         run: make ps2-graphics-irq-smoke
+      - name: Real keyboard IRQ1 through the verified I/O APIC route, PIC masked, LAPIC EOI (QEMU)
+        run: make ps2-graphics-ioapic-smoke
       - name: Real keyboard input overflow refusal and next command recovery on same QEMU boot
         run: make ps2-graphics-edit-smoke
       - name: Read-only graphical MEM, CPU and cached PCI, three real keyboard QEMU boots
@@ -305,6 +307,14 @@ jobs:
         run: make timer-smoke
       - name: xAPIC periodic timer hardware IRQ smoke (single BSP only)
         run: make apic-timer-smoke
+      - name: PIT IRQ0 through the verified I/O APIC route to the BSP, PIC masked (1 and 4 vCPUs)
+        run: make ioapic-irq-smoke
+      - name: PIT IRQ0 retargeted by the verified I/O APIC to each AP in turn, never the BSP (2 and 4 vCPUs)
+        run: make ioapic-ap-irq-smoke
+      - name: e1000e MSI-X vectors steered to chosen APs, handled concurrently, migrated while masked (3, 4 and 5 vCPUs)
+        run: make msix-affinity-smoke
+      - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
+        run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
         run: make apic-calibration-smoke
       - name: BSP genuine two-stack involuntary xAPIC timer preemption proof (1 and 4 vCPUs)

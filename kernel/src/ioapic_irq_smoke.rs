@@ -1,0 +1,257 @@
+//! QEMU-only proof that a legacy ISA interrupt reaches the BSP through the
+//! verified I/O APIC route instead of the 8259 PIC.
+//!
+//! This is NOT an interrupt-routing driver: it borrows PIT IRQ0 for one
+//! bounded experiment on the BSP, with the APs parked with IF=0, and then
+//! puts back the redirection entry, the LAPIC spurious register and the PIC
+//! masks exactly as it found them. The PIT's earlier programming cannot be
+//! read back, so it is left in mode 3 with divisor 65536 and the marker says
+//! exactly that (`pit=mode3_65536`) rather than claiming a restore.
+//!
+//! On real hardware, writing back a software-disabled SVR also sets the LVT
+//! mask bits; `restored=1` covers only the SVR, entry and PIC masks. This
+//! flavor is QEMU-only, like the xAPIC timer smokes that share the pattern.
+//!
+//! Evidence it collects:
+//! - the route comes only from the boot-time topology that passed register
+//!   confirmation (`ioapic_probe::verified_topology`), so an unconfirmed
+//!   platform never gets a pin written;
+//! - the PIC is fully masked and the vector is not one the PIC could ever
+//!   produce, so every counted interrupt came through the I/O APIC;
+//! - the pin must be masked on entry and is masked again before the check
+//!   that no further interrupt arrives while the PIT keeps running;
+//! - each handled interrupt writes one LAPIC EOI; afterwards the vector must
+//!   be neither in service nor requested at the LAPIC (`lapic_idle`), and the
+//!   entry must show no pending delivery or remote IRR (`entry_idle`).
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use limine::memmap::Entry;
+use x86_64::structures::idt::InterruptStackFrame;
+
+use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
+use crate::ioapic_layout::{
+    IOAPIC_REDIRECTION_MASKED, IOAPIC_REDIRECTION_PENDING, IOAPIC_REDIRECTION_REMOTE_IRR, isa_route,
+};
+use crate::ioapic_probe::{
+    PROBE_VIRTUAL_ADDRESS, Window, map_device_page, unmap_device_page, verified_topology,
+};
+use crate::legacy_pit as pit;
+use crate::{lapic_irq_layout, serial};
+
+/// Not a vector either 8259 produces under the firmware defaults
+/// (0x08..=0x0f, 0x70..=0x77) or the kernel remap (0x20..=0x2f), and
+/// distinct from the APIC timer smokes' 0xe0. Its priority class is 4.
+pub const VECTOR: u8 = 0x41;
+pub const SPURIOUS_VECTOR: u8 = 0xff;
+const ISA_IRQ: u8 = 0;
+const PAGE_BYTES: u64 = 4096;
+const FREQUENCY_HZ: u32 = 100;
+const PIT_DIVISOR: u16 = pit::divisor(FREQUENCY_HZ);
+const REQUIRED_IRQS: u64 = 8;
+/// PIT periods the masked pin is watched for; at 100 Hz the line edges
+/// four times, so an unmasked or leaking route would deliver.
+const MASKED_PERIODS: u32 = 4;
+const MAX_SPINS: u64 = 500_000_000;
+
+static IRQS: AtomicU64 = AtomicU64::new(0);
+static EOIS: AtomicU64 = AtomicU64::new(0);
+static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one I/O APIC-delivered IRQ0 and acknowledges it at the LAPIC.
+pub extern "x86-interrupt" fn irq(_frame: InterruptStackFrame) {
+    IRQS.fetch_add(1, Ordering::Relaxed);
+    let (offset, value) = lapic_irq_layout::eoi_write();
+    lapic_write(offset, value);
+    EOIS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Spurious LAPIC interrupts are counted and never acknowledged.
+pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
+    SPURIOUS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn fail(reason: &str) -> bool {
+    serial::write_fmt(format_args!("WOLFOS_IOAPIC_IRQ_ERROR reason={}\n", reason));
+    false
+}
+
+/// BSP only, after APs park with IF=0 and after boot-time I/O APIC discovery.
+pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
+    x86_64::instructions::interrupts::disable();
+    let Some((topology, units)) = verified_topology() else {
+        return fail("topology_not_verified");
+    };
+    let route = match isa_route(&topology, &units, ISA_IRQ) {
+        Ok(route) => route,
+        Err(error) => return fail(error.reason()),
+    };
+    let Some(unit) = units[route.unit] else {
+        return fail("unit_missing");
+    };
+    let Ok((masked_low, high)) = route.redirection(VECTOR, bsp_lapic_id, true) else {
+        return fail("invalid_entry");
+    };
+    let ioapic_address = u64::from(unit.declaration.address);
+    let ioapic_page = ioapic_address & !(PAGE_BYTES - 1);
+
+    let Some(mut mapper) = lapic::mapper(hhdm) else {
+        return fail("invalid_cr3_or_hhdm");
+    };
+    let lapic_base = match lapic::map(&mut mapper, hhdm, entries, bsp_lapic_id) {
+        Ok(base) => base,
+        Err(reason) => return fail(reason),
+    };
+    let result = match map_device_page(
+        &mut mapper,
+        hhdm,
+        entries,
+        PROBE_VIRTUAL_ADDRESS,
+        ioapic_page,
+    ) {
+        Ok(()) => {
+            // SAFETY: the unit's aperture was just mapped UC at the probe
+            // slot; the parser proved IOREGSEL/IOWIN lie inside the page.
+            let mut window =
+                unsafe { Window::new(PROBE_VIRTUAL_ADDRESS + (ioapic_address - ioapic_page)) };
+            let outcome = run(&mut window, route, bsp_lapic_id, masked_low, high);
+            if !unmap_device_page(&mut mapper, PROBE_VIRTUAL_ADDRESS, ioapic_page) {
+                serial::write_line("WOLFOS_IOAPIC_IRQ_ERROR reason=ioapic_unmap_failed");
+                false
+            } else {
+                outcome
+            }
+        }
+        Err(reason) => fail(reason),
+    };
+    x86_64::instructions::interrupts::disable();
+    if !lapic::unmap(&mut mapper, lapic_base) {
+        return fail("lapic_unmap_failed");
+    }
+    result
+}
+
+fn run(
+    window: &mut Window,
+    route: crate::ioapic_layout::IsaRoute,
+    bsp_lapic_id: u32,
+    masked_low: u32,
+    high: u32,
+) -> bool {
+    // A task priority at or above the vector's class would block it; refuse
+    // rather than report a delivery failure the route did not cause.
+    if lapic::tpr_blocks(VECTOR) {
+        return fail("tpr_blocks_vector");
+    }
+    let (low_register, high_register) = route.registers();
+    let original_low = window.read(low_register);
+    let original_high = window.read(high_register);
+    if original_low & IOAPIC_REDIRECTION_MASKED == 0 {
+        // Firmware left the pin live; never take over a route in use.
+        return fail("pin_not_masked_on_entry");
+    }
+
+    // Program the destination first, then the masked low half, and read
+    // both back before anything can be delivered.
+    window.write(high_register, high);
+    window.write(low_register, masked_low);
+    if window.read(high_register) != high || window.read(low_register) != masked_low {
+        window.write(low_register, original_low);
+        window.write(high_register, original_high);
+        return fail("entry_readback_mismatch");
+    }
+
+    let pic_masks = pit::pic_masks();
+    pit::set_pic_masks(0xffff);
+    let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
+    let original_svr = lapic_read(svr_offset);
+    let Ok(enabled_svr) = lapic_irq_layout::enabled_svr(original_svr, SPURIOUS_VECTOR, VECTOR)
+    else {
+        window.write(low_register, original_low);
+        window.write(high_register, original_high);
+        pit::set_pic_masks(pic_masks);
+        return fail("invalid_svr");
+    };
+    lapic_write(svr_offset, enabled_svr);
+
+    IRQS.store(0, Ordering::Relaxed);
+    EOIS.store(0, Ordering::Relaxed);
+    SPURIOUS.store(0, Ordering::Relaxed);
+    pit::set(pit::MODE2_RATE, PIT_DIVISOR);
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOAPIC_IRQ_BEGIN isa_irq={} gsi={} pin={} vector={:#x} dest={} hz={} required={}\n",
+        route.irq, route.gsi, route.pin, VECTOR, bsp_lapic_id, FREQUENCY_HZ, REQUIRED_IRQS,
+    ));
+
+    window.write(low_register, masked_low & !IOAPIC_REDIRECTION_MASKED);
+    x86_64::instructions::interrupts::enable();
+    let mut delivered = false;
+    for _ in 0..MAX_SPINS {
+        if IRQS.load(Ordering::Relaxed) >= REQUIRED_IRQS {
+            delivered = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    x86_64::instructions::interrupts::disable();
+    window.write(low_register, masked_low);
+    // The read-back orders the mask write. An edge the LAPIC accepted just
+    // before it is still owed to this CPU; let it arrive before the baseline.
+    let _ = window.read(low_register);
+    x86_64::instructions::interrupts::enable();
+    for _ in 0..4096 {
+        core::hint::spin_loop();
+    }
+    x86_64::instructions::interrupts::disable();
+    let irqs = IRQS.load(Ordering::Relaxed);
+
+    // With the pin masked and IF enabled, the still-running PIT must not
+    // produce another interrupt.
+    x86_64::instructions::interrupts::enable();
+    let waited = pit::wait_periods(MASKED_PERIODS);
+    x86_64::instructions::interrupts::disable();
+    let after_mask = IRQS.load(Ordering::Relaxed) - irqs;
+    let settled = window.read(low_register);
+    let entry_idle = settled & (IOAPIC_REDIRECTION_PENDING | IOAPIC_REDIRECTION_REMOTE_IRR) == 0;
+    let lapic_idle = lapic::vector_idle(VECTOR);
+
+    // Restore in reverse order of change.
+    pit::set(pit::MODE3_SQUARE, 0);
+    window.write(low_register, original_low);
+    window.write(high_register, original_high);
+    lapic_write(svr_offset, original_svr);
+    pit::set_pic_masks(pic_masks);
+    let restored = window.read(low_register) == original_low
+        && window.read(high_register) == original_high
+        && lapic_read(svr_offset) == original_svr
+        && pit::pic_masks() == pic_masks;
+
+    let eois = EOIS.load(Ordering::Relaxed);
+    let spurious = SPURIOUS.load(Ordering::Relaxed);
+    if !(delivered
+        && waited
+        && after_mask == 0
+        && entry_idle
+        && lapic_idle
+        && restored
+        && eois == irqs)
+    {
+        serial::write_fmt(format_args!(
+            "WOLFOS_IOAPIC_IRQ_ERROR reason=evidence delivered={} irqs={} eoi={} spurious={} after_mask={} masked_wait={} entry_idle={} lapic_idle={} restored={}\n",
+            u8::from(delivered),
+            irqs,
+            eois,
+            spurious,
+            after_mask,
+            u8::from(waited),
+            u8::from(entry_idle),
+            u8::from(lapic_idle),
+            u8::from(restored),
+        ));
+        return false;
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_IOAPIC_IRQ_OK isa_irq={} gsi={} pin={} vector={:#x} dest={} irqs={} eoi={} spurious={} after_mask=0 entry_idle=1 lapic_idle=1 restored=1 pit=mode3_65536\n",
+        route.irq, route.gsi, route.pin, VECTOR, bsp_lapic_id, irqs, eois, spurious,
+    ));
+    true
+}

@@ -51,6 +51,11 @@ impl Sdt<'_> {
     pub const fn signature(&self) -> [u8; 4] {
         self.signature
     }
+
+    /// The whole checksummed table, header included.
+    pub const fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
 }
 
 pub fn sdt_length(header: &[u8]) -> Result<usize, TableError> {

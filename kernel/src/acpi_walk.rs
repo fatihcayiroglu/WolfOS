@@ -12,7 +12,7 @@ use crate::acpi_tables::fadt::{parse_fadt, FadtSummary, Register};
 use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
-    ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MADT_FIXED_LEN, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
     IvrsSpecialDevices, IvrsSpecialVariety,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
@@ -25,6 +25,8 @@ use crate::iommu_backend::FirmwareIommuBackend;
 use crate::iommu_backend::{DeclaredUnit, DeclaredUnits};
 use crate::iommu_detect;
 use crate::{ecam_window, pci};
+use crate::ioapic_layout::{InterruptTopology, TopologyError};
+use crate::ioapic_probe;
 use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
@@ -142,6 +144,8 @@ fn discover_inner(
     // ADR-0191: every FACP seen; more than one is reported, never chosen.
     let mut fadt_tables = 0_usize;
     let mut fadt = None;
+    let mut interrupt_topology: Result<InterruptTopology, TopologyError> =
+        Err(TopologyError::InvalidEntry);
     #[cfg(feature = "qemu-iommu-smoke")]
     let mut qemu_vtd_unit = None;
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -197,6 +201,9 @@ fn discover_inner(
                     serial::write_line("WOLFOS_ACPI_MADT_ERROR no enabled processors");
                     return false;
                 }
+                interrupt_topology = InterruptTopology::from_madt_entries(
+                    table.bytes().get(MADT_FIXED_LEN..).unwrap_or(&[]),
+                );
                 madt = Some(summary);
             }
             b"DMAR" => {
@@ -604,6 +611,9 @@ fn discover_inner(
         u8::from(dma_report.evidence.permits_dma()),
         dma_report.first_missing_gate,
     ));
+    if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
+        return false;
+    }
     // Probe only after the complete firmware directory has been validated.
     // Conflicting tables must not cause whichever entry came first to run.
     #[cfg(feature = "qemu-iommu-smoke")]
