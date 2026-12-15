@@ -80,6 +80,23 @@ pub enum TisError {
     /// The command is shorter than a header or longer than a FIFO burst
     /// this kernel writes.
     CommandSize,
+    /// CRB (ADR-0163): `INTF_ID.InterfaceType` is not "CRB active". The
+    /// CRB variants are built only where `tpm_crb` is.
+    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
+    CrbInterface(u8),
+    /// CRB: a command or response buffer lies outside the owned locality-0
+    /// page, cannot hold a header, or overlaps the other buffer.
+    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
+    CrbBuffer,
+    /// CRB: `CTRL_STS.tpmSts` reports the TPM in an unrecoverable state.
+    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
+    CrbFatal,
+    /// CRB: a previous start was still pending.
+    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
+    CrbBusy,
+    /// CRB: goIdle was not acknowledged within the budget.
+    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
+    CrbIdleTimeout,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,7 +262,8 @@ fn read_fifo_byte<B: TisBus>(bus: &mut B, budget: u32) -> Result<u8, TisError> {
 }
 
 /// Anything that carries one TPM command and returns its response: the
-/// TIS FIFO here, a model in host tests, a CRB transport later.
+/// TIS FIFO here, the CRB buffer in `tpm_crb` (ADR-0163), a model in host
+/// tests.
 pub trait Exchange {
     fn exchange(&mut self, command: &[u8], response: &mut [u8; MAX_RESPONSE_BYTES]) -> Result<usize, TisError>;
 }
@@ -365,28 +383,41 @@ fn get_random_active<B: TisBus>(
     budget: u32,
     grant: LocalityGrant,
 ) -> Result<RandomReport, ExchangeError> {
+    let drawn = draw_random(&mut TisLink { bus, budget }, requested)?;
+    Ok(RandomReport { grant, startup_sent: drawn.startup_sent, bytes: drawn.bytes, nonzero: drawn.nonzero })
+}
+
+/// What one GetRandom over any [`Exchange`] returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RandomDraw {
+    pub startup_sent: bool,
+    pub bytes: usize,
+    /// Whether the bytes differ from all zeros; a sanity check, not a
+    /// randomness test.
+    pub nonzero: bool,
+}
+
+/// Read `requested` random bytes over an already held transport, sending
+/// `TPM2_Startup(CLEAR)` first only if the TPM answers
+/// `TPM_RC_INITIALIZE`. Shared by the TIS FIFO and the CRB transport
+/// (ADR-0163).
+pub fn draw_random<E: Exchange>(tpm: &mut E, requested: u16) -> Result<RandomDraw, ExchangeError> {
     let mut response = [0u8; MAX_RESPONSE_BYTES];
     let command = get_random_command(requested);
-    let mut length = transmit(bus, &command, &mut response, budget).map_err(ExchangeError::Transport)?;
+    let mut length = tpm.exchange(&command, &mut response).map_err(ExchangeError::Transport)?;
     let mut startup_sent = false;
     if response_code(&response[..length]).map_err(ExchangeError::Wire)? == RC_INITIALIZE {
         startup_sent = true;
         let mut started = [0u8; MAX_RESPONSE_BYTES];
-        let started_len =
-            transmit(bus, &startup_clear_command(), &mut started, budget).map_err(ExchangeError::Transport)?;
+        let started_len = tpm.exchange(&startup_clear_command(), &mut started).map_err(ExchangeError::Transport)?;
         let rc = response_code(&started[..started_len]).map_err(ExchangeError::Wire)?;
         if rc != RC_SUCCESS {
             return Err(ExchangeError::Startup(rc));
         }
-        length = transmit(bus, &command, &mut response, budget).map_err(ExchangeError::Transport)?;
+        length = tpm.exchange(&command, &mut response).map_err(ExchangeError::Transport)?;
     }
     let bytes = get_random_bytes(&response[..length], requested).map_err(ExchangeError::Wire)?;
-    Ok(RandomReport {
-        grant,
-        startup_sent,
-        bytes: bytes.len(),
-        nonzero: bytes.iter().any(|&byte| byte != 0),
-    })
+    Ok(RandomDraw { startup_sent, bytes: bytes.len(), nonzero: bytes.iter().any(|&byte| byte != 0) })
 }
 
 #[cfg(test)]

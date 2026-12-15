@@ -35,6 +35,9 @@ mod tpm_tis;
 #[cfg(test)]
 #[path = "tpm_nv.rs"]
 mod tpm_nv;
+#[cfg(test)]
+#[path = "tpm_crb.rs"]
+mod tpm_crb;
 
 pub const SHA256_BYTES: usize = 32;
 pub const MAX_INIT_STEPS: usize = 8;

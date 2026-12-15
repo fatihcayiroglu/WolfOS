@@ -461,7 +461,7 @@ fn discover_inner(
             false
         }
     };
-    #[cfg(not(feature = "qemu-tpm-tis-smoke"))]
+    #[cfg(not(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke")))]
     let _ = tpm_clear_of_ecam;
     if !found_madt {
         serial::write_line("WOLFOS_ACPI_MADT_ERROR no APIC table");
@@ -490,6 +490,8 @@ fn discover_inner(
     }
     #[cfg(feature = "qemu-tpm-tis-smoke")]
     qemu_tpm_tis_identity(hhdm, memmap, tpm2, tpm_clear_of_ecam);
+    #[cfg(feature = "qemu-tpm-crb-smoke")]
+    qemu_tpm_crb(hhdm, memmap, tpm2, tpm_clear_of_ecam);
     let backend = FirmwareIommuBackend::from_acpi(dmar_unit_count, ivrs_unit_count);
     serial::write_fmt(format_args!(
         "WOLFOS_IOMMU_BACKEND selection={} iommu_enabled=0 dma=0\n",
@@ -676,7 +678,101 @@ fn qemu_tpm_nv_counter(hhdm: u64, memmap: &[&Entry], base: u64, budget: u32) -> 
     serial::qemu_exit_success()
 }
 
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+/// ADR-0163: QEMU tpm-crb backed by swtpm. The TPM2 table must declare
+/// plain CRB (start method 7) with its control area at offset 0x40 of a
+/// page that the ECAM ownership check proved clear. Locality 0's page is
+/// mapped writable, uncached and NX; the CRB transport takes the
+/// locality, checks the interface type and that both buffers lie inside
+/// that page, sends `TPM2_GetRandom(8)` (with `TPM2_Startup(CLEAR)` only
+/// on `TPM_RC_INITIALIZE`), goes idle and relinquishes. A second session
+/// runs the anti-rollback NV counter of ADR-0149 over the same transport.
+#[cfg(feature = "qemu-tpm-crb-smoke")]
+fn qemu_tpm_crb(hhdm: u64, memmap: &[&Entry], tpm: Tpm2Discovery, clear_of_ecam: bool) {
+    use crate::tpm_crb;
+    use crate::tpm_nv::{self, Rollback, WOLFOS_ROLLBACK_INDEX};
+    // As for the TIS smoke: one uncached MMIO read per poll, far beyond
+    // what QEMU's swtpm backend needs.
+    const POLL_BUDGET: u32 = 20_000_000;
+    const REQUESTED: u16 = 8;
+    let fail = |reason: &str, what: &dyn core::fmt::Debug| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_TPM_CRB_FAIL reason={reason} error={what:?}\n"));
+        crate::halt_forever()
+    };
+    if !clear_of_ecam {
+        fail("ownership", &());
+    }
+    let Tpm2Discovery::Declared(Tpm2Interface::Crb { control_area }) = tpm else { fail("not_crb", &tpm) };
+    let Some(base) = tpm_crb::page_base(tpm_crb::START_METHOD_CRB, control_area) else {
+        fail("control_area", &control_area)
+    };
+    let random = crate::tpm_tis_probe::with_locality0_writable(hhdm, memmap, base, |bus| {
+        tpm_crb::with_locality(bus, base, POLL_BUDGET, |link| crate::tpm_tis::draw_random(link, REQUESTED))
+    });
+    let (layout, drawn) = match random {
+        Ok(Ok((layout, Ok(drawn)))) => (layout, drawn),
+        Ok(Ok((_, Err(error)))) => fail("command", &error),
+        Ok(Err(error)) => fail("transport", &error),
+        Err(error) => fail("map", &error),
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_TPM_CRB_LAYOUT base={:#x} control_area={:#x} interface=crb_active cmd={:#x} cmd_size={:#x} rsp={:#x} rsp_size={:#x} shared={}\n",
+        base,
+        control_area,
+        layout.cmd_offset,
+        layout.cmd_size,
+        layout.rsp_offset,
+        layout.rsp_size,
+        u8::from(layout.shared()),
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_TPM_CRB_COMMAND cc={:#x} rc=0x0 requested={} bytes={} nonzero={} startup={} idle=1 released=1\n",
+        crate::tpm_tis::CC_GET_RANDOM,
+        REQUESTED,
+        drawn.bytes,
+        u8::from(drawn.nonzero),
+        if drawn.startup_sent { "sent" } else { "not_needed" },
+    ));
+    let counter = crate::tpm_tis_probe::with_locality0_writable(hhdm, memmap, base, |bus| {
+        tpm_crb::with_locality(bus, base, POLL_BUDGET, |link| {
+            let defined = tpm_nv::ensure_counter(link, WOLFOS_ROLLBACK_INDEX)?;
+            let before = tpm_nv::read_counter(link, WOLFOS_ROLLBACK_INDEX)?;
+            let first = tpm_nv::increment(link, WOLFOS_ROLLBACK_INDEX)?;
+            let second = tpm_nv::increment(link, WOLFOS_ROLLBACK_INDEX)?;
+            Ok::<_, tpm_nv::NvError>((defined, before, first, second))
+        })
+    });
+    let (defined, before, first, second) = match counter {
+        Ok(Ok((_, Ok(values)))) => values,
+        Ok(Ok((_, Err(error)))) => fail("nv_counter", &error),
+        Ok(Err(error)) => fail("nv_transport", &error),
+        Err(error) => fail("map", &error),
+    };
+    let older_refused = second.checked_sub(1).is_some_and(|older| {
+        matches!(
+            tpm_nv::admit_security_version(Some(second), older),
+            Err(Rollback::Older { .. })
+        )
+    });
+    let current_admitted = tpm_nv::admit_security_version(Some(second), second).is_ok();
+    let mut before_text = [0u8; 20];
+    let before_text = match before {
+        Some(value) => decimal(value, &mut before_text),
+        None => "none",
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_TPM_NV_COUNTER index={:#010x} defined={} before={} first={} second={} older_refused={} current_admitted={} transport=crb released=1\n",
+        WOLFOS_ROLLBACK_INDEX,
+        defined.name(),
+        before_text,
+        first,
+        second,
+        u8::from(older_refused),
+        u8::from(current_admitted),
+    ));
+    serial::qemu_exit_success()
+}
+
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &str {
     let mut at = buffer.len();
     loop {

@@ -81,7 +81,7 @@ pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisId
 /// Locality 0 registers through the dedicated slot (ADR-0148). Only
 /// built by [`with_locality0_writable`], so it exists only while the
 /// page is mapped writable and uncached.
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub struct MappedLocality0 {
     page: u64,
 }
@@ -105,11 +105,42 @@ impl crate::tpm_tis::TisBus for MappedLocality0 {
     }
 }
 
+/// The CRB registers and buffers of the same locality-0 page (ADR-0163).
+/// Only the CRB transport in `crate::tpm_crb` uses it, and its layout
+/// check keeps every buffer access inside this one mapped page.
+#[cfg(feature = "qemu-tpm-crb-smoke")]
+impl crate::tpm_crb::CrbBus for MappedLocality0 {
+    fn read32(&mut self, offset: u16) -> u32 {
+        assert!(offset % 4 == 0 && u64::from(offset) + 4 <= PAGE_BYTES);
+        // SAFETY: the page is mapped uncached to locality 0 and the
+        // offset is an aligned register inside it.
+        unsafe { read_volatile((self.page + u64::from(offset)) as *const u32) }
+    }
+
+    fn write32(&mut self, offset: u16, value: u32) {
+        assert!(offset % 4 == 0 && u64::from(offset) + 4 <= PAGE_BYTES);
+        // SAFETY: as above; the page is uncached device memory.
+        unsafe { core::ptr::write_volatile((self.page + u64::from(offset)) as *mut u32, value) }
+    }
+
+    fn read8(&mut self, offset: u16) -> u8 {
+        assert!(u64::from(offset) < PAGE_BYTES);
+        // SAFETY: a byte of the checked command/response buffer in the page.
+        unsafe { read_volatile((self.page + u64::from(offset)) as *const u8) }
+    }
+
+    fn write8(&mut self, offset: u16, value: u8) {
+        assert!(u64::from(offset) < PAGE_BYTES);
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((self.page + u64::from(offset)) as *mut u8, value) }
+    }
+}
+
 /// Map locality 0 writable (still supervisor-only, NX and uncached), run
 /// `exchange` against it, and unmap. Only the TIS transport in
 /// `crate::tpm_tis` touches the registers, and only ACCESS, STS and
 /// DATA_FIFO are ever written.
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 pub fn with_locality0_writable<R>(
     hhdm: u64,
     entries: &[&Entry],

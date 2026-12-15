@@ -55,6 +55,8 @@ jobs:
         run: make qemu-amdvi-smoke
       - name: QEMU tpm-tis (swtpm) FIFO owned against ECAM, identity, GetRandom, anti-rollback NV counter across two boots
         run: make qemu-tpm-tis-smoke
+      - name: QEMU tpm-crb (swtpm) CRB transport, buffers inside the owned page, GetRandom, anti-rollback NV counter across two boots
+        run: make qemu-tpm-crb-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO

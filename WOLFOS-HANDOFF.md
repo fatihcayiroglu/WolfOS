@@ -513,6 +513,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   admission records its release anchor generation, and `load`/`restart`
   take the release store and refuse if the anchor moved since minting
   (`RollbackUnverified`). Host-tested only; no production store yet.
+- feat/tpm-crb-transport (ADR-0163, stacked on ADR-0162): pure TPM 2.0
+  CRB transport (`tpm_crb.rs`) implementing `Exchange`; buffers must lie
+  inside the owned locality-0 page. New QEMU flavour `qemu-tpm-crb-smoke`
+  runs GetRandom and the NV anti-rollback counter over CRB across two
+  boots. Emulator evidence only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

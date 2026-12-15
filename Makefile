@@ -21,6 +21,8 @@ else ifeq ($(FLAVOR),qemu-amdvi)
 FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-tpm-tis)
 FEATURES := --features qemu-tpm-tis-smoke
+else ifeq ($(FLAVOR),qemu-tpm-crb)
+FEATURES := --features qemu-tpm-crb-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
 FEATURES := --features qemu-virtio-gpu-bars-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
@@ -340,7 +342,7 @@ pcie-acs-smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/pcie_acs_smoke.py $(OUT)/wolfos-smoke.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
 qemu-iommu-smoke:
 	$(MAKE) iso FLAVOR=qemu-iommu
 	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
@@ -354,6 +356,12 @@ qemu-amdvi-smoke:
 qemu-tpm-tis-smoke:
 	$(MAKE) iso FLAVOR=qemu-tpm-tis
 	python3 scripts/qemu_tpm_tis_smoke.py $(OUT)/wolfos-qemu-tpm-tis.iso
+
+# ADR-0163: QEMU tpm-crb backed by swtpm; the CRB command transport, one
+# TPM2_GetRandom and the anti-rollback NV counter across two boots.
+qemu-tpm-crb-smoke:
+	$(MAKE) iso FLAVOR=qemu-tpm-crb
+	python3 scripts/qemu_tpm_crb_smoke.py $(OUT)/wolfos-qemu-tpm-crb.iso
 
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
@@ -979,6 +987,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_bsp_stack_overflow_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_tis_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_crb_smoke.py -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v

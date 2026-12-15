@@ -288,11 +288,13 @@ mod acpi_layout;
 mod acpi_tables;
 mod acpi_walk;
 mod ecam_window;
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(feature = "qemu-tpm-crb-smoke")]
+mod tpm_crb;
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_nv;
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_tis;
-#[cfg(feature = "qemu-tpm-tis-smoke")]
+#[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_tis_probe;
 mod pcie_port_report;
 mod smp;

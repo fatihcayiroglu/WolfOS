@@ -109,8 +109,9 @@ def validate_two_boots(first_boot, second_boot) -> bool:
             and defined2 == "existing" and before2 == second1)
 
 
-def boot(iso: Path, swtpm: str, state: Path, label: str):
-    """One VM boot against the swtpm state in `state`; (serial, exit code)."""
+def boot(iso: Path, swtpm: str, state: Path, label: str, device: str = "tpm-tis"):
+    """One VM boot against the swtpm state in `state`; (serial, exit code).
+    `device` is the QEMU TPM front end (the CRB smoke passes tpm-crb)."""
     socket = state / "swtpm.sock"
     serial_log = state / f"serial-{label}.log"
     serial_log.write_bytes(b"")
@@ -131,7 +132,7 @@ def boot(iso: Path, swtpm: str, state: Path, label: str):
             "-vga", "std",
             "-chardev", f"socket,id=chrtpm,path={socket}",
             "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
-            "-device", "tpm-tis,tpmdev=tpm0",
+            "-device", f"{device},tpmdev=tpm0",
             "-cdrom", str(iso.resolve()), "-boot", "d",
             "-serial", f"file:{serial_log}", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
