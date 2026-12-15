@@ -22,12 +22,15 @@ use super::{
     DmaTablesApplied, VTD_CAP_DRAIN_READ, VTD_CAP_DRAIN_WRITE, VTD_REG_RTADDR, VtdContextTable,
     VtdDmaDrain, VtdDomainIotlbFlushed, VtdIotlbGranularity, VtdRootTable, VtdRootTableVerified,
     VtdUnitState, poll_vtd_enabled, vtd_cap_bounds_domain, vtd_flush_preflight, vtd_token_binds,
+    VtdDomainDetached, vtd_detach_preflight,
 };
+use crate::dma_protection::DetachTarget;
+use core::sync::atomic::{Ordering, fence};
 use crate::vtd_ir::{
     VTD_ECAP_IR, VTD_ECAP_QI, VTD_GCMD_IRE, VTD_GCMD_TE, VTD_GCMD_QIE, VTD_GCMD_SIRTP, VTD_GSTS_IRES,
     VTD_GSTS_IRTPS, VTD_GSTS_QIES, VTD_GSTS_RTPS, VTD_GSTS_TES, VTD_IRTE_NOT_PRESENT,
     VTD_REG_IQA, VTD_REG_IQH, VTD_REG_IQT, VTD_REG_IRTA, VtdIrDelivery, VtdIrSourceCheck,
-    vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_iotlb_domain, vtd_irta, vtd_irta_entries, vtd_queue_offset,
+    vtd_cc_global, vtd_gcmd_level, vtd_gcmd_one_shot, vtd_iec_global, vtd_iec_indexed, vtd_iqa, vtd_irte, vtd_iqa_entries, vtd_iotlb_domain, vtd_irta, vtd_irta_entries, vtd_queue_offset,
     vtd_wait_status,
 };
 
@@ -538,6 +541,95 @@ pub fn flush_vtd_domain_iotlb_queued<P: VtdIrPlatform>(
     }
     Ok(VtdDomainIotlbFlushed {
         request,
+        register_base: owner.register_base,
+        owner_epoch: owner.epoch,
+        root_generation: root.generation,
+        granularity: VtdIotlbGranularity::Domain,
+        drain,
+        queued: true,
+    })
+}
+
+/// Detach a retired domain's device from its id on a unit with queued
+/// invalidation enabled, and return sealed evidence (ADR-0165). The
+/// register detach ([`super::detach_vtd_domain`]) needs CCMD and the
+/// IOTLB register, which QEMU ignores while QI is on, so it refuses
+/// such a unit.
+///
+/// Refuses before any register access everything the register detach
+/// refuses before access (`vtd_detach_preflight`), an owner or accessor
+/// not bound to `unit`, and a stale or foreign IR token. Then, still
+/// before the entry is touched: GSTS must read exactly TES, RTPS, QIES,
+/// IRTPS and IRES; RTADDR, IRTA and IQA must read back the tokens'
+/// values; CAP.ND must bound the id; FSTS.IQE must be clear. Then it
+/// clears the context entry and reads it back absent, queues a global
+/// context-cache invalidation and waits for it, then queues the domain
+/// IOTLB invalidation (DR/DW as CAP allows) and waits for it, each wait
+/// needing the status write, IQH caught up and FSTS.IQE clear. GSTS
+/// must read the same afterwards. Any refusal after the entry was
+/// cleared leaves the device blocked and returns no evidence, so the
+/// id stays leased.
+#[allow(clippy::too_many_arguments)]
+pub fn detach_vtd_domain_queued<P: VtdIrPlatform>(
+    owner: &mut VtdUnitOwner,
+    platform: &mut P,
+    unit: DeclaredUnit,
+    root: &VtdRootTableVerified,
+    ir: &VtdIrEnabled,
+    root_table: &VtdRootTable<'_>,
+    context: &mut VtdContextTable<'_>,
+    target: DetachTarget,
+    second_level_root: u64,
+    max_polls: usize,
+) -> Result<VtdDomainDetached, IommuError> {
+    let (device, domain_id) = vtd_detach_preflight(
+        owner,
+        root,
+        platform.register_base(),
+        root_table,
+        context,
+        target,
+        second_level_root,
+        max_polls,
+    )?;
+    vtd_owner_binds(owner, platform, unit)?;
+    token_binds(owner, ir)?;
+    if read_gsts(platform)? != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    if platform.read64(VTD_REG_RTADDR)? != root.root_table_address
+        || platform.read64(VTD_REG_IRTA)? != ir.irta
+        || platform.read64(VTD_REG_IQA)? != ir.iqa
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let cap = vtd_cap_bounds_domain(platform, domain_id)?;
+    let drain = VtdDmaDrain {
+        reads: cap & VTD_CAP_DRAIN_READ != 0,
+        writes: cap & VTD_CAP_DRAIN_WRITE != 0,
+    };
+    let iotlb =
+        vtd_iotlb_domain(domain_id, drain.reads, drain.writes).map_err(|_| IommuError::InvalidDomain)?;
+    if platform.read32(VTD_REG_FSTS)? & FSTS_IQE != 0 {
+        return Err(IommuError::InvalidationQueueError);
+    }
+    context.remove_second_level(device, domain_id, second_level_root)?;
+    if !context.is_absent(device) {
+        return Err(IommuError::CorruptTable);
+    }
+    fence(Ordering::SeqCst);
+    let width = unit.physical_address_width;
+    let cookie = (owner.ir_generation() as u32) | 1;
+    // The context cache first and on its own, as the register detach
+    // does: no IOTLB entry may be refilled through the old context entry
+    // after the IOTLB flush.
+    submit_and_wait(owner, platform, width, &[vtd_cc_global()], cookie, max_polls)?;
+    submit_and_wait(owner, platform, width, &[iotlb], cookie, max_polls)?;
+    if read_gsts(platform)? != TRANSLATING_UNDER_IR {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok(VtdDomainDetached {
+        target,
         register_base: owner.register_base,
         owner_epoch: owner.epoch,
         root_generation: root.generation,

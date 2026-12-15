@@ -2133,6 +2133,7 @@ pub struct VtdDomainDetached {
     root_generation: u64,
     granularity: VtdIotlbGranularity,
     drain: VtdDmaDrain,
+    queued: bool,
 }
 
 impl VtdDomainDetached {
@@ -2152,6 +2153,12 @@ impl VtdDomainDetached {
         self.drain
     }
 
+    /// True when both invalidations went through the invalidation
+    /// queue (ADR-0165) rather than the CCMD and IOTLB registers.
+    pub const fn queued(&self) -> bool {
+        self.queued
+    }
+
     /// Host-test fixture for the allocator. Not compiled into the kernel.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(target: DetachTarget, register_base: u64) -> Self {
@@ -2162,6 +2169,7 @@ impl VtdDomainDetached {
             root_generation: 0,
             granularity: VtdIotlbGranularity::Domain,
             drain: VtdDmaDrain { reads: false, writes: false },
+            queued: false,
         }
     }
 }
@@ -2206,30 +2214,16 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
     second_level_root: u64,
     max_polls: usize,
 ) -> Result<VtdDomainDetached, IommuError> {
-    if max_polls == 0 {
-        return Err(IommuError::InvalidPollBudget);
-    }
-    if target.family() != IommuFamily::IntelVtd {
-        return Err(IommuError::ForeignTable);
-    }
-    vtd_owner_is_live(owner)?;
-    if regs.register_base() != owner.register_base || target.unit_base() != owner.register_base {
-        return Err(IommuError::DeviceMismatch);
-    }
-    vtd_token_binds(owner, root)?;
-    let device = function_of(target.device());
-    let domain_id = target.domain_id();
-    if root_table.physical_address() != root.root_table_address
-        || root_table.segment() != owner.segment
-        || context.segment != owner.segment
-    {
-        return Err(IommuError::BasesVerificationFailed);
-    }
-    if !root_table.contains_context_table(device.bus, context.physical_address())
-        || !context.contains_second_level(device, domain_id, second_level_root)
-    {
-        return Err(IommuError::MappingMismatch);
-    }
+    let (device, domain_id) = vtd_detach_preflight(
+        owner,
+        root,
+        regs.register_base(),
+        root_table,
+        context,
+        target,
+        second_level_root,
+        max_polls,
+    )?;
     vtd_require_register_invalidation(regs.read32(VTD_REG_GSTS)?)?;
     if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
         return Err(IommuError::BasesVerificationFailed);
@@ -2265,7 +2259,52 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
         root_generation: root.generation,
         granularity,
         drain,
+        queued: false,
     })
+}
+
+/// Checks every VT-d detach producer (register or queued) makes before
+/// any register access, returning the device and domain id: a non-zero
+/// budget, a VT-d target, a live owner, an accessor and target naming
+/// the owned unit, a root token bound to the owner, and a root and
+/// context table on the verified path whose entry routes the device to
+/// the target id and `second_level_root` (ADR-0156).
+#[allow(clippy::too_many_arguments)]
+fn vtd_detach_preflight(
+    owner: &VtdUnitOwner,
+    root: &VtdRootTableVerified,
+    accessor_base: u64,
+    root_table: &VtdRootTable<'_>,
+    context: &VtdContextTable<'_>,
+    target: DetachTarget,
+    second_level_root: u64,
+    max_polls: usize,
+) -> Result<(PciFunction, u16), IommuError> {
+    if max_polls == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    if target.family() != IommuFamily::IntelVtd {
+        return Err(IommuError::ForeignTable);
+    }
+    vtd_owner_is_live(owner)?;
+    if accessor_base != owner.register_base || target.unit_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    vtd_token_binds(owner, root)?;
+    let device = function_of(target.device());
+    let domain_id = target.domain_id();
+    if root_table.physical_address() != root.root_table_address
+        || root_table.segment() != owner.segment
+        || context.segment != owner.segment
+    {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if !root_table.contains_context_table(device.bus, context.physical_address())
+        || !context.contains_second_level(device, domain_id, second_level_root)
+    {
+        return Err(IommuError::MappingMismatch);
+    }
+    Ok((device, domain_id))
 }
 
 /// Sealed proof that this OS published one root table for one
@@ -8920,12 +8959,12 @@ mod tests {
         );
     }
 
-    const DETACH_DEVICE: crate::dma_protection::PciDevice =
+    pub(super) const DETACH_DEVICE: crate::dma_protection::PciDevice =
         crate::dma_protection::PciDevice { segment: 0, bus: 0, device: 4, function: 0 };
 
     /// Root -> context path for `DETACH_DEVICE` routing `domain` to
     /// `table_root`, built in the given pages (ADR-0156 tests).
-    fn detach_path<'a>(
+    pub(super) fn detach_path<'a>(
         root_page: &'a mut IommuTablePage,
         context_page: &'a mut IommuTablePage,
         root_address: u64,
@@ -9012,6 +9051,17 @@ mod tests {
             assert!(fake.writes.is_empty());
             assert!(context.contains_second_level(function_of(DETACH_DEVICE), domain, table_root));
         }
+        // An accessor for another unit, with a target and path for the
+        // owned one: refused before any write, entry kept.
+        let (mut root_page, mut context_page) = (IommuTablePage::zeroed(), IommuTablePage::zeroed());
+        let (root_table, mut context) = detach_path(&mut root_page, &mut context_page, 0x30_000, 5, 0x1000, true);
+        let mut fake = IotlbFake::translating(0xfedb_0000, 0x30_000);
+        assert_eq!(
+            detach_vtd_domain(&owner, &root, &mut fake, &root_table, &mut context, target, 0x1000, 4).err(),
+            Some(IommuError::DeviceMismatch)
+        );
+        assert!(fake.writes.is_empty());
+        assert!(context.contains_second_level(function_of(DETACH_DEVICE), 5, 0x1000));
     }
 
     #[test]

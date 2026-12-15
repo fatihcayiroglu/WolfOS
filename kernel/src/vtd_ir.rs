@@ -94,6 +94,7 @@ pub const VTD_IQA_QS_MASK: u64 = 0x7;
 pub const VTD_QI_DESCRIPTOR_BYTES: u64 = 16;
 
 /// Invalidation descriptor types (`VTD_INV_DESC_*`).
+pub const VTD_INV_DESC_CC: u64 = 0x1;
 pub const VTD_INV_DESC_IOTLB: u64 = 0x2;
 pub const VTD_INV_DESC_IEC: u64 = 0x4;
 pub const VTD_INV_DESC_WAIT: u64 = 0x5;
@@ -103,6 +104,14 @@ pub const VTD_INV_DESC_IEC_INDEXED: u64 = 1 << 4;
 /// Wait descriptor Status Write (`VTD_INV_DESC_WAIT_SW`). QEMU 8.2.2
 /// asserts that SW and IF are never both set, so WolfOS sets SW only.
 pub const VTD_INV_DESC_WAIT_SW: u64 = 1 << 5;
+
+/// Context-cache descriptor granularity field (`VTD_INV_DESC_CC_G`),
+/// its global value (`VTD_INV_DESC_CC_GLOBAL`) and the reserved bits
+/// QEMU refuses in the low quadword (`VTD_INV_DESC_CC_RSVD`; the high
+/// quadword must be zero).
+pub const VTD_INV_DESC_CC_G: u64 = 3 << 4;
+pub const VTD_INV_DESC_CC_GLOBAL: u64 = 1 << 4;
+pub const VTD_INV_DESC_CC_RSVD: u64 = 0xfffc_0000_0000_ffc0;
 
 /// IOTLB descriptor granularity field (`VTD_INV_DESC_IOTLB_G`) and
 /// its domain-selective value (`VTD_INV_DESC_IOTLB_DOMAIN`).
@@ -302,6 +311,11 @@ pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdI
     ])
 }
 
+/// Global context-cache invalidation descriptor.
+pub const fn vtd_cc_global() -> [u64; 2] {
+    [VTD_INV_DESC_CC | VTD_INV_DESC_CC_GLOBAL, 0]
+}
+
 /// Domain-selective IOTLB invalidation descriptor for `domain`,
 /// asking the unit to drain pending DMA reads and/or writes first.
 /// Domain id 0 is refused: WolfOS never leases it.
@@ -341,6 +355,20 @@ mod tests {
     /// QEMU's `VTD_INV_DESC_TYPE`: bits 11:9 extend bits 3:0.
     fn descriptor_type(low: u64) -> u64 {
         ((low >> 5) & 0x70) | (low & 0xf)
+    }
+
+    #[test]
+    fn global_context_cache_descriptor_matches_qemu_and_linux() {
+        let [low, high] = vtd_cc_global();
+        assert_eq!([low, high], [0x11, 0]);
+        // QEMU `vtd_process_context_cache_desc`: no reserved bit, high
+        // quadword zero, granularity global.
+        assert_eq!(descriptor_type(low), VTD_INV_DESC_CC);
+        assert_eq!(low & VTD_INV_DESC_CC_RSVD, 0);
+        assert_eq!(low & VTD_INV_DESC_CC_G, VTD_INV_DESC_CC_GLOBAL);
+        // Linux `QI_CC_TYPE | QI_CC_GRAN(DMA_CCMD_GLOBAL_INVL)`:
+        // 0x1 | ((1 << 61) >> (61 - 4)).
+        assert_eq!(low, 0x1 | ((1u64 << 61) >> 57));
     }
 
     #[test]
