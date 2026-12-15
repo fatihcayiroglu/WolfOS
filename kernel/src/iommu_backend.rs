@@ -45,6 +45,25 @@ const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// V=0 device through untranslated with read and write allowed.
 const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 
+/// The four words are exactly what `install_translation` writes: V, TV,
+/// mode 4, a table-page root inside `physical_width`, at least one of
+/// IR/IW and no other word-0 bit; a non-zero domain id alone in word 1;
+/// words 2 and 3 zero.
+fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool {
+    let word0 = entry[0];
+    let flags = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
+    let permissions = word0 & (AMDVI_DTE_READ | AMDVI_DTE_WRITE);
+    let root = word0 & !(flags | AMDVI_DTE_READ | AMDVI_DTE_WRITE);
+    entry.len() == 4
+        && word0 & flags == flags
+        && permissions != 0
+        && validate_table_page(root, physical_width).is_ok()
+        && entry[1] != 0
+        && entry[1] <= u64::from(u16::MAX)
+        && entry[2] == 0
+        && entry[3] == 0
+}
+
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
 pub const VTD_REG_ECAP: u64 = 0x0010;
@@ -3506,6 +3525,13 @@ impl<'s, const N: usize> PinnedPages<'s, N> {
 
 /// AMD-Vi 32-byte device-table entries held in one physically contiguous
 /// bounded table. Construct only for frames not published as an active table.
+///
+/// Every entry starts as the blocking entry (ADR-0175): a zeroed entry
+/// has V=0, which QEMU 8.2.2 `amdvi_do_translate` passes through
+/// untranslated with read and write allowed, so a zero-filled table would
+/// let every device the table covers, other than the ones attached, reach
+/// all of memory once the unit is enabled. Linux v6.12 never leaves a
+/// covered entry at V=0 either (`clear_dte_entry` writes V|TV).
 pub struct AmdViDeviceTable<'a> {
     pages: &'a mut [IommuTablePage],
     physical_pages: &'a [u64],
@@ -3530,8 +3556,11 @@ impl<'a> AmdViDeviceTable<'a> {
             }
         }
         for page in pages.iter_mut() {
-            page.entries.fill(0);
+            for entry in page.entries.chunks_exact_mut(4) {
+                entry.copy_from_slice(&[AMDVI_DTE_BLOCKED, 0, 0, 0]);
+            }
         }
+        fence(Ordering::Release);
         Ok(Self {
             pages,
             physical_pages,
@@ -3542,6 +3571,31 @@ impl<'a> AmdViDeviceTable<'a> {
 
     pub const fn physical_address(&self) -> u64 {
         self.physical_pages[0]
+    }
+
+    /// Device ids this table covers: 128 entries per 4-KiB page.
+    pub fn covered_device_ids(&self) -> usize {
+        self.pages.len() * (PAGE_SIZE as usize / AMDVI_DTE_BYTES)
+    }
+
+    /// Audit readback: every entry in the table is either exactly the
+    /// blocking entry or exactly a translation this OS installed, so no
+    /// covered device id has V=0 (untranslated) or any other encoding.
+    /// Returns the number of installed translations.
+    pub fn default_deny_audit(&self) -> Option<usize> {
+        let mut installed = 0usize;
+        for page in self.pages.iter() {
+            for entry in page.entries.chunks_exact(4) {
+                if entry == [AMDVI_DTE_BLOCKED, 0, 0, 0] {
+                    continue;
+                }
+                if !amdvi_installed_translation_words(entry, self.physical_width) {
+                    return None;
+                }
+                installed += 1;
+            }
+        }
+        Some(installed)
     }
 
     /// Whether this page object is the frame its physical address
@@ -3587,7 +3641,7 @@ impl<'a> AmdViDeviceTable<'a> {
             return Err(IommuError::InvalidDevice);
         }
         let word_index = entry_offset % 512;
-        if self.pages[page_index].entries[word_index] & AMDVI_DTE_VALID != 0 {
+        if self.pages[page_index].entries[word_index..word_index + 4] != [AMDVI_DTE_BLOCKED, 0, 0, 0] {
             return Err(IommuError::EntryAlreadyPresent);
         }
 
@@ -3709,6 +3763,14 @@ impl<'a> AmdViDeviceTable<'a> {
             self.pages[page_index].entries[word_index] == AMDVI_DTE_BLOCKED
                 && self.pages[page_index].entries[word_index + 1..word_index + 4] == [0, 0, 0]
         })
+    }
+
+    /// Test-only: overwrite the four words of `device`'s entry, to
+    /// model an entry this OS did not write (ADR-0175).
+    #[cfg(test)]
+    pub fn overwrite_entry_for_test(&mut self, device: PciFunction, words: [u64; 4]) {
+        let (page_index, word_index) = self.entry_slot(device).unwrap();
+        self.pages[page_index].entries[word_index..word_index + 4].copy_from_slice(&words);
     }
 
     fn entry_slot(&self, device: PciFunction) -> Option<(usize, usize)> {
@@ -8079,6 +8141,73 @@ mod tests {
             ),
             Err(IommuError::InvalidPermissions),
         );
+    }
+
+    #[test]
+    fn amd_vi_device_table_starts_blocking_every_device() {
+        let rw = DmaPermissions { device_read: true, device_write: true };
+        let read = DmaPermissions { device_read: true, device_write: false };
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        pages[1].entries.fill(u64::MAX);
+        let mut table = AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x41_000], 0, 48).unwrap();
+        assert_eq!(table.covered_device_ids(), 256);
+        // V=1, TV=1, mode 0, no IR/IW, no domain (Linux clear_dte_entry):
+        // never the V=0 entry QEMU passes through untranslated.
+        assert!(table.pages.iter().all(|page| page
+            .entries
+            .chunks_exact(4)
+            .all(|entry| entry == [3, 0, 0, 0])));
+        assert_eq!(table.default_deny_audit(), Some(0));
+
+        let first = PciFunction { segment: 0, bus: 0, device: 4, function: 0 };
+        let second = PciFunction { segment: 0, bus: 0, device: 20, function: 2 };
+        table.install_translation(first, 7, 0x60_000, rw).unwrap();
+        table.install_translation(second, 9, 0x61_000, read).unwrap();
+        assert_eq!(table.default_deny_audit(), Some(2));
+        assert_eq!(
+            table.install_translation(first, 8, 0x62_000, rw),
+            Err(IommuError::EntryAlreadyPresent)
+        );
+        // A blocked slot (after detach) takes a new translation.
+        table.block_translation(first, 7, 0x60_000).unwrap();
+        assert!(table.is_blocked(first));
+        assert_eq!(table.default_deny_audit(), Some(1));
+        table.install_translation(first, 8, 0x62_000, rw).unwrap();
+        assert_eq!(table.default_deny_audit(), Some(2));
+
+        // Anything this OS would not write fails the audit, and a slot
+        // that is not exactly blocked refuses an install.
+        let bystander = PciFunction { segment: 0, bus: 0, device: 5, function: 1 };
+        let good = [0x60_000 | 3 | (4 << 9) | (1 << 61) | (1 << 62), 7, 0, 0];
+        for words in [
+            [0u64, 0, 0, 0],
+            [1, 0, 0, 0],
+            [2, 0, 0, 0],
+            [3, 1, 0, 0],
+            [3, 0, 1, 0],
+            [3, 0, 0, 1],
+            [good[0] & !(3 << 61), 7, 0, 0],
+            [good[0], 0, 0, 0],
+            [good[0], 0x1_0007, 0, 0],
+            [good[0], 7, 1, 0],
+            [good[0], 7, 0, 1],
+            [good[0] | (1 << 10), 7, 0, 0],
+            [good[0] | (1 << 9), 7, 0, 0],
+            [good[0] & !2, 7, 0, 0],
+            [good[0] & !1, 7, 0, 0],
+            [good[0] | (1 << 52), 7, 0, 0],
+            [good[0] | 0x100, 7, 0, 0],
+        ] {
+            table.overwrite_entry_for_test(bystander, words);
+            assert_eq!(table.default_deny_audit(), None, "{words:x?}");
+            assert_eq!(
+                table.install_translation(bystander, 3, 0x63_000, rw),
+                Err(IommuError::EntryAlreadyPresent),
+                "{words:x?}"
+            );
+        }
+        table.overwrite_entry_for_test(bystander, good);
+        assert_eq!(table.default_deny_audit(), Some(3));
     }
 
     #[test]

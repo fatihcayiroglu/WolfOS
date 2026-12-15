@@ -393,6 +393,12 @@ pub(super) fn validate_amdvi<const N: usize>(
     ) {
         return Err(DriverError::IsolationUnavailable);
     }
+    // Default deny (ADR-0175): every other entry the table covers is
+    // the blocking entry or an installed translation, never V=0, which
+    // the unit would pass through untranslated.
+    if device_table.default_deny_audit().is_none() {
+        return Err(DriverError::IsolationUnavailable);
+    }
     // Every page audited must be the frame its physical address
     // names (ADR-0169).
     if !device_table.frames_identified(frames) || !tables.frames_identified(frames) {
@@ -1182,6 +1188,24 @@ mod tests {
             &device_table, &loose, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &loose_map,
         )
         .is_err());
+        // Default deny (ADR-0175): another covered device left at V=0
+        // (untranslated), or any entry this OS did not write, refuses.
+        let bystander = PciFunction { segment: 2, bus: 0, device: 5, function: 0 };
+        for words in [[0u64; 4], [1, 0, 0, 0], [3, 1, 0, 0], [3, 0, 1, 0], [3, 0, 0, 1 << 56]] {
+            device_table.overwrite_entry_for_test(bystander, words);
+            assert!(
+                validate_amdvi(
+                    &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &frame_map,
+                )
+                .is_err(),
+                "{words:x?}"
+            );
+        }
+        device_table.overwrite_entry_for_test(bystander, [3, 0, 0, 0]);
+        assert!(validate_amdvi(
+            &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &frame_map,
+        )
+        .is_ok());
         assert_eq!(bundle.location(), location);
         assert_eq!(bundle.domain(), 5);
         assert_eq!(bundle.ledger_id(), lease.ledger_id());

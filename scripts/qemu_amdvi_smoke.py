@@ -103,6 +103,22 @@ DOMAIN_DETACHED = ("WOLFOS_QEMU_AMDVI_DOMAIN_DETACHED domain=1 unit=0xfed80000 d
 DOMAIN_RETIRED = ("WOLFOS_QEMU_AMDVI_DOMAIN_RETIRED domain=1 outstanding=0 released=1 "
                   "released_only_after_detach=1 reused=1")
 EVENT_LOG_PREFIX = "WOLFOS_QEMU_AMDVI_EVENT_LOG "
+DEFAULT_DENY = ("WOLFOS_QEMU_AMDVI_DEFAULT_DENY covered=256 blocked=255 installed=1 "
+                "untranslated=0")
+AUTHORIZED_DMA_PREFIX = "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK "
+
+
+def validate_default_deny(output: str) -> bool:
+    """ADR-0175: before the first authorized DMA, the device table held
+    the blocking entry for every covered device id except the EDU's
+    translation, so nothing else on the unit is passed through."""
+    lines = output.splitlines()
+    if sum(line.startswith("WOLFOS_QEMU_AMDVI_DEFAULT_DENY ") for line in lines) != 1:
+        return False
+    if lines.count(DEFAULT_DENY) != 1:
+        return False
+    dma = [index for index, line in enumerate(lines) if line.startswith(AUTHORIZED_DMA_PREFIX)]
+    return len(dma) >= 1 and lines.index(DEFAULT_DENY) < dma[0]
 
 
 def validate_domain_release(output: str) -> bool:
@@ -235,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             or STALE_REJECT not in output
             or not validate_domain_ledger(output)
             or not validate_domain_release(output)
+            or not validate_default_deny(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output

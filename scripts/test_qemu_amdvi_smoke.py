@@ -68,6 +68,7 @@ class TestAmdViSmoke(unittest.TestCase):
     COMPLETE = [ENDPOINT, UNIT, smoke.DETECT,
                 "WOLFOS_ACPI_IVRS_OK sample",
                 "WOLFOS_QEMU_AMDVI_REGS sample",
+                smoke.DEFAULT_DENY,
                 "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK sample",
                 smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
                 smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
@@ -182,6 +183,27 @@ class TestAmdViSmoke(unittest.TestCase):
         late = without(smoke.DOMAIN_RETIRED)
         late.insert(late.index(smoke.SHUTDOWN_VERIFIED) + 1, smoke.DOMAIN_RETIRED)
         bad.append(late)
+        for lines in bad:
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_every_other_device_must_be_blocked_before_the_first_dma(self):
+        def replace(old, new):
+            return [entry.replace(old, new) if entry == smoke.DEFAULT_DENY else entry
+                    for entry in self.COMPLETE]
+
+        late = [entry for entry in self.COMPLETE if entry != smoke.DEFAULT_DENY]
+        late.insert(late.index("WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK sample") + 1,
+                    smoke.DEFAULT_DENY)
+        bad = [
+            late,
+            [*self.COMPLETE, smoke.DEFAULT_DENY],
+            replace("untranslated=0", "untranslated=1"),
+            replace("installed=1", "installed=2"),
+            replace("blocked=255", "blocked=254"),
+            replace("covered=256", "covered=128"),
+            [*self.COMPLETE, smoke.DEFAULT_DENY.replace("untranslated=0", "untranslated=3")],
+        ]
         for lines in bad:
             with self.subTest(lines=lines):
                 self.assertEqual(self.run_with_serial(lines), 1)

@@ -658,6 +658,22 @@ fn prove_dma_revocation(
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL dte_prepare=CorruptTable");
         return false;
     }
+    // Default deny (ADR-0175): every other device id the table covers
+    // holds the blocking entry, so no device but the EDU is translated
+    // or passed through once the unit is enabled.
+    let covered = device_table.covered_device_ids();
+    match device_table.default_deny_audit() {
+        Some(1) => serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_AMDVI_DEFAULT_DENY covered={covered} blocked={} installed=1 untranslated=0\n",
+            covered - 1
+        )),
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL default_deny={other:?}\n"
+            ));
+            return false;
+        }
+    }
 
     // SAFETY: unique PMM-owned, aligned ring frame.
     let command_page = unsafe { &mut *command_ptr.cast::<AmdViCommandPage>().as_ptr() };
