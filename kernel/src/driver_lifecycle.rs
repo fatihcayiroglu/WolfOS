@@ -372,9 +372,10 @@ impl DriverInstance {
         let Some((lease, _)) = self.vector else {
             return Err(LifecycleError::WrongPhase(self.phase));
         };
-        self.require_admitted(config)?;
         let device = self.device;
-        match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
+        match self.read_admitted(config, || {
+            interrupt_mask_state(config, device.segment, device.bus, device.device, device.function)
+        })? {
             InterruptMaskState::Masked => {}
             InterruptMaskState::Unmasked => return Err(LifecycleError::InterruptsNotMasked),
             InterruptMaskState::Unreadable => return Err(LifecycleError::InterruptMaskUnreadable),
@@ -452,9 +453,10 @@ impl DriverInstance {
         if !in_order {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
-        self.require_admitted(config)?;
         let device = self.device;
-        match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
+        match self.read_admitted(config, || {
+            interrupt_mask_state(config, device.segment, device.bus, device.device, device.function)
+        })? {
             InterruptMaskState::Masked => {}
             InterruptMaskState::Unmasked => return Err(LifecycleError::InterruptsNotMasked),
             InterruptMaskState::Unreadable => return Err(LifecycleError::InterruptMaskUnreadable),
@@ -488,9 +490,10 @@ impl DriverInstance {
         if !in_order {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
-        self.require_admitted(config)?;
         let device = self.device;
-        match quiesce_state(config, device.segment, device.bus, device.device, device.function) {
+        match self.read_admitted(config, || {
+            quiesce_state(config, device.segment, device.bus, device.device, device.function)
+        })? {
             QuiesceState::Quiesced => {}
             QuiesceState::BusMasterEnabled => return Err(LifecycleError::QuiesceBusMasterEnabled),
             QuiesceState::InterruptsUnmasked => return Err(LifecycleError::QuiesceInterruptsUnmasked),
@@ -536,18 +539,19 @@ impl DriverInstance {
         let Some((base, length)) = ledger.memory_of(window) else {
             return Err(LifecycleError::RegisterWindowInvalid);
         };
-        self.require_admitted(config)?;
-        verify_registers(
-            config,
-            mmio,
-            device.segment,
-            device.bus,
-            device.device,
-            device.function,
-            base,
-            length,
-            checks,
-        )
+        self.read_admitted(config, || {
+            verify_registers(
+                config,
+                mmio,
+                device.segment,
+                device.bus,
+                device.device,
+                device.function,
+                base,
+                length,
+                checks,
+            )
+        })?
         .map_err(LifecycleError::RegisterReadback)?;
         if self.phase == Phase::Loading {
             return self.record_init_step(InitStep::RegistersConfigured);
@@ -567,8 +571,7 @@ impl DriverInstance {
         if self.phase != Phase::Loading {
             return Err(LifecycleError::WrongPhase(self.phase));
         }
-        self.require_admitted(config)?;
-        match self.read_bus_master(config) {
+        match self.read_admitted(config, || self.read_bus_master(config))? {
             BusMasterState::Enabled => self.record_init_step(InitStep::BusMasterEnabled),
             BusMasterState::Disabled => Err(LifecycleError::BusMasterNotEnabled),
             BusMasterState::Unreadable => Err(LifecycleError::BusMasterUnreadable),
@@ -584,6 +587,18 @@ impl DriverInstance {
             FunctionPresence::Present => Ok(()),
             presence => Err(LifecycleError::FunctionNotAdmitted(presence)),
         }
+    }
+
+    /// Runs a step's own read between two identity checks (ADR-0197), so
+    /// a function that leaves or is replaced while the step reads its
+    /// registers is caught after the read as well as before it. The
+    /// read's result is returned only when both checks find the admitted
+    /// function; otherwise the step is refused and nothing is recorded.
+    fn read_admitted<T>(&self, config: &impl PciConfigRead, read: impl FnOnce() -> T) -> Result<T, LifecycleError> {
+        self.require_admitted(config)?;
+        let value = read();
+        self.require_admitted(config)?;
+        Ok(value)
     }
 
     fn read_bus_master(&self, config: &impl PciConfigRead) -> BusMasterState {
@@ -861,8 +876,7 @@ impl DriverInstance {
         if self.next_teardown() != Some(InitStep::BusMasterEnabled) {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
-        self.require_admitted(config)?;
-        let state = self.read_bus_master(config);
+        let state = self.read_admitted(config, || self.read_bus_master(config))?;
         let Some(plan) = self.teardown.as_mut() else {
             return Err(LifecycleError::WrongPhase(self.phase));
         };
@@ -2619,6 +2633,13 @@ mod tests {
         let checks = [RegisterCheck { offset: 0, mask: 0x1, expected: 0x1 }];
         assert_eq!(instance.confirm_registers(&ledger, window, &replaced, &mmio, &checks), Err(CHANGED));
         assert_eq!(mmio.reads.get(), 0, "no register of the replacement was read");
+        // Even with memory decoding on, a replacement's BAR is never read:
+        // the identity is checked before the step's own read (ADR-0197).
+        let mut decoding = replacement;
+        decoding.command = 0x402;
+        let decoding = FakeConfig::new(&[decoding]);
+        assert_eq!(instance.confirm_registers(&ledger, window, &decoding, &mmio, &checks), Err(CHANGED));
+        assert_eq!(mmio.reads.get(), 0, "no register of a decoding replacement was read");
         configure(&mut instance);
         install(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
@@ -2634,6 +2655,120 @@ mod tests {
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(instance.confirm_bus_master_disabled(&replaced), Err(CHANGED));
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
+    }
+
+    /// Serves `inner`, except that `DEVICE`'s identity dword reads as
+    /// another device from its third read on: the admitted function is
+    /// replaced after the first identity check, while the step reads.
+    struct ReplacedDuringRead {
+        inner: FakeConfig,
+        id_reads: core::cell::Cell<u32>,
+    }
+
+    impl PciConfigRead for ReplacedDuringRead {
+        type Port = <FakeConfig as PciConfigRead>::Port;
+
+        fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+            let value = self.inner.read_u32(segment, bus, device, function, offset);
+            if (PciLocation { segment, bus, device, function }) == DEVICE && offset == 0 {
+                let reads = self.id_reads.get();
+                self.id_reads.set(reads + 1);
+                if reads >= 2 {
+                    return 0x4321_8086;
+                }
+            }
+            value
+        }
+
+        fn with_port<R>(
+            &self,
+            segment: u16,
+            bus: u8,
+            device: u8,
+            function: u8,
+            check: impl FnOnce(&Self::Port) -> R,
+        ) -> Option<R> {
+            self.inner.with_port(segment, bus, device, function, check)
+        }
+    }
+
+    fn replaced_during_read(function: FakeFunction) -> ReplacedDuringRead {
+        ReplacedDuringRead { inner: FakeConfig::new(&[function]), id_reads: core::cell::Cell::new(0) }
+    }
+
+    /// `config_for(DEVICE, command)`'s function, replaced while it is read.
+    fn swapped(command: u32) -> ReplacedDuringRead {
+        let mut function = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        function.command = command;
+        replaced_during_read(function)
+    }
+
+    /// The registers step read from a function that is replaced while it
+    /// is read; the admitted function's register holds the expected value.
+    fn registers_swapped(instance: &mut DriverInstance, configured: bool) -> Result<(), LifecycleError> {
+        static SET: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x1)];
+        static CLEAR: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x0)];
+        let mut ledger = ResourceLedger::<1>::new();
+        let window = ledger
+            .claim(DEVICE, super::super::HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 })
+            .unwrap();
+        let mut function = instance.host_test_function(&[(0x10, HOST_TEST_BAR as u32)]);
+        function.command = 0x402;
+        let mmio = super::super::register_readback::fake::FakeMmio::new(if configured { SET } else { CLEAR });
+        let checks = [RegisterCheck { offset: 0, mask: 0x1, expected: u32::from(configured) }];
+        instance.confirm_registers(&ledger, window, &replaced_during_read(function), &mmio, &checks)
+    }
+
+    #[test]
+    fn a_function_replaced_while_a_step_reads_it_records_nothing() {
+        const CHANGED: LifecycleError = LifecycleError::FunctionNotAdmitted(FunctionPresence::Changed);
+        // The replacement is invisible to the first identity check and
+        // to the step's own read; only the check after the read sees it.
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        assert_eq!(instance.confirm_interrupts_masked(&swapped(0x400)), Err(CHANGED));
+        mask(&mut instance);
+        assert_eq!(instance.confirm_device_quiesced(&swapped(0x400)), Err(CHANGED));
+        quiesce(&mut instance);
+        assert_eq!(registers_swapped(&mut instance, true), Err(CHANGED));
+        configure(&mut instance);
+        install(&mut instance);
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        assert_eq!(instance.confirm_bus_master_enabled(&swapped(0x6)), Err(CHANGED));
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+
+        instance.stop(StopCause::Unload, 1).unwrap();
+        while let Some(step) = instance.next_teardown() {
+            let refused = match step {
+                InitStep::BusMasterEnabled => instance.confirm_bus_master_disabled(&swapped(0x2)),
+                InitStep::DeviceQuiesced => instance.confirm_device_quiesced(&swapped(0x400)),
+                InitStep::InterruptsMasked => instance.confirm_interrupts_masked(&swapped(0x400)),
+                InitStep::RegistersConfigured => registers_swapped(&mut instance, false),
+                InitStep::InterruptHandlerInstalled => VECTORS.with(|ledger| {
+                    let mut ledger = ledger.borrow_mut();
+                    let (lease, _) = instance.vector.unwrap();
+                    ledger.release(lease).unwrap();
+                    instance.confirm_handler_removed(&swapped(0x400), &*ledger)
+                }),
+                InitStep::DmaDomainAttached => Err(CHANGED),
+            };
+            assert_eq!(refused, Err(CHANGED), "{step:?}");
+            assert_eq!(instance.next_teardown(), Some(step), "{step:?} stayed open");
+            match step {
+                InitStep::DmaDomainAttached => {
+                    let domain = instance.attached_domain().unwrap();
+                    instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+                }
+                InitStep::BusMasterEnabled => disable(&mut instance),
+                InitStep::DeviceQuiesced => quiesce(&mut instance),
+                InitStep::InterruptsMasked => mask(&mut instance),
+                InitStep::RegistersConfigured => reset(&mut instance),
+                InitStep::InterruptHandlerInstalled => VECTORS.with(|ledger| {
+                    instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &*ledger.borrow()).unwrap();
+                }),
+            }
+        }
+        assert_eq!(instance.finish_stop(&ResourceLedger::<1>::new(), 2), Ok(Phase::Stopped));
     }
 
     /// The root port at 0:1c.0 above `DEVICE`'s bus, its slot empty or
