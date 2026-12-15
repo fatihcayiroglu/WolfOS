@@ -542,6 +542,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   any leaf or structure the claims do not account for; the DMA
   validator now proves installed = claimed, not only claimed ⊆
   installed. Tables refuse more than 4096 pages. Host tests only.
+- feat/dma-published-root (ADR-0168, stacked on ADR-0167): the units
+  token records each unit's verified translation root (VT-d root table,
+  AMD-Vi device table base); the DMA validator refuses unless the root
+  it audited is the one published on the translating unit. Lower-level
+  page identity is still a caller precondition. Host tests only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

@@ -40,9 +40,15 @@
 //! bundle outside host-test fixtures — DMA stays denied.
 //!
 //! Live-table precondition: audits prove the *encodings* in the
-//! table structures handed in. The caller must separately prove
-//! each claimed physical address is the pinned, identity-correct
-//! frame actually published to the IOMMU registers — table
+//! table structures handed in. Since ADR-0168 the audited root is
+//! bound to the hardware: its physical address (VT-d root table) or
+//! register value (AMD-Vi device table base) must equal the root the
+//! translation-enable token recorded, for the unit that translates
+//! the device, when this OS published and read it back before
+//! enabling; the token being current says that publication still
+//! stands. The caller must still prove that every lower-level page
+//! (context tables, second-level and I/O page tables) is the pinned,
+//! identity-correct frame its claimed physical address names — table
 //! constructors take page and claimed physical address
 //! independently and never tie them together (see `iommu_backend`).
 //!
@@ -169,6 +175,7 @@ fn collect<const N: usize>(
     group: &FirmwareIsolationGroup,
     config: &impl PciConfigRead,
     remap: &OsRemappedInterrupts,
+    translation_root: u64,
 ) -> Result<DmaProofBundle, DriverError> {
     // The units token must come from this backend's producer, must
     // have enabled a unit in the claim's segment, and must still be
@@ -199,6 +206,15 @@ fn collect<const N: usize>(
     };
     let audited = audit_group(group, family, target, units, config)
         .map_err(|_| DriverError::IsolationUnavailable)?;
+    // The audited translation root must be the one this OS published
+    // and read back on the unit that translates the device, before
+    // enabling it (ADR-0168); the units token being current (checked
+    // above) says that publication is still in force.
+    if units.translation_root_of(audited.segment(), audited.register_base())
+        != Some(translation_root)
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
     // A readback proves the peers quiet now; the ledger keeps them
     // quiet: every other member must be held quiesced by the lease
     // owner, and those holds cannot be released while the owner
@@ -270,6 +286,7 @@ pub(super) fn validate_vtd<const N: usize>(
         group,
         config,
         remap,
+        root.physical_address(),
     )
 }
 
@@ -323,6 +340,7 @@ pub(super) fn validate_amdvi<const N: usize>(
         group,
         config,
         remap,
+        device_table.register_value(),
     )
 }
 
@@ -339,12 +357,19 @@ mod tests {
     use super::super::group_audit::FirmwareIsolationGroup;
     use super::{validate_amdvi, validate_vtd};
 
+    /// The root table the VT-d test audits sits at 0x1000, and the
+    /// AMD-Vi device table register reads 0x20_000 (one page).
+    const VTD_ROOT: u64 = 0x1000;
+    const AMD_DEVICE_TABLE: u64 = 0x20_000;
+
     fn vtd_units() -> OsEnabledUnits {
         OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, UNIT_BASE)], false)
+            .with_translation_roots(&[VTD_ROOT])
     }
 
     fn amd_units() -> OsEnabledUnits {
         OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[(2, UNIT_BASE)], false)
+            .with_translation_roots(&[AMD_DEVICE_TABLE])
     }
 
     const DEVICE: PciFunction = PciFunction {
@@ -491,6 +516,32 @@ mod tests {
             &vtd_group(), &config(), &vtd_remap(),
         )
         .is_err());
+        // The audited root must be the one published on the unit that
+        // translates the device (ADR-0168): another root, a token that
+        // recorded no roots, and a root recorded only for a unit with
+        // the same register base in another segment all refuse.
+        let published = |units: &[(u16, u64)], roots: &[u64]| {
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, units.len() as u32, units.len() as u32, units, false)
+                .with_translation_roots(roots)
+        };
+        for units in [
+            published(&[(2, UNIT_BASE)], &[VTD_ROOT + 0x1000]),
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, UNIT_BASE)], false),
+            published(&[(3, UNIT_BASE), (2, UNIT_BASE)], &[VTD_ROOT, VTD_ROOT + 0x1000]),
+        ] {
+            assert!(validate_vtd(
+                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &units, &vtd_group(), &config(), &vtd_remap(),
+            )
+            .is_err());
+        }
+        let two = published(&[(3, UNIT_BASE), (2, UNIT_BASE)], &[VTD_ROOT + 0x1000, VTD_ROOT]);
+        let two_remap = OsRemappedInterrupts::test_fixture(
+            FirmwareIommuBackend::IntelVtd, 2, 2, &[(3, UNIT_BASE), (2, UNIT_BASE)], false,
+        );
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &two, &vtd_group(), &config(), &two_remap,
+        )
+        .is_ok());
         // A leaf nobody claimed refuses (ADR-0167): claimed ⊆
         // installed is not enough. Removing it restores the mint.
         tables.map_page(DEVICE, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
@@ -807,6 +858,19 @@ mod tests {
         assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
             .unwrap()
             .permits_dma());
+        // Another published device table, or none recorded, refuses
+        // (ADR-0168).
+        for units in [
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[(2, UNIT_BASE)], false)
+                .with_translation_roots(&[AMD_DEVICE_TABLE + 0x1000]),
+            OsEnabledUnits::test_fixture(FirmwareIommuBackend::AmdVi, 1, 1, &[(2, UNIT_BASE)], false),
+        ] {
+            assert!(validate_amdvi(
+                &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
+                &units, &amd_group(), &amd_config(), &amd_remap(),
+            )
+            .is_err());
+        }
         // A leaf nobody claimed refuses here too (ADR-0167).
         tables.map_page(amd_device, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
         assert!(validate_amdvi(

@@ -2626,6 +2626,12 @@ pub struct OsEnabledUnits {
     /// to the exact unit this OS enabled (ADR-0120).
     register_bases: [u64; MAX_DETECTED_IOMMU_UNITS],
     bindings: [UnitBinding; MAX_DETECTED_IOMMU_UNITS],
+    /// The translation root this OS published to each covered unit
+    /// and read back before enabling it, index-aligned with
+    /// `segments` (ADR-0168): VT-d RTADDR, AMD-Vi device table base
+    /// register. Recorded only by the gated producers.
+    translation_roots: [u64; MAX_DETECTED_IOMMU_UNITS],
+    roots_recorded: bool,
     /// Host-test fixtures only: a fixed currency answer for
     /// consumers outside this module that cannot own real units.
     #[cfg(test)]
@@ -2689,6 +2695,22 @@ impl OsEnabledUnits {
         }
     }
 
+    /// The translation root this OS published and verified for the
+    /// covered unit at (`segment`, `register_base`) before enabling it
+    /// (ADR-0168). `None` for an uncovered unit or a token from the
+    /// ungated producer, which records no roots. Whether the
+    /// publication is still in force is [`Self::is_current`].
+    pub fn translation_root_of(&self, segment: u16, register_base: u64) -> Option<u64> {
+        if !self.roots_recorded {
+            return None;
+        }
+        (0..self.unit_count)
+            .find(|&index| {
+                self.segments[index] == segment && self.register_bases[index] == register_base
+            })
+            .map(|index| self.translation_roots[index])
+    }
+
     /// Every unit of the covered declared set carries a binding, and
     /// each binding is still in force in `table`. A result with no
     /// bindings (the ungated host-test VT-d producer) is never
@@ -2722,6 +2744,8 @@ impl OsEnabledUnits {
             segments: [0; MAX_DETECTED_IOMMU_UNITS],
             register_bases: [0; MAX_DETECTED_IOMMU_UNITS],
             bindings: [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS],
+            translation_roots: [0; MAX_DETECTED_IOMMU_UNITS],
+            roots_recorded: false,
             fixture_current: Some(!stale),
         };
         for (index, &(segment, register_base)) in units.iter().enumerate() {
@@ -2729,6 +2753,15 @@ impl OsEnabledUnits {
             fixture.register_bases[index] = register_base;
         }
         fixture
+    }
+
+    /// Host-test fixtures only: record a published root per unit, as
+    /// the gated producers do.
+    pub fn with_translation_roots(mut self, roots: &[u64]) -> Self {
+        assert_eq!(roots.len(), self.unit_count);
+        self.translation_roots[..roots.len()].copy_from_slice(roots);
+        self.roots_recorded = true;
+        self
     }
 }
 
@@ -2933,6 +2966,7 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut register_bases = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
+    let mut translation_roots = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut binding_count = 0;
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
@@ -2943,6 +2977,7 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
                 epoch: owners[index].epoch,
                 generation: roots[index].generation,
             };
+            translation_roots[index] = roots[index].root_table_address;
             binding_count = count;
         }
     }
@@ -2955,6 +2990,8 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
         segments,
         register_bases,
         bindings,
+        translation_roots,
+        roots_recorded: gate.is_some(),
         #[cfg(test)]
         fixture_current: None,
     })
@@ -3097,6 +3134,7 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
     let mut segments = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut register_bases = [0; MAX_DETECTED_IOMMU_UNITS];
     let mut bindings = [UNBOUND_UNIT; MAX_DETECTED_IOMMU_UNITS];
+    let mut translation_roots = [0; MAX_DETECTED_IOMMU_UNITS];
     for (index, unit) in declared.iter().enumerate() {
         segments[index] = unit.segment;
         register_bases[index] = unit.register_base;
@@ -3105,6 +3143,7 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
             epoch: owners[index].epoch,
             generation: bases[index].generation,
         };
+        translation_roots[index] = bases[index].device_table_base;
     }
     Ok(OsEnabledUnits {
         enabled,
@@ -3115,6 +3154,8 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
         segments,
         register_bases,
         bindings,
+        translation_roots,
+        roots_recorded: true,
         #[cfg(test)]
         fixture_current: None,
     })
@@ -6470,6 +6511,11 @@ mod tests {
         assert!(token.covers_segment(1));
         assert!(!token.covers_segment(0) && !token.covers_segment(2));
         assert!(token.is_current());
+        // The token records the device table it published, keyed by
+        // (segment, register base); any other unit has no root.
+        assert_eq!(token.translation_root_of(1, 0xfed8_0000), Some(0x1000));
+        assert_eq!(token.translation_root_of(0, 0xfed8_0000), None);
+        assert_eq!(token.translation_root_of(1, 0xfed8_1000), None);
 
         // Revoking the bases makes the token stale, and re-publishing
         // under the same owner does not resurrect it.
@@ -7112,6 +7158,11 @@ mod tests {
         assert_eq!((token.enabled(), token.declared()), (2, 2));
         assert!(token.covers_segment(0) && !token.covers_segment(1));
         assert!(token.is_current());
+        // Each unit's published root is recorded under its own base.
+        assert_eq!(token.translation_root_of(0, 0xfed9_0000), Some(0x10_000));
+        assert_eq!(token.translation_root_of(0, 0xfed9_3000), Some(0x20_000));
+        assert_eq!(token.translation_root_of(0, 0xfed9_1000), None);
+        assert_eq!(token.translation_root_of(1, 0xfed9_0000), None);
         // Revoking either unit's root token makes the set stale.
         revoke_vtd_root_table_verified(&mut second_owner);
         assert!(!token.is_current());
@@ -7129,6 +7180,8 @@ mod tests {
         let ungated = enable_vtd_units_os(&mut [&mut third], &single, 8).unwrap();
         assert_eq!(ungated.enabled(), 1);
         assert!(!ungated.is_current());
+        // Without a verified root token there is no recorded root.
+        assert_eq!(ungated.translation_root_of(0, 0xfed9_2000), None);
     }
 
     #[test]
