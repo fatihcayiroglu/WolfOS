@@ -135,6 +135,10 @@ qemu-stdvga-compositor-smoke = ["qemu-stdvga-raster-smoke"]
 # WolfTerminal session rendered in the kernel and shown in the QEMU framebuffer,
 # checked against the host-published checksum.
 qemu-stdvga-terminal-smoke = ["qemu-stdvga-software-queue-smoke"]
+# The desktop with a terminal window: scripted clicks and Turkish Q typing into an
+# echoing program, repainted by damage only, checked against the host-published
+# checksum in the QEMU framebuffer. CPU only, region restored.
+qemu-stdvga-desktop-terminal-smoke = ["qemu-stdvga-terminal-smoke"]
 # Opt-in BSP polling diagnostics; does not write disks or launch applications.
 serial-shell = []
 # QEMU-only polling of PS/2 set-1 keyboard into bounded framebuffer cells.
@@ -151,6 +155,8 @@ ps2-graphics-irq-smoke = ["ps2-graphics-help-smoke"]
 ps2-graphics-overflow-smoke = ["ps2-graphics-irq-smoke"]
 # ISA IRQ1 through the verified I/O APIC route; PIC fully masked.
 ps2-graphics-ioapic-smoke = ["ps2-graphics-irq-smoke"]
+# QEMU-only: the desktop terminal typed on the emulated PS/2 keyboard (IRQ1).
+ps2-desktop-terminal-smoke = []
 # Isolated two-row QEMU framebuffer scroll and pixel-readback proof.
 framebuffer-console-smoke = ["smoke-exit"]
 address-space-retirement-smoke = ["smoke-exit"]
@@ -184,6 +190,14 @@ nvme-boot-volume-smoke = ["smoke-exit"]
 nvme-wolffs-smoke = ["smoke-exit"]
 nvme-iommu-smoke = ["smoke-exit"]
 vtd-ir-smoke = ["smoke-exit"]
+xhci-smoke = ["smoke-exit"]
+# QEMU-only: the desktop terminal typed on the USB keyboard, served for good
+# from xHCI MSI-X (no teardown of the keyboard service).
+usb-desktop-terminal-smoke = ["xhci-smoke"]
+# The live desktop also on QEMU's USB tablet: its absolute reports, served
+# by the same xHCI MSI-X handler as the keyboard, click the panel and the
+# terminal and move the keys between them.
+usb-desktop-pointer-smoke = ["usb-desktop-terminal-smoke"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

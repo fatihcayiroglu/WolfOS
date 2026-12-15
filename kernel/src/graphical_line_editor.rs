@@ -39,6 +39,12 @@ impl<const CAP: usize> LineEditor<CAP> {
         true
     }
 
+    /// The line as typed so far (empty once it overflowed).
+    #[cfg_attr(not(feature = "xhci-smoke"), allow(dead_code))]
+    pub fn text(&self) -> &[u8] {
+        if self.overflow { &[] } else { &self.bytes[..self.len] }
+    }
+
     pub fn submit(&mut self) -> Command {
         let command = if self.overflow {
             Command::TooLong
@@ -67,6 +73,19 @@ mod tests {
         assert!(!input.push(b'e'));
         assert_eq!(input.submit(), Command::TooLong);
         assert_eq!(input.submit(), Command::Empty);
+    }
+
+    #[test]
+    fn text_shows_the_line_and_nothing_once_it_overflowed() {
+        let mut input = LineEditor::<4>::new();
+        for &b in b"hex" { assert!(input.push(b)); }
+        assert!(input.backspace());
+        assert_eq!(input.text(), b"he");
+        for &b in b"lp" { assert!(input.push(b)); }
+        assert!(!input.push(b'!'));
+        assert_eq!(input.text(), b"");
+        assert_eq!(input.submit(), Command::TooLong);
+        assert_eq!(input.text(), b"");
     }
 
     #[test]

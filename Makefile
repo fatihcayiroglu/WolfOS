@@ -91,8 +91,12 @@ else ifeq ($(FLAVOR),qemu-stdvga-compositor)
 FEATURES := --features qemu-stdvga-compositor-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-terminal)
 FEATURES := --features qemu-stdvga-terminal-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-desktop-terminal)
+FEATURES := --features qemu-stdvga-desktop-terminal-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
+else ifeq ($(FLAVOR),ps2-desktop-terminal)
+FEATURES := --features ps2-desktop-terminal-smoke
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
@@ -149,6 +153,12 @@ else ifeq ($(FLAVOR),nvme-iommu)
 FEATURES := --features nvme-iommu-smoke
 else ifeq ($(FLAVOR),vtd-ir)
 FEATURES := --features vtd-ir-smoke
+else ifeq ($(FLAVOR),xhci)
+FEATURES := --features xhci-smoke
+else ifeq ($(FLAVOR),usb-desktop-terminal)
+FEATURES := --features usb-desktop-terminal-smoke
+else ifeq ($(FLAVOR),usb-desktop-pointer)
+FEATURES := --features usb-desktop-pointer-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -297,7 +307,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke ap-steal-smoke ap-sched-smoke hpet-ap-timer-smoke nvme-driver-smoke nvme-msix-ap-smoke nvme-boot-volume-smoke nvme-wolffs-smoke nvme-iommu-smoke vtd-ir-smoke
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke ap-steal-smoke ap-sched-smoke hpet-ap-timer-smoke nvme-driver-smoke nvme-msix-ap-smoke nvme-boot-volume-smoke nvme-wolffs-smoke nvme-iommu-smoke vtd-ir-smoke xhci-smoke
 all: iso
 
 limine/limine:
@@ -357,6 +367,11 @@ ps2-graphics-info-smoke:
 ps2-graphics-edit-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-edit
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-edit.iso --edit-mode
+
+.PHONY: ps2-desktop-terminal-smoke
+ps2-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
 
 .PHONY: ps2-graphics-irq-smoke
 ps2-graphics-irq-smoke:
@@ -692,6 +707,11 @@ qemu-stdvga-terminal-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
 	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
 
+.PHONY: qemu-stdvga-desktop-terminal-smoke
+qemu-stdvga-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
+
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=address-space-retirement
@@ -772,6 +792,19 @@ nvme-iommu-smoke:
 vtd-ir-smoke:
 	$(MAKE) iso FLAVOR=vtd-ir
 	PYTHONPATH=scripts python3 scripts/vtd_ir_smoke.py $(OUT)/wolfos-vtd-ir.iso
+xhci-smoke:
+	$(MAKE) iso FLAVOR=xhci
+	python3 scripts/xhci_smoke.py $(OUT)/wolfos-xhci.iso
+
+.PHONY: usb-desktop-terminal-smoke
+usb-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-terminal
+	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
+
+.PHONY: usb-desktop-pointer-smoke
+usb-desktop-pointer-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-pointer
+	python3 scripts/qemu_usb_desktop_pointer_smoke.py $(OUT)/wolfos-usb-desktop-pointer.iso
 
 edu-msi-smoke:
 	$(MAKE) iso FLAVOR=edu-msi
@@ -1146,8 +1179,14 @@ test:
 	$(OUT)/desktop_input_tests --skip compositor::
 	rustc --edition=2024 --test kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
 	$(OUT)/hid_keymap_tests --skip terminal_keys::
+	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
+	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
 	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
+	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
+	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window:: --skip usb_boot_hid::
+	rustc --edition=2024 --test kernel/src/usb_boot_hid.rs -o $(OUT)/usb_boot_hid_tests
+	$(OUT)/usb_boot_hid_tests
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
@@ -1195,6 +1234,10 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gfx_raster_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v
@@ -1209,6 +1252,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_sched_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_hpet_ap_timer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_driver_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_xhci_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_msix_ap_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_nvme_boot_volume_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_nvme_wolffs_smoke.py' -v
@@ -1271,6 +1315,16 @@ test:
 	$(OUT)/hpet_timer_plan_tests
 	rustc --edition=2024 --test kernel/src/nvme_layout.rs -o $(OUT)/nvme_layout_tests
 	$(OUT)/nvme_layout_tests
+	rustc --edition=2024 --test kernel/src/xhci_layout.rs -o $(OUT)/xhci_layout_tests
+	$(OUT)/xhci_layout_tests
+	rustc --edition=2024 --test kernel/src/xhci_device.rs -o $(OUT)/xhci_device_tests
+	$(OUT)/xhci_device_tests
+	rustc --edition=2024 --test kernel/src/hid_report.rs -o $(OUT)/hid_report_tests
+	$(OUT)/hid_report_tests
+	rustc --edition=2024 --test kernel/src/usb_keyboard.rs -o $(OUT)/usb_keyboard_tests
+	$(OUT)/usb_keyboard_tests
+	rustc --edition=2024 --test kernel/src/input_event.rs -o $(OUT)/input_event_tests
+	$(OUT)/input_event_tests
 	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
 	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests

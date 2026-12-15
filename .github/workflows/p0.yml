@@ -133,6 +133,8 @@ jobs:
         run: make qemu-stdvga-compositor-smoke
       - name: WolfTerminal session rendered in the kernel matches the host checksum in the real QEMU framebuffer
         run: make qemu-stdvga-terminal-smoke
+      - name: Desktop terminal typed on Turkish Q, damage-only repaints, matches the host checksum in the real QEMU framebuffer
+        run: make qemu-stdvga-desktop-terminal-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
       - name: COM1 shell poweroff and reboot through ACPI (q35 and pc, QMP guest-shutdown / guest-reset, no triple fault)
@@ -145,6 +147,8 @@ jobs:
         run: make ps2-graphics-irq-smoke
       - name: Real keyboard IRQ1 through the verified I/O APIC route, PIC masked, LAPIC EOI (QEMU)
         run: make ps2-graphics-ioapic-smoke
+      - name: Desktop terminal typed on QEMU's PS/2 keyboard through IRQ1 on Turkish Q, matches the host checksum in the real framebuffer
+        run: make ps2-desktop-terminal-smoke
       - name: Real keyboard input overflow refusal and next command recovery on same QEMU boot
         run: make ps2-graphics-edit-smoke
       - name: Read-only graphical MEM, CPU and cached PCI, three real keyboard QEMU boots
@@ -331,6 +335,12 @@ jobs:
         run: make nvme-iommu-smoke
       - name: VT-d interrupt remapping steers, retargets and refuses an EDU MSI with source-id, not-present and index faults (1 and 4 vCPUs)
         run: make vtd-ir-smoke
+      - name: Native xHCI driver core resets QEMU's USB controller, wraps its command and event rings, enables and disables a slot, and resets two USB 2 ports with Port Status Change events
+        run: make xhci-smoke
+      - name: Desktop terminal typed on QEMU's USB keyboard through the xHCI MSI-X handler on Turkish Q, same screen checksum as PS/2, keyboard still served after the line
+        run: make usb-desktop-terminal-smoke
+      - name: Live desktop on QEMU's USB tablet and keyboard through one xHCI MSI-X handler; tablet clicks move the keys to the panel and back, published screen checksum
+        run: make usb-desktop-pointer-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)

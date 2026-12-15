@@ -473,7 +473,7 @@ pub fn initialize() {
     #[cfg(feature = "timer-smoke")]
     idt[crate::timer::TIMER_VECTOR].set_handler_fn(crate::timer::irq0);
     // Only the dedicated QEMU BSP PS/2 IRQ experiment owns PIC IRQ1.
-    #[cfg(feature = "ps2-graphics-irq-smoke")]
+    #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
@@ -505,6 +505,12 @@ pub fn initialize() {
         idt[crate::ioapic_irq_smoke::VECTOR].set_handler_fn(crate::ioapic_irq_smoke::irq);
         idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
             .set_handler_fn(crate::ioapic_irq_smoke::spurious);
+    }
+    // The xHCI proof's MSI-X entry 0, aimed at the BSP while a line is typed.
+    #[cfg(feature = "xhci-smoke")]
+    {
+        idt[crate::xhci_smoke::VECTOR].set_handler_fn(crate::xhci_smoke::msi);
+        idt[crate::xhci_smoke::SPURIOUS_VECTOR].set_handler_fn(crate::xhci_smoke::spurious);
     }
     // Only the isolated PCI MSI delivery proof owns this vector pair.
     #[cfg(feature = "edu-msi-smoke")]

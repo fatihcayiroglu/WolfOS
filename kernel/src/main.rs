@@ -232,17 +232,19 @@ mod recovery_data;
 mod wolffs;
 // The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
 mod vfs_data;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke"))]
+// The live desktop flavor uses only the IRQ path's checked byte read.
+#[cfg_attr(not(feature = "ps2-graphics-demo"), allow(dead_code, unused_imports))]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_graphics_demo;
 #[cfg(feature = "ps2-graphics-demo")]
 mod graphical_diagnostics;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod graphical_line_editor;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_scancode_queue;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_irq;
 #[cfg(feature = "serial-shell")]
 mod serial_shell;
@@ -297,10 +299,10 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -421,9 +423,40 @@ mod line_input;
 mod prefixed_lines;
 #[cfg(feature = "nvme-boot-volume-smoke")]
 mod nvme_boot_volume_smoke;
+// The xHCI proof owns the xHCI function, its bus mastering and three device
+// slots. Its DMA goes to physical frames, so no remapping unit may translate.
+#[cfg(all(
+    feature = "xhci-smoke",
+    any(
+        feature = "nvme-iommu-smoke",
+        feature = "vtd-ir-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings live at untranslated physical addresses");
+// The xHCI proof takes its MSI-X messages on the BSP, on its own vector and
+// the shared spurious vector 0xff, with the BSP's xAPIC page at the test slot.
+#[cfg(all(
+    feature = "xhci-smoke",
+    any(feature = "edu-msi-smoke", feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke")
+))]
+compile_error!("xhci-smoke must be built without the other BSP interrupt proofs: it owns the spurious vector and the BSP xAPIC slot");
+#[cfg(feature = "xhci-smoke")]
+mod xhci_layout;
+#[cfg(feature = "xhci-smoke")]
+mod hid_report;
+#[cfg(feature = "xhci-smoke")]
+mod usb_keyboard;
+#[cfg(feature = "xhci-smoke")]
+mod input_event;
+#[cfg(feature = "xhci-smoke")]
+mod xhci_device;
+#[cfg(feature = "xhci-smoke")]
+mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
-#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
 mod bsp_lapic_slot;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
@@ -556,6 +589,12 @@ mod terminal_render;
 mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
+#[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+mod desktop_terminal_smoke;
+#[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+mod desktop_terminal_live;
+#[cfg(feature = "usb-desktop-terminal-smoke")]
+mod usb_boot_hid;
 mod display_mode_catalog;
 mod display_multi_connector;
 mod qxl_rom_contract;
@@ -655,6 +694,10 @@ mod desktop_input;
 // Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
 #[allow(dead_code)]
 mod hid_keymap;
+// PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
+// layouts as USB; host-tested, no caller yet.
+#[allow(dead_code)]
+mod ps2_set1_hid;
 // WolfTerminal as an editable desktop window; host-tested, no caller yet.
 #[allow(dead_code)]
 mod terminal_window;
@@ -806,7 +849,7 @@ mod lapic_timer_plan;
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1581,6 +1624,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
             halt_forever();
         }
+        #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+        if !desktop_terminal_smoke::prove(
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.address().cast::<u8>(),
+        ) {
+            serial::write_line("WOLFOS_DESKTOP_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
     }
     for y in 0..height {
         for x in 0..width {
@@ -1881,6 +1934,20 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_VTD_IR_TEST_FAILED");
         halt_forever();
     }
+    // QEMU-only: the desktop the USB keyboard types into, shown first.
+    #[cfg(feature = "usb-desktop-terminal-smoke")]
+    xhci_smoke::desktop::show(desktop_terminal_live::open(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    ));
+    #[cfg(feature = "xhci-smoke")]
+    if !xhci_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+        serial::write_line("WOLFOS_XHCI_TEST_FAILED");
+        halt_forever();
+    }
     #[cfg(not(feature = "smoke-exit"))]
     serial::write_line("WOLFOS_BOOT_SELFTESTS_SKIPPED mode=non_smoke");
     serial::write_line("WOLFOS_BOOT_OK");
@@ -1899,6 +1966,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_PS2_IOAPIC_TEST_FAILED stage=install");
         halt_forever();
     }
+    // QEMU-only: the desktop terminal typed on the emulated PS/2 keyboard.
+    #[cfg(feature = "ps2-desktop-terminal-smoke")]
+    desktop_terminal_live::run(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    );
+
     #[cfg(feature = "ps2-graphics-demo")]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 
