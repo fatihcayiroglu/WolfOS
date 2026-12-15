@@ -38,7 +38,10 @@ use crate::iommu_backend::{
     publish_and_verify_amdvi_bases, revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
     AmdViCompletionWord,
 };
-use crate::acpi_tables::TranslatedEndpoint;
+use crate::acpi_tables::{
+    IvrsSpecialDevices, IvrsSpecialVariety, MAX_IVRS_SPECIAL_DEVICES, TranslatedEndpoint,
+};
+use crate::amdvi_ir::{AMDVI_BLOCKING_IRT_ENTRIES, AMDVI_IRT_MAX_LEN_FIELD, amdvi_blocking_irt_ok};
 use crate::dma_protection::{
     DmaAccess, DmaDomain, DmaError, DmaPermissions as PolicyPermissions, DomainIdAllocator,
     InvalidationCompletion, PciDevice,
@@ -55,7 +58,7 @@ const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
-const PROBE_FRAME_COUNT: usize = 11;
+const PROBE_FRAME_COUNT: usize = 12;
 /// Two contiguous device-table pages cover every bus-0 requester ID
 /// (0x00..=0xff). QEMU does not bound the device ID by the table size, so a
 /// one-page table would let a 00:1f.x requester read past it.
@@ -517,6 +520,7 @@ fn prove_dma_revocation(
     edu_mmio: *mut u8,
     window: &mut IommuMmioWindow<'_>,
     original: RegisterSnapshot,
+    interrupt_exempt: &[u16],
 ) -> bool {
     let before = pmm::statistics().allocated_frames;
     let mut source = PmmFrames;
@@ -541,6 +545,7 @@ fn prove_dma_revocation(
         event_phys,
         target_phys,
         irt_phys,
+        blocking_irt_phys,
     ] = *frames.frames();
     let mut pointers = [NonNull::<u8>::dangling(); PROBE_FRAME_COUNT];
     for (&physical, pointer) in frames.frames().iter().zip(&mut pointers) {
@@ -579,6 +584,7 @@ fn prove_dma_revocation(
         event_ptr,
         target_ptr,
         irt_ptr,
+        blocking_irt_ptr,
     ] = pointers;
 
     let physical_pages = [device_table_phys, device_table_next_phys];
@@ -674,6 +680,64 @@ fn prove_dma_revocation(
         other => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_AMDVI_FAIL default_deny={other:?}\n"
+            ));
+            return false;
+        }
+    }
+    // ADR-0179: every covered entry but the IVRS I/O APIC requester
+    // ids points its interrupts at one shared table of 512 zero IRTEs
+    // (RemapEn=0), installed before the unit is enabled, so no
+    // device's MSI is forwarded untranslated at IV=0 once it is.
+    // SAFETY: the frame is PMM-owned, zeroed and HHDM-mapped above; the
+    // OS only reads it, and 512 four-byte IRTEs fill half of it.
+    let blocking_irt = unsafe {
+        core::slice::from_raw_parts(blocking_irt_ptr.cast::<u32>().as_ptr(), AMDVI_BLOCKING_IRT_ENTRIES)
+    };
+    if !amdvi_blocking_irt_ok(blocking_irt) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL interrupt_block=table_not_zero");
+        return false;
+    }
+    let blocked = match device_table.block_interrupts(blocking_irt_phys, interrupt_exempt) {
+        Ok(blocked) => blocked,
+        Err(error) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL interrupt_block={error:?}\n"
+            ));
+            return false;
+        }
+    };
+    let exempt_ok = interrupt_exempt.iter().all(|&id| {
+        device_table.interrupts_untranslated(PciFunction {
+            segment: device.segment,
+            bus: (id >> 8) as u8,
+            device: ((id >> 3) & 0x1f) as u8,
+            function: (id & 7) as u8,
+        })
+    });
+    match device_table.interrupt_audit(blocking_irt_phys) {
+        Some(audit)
+            if exempt_ok
+                && audit.blocking == blocked
+                && audit.own == 0
+                && audit.untranslated == interrupt_exempt.len()
+                && blocked + interrupt_exempt.len() == covered
+                && device_table.interrupt_table(device)
+                    == Some((blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD)) =>
+        {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table={blocking_irt_phys:#x} len_field={AMDVI_IRT_MAX_LEN_FIELD} entries={AMDVI_BLOCKING_IRT_ENTRIES} zeroed=1 covered={covered} blocking={} own=0 untranslated={} edu_on_blocking=1 before_enable=1\n",
+                audit.blocking, audit.untranslated,
+            ));
+            for &id in interrupt_exempt {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_QEMU_AMDVI_INTERRUPT_EXEMPT device_id={id:#x} source=ivrs_ioapic iv=0\n"
+                ));
+            }
+        }
+        other => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL interrupt_audit={other:?} exempt_ok={}\n",
+                u8::from(exempt_ok)
             ));
             return false;
         }
@@ -1004,6 +1068,8 @@ fn prove_dma_revocation(
                 edu_mmio,
                 irt: irt_ptr.cast::<u32>().as_ptr(),
                 irt_phys,
+                blocking_irt,
+                blocking_irt_phys,
             },
         );
 
@@ -1233,6 +1299,8 @@ struct MsiStage<'s, 'w, 'c, 'd> {
     edu_mmio: *mut u8,
     irt: *mut u32,
     irt_phys: u64,
+    blocking_irt: &'s [u32],
+    blocking_irt_phys: u64,
 }
 
 struct MsiSaved {
@@ -1366,20 +1434,27 @@ impl MsiStage<'_, '_, '_, '_> {
             return Err("bus_master_on");
         }
 
-        // Baseline: the EDU's DTE has IV=0 (word 2 zero), as every
-        // default-deny DTE does (ADR-0175). A compatibility-format MSI
-        // then reaches the LAPIC untranslated: this is the gap the
-        // interrupt table closes.
-        if self.device_table.interrupt_table(self.device).is_some() {
-            return Err("dte_interrupt_table_present");
+        // Baseline (ADR-0179): the EDU's DTE carries the shared
+        // blocking table, as every covered entry but the I/O APIC's
+        // does. A compatibility-format MSI (data 0x61) selects IRTE
+        // 0x61 of that table, which is invalid, so it is dropped where
+        // IV=0 would have forwarded it untranslated (ADR-0178).
+        if self.device_table.interrupt_table(self.device)
+            != Some((self.blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD))
+        {
+            return Err("dte_not_on_blocking_table");
         }
         let compat_address = 0xfee0_0000 | (u32::from(apic_id) << 12);
         if !crate::qemu_edu_msi::set(self.edu_address, saved.msi_cap, true, compat_address, u16::from(IR_MSI_VECTOR)) {
             return Err("msi_program_compat");
         }
-        self.raise(true)?;
+        self.raise(false)?;
+        if !amdvi_blocking_irt_ok(self.blocking_irt) {
+            return Err("blocking_table_changed");
+        }
         serial::write_fmt(format_args!(
-            "WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED iv=0 msi_addr={compat_address:#x} msi_data={IR_MSI_VECTOR:#x} vector={IR_MSI_VECTOR:#x} apic_id={apic_id} delivered=1\n",
+            "WOLFOS_QEMU_AMDVI_MSI_DEFAULT_BLOCKED iv=1 intctl=remap table={:#x} len_field={AMDVI_IRT_MAX_LEN_FIELD} msi_addr={compat_address:#x} msi_data={IR_MSI_VECTOR:#x} irte=0x0 irr=0 delivered=0\n",
+            self.blocking_irt_phys,
         ));
 
         // Remapped: one valid IRTE, the table published in DTE word 2,
@@ -1392,9 +1467,10 @@ impl MsiStage<'_, '_, '_, '_> {
             return Err("msi_disable_compat");
         }
         self.write_irte(irte);
+        // One store of word 2: the entry never passes through IV=0.
         self.device_table
-            .set_interrupt_table(self.device, self.irt_phys, IRT_LEN_FIELD)
-            .map_err(|_| "dte_set_interrupt_table")?;
+            .replace_interrupt_table(self.device, self.blocking_irt_phys, self.irt_phys, IRT_LEN_FIELD)
+            .map_err(|_| "dte_replace_interrupt_table")?;
         if self.device_table.interrupt_table(self.device) != Some((self.irt_phys, IRT_LEN_FIELD)) {
             return Err("dte_interrupt_table_readback");
         }
@@ -1429,32 +1505,40 @@ impl MsiStage<'_, '_, '_, '_> {
         Ok(())
     }
 
-    /// Undo the stage: MSI and bus mastering off, the table removed
-    /// from the DTE and both invalidated, the IRTE zero.
+    /// Undo the stage: MSI and bus mastering off, the EDU's entry back
+    /// on the blocking table (never through IV=0) with the DTE and both
+    /// tables invalidated, its own IRTE zero.
     fn teardown(&mut self, msi_cap: u8) -> bool {
         let msi_off = crate::qemu_edu_msi::set(self.edu_address, msi_cap, false, 0, 0);
         let bme_off = self.bus_master(false);
+        let blocking = (self.blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD);
         let table = match self.device_table.interrupt_table(self.device) {
-            None => true,
+            Some(current) if current == blocking => true,
             Some((table, _)) => {
-                self.device_table.clear_interrupt_table(self.device, table).is_ok()
+                self.device_table
+                    .replace_interrupt_table(self.device, table, self.blocking_irt_phys, AMDVI_IRT_MAX_LEN_FIELD)
+                    .is_ok()
                     && self.invalidate_dte_and_irt()
             }
+            None => false,
         };
         self.write_irte(0);
         msi_off
             && bme_off
             && table
-            && self.device_table.interrupt_table(self.device).is_none()
+            && self.device_table.interrupt_table(self.device) == Some(blocking)
             && self.read_irte() == 0
+            && amdvi_blocking_irt_ok(self.blocking_irt)
     }
 }
 
 /// ADR-0178 stage, run while the unit is enabled and the EDU's DTE
-/// holds its translation: an untranslated baseline with IV=0, one MSI
-/// remapped through a valid IRTE, and the same MSI blocked once the
-/// IRTE is invalid. Restores MSI, bus mastering, the DTE word 2, the
-/// LAPIC SVR, the PIC masks and the LAPIC mapping on every path.
+/// holds its translation: a baseline MSI dropped by the default
+/// blocking table (ADR-0179), one MSI remapped through a valid IRTE of
+/// the EDU's own table, and the same MSI blocked once that IRTE is
+/// invalid. Restores MSI, bus mastering, the DTE word 2 (the blocking
+/// table), the LAPIC SVR, the PIC masks and the LAPIC mapping on every
+/// path.
 fn prove_msi_remapping(
     mapper: &mut OffsetPageTable<'_>,
     entries: &[&Entry],
@@ -1507,20 +1591,23 @@ fn prove_msi_remapping(
     port_out(PIC_SLAVE_DATA, saved.pic_slave);
     let pic = port_in(PIC_MASTER_DATA) == saved.pic_master && port_in(PIC_SLAVE_DATA) == saved.pic_slave;
     let unmapped = crate::qemu_lapic_msi::unmap(mapper, MSI_LAPIC_SLOT, saved.lapic_base);
+    let audit = stage.device_table.interrupt_audit(stage.blocking_irt_phys);
     let restored = torn_down && svr_restored == saved.svr && lapic_idle && pic && unmapped;
-    match result {
-        Ok(()) if restored => {
+    match (result, audit) {
+        (Ok(()), Some(audit)) if restored && audit.own == 0 => {
             serial::write_fmt(format_args!(
-                "WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 svr_saved={:#x} svr_restored={svr_restored:#x} pic_restored=1 lapic_unmapped=1\n",
-                saved.svr,
+                "WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=blocking irte=0 audit_blocking={} audit_own=0 audit_untranslated={} svr_saved={:#x} svr_restored={svr_restored:#x} pic_restored=1 lapic_unmapped=1\n",
+                audit.blocking, audit.untranslated, saved.svr,
             ));
             true
         }
-        Ok(()) => {
-            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL msi_restore");
+        (Ok(()), audit) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAIL msi_restore audit={audit:?}\n"
+            ));
             false
         }
-        Err(error) => {
+        (Err(error), _) => {
             serial::write_fmt(format_args!(
                 "WOLFOS_QEMU_AMDVI_FAIL msi={error} restored={}\n",
                 u8::from(restored)
@@ -1603,6 +1690,7 @@ pub fn verify(
     iommu_device_id: u16,
     edu_address: pci::PciAddress,
     endpoint: TranslatedEndpoint,
+    ivrs_specials: Option<IvrsSpecialDevices>,
 ) -> bool {
     // ADR-0152: the DMA ledger is bound to the IVRS-resolved endpoint,
     // which must be the EDU function on this unit.
@@ -1620,6 +1708,25 @@ pub fn verify(
         || !aperture_is_not_ram(register_base, REGISTER_BYTES as u64, entries)
     {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL invalid_unit_aperture");
+        return false;
+    }
+    // ADR-0179: the I/O APIC requester ids this unit's IVRS names stay
+    // off the blocking interrupt table (I/O APIC remapping comes later);
+    // without one, the boot I/O APIC's interrupts would be dropped.
+    let mut ioapic_ids = [0u16; MAX_IVRS_SPECIAL_DEVICES];
+    let mut ioapic_count = 0usize;
+    for special in ivrs_specials.iter().flat_map(|specials| specials.iter()) {
+        if special.variety() == IvrsSpecialVariety::IoApic
+            && special.segment() == segment
+            && special.unit_base() == register_base
+            && !ioapic_ids[..ioapic_count].contains(&special.device_id())
+        {
+            ioapic_ids[ioapic_count] = special.device_id();
+            ioapic_count += 1;
+        }
+    }
+    if ioapic_count == 0 {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_ivrs_ioapic_source");
         return false;
     }
     if x86_64::instructions::interrupts::are_enabled() || !pat_uc_mapping_supported() {
@@ -1826,6 +1933,7 @@ pub fn verify(
                                 event_log,
                                 control,
                             },
+                            &ioapic_ids[..ioapic_count],
                         );
                 }
             }

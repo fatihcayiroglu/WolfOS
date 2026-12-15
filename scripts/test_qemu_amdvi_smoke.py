@@ -66,8 +66,14 @@ class TestAmdViSmoke(unittest.TestCase):
     MSI_REMAPPED = ("WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table=0x7e5b000 len_field=8 "
                     "index=0x62 irte=0x610001 msi_addr=0xfee00000 msi_data=0x62 vector=0x61 "
                     "apic_id=0 delivered=1 completion_wait=1")
-    MSI_RESTORED = ("WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 "
+    MSI_RESTORED = ("WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=blocking irte=0 "
+                    "audit_blocking=255 audit_own=0 audit_untranslated=1 "
                     "svr_saved=0x1ff svr_restored=0x1ff pic_restored=1 lapic_unmapped=1")
+    DEFAULT_BLOCK = ("WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table=0x7e5c000 len_field=9 "
+                     "entries=512 zeroed=1 covered=256 blocking=255 own=0 untranslated=1 "
+                     "edu_on_blocking=1 before_enable=1")
+    MSI_DEFAULT_BLOCKED = ("WOLFOS_QEMU_AMDVI_MSI_DEFAULT_BLOCKED iv=1 intctl=remap table=0x7e5c000 "
+                           "len_field=9 msi_addr=0xfee00000 msi_data=0x61 irte=0x0 irr=0 delivered=0")
     # Serial order of a real run: detection and endpoint, the proof, the
     # detach and id release, then the unit's shutdown proof and frames.
     COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
@@ -75,11 +81,13 @@ class TestAmdViSmoke(unittest.TestCase):
                 "WOLFOS_ACPI_IVRS_OK sample",
                 "WOLFOS_QEMU_AMDVI_REGS sample",
                 smoke.DEFAULT_DENY,
+                DEFAULT_BLOCK, smoke.INTERRUPT_EXEMPT,
+                "WOLFOS_QEMU_AMDVI_RING sample",
                 "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK sample",
                 smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
                 smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
                 "WOLFOS_QEMU_AMDVI_EVENT_LOG sample",
-                smoke.MSI_UNTRANSLATED,
+                MSI_DEFAULT_BLOCKED,
                 "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0x60",
                 "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0x80",
                 MSI_REMAPPED,
@@ -266,8 +274,8 @@ class TestAmdViSmoke(unittest.TestCase):
         swapped[first], swapped[second] = swapped[second], swapped[first]
         late = without(self.MSI_RESTORED)
         late.insert(late.index(smoke.DOMAIN_DETACHED) + 1, self.MSI_RESTORED)
-        early = without(smoke.MSI_UNTRANSLATED)
-        early.insert(early.index("WOLFOS_QEMU_AMDVI_EVENT_LOG sample"), smoke.MSI_UNTRANSLATED)
+        early = without(self.MSI_DEFAULT_BLOCKED)
+        early.insert(early.index("WOLFOS_QEMU_AMDVI_EVENT_LOG sample"), self.MSI_DEFAULT_BLOCKED)
         bad = [
             swapped,
             late,
@@ -276,7 +284,13 @@ class TestAmdViSmoke(unittest.TestCase):
             # Each invalidation the stage relies on is required.
             *[without(entry) for entry in submits],
             replace(submits[0], "invalidate_device_table", "invalidate_interrupt_table"),
-            replace(smoke.MSI_UNTRANSLATED, "delivered=1", "delivered=0"),
+            replace(self.MSI_DEFAULT_BLOCKED, "delivered=0", "delivered=1"),
+            replace(self.MSI_DEFAULT_BLOCKED, "irr=0", "irr=1"),
+            replace(self.MSI_DEFAULT_BLOCKED, "iv=1", "iv=0"),
+            # Dropped by some table other than the default blocking one.
+            replace(self.MSI_DEFAULT_BLOCKED, "table=0x7e5c000", "table=0x7e5b000"),
+            # The EDU's own table must not be the blocking table.
+            replace(self.MSI_REMAPPED, "table=0x7e5b000", "table=0x7e5c000"),
             replace(self.MSI_REMAPPED, "delivered=1", "delivered=0"),
             replace(self.MSI_REMAPPED, "iv=1", "iv=0"),
             replace(self.MSI_REMAPPED, "msi_data=0x62", "msi_data=0x61"),
@@ -286,9 +300,11 @@ class TestAmdViSmoke(unittest.TestCase):
             replace(smoke.MSI_BLOCKED, "delivered=0 total", "delivered=1 total"),
             replace(smoke.MSI_BLOCKED, "irr=0", "irr=1"),
             replace(smoke.MSI_BLOCKED, "irte=0x0", "irte=0x610001"),
-            replace(smoke.MSI_BLOCKED, "total_delivered=2", "total_delivered=3"),
+            replace(smoke.MSI_BLOCKED, "total_delivered=1", "total_delivered=2"),
             replace(self.MSI_RESTORED, "svr_restored=0x1ff", "svr_restored=0x0"),
-            replace(self.MSI_RESTORED, "dte_interrupt_table=0", "dte_interrupt_table=1"),
+            replace(self.MSI_RESTORED, "dte_interrupt_table=blocking", "dte_interrupt_table=0"),
+            replace(self.MSI_RESTORED, "audit_own=0", "audit_own=1"),
+            replace(self.MSI_RESTORED, "audit_untranslated=1", "audit_untranslated=2"),
             replace(self.MSI_RESTORED, "bme=0", "bme=1"),
         ]
         for lines in bad:
@@ -354,6 +370,45 @@ class TestAmdViSmoke(unittest.TestCase):
                                ("host_levels=6", "host_levels=4"),
                                ("efr=0x29d3", "efr=0x29d3 extra=1"))),
         ):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+
+    def test_every_device_but_the_ioapic_must_have_blocked_interrupts_before_enable(self):
+        def replace(line, old, new):
+            return [entry.replace(old, new) if entry == line else entry
+                    for entry in self.COMPLETE]
+
+        def without(line):
+            return [entry for entry in self.COMPLETE if entry != line]
+
+        late = without(self.DEFAULT_BLOCK)
+        late.insert(late.index("WOLFOS_QEMU_AMDVI_RING sample") + 1, self.DEFAULT_BLOCK)
+        exempt_first = without(smoke.INTERRUPT_EXEMPT)
+        exempt_first.insert(exempt_first.index(self.DEFAULT_BLOCK), smoke.INTERRUPT_EXEMPT)
+        before_deny = without(self.DEFAULT_BLOCK)
+        before_deny.insert(before_deny.index(smoke.DEFAULT_DENY), self.DEFAULT_BLOCK)
+        bad = [
+            without(self.DEFAULT_BLOCK),
+            without(smoke.INTERRUPT_EXEMPT),
+            without("WOLFOS_QEMU_AMDVI_RING sample"),
+            late,
+            exempt_first,
+            before_deny,
+            [*self.COMPLETE, self.DEFAULT_BLOCK],
+            [*self.COMPLETE, smoke.INTERRUPT_EXEMPT],
+            replace(self.DEFAULT_BLOCK, "blocking=255", "blocking=254"),
+            replace(self.DEFAULT_BLOCK, "untranslated=1", "untranslated=2"),
+            replace(self.DEFAULT_BLOCK, "own=0", "own=1"),
+            replace(self.DEFAULT_BLOCK, "len_field=9", "len_field=8"),
+            replace(self.DEFAULT_BLOCK, "zeroed=1", "zeroed=0"),
+            replace(self.DEFAULT_BLOCK, "edu_on_blocking=1", "edu_on_blocking=0"),
+            replace(self.DEFAULT_BLOCK, "before_enable=1", "before_enable=0"),
+            replace(self.DEFAULT_BLOCK, "table=0x7e5c000", "table=0x0"),
+            replace(smoke.INTERRUPT_EXEMPT, "device_id=0xa0", "device_id=0x18"),
+            replace(smoke.INTERRUPT_EXEMPT, "iv=0", "iv=1"),
+        ]
+        for lines in bad:
             with self.subTest(lines=lines):
                 self.assertEqual(self.run_with_serial(lines), 1)
 

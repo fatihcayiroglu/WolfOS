@@ -69,7 +69,7 @@ def validate_endpoint_resolved(output: str) -> bool:
 
 
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
-FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=11 pmm_restored=1"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=12 pmm_restored=1"
 SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_revoked=1 live_frames=0"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
@@ -150,24 +150,59 @@ def validate_ioapic_sources(output: str) -> bool:
     )
 
 
-# ADR-0178: the EDU MSI with IV=0, remapped through IRTE 0x62 of a
-# 256-entry table, then blocked once that IRTE is invalid. QEMU's BSP
-# has xAPIC id 0; the IRTE is valid | vector 0x61 << 16.
-MSI_UNTRANSLATED = ("WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED iv=0 msi_addr=0xfee00000 msi_data=0x61 "
-                    "vector=0x61 apic_id=0 delivered=1")
+# ADR-0179: before the unit is enabled, every covered entry but the
+# southbridge I/O APIC's (00:14.0, devid 0xa0) points at one shared
+# table of 512 zero IRTEs, the EDU's included.
+INTERRUPT_DEFAULT_BLOCK = re.compile(
+    r"WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK table=(0x[0-9a-f]*[1-9a-f][0-9a-f]*000) "
+    r"len_field=9 entries=512 zeroed=1 covered=256 blocking=255 own=0 untranslated=1 "
+    r"edu_on_blocking=1 before_enable=1"
+)
+INTERRUPT_EXEMPT = "WOLFOS_QEMU_AMDVI_INTERRUPT_EXEMPT device_id=0xa0 source=ivrs_ioapic iv=0"
+RING_PREFIX = "WOLFOS_QEMU_AMDVI_RING "
+
+
+def _blocking_table(output: str) -> str | None:
+    """ADR-0179: the one default-block line, after the default-deny audit
+    and before the rings are published, followed by exactly one exempt
+    I/O APIC line; returns the blocking table's address."""
+    lines = output.splitlines()
+    block = [index for index, line in enumerate(lines)
+             if line.startswith("WOLFOS_QEMU_AMDVI_INTERRUPT_DEFAULT_BLOCK ")]
+    exempt = [index for index, line in enumerate(lines)
+              if line.startswith("WOLFOS_QEMU_AMDVI_INTERRUPT_EXEMPT ")]
+    ring = [index for index, line in enumerate(lines) if line.startswith(RING_PREFIX)]
+    if len(block) != 1 or len(exempt) != 1 or not ring or DEFAULT_DENY not in lines:
+        return None
+    fields = INTERRUPT_DEFAULT_BLOCK.fullmatch(lines[block[0]])
+    if fields is None or lines[exempt[0]] != INTERRUPT_EXEMPT:
+        return None
+    if not lines.index(DEFAULT_DENY) < block[0] < exempt[0] < ring[0]:
+        return None
+    return fields.group(1)
+
+
+# ADR-0178/0179: the EDU MSI dropped by the default blocking table,
+# remapped through IRTE 0x62 of its own 256-entry table, then blocked
+# once that IRTE is invalid. QEMU's BSP has xAPIC id 0; the IRTE is
+# valid | vector 0x61 << 16.
+MSI_DEFAULT_BLOCKED = re.compile(
+    r"WOLFOS_QEMU_AMDVI_MSI_DEFAULT_BLOCKED iv=1 intctl=remap table=(0x[0-9a-f]+) len_field=9 "
+    r"msi_addr=0xfee00000 msi_data=0x61 irte=0x0 irr=0 delivered=0"
+)
 MSI_REMAPPED = re.compile(
-    r"WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table=0x[0-9a-f]*[1-9a-f][0-9a-f]*000 "
+    r"WOLFOS_QEMU_AMDVI_MSI_REMAPPED iv=1 intctl=remap table=(0x[0-9a-f]*[1-9a-f][0-9a-f]*000) "
     r"len_field=8 index=0x62 irte=0x610001 msi_addr=0xfee00000 msi_data=0x62 vector=0x61 "
     r"apic_id=0 delivered=1 completion_wait=1"
 )
 MSI_BLOCKED = ("WOLFOS_QEMU_AMDVI_MSI_BLOCKED index=0x62 irte=0x0 completion_wait=1 irr=0 "
-               "delivered=0 total_delivered=2")
+               "delivered=0 total_delivered=1")
 MSI_RESTORED = re.compile(
-    r"WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=0 irte=0 "
+    r"WOLFOS_QEMU_AMDVI_MSI_RESTORED msi=0 bme=0 dte_interrupt_table=blocking irte=0 "
+    r"audit_blocking=255 audit_own=0 audit_untranslated=1 "
     r"svr_saved=(0x[0-9a-f]+) svr_restored=(0x[0-9a-f]+) pic_restored=1 lapic_unmapped=1"
 )
-MSI_PREFIXES = ("WOLFOS_QEMU_AMDVI_MSI_UNTRANSLATED ", "WOLFOS_QEMU_AMDVI_MSI_REMAPPED ",
-                "WOLFOS_QEMU_AMDVI_MSI_BLOCKED ", "WOLFOS_QEMU_AMDVI_MSI_RESTORED ")
+MSI_PREFIXES = ("WOLFOS_QEMU_AMDVI_MSI_", )
 SUBMIT_PREFIX = "WOLFOS_QEMU_AMDVI_SUBMIT command="
 
 
@@ -177,20 +212,28 @@ def _submitted(lines: list[str], start: int, end: int) -> list[str]:
 
 
 def validate_msi_remapping(output: str) -> bool:
-    """ADR-0178: after the event-log check and before the detach, the
-    EDU MSI reached the LAPIC untranslated with IV=0, was delivered
-    through a valid IRTE only after the DTE and its interrupt table
-    were invalidated with completion waits, was blocked after the IRTE
-    was made invalid and the table invalidated again, and everything
-    the stage changed was restored."""
+    """ADR-0178/0179: after the event-log check and before the detach,
+    the EDU MSI was dropped by the default blocking table, was
+    delivered through a valid IRTE of its own table only after the DTE
+    and that table were invalidated with completion waits, was blocked
+    after the IRTE was made invalid and the table invalidated again,
+    and everything the stage changed was restored, the EDU back on the
+    blocking table."""
+    blocking_table = _blocking_table(output)
+    if blocking_table is None:
+        return False
     lines = output.splitlines()
     stage = [index for index, line in enumerate(lines) if line.startswith(MSI_PREFIXES)]
     if len(stage) != 4:
         return False
-    untranslated, remapped, blocked, restored = stage
+    default_blocked, remapped, blocked, restored = stage
+    default_fields = MSI_DEFAULT_BLOCKED.fullmatch(lines[default_blocked])
+    remapped_fields = MSI_REMAPPED.fullmatch(lines[remapped])
     restored_fields = MSI_RESTORED.fullmatch(lines[restored])
-    if (lines[untranslated] != MSI_UNTRANSLATED
-            or MSI_REMAPPED.fullmatch(lines[remapped]) is None
+    if (default_fields is None
+            or default_fields.group(1) != blocking_table
+            or remapped_fields is None
+            or remapped_fields.group(1) == blocking_table
             or lines[blocked] != MSI_BLOCKED
             or restored_fields is None
             or restored_fields.group(1) != restored_fields.group(2)):
@@ -198,10 +241,10 @@ def validate_msi_remapping(output: str) -> bool:
     event_log = [index for index, line in enumerate(lines) if line.startswith(EVENT_LOG_PREFIX)]
     if DOMAIN_DETACHED not in lines or len(event_log) != 1:
         return False
-    if not event_log[0] < untranslated < remapped < blocked < restored < lines.index(DOMAIN_DETACHED):
+    if not event_log[0] < default_blocked < remapped < blocked < restored < lines.index(DOMAIN_DETACHED):
         return False
     return (
-        _submitted(lines, untranslated, remapped)
+        _submitted(lines, default_blocked, remapped)
         == ["invalidate_device_table", "invalidate_interrupt_table"]
         and _submitted(lines, remapped, blocked) == ["invalidate_interrupt_table"]
         and _submitted(lines, blocked, restored)
@@ -357,8 +400,9 @@ def main(argv: list[str] | None = None) -> int:
     print("PASS: AMD-Vi translated an authorized EDU DMA, a cleared leaf alone left a usable "
           "stale translation, and after a sealed domain invalidation and completion wait the "
           "IOMMU denied the same stale read and write; the DmaDomain ledger published and "
-          "revoked the mapping only with that evidence; the EDU MSI passed untranslated with "
-          "IV=0, was delivered through a valid IRTE and was blocked once that IRTE was invalid; "
+          "revoked the mapping only with that evidence; every device but the I/O APIC had "
+          "its MSIs on an all-invalid table before the unit was enabled, the EDU MSI was "
+          "dropped by it, was delivered through a valid IRTE and was blocked once that IRTE was invalid; "
           "the EDU was then detached with sealed "
           "evidence, a write to a still-mapped IOVA was denied, and only then was the domain id "
           "released and reused; registers, bus mastering and PMM frames were restored.")

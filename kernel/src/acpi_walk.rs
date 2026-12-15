@@ -604,6 +604,7 @@ fn discover_inner(
             device_id,
             qemu_test_device,
             endpoint,
+            ivrs_specials.flatten(),
         ) {
             return false;
         }

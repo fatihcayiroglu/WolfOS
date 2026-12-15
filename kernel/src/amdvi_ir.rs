@@ -90,6 +90,19 @@ pub const AMDVI_MSI_ADDRESS: u64 = 0xfee0_0000;
 /// keeps those bits zero, so it uses indices below 256 only.
 pub const AMDVI_MSI_FIXED_INDEX_LIMIT: u32 = 256;
 
+/// IRTEs in the shared blocking table (ADR-0179): the length-field-9
+/// table of 512 entries (2 KiB). It covers every index a fixed or
+/// arbitrated MSI can select: data bits 10:8 are the delivery mode, so
+/// such an MSI's index is at most 0x1ff, and QEMU 8.2.2 reads the IRTE
+/// at `(data & 0x7ff) << 2` without checking IntTabLen.
+pub const AMDVI_BLOCKING_IRT_ENTRIES: usize = 512;
+
+/// The table is exactly 512 IRTEs, every one zero (RemapEn=0, Linux
+/// `irte_deactivate`), so every MSI that selects it is target-aborted.
+pub fn amdvi_blocking_irt_ok(entries: &[u32]) -> bool {
+    entries.len() == AMDVI_BLOCKING_IRT_ENTRIES && entries.iter().all(|&entry| entry == AMDVI_IRTE_BLOCKED)
+}
+
 /// INVALIDATE_INTERRUPT_TABLE command opcode in quadword 0 bits 63:60
 /// (`CMD_INV_IRT` 0x05 via `CMD_SET_TYPE` at `data[1]` bit 28,
 /// `AMDVI_CMD_INVAL_INTR_TABLE`). Device id in bits 15:0
@@ -329,5 +342,23 @@ mod tests {
         assert_eq!(amdvi_irt_bytes(9), 2048);
         assert_eq!(amdvi_irt_bytes(5), 128);
         assert_eq!(AMDVI_CONTROL_GA_ENABLE, 0x2_0000);
+    }
+
+    #[test]
+    fn blocking_table_covers_every_fixed_or_arbitrated_index() {
+        assert_eq!(AMDVI_BLOCKING_IRT_ENTRIES as u32, amdvi_irt_entries(AMDVI_IRT_MAX_LEN_FIELD));
+        // The largest data a fixed (0) or arbitrated (1) MSI can carry
+        // in bits 10:0 is 0x1ff: QEMU's offset stays inside 2 KiB.
+        let (_, _, _, offset) = qemu_decode(0, 0x1ff);
+        assert_eq!(offset + 4, (AMDVI_BLOCKING_IRT_ENTRIES as u64) * AMDVI_IRTE_BYTES);
+        let table = [0u32; AMDVI_BLOCKING_IRT_ENTRIES];
+        assert!(amdvi_blocking_irt_ok(&table));
+        assert!(!amdvi_blocking_irt_ok(&table[..511]));
+        assert!(!amdvi_blocking_irt_ok(&[0u32; 513]));
+        for (index, value) in [(0usize, AMDVI_IRTE_VALID), (0x1ff, 2), (0x100, 1 << 31)] {
+            let mut bad = table;
+            bad[index] = value;
+            assert!(!amdvi_blocking_irt_ok(&bad), "{index:#x}={value:#x}");
+        }
     }
 }
