@@ -86,6 +86,20 @@ impl PciIdentity {
         }
     }
 
+    /// The three configuration dwords [`Self::from_config_words`] decodes
+    /// this tuple from. Host-test fixtures only.
+    #[cfg(test)]
+    pub(crate) const fn config_words(self) -> (u32, u32, u32) {
+        (
+            self.vendor_id as u32 | (self.device_id as u32) << 16,
+            self.revision as u32
+                | (self.programming_interface as u32) << 8
+                | (self.subclass as u32) << 16
+                | (self.class as u32) << 24,
+            self.subsystem_vendor_id as u32 | (self.subsystem_device_id as u32) << 16,
+        )
+    }
+
     /// An absent or malformed vendor ID can never be a real device, so it
     /// can never select a trusted driver. Subsystem IDs legitimately vary
     /// (including zero on some integrated devices) and stay part of the
@@ -2405,6 +2419,10 @@ mod tests {
             DEVICE_A.function,
         );
         masked.command = 0x400;
+        // The readbacks first check the function is the one admitted (ADR-0195).
+        let admitted = instance.host_test_function(&[]);
+        masked.id = admitted.id;
+        masked.overrides = admitted.overrides;
         instance.confirm_interrupts_masked(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
         instance.confirm_device_quiesced(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
         instance.host_test_confirm_registers(true).unwrap();

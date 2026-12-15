@@ -118,6 +118,9 @@ pub(crate) enum LifecycleError {
     /// [`DriverInstance::check_presence`]), never by a caller's report
     /// (ADR-0184, ADR-0194).
     FaultNeedsMeasurement,
+    /// A step's readback found no function, or another function, at the
+    /// admitted address; nothing was recorded (ADR-0195).
+    FunctionNotAdmitted(FunctionPresence),
     /// The handle is not the current epoch of a running instance.
     StaleEpoch,
     /// Bus mastering is recorded only by the supervisor's own read of
@@ -364,6 +367,7 @@ impl DriverInstance {
         let Some((lease, _)) = self.vector else {
             return Err(LifecycleError::WrongPhase(self.phase));
         };
+        self.require_admitted(config)?;
         let device = self.device;
         match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
             InterruptMaskState::Masked => {}
@@ -399,6 +403,7 @@ impl DriverInstance {
         if !in_order {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
+        self.require_admitted(config)?;
         let device = self.device;
         match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
             InterruptMaskState::Masked => {}
@@ -434,6 +439,7 @@ impl DriverInstance {
         if !in_order {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
+        self.require_admitted(config)?;
         let device = self.device;
         match quiesce_state(config, device.segment, device.bus, device.device, device.function) {
             QuiesceState::Quiesced => {}
@@ -481,6 +487,7 @@ impl DriverInstance {
         let Some((base, length)) = ledger.memory_of(window) else {
             return Err(LifecycleError::RegisterWindowInvalid);
         };
+        self.require_admitted(config)?;
         verify_registers(
             config,
             mmio,
@@ -511,10 +518,22 @@ impl DriverInstance {
         if self.phase != Phase::Loading {
             return Err(LifecycleError::WrongPhase(self.phase));
         }
+        self.require_admitted(config)?;
         match self.read_bus_master(config) {
             BusMasterState::Enabled => self.record_init_step(InitStep::BusMasterEnabled),
             BusMasterState::Disabled => Err(LifecycleError::BusMasterNotEnabled),
             BusMasterState::Unreadable => Err(LifecycleError::BusMasterUnreadable),
+        }
+    }
+
+    /// Every readback that records an init or teardown step first checks
+    /// that the address still answers with the identity this epoch was
+    /// admitted for (ADR-0195), so a step is never recorded from another
+    /// function's registers. Changes nothing.
+    fn require_admitted(&self, config: &impl PciConfigRead) -> Result<(), LifecycleError> {
+        match function_presence(config, self.device, self.hardware) {
+            FunctionPresence::Present => Ok(()),
+            presence => Err(LifecycleError::FunctionNotAdmitted(presence)),
         }
     }
 
@@ -793,6 +812,7 @@ impl DriverInstance {
         if self.next_teardown() != Some(InitStep::BusMasterEnabled) {
             return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
         }
+        self.require_admitted(config)?;
         let state = self.read_bus_master(config);
         let Some(plan) = self.teardown.as_mut() else {
             return Err(LifecycleError::WrongPhase(self.phase));
@@ -978,13 +998,26 @@ pub(crate) const HOST_TEST_BAR: u64 = 0xfebf_0000;
 
 #[cfg(test)]
 impl DriverInstance {
+    /// A fake endpoint at this instance's address that answers with the
+    /// identity it was admitted for, plus `extra` dwords.
+    pub(crate) fn host_test_function(&self, extra: &[(u16, u32)]) -> super::group_audit::fake::FakeFunction {
+        let device = self.device;
+        let (id, class_revision, subsystem) = self.hardware.config_words();
+        let mut overrides = std::vec![(0x08, class_revision), (0x2c, subsystem)];
+        overrides.extend_from_slice(extra);
+        let mut function =
+            super::group_audit::fake::FakeFunction::endpoint(device.segment, device.bus, device.device, device.function);
+        function.id = id;
+        function.overrides = std::boxed::Box::leak(overrides.into_boxed_slice());
+        function
+    }
+
     /// The registers step, on init or teardown, confirmed by a readback
     /// of one register at the fixture BAR: bit 0 set when configured,
     /// clear once reset. The window lease lives in a throwaway ledger.
     pub(crate) fn host_test_confirm_registers(&mut self, configured: bool) -> Result<(), LifecycleError> {
         use super::group_audit::fake::{FakeConfig, FakeFunction};
         use super::register_readback::fake::FakeMmio;
-        static BARS: &[(u16, u32)] = &[(0x10, HOST_TEST_BAR as u32)];
         static SET: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x1)];
         static CLEAR: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x0)];
         let device = self.device;
@@ -992,9 +1025,8 @@ impl DriverInstance {
         let window = ledger
             .claim(device, super::HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 })
             .unwrap();
-        let mut function = FakeFunction::endpoint(device.segment, device.bus, device.device, device.function);
+        let mut function = self.host_test_function(&[(0x10, HOST_TEST_BAR as u32)]);
         function.command = 0x402;
-        function.overrides = BARS;
         let mmio = FakeMmio::new(if configured { SET } else { CLEAR });
         let expected = u32::from(configured);
         let checks = [RegisterCheck { offset: 0, mask: 0x1, expected }];
@@ -1012,6 +1044,9 @@ mod tests {
     use super::super::driver_release as release;
 
     const DEVICE: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
+    /// A readback at an address where the admitted function does not
+    /// answer is refused before the step's own read (ADR-0195).
+    const ABSENT: LifecycleError = LifecycleError::FunctionNotAdmitted(FunctionPresence::Absent);
     const PCI: PciDevice = PciDevice { segment: 0, bus: 3, device: 0, function: 0 };
     const UNIT: u64 = 0xfed9_0000;
 
@@ -1859,13 +1894,13 @@ mod tests {
         // Another function with BME set proves nothing about this one:
         // absent alone, clear beside it.
         let sibling = PciLocation { function: 1, ..DEVICE };
-        assert_eq!(instance.confirm_bus_master_enabled(&config_for(sibling, 0x6)), Err(LifecycleError::BusMasterUnreadable));
+        assert_eq!(instance.confirm_bus_master_enabled(&config_for(sibling, 0x6)), Err(ABSENT));
         for foreign in [
             PciLocation { segment: 1, ..DEVICE },
             PciLocation { bus: 4, ..DEVICE },
             PciLocation { device: 1, ..DEVICE },
         ] {
-            assert_eq!(instance.confirm_bus_master_enabled(&config_for(foreign, 0x6)), Err(LifecycleError::BusMasterUnreadable));
+            assert_eq!(instance.confirm_bus_master_enabled(&config_for(foreign, 0x6)), Err(ABSENT));
         }
         let mut own = FakeFunction::endpoint(0, 3, 0, 0);
         own.command = 0x2;
@@ -1884,7 +1919,13 @@ mod tests {
         // An absent ID dword proves nothing even with BME set.
         own.command = 0x6;
         own.id = 0xffff_ffff;
-        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])), Err(ABSENT));
+        // Another function at this address proves nothing about the admitted one.
+        own.id = 0x4321_8086;
+        assert_eq!(
+            instance.confirm_bus_master_enabled(&FakeConfig::new(&[own])),
+            Err(LifecycleError::FunctionNotAdmitted(FunctionPresence::Changed)),
+        );
         assert_eq!(instance.mark_running(0), Err(LifecycleError::InitIncomplete));
         let enabled = config_for(DEVICE, 0x6);
         instance.confirm_bus_master_enabled(&enabled).unwrap();
@@ -1919,7 +1960,7 @@ mod tests {
         assert_eq!(instance.confirm_bus_master_disabled(&FakeConfig::new(&[own])), Err(LifecycleError::BusMasterUnreadable));
         assert_eq!(
             instance.confirm_bus_master_disabled(&config_for(PciLocation { function: 1, ..DEVICE }, 0x2)),
-            Err(LifecycleError::BusMasterUnreadable),
+            Err(ABSENT),
         );
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(
@@ -1990,7 +2031,7 @@ mod tests {
         assert_eq!(instance.confirm_interrupts_masked(&config_for(DEVICE, 0x0)), Err(LifecycleError::InterruptsNotMasked));
         assert_eq!(
             instance.confirm_interrupts_masked(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400)),
-            Err(LifecycleError::InterruptMaskUnreadable),
+            Err(ABSENT),
         );
         let mut msi = FakeFunction::endpoint(0, 3, 0, 0);
         msi.express = Some((0, None));
@@ -2118,7 +2159,7 @@ mod tests {
         );
         assert_eq!(
             instance.confirm_device_quiesced(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400)),
-            Err(LifecycleError::QuiesceUnreadable),
+            Err(ABSENT),
         );
         assert_eq!(
             instance.confirm_device_quiesced(&express_at(0x400, 0x0020_0000)),
@@ -2370,7 +2411,7 @@ mod tests {
         );
         assert_eq!(
             instance.confirm_handler_removed(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400), &ledger),
-            Err(LifecycleError::InterruptMaskUnreadable),
+            Err(ABSENT),
         );
         assert_eq!(
             instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &ledger),
@@ -2500,5 +2541,49 @@ mod tests {
             Ok(FunctionPresence::Present),
         );
         assert_eq!(instance.phase(), Phase::Loading);
+    }
+
+    #[test]
+    fn no_step_is_recorded_from_another_functions_registers() {
+        static REPLACED_BAR: &[(u16, u32)] = &[(0x10, HOST_TEST_BAR as u32)];
+        const CHANGED: LifecycleError = LifecycleError::FunctionNotAdmitted(FunctionPresence::Changed);
+        let mut replacement = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        replacement.id = 0x4321_8086;
+        replacement.command = 0x400;
+        replacement.overrides = REPLACED_BAR;
+        let replaced = FakeConfig::new(&[replacement]);
+
+        // While loading: the replacement reads masked and quiesced, and
+        // holds the expected register value, yet nothing is recorded.
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        assert_eq!(instance.confirm_interrupts_masked(&replaced), Err(CHANGED));
+        assert_eq!(instance.next_teardown(), None);
+        mask(&mut instance);
+        assert_eq!(instance.confirm_device_quiesced(&replaced), Err(CHANGED));
+        quiesce(&mut instance);
+        let mut ledger = ResourceLedger::<1>::new();
+        let window = ledger
+            .claim(DEVICE, super::super::HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 })
+            .unwrap();
+        static SET: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x1)];
+        let mmio = super::super::register_readback::fake::FakeMmio::new(SET);
+        let checks = [RegisterCheck { offset: 0, mask: 0x1, expected: 0x1 }];
+        assert_eq!(instance.confirm_registers(&ledger, window, &replaced, &mmio, &checks), Err(CHANGED));
+        assert_eq!(mmio.reads.get(), 0, "no register of the replacement was read");
+        configure(&mut instance);
+        install(&mut instance);
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        let mut enabled = replacement;
+        enabled.command = 0x6;
+        assert_eq!(instance.confirm_bus_master_enabled(&FakeConfig::new(&[enabled])), Err(CHANGED));
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+
+        // While stopping: the replacement reads bus mastering off, but the
+        // teardown does not move past the bus-master step.
+        instance.stop(StopCause::Unload, 1).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
+        assert_eq!(instance.confirm_bus_master_disabled(&replaced), Err(CHANGED));
+        assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
     }
 }
