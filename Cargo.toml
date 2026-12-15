@@ -182,6 +182,8 @@ nvme-boot-volume-smoke = ["smoke-exit"]
 # QEMU-only: WolfFS on the NVMe namespace across six boots, with power
 # cuts at chosen writes of chosen changes; the host checks the disk image.
 nvme-wolffs-smoke = ["smoke-exit"]
+nvme-iommu-smoke = ["smoke-exit"]
+vtd-ir-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]

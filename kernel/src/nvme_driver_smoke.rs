@@ -178,6 +178,9 @@ pub(crate) fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
 /// Kernel-owned frames for queues and buffers, reached through the HHDM.
 pub(crate) struct Frames {
     pub(crate) phys: [u64; FRAMES],
+    /// The address the controller uses for each frame. Equal to `phys`
+    /// unless an IOMMU domain translates the function's DMA.
+    pub(crate) dma: [u64; FRAMES],
     count: usize,
     pub(crate) hhdm: u64,
 }
@@ -186,6 +189,7 @@ impl Frames {
     pub(crate) fn allocate(hhdm: u64) -> Option<Self> {
         let mut frames = Self {
             phys: [0; FRAMES],
+            dma: [0; FRAMES],
             count: 0,
             hhdm,
         };
@@ -195,6 +199,7 @@ impl Frames {
                 return None;
             };
             frames.phys[frames.count] = frame;
+            frames.dma[frames.count] = frame;
             frames.count += 1;
             frames.page(frames.count - 1).fill(0);
         }
@@ -321,18 +326,18 @@ impl Queue {
     }
 }
 
-struct Evidence {
-    version: u32,
-    controller: ControllerIdentity,
-    namespace: NamespaceIdentity,
-    blocks_per_page: u32,
-    tail_lba: u64,
-    write_lba: u64,
-    out_of_range_status: u16,
-    admin_commands: u64,
-    io_commands: u64,
-    io_wraps: u32,
-    shutdown: bool,
+pub(crate) struct Evidence {
+    pub(crate) version: u32,
+    pub(crate) controller: ControllerIdentity,
+    pub(crate) namespace: NamespaceIdentity,
+    pub(crate) blocks_per_page: u32,
+    pub(crate) tail_lba: u64,
+    pub(crate) write_lba: u64,
+    pub(crate) out_of_range_status: u16,
+    pub(crate) admin_commands: u64,
+    pub(crate) io_commands: u64,
+    pub(crate) io_wraps: u32,
+    pub(crate) shutdown: bool,
 }
 
 pub(crate) fn layout_error(error: LayoutError) -> &'static str {
@@ -354,7 +359,7 @@ fn read_and_check(
 ) -> Result<(), &'static str> {
     frames.page(role).fill(MARK);
     io.require(regs, what, |cid| {
-        layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[role], lba, blocks)
+        layout::transfer(layout::NVM_READ, cid, NSID, frames.dma[role], lba, blocks)
     })?;
     check_pattern(frames, role, lba, tag, what)
 }
@@ -412,10 +417,10 @@ pub(crate) fn bring_up(
         layout::REG_AQA,
         layout::admin_queue_attributes(u32::from(ADMIN_ENTRIES)),
     );
-    Regs::write64(layout::REG_ASQ, frames.phys[ASQ]);
-    Regs::write64(layout::REG_ACQ, frames.phys[ACQ]);
-    if Regs::read64(layout::REG_ASQ) != frames.phys[ASQ]
-        || Regs::read64(layout::REG_ACQ) != frames.phys[ACQ]
+    Regs::write64(layout::REG_ASQ, frames.dma[ASQ]);
+    Regs::write64(layout::REG_ACQ, frames.dma[ACQ]);
+    if Regs::read64(layout::REG_ASQ) != frames.dma[ASQ]
+        || Regs::read64(layout::REG_ACQ) != frames.dma[ACQ]
     {
         return Err("admin_queue_readback");
     }
@@ -427,7 +432,7 @@ pub(crate) fn bring_up(
     wait_status(layout::ready).ok_or("enable_timeout")?;
 
     let mut admin = Queue::new(0, frames, ASQ, ACQ, ADMIN_ENTRIES);
-    let identify = frames.phys[IDENTIFY];
+    let identify = frames.dma[IDENTIFY];
     admin.require(regs, "identify_controller_failed", |cid| {
         layout::identify(cid, 0, layout::CNS_CONTROLLER, identify)
     })?;
@@ -515,6 +520,17 @@ impl PolledController {
 }
 
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
+    run_with(frames, controller_was_enabled, |_, _, _, _| Ok(()))
+}
+
+/// The polled proof. `extra` runs on the live I/O queue after every other
+/// check passed and before the queues are deleted; it gets the queue, the
+/// doorbells, the frames and the blocks per page.
+pub(crate) fn run_with(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    extra: impl FnOnce(&mut Queue, Regs, &Frames, u32) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
     let Controller {
         regs,
         version,
@@ -523,7 +539,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         namespace,
         blocks,
     } = bring_up(frames, controller_was_enabled, true)?;
-    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
+    let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
     admin.require(regs, "create_io_cq_failed", |cid| {
         layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
     })?;
@@ -563,7 +579,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
             layout::NVM_WRITE,
             cid,
             NSID,
-            frames.phys[DATA_C],
+            frames.dma[DATA_C],
             write_lba,
             blocks,
         )
@@ -592,7 +608,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         [
             (
                 a,
-                layout::transfer(layout::NVM_READ, a, NSID, frames.phys[DATA_A], 0, blocks),
+                layout::transfer(layout::NVM_READ, a, NSID, frames.dma[DATA_A], 0, blocks),
             ),
             (
                 b,
@@ -600,7 +616,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
                     layout::NVM_READ,
                     b,
                     NSID,
-                    frames.phys[DATA_B],
+                    frames.dma[DATA_B],
                     tail_lba,
                     blocks,
                 ),
@@ -612,7 +628,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
                     layout::NVM_READ,
                     c,
                     NSID,
-                    frames.phys[DATA_C],
+                    frames.dma[DATA_C],
                     write_lba,
                     blocks,
                 ),
@@ -667,7 +683,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
             layout::NVM_READ,
             cid,
             NSID,
-            frames.phys[DATA_B],
+            frames.dma[DATA_B],
             namespace.size_blocks,
             blocks,
         )
@@ -694,6 +710,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
     if io.pair.wraps < 2 {
         return Err("io_ring_did_not_wrap");
     }
+    extra(&mut io, regs, frames, blocks)?;
 
     delete_io_and_shut_down(&mut admin, regs)?;
     let shutdown = true;
