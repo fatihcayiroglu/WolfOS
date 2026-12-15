@@ -110,6 +110,8 @@ mod tests {
     #[test]
     fn classifier_rejects_privileged_actions() {
         assert_eq!(diagnostic(Command::Halt, 2, 1, 1, 1), None);
+        assert_eq!(diagnostic(Command::Poweroff, 2, 1, 1, 1), None);
+        assert_eq!(diagnostic(Command::Reboot, 2, 1, 1, 1), None);
         assert_eq!(diagnostic(Command::Clear, 2, 1, 1, 1), None);
         assert_eq!(diagnostic(Command::Memory, 512, 1, 1, 1).unwrap().as_str(), "MEM FREE 2M");
     }

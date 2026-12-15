@@ -3,7 +3,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    Empty, Help, About, Cpu, Pci, Memory, Clear, Halt, Unknown, TooLong,
+    Empty, Help, About, Cpu, Pci, Memory, Clear, Halt, Poweroff, Reboot, Unknown, TooLong,
 }
 
 impl Command {
@@ -17,6 +17,8 @@ impl Command {
             b"mem" => Self::Memory,
             b"clear" => Self::Clear,
             b"halt" => Self::Halt,
+            b"poweroff" => Self::Poweroff,
+            b"reboot" => Self::Reboot,
             _ => Self::Unknown,
         }
     }
@@ -37,10 +39,12 @@ mod tests {
             (b"mem", Command::Memory),
             (b"clear", Command::Clear),
             (b"halt", Command::Halt),
+            (b"poweroff", Command::Poweroff),
+            (b"reboot", Command::Reboot),
         ] {
             assert_eq!(Command::parse(name), want);
         }
-        for name in [b"HELP".as_slice(), b"help ", b"halt now", b"cpu\0", b"\xff"] {
+        for name in [b"HELP".as_slice(), b"help ", b"halt now", b"cpu\0", b"\xff", b"Reboot", b"reboot ", b"power", b"poweroff now", b"shutdown"] {
             assert_eq!(Command::parse(name), Command::Unknown);
         }
     }

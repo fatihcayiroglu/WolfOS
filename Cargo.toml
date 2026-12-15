@@ -43,6 +43,11 @@ qemu-amdvi-smoke = ["smoke-exit"]
 qemu-tpm-tis-smoke = ["smoke-exit"]
 # QEMU tpm-crb backed by swtpm: the CRB command transport (ADR-0163).
 qemu-tpm-crb-smoke = ["smoke-exit"]
+# QEMU-only ACPI S5: power off through the FADT's PM1 control and the
+# DSDT's \_S5 sleep type, before any other smoke runs. Not smoke-exit:
+# the proof is QEMU reporting a guest shutdown, not a debug-exit code.
+acpi-poweroff-smoke = []
+acpi-reset-smoke = ["acpi-poweroff-smoke"]
 # QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
 pmm-high-memory-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;

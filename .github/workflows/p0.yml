@@ -57,6 +57,10 @@ jobs:
         run: make qemu-tpm-tis-smoke
       - name: QEMU tpm-crb (swtpm) CRB transport, buffers inside the owned page, GetRandom, anti-rollback NV counter across two boots
         run: make qemu-tpm-crb-smoke
+      - name: QEMU ACPI S5 power-off from FADT PM1 control and DSDT \_S5 (q35 and pc, QMP guest-shutdown)
+        run: make acpi-poweroff-smoke
+      - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
+        run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO
@@ -129,6 +133,8 @@ jobs:
         run: make qemu-stdvga-terminal-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
+      - name: COM1 shell poweroff and reboot through ACPI (q35 and pc, QMP guest-shutdown / guest-reset, no triple fault)
+        run: make serial-shell-power-smoke
       - name: Real PS/2 keyboard input to Rust framebuffer text (QEMU HMP sendkey)
         run: make ps2-graphics-smoke
       - name: Real IRQ1 overflow poisons keyboard input, EOIs PIC and blocks execution

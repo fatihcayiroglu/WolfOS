@@ -17,6 +17,10 @@ else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
 else ifeq ($(FLAVOR),qemu-iommu)
 FEATURES := --features qemu-iommu-smoke
+else ifeq ($(FLAVOR),acpi-poweroff)
+FEATURES := --features acpi-poweroff-smoke
+else ifeq ($(FLAVOR),acpi-reset)
+FEATURES := --features acpi-reset-smoke
 else ifeq ($(FLAVOR),qemu-amdvi)
 FEATURES := --features qemu-amdvi-smoke
 else ifeq ($(FLAVOR),qemu-tpm-tis)
@@ -297,6 +301,11 @@ serial-shell-smoke:
 	$(MAKE) iso FLAVOR=serial-shell
 	python3 scripts/serial_shell_smoke.py $(OUT)/wolfos-serial-shell.iso
 
+.PHONY: serial-shell-power-smoke
+serial-shell-power-smoke:
+	$(MAKE) iso FLAVOR=serial-shell
+	python3 scripts/shell_power_smoke.py $(OUT)/wolfos-serial-shell.iso
+
 .PHONY: ps2-graphics-smoke
 ps2-graphics-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics
@@ -355,6 +364,15 @@ pcie-acs-smoke:
 	python3 scripts/pcie_acs_smoke.py $(OUT)/wolfos-smoke.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
+acpi-poweroff-smoke:
+	$(MAKE) iso FLAVOR=acpi-poweroff
+	python3 scripts/acpi_poweroff_smoke.py $(OUT)/wolfos-acpi-poweroff.iso
+
+acpi-reset-smoke:
+	$(MAKE) iso FLAVOR=acpi-reset
+	python3 scripts/acpi_reset_smoke.py $(OUT)/wolfos-acpi-reset.iso
+
 qemu-iommu-smoke:
 	$(MAKE) iso FLAVOR=qemu-iommu
 	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
@@ -1111,6 +1129,11 @@ test:
 	$(OUT)/acpi_layout_tests
 	rustc --edition=2024 --test kernel/src/acpi_tables.rs -o $(OUT)/acpi_tables_tests
 	$(OUT)/acpi_tables_tests
+	rustc --edition=2024 --test kernel/src/acpi_power.rs -o $(OUT)/acpi_power_tests
+	$(OUT)/acpi_power_tests
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
 	$(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
