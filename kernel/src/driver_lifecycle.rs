@@ -16,8 +16,8 @@ use super::group_audit::{
     bus_master_state, interrupt_mask_state, BusMasterState, InterruptMaskState, PciConfigRead,
 };
 use super::{
-    DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
-    RollbackPlan,
+    DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLease,
+    ResourceLedger, RollbackPlan,
 };
 use crate::dma_protection::{DetachTarget, DomainIdReleased, PciDevice};
 use crate::iommu_backend::LoggedDmaFault;
@@ -137,6 +137,18 @@ pub(crate) enum LifecycleError {
     /// INTx, an MSI or an MSI-X capability can still signal. The step
     /// stays open.
     InterruptsNotMasked,
+    /// The handler step is recorded only with this function's live
+    /// interrupt-vector lease ([`DriverInstance::record_handler_installed`])
+    /// and torn down only through [`DriverInstance::confirm_handler_removed`],
+    /// never by a bare report (ADR-0187).
+    HandlerNeedsVectorLease,
+    /// The lease belongs to another PCI function.
+    VectorLeaseForeign,
+    /// The lease is not a live interrupt-vector claim in this ledger.
+    VectorLeaseInvalid,
+    /// The handler's vector is still claimed, or the ledger given is not
+    /// the one the vector was claimed in. The step stays open.
+    VectorStillClaimed,
     /// The heartbeat came after the deadline: the watchdog had already
     /// expired, so the instance is now stopping instead of renewed.
     HeartbeatLate,
@@ -155,6 +167,9 @@ pub(crate) struct DriverInstance {
     /// The domain recorded at the DMA init step; cleared only by its
     /// release receipt.
     dma: Option<DetachTarget>,
+    /// The interrupt-vector lease recorded at the handler step and the
+    /// vector it claimed; cleared only when the handler step is torn down.
+    vector: Option<(ResourceLease, u8)>,
     /// The domain id this epoch's admission proved isolated.
     admitted_domain: u16,
     /// The unit that admission's proof found translating the device.
@@ -191,6 +206,7 @@ impl DriverInstance {
             applied: 0,
             teardown: None,
             dma: None,
+            vector: None,
             admitted_domain: admission.dma_domain(),
             admitted_unit: admission.dma_unit(),
             cause: None,
@@ -256,7 +272,72 @@ impl DriverInstance {
         if step == InitStep::InterruptsMasked {
             return Err(LifecycleError::InterruptMaskNeedsReadback);
         }
+        if step == InitStep::InterruptHandlerInstalled {
+            return Err(LifecycleError::HandlerNeedsVectorLease);
+        }
         self.record_init_step(step)
+    }
+
+    /// Records the handler step with the vector this function holds a
+    /// live `Interrupt` lease for in `ledger`. The vector is read back
+    /// from the claim, never taken from the caller, and is the only
+    /// vector whose interrupts count toward this instance's storm
+    /// window (ADR-0187).
+    pub(crate) fn record_handler_installed<const N: usize>(
+        &mut self,
+        ledger: &ResourceLedger<N>,
+        lease: ResourceLease,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Loading {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        if lease.owner() != self.device {
+            return Err(LifecycleError::VectorLeaseForeign);
+        }
+        let vector = ledger.vector_of(lease).ok_or(LifecycleError::VectorLeaseInvalid)?;
+        self.record_init_step(InitStep::InterruptHandlerInstalled)?;
+        self.vector = Some((lease, vector));
+        Ok(())
+    }
+
+    /// The vector recorded at the handler step, if any.
+    pub(crate) fn vector(&self) -> Option<u8> {
+        self.vector.map(|(_, vector)| vector)
+    }
+
+    /// Completes the handler teardown step only when the function reads
+    /// back unable to interrupt (ADR-0186) and the handler's vector lease
+    /// is no longer live in the ledger it was claimed in. So the vector
+    /// is never freed while the device can still raise it (ADR-0187).
+    pub(super) fn confirm_handler_removed<const N: usize>(
+        &mut self,
+        config: &impl PciConfigRead,
+        ledger: &ResourceLedger<N>,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Stopping {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        if self.next_teardown() != Some(InitStep::InterruptHandlerInstalled) {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        }
+        let Some((lease, _)) = self.vector else {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        };
+        let device = self.device;
+        match interrupt_mask_state(config, device.segment, device.bus, device.device, device.function) {
+            InterruptMaskState::Masked => {}
+            InterruptMaskState::Unmasked => return Err(LifecycleError::InterruptsNotMasked),
+            InterruptMaskState::Unreadable => return Err(LifecycleError::InterruptMaskUnreadable),
+        }
+        if ledger.id() != lease.ledger_id() || ledger.owns(lease) {
+            return Err(LifecycleError::VectorStillClaimed);
+        }
+        let Some(plan) = self.teardown.as_mut() else {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        };
+        plan.record_completed(InitStep::InterruptHandlerInstalled).map_err(LifecycleError::Journal)?;
+        self.vector = None;
+        Ok(())
     }
 
     /// Records the interrupts-masked step only when this instance's own
@@ -533,6 +614,9 @@ impl DriverInstance {
         if step == InitStep::InterruptsMasked {
             return Err(LifecycleError::InterruptMaskNeedsReadback);
         }
+        if step == InitStep::InterruptHandlerInstalled {
+            return Err(LifecycleError::HandlerNeedsVectorLease);
+        }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
@@ -686,6 +770,30 @@ pub(crate) fn attribute_dma_fault(
     }
 }
 
+/// Hands an interrupt the kernel took on `vector` to the running instance
+/// whose handler step recorded that vector and whose lease for it is
+/// still live in `ledger`, and counts it toward that instance's storm
+/// window (ADR-0184, ADR-0187). `Ok(None)` when no running instance owns
+/// the vector; nothing changes then.
+pub(crate) fn attribute_interrupt<const N: usize>(
+    instances: &mut [DriverInstance],
+    ledger: &ResourceLedger<N>,
+    vector: u8,
+    now: u64,
+) -> Result<Option<(usize, bool)>, LifecycleError> {
+    let owner = instances.iter().position(|instance| {
+        instance.phase == Phase::Running
+            && matches!(instance.vector, Some((lease, recorded)) if recorded == vector && ledger.owns(lease))
+    });
+    match owner {
+        Some(index) => {
+            let epoch = instances[index].epoch;
+            instances[index].interrupt(epoch, now).map(|stormed| Some((index, stormed)))
+        }
+        None => Ok(None),
+    }
+}
+
 fn check_fresh(
     admission: &DriverAdmission,
     store: &mut impl DriverReleaseStore,
@@ -747,12 +855,41 @@ mod tests {
         instance.confirm_interrupts_masked(&config_for(instance.device(), 0x400)).unwrap();
     }
 
+    std::thread_local! {
+        /// Each test thread's interrupt-vector ledger for handler steps.
+        static VECTORS: core::cell::RefCell<ResourceLedger<64>> = core::cell::RefCell::new(ResourceLedger::new());
+    }
+
+    /// The handler step, with a live lease on the first free vector of
+    /// the test ledger.
+    fn install(instance: &mut DriverInstance) {
+        VECTORS.with(|ledger| {
+            let mut ledger = ledger.borrow_mut();
+            let device = instance.device();
+            let lease = (0x40..=0xfe)
+                .find_map(|vector| ledger.claim(device, HardwareResource::Interrupt { vector }).ok())
+                .unwrap();
+            instance.record_handler_installed(&*ledger, lease).unwrap();
+        });
+    }
+
+    /// The handler teardown step: the vector released, the device masked.
+    fn remove(instance: &mut DriverInstance) {
+        VECTORS.with(|ledger| {
+            let mut ledger = ledger.borrow_mut();
+            let (lease, _) = instance.vector.unwrap();
+            ledger.release(lease).unwrap();
+            instance.confirm_handler_removed(&config_for(instance.device(), 0x400), &*ledger).unwrap();
+        });
+    }
+
     /// The four init steps before the DMA domain.
     fn first_four(instance: &mut DriverInstance) {
         mask(instance);
-        for step in &INIT_SEQUENCE[1..4] {
+        for step in &INIT_SEQUENCE[1..3] {
             instance.record_init(*step).unwrap();
         }
+        install(instance);
     }
 
     /// Records every init step; the DMA step with a domain for `DEVICE`.
@@ -764,6 +901,8 @@ mod tests {
                 enable(instance);
             } else if step == InitStep::InterruptsMasked {
                 mask(instance);
+            } else if step == InitStep::InterruptHandlerInstalled {
+                install(instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -842,6 +981,8 @@ mod tests {
                 enable(&mut instance);
             } else if step == InitStep::InterruptsMasked {
                 mask(&mut instance);
+            } else if step == InitStep::InterruptHandlerInstalled {
+                install(&mut instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -882,6 +1023,8 @@ mod tests {
                 disable(instance);
             } else if step == InitStep::InterruptsMasked {
                 mask(instance);
+            } else if step == InitStep::InterruptHandlerInstalled {
+                remove(instance);
             } else {
                 instance.record_teardown(step).unwrap();
             }
@@ -1653,9 +1796,10 @@ mod tests {
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         assert_eq!(unread.command_reads[0].get(), 0);
-        for step in &INIT_SEQUENCE[1..4] {
+        for step in &INIT_SEQUENCE[1..3] {
             instance.record_init(*step).unwrap();
         }
+        install(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         enable(&mut instance);
         instance.mark_running(0).unwrap();
@@ -1679,7 +1823,8 @@ mod tests {
         disable(&mut instance);
         let domain = instance.attached_domain().unwrap();
         instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
-        for step in [InitStep::InterruptHandlerInstalled, InitStep::RegistersConfigured, InitStep::DeviceQuiesced] {
+        remove(&mut instance);
+        for step in [InitStep::RegistersConfigured, InitStep::DeviceQuiesced] {
             instance.record_teardown(step).unwrap();
         }
         assert_eq!(instance.next_teardown(), Some(InitStep::InterruptsMasked));
@@ -1725,5 +1870,161 @@ mod tests {
         let [a, b, c, d] = neighbours;
         let config = FakeConfig::new(&[a, b, c, d, own]);
         assert_eq!(instance.confirm_interrupts_masked(&config), Err(LifecycleError::InterruptsNotMasked));
+    }
+
+    /// Loading instance on `DEVICE` with the steps before the handler done.
+    fn before_handler() -> DriverInstance {
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        mask(&mut instance);
+        for step in &INIT_SEQUENCE[1..3] {
+            instance.record_init(*step).unwrap();
+        }
+        instance
+    }
+
+    #[test]
+    fn the_handler_step_records_only_this_functions_live_vector_lease() {
+        let mut ledger = ResourceLedger::<4>::new();
+        let mut instance = before_handler();
+        assert_eq!(
+            instance.record_init(InitStep::InterruptHandlerInstalled),
+            Err(LifecycleError::HandlerNeedsVectorLease),
+        );
+        let other = PciLocation { function: 1, ..DEVICE };
+        let foreign = ledger.claim(other, HardwareResource::Interrupt { vector: 0x50 }).unwrap();
+        assert_eq!(instance.record_handler_installed(&ledger, foreign), Err(LifecycleError::VectorLeaseForeign));
+        let memory = ledger.claim(DEVICE, HardwareResource::Memory { base: 0x1000, length: 0x1000 }).unwrap();
+        assert_eq!(instance.record_handler_installed(&ledger, memory), Err(LifecycleError::VectorLeaseInvalid));
+        let released = ledger.claim(DEVICE, HardwareResource::Interrupt { vector: 0x51 }).unwrap();
+        ledger.release(released).unwrap();
+        assert_eq!(instance.record_handler_installed(&ledger, released), Err(LifecycleError::VectorLeaseInvalid));
+        // The same claim shape in another ledger is not this lease.
+        let mut elsewhere = ResourceLedger::<4>::new();
+        let lease = ledger.claim(DEVICE, HardwareResource::Interrupt { vector: 0x52 }).unwrap();
+        elsewhere.claim(other, HardwareResource::Interrupt { vector: 0x50 }).unwrap();
+        elsewhere.claim(DEVICE, HardwareResource::Memory { base: 0x1000, length: 0x1000 }).unwrap();
+        elsewhere.claim(DEVICE, HardwareResource::Interrupt { vector: 0x52 }).unwrap();
+        assert_eq!(instance.record_handler_installed(&elsewhere, lease), Err(LifecycleError::VectorLeaseInvalid));
+        // Two fresh ledgers: the same slot, generation, owner and vector.
+        let mut a = ResourceLedger::<1>::new();
+        let mut b = ResourceLedger::<1>::new();
+        let from_a = a.claim(DEVICE, HardwareResource::Interrupt { vector: 0x53 }).unwrap();
+        let from_b = b.claim(DEVICE, HardwareResource::Interrupt { vector: 0x53 }).unwrap();
+        assert_eq!((from_a.generation(), from_a.owner()), (from_b.generation(), from_b.owner()));
+        assert_eq!(instance.record_handler_installed(&b, from_a), Err(LifecycleError::VectorLeaseInvalid));
+        // A released lease whose slot the same owner claimed again.
+        a.release(from_a).unwrap();
+        a.claim(DEVICE, HardwareResource::Interrupt { vector: 0x54 }).unwrap();
+        assert_eq!(instance.record_handler_installed(&a, from_a), Err(LifecycleError::VectorLeaseInvalid));
+        assert_eq!(instance.vector(), None);
+        // Out of order: refused by the journal, no vector recorded.
+        let mut early = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        mask(&mut early);
+        assert_eq!(
+            early.record_handler_installed(&ledger, lease),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(early.vector(), None);
+        instance.record_handler_installed(&ledger, lease).unwrap();
+        assert_eq!(instance.vector(), Some(0x52));
+        assert_eq!(
+            instance.record_handler_installed(&ledger, lease),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+    }
+
+    #[test]
+    fn the_handler_goes_only_after_the_device_is_masked_and_its_vector_freed() {
+        let mut ledger = ResourceLedger::<4>::new();
+        let mut instance = before_handler();
+        let lease = ledger.claim(DEVICE, HardwareResource::Interrupt { vector: 0x52 }).unwrap();
+        instance.record_handler_installed(&ledger, lease).unwrap();
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &ledger),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+        instance.stop(StopCause::Unload, 1).unwrap();
+        assert_eq!(
+            instance.record_teardown(InitStep::InterruptHandlerInstalled),
+            Err(LifecycleError::HandlerNeedsVectorLease),
+        );
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &ledger),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        disable(&mut instance);
+        let domain = instance.attached_domain().unwrap();
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::InterruptHandlerInstalled));
+        // Still able to interrupt: the vector cannot be freed under it.
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(DEVICE, 0x0), &ledger),
+            Err(LifecycleError::InterruptsNotMasked),
+        );
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400), &ledger),
+            Err(LifecycleError::InterruptMaskUnreadable),
+        );
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &ledger),
+            Err(LifecycleError::VectorStillClaimed),
+        );
+        // Another ledger that never held the claim proves nothing.
+        let empty = ResourceLedger::<4>::new();
+        assert_eq!(
+            instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &empty),
+            Err(LifecycleError::VectorStillClaimed),
+        );
+        assert_eq!(instance.vector(), Some(0x52));
+        ledger.release(lease).unwrap();
+        // A new claim on the same vector by someone else does not matter:
+        // this lease is gone.
+        ledger.claim(PciLocation { function: 1, ..DEVICE }, HardwareResource::Interrupt { vector: 0x52 }).unwrap();
+        instance.confirm_handler_removed(&config_for(DEVICE, 0x400), &ledger).unwrap();
+        assert_eq!(instance.vector(), None);
+        assert_eq!(instance.next_teardown(), Some(InitStep::RegistersConfigured));
+    }
+
+    #[test]
+    fn interrupts_count_only_against_the_running_owner_of_a_live_vector() {
+        let mut ledger = ResourceLedger::<4>::new();
+        let other = PciLocation { bus: 4, ..DEVICE };
+        let mut instances = [running(0), running_amd(other, 1, 0)];
+        let first = instances[0].vector.unwrap().1;
+        let second = instances[1].vector.unwrap().1;
+        // The helper's ledger is per test thread; claim fresh vectors here.
+        let mut own = before_handler();
+        let lease = ledger.claim(DEVICE, HardwareResource::Interrupt { vector: 0xe0 }).unwrap();
+        own.record_handler_installed(&ledger, lease).unwrap();
+        own.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut own);
+        own.mark_running(0).unwrap();
+        instances[0] = own;
+        assert_ne!(first, 0xe0);
+        // Vectors no instance holds in this ledger go nowhere.
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe1, 1), Ok(None));
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, second, 1), Ok(None));
+        for _ in 0..STORM_MAX_INTERRUPTS {
+            assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe0, 1), Ok(Some((0, false))));
+        }
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe0, 1), Ok(Some((0, true))));
+        assert_eq!(instances[0].cause(), Some(StopCause::Fault(FaultKind::InterruptStorm)));
+        assert_eq!(instances[1].phase(), Phase::Running);
+        // A stopping owner no longer counts.
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe0, 2), Ok(None));
+        // A running owner whose lease was released no longer counts.
+        let mut again = before_handler();
+        let lease = ledger.claim(DEVICE, HardwareResource::Interrupt { vector: 0xe2 }).unwrap();
+        again.record_handler_installed(&ledger, lease).unwrap();
+        again.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut again);
+        again.mark_running(3).unwrap();
+        instances[0] = again;
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe2, 3), Ok(Some((0, false))));
+        ledger.release(lease).unwrap();
+        assert_eq!(attribute_interrupt(&mut instances, &ledger, 0xe2, 4), Ok(None));
     }
 }

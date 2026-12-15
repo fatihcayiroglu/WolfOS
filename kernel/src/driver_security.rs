@@ -1559,6 +1559,29 @@ impl<const N: usize> ResourceLedger<N> {
         }
     }
 
+    /// This ledger's unique id, the one stamped into its leases.
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The interrupt vector this live lease actually claims, read back
+    /// from the ledger claim itself. `None` for stale, foreign or
+    /// non-interrupt leases (ADR-0187).
+    pub(crate) fn vector_of(&self, lease: ResourceLease) -> Option<u8> {
+        if lease.ledger_id != self.id {
+            return None;
+        }
+        match self.claims.get(lease.slot) {
+            Some(Some(claim)) if claim.owner == lease.owner && claim.generation == lease.generation => {
+                match claim.resource {
+                    HardwareResource::Interrupt { vector } => Some(vector),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// True only while this live lease claims exactly the DMA domain
     /// `HardwareResource::DmaDomain { segment, domain }`. Binds a DMA
     /// proof bundle's domain to a real ledger-backed attachment.
@@ -2320,13 +2343,12 @@ mod tests {
         );
         masked.command = 0x400;
         instance.confirm_interrupts_masked(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
-        for step in [
-            InitStep::DeviceQuiesced,
-            InitStep::RegistersConfigured,
-            InitStep::InterruptHandlerInstalled,
-        ] {
+        for step in [InitStep::DeviceQuiesced, InitStep::RegistersConfigured] {
             instance.record_init(step).unwrap();
         }
+        let vector_lease = ledger.claim(DEVICE_A, HardwareResource::Interrupt { vector: 0x45 }).unwrap();
+        instance.record_handler_installed(&ledger, vector_lease).unwrap();
+        assert_eq!(instance.vector(), Some(0x45));
         let pci = crate::dma_protection::PciDevice {
             segment: DEVICE_A.segment,
             bus: DEVICE_A.bus,
