@@ -181,6 +181,8 @@ compile_error!("hpet-ap-timer-smoke must be built alone: it owns vector 0x61, th
     feature = "nvme-msix-ap-smoke",
     any(
         feature = "nvme-driver-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
         feature = "hpet-ap-timer-smoke",
         feature = "ap-steal-smoke",
         feature = "msix-affinity-smoke",
@@ -225,6 +227,10 @@ mod boot_image_check;
 mod boot_slots;
 mod boot_volume;
 mod recovery;
+// WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
+mod wolffs;
+// The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
+mod vfs_data;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
@@ -293,7 +299,7 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
@@ -305,12 +311,57 @@ mod qemu_pci_write;
     )
 ))]
 compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(all(
+    feature = "nvme-boot-volume-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-boot-volume-smoke must be built without the NVMe driver proof and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(all(
+    feature = "nvme-wolffs-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(any(
+    feature = "nvme-driver-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-wolffs-smoke"
+))]
+#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_driver_smoke;
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(
+    feature = "nvme-driver-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-wolffs-smoke"
+))]
+#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
+#[cfg(feature = "nvme-wolffs-smoke")]
+mod nvme_wolffs_smoke;
+#[cfg(feature = "nvme-boot-volume-smoke")]
+mod line_input;
+#[cfg(feature = "nvme-boot-volume-smoke")]
+mod prefixed_lines;
+#[cfg(feature = "nvme-boot-volume-smoke")]
+mod nvme_boot_volume_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
@@ -391,6 +442,9 @@ mod user_elf_run_smoke;
 mod user_copy;
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
 mod user_file_io;
+// `/data/` (WolfFS) behind the user file calls; built wherever they are.
+#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
+mod data_file_io;
 #[cfg(feature = "user-file-io-smoke")]
 mod user_file_io_smoke;
 #[cfg(feature = "user-file-io-smoke")]
@@ -1744,6 +1798,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "nvme-driver-smoke")]
     if !nvme_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_NVME_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-boot-volume-smoke")]
+    if !nvme_boot_volume_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_BOOT_VOLUME_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-wolffs-smoke")]
+    if !nvme_wolffs_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_WOLFFS_TEST_FAILED");
         halt_forever();
     }
     #[cfg(not(feature = "smoke-exit"))]

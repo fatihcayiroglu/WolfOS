@@ -85,6 +85,11 @@ fn fail(reason: &str) -> bool {
     false
 }
 
+fn none<T>(reason: &str) -> Option<T> {
+    fail(reason);
+    None
+}
+
 pub(crate) fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
     let (cr3_frame, _) = Cr3::read();
     let pml4_va = hhdm
@@ -462,6 +467,53 @@ pub(crate) fn delete_io_and_shut_down(admin: &mut Queue, regs: Regs) -> Result<(
     }
 }
 
+/// A reset, enabled and identified controller with one polled I/O queue,
+/// for the proofs that use the namespace as a block device.
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+pub(crate) struct PolledController {
+    regs: Regs,
+    namespace: NamespaceIdentity,
+    admin: Queue,
+    io: Queue,
+}
+
+/// [`bring_up`] with pin-based vector 0 masked, then I/O queue `IO_QID`
+/// created for polled completions.
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+pub(crate) fn bring_up_polled(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+) -> Result<PolledController, &'static str> {
+    let Controller {
+        regs,
+        mut admin,
+        namespace,
+        ..
+    } = bring_up(frames, controller_was_enabled, true)?;
+    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
+    admin.require(regs, "create_io_cq_failed", |cid| {
+        layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
+    })?;
+    admin.require(regs, "create_io_sq_failed", |cid| {
+        layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
+    })?;
+    let io = Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES);
+    Ok(PolledController {
+        regs,
+        namespace,
+        admin,
+        io,
+    })
+}
+
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+impl PolledController {
+    /// Delete the I/O queues and perform a normal shutdown.
+    pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
+        delete_io_and_shut_down(&mut self.admin, self.regs)
+    }
+}
+
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
     let Controller {
         regs,
@@ -675,11 +727,21 @@ pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     core::str::from_utf8(&out[..len]).unwrap_or("?")
 }
 
+/// Find, map and enable QEMU's single NVMe function, run `body` with the
+/// controller's frames, then disable it, clear bus mastering, return the
+/// frames and unmap the pages whatever `body` reached. Returns what `body`
+/// produced and whether firmware had left the controller enabled, or None
+/// after printing why.
+///
 /// BSP only, interrupts disabled, after the APs park.
-pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+pub(crate) fn session<T>(
+    hhdm: u64,
+    entries: &[&Entry],
+    body: impl FnOnce(&Frames, &mut bool) -> Result<T, &'static str>,
+) -> Option<(T, bool)> {
     x86_64::instructions::interrupts::disable();
     let Some(function) = pci::qemu_single_class_on_bus0(NVME_CLASS) else {
-        return fail("no_single_nvme_function");
+        return none("no_single_nvme_function");
     };
     let config = config_snapshot(function);
     let dword = |at: usize| {
@@ -690,17 +752,17 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let bar_low = dword(0x10);
     // A 64-bit memory BAR, assigned and page aligned.
     if bar_low & 0x7 != 0b100 {
-        return fail("bar0_not_64bit_memory");
+        return none("bar0_not_64bit_memory");
     }
     let bar0 = u64::from(bar_low & !0xf) | (u64::from(dword(0x14)) << 32);
     if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
-        return fail("bar0_not_assigned");
+        return none("bar0_not_assigned");
     }
     let Some(mut mapper) = mapper(hhdm) else {
-        return fail("invalid_cr3_or_hhdm");
+        return none("invalid_cr3_or_hhdm");
     };
     if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, REGISTER_SLOT, bar0) {
-        return fail(reason);
+        return none(reason);
     }
     if let Err(reason) = map_device_page(
         &mut mapper,
@@ -710,13 +772,13 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         bar0 + PAGE_BYTES as u64,
     ) {
         let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
-        return fail(reason);
+        return none(reason);
     }
     let frames_before = pmm::statistics().allocated_frames;
     let Some(mut frames) = Frames::allocate(hhdm) else {
         let _ = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64);
         let _ = unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
-        return fail("frame_allocation_failed");
+        return none("frame_allocation_failed");
     };
 
     serial::write_fmt(format_args!(
@@ -737,7 +799,7 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
     );
     let mut controller_was_enabled = false;
-    let outcome = run(&frames, &mut controller_was_enabled);
+    let outcome = body(&frames, &mut controller_was_enabled);
     let quiesced = quiesce(function, original_command);
     let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64)
@@ -745,17 +807,25 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
 
     let evidence = match outcome {
         Ok(evidence) => evidence,
-        Err(reason) => return fail(reason),
+        Err(reason) => return none(reason),
     };
     if !quiesced {
-        return fail("controller_not_quiesced");
+        return none("controller_not_quiesced");
     }
     if !returned {
-        return fail("frames_not_returned");
+        return none("frames_not_returned");
     }
     if !unmapped {
-        return fail("unmap_failed");
+        return none("unmap_failed");
     }
+    Some((evidence, controller_was_enabled))
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+    let Some((evidence, controller_was_enabled)) = session(hhdm, entries, run) else {
+        return false;
+    };
     let (mut model, mut serial_number, mut firmware) = ([0u8; 40], [0u8; 40], [0u8; 40]);
     serial::write_fmt(format_args!(
         "WOLFOS_NVME_IDENTIFY version={:#010x} pci_vendor={:#06x} subsystem_vendor={:#06x} serial=\"{}\" model=\"{}\" firmware=\"{}\" namespaces={} mdts={}\n",
@@ -789,4 +859,147 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         u8::from(evidence.shutdown),
     ));
     true
+}
+
+/// The namespace as a block device for the boot volume proof: one polled
+/// read per block into a kernel frame. Writes are refused and counted, so
+/// the proof shows that nothing tried to change the disk.
+#[cfg(feature = "nvme-boot-volume-smoke")]
+pub(crate) struct Volume<'a> {
+    controller: &'a mut PolledController,
+    frames: &'a Frames,
+    pub(crate) reads: u64,
+    pub(crate) writes_refused: u64,
+}
+
+#[cfg(feature = "nvme-boot-volume-smoke")]
+impl<'a> Volume<'a> {
+    pub(crate) fn new(controller: &'a mut PolledController, frames: &'a Frames) -> Self {
+        Self {
+            controller,
+            frames,
+            reads: 0,
+            writes_refused: 0,
+        }
+    }
+}
+
+#[cfg(any(feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+impl Frames {
+    /// A page the device never transfers into, for the caller's scratch.
+    pub(crate) fn scratch(&self) -> &'static mut [u8; PAGE_BYTES] {
+        self.page(DATA_B)
+    }
+}
+
+#[cfg(feature = "nvme-boot-volume-smoke")]
+impl crate::boot_volume::BlockDevice for Volume<'_> {
+    fn block_size(&self) -> usize {
+        self.controller.namespace.block_bytes as usize
+    }
+
+    fn blocks(&self) -> u64 {
+        self.controller.namespace.size_blocks
+    }
+
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::boot_volume::IoError> {
+        use crate::boot_volume::IoError;
+        let size = self.block_size();
+        if block.len() != size || size > PAGE_BYTES || lba >= self.blocks() {
+            return Err(IoError);
+        }
+        let page = self.frames.page(DATA_A);
+        page.fill(MARK);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        self.controller
+            .io
+            .require(regs, "read_failed", |cid| {
+                layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
+            })
+            .map_err(|_| IoError)?;
+        block.copy_from_slice(&page[..size]);
+        self.reads += 1;
+        Ok(())
+    }
+
+    fn write(&mut self, _lba: u64, _block: &[u8]) -> Result<(), crate::boot_volume::IoError> {
+        self.writes_refused += 1;
+        Err(crate::boot_volume::IoError)
+    }
+}
+
+/// The namespace as a writable block device for the WolfFS proof: one
+/// polled command per block through a kernel frame, and a real NVMe Flush.
+#[cfg(feature = "nvme-wolffs-smoke")]
+pub(crate) struct Writable<'a> {
+    controller: &'a mut PolledController,
+    frames: &'a Frames,
+    pub(crate) reads: u64,
+    pub(crate) writes: u64,
+    pub(crate) flushes: u64,
+}
+
+#[cfg(feature = "nvme-wolffs-smoke")]
+impl<'a> Writable<'a> {
+    pub(crate) fn new(controller: &'a mut PolledController, frames: &'a Frames) -> Self {
+        Self {
+            controller,
+            frames,
+            reads: 0,
+            writes: 0,
+            flushes: 0,
+        }
+    }
+
+    pub(crate) fn block_bytes(&self) -> usize {
+        self.controller.namespace.block_bytes as usize
+    }
+
+    pub(crate) fn blocks(&self) -> u64 {
+        self.controller.namespace.size_blocks
+    }
+
+    fn fits(&self, lba: u64, len: usize) -> bool {
+        let size = self.block_bytes();
+        len == size && size <= PAGE_BYTES && lba < self.blocks()
+    }
+
+    pub(crate) fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), &'static str> {
+        if !self.fits(lba, block.len()) {
+            return Err("read_shape");
+        }
+        let page = self.frames.page(DATA_A);
+        page.fill(MARK);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
+        self.controller.io.require(regs, "read_failed", |cid| {
+            layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
+        })?;
+        block.copy_from_slice(&page[..block.len()]);
+        self.reads += 1;
+        Ok(())
+    }
+
+    pub(crate) fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), &'static str> {
+        if !self.fits(lba, block.len()) {
+            return Err("write_shape");
+        }
+        let page = self.frames.page(DATA_C);
+        page.fill(MARK);
+        page[..block.len()].copy_from_slice(block);
+        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_C]);
+        self.controller.io.require(regs, "write_failed", |cid| {
+            layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1)
+        })?;
+        self.writes += 1;
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
+        let regs = self.controller.regs;
+        self.controller
+            .io
+            .require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
+        self.flushes += 1;
+        Ok(())
+    }
 }

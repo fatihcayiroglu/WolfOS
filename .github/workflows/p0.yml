@@ -323,6 +323,10 @@ jobs:
         run: make nvme-driver-smoke
       - name: NVMe I/O completions reaped by an MSI-X handler on a chosen AP, vector moved while masked, admin completions signalled (3 and 4 vCPUs)
         run: make nvme-msix-ap-smoke
+      - name: A/B boot decision on a real disk; the NVMe driver core reads a GPT boot volume, both images are measured and, with no provisioned keys, refused (Recovery, nothing written)
+        run: make nvme-boot-volume-smoke
+      - name: WolfFS on the NVMe namespace across six boots; power cut at chosen writes (garbage, half and whole writes) leaves exactly the old or the new state; a seventh boot uses it through the VFS /data/ mount; host reads the disk image itself
+        run: make nvme-wolffs-smoke
       - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
         run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
