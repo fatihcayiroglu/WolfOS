@@ -167,6 +167,8 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod display_mode_policy;
+#[allow(dead_code)]
+mod display_scale;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
