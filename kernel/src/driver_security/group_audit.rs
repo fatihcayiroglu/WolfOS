@@ -996,7 +996,6 @@ pub(super) mod fake {
                         (command & 0xffff) | (FakePort::of(Some(f)).dwords[1] & 0xffff_0000)
                     }
                     0x0c => f.header,
-                    0x18 => f.bridge_buses,
                     other => FakePort::of(Some(f)).dwords[usize::from(other / 4)],
                 };
             }

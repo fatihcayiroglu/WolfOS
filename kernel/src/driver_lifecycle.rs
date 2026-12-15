@@ -12,6 +12,7 @@
 //! be loaded or restarted.
 
 use super::driver_release::DriverReleaseStore;
+use super::register_readback::{verify_registers, MmioRead32, RegisterCheck, RegisterRefusal};
 use super::group_audit::{
     bus_master_state, interrupt_mask_state, quiesce_state, BusMasterState, InterruptMaskState,
     PciConfigRead, QuiesceState,
@@ -168,6 +169,16 @@ pub(crate) enum LifecycleError {
     /// The PCI Express function reports Transactions Pending. The step
     /// stays open; the caller may read again later.
     TransactionsPending,
+    /// The registers-configured step, on init and on teardown, is
+    /// recorded only by the supervisor's own read of the registers the
+    /// driver names ([`DriverInstance::confirm_registers`]), never by a
+    /// bare report (ADR-0192).
+    RegistersNeedReadback,
+    /// The window lease is not a live `Memory` claim of this function
+    /// in the ledger given. Nothing was read.
+    RegisterWindowInvalid,
+    /// The readback refused; the step stays open.
+    RegisterReadback(RegisterRefusal),
 }
 
 /// One driver bound to one PCI function. Not `Clone`: there is exactly
@@ -293,6 +304,9 @@ impl DriverInstance {
         }
         if step == InitStep::DeviceQuiesced {
             return Err(LifecycleError::QuiesceNeedsReadback);
+        }
+        if step == InitStep::RegistersConfigured {
+            return Err(LifecycleError::RegistersNeedReadback);
         }
         self.record_init_step(step)
     }
@@ -425,6 +439,57 @@ impl DriverInstance {
         }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(InitStep::DeviceQuiesced).map_err(LifecycleError::Journal),
+            None => Err(LifecycleError::WrongPhase(self.phase)),
+        }
+    }
+
+    /// Records the registers-configured step, on init or on teardown,
+    /// only when the supervisor reads every named register of this
+    /// function back with its expected bits (ADR-0192). `window` must be
+    /// this function's live `Memory` lease in `ledger`, based at one of
+    /// its own memory BARs; the expectations are the driver's (the
+    /// configured values on init, the reset values on teardown). Out of
+    /// order, the journal refuses before any read.
+    pub(super) fn confirm_registers<const N: usize>(
+        &mut self,
+        ledger: &ResourceLedger<N>,
+        window: ResourceLease,
+        config: &impl PciConfigRead,
+        mmio: &impl MmioRead32,
+        checks: &[RegisterCheck],
+    ) -> Result<(), LifecycleError> {
+        let in_order = match self.phase {
+            Phase::Loading => INIT_SEQUENCE.get(self.applied) == Some(&InitStep::RegistersConfigured),
+            Phase::Stopping => self.next_teardown() == Some(InitStep::RegistersConfigured),
+            phase => return Err(LifecycleError::WrongPhase(phase)),
+        };
+        if !in_order {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        }
+        let device = self.device;
+        if window.owner() != device || !ledger.owns(window) {
+            return Err(LifecycleError::RegisterWindowInvalid);
+        }
+        let Some((base, length)) = ledger.memory_of(window) else {
+            return Err(LifecycleError::RegisterWindowInvalid);
+        };
+        verify_registers(
+            config,
+            mmio,
+            device.segment,
+            device.bus,
+            device.device,
+            device.function,
+            base,
+            length,
+            checks,
+        )
+        .map_err(LifecycleError::RegisterReadback)?;
+        if self.phase == Phase::Loading {
+            return self.record_init_step(InitStep::RegistersConfigured);
+        }
+        match self.teardown.as_mut() {
+            Some(plan) => plan.record_completed(InitStep::RegistersConfigured).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
         }
     }
@@ -676,6 +741,9 @@ impl DriverInstance {
         if step == InitStep::DeviceQuiesced {
             return Err(LifecycleError::QuiesceNeedsReadback);
         }
+        if step == InitStep::RegistersConfigured {
+            return Err(LifecycleError::RegistersNeedReadback);
+        }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
@@ -873,6 +941,36 @@ fn same_function(domain: PciDevice, device: PciLocation) -> bool {
         && domain.function == device.function
 }
 
+/// A memory BAR the host-test fixtures put at BAR0 of every function.
+#[cfg(test)]
+pub(crate) const HOST_TEST_BAR: u64 = 0xfebf_0000;
+
+#[cfg(test)]
+impl DriverInstance {
+    /// The registers step, on init or teardown, confirmed by a readback
+    /// of one register at the fixture BAR: bit 0 set when configured,
+    /// clear once reset. The window lease lives in a throwaway ledger.
+    pub(crate) fn host_test_confirm_registers(&mut self, configured: bool) -> Result<(), LifecycleError> {
+        use super::group_audit::fake::{FakeConfig, FakeFunction};
+        use super::register_readback::fake::FakeMmio;
+        static BARS: &[(u16, u32)] = &[(0x10, HOST_TEST_BAR as u32)];
+        static SET: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x1)];
+        static CLEAR: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x0)];
+        let device = self.device;
+        let mut ledger = ResourceLedger::<1>::new();
+        let window = ledger
+            .claim(device, super::HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 })
+            .unwrap();
+        let mut function = FakeFunction::endpoint(device.segment, device.bus, device.device, device.function);
+        function.command = 0x402;
+        function.overrides = BARS;
+        let mmio = FakeMmio::new(if configured { SET } else { CLEAR });
+        let expected = u32::from(configured);
+        let checks = [RegisterCheck { offset: 0, mask: 0x1, expected }];
+        self.confirm_registers(&ledger, window, &FakeConfig::new(&[function]), &mmio, &checks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{AuthorizationEvidence, DmaIsolationEvidence, HardwareResource};
@@ -920,6 +1018,16 @@ mod tests {
         instance.confirm_device_quiesced(&config_for(instance.device(), 0x400)).unwrap();
     }
 
+    /// The registers init step, confirmed by the supervisor's readback.
+    fn configure(instance: &mut DriverInstance) {
+        instance.host_test_confirm_registers(true).unwrap();
+    }
+
+    /// The registers teardown step, confirmed by a readback of the reset value.
+    fn reset(instance: &mut DriverInstance) {
+        instance.host_test_confirm_registers(false).unwrap();
+    }
+
     std::thread_local! {
         /// Each test thread's interrupt-vector ledger for handler steps.
         static VECTORS: core::cell::RefCell<ResourceLedger<64>> = core::cell::RefCell::new(ResourceLedger::new());
@@ -952,7 +1060,7 @@ mod tests {
     fn first_four(instance: &mut DriverInstance) {
         mask(instance);
         quiesce(instance);
-        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        configure(instance);
         install(instance);
     }
 
@@ -969,6 +1077,8 @@ mod tests {
                 install(instance);
             } else if step == InitStep::DeviceQuiesced {
                 quiesce(instance);
+            } else if step == InitStep::RegistersConfigured {
+                configure(instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -1051,6 +1161,8 @@ mod tests {
                 install(&mut instance);
             } else if step == InitStep::DeviceQuiesced {
                 quiesce(&mut instance);
+            } else if step == InitStep::RegistersConfigured {
+                configure(&mut instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -1095,6 +1207,8 @@ mod tests {
                 remove(instance);
             } else if step == InitStep::DeviceQuiesced {
                 quiesce(instance);
+            } else if step == InitStep::RegistersConfigured {
+                reset(instance);
             } else {
                 instance.record_teardown(step).unwrap();
             }
@@ -1871,7 +1985,7 @@ mod tests {
         );
         assert_eq!(unread.command_reads[0].get(), 0);
         quiesce(&mut instance);
-        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        configure(&mut instance);
         install(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         enable(&mut instance);
@@ -1897,7 +2011,7 @@ mod tests {
         let domain = instance.attached_domain().unwrap();
         instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
         remove(&mut instance);
-        instance.record_teardown(InitStep::RegistersConfigured).unwrap();
+        reset(&mut instance);
         quiesce(&mut instance);
         assert_eq!(instance.next_teardown(), Some(InitStep::InterruptsMasked));
         assert_eq!(
@@ -1982,7 +2096,7 @@ mod tests {
         // Every refusal left the step open.
         assert_eq!(instance.applied, 1);
         assert_eq!(
-            instance.record_init(InitStep::RegistersConfigured),
+            instance.host_test_confirm_registers(true),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         instance.confirm_device_quiesced(&express_at(0x400, 0x0000_2810)).unwrap();
@@ -1993,7 +2107,7 @@ mod tests {
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         assert_eq!(unread.command_reads[0].get(), 0);
-        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        configure(&mut instance);
         install(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         enable(&mut instance);
@@ -2014,7 +2128,7 @@ mod tests {
         let domain = instance.attached_domain().unwrap();
         instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
         remove(&mut instance);
-        instance.record_teardown(InitStep::RegistersConfigured).unwrap();
+        reset(&mut instance);
         assert_eq!(
             instance.record_teardown(InitStep::DeviceQuiesced),
             Err(LifecycleError::QuiesceNeedsReadback),
@@ -2035,12 +2149,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registers_are_read_back_through_the_functions_own_bar_on_init_and_teardown() {
+        use super::super::register_readback::fake::FakeMmio;
+        static BARS: &[(u16, u32)] = &[(0x10, HOST_TEST_BAR as u32)];
+        static SET: &[(u64, u32)] = &[(HOST_TEST_BAR + 0x40, 0x0003_0001)];
+        static CLEAR: &[(u64, u32)] = &[(HOST_TEST_BAR + 0x40, 0)];
+        let checks = [RegisterCheck { offset: 0x40, mask: 0x0003_0001, expected: 0x0003_0001 }];
+        let cleared = [RegisterCheck { offset: 0x40, mask: 0x0003_0001, expected: 0 }];
+        let mut function = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        function.command = 0x402;
+        function.overrides = BARS;
+        let config = FakeConfig::new(&[function]);
+        let other = PciLocation { device: 4, ..DEVICE };
+        let mut ledger = ResourceLedger::<4>::new();
+        let window = ledger.claim(DEVICE, HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 }).unwrap();
+        let foreign = ledger.claim(other, HardwareResource::Memory { base: 0xfec0_0000, length: 0x1000 }).unwrap();
+        let port = ledger.claim(DEVICE, HardwareResource::IoPort { base: 0xc000, length: 0x40 }).unwrap();
+        let mut elsewhere = ResourceLedger::<1>::new();
+        let theirs = elsewhere
+            .claim(DEVICE, HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 })
+            .unwrap();
+
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        mask(&mut instance);
+        quiesce(&mut instance);
+        // A bare report of the step is refused.
+        assert_eq!(
+            instance.record_init(InitStep::RegistersConfigured),
+            Err(LifecycleError::RegistersNeedReadback),
+        );
+        // Windows that are not this function's live memory lease in this
+        // ledger are refused before anything is read.
+        let set = FakeMmio::new(SET);
+        for lease in [foreign, port, theirs] {
+            assert_eq!(
+                instance.confirm_registers(&ledger, lease, &config, &set, &checks),
+                Err(LifecycleError::RegisterWindowInvalid),
+            );
+        }
+        assert_eq!(set.reads.get(), 0);
+        assert_eq!(config.command_reads[0].get(), 0);
+        // A register that does not hold the driver's value leaves the step open.
+        let clear = FakeMmio::new(CLEAR);
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &clear, &checks),
+            Err(LifecycleError::RegisterReadback(RegisterRefusal::Mismatch { index: 0, read: 0 })),
+        );
+        assert_eq!(instance.applied, 2);
+        instance.confirm_registers(&ledger, window, &config, &set, &checks).unwrap();
+        assert_eq!(instance.applied, 3);
+        // Once applied, a second confirmation is out of order and reads nothing.
+        let unread = FakeMmio::new(SET);
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &unread, &checks),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(unread.reads.get(), 0);
+        install(&mut instance);
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &set, &checks),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+
+        instance.stop(StopCause::Unload, 1).unwrap();
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &unread, &cleared),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(unread.reads.get(), 0);
+        disable(&mut instance);
+        let domain = instance.attached_domain().unwrap();
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+        remove(&mut instance);
+        assert_eq!(
+            instance.record_teardown(InitStep::RegistersConfigured),
+            Err(LifecycleError::RegistersNeedReadback),
+        );
+        // Teardown wants the reset value: a register still set is refused.
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &set, &cleared),
+            Err(LifecycleError::RegisterReadback(RegisterRefusal::Mismatch { index: 0, read: 0x0003_0001 })),
+        );
+        assert_eq!(instance.next_teardown(), Some(InitStep::RegistersConfigured));
+        // A released window is no longer this function's.
+        ledger.release(window).unwrap();
+        assert_eq!(
+            instance.confirm_registers(&ledger, window, &config, &clear, &cleared),
+            Err(LifecycleError::RegisterWindowInvalid),
+        );
+        let window = ledger.claim(DEVICE, HardwareResource::Memory { base: HOST_TEST_BAR, length: 0x1000 }).unwrap();
+        instance.confirm_registers(&ledger, window, &config, &clear, &cleared).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::DeviceQuiesced));
+    }
+
     /// Loading instance on `DEVICE` with the steps before the handler done.
     fn before_handler() -> DriverInstance {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         mask(&mut instance);
         quiesce(&mut instance);
-        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        configure(&mut instance);
         instance
     }
 

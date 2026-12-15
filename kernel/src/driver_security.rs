@@ -1248,6 +1248,12 @@ mod dma_validator;
 #[allow(dead_code)]
 #[path = "driver_security/group_audit.rs"]
 mod group_audit;
+/// Supervisor readback of a driver's configured registers through the
+/// function's own memory BAR (ADR-0192). No production caller: no
+/// driver loads without keys and DMA isolation evidence.
+#[allow(dead_code)]
+#[path = "driver_security/register_readback.rs"]
+mod register_readback;
 
 /// PCIe capability walk and ACS path policy (ADR-0126). Pure and
 /// read-only; no production caller and no ECAM reader yet, so the
@@ -1537,6 +1543,25 @@ impl<const N: usize> ResourceLedger<N> {
                     if claim.owner == lease.owner
                         && claim.generation == lease.generation
             )
+    }
+
+    /// The `(base, length)` this live lease actually claims, read back
+    /// from the ledger claim itself. `None` for stale, foreign or
+    /// non-memory leases. The register readback (ADR-0192) bounds its
+    /// reads by this, never by a caller-supplied range.
+    pub(crate) fn memory_of(&self, lease: ResourceLease) -> Option<(u64, u64)> {
+        if lease.ledger_id != self.id {
+            return None;
+        }
+        match self.claims.get(lease.slot) {
+            Some(Some(claim)) if claim.owner == lease.owner && claim.generation == lease.generation => {
+                match claim.resource {
+                    HardwareResource::Memory { base, length } => Some((base, length)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The `(segment, domain)` this live lease actually claims, read
@@ -2348,7 +2373,7 @@ mod tests {
         masked.command = 0x400;
         instance.confirm_interrupts_masked(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
         instance.confirm_device_quiesced(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
-        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        instance.host_test_confirm_registers(true).unwrap();
         let vector_lease = ledger.claim(DEVICE_A, HardwareResource::Interrupt { vector: 0x45 }).unwrap();
         instance.record_handler_installed(&ledger, vector_lease).unwrap();
         assert_eq!(instance.vector(), Some(0x45));
