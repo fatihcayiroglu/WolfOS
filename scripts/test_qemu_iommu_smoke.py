@@ -83,7 +83,7 @@ UNDER_IR_LINES = (smoke.QI_ATTACH_LINE, smoke.TE_UNDER_IR, smoke.QI_COPY, smoke.
 UNDER_IR = "\n".join(UNDER_IR_LINES)
 
 READBACK_LINE = (
-    "WOLFOS_REGISTER_READBACK edu=00:02.0 decode_on_entry=1 decode_off_refused=1 matched=1 "
+    "WOLFOS_REGISTER_READBACK edu=00:02.0 reader=bar_window decode_on_entry=1 decode_off_refused=1 matched=1 "
     "mismatch_refused=1 foreign_window_refused=1 overlong_refused=1 mmio_reads=4 command_restored=1"
 )
 
@@ -667,13 +667,16 @@ class TestIommuSmoke(unittest.TestCase):
         for reads in ("0", "2", "6"):
             broken = COMPLETE_SERIAL.replace("mmio_reads=4", f"mmio_reads={reads}")
             self.assertNotEqual(self.run_with_serial(broken), 0, reads)
-        other = COMPLETE_SERIAL.replace("edu=00:02.0 decode_on_entry", "edu=00:03.0 decode_on_entry")
+        other = COMPLETE_SERIAL.replace("edu=00:02.0 reader=", "edu=00:03.0 reader=")
         self.assertNotEqual(self.run_with_serial(other), 0)
         twice = COMPLETE_SERIAL.replace(READBACK_LINE, READBACK_LINE + "\n" + READBACK_LINE)
         self.assertNotEqual(self.run_with_serial(twice), 0)
         late = COMPLETE_SERIAL.replace(READBACK_LINE + "\n", "").replace(
             "WOLFOS_BOOT_OK", "WOLFOS_BOOT_OK\n" + READBACK_LINE)
         self.assertNotEqual(self.run_with_serial(late), 0)
+        # The smoke-only reader is not the kernel's BAR window.
+        smoke_reader = COMPLETE_SERIAL.replace("reader=bar_window", "reader=mapped_slot")
+        self.assertNotEqual(self.run_with_serial(smoke_reader), 0)
         trailing = COMPLETE_SERIAL.replace(READBACK_LINE, READBACK_LINE + " extra=1")
         self.assertNotEqual(self.run_with_serial(trailing), 0)
 

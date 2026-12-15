@@ -94,7 +94,7 @@ said so without the device agreeing", not "the driver is correct".
   register snapshot, with all of these: decode off refused with no MMIO
   read, a match, a mismatch reporting 0x010000ed, a window other than the
   BAR refused, an offset past the window refused, exactly 4 MMIO reads, and
-  the command word restored. The QEMU-only reader is not a production
-  `MmioRead32`.
+  the command word restored. Reads go through the kernel's read-only BAR
+  window (ADR-0193).
 - No physical hardware. There is no production caller: no driver loads
   while the trusted key lists are empty and DMA isolation evidence denies all.

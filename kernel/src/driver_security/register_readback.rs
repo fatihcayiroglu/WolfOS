@@ -239,26 +239,19 @@ impl PciConfigRead for LegacyConfig {
     }
 }
 
-/// One mapped 4 KiB page of a memory BAR. Reads outside the page, or
-/// unaligned, are refused; every read is counted.
+/// Counts the dwords another reader returned.
 #[cfg(feature = "qemu-iommu-smoke")]
-struct MappedPage {
-    physical: u64,
-    mapped: *const u8,
+struct Counted<'a, M: MmioRead32> {
+    inner: &'a M,
     reads: core::cell::Cell<u32>,
 }
 
 #[cfg(feature = "qemu-iommu-smoke")]
-impl MmioRead32 for MappedPage {
+impl<M: MmioRead32> MmioRead32 for Counted<'_, M> {
     fn read_u32(&self, physical: u64) -> Option<u32> {
-        let offset = physical.checked_sub(self.physical)?;
-        if offset > 0x1000 - 4 || offset & 3 != 0 {
-            return None;
-        }
+        let value = self.inner.read_u32(physical)?;
         self.reads.set(self.reads.get() + 1);
-        // SAFETY: the caller mapped this page uncached, with no alias, for
-        // the whole call; the offset stays inside it and is aligned.
-        Some(u32::from_le(unsafe { self.mapped.add(offset as usize).cast::<u32>().read_volatile() }))
+        Some(value)
     }
 }
 
@@ -273,21 +266,20 @@ pub(crate) struct EduReadback {
     pub mmio_reads: u32,
 }
 
-/// QEMU-only (ADR-0192): runs `verify_registers` against EDU's BAR0. The
-/// caller has mapped exactly the first page of BAR0 at `mapped`, and calls
-/// `set_decode(false)` / `set_decode(true)` to turn Memory Space Enable off
-/// and on (returning whether the write read back). Nothing here writes a
-/// device register.
+/// QEMU-only (ADR-0192/0193): runs `verify_registers` against EDU's BAR0
+/// through `mmio`, the kernel's BAR reader. `set_decode(false)` and
+/// `set_decode(true)` turn Memory Space Enable off and on (returning
+/// whether the write read back). Nothing here writes a device register.
 #[cfg(feature = "qemu-iommu-smoke")]
 pub(crate) fn qemu_edu_readback(
     bus: u8,
     device: u8,
     function: u8,
     bar0: u64,
-    mapped: *const u8,
+    mmio: &impl MmioRead32,
     mut set_decode: impl FnMut(bool) -> bool,
 ) -> Option<EduReadback> {
-    let page = MappedPage { physical: bar0, mapped, reads: core::cell::Cell::new(0) };
+    let page = Counted { inner: mmio, reads: core::cell::Cell::new(0) };
     let verify = |base: u64, length: u64, checks: &[RegisterCheck]| {
         verify_registers(&LegacyConfig, &page, 0, bus, device, function, base, length, checks)
     };

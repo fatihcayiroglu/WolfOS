@@ -1973,10 +1973,10 @@ pub fn verify(
         .map(|address| address.as_u64()) == Some(register_base);
     let edu_mapping_ok = mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT))
         .map(|address| address.as_u64()) == Some(edu.bar0);
-    // ADR-0192: the supervisor's register readback, against EDU's own
-    // BAR0 while it is mapped. Memory Space Enable is turned off and on
+    // ADR-0192/0193: the supervisor's register readback, against EDU's own
+    // BAR0 through the kernel's read-only BAR window. Memory Space Enable is turned off and on
     // around it on EDU alone (bus mastering stays off) and then restored.
-    let readback_ok = edu_mapping_ok && register_readback_stage(pci_address, edu, EDU_TEST_SLOT as *const u8);
+    let readback_ok = edu_mapping_ok && register_readback_stage(hhdm, entries, pci_address, edu);
     let snapshot = if iommu_mapping_ok && edu_mapping_ok && readback_ok {
         // SAFETY: the live page is exactly one supervisor-only, NX, UC
         // register aperture with no HHDM alias. The wrapper bounds all reads.
@@ -2074,27 +2074,37 @@ pub fn verify(
 
 /// ADR-0192 stage: `verify_registers` against EDU's identification
 /// register at BAR0 offset 0, with each refusal it must make.
-fn register_readback_stage(address: pci::PciAddress, edu: pci::QemuEduConfig, mapped: *const u8) -> bool {
+fn register_readback_stage(
+    hhdm: u64,
+    entries: &[&Entry],
+    address: pci::PciAddress,
+    edu: pci::QemuEduConfig,
+) -> bool {
     const MEMORY_SPACE: u16 = 1 << 1;
     let decode_on_entry = edu.command & MEMORY_SPACE != 0;
+    let mmio = crate::bar_window::KernelMmioRead::new(hhdm, entries);
     let result = crate::driver_security::qemu_edu_readback(
         address.bus,
         address.device,
         address.function,
         edu.bar0,
-        mapped,
+        &mmio,
         |on| {
             let command = if on { edu.command | MEMORY_SPACE } else { edu.command & !MEMORY_SPACE };
             pci::qemu_edu_write_command(address, command)
         },
     );
     let restored = pci::qemu_edu_write_command(address, edu.command);
+    if mmio.rolled_back() {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL register_readback=bar_window_rollback");
+        return false;
+    }
     let Some(result) = result else {
         serial::write_line("WOLFOS_QEMU_IOMMU_FAIL register_readback=decode_write");
         return false;
     };
     serial::write_fmt(format_args!(
-        "WOLFOS_REGISTER_READBACK edu={:02x}:{:02x}.{} decode_on_entry={} decode_off_refused={} matched={} mismatch_refused={} foreign_window_refused={} overlong_refused={} mmio_reads={} command_restored={}\n",
+        "WOLFOS_REGISTER_READBACK edu={:02x}:{:02x}.{} reader=bar_window decode_on_entry={} decode_off_refused={} matched={} mismatch_refused={} foreign_window_refused={} overlong_refused={} mmio_reads={} command_restored={}\n",
         address.bus,
         address.device,
         address.function,

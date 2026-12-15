@@ -106,7 +106,7 @@ PROGRAM_TABLES = re.compile(rf"{PROGRAM} root=(0x[0-9a-f]{{1,16}}) context=(0x[0
 # an offset past the window. Two reads for the match and two for the
 # mismatch, none for any refusal before the reads.
 REGISTER_READBACK = re.compile(
-    r"WOLFOS_REGISTER_READBACK edu=00:02\.0 decode_on_entry=([01]) decode_off_refused=1 "
+    r"WOLFOS_REGISTER_READBACK edu=00:02\.0 reader=bar_window decode_on_entry=([01]) decode_off_refused=1 "
     r"matched=1 mismatch_refused=1 foreign_window_refused=1 overlong_refused=1 "
     r"mmio_reads=4 command_restored=1"
 )

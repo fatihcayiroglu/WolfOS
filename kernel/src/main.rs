@@ -299,6 +299,7 @@ mod acpi_tables;
 mod acpi_pm_timer;
 mod acpi_walk;
 mod ecam_window;
+mod bar_window;
 #[cfg(feature = "qemu-tpm-crb-smoke")]
 mod tpm_crb;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
