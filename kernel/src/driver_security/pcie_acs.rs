@@ -160,6 +160,52 @@ fn express_capability<C: ExtConfigRead>(cfg: &C) -> Result<(u16, PcieRole), AcsR
     Err(AcsRefusal::MalformedCapabilityList)
 }
 
+/// `PCI_EXP_FLAGS_SLOT` (0x0100) of the PCI Express Capabilities
+/// register, which is the high half of the capability's first dword.
+const EXP_FLAGS_SLOT: u32 = 0x0100 << 16;
+/// Slot Control (`PCI_EXP_SLTCTL` 0x18, low half) and Slot Status
+/// (`PCI_EXP_SLTSTA` 0x1a, high half) share one dword.
+const EXP_SLTCTL: u16 = 0x18;
+/// Slot Status' Presence Detect State (`PCI_EXP_SLTSTA_PDS` 0x0040).
+const EXP_SLTSTA_PDS: u32 = 0x0040 << 16;
+
+/// What a port's slot reports about the card below it (ADR-0196).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SlotPresence {
+    /// Not a downstream-facing port, or one without a slot: the port
+    /// says nothing about presence.
+    NoSlot,
+    /// Presence Detect State clear: the slot is empty.
+    Empty,
+    /// Presence Detect State set: a card is in the slot.
+    Occupied,
+}
+
+/// Read a downstream-facing port's Presence Detect State. Slot registers
+/// exist only on a Root Port, a Downstream Port or a PCI/PCI-X to PCI
+/// Express bridge with "Slot implemented" set (Linux 6.12 `access.c`
+/// `pcie_cap_has_sltctl` with `drivers/pci/pci.h` `pcie_downstream_port`;
+/// QEMU 8.2.2 `pcie_cap_slot_init` sets the flag for its root port).
+/// Uses only the first 256 bytes. Reads only; never writes Slot Control
+/// or clears a Slot Status bit.
+pub(crate) fn slot_presence<C: ExtConfigRead>(cfg: &C) -> Result<SlotPresence, AcsRefusal> {
+    let (pointer, role) = express_capability(cfg)?;
+    if !matches!(role, PcieRole::RootPort | PcieRole::DownstreamPort | PcieRole::PciToPcieBridge) {
+        return Ok(SlotPresence::NoSlot);
+    }
+    if pointer + EXP_SLTCTL + 4 > CFG_SPACE_SIZE {
+        return Err(AcsRefusal::MalformedCapabilityList);
+    }
+    if cfg.read_u32(pointer) & EXP_FLAGS_SLOT == 0 {
+        return Ok(SlotPresence::NoSlot);
+    }
+    let slot = cfg.read_u32(pointer + EXP_SLTCTL);
+    if slot == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    Ok(if slot & EXP_SLTSTA_PDS != 0 { SlotPresence::Occupied } else { SlotPresence::Empty })
+}
+
 /// Whether a function can issue requests under requester IDs other
 /// than its own through Phantom Functions (ADR-0133).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

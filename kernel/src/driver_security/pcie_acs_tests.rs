@@ -277,3 +277,53 @@ fn transactions_pending_comes_from_device_status_only() {
     assert_eq!(pending_transactions(&at(0xf4)), Ok(PendingTransactions::Clear));
     assert_eq!(pending_transactions(&at(0xf8)), Err(AcsRefusal::MalformedCapabilityList));
 }
+
+#[test]
+fn slot_presence_is_read_only_from_a_downstream_port_with_a_slot() {
+    let with_slot = |kind: u8, status: u16| {
+        let mut port = Fake::port(kind, None);
+        port.dwords[0x50 / 4] |= EXP_FLAGS_SLOT;
+        port.dwords[(0x50 + 0x18) / 4] = u32::from(status) << 16 | 0x03c0;
+        port
+    };
+    for kind in [0x4, 0x6, 0x8] {
+        assert_eq!(slot_presence(&with_slot(kind, 0x0040)), Ok(SlotPresence::Occupied), "{kind}");
+        assert_eq!(slot_presence(&with_slot(kind, 0x0000)), Ok(SlotPresence::Empty), "{kind}");
+        // Other status bits (presence changed, link state changed, ...)
+        // do not stand for presence.
+        assert_eq!(slot_presence(&with_slot(kind, 0xffbf)), Ok(SlotPresence::Empty), "{kind}");
+        // Slot Control bits in the low half are not presence either.
+        let mut control = with_slot(kind, 0);
+        control.dwords[(0x50 + 0x18) / 4] = 0x0040;
+        assert_eq!(slot_presence(&control), Ok(SlotPresence::Empty), "{kind}");
+    }
+    // Upstream ports, endpoints and other roles have no slot registers,
+    // even with the flag set.
+    for kind in [0x0, 0x1, 0x5, 0x7, 0x9, 0xa] {
+        assert_eq!(slot_presence(&with_slot(kind, 0x0000)), Ok(SlotPresence::NoSlot), "{kind}");
+    }
+    // A port without "Slot implemented" says nothing.
+    let mut no_flag = Fake::port(0x4, None);
+    no_flag.dwords[(0x50 + 0x18) / 4] = 0;
+    assert_eq!(slot_presence(&no_flag), Ok(SlotPresence::NoSlot));
+    // An all-ones slot dword is unreadable, not empty.
+    let mut unreadable = with_slot(0x4, 0);
+    unreadable.dwords[(0x50 + 0x18) / 4] = u32::MAX;
+    assert_eq!(slot_presence(&unreadable), Err(AcsRefusal::Absent));
+    // An absent port and a conventional function refuse.
+    assert_eq!(slot_presence(&Fake { dwords: [u32::MAX; 1024] }), Err(AcsRefusal::Absent));
+    let mut conventional = Fake::port(0x4, None);
+    conventional.dwords[1] = 0;
+    assert_eq!(slot_presence(&conventional), Err(AcsRefusal::NotPcie));
+    // A capability placed so high its slot dword leaves the 256-byte
+    // space is malformed.
+    let mut high = Fake::port(0x4, None);
+    high.dwords[0x40 / 4] = 0x05 | (0xec << 8);
+    high.dwords[0xec / 4] = u32::from(CAP_ID_EXP) | (0x4 << 20) | (0x2 << 16) | EXP_FLAGS_SLOT;
+    assert_eq!(slot_presence(&high), Err(AcsRefusal::MalformedCapabilityList));
+    let mut edge = Fake::port(0x4, None);
+    edge.dwords[0x40 / 4] = 0x05 | (0xe4 << 8);
+    edge.dwords[0xe4 / 4] = u32::from(CAP_ID_EXP) | (0x4 << 20) | (0x2 << 16) | EXP_FLAGS_SLOT;
+    edge.dwords[(0xe4 + 0x18) / 4] = 0x0040 << 16;
+    assert_eq!(slot_presence(&edge), Ok(SlotPresence::Occupied));
+}

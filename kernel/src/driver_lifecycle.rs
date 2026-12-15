@@ -15,8 +15,8 @@ use super::driver_release::DriverReleaseStore;
 use super::register_readback::{verify_registers, MmioRead32, RegisterCheck, RegisterRefusal};
 use super::function_presence::{function_presence, FunctionPresence};
 use super::group_audit::{
-    bus_master_state, interrupt_mask_state, quiesce_state, BusMasterState, InterruptMaskState,
-    PciConfigRead, QuiesceState,
+    bus_master_state, function_removal, interrupt_mask_state, quiesce_state, BusMasterState,
+    FunctionRemoval, InterruptMaskState, PciConfigRead, QuiesceState,
 };
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciIdentity, PciLocation,
@@ -121,6 +121,11 @@ pub(crate) enum LifecycleError {
     /// A step's readback found no function, or another function, at the
     /// admitted address; nothing was recorded (ADR-0195).
     FunctionNotAdmitted(FunctionPresence),
+    /// [`DriverInstance::confirm_removed`] found no proof that the
+    /// function is gone: it answers, its slot reports a card, no slot is
+    /// above it, or the port could not be read. Nothing changed
+    /// (ADR-0196).
+    FunctionNotRemoved(FunctionRemoval),
     /// The handle is not the current epoch of a running instance.
     StaleEpoch,
     /// Bus mastering is recorded only by the supervisor's own read of
@@ -383,6 +388,50 @@ impl DriverInstance {
         plan.record_completed(InitStep::InterruptHandlerInstalled).map_err(LifecycleError::Journal)?;
         self.vector = None;
         Ok(())
+    }
+
+    /// Completes the next teardown step of a function that is proven
+    /// removed (ADR-0196): it reads all ones and the slot of the one
+    /// port above its bus reports no card, read by the supervisor
+    /// itself before and after. A removed function cannot master, raise
+    /// an interrupt or hold register state, so each readback step's
+    /// condition holds without its registers. The handler step still
+    /// needs the vector lease released first, and the DMA step still
+    /// needs its sealed receipt. Returns the step completed.
+    pub(super) fn confirm_removed<const N: usize>(
+        &mut self,
+        config: &impl PciConfigRead,
+        ledger: &ResourceLedger<N>,
+    ) -> Result<InitStep, LifecycleError> {
+        if self.phase != Phase::Stopping {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        let Some(step) = self.next_teardown() else {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        };
+        if step == InitStep::DmaDomainAttached {
+            return Err(LifecycleError::DmaStepNeedsEvidence);
+        }
+        if step == InitStep::InterruptHandlerInstalled {
+            let Some((lease, _)) = self.vector else {
+                return Err(LifecycleError::WrongPhase(self.phase));
+            };
+            if ledger.id() != lease.ledger_id() || ledger.owns(lease) {
+                return Err(LifecycleError::VectorStillClaimed);
+            }
+        }
+        match function_removal(config, self.device) {
+            FunctionRemoval::Removed => {}
+            other => return Err(LifecycleError::FunctionNotRemoved(other)),
+        }
+        let Some(plan) = self.teardown.as_mut() else {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        };
+        plan.record_completed(step).map_err(LifecycleError::Journal)?;
+        if step == InitStep::InterruptHandlerInstalled {
+            self.vector = None;
+        }
+        Ok(step)
     }
 
     /// Records the interrupts-masked step only when this instance's own
@@ -2585,5 +2634,80 @@ mod tests {
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(instance.confirm_bus_master_disabled(&replaced), Err(CHANGED));
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
+    }
+
+    /// The root port at 0:1c.0 above `DEVICE`'s bus, its slot empty or
+    /// occupied, and `DEVICE` itself gone.
+    fn unplugged(occupied: bool) -> FakeConfig {
+        FakeConfig::new(&[FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, DEVICE.bus, occupied)])
+    }
+
+    #[test]
+    fn a_removed_function_is_torn_down_only_on_the_supervisors_proof_of_removal() {
+        let mut instance = running(0);
+        let empty = unplugged(false);
+        assert_eq!(instance.check_presence(&empty, 1), Ok(FunctionPresence::Absent));
+        assert_eq!(instance.phase(), Phase::Stopping);
+        // The readbacks cannot finish a function that is gone.
+        assert_eq!(instance.confirm_bus_master_disabled(&empty), Err(ABSENT));
+
+        VECTORS.with(|ledger| {
+            let mut ledger = ledger.borrow_mut();
+            let mut completed = 0;
+            while let Some(step) = instance.next_teardown() {
+                if step == InitStep::DmaDomainAttached {
+                    assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::DmaStepNeedsEvidence));
+                    let domain = instance.attached_domain().unwrap();
+                    instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+                    continue;
+                }
+                if step == InitStep::InterruptHandlerInstalled {
+                    // The vector stays claimed until it is released.
+                    assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::VectorStillClaimed));
+                    let (lease, _) = instance.vector.unwrap();
+                    ledger.release(lease).unwrap();
+                }
+                // A card in the slot, or no slot above, proves nothing.
+                for (config, why) in [
+                    (unplugged(true), FunctionRemoval::SlotOccupied),
+                    (FakeConfig::new(&[]), FunctionRemoval::NoSlotAbove),
+                ] {
+                    assert_eq!(instance.confirm_removed(&config, &*ledger), Err(LifecycleError::FunctionNotRemoved(why)));
+                    assert_eq!(instance.next_teardown(), Some(step));
+                }
+                assert_eq!(instance.confirm_removed(&empty, &*ledger), Ok(step));
+                completed += 1;
+            }
+            assert_eq!(completed, INIT_SEQUENCE.len() - 1);
+            assert_eq!(instance.vector(), None);
+            assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::Journal(DriverError::InvalidInitialization)));
+        });
+        assert_eq!(instance.finish_stop(&ResourceLedger::<1>::new(), 2), Ok(Phase::Stopped));
+    }
+
+    #[test]
+    fn a_function_that_still_answers_is_not_torn_down_as_removed() {
+        let mut instance = running(0);
+        instance.stop(StopCause::Unload, 1).unwrap();
+        let answering = FakeConfig::new(&[
+            FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, DEVICE.bus, false),
+            FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function),
+        ]);
+        VECTORS.with(|ledger| {
+            let step = instance.next_teardown();
+            assert_eq!(
+                instance.confirm_removed(&answering, &*ledger.borrow()),
+                Err(LifecycleError::FunctionNotRemoved(FunctionRemoval::FunctionAnswers)),
+            );
+            assert_eq!(instance.next_teardown(), step);
+        });
+        // Not while running either.
+        let mut running = running(0);
+        VECTORS.with(|ledger| {
+            assert_eq!(
+                running.confirm_removed(&unplugged(false), &*ledger.borrow()),
+                Err(LifecycleError::WrongPhase(Phase::Running)),
+            );
+        });
     }
 }

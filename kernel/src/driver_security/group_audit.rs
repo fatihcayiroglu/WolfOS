@@ -59,8 +59,8 @@ use crate::acpi_tables::{
 };
 use super::PciLocation;
 use super::pcie_acs::{
-    AcsRefusal, ExtConfigRead, PathOrder, PendingTransactions, PhantomFunctions, audit_hop,
-    pending_transactions, phantom_functions,
+    AcsRefusal, ExtConfigRead, PathOrder, PendingTransactions, PhantomFunctions, SlotPresence, audit_hop,
+    pending_transactions, phantom_functions, slot_presence,
 };
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
@@ -657,6 +657,65 @@ pub(super) enum BusMasterState {
 /// Reads one function's Bus Master Enable (command register bit 2,
 /// PCI_COMMAND_MASTER in QEMU and Linux): the ID dword must show a
 /// present function and two command reads must agree.
+/// Whether a function is proven removed (ADR-0196).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FunctionRemoval {
+    /// The function does not answer and the slot of the port directly
+    /// above its bus reports no card, on reads before and after.
+    Removed,
+    /// The function answers configuration reads.
+    FunctionAnswers,
+    /// No port forwards the function's bus as its secondary bus (a root
+    /// bus), or that port has no slot: nothing reports presence.
+    NoSlotAbove,
+    /// The port's slot reports a card: the function may only be
+    /// unreachable (a link down, a reset), not gone.
+    SlotOccupied,
+    /// The address is malformed, the bridges cannot be scanned, more
+    /// than one bridge claims the bus, or the port cannot be read.
+    Unprovable,
+}
+
+/// Decide from the supervisor's own reads whether the function at
+/// `location` is removed: it reads all ones, the one bridge whose
+/// secondary bus is the function's bus is a downstream-facing PCI Express
+/// port with a slot whose Presence Detect State is clear, and the
+/// function still reads all ones after that. Reads only.
+pub(super) fn function_removal(config: &impl PciConfigRead, location: PciLocation) -> FunctionRemoval {
+    let PciLocation { segment, bus, device, function } = location;
+    if requester_id(bus, device, function).is_none() {
+        return FunctionRemoval::Unprovable;
+    }
+    if present(config.read_u32(segment, bus, device, function, CONFIG_ID)) {
+        return FunctionRemoval::FunctionAnswers;
+    }
+    let mut bridges = [Bridge { bus: 0, device: 0, function: 0, cardbus: false, secondary: 0, subordinate: 0 };
+        MAX_BRIDGES];
+    let Ok(count) = scan_bridges(config, segment, &mut bridges) else {
+        return FunctionRemoval::Unprovable;
+    };
+    let mut above = bridges[..count].iter().filter(|bridge| bridge.secondary == bus && bridge.forwards(bus));
+    let port = match (above.next(), above.next()) {
+        (None, _) => return FunctionRemoval::NoSlotAbove,
+        (Some(port), None) => *port,
+        (Some(_), Some(_)) => return FunctionRemoval::Unprovable,
+    };
+    if port.cardbus {
+        return FunctionRemoval::NoSlotAbove;
+    }
+    let slot = config.with_port(segment, port.bus, port.device, port.function, |port| slot_presence(port));
+    match slot {
+        Some(Ok(SlotPresence::Empty)) => {}
+        Some(Ok(SlotPresence::NoSlot)) => return FunctionRemoval::NoSlotAbove,
+        Some(Ok(SlotPresence::Occupied)) => return FunctionRemoval::SlotOccupied,
+        None | Some(Err(_)) => return FunctionRemoval::Unprovable,
+    }
+    if present(config.read_u32(segment, bus, device, function, CONFIG_ID)) {
+        return FunctionRemoval::FunctionAnswers;
+    }
+    FunctionRemoval::Removed
+}
+
 pub(super) fn bus_master_state(
     config: &impl PciConfigRead,
     segment: u16,
@@ -887,6 +946,26 @@ pub(super) mod fake {
         }
     }
 
+    impl FakeFunction {
+        /// A PCI Express root port forwarding only `secondary`, with a
+        /// slot implemented whose Presence Detect State reads `occupied`
+        /// (ADR-0196).
+        pub(in super::super) const fn root_port_with_slot(
+            segment: u16,
+            bus: u8,
+            device: u8,
+            function: u8,
+            secondary: u8,
+            occupied: bool,
+        ) -> Self {
+            const FLAGS: u32 = 0x10 | (4 << 20) | (0x2 << 16) | (0x0100 << 16);
+            let mut port = Self::bridge(segment, bus, device, function, secondary, secondary, Some((4, None)));
+            port.overrides =
+                if occupied { &[(0x50, FLAGS), (0x68, 0x0040 << 16)] } else { &[(0x50, FLAGS), (0x68, 0)] };
+            port
+        }
+    }
+
     /// A function's 4 KiB space as `pcie_acs` reads it: the PCI
     /// Express capability at 0x50 behind an MSI capability at 0x40,
     /// and ACS at 0x148 behind an AER header at 0x100.
@@ -1019,6 +1098,8 @@ mod tests {
         PathRefusal, MAX_PATH_DEPTH,
     };
     use super::super::pcie_acs::{AcsRefusal, PcieRole, PhantomFunctions, ACS_REQUIRED, ACS_UF};
+    use super::{function_removal, FunctionRemoval, PciConfigRead};
+    use super::super::PciLocation;
 
     const SEGMENT: u16 = 2;
     const BASE: u64 = 0xfed9_0000;
@@ -1842,5 +1923,115 @@ mod tests {
                 Unreadable,
             );
         }
+    }
+
+    /// The root port at 0:1c.0 above bus 3, with a slot.
+    const fn slot_port(occupied: bool) -> FakeFunction {
+        FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, 3, occupied)
+    }
+
+    const REMOVED: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
+
+    #[test]
+    fn a_function_is_removed_only_when_the_slot_above_it_reports_no_card() {
+        let config = FakeConfig::new(&[slot_port(false)]);
+        assert_eq!(function_removal(&config, REMOVED), FunctionRemoval::Removed);
+        assert_eq!(config.writes.get(), 0);
+
+        let occupied = FakeConfig::new(&[slot_port(true)]);
+        assert_eq!(function_removal(&occupied, REMOVED), FunctionRemoval::SlotOccupied);
+
+        let answering = FakeConfig::new(&[slot_port(false), FakeFunction::endpoint(0, 3, 0, 0)]);
+        assert_eq!(function_removal(&answering, REMOVED), FunctionRemoval::FunctionAnswers);
+    }
+
+    #[test]
+    fn without_a_slot_or_a_readable_port_nothing_proves_removal() {
+        // Root bus: no bridge forwards bus 0.
+        let root = FakeConfig::new(&[slot_port(false)]);
+        let on_root = PciLocation { segment: 0, bus: 0, device: 5, function: 0 };
+        assert_eq!(function_removal(&root, on_root), FunctionRemoval::NoSlotAbove);
+
+        // A port with no slot implemented.
+        let no_slot = FakeConfig::new(&[FakeFunction::bridge(0, 0, 0x1c, 0, 3, 3, Some((4, None)))]);
+        assert_eq!(function_removal(&no_slot, REMOVED), FunctionRemoval::NoSlotAbove);
+
+        // A port whose empty slot leads to bus 2, with bus 3 further
+        // down, is not the port directly above bus 3.
+        let mut upstream = FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, 2, false);
+        upstream.bridge_buses = (3 << 16) | (2 << 8);
+        let deeper = FakeConfig::new(&[upstream]);
+        assert_eq!(function_removal(&deeper, REMOVED), FunctionRemoval::NoSlotAbove);
+
+        // Extended configuration unreachable.
+        let mut unreachable = FakeConfig::new(&[slot_port(false)]);
+        unreachable.extended = false;
+        assert_eq!(function_removal(&unreachable, REMOVED), FunctionRemoval::Unprovable);
+
+        // Two ports claim the same secondary bus.
+        let mut twin = slot_port(false);
+        twin.device = 0x1d;
+        let ambiguous = FakeConfig::new(&[slot_port(false), twin]);
+        assert_eq!(function_removal(&ambiguous, REMOVED), FunctionRemoval::Unprovable);
+
+        // An address outside the bus.
+        let outside = PciLocation { segment: 0, bus: 3, device: 32, function: 0 };
+        assert_eq!(function_removal(&root, outside), FunctionRemoval::Unprovable);
+
+        // A CardBus bridge has no PCI Express slot, whatever it serves.
+        let mut cardbus = slot_port(false);
+        cardbus.header = 2 << 16;
+        assert_eq!(function_removal(&FakeConfig::new(&[cardbus]), REMOVED), FunctionRemoval::NoSlotAbove);
+    }
+
+    /// Serves all ones for the first `absent_reads` identity reads of
+    /// `REMOVED`, then the function: one that arrives during the check.
+    struct Arriving {
+        inner: FakeConfig,
+        absent_reads: u32,
+        id_reads: core::cell::Cell<u32>,
+    }
+
+    impl PciConfigRead for Arriving {
+        type Port = <FakeConfig as PciConfigRead>::Port;
+
+        fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+            let target = PciLocation { segment, bus, device, function } == REMOVED;
+            if target && offset == 0 {
+                let reads = self.id_reads.get();
+                self.id_reads.set(reads + 1);
+                if reads < self.absent_reads {
+                    return u32::MAX;
+                }
+            }
+            self.inner.read_u32(segment, bus, device, function, offset)
+        }
+
+        fn with_port<R>(
+            &self,
+            segment: u16,
+            bus: u8,
+            device: u8,
+            function: u8,
+            check: impl FnOnce(&Self::Port) -> R,
+        ) -> Option<R> {
+            self.inner.with_port(segment, bus, device, function, check)
+        }
+    }
+
+    #[test]
+    fn a_function_that_answers_on_either_read_is_not_removed() {
+        // Answering at once, with no slot above: the answer decides.
+        let on_root = FakeConfig::new(&[FakeFunction::endpoint(0, 0, 5, 0)]);
+        let location = PciLocation { segment: 0, bus: 0, device: 5, function: 0 };
+        assert_eq!(function_removal(&on_root, location), FunctionRemoval::FunctionAnswers);
+
+        // Arriving after the first read, behind an empty slot.
+        let arriving = Arriving {
+            inner: FakeConfig::new(&[slot_port(false), FakeFunction::endpoint(0, 3, 0, 0)]),
+            absent_reads: 1,
+            id_reads: core::cell::Cell::new(0),
+        };
+        assert_eq!(function_removal(&arriving, REMOVED), FunctionRemoval::FunctionAnswers);
     }
 }
