@@ -52,6 +52,9 @@ const EXT_CAP_ID_ACS: u16 = 0x0d;
 /// the start of the PCI Express capability.
 const EXP_DEVCTL: u16 = 0x08;
 const EXP_DEVCTL_PHANTOM: u32 = 0x0200;
+/// Device Status' Transactions Pending (`PCI_EXP_DEVSTA_TRPND` 0x0020
+/// at `PCI_EXP_DEVSTA` 0x0a), as the high half of the Device Control dword.
+const EXP_DEVSTA_TRPND: u32 = 0x0020 << 16;
 const ACS_CAP: u16 = 0x04;
 
 /// Legacy list: at most 48 entries fit between 0x40 and 0x100.
@@ -193,6 +196,42 @@ pub(crate) fn phantom_functions<C: ExtConfigRead>(cfg: &C) -> Result<PhantomFunc
         Ok(PhantomFunctions::Enabled)
     } else {
         Ok(PhantomFunctions::Disabled)
+    }
+}
+
+/// Whether a function still has non-posted requests outstanding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PendingTransactions {
+    /// No PCI Express capability: conventional PCI reports nothing,
+    /// so only Bus Master Enable can speak for it.
+    Conventional,
+    /// Device Status' Transactions Pending is clear.
+    Clear,
+    /// Device Status' Transactions Pending is set.
+    Pending,
+}
+
+/// Read Transactions Pending from Device Status (ADR-0189), the bit
+/// Linux 6.12's `pci_wait_for_pending_transaction` polls before a
+/// function-level reset. Uses only the first 256 bytes and never
+/// writes; Device Status' write-one-to-clear bits stay untouched.
+pub(crate) fn pending_transactions<C: ExtConfigRead>(cfg: &C) -> Result<PendingTransactions, AcsRefusal> {
+    let pointer = match express_capability(cfg) {
+        Ok((pointer, _)) => pointer,
+        Err(AcsRefusal::NotPcie) => return Ok(PendingTransactions::Conventional),
+        Err(refusal) => return Err(refusal),
+    };
+    if pointer + EXP_DEVCTL + 4 > CFG_SPACE_SIZE {
+        return Err(AcsRefusal::MalformedCapabilityList);
+    }
+    let control_status = cfg.read_u32(pointer + EXP_DEVCTL);
+    if control_status == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    if control_status & EXP_DEVSTA_TRPND != 0 {
+        Ok(PendingTransactions::Pending)
+    } else {
+        Ok(PendingTransactions::Clear)
     }
 }
 

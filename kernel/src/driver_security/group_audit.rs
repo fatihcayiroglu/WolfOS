@@ -59,7 +59,8 @@ use crate::acpi_tables::{
 };
 use super::PciLocation;
 use super::pcie_acs::{
-    AcsRefusal, ExtConfigRead, PathOrder, PhantomFunctions, audit_hop, phantom_functions,
+    AcsRefusal, ExtConfigRead, PathOrder, PendingTransactions, PhantomFunctions, audit_hop,
+    pending_transactions, phantom_functions,
 };
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
@@ -765,6 +766,57 @@ pub(super) fn interrupt_mask_state(
     }
 }
 
+/// Whether one function is quiet as its own configuration space can
+/// show it (ADR-0189): it cannot master the bus, cannot interrupt, and,
+/// on PCI Express, has no non-posted request outstanding. Engine state
+/// behind a device's own registers is not readable generically, so
+/// this is the part of "quiesced" every function can be held to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum QuiesceState {
+    Quiesced,
+    /// Bus Master Enable reads set.
+    BusMasterEnabled,
+    /// INTx, an MSI or an MSI-X capability can signal (ADR-0186).
+    InterruptsUnmasked,
+    /// Device Status' Transactions Pending reads set.
+    TransactionsPending,
+    /// Any of the reads proves nothing, or Bus Master Enable changed
+    /// between the first and the last read.
+    Unreadable,
+}
+
+/// Reads one function's quiet state without writing anything. Bus
+/// Master Enable is read first and last and must read clear both
+/// times, so a clear Transactions Pending is not taken from a function
+/// that started mastering again during the walk.
+pub(super) fn quiesce_state(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> QuiesceState {
+    match bus_master_state(config, segment, bus, device, function) {
+        BusMasterState::Disabled => {}
+        BusMasterState::Enabled => return QuiesceState::BusMasterEnabled,
+        BusMasterState::Unreadable => return QuiesceState::Unreadable,
+    }
+    match pending_transactions(&LegacyHeader { config, segment, bus, device, function }) {
+        Ok(PendingTransactions::Conventional | PendingTransactions::Clear) => {}
+        Ok(PendingTransactions::Pending) => return QuiesceState::TransactionsPending,
+        Err(_) => return QuiesceState::Unreadable,
+    }
+    match interrupt_mask_state(config, segment, bus, device, function) {
+        InterruptMaskState::Masked => {}
+        InterruptMaskState::Unmasked => return QuiesceState::InterruptsUnmasked,
+        InterruptMaskState::Unreadable => return QuiesceState::Unreadable,
+    }
+    match bus_master_state(config, segment, bus, device, function) {
+        BusMasterState::Disabled => QuiesceState::Quiesced,
+        BusMasterState::Enabled | BusMasterState::Unreadable => QuiesceState::Unreadable,
+    }
+}
+
 #[cfg(test)]
 pub(super) mod fake {
     use super::PciConfigRead;
@@ -784,6 +836,9 @@ pub(super) mod fake {
         pub command: u32,
         pub bridge_buses: u32,
         pub command_after_first: Option<u32>,
+        /// The command read (counted from 0) from which
+        /// `command_after_first` is served; 1 unless a test moves it.
+        pub command_change_at: u32,
         /// PCI Express Device/Port Type and optional ACS
         /// (capability, control); `None` is a conventional function.
         pub express: Option<(u8, Option<(u16, u16)>)>,
@@ -807,6 +862,7 @@ pub(super) mod fake {
                 command: 0,
                 bridge_buses: 0,
                 command_after_first: None,
+                command_change_at: 1,
                 express: None,
                 device_control: 0,
                 overrides: &[],
@@ -931,9 +987,9 @@ pub(super) mod fake {
                     0x04 => {
                         let reads = self.command_reads[index].get();
                         self.command_reads[index].set(reads + 1);
-                        let command = match (reads, f.command_after_first) {
-                            (0, _) | (_, None) => f.command,
-                            (_, Some(later)) => later,
+                        let command = match f.command_after_first {
+                            Some(later) if reads >= f.command_change_at => later,
+                            _ => f.command,
                         };
                         // Status (high half) as the port serves it,
                         // so the capability list is reachable.
@@ -959,7 +1015,7 @@ mod tests {
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
         audit_function_path, audit_group, audit_member_paths, bus_master_state, interrupt_mask_state,
-        phantom_state, BusMasterState, InterruptMaskState,
+        phantom_state, quiesce_state, BusMasterState, InterruptMaskState, QuiesceState,
         FirmwareIsolationGroup, GroupAuditRefusal,
         PathRefusal, MAX_PATH_DEPTH,
     };
@@ -1607,6 +1663,91 @@ mod tests {
         let config = FakeConfig::new(&[function]);
         assert_eq!(bus_master_state(&config, SEGMENT, 0, 3, 0), BusMasterState::Enabled);
         assert_eq!(config.writes.get(), 0);
+    }
+
+    fn quiet_of(function: FakeFunction) -> QuiesceState {
+        let config = FakeConfig::new(&[function]);
+        let state = quiesce_state(&config, SEGMENT, 0, 3, 0);
+        assert_eq!(config.writes.get(), 0);
+        state
+    }
+
+    #[test]
+    fn quiesce_state_needs_no_mastering_no_interrupts_and_nothing_pending() {
+        use QuiesceState::{BusMasterEnabled, InterruptsUnmasked, Quiesced, TransactionsPending, Unreadable};
+        // Conventional: Bus Master Enable and the interrupt sources decide.
+        let mut function = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        for (command, state) in [
+            (0x0400, Quiesced),
+            (0x0403, Quiesced),
+            (0x0404, BusMasterEnabled),
+            (0x0000, InterruptsUnmasked),
+            (0x0004, BusMasterEnabled),
+            (0xffff, Unreadable),
+        ] {
+            function.command = command;
+            assert_eq!(quiet_of(function), state, "{command:#x}");
+        }
+        // PCI Express: Transactions Pending (Device Status bit 5, the
+        // high half of the dword at capability + 0x08) must be clear.
+        let mut express = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        express.express = Some((0, None));
+        express.command = 0x400;
+        for (control_status, state) in [
+            (0x0000_0000, Quiesced),
+            (0x0020_0000, TransactionsPending),
+            (0x0027_2810, TransactionsPending),
+            // Other status and control bits do not matter.
+            (0x00df_ffff, Quiesced),
+            (0x0000_0020, Quiesced),
+            (0xffff_ffff, Unreadable),
+        ] {
+            express.device_control = control_status;
+            assert_eq!(quiet_of(express), state, "{control_status:#x}");
+        }
+        express.device_control = 0x0020_0000;
+        express.command = 0x404;
+        assert_eq!(quiet_of(express), BusMasterEnabled);
+        express.device_control = 0;
+        express.command = 0x400;
+        express.overrides = &[(0x40, 0x05 | (0x50 << 8) | (0x0001 << 16))];
+        assert_eq!(quiet_of(express), InterruptsUnmasked);
+        // A capability list that cannot be walked proves nothing, also
+        // when it breaks only after the PCI Express capability.
+        express.overrides = &[(0x34, 0x3c)];
+        assert_eq!(quiet_of(express), Unreadable);
+        express.overrides = &[(0x50, 0x10 | (0x62 << 8) | (0x2 << 16))];
+        assert_eq!(quiet_of(express), Unreadable);
+        // The PCI Express capability must leave room for Device Status
+        // inside the first 256 bytes.
+        express.overrides = &[(0x40, 0x05 | (0xf8 << 8)), (0xf8, 0x10 | (0x2 << 16))];
+        assert_eq!(quiet_of(express), Unreadable);
+        express.overrides = &[(0x40, 0x05 | (0xf4 << 8)), (0xf4, 0x10 | (0x2 << 16)), (0xfc, 0x0020_0000)];
+        assert_eq!(quiet_of(express), TransactionsPending);
+        // Bus Master Enable set again at any later read proves nothing.
+        for change_at in 1..=6 {
+            function.command = 0x400;
+            function.command_after_first = Some(0x404);
+            function.command_change_at = change_at;
+            assert_ne!(quiet_of(function), Quiesced, "{change_at}");
+            express.overrides = &[];
+            express.command_after_first = Some(0x404);
+            express.command_change_at = change_at;
+            assert_ne!(quiet_of(express), Quiesced, "express {change_at}");
+        }
+        function.command_change_at = 7;
+        assert_eq!(quiet_of(function), Quiesced);
+        express.command_change_at = 7;
+        assert_eq!(quiet_of(express), Quiesced);
+        // Absent or out-of-range functions prove nothing.
+        function.command_after_first = None;
+        function.id = 0x1234_ffff;
+        assert_eq!(quiet_of(function), Unreadable);
+        for (device, func) in [(32, 0), (3, 8)] {
+            let mut odd = FakeFunction::endpoint(SEGMENT, 0, device, func);
+            odd.command = 0x400;
+            assert_eq!(quiesce_state(&FakeConfig::new(&[odd]), SEGMENT, 0, device, func), Unreadable);
+        }
     }
 
     fn mask_of(function: FakeFunction) -> InterruptMaskState {

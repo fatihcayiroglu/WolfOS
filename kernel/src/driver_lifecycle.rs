@@ -13,7 +13,8 @@
 
 use super::driver_release::DriverReleaseStore;
 use super::group_audit::{
-    bus_master_state, interrupt_mask_state, BusMasterState, InterruptMaskState, PciConfigRead,
+    bus_master_state, interrupt_mask_state, quiesce_state, BusMasterState, InterruptMaskState,
+    PciConfigRead, QuiesceState,
 };
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLease,
@@ -152,6 +153,21 @@ pub(crate) enum LifecycleError {
     /// The heartbeat came after the deadline: the watchdog had already
     /// expired, so the instance is now stopping instead of renewed.
     HeartbeatLate,
+    /// The device-quiesced step, on init and on teardown, is recorded
+    /// only by the supervisor's own read of the function
+    /// ([`DriverInstance::confirm_device_quiesced`]), never by a bare
+    /// report (ADR-0189).
+    QuiesceNeedsReadback,
+    /// The function could not be read reliably, or Bus Master Enable
+    /// changed during the read. Nothing changed.
+    QuiesceUnreadable,
+    /// The function can still master the bus. The step stays open.
+    QuiesceBusMasterEnabled,
+    /// The function can still interrupt. The step stays open.
+    QuiesceInterruptsUnmasked,
+    /// The PCI Express function reports Transactions Pending. The step
+    /// stays open; the caller may read again later.
+    TransactionsPending,
 }
 
 /// One driver bound to one PCI function. Not `Clone`: there is exactly
@@ -275,6 +291,9 @@ impl DriverInstance {
         if step == InitStep::InterruptHandlerInstalled {
             return Err(LifecycleError::HandlerNeedsVectorLease);
         }
+        if step == InitStep::DeviceQuiesced {
+            return Err(LifecycleError::QuiesceNeedsReadback);
+        }
         self.record_init_step(step)
     }
 
@@ -369,6 +388,43 @@ impl DriverInstance {
         }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(InitStep::InterruptsMasked).map_err(LifecycleError::Journal),
+            None => Err(LifecycleError::WrongPhase(self.phase)),
+        }
+    }
+
+    /// Records the device-quiesced step only when this instance's own
+    /// PCI function reads back unable to master the bus, unable to
+    /// interrupt and, on PCI Express, with no transaction pending
+    /// (ADR-0189). While loading it is the step after the interrupt
+    /// mask; while stopping it is the step before the final mask, after
+    /// Bus Master Enable was confirmed clear. Out of order, the journal
+    /// refuses before any read. Device-specific engine state is not
+    /// readable generically and stays the driver's to reach.
+    pub(super) fn confirm_device_quiesced(
+        &mut self,
+        config: &impl PciConfigRead,
+    ) -> Result<(), LifecycleError> {
+        let in_order = match self.phase {
+            Phase::Loading => INIT_SEQUENCE.get(self.applied) == Some(&InitStep::DeviceQuiesced),
+            Phase::Stopping => self.next_teardown() == Some(InitStep::DeviceQuiesced),
+            phase => return Err(LifecycleError::WrongPhase(phase)),
+        };
+        if !in_order {
+            return Err(LifecycleError::Journal(DriverError::InvalidInitialization));
+        }
+        let device = self.device;
+        match quiesce_state(config, device.segment, device.bus, device.device, device.function) {
+            QuiesceState::Quiesced => {}
+            QuiesceState::BusMasterEnabled => return Err(LifecycleError::QuiesceBusMasterEnabled),
+            QuiesceState::InterruptsUnmasked => return Err(LifecycleError::QuiesceInterruptsUnmasked),
+            QuiesceState::TransactionsPending => return Err(LifecycleError::TransactionsPending),
+            QuiesceState::Unreadable => return Err(LifecycleError::QuiesceUnreadable),
+        }
+        if self.phase == Phase::Loading {
+            return self.record_init_step(InitStep::DeviceQuiesced);
+        }
+        match self.teardown.as_mut() {
+            Some(plan) => plan.record_completed(InitStep::DeviceQuiesced).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
         }
     }
@@ -617,6 +673,9 @@ impl DriverInstance {
         if step == InitStep::InterruptHandlerInstalled {
             return Err(LifecycleError::HandlerNeedsVectorLease);
         }
+        if step == InitStep::DeviceQuiesced {
+            return Err(LifecycleError::QuiesceNeedsReadback);
+        }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
@@ -855,6 +914,12 @@ mod tests {
         instance.confirm_interrupts_masked(&config_for(instance.device(), 0x400)).unwrap();
     }
 
+    /// The device-quiesced step, confirmed by a readback of a function
+    /// with Bus Master Enable clear and INTx disabled.
+    fn quiesce(instance: &mut DriverInstance) {
+        instance.confirm_device_quiesced(&config_for(instance.device(), 0x400)).unwrap();
+    }
+
     std::thread_local! {
         /// Each test thread's interrupt-vector ledger for handler steps.
         static VECTORS: core::cell::RefCell<ResourceLedger<64>> = core::cell::RefCell::new(ResourceLedger::new());
@@ -886,9 +951,8 @@ mod tests {
     /// The four init steps before the DMA domain.
     fn first_four(instance: &mut DriverInstance) {
         mask(instance);
-        for step in &INIT_SEQUENCE[1..3] {
-            instance.record_init(*step).unwrap();
-        }
+        quiesce(instance);
+        instance.record_init(InitStep::RegistersConfigured).unwrap();
         install(instance);
     }
 
@@ -903,6 +967,8 @@ mod tests {
                 mask(instance);
             } else if step == InitStep::InterruptHandlerInstalled {
                 install(instance);
+            } else if step == InitStep::DeviceQuiesced {
+                quiesce(instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -983,6 +1049,8 @@ mod tests {
                 mask(&mut instance);
             } else if step == InitStep::InterruptHandlerInstalled {
                 install(&mut instance);
+            } else if step == InitStep::DeviceQuiesced {
+                quiesce(&mut instance);
             } else {
                 instance.record_init(step).unwrap();
             }
@@ -1025,6 +1093,8 @@ mod tests {
                 mask(instance);
             } else if step == InitStep::InterruptHandlerInstalled {
                 remove(instance);
+            } else if step == InitStep::DeviceQuiesced {
+                quiesce(instance);
             } else {
                 instance.record_teardown(step).unwrap();
             }
@@ -1092,7 +1162,7 @@ mod tests {
         let ledger = ResourceLedger::<1>::new();
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         mask(&mut instance);
-        instance.record_init(InitStep::DeviceQuiesced).unwrap();
+        quiesce(&mut instance);
         instance.stop(StopCause::Fault(FaultKind::Panic), 5).unwrap();
         assert_eq!(instance.next_teardown(), Some(InitStep::DeviceQuiesced));
         tear_down(&mut instance);
@@ -1782,10 +1852,14 @@ mod tests {
         msi.command = 0x400;
         msi.overrides = &[(0x40, 0x05 | (0x50 << 8) | (0x0001 << 16))];
         assert_eq!(instance.confirm_interrupts_masked(&FakeConfig::new(&[msi])), Err(LifecycleError::InterruptsNotMasked));
+        // Before the mask is confirmed, quiescence is out of order and
+        // nothing is read.
+        let early = config_for(DEVICE, 0x400);
         assert_eq!(
-            instance.record_init(InitStep::DeviceQuiesced),
+            instance.confirm_device_quiesced(&early),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
+        assert_eq!(early.command_reads[0].get(), 0);
         let masked = config_for(DEVICE, 0x400);
         instance.confirm_interrupts_masked(&masked).unwrap();
         assert_eq!(masked.command_reads[0].get(), 2);
@@ -1796,9 +1870,8 @@ mod tests {
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         assert_eq!(unread.command_reads[0].get(), 0);
-        for step in &INIT_SEQUENCE[1..3] {
-            instance.record_init(*step).unwrap();
-        }
+        quiesce(&mut instance);
+        instance.record_init(InitStep::RegistersConfigured).unwrap();
         install(&mut instance);
         instance.record_dma_attached(target(PCI, 1)).unwrap();
         enable(&mut instance);
@@ -1824,9 +1897,8 @@ mod tests {
         let domain = instance.attached_domain().unwrap();
         instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
         remove(&mut instance);
-        for step in [InitStep::RegistersConfigured, InitStep::DeviceQuiesced] {
-            instance.record_teardown(step).unwrap();
-        }
+        instance.record_teardown(InitStep::RegistersConfigured).unwrap();
+        quiesce(&mut instance);
         assert_eq!(instance.next_teardown(), Some(InitStep::InterruptsMasked));
         assert_eq!(
             instance.record_teardown(InitStep::InterruptsMasked),
@@ -1872,13 +1944,103 @@ mod tests {
         assert_eq!(instance.confirm_interrupts_masked(&config), Err(LifecycleError::InterruptsNotMasked));
     }
 
+    /// A PCI Express endpoint at `DEVICE` with Device Control/Status
+    /// `control_status` and command `command`.
+    fn express_at(command: u32, control_status: u32) -> FakeConfig {
+        let mut function = FakeFunction::endpoint(DEVICE.segment, DEVICE.bus, DEVICE.device, DEVICE.function);
+        function.express = Some((0, None));
+        function.command = command;
+        function.device_control = control_status;
+        FakeConfig::new(&[function])
+    }
+
+    #[test]
+    fn quiescence_is_read_from_the_function_on_init_and_on_teardown() {
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
+        mask(&mut instance);
+        assert_eq!(
+            instance.record_init(InitStep::DeviceQuiesced),
+            Err(LifecycleError::QuiesceNeedsReadback),
+        );
+        assert_eq!(
+            instance.confirm_device_quiesced(&config_for(DEVICE, 0x404)),
+            Err(LifecycleError::QuiesceBusMasterEnabled),
+        );
+        assert_eq!(
+            instance.confirm_device_quiesced(&config_for(DEVICE, 0x000)),
+            Err(LifecycleError::QuiesceInterruptsUnmasked),
+        );
+        assert_eq!(
+            instance.confirm_device_quiesced(&config_for(PciLocation { function: 1, ..DEVICE }, 0x400)),
+            Err(LifecycleError::QuiesceUnreadable),
+        );
+        assert_eq!(
+            instance.confirm_device_quiesced(&express_at(0x400, 0x0020_0000)),
+            Err(LifecycleError::TransactionsPending),
+        );
+        // Every refusal left the step open.
+        assert_eq!(instance.applied, 1);
+        assert_eq!(
+            instance.record_init(InitStep::RegistersConfigured),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        instance.confirm_device_quiesced(&express_at(0x400, 0x0000_2810)).unwrap();
+        // Once applied, a second confirmation is out of order and reads nothing.
+        let unread = config_for(DEVICE, 0x400);
+        assert_eq!(
+            instance.confirm_device_quiesced(&unread),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(unread.command_reads[0].get(), 0);
+        instance.record_init(InitStep::RegistersConfigured).unwrap();
+        install(&mut instance);
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        enable(&mut instance);
+        instance.mark_running(0).unwrap();
+        assert_eq!(
+            instance.confirm_device_quiesced(&config_for(DEVICE, 0x400)),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+
+        instance.stop(StopCause::Unload, 1).unwrap();
+        let early = config_for(DEVICE, 0x400);
+        assert_eq!(
+            instance.confirm_device_quiesced(&early),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        assert_eq!(early.command_reads[0].get(), 0);
+        disable(&mut instance);
+        let domain = instance.attached_domain().unwrap();
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+        remove(&mut instance);
+        instance.record_teardown(InitStep::RegistersConfigured).unwrap();
+        assert_eq!(
+            instance.record_teardown(InitStep::DeviceQuiesced),
+            Err(LifecycleError::QuiesceNeedsReadback),
+        );
+        assert_eq!(
+            instance.confirm_device_quiesced(&express_at(0x400, 0x0020_0000)),
+            Err(LifecycleError::TransactionsPending),
+        );
+        assert_eq!(instance.next_teardown(), Some(InitStep::DeviceQuiesced));
+        assert_eq!(instance.finish_stop(&ledger, 2), Err(LifecycleError::TeardownIncomplete));
+        instance.confirm_device_quiesced(&express_at(0x400, 0)).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::InterruptsMasked));
+        mask(&mut instance);
+        assert_eq!(instance.finish_stop(&ledger, 3), Ok(Phase::Stopped));
+        assert_eq!(
+            instance.confirm_device_quiesced(&config_for(DEVICE, 0x400)),
+            Err(LifecycleError::WrongPhase(Phase::Stopped)),
+        );
+    }
+
     /// Loading instance on `DEVICE` with the steps before the handler done.
     fn before_handler() -> DriverInstance {
         let mut instance = DriverInstance::load(evidence(true), &mut fresh(), 0).unwrap();
         mask(&mut instance);
-        for step in &INIT_SEQUENCE[1..3] {
-            instance.record_init(*step).unwrap();
-        }
+        quiesce(&mut instance);
+        instance.record_init(InitStep::RegistersConfigured).unwrap();
         instance
     }
 

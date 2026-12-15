@@ -2347,9 +2347,8 @@ mod tests {
         );
         masked.command = 0x400;
         instance.confirm_interrupts_masked(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
-        for step in [InitStep::DeviceQuiesced, InitStep::RegistersConfigured] {
-            instance.record_init(step).unwrap();
-        }
+        instance.confirm_device_quiesced(&group_audit::fake::FakeConfig::new(&[masked])).unwrap();
+        instance.record_init(InitStep::RegistersConfigured).unwrap();
         let vector_lease = ledger.claim(DEVICE_A, HardwareResource::Interrupt { vector: 0x45 }).unwrap();
         instance.record_handler_installed(&ledger, vector_lease).unwrap();
         assert_eq!(instance.vector(), Some(0x45));

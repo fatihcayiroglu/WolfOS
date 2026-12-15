@@ -235,3 +235,45 @@ fn phantom_walk_keeps_conventional_and_refuses_unreadable_lists() {
     assert_eq!(phantom_functions(&at(0xf4)), Ok(PhantomFunctions::Enabled));
     assert_eq!(phantom_functions(&at(0xf8)), Err(AcsRefusal::MalformedCapabilityList));
 }
+
+#[test]
+fn transactions_pending_comes_from_device_status_only() {
+    let endpoint = |control_status: u32| {
+        let mut fake = Fake::port(0x0, None);
+        fake.dwords[(0x50 + 0x08) / 4] = control_status;
+        fake
+    };
+    assert_eq!(pending_transactions(&endpoint(0)), Ok(PendingTransactions::Clear));
+    // Every Device Control bit and every other Device Status bit: clear.
+    assert_eq!(pending_transactions(&endpoint(0xffdf_ffff)), Ok(PendingTransactions::Clear));
+    assert_eq!(pending_transactions(&endpoint(EXP_DEVSTA_TRPND)), Ok(PendingTransactions::Pending));
+    assert_eq!(pending_transactions(&endpoint(0x0020_0000)), Ok(PendingTransactions::Pending));
+    assert_eq!(pending_transactions(&endpoint(u32::MAX)), Err(AcsRefusal::Absent));
+
+    let mut conventional = Fake::port(0x0, None);
+    conventional.dwords[0x40 / 4] = 0x05;
+    conventional.dwords[(0x50 + 0x08) / 4] = EXP_DEVSTA_TRPND;
+    assert_eq!(pending_transactions(&conventional), Ok(PendingTransactions::Conventional));
+    let mut no_list = Fake::port(0x0, None);
+    no_list.dwords[1] = 0;
+    assert_eq!(pending_transactions(&no_list), Ok(PendingTransactions::Conventional));
+    // An unreadable function or list is never taken for conventional.
+    let mut absent = Fake::port(0x0, None);
+    absent.dwords[0] = u32::MAX;
+    assert_eq!(pending_transactions(&absent), Err(AcsRefusal::Absent));
+    let mut looped = Fake::port(0x0, None);
+    looped.dwords[0x40 / 4] = 0x05 | (0x40 << 8);
+    assert_eq!(pending_transactions(&looped), Err(AcsRefusal::MalformedCapabilityList));
+
+    // Device Status must lie below 0x100, even where a reader serves
+    // higher offsets.
+    let at = |pointer: u32| {
+        let mut fake = Fake::port(0x0, None);
+        fake.dwords[0x40 / 4] = 0x05 | (pointer << 8);
+        fake.dwords[pointer as usize / 4] = u32::from(CAP_ID_EXP) | (0x2 << 16);
+        fake.dwords[(pointer as usize + 8) % 1024 / 4] = 0;
+        fake
+    };
+    assert_eq!(pending_transactions(&at(0xf4)), Ok(PendingTransactions::Clear));
+    assert_eq!(pending_transactions(&at(0xf8)), Err(AcsRefusal::MalformedCapabilityList));
+}
