@@ -214,7 +214,21 @@ pub struct MadtSummary {
     /// Their I/O APIC IDs (byte 2 of the type-1 entry: Linux v6.12
     /// `struct acpi_madt_io_apic.id`, QEMU 8.2.2 `build_ioapic`).
     io_apic_ids: [u8; MAX_RECORDED_IO_APICS],
+    /// Their first global system interrupt (bytes 8..12 of the type-1
+    /// entry: Linux v6.12 `global_irq_base`, QEMU 8.2.2 `build_ioapic`
+    /// "System Vector Base").
+    io_apic_gsi_bases: [u32; MAX_RECORDED_IO_APICS],
+    /// ISA interrupt source overrides (type 2, bus 0) as (source, GSI,
+    /// MPS INTI flags), in table order (ADR-0188).
+    isa_overrides: [(u8, u32, u16); MAX_ISA_OVERRIDES],
+    isa_override_count: usize,
+    /// An override this summary could not keep: more than
+    /// [`MAX_ISA_OVERRIDES`], or one on a bus other than ISA (0).
+    isa_overrides_incomplete: bool,
 }
+
+/// ISA interrupt source overrides kept; an ISA bus has 16 IRQs.
+pub const MAX_ISA_OVERRIDES: usize = 16;
 
 /// I/O APIC addresses kept for MMIO ownership checks.
 pub const MAX_RECORDED_IO_APICS: usize = 16;
@@ -230,6 +244,51 @@ impl MadtSummary {
     /// listed more than could be kept.
     pub fn io_apic_ids(&self) -> Option<&[u8]> {
         self.io_apic_ids.get(..self.io_apics)
+    }
+
+    /// The global system interrupt and MPS INTI flags that ISA `irq`
+    /// arrives on (ADR-0188): the GSI of its one bus-0 interrupt source
+    /// override, or `irq` itself with flags 0 (conforms to the ISA bus)
+    /// when there is none, as Linux v6.12 assumes for an ISA IRQ the
+    /// MADT does not override. `None` when the summary lost an override
+    /// or lists two for `irq`, so the route cannot be known.
+    // Read by the AMD-Vi smoke (ADR-0188) and the host tests.
+    #[cfg_attr(not(any(test, feature = "qemu-amdvi-smoke")), allow(dead_code))]
+    pub fn isa_irq_route(&self, irq: u8) -> Option<(u32, u16)> {
+        if self.isa_overrides_incomplete || irq >= 16 {
+            return None;
+        }
+        let mut found = None;
+        for &(source, gsi, flags) in &self.isa_overrides[..self.isa_override_count] {
+            if source == irq {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((gsi, flags));
+            }
+        }
+        Some(found.unwrap_or((u32::from(irq), 0)))
+    }
+
+    /// The I/O APIC that serves global system interrupt `gsi` as
+    /// (table index, ID, register address, first GSI): the one with
+    /// the highest first GSI at or below `gsi` (ADR-0188). Whether
+    /// `gsi` is inside its redirection table is read from the I/O
+    /// APIC's version register, not from the MADT. `None` when the
+    /// MADT listed more I/O APICs than were kept, none starts at or
+    /// below `gsi`, or two start at the same GSI.
+    // Read by the AMD-Vi smoke (ADR-0188) and the host tests.
+    #[cfg_attr(not(any(test, feature = "qemu-amdvi-smoke")), allow(dead_code))]
+    pub fn io_apic_for_gsi(&self, gsi: u32) -> Option<(usize, u8, u64, u32)> {
+        let bases = self.io_apic_bases()?;
+        let firsts = &self.io_apic_gsi_bases[..bases.len()];
+        let first = firsts.iter().copied().filter(|&first| first <= gsi).max()?;
+        let mut serving = firsts.iter().enumerate().filter(|&(_, &base)| base == first);
+        let (index, _) = serving.next()?;
+        if serving.next().is_some() {
+            return None;
+        }
+        Some((index, self.io_apic_ids[index], bases[index], first))
     }
 }
 
@@ -251,6 +310,10 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         entries: 0,
         io_apic_bases: [0; MAX_RECORDED_IO_APICS],
         io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+        io_apic_gsi_bases: [0; MAX_RECORDED_IO_APICS],
+        isa_overrides: [(0, 0, 0); MAX_ISA_OVERRIDES],
+        isa_override_count: 0,
+        isa_overrides_incomplete: false,
     };
     let mut seen_address_override = false;
     let mut cursor = MADT_FIXED_LEN;
@@ -290,8 +353,30 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
                 if let Some(slot) = summary.io_apic_bases.get_mut(summary.io_apics) {
                     *slot = u64::from(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
                     summary.io_apic_ids[summary.io_apics] = entry[2];
+                    summary.io_apic_gsi_bases[summary.io_apics] =
+                        u32::from_le_bytes(entry[8..12].try_into().unwrap());
                 }
                 summary.io_apics += 1;
+            }
+            2 => {
+                // Interrupt source override (Linux v6.12
+                // `struct acpi_madt_interrupt_override`: bus, source,
+                // global_irq, inti_flags; 10 bytes).
+                if length < 10 {
+                    return Err(TableError::InvalidMadtEntry);
+                }
+                let override_entry = (
+                    entry[3],
+                    u32::from_le_bytes(entry[4..8].try_into().unwrap()),
+                    u16::from_le_bytes(entry[8..10].try_into().unwrap()),
+                );
+                match summary.isa_overrides.get_mut(summary.isa_override_count) {
+                    Some(slot) if entry[2] == 0 => {
+                        *slot = override_entry;
+                        summary.isa_override_count += 1;
+                    }
+                    _ => summary.isa_overrides_incomplete = true,
+                }
             }
             5 => {
                 if length < 12 || entry[2..4] != [0, 0] || seen_address_override {
@@ -2437,6 +2522,106 @@ mod tests {
         assert_eq!(info.io_apic_ids(), Some(&[2u8][..]));
     }
 
+    /// A MADT with one processor, the given I/O APICs as (id, base,
+    /// first GSI) and the given 10-byte override entries as (bus,
+    /// source, GSI, flags).
+    fn madt_with_routes(io_apics: &[(u8, u32, u32)], overrides: &[(u8, u8, u32, u16)]) -> MadtSummary {
+        let mut m = [0u8; 44 + 8 + 12 * 4 + 10 * 20];
+        m[0..4].copy_from_slice(b"APIC");
+        m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        m[44..52].copy_from_slice(&[0, 8, 0, 1, 1, 0, 0, 0]);
+        let mut cursor = 52;
+        for &(id, base, gsi) in io_apics {
+            m[cursor..cursor + 4].copy_from_slice(&[1, 12, id, 0]);
+            m[cursor + 4..cursor + 8].copy_from_slice(&base.to_le_bytes());
+            m[cursor + 8..cursor + 12].copy_from_slice(&gsi.to_le_bytes());
+            cursor += 12;
+        }
+        for &(bus, source, gsi, flags) in overrides {
+            m[cursor..cursor + 4].copy_from_slice(&[2, 10, bus, source]);
+            m[cursor + 4..cursor + 8].copy_from_slice(&gsi.to_le_bytes());
+            m[cursor + 8..cursor + 10].copy_from_slice(&flags.to_le_bytes());
+            cursor += 10;
+        }
+        m[4..8].copy_from_slice(&(cursor as u32).to_le_bytes());
+        checksum(&mut m[..cursor]);
+        parse_madt(&parse_sdt(&m[..cursor]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn madt_routes_isa_irqs_through_their_overrides_to_one_io_apic() {
+        // QEMU 8.2.2 `acpi_build_madt`: one I/O APIC at 0xfec00000 from
+        // GSI 0, IRQ 0 overridden to GSI 2 (flags 0) and the PCI IRQs
+        // 5, 9, 10, 11 to themselves, active high and level (0xd).
+        let qemu = madt_with_routes(
+            &[(0, 0xfec0_0000, 0)],
+            &[(0, 0, 2, 0), (0, 5, 5, 0xd), (0, 9, 9, 0xd), (0, 10, 10, 0xd), (0, 11, 11, 0xd)],
+        );
+        assert_eq!(qemu.entries, 7);
+        assert_eq!(qemu.isa_irq_route(4), Some((4, 0)));
+        assert_eq!(qemu.isa_irq_route(0), Some((2, 0)));
+        assert_eq!(qemu.isa_irq_route(9), Some((9, 0xd)));
+        assert_eq!(qemu.isa_irq_route(15), Some((15, 0)));
+        assert_eq!(qemu.isa_irq_route(16), None);
+        assert_eq!(qemu.io_apic_for_gsi(4), Some((0, 0, 0xfec0_0000, 0)));
+        assert_eq!(qemu.io_apic_for_gsi(1000), Some((0, 0, 0xfec0_0000, 0)));
+        // An override can name any GSI, and a second I/O APIC serves the
+        // GSIs from its own first one.
+        let two = madt_with_routes(
+            &[(3, 0xfec0_1000, 24), (2, 0xfec0_0000, 0)],
+            &[(0, 4, 30, 0xf)],
+        );
+        assert_eq!(two.isa_irq_route(4), Some((30, 0xf)));
+        assert_eq!(two.io_apic_for_gsi(30), Some((0, 3, 0xfec0_1000, 24)));
+        assert_eq!(two.io_apic_for_gsi(24), Some((0, 3, 0xfec0_1000, 24)));
+        assert_eq!(two.io_apic_for_gsi(23), Some((1, 2, 0xfec0_0000, 0)));
+        // No I/O APIC at or below the GSI, or two starting at one GSI.
+        let high = madt_with_routes(&[(1, 0xfec0_0000, 8)], &[]);
+        assert_eq!(high.io_apic_for_gsi(7), None);
+        assert_eq!(high.io_apic_for_gsi(8), Some((0, 1, 0xfec0_0000, 8)));
+        let twins = madt_with_routes(&[(1, 0xfec0_0000, 0), (2, 0xfec0_1000, 0)], &[]);
+        assert_eq!(twins.io_apic_for_gsi(4), None);
+        let three = madt_with_routes(
+            &[(1, 0xfec0_0000, 0), (2, 0xfec0_1000, 24), (3, 0xfec0_2000, 24)],
+            &[],
+        );
+        assert_eq!(three.io_apic_for_gsi(4), Some((0, 1, 0xfec0_0000, 0)));
+        assert_eq!(three.io_apic_for_gsi(30), None);
+    }
+
+    #[test]
+    fn madt_isa_route_is_unknown_when_an_override_is_lost_or_doubled() {
+        // Two overrides for one source.
+        let doubled = madt_with_routes(&[(0, 0xfec0_0000, 0)], &[(0, 4, 4, 0), (0, 4, 20, 0)]);
+        assert_eq!(doubled.isa_irq_route(4), None);
+        assert_eq!(doubled.isa_irq_route(3), Some((3, 0)));
+        // An override on a bus other than ISA cannot be kept.
+        let other_bus = madt_with_routes(&[(0, 0xfec0_0000, 0)], &[(1, 7, 7, 0)]);
+        assert_eq!(other_bus.isa_irq_route(4), None);
+        // More overrides than are kept.
+        let many: [(u8, u8, u32, u16); MAX_ISA_OVERRIDES + 1] =
+            core::array::from_fn(|index| (0, index as u8 % 16, 100 + index as u32, 0));
+        assert_eq!(madt_with_routes(&[], &many).isa_irq_route(4), None);
+        let kept: [(u8, u8, u32, u16); MAX_ISA_OVERRIDES] =
+            core::array::from_fn(|index| (0, index as u8, 100 + index as u32, 0));
+        let all = madt_with_routes(&[], &kept);
+        assert_eq!(all.isa_irq_route(4), Some((104, 0)));
+        assert_eq!(all.isa_irq_route(15), Some((115, 0)));
+        // More I/O APICs than are kept: no GSI can be placed.
+        let mut lost = madt_with_routes(&[(0, 0xfec0_0000, 0)], &[]);
+        lost.io_apics = MAX_RECORDED_IO_APICS + 1;
+        assert_eq!(lost.io_apic_for_gsi(4), None);
+        // A short override entry is malformed.
+        let mut m = [0u8; 44 + 8 + 9];
+        m[0..4].copy_from_slice(b"APIC");
+        m[4..8].copy_from_slice(&(44u32 + 8 + 9).to_le_bytes());
+        m[36..40].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        m[44..52].copy_from_slice(&[0, 8, 0, 1, 1, 0, 0, 0]);
+        m[52..61].copy_from_slice(&[2, 9, 0, 4, 4, 0, 0, 0, 0]);
+        checksum(&mut m);
+        assert_eq!(parse_madt(&parse_sdt(&m).unwrap()), Err(TableError::InvalidMadtEntry));
+    }
+
     #[test]
     fn madt_keeps_io_apic_addresses_and_admits_when_it_cannot() {
         let build = |count: usize| {
@@ -2534,6 +2719,10 @@ mod tests {
             entries: 1,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
             io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+            io_apic_gsi_bases: [0; MAX_RECORDED_IO_APICS],
+            isa_overrides: [(0, 0, 0); MAX_ISA_OVERRIDES],
+            isa_override_count: 0,
+            isa_overrides_incomplete: false,
         };
         let mut owned = OwnedWindows::from_madt(&madt);
         owned.add_hpet(0xfed0_0000);
@@ -2571,6 +2760,10 @@ mod tests {
             entries: 1,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
             io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+            io_apic_gsi_bases: [0; MAX_RECORDED_IO_APICS],
+            isa_overrides: [(0, 0, 0); MAX_ISA_OVERRIDES],
+            isa_override_count: 0,
+            isa_overrides_incomplete: false,
         };
         // QEMU's tpm-tis: TPM2 start method 6 with a zero address.
         let fifo = parse_tpm2(&parse_sdt(&tpm2(4, 76, 6, 0)).unwrap()).unwrap();
@@ -2628,6 +2821,10 @@ mod tests {
             entries: 2,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
             io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+            io_apic_gsi_bases: [0; MAX_RECORDED_IO_APICS],
+            isa_overrides: [(0, 0, 0); MAX_ISA_OVERRIDES],
+            isa_override_count: 0,
+            isa_overrides_incomplete: false,
         };
         madt.io_apic_bases[0] = 0xfec0_0000;
         let mut owned = OwnedWindows::from_madt(&madt);
@@ -3592,6 +3789,10 @@ mod tests {
             entries: 1 + ids.len(),
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
             io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+            io_apic_gsi_bases: [0; MAX_RECORDED_IO_APICS],
+            isa_overrides: [(0, 0, 0); MAX_ISA_OVERRIDES],
+            isa_override_count: 0,
+            isa_overrides_incomplete: false,
         };
         for (slot, &id) in madt.io_apic_ids.iter_mut().zip(ids) {
             *slot = id;

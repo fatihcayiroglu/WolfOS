@@ -59,7 +59,7 @@ const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
-const PROBE_FRAME_COUNT: usize = 12;
+const PROBE_FRAME_COUNT: usize = 13;
 /// Two contiguous device-table pages cover every bus-0 requester ID
 /// (0x00..=0xff). QEMU does not bound the device ID by the table size, so a
 /// one-page table would let a 00:1f.x requester read past it.
@@ -533,6 +533,7 @@ fn prove_dma_revocation(
     window: &mut IommuMmioWindow<'_>,
     original: RegisterSnapshot,
     interrupt_exempt: &[u16],
+    ioapic_route: ioapic_stage::IoApicRoute,
 ) -> bool {
     let before = pmm::statistics().allocated_frames;
     let mut source = PmmFrames;
@@ -558,6 +559,7 @@ fn prove_dma_revocation(
         target_phys,
         irt_phys,
         blocking_irt_phys,
+        ioapic_irt_phys,
     ] = *frames.frames();
     let mut pointers = [NonNull::<u8>::dangling(); PROBE_FRAME_COUNT];
     for (&physical, pointer) in frames.frames().iter().zip(&mut pointers) {
@@ -597,6 +599,7 @@ fn prove_dma_revocation(
         target_ptr,
         irt_ptr,
         blocking_irt_ptr,
+        ioapic_irt_ptr,
     ] = pointers;
 
     let physical_pages = [device_table_phys, device_table_next_phys];
@@ -1090,11 +1093,32 @@ fn prove_dma_revocation(
             },
         );
 
+    // ADR-0188: the I/O APIC's interrupts through its own table, with
+    // the unit still enabled; its requester id goes back to IV=0.
+    let ioapic_ok = msi_ok
+        && ioapic_stage::prove_ioapic_remapping(
+            mapper,
+            entries,
+            &mut ioapic_stage::IoApicStage {
+                window,
+                commands: &mut commands,
+                device_table: &mut device_table,
+                completion,
+                completion_phys,
+                segment: device.segment,
+                route: ioapic_route,
+                irt: ioapic_irt_ptr.cast::<u32>().as_ptr(),
+                irt_phys: ioapic_irt_phys,
+                blocking_irt,
+                blocking_irt_phys,
+            },
+        );
+
     // ADR-0156: retire the domain, detach the EDU through the sealed
     // producer, and show the unit denies a write to the observer IOVA that
     // the tables still map and that was written moments ago. Only then
     // does the id return to the allocator.
-    let id_released = msi_ok
+    let id_released = ioapic_ok
         && match (ledger, &mut domain_ids, &bases) {
             (Ok((domain, _, _)), Ok(ids), Ok(verified)) => release_detached_domain_id(
                 domain,
@@ -1265,6 +1289,9 @@ use crate::qemu_lapic_msi::{
     LAPIC_IRR, LAPIC_ISR, LAPIC_SVR, LAPIC_SVR_ENABLE, LAPIC_TPR, PIC_MASTER_DATA,
     PIC_SLAVE_DATA, port_in, port_out,
 };
+
+#[path = "amdvi_ioapic_stage.rs"]
+mod ioapic_stage;
 
 /// Vacant slot after the EDU page for the temporary xAPIC mapping.
 const MSI_LAPIC_SLOT: u64 = EDU_TEST_SLOT + PAGE_BYTES;
@@ -1708,6 +1735,7 @@ pub fn verify(
     edu_address: pci::PciAddress,
     endpoint: TranslatedEndpoint,
     ivrs_specials: Option<IvrsSpecialDevices>,
+    madt: Option<&crate::acpi_tables::MadtSummary>,
 ) -> bool {
     // ADR-0152: the DMA ledger is bound to the IVRS-resolved endpoint,
     // which must be the EDU function on this unit.
@@ -1746,6 +1774,30 @@ pub fn verify(
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL no_ivrs_ioapic_source");
         return false;
     }
+    // ADR-0188: where COM1's ISA IRQ arrives, before the unit is touched.
+    let ioapic_route = match ivrs_specials.as_ref().map(|specials| {
+        ioapic_stage::IoApicRoute::resolve(
+            madt,
+            specials,
+            segment,
+            register_base,
+            &ioapic_ids[..ioapic_count],
+        )
+    }) {
+        Some(Ok(route)) if aperture_is_not_ram(route.base & !(PAGE_BYTES - 1), PAGE_BYTES, entries) => route,
+        Some(Ok(_)) => {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL ioapic_route=ram");
+            return false;
+        }
+        Some(Err(error)) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL ioapic_route={error}\n"));
+            return false;
+        }
+        None => {
+            serial::write_line("WOLFOS_QEMU_AMDVI_FAIL ioapic_route=no_ivrs");
+            return false;
+        }
+    };
     if x86_64::instructions::interrupts::are_enabled() || !pat_uc_mapping_supported() {
         serial::write_line("WOLFOS_QEMU_AMDVI_FAIL unsafe_mmio_mapping_state");
         return false;
@@ -1951,6 +2003,7 @@ pub fn verify(
                                 control,
                             },
                             &ioapic_ids[..ioapic_count],
+                            ioapic_route,
                         );
                 }
             }

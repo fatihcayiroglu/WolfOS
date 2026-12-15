@@ -74,6 +74,16 @@ class TestAmdViSmoke(unittest.TestCase):
                      "edu_on_blocking=1 before_enable=1")
     MSI_DEFAULT_BLOCKED = ("WOLFOS_QEMU_AMDVI_MSI_DEFAULT_BLOCKED iv=1 intctl=remap table=0x7e5c000 "
                            "len_field=9 msi_addr=0xfee00000 msi_data=0x61 irte=0x0 irr=0 delivered=0")
+    IOAPIC_ROUTE = ("WOLFOS_QEMU_AMDVI_IOAPIC_ROUTE isa_irq=4 gsi=4 flags=0x0 ioapic_id=0 "
+                    "base=0xfec00000 gsi_base=0 pin=4 entries=24 device_id=0xa0 active_low=0 "
+                    "level=0 pins_masked=24 rte_saved=0x10000")
+    IOAPIC_REMAPPED = ("WOLFOS_QEMU_AMDVI_IOAPIC_REMAPPED iv=1 intctl=remap table=0x7e5a000 "
+                       "len_field=8 pin=4 index=0x4 irte=0x610001 rte=0x4 msi_data=0x4 "
+                       "vector=0x61 apic_id=0 delivered=1 completion_wait=1")
+    IOAPIC_RESTORED = ("WOLFOS_QEMU_AMDVI_IOAPIC_RESTORED rte=0x10000 pins_masked=24 uart_ier=0 "
+                       "dte_interrupt_table=untranslated irte=0 audit_blocking=255 audit_own=0 "
+                       "audit_untranslated=1 svr_restored=1 pic_restored=1 lapic_unmapped=1 "
+                       "ioapic_unmapped=1")
     FAULT_DRAIN = ("WOLFOS_QEMU_AMDVI_FAULT_DRAIN bound=1 faults=0 other=0 overflowed=0 "
                    "truncated=0 head=0x0")
     # Serial order of a real run: detection and endpoint, the proof, the
@@ -99,6 +109,15 @@ class TestAmdViSmoke(unittest.TestCase):
                 "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0xc0",
                 "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0xe0",
                 MSI_RESTORED,
+                IOAPIC_ROUTE,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0x100",
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0x120",
+                IOAPIC_REMAPPED,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0x140",
+                smoke.IOAPIC_BLOCKED,
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0x160",
+                "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_interrupt_table completion_wait=1 tail=0x180",
+                IOAPIC_RESTORED,
                 smoke.DOMAIN_DETACHED, smoke.DOMAIN_RETIRED,
                 smoke.SHUTDOWN_VERIFIED, smoke.FRAMES_RELEASED,
                 "WOLFOS_QEMU_AMDVI_REVOKE_OK sample",
@@ -309,6 +328,80 @@ class TestAmdViSmoke(unittest.TestCase):
             replace(self.MSI_RESTORED, "audit_own=0", "audit_own=1"),
             replace(self.MSI_RESTORED, "audit_untranslated=1", "audit_untranslated=2"),
             replace(self.MSI_RESTORED, "bme=0", "bme=1"),
+        ]
+        for lines in bad:
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_the_ioapic_interrupt_must_be_remapped_then_blocked_and_restored(self):
+        def replace(line, old, new):
+            return [entry.replace(old, new) if entry == line else entry
+                    for entry in self.COMPLETE]
+
+        def without(line):
+            return [entry for entry in self.COMPLETE if entry != line]
+
+        start = self.COMPLETE.index(self.IOAPIC_ROUTE)
+        end = self.COMPLETE.index(self.IOAPIC_RESTORED)
+        submits = [entry for entry in self.COMPLETE[start:end]
+                   if entry.startswith(smoke.SUBMIT_PREFIX)]
+        self.assertEqual(len(submits), 5)
+        swapped = [*self.COMPLETE]
+        first, second = (swapped.index(self.IOAPIC_REMAPPED), swapped.index(smoke.IOAPIC_BLOCKED))
+        swapped[first], swapped[second] = swapped[second], swapped[first]
+        late = without(self.IOAPIC_RESTORED)
+        late.insert(late.index(smoke.DOMAIN_DETACHED) + 1, self.IOAPIC_RESTORED)
+        before_msi = without(self.IOAPIC_ROUTE)
+        before_msi.insert(before_msi.index(self.MSI_RESTORED), self.IOAPIC_ROUTE)
+        extra_submit = [*self.COMPLETE]
+        extra_submit.insert(
+            extra_submit.index(self.IOAPIC_ROUTE),
+            "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0xf0")
+        bad = [
+            swapped,
+            late,
+            before_msi,
+            extra_submit,
+            [*self.COMPLETE, smoke.IOAPIC_BLOCKED],
+            *[without(entry) for entry in (self.IOAPIC_ROUTE, self.IOAPIC_REMAPPED,
+                                           smoke.IOAPIC_BLOCKED, self.IOAPIC_RESTORED)],
+            # Each invalidation the stage relies on is required.
+            *[without(entry) for entry in submits],
+            replace(submits[0], "invalidate_device_table", "invalidate_interrupt_table"),
+            # The route must be COM1's IRQ on pin 4 of the one I/O APIC, its
+            # requester id the exempt 0xa0, every pin masked.
+            replace(self.IOAPIC_ROUTE, "pin=4", "pin=2"),
+            replace(self.IOAPIC_ROUTE, "gsi=4", "gsi=2"),
+            replace(self.IOAPIC_ROUTE, "device_id=0xa0", "device_id=0xa1"),
+            replace(self.IOAPIC_ROUTE, "pins_masked=24", "pins_masked=23"),
+            replace(self.IOAPIC_ROUTE, "level=0", "level=1"),
+            replace(self.IOAPIC_ROUTE, "rte_saved=0x10000", "rte_saved=0x4"),
+            # An entry that started unmasked fails even if it is restored.
+            [entry.replace("rte_saved=0x10000", "rte_saved=0x4").replace("rte=0x10000", "rte=0x4")
+             for entry in self.COMPLETE],
+            # Its table is neither the blocking table nor the EDU's.
+            replace(self.IOAPIC_REMAPPED, "table=0x7e5a000", "table=0x7e5c000"),
+            replace(self.IOAPIC_REMAPPED, "table=0x7e5a000", "table=0x7e5b000"),
+            replace(self.IOAPIC_REMAPPED, "table=0x7e5a000", "table=0x7e5a080"),
+            replace(self.IOAPIC_REMAPPED, "delivered=1", "delivered=0"),
+            replace(self.IOAPIC_REMAPPED, "iv=1", "iv=0"),
+            # The entry's vector field is the index, not the delivered vector.
+            replace(self.IOAPIC_REMAPPED, "rte=0x4", "rte=0x61"),
+            replace(self.IOAPIC_REMAPPED, "irte=0x610001", "irte=0x40001"),
+            replace(smoke.IOAPIC_BLOCKED, "delivered=0 total", "delivered=1 total"),
+            replace(smoke.IOAPIC_BLOCKED, "irr=0", "irr=1"),
+            replace(smoke.IOAPIC_BLOCKED, "irte=0x0", "irte=0x610001"),
+            replace(smoke.IOAPIC_BLOCKED, "total_delivered=1", "total_delivered=2"),
+            # Restored to exactly the saved, masked entry and to IV=0.
+            replace(self.IOAPIC_RESTORED, "rte=0x10000", "rte=0x4"),
+            replace(self.IOAPIC_RESTORED, "pins_masked=24", "pins_masked=23"),
+            replace(self.IOAPIC_RESTORED, "uart_ier=0", "uart_ier=2"),
+            replace(self.IOAPIC_RESTORED, "dte_interrupt_table=untranslated",
+                    "dte_interrupt_table=blocking"),
+            replace(self.IOAPIC_RESTORED, "audit_own=0", "audit_own=1"),
+            replace(self.IOAPIC_RESTORED, "audit_untranslated=1", "audit_untranslated=0"),
+            replace(self.IOAPIC_RESTORED, "ioapic_unmapped=1", "ioapic_unmapped=0"),
+            replace(self.IOAPIC_RESTORED, "svr_restored=1", "svr_restored=0"),
         ]
         for lines in bad:
             with self.subTest(lines=lines):

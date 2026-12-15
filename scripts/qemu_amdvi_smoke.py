@@ -69,7 +69,7 @@ def validate_endpoint_resolved(output: str) -> bool:
 
 
 PCI_SAFE = "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0"
-FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=12 pmm_restored=1"
+FRAMES_RELEASED = "WOLFOS_QEMU_AMDVI_FRAMES_OK released=13 pmm_restored=1"
 SHUTDOWN_VERIFIED = "WOLFOS_QEMU_AMDVI_SHUTDOWN_VERIFIED base=0xfed80000 tokens_revoked=1 live_frames=0"
 STALE_HAZARD = "WOLFOS_QEMU_AMDVI_STALE_HAZARD leaf_cleared=1 invalidated=0 stale_read_used=1 stale_write_used=1"
 STALE_REJECT = ("WOLFOS_QEMU_AMDVI_STALE_REJECT invalidated=1 completion_wait=1 observer_written=1 "
@@ -252,6 +252,76 @@ def validate_msi_remapping(output: str) -> bool:
     )
 
 
+# ADR-0188: COM1's ISA IRQ 4 reaches pin 4 of QEMU's one I/O APIC (id 0,
+# 0xfec00000, GSI base 0, 24 pins, all masked); its requester id 0xa0 gets
+# its own 256-entry table with IRTE 4 = vector 0x61, the pin's entry names
+# index 4 in its vector field, the UART interrupt is delivered once on 0x61,
+# then blocked once IRTE 4 is invalid, and the entry and IV=0 are restored.
+IOAPIC_ROUTE = re.compile(
+    r"WOLFOS_QEMU_AMDVI_IOAPIC_ROUTE isa_irq=4 gsi=4 flags=0x0 ioapic_id=0 base=0xfec00000 "
+    r"gsi_base=0 pin=4 entries=24 device_id=0xa0 active_low=0 level=0 pins_masked=24 "
+    r"rte_saved=(0x[0-9a-f]+)"
+)
+IOAPIC_REMAPPED = re.compile(
+    r"WOLFOS_QEMU_AMDVI_IOAPIC_REMAPPED iv=1 intctl=remap table=(0x[0-9a-f]*[1-9a-f][0-9a-f]*000) "
+    r"len_field=8 pin=4 index=0x4 irte=0x610001 rte=0x4 msi_data=0x4 vector=0x61 apic_id=0 "
+    r"delivered=1 completion_wait=1"
+)
+IOAPIC_BLOCKED = ("WOLFOS_QEMU_AMDVI_IOAPIC_BLOCKED pin=4 index=0x4 irte=0x0 completion_wait=1 "
+                  "irr=0 delivered=0 total_delivered=1")
+IOAPIC_RESTORED = re.compile(
+    r"WOLFOS_QEMU_AMDVI_IOAPIC_RESTORED rte=(0x[0-9a-f]+) pins_masked=24 uart_ier=0 "
+    r"dte_interrupt_table=untranslated irte=0 audit_blocking=255 audit_own=0 "
+    r"audit_untranslated=1 svr_restored=1 pic_restored=1 lapic_unmapped=1 ioapic_unmapped=1"
+)
+IOAPIC_PREFIX = "WOLFOS_QEMU_AMDVI_IOAPIC_"
+IOAPIC_RTE_MASKED = 1 << 16
+
+
+def validate_ioapic_remapping(output: str) -> bool:
+    """ADR-0188: after the EDU MSI stage was restored and before the
+    detach, the I/O APIC's interrupt was delivered through a valid IRTE
+    of its requester id's own table only after the DTE and that table
+    were invalidated with completion waits, was blocked after the IRTE
+    was made invalid and the table invalidated again, and the pin's
+    masked entry, the UART and the exempt IV=0 entry were restored."""
+    blocking_table = _blocking_table(output)
+    if blocking_table is None:
+        return False
+    lines = output.splitlines()
+    stage = [index for index, line in enumerate(lines) if line.startswith(IOAPIC_PREFIX)]
+    if len(stage) != 4:
+        return False
+    route, remapped, blocked, restored = stage
+    route_fields = IOAPIC_ROUTE.fullmatch(lines[route])
+    remapped_fields = IOAPIC_REMAPPED.fullmatch(lines[remapped])
+    restored_fields = IOAPIC_RESTORED.fullmatch(lines[restored])
+    msi_remapped = [MSI_REMAPPED.fullmatch(line) for line in lines]
+    msi_tables = {match.group(1) for match in msi_remapped if match}
+    if (route_fields is None
+            or not int(route_fields.group(1), 16) & IOAPIC_RTE_MASKED
+            or remapped_fields is None
+            or remapped_fields.group(1) == blocking_table
+            or remapped_fields.group(1) in msi_tables
+            or lines[blocked] != IOAPIC_BLOCKED
+            or restored_fields is None
+            or restored_fields.group(1) != route_fields.group(1)):
+        return False
+    msi_restored = [index for index, line in enumerate(lines) if MSI_RESTORED.fullmatch(line)]
+    if DOMAIN_DETACHED not in lines or len(msi_restored) != 1:
+        return False
+    if not msi_restored[0] < route < remapped < blocked < restored < lines.index(DOMAIN_DETACHED):
+        return False
+    return (
+        _submitted(lines, route, remapped)
+        == ["invalidate_device_table", "invalidate_interrupt_table"]
+        and _submitted(lines, remapped, blocked) == ["invalidate_interrupt_table"]
+        and _submitted(lines, blocked, restored)
+        == ["invalidate_device_table", "invalidate_interrupt_table"]
+        and _submitted(lines, msi_restored[0], route) == []
+    )
+
+
 def validate_domain_release(output: str) -> bool:
     """ADR-0156: after the stale rejection and the event-log check, the EDU
     was detached with sealed evidence, a write to the observer IOVA the
@@ -413,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             or not validate_default_deny(output)
             or not validate_ioapic_sources(output)
             or not validate_msi_remapping(output)
+            or not validate_ioapic_remapping(output)
             or not validate_fault_drain(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
@@ -432,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
           "revoked the mapping only with that evidence; every device but the I/O APIC had "
           "its MSIs on an all-invalid table before the unit was enabled, the EDU MSI was "
           "dropped by it, was delivered through a valid IRTE and was blocked once that IRTE was invalid; "
+          "the I/O APIC's COM1 interrupt was delivered only through its own table's valid IRTE "
+          "and blocked once that IRTE was invalid, its masked entry and IV=0 restored; "
           "the EDU was then detached with sealed "
           "evidence, a write to a still-mapped IOVA was denied, and only then was the domain id "
           "released and reused; registers, bus mastering and PMM frames were restored.")

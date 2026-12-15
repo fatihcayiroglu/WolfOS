@@ -605,6 +605,7 @@ fn discover_inner(
             qemu_test_device,
             endpoint,
             ivrs_specials.flatten(),
+            madt.as_ref(),
         ) {
             return false;
         }

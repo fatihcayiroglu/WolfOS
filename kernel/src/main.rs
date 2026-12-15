@@ -44,6 +44,8 @@ mod iommu_backend;
 mod vtd_ir;
 #[allow(dead_code)]
 mod amdvi_ir;
+#[cfg(feature = "qemu-amdvi-smoke")]
+mod ioapic_rte;
 mod iommu_detect;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;

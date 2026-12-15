@@ -33,6 +33,10 @@ mod vtd_ir;
 #[cfg(test)]
 #[path = "amdvi_ir.rs"]
 mod amdvi_ir;
+#[allow(dead_code)]
+#[cfg(test)]
+#[path = "ioapic_rte.rs"]
+mod ioapic_rte;
 #[cfg(test)]
 #[path = "tpm_tis.rs"]
 mod tpm_tis;
