@@ -45,10 +45,32 @@ const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// V=0 device through untranslated with read and write allowed.
 const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 
+/// Word 2 (interrupt remapping) of a device-table entry this OS
+/// wrote: zero, or exactly what `set_interrupt_table` writes (ADR-0177:
+/// IV=1, IntCtl=remap, a 128-byte aligned table root inside
+/// `physical_width`, a length field of at most 9, every pass-through
+/// and reserved bit clear).
+fn amdvi_interrupt_word_ok(word2: u64, physical_width: u8) -> bool {
+    word2 == 0
+        || crate::amdvi_ir::amdvi_dte_interrupt_readback(word2)
+            .is_some_and(|(table, _)| physical_width < 64 && table >> physical_width == 0)
+}
+
+/// The four words are exactly the blocking entry: V|TV in word 0, no
+/// domain id, word 3 zero, and word 2 either zero or an interrupt
+/// table this OS wrote.
+fn amdvi_blocked_words(entry: &[u64], physical_width: u8) -> bool {
+    entry.len() == 4
+        && entry[0] == AMDVI_DTE_BLOCKED
+        && entry[1] == 0
+        && amdvi_interrupt_word_ok(entry[2], physical_width)
+        && entry[3] == 0
+}
+
 /// The four words are exactly what `install_translation` writes: V, TV,
 /// mode 4, a table-page root inside `physical_width`, at least one of
 /// IR/IW and no other word-0 bit; a non-zero domain id alone in word 1;
-/// words 2 and 3 zero.
+/// word 2 zero or an interrupt table this OS wrote; word 3 zero.
 fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool {
     let word0 = entry[0];
     let flags = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
@@ -60,7 +82,7 @@ fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool 
         && validate_table_page(root, physical_width).is_ok()
         && entry[1] != 0
         && entry[1] <= u64::from(u16::MAX)
-        && entry[2] == 0
+        && amdvi_interrupt_word_ok(entry[2], physical_width)
         && entry[3] == 0
 }
 
@@ -3586,7 +3608,7 @@ impl<'a> AmdViDeviceTable<'a> {
         let mut installed = 0usize;
         for page in self.pages.iter() {
             for entry in page.entries.chunks_exact(4) {
-                if entry == [AMDVI_DTE_BLOCKED, 0, 0, 0] {
+                if amdvi_blocked_words(entry, self.physical_width) {
                     continue;
                 }
                 if !amdvi_installed_translation_words(entry, self.physical_width) {
@@ -3641,7 +3663,10 @@ impl<'a> AmdViDeviceTable<'a> {
             return Err(IommuError::InvalidDevice);
         }
         let word_index = entry_offset % 512;
-        if self.pages[page_index].entries[word_index..word_index + 4] != [AMDVI_DTE_BLOCKED, 0, 0, 0] {
+        if !amdvi_blocked_words(
+            &self.pages[page_index].entries[word_index..word_index + 4],
+            self.physical_width,
+        ) {
             return Err(IommuError::EntryAlreadyPresent);
         }
 
@@ -3653,8 +3678,9 @@ impl<'a> AmdViDeviceTable<'a> {
         if permissions.device_write {
             dte0 |= AMDVI_DTE_WRITE;
         }
+        // Word 2 is kept: a blocked device's interrupt table stays in
+        // force when it gains a translation (ADR-0177).
         self.pages[page_index].entries[word_index + 1] = u64::from(domain_id);
-        self.pages[page_index].entries[word_index + 2] = 0;
         self.pages[page_index].entries[word_index + 3] = 0;
         fence(Ordering::Release);
         self.pages[page_index].entries[word_index] = dte0;
@@ -3723,7 +3749,7 @@ impl<'a> AmdViDeviceTable<'a> {
         }
         self.pages[page_index].entries[word_index] == expected
             && self.pages[page_index].entries[word_index + 1] == u64::from(domain_id)
-            && self.pages[page_index].entries[word_index + 2] == 0
+            && amdvi_interrupt_word_ok(self.pages[page_index].entries[word_index + 2], self.physical_width)
             && self.pages[page_index].entries[word_index + 3] == 0
     }
 
@@ -3746,8 +3772,9 @@ impl<'a> AmdViDeviceTable<'a> {
         let (page_index, word_index) = self.entry_slot(device).ok_or(IommuError::InvalidDevice)?;
         self.pages[page_index].entries[word_index] = AMDVI_DTE_BLOCKED;
         fence(Ordering::Release);
+        // Word 2 is kept: blocking DMA must not reopen untranslated
+        // interrupt delivery (ADR-0177).
         self.pages[page_index].entries[word_index + 1] = 0;
-        self.pages[page_index].entries[word_index + 2] = 0;
         self.pages[page_index].entries[word_index + 3] = 0;
         fence(Ordering::Release);
         Ok(())
@@ -3760,9 +3787,85 @@ impl<'a> AmdViDeviceTable<'a> {
             return false;
         }
         self.entry_slot(device).is_some_and(|(page_index, word_index)| {
-            self.pages[page_index].entries[word_index] == AMDVI_DTE_BLOCKED
-                && self.pages[page_index].entries[word_index + 1..word_index + 4] == [0, 0, 0]
+            amdvi_blocked_words(
+                &self.pages[page_index].entries[word_index..word_index + 4],
+                self.physical_width,
+            )
         })
+    }
+
+    /// Point `device`'s interrupt messages at the remapping table of
+    /// `2^len_field` entries at `table` (ADR-0177): word 2 becomes
+    /// IV=1, IntCtl=remap, the table root and its length, with every
+    /// pass-through bit clear, so QEMU 8.2.2 `amdvi_int_remap_msi`
+    /// and Linux v6.12 `set_dte_irq_entry` read the same thing. Only an
+    /// entry this OS wrote (blocked or an installed translation) with
+    /// no table yet takes one; words 0, 1 and 3 are left as they are.
+    /// The device-table cache and any interrupt-table cache still hold
+    /// the old state until INVALIDATE_DEVTAB_ENTRY and
+    /// INVALIDATE_INTERRUPT_TABLE complete.
+    pub fn set_interrupt_table(
+        &mut self,
+        device: PciFunction,
+        table: u64,
+        len_field: u8,
+    ) -> Result<(), IommuError> {
+        device.validate()?;
+        if device.segment != self.segment {
+            return Err(IommuError::DeviceMismatch);
+        }
+        let word2 = crate::amdvi_ir::amdvi_dte_interrupt_quad(table, len_field)
+            .map_err(|_| IommuError::InvalidPage)?;
+        if !amdvi_interrupt_word_ok(word2, self.physical_width) {
+            return Err(IommuError::InvalidPage);
+        }
+        let (page_index, word_index) = self.entry_slot(device).ok_or(IommuError::InvalidDevice)?;
+        let entry = &self.pages[page_index].entries[word_index..word_index + 4];
+        let ours = amdvi_blocked_words(entry, self.physical_width)
+            || amdvi_installed_translation_words(entry, self.physical_width);
+        if !ours {
+            return Err(IommuError::CorruptTable);
+        }
+        if entry[2] != 0 {
+            return Err(IommuError::EntryAlreadyPresent);
+        }
+        self.pages[page_index].entries[word_index + 2] = word2;
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    /// Readback of `device`'s interrupt table: `Some((table,
+    /// len_field))` only when word 2 is exactly a `set_interrupt_table`
+    /// value and the rest of the entry is one this OS wrote.
+    pub fn interrupt_table(&self, device: PciFunction) -> Option<(u64, u8)> {
+        if device.validate().is_err() || device.segment != self.segment {
+            return None;
+        }
+        let (page_index, word_index) = self.entry_slot(device)?;
+        let entry = &self.pages[page_index].entries[word_index..word_index + 4];
+        if !(amdvi_blocked_words(entry, self.physical_width)
+            || amdvi_installed_translation_words(entry, self.physical_width))
+        {
+            return None;
+        }
+        crate::amdvi_ir::amdvi_dte_interrupt_readback(entry[2])
+    }
+
+    /// Clear `device`'s interrupt table, which must be exactly `table`.
+    /// IV=0 forwards the device's MSIs untranslated again (QEMU 8.2.2
+    /// `amdvi_int_remap_msi`), so callers do this only while tearing the
+    /// unit down, never to block a device.
+    pub fn clear_interrupt_table(&mut self, device: PciFunction, table: u64) -> Result<(), IommuError> {
+        let Some((current, _)) = self.interrupt_table(device) else {
+            return Err(IommuError::MappingMismatch);
+        };
+        if current != table {
+            return Err(IommuError::MappingMismatch);
+        }
+        let (page_index, word_index) = self.entry_slot(device).ok_or(IommuError::InvalidDevice)?;
+        self.pages[page_index].entries[word_index + 2] = 0;
+        fence(Ordering::Release);
+        Ok(())
     }
 
     /// Test-only: overwrite the four words of `device`'s entry, to
@@ -8141,6 +8244,120 @@ mod tests {
             ),
             Err(IommuError::InvalidPermissions),
         );
+    }
+
+    #[test]
+    fn amd_vi_interrupt_table_is_written_kept_through_attach_and_detach_and_audited() {
+        let rw = DmaPermissions { device_read: true, device_write: true };
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        let mut table = AmdViDeviceTable::new(&mut pages, &[0x40_000, 0x41_000], 0, 48).unwrap();
+        let edu = PciFunction { segment: 0, bus: 0, device: 3, function: 0 };
+        let slot = 0x18 * 4;
+        // IV | IntTabLen 8 | root | IntCtl remap, pass bits clear.
+        let word2 = 0x50_000 | (2 << 60) | (8 << 1) | 1;
+
+        assert_eq!(table.interrupt_table(edu), None);
+        table.set_interrupt_table(edu, 0x50_000, 8).unwrap();
+        assert_eq!(table.pages[0].entries[slot..slot + 4], [AMDVI_DTE_BLOCKED, 0, word2, 0]);
+        assert_eq!(table.interrupt_table(edu), Some((0x50_000, 8)));
+        assert!(table.is_blocked(edu));
+        assert_eq!(table.default_deny_audit(), Some(0));
+        // Another segment, or a non-canonical function packing to the
+        // same slot (device 2, function 8 is id 0x18), reads nothing.
+        assert_eq!(table.interrupt_table(PciFunction { segment: 1, ..edu }), None);
+        assert_eq!(table.interrupt_table(PciFunction { device: 2, function: 8, ..edu }), None);
+        assert_eq!(
+            table.set_interrupt_table(PciFunction { device: 2, function: 8, ..edu }, 0x60_000, 0),
+            Err(IommuError::InvalidDevice)
+        );
+        assert_eq!(table.set_interrupt_table(edu, 0x60_000, 8), Err(IommuError::EntryAlreadyPresent));
+        assert_eq!(table.pages[0].entries[slot + 2], word2);
+
+        // Attaching keeps the table; so does detaching.
+        table.install_translation(edu, 1, 0x30_000, rw).unwrap();
+        assert_eq!(table.pages[0].entries[slot + 2], word2);
+        assert!(table.contains_translation(edu, 1, 0x30_000, rw));
+        assert_eq!(table.interrupt_table(edu), Some((0x50_000, 8)));
+        assert_eq!(table.default_deny_audit(), Some(1));
+        table.block_translation(edu, 1, 0x30_000).unwrap();
+        assert_eq!(table.pages[0].entries[slot..slot + 4], [AMDVI_DTE_BLOCKED, 0, word2, 0]);
+        assert!(table.is_blocked(edu));
+
+        // A translated device takes a table too.
+        let other = PciFunction { segment: 0, bus: 0, device: 4, function: 0 };
+        table.install_translation(other, 2, 0x31_000, rw).unwrap();
+        table.set_interrupt_table(other, 0x50_080, 0).unwrap();
+        assert_eq!(table.interrupt_table(other), Some((0x50_080, 0)));
+        assert_eq!(table.default_deny_audit(), Some(1));
+
+        // Refusals write nothing.
+        let fresh = PciFunction { segment: 0, bus: 0, device: 5, function: 0 };
+        for (root, len) in [
+            (0, 0u8),
+            (0x50_040, 0),
+            (0x50_000, 10),
+            (1 << 48, 0),
+            (1 << 51, 0),
+        ] {
+            assert_eq!(table.set_interrupt_table(fresh, root, len), Err(IommuError::InvalidPage));
+        }
+        assert_eq!(
+            table.set_interrupt_table(PciFunction { segment: 1, ..fresh }, 0x50_000, 0),
+            Err(IommuError::DeviceMismatch)
+        );
+        assert_eq!(
+            table.set_interrupt_table(PciFunction { bus: 1, ..fresh }, 0x50_000, 0),
+            Err(IommuError::InvalidDevice)
+        );
+        table.overwrite_entry_for_test(fresh, [AMDVI_DTE_BLOCKED, 0, 0, 5]);
+        assert_eq!(table.set_interrupt_table(fresh, 0x50_000, 0), Err(IommuError::CorruptTable));
+        assert_eq!(table.interrupt_table(fresh), None);
+        table.overwrite_entry_for_test(fresh, [AMDVI_DTE_BLOCKED, 0, 0, 0]);
+        assert!(table.is_blocked(fresh));
+        assert_eq!(table.default_deny_audit(), Some(1));
+
+        // Any other word 2 is foreign: pass-through IntCtl, abort,
+        // a pass bit, IV without the rest, a QEMU-reserved bit, a
+        // length past 9, an unaligned or out-of-width root, or a
+        // table with IV clear.
+        let base = 0x50_000 | (2 << 60) | 1;
+        for foreign in [
+            0x50_000 | (1 << 60) | 1,
+            0x50_000 | 1,
+            base | (1 << 56),
+            base | (1 << 63),
+            1,
+            base | (1 << 52),
+            base | (10 << 1),
+            (0x50_040 | (2 << 60) | 1),
+            ((1 << 49) | (2 << 60) | 1),
+            base & !1,
+        ] {
+            table.overwrite_entry_for_test(fresh, [AMDVI_DTE_BLOCKED, 0, foreign, 0]);
+            assert!(!table.is_blocked(fresh), "{foreign:#x}");
+            assert_eq!(table.default_deny_audit(), None, "{foreign:#x}");
+            assert_eq!(table.interrupt_table(fresh), None, "{foreign:#x}");
+            assert_eq!(
+                table.install_translation(fresh, 3, 0x32_000, rw),
+                Err(IommuError::EntryAlreadyPresent),
+                "{foreign:#x}"
+            );
+        }
+        table.overwrite_entry_for_test(fresh, [AMDVI_DTE_BLOCKED, 0, 0, 0]);
+        // The same foreign word under an installed translation.
+        table.pages[0].entries[0x20 * 4 + 2] = base | (1 << 56);
+        assert!(!table.contains_translation(other, 2, 0x31_000, rw));
+        assert_eq!(table.default_deny_audit(), None);
+        table.pages[0].entries[0x20 * 4 + 2] = 0x50_080 | (2 << 60) | 1;
+        assert_eq!(table.default_deny_audit(), Some(1));
+
+        // Clearing names the table it clears.
+        assert_eq!(table.clear_interrupt_table(edu, 0x60_000), Err(IommuError::MappingMismatch));
+        assert_eq!(table.clear_interrupt_table(fresh, 0x50_000), Err(IommuError::MappingMismatch));
+        table.clear_interrupt_table(edu, 0x50_000).unwrap();
+        assert_eq!(table.pages[0].entries[slot..slot + 4], [AMDVI_DTE_BLOCKED, 0, 0, 0]);
+        assert_eq!(table.interrupt_table(edu), None);
+        assert_eq!(table.clear_interrupt_table(edu, 0x50_000), Err(IommuError::MappingMismatch));
     }
 
     #[test]
