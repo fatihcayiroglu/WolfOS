@@ -408,6 +408,9 @@ pub struct DriverAdmission {
     location: PciLocation,
     selected: SelectedDriver,
     evidence: AuthorizationEvidence,
+    /// The DMA domain id the admission's proof bundle was collected for
+    /// (ADR-0160).
+    dma_domain: u16,
 }
 
 impl DriverAdmission {
@@ -423,17 +426,25 @@ impl DriverAdmission {
         self.evidence
     }
 
+    /// The domain id whose isolation the DMA proof established; the
+    /// supervisor attaches only a domain with this id (ADR-0160).
+    pub const fn dma_domain(&self) -> u16 {
+        self.dma_domain
+    }
+
     /// Host-test fixture for supervisor tests. Not compiled into the kernel.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(
         location: PciLocation,
         driver_id: u32,
         evidence: AuthorizationEvidence,
+        dma_domain: u16,
     ) -> Self {
         Self {
             location,
             selected: SelectedDriver { driver_id, release_sequence: 1, abi_version: 1 },
             evidence,
+            dma_domain,
         }
     }
 }
@@ -543,7 +554,16 @@ pub(crate) fn admit_selected_driver<const N: usize>(
 ) -> Result<DriverAdmission, DriverError> {
     let (selected, evidence) =
         authorize_selected(registry, binding, package, release, store, ledger, leases, dma_proof)?;
-    Ok(DriverAdmission { location: binding.location, selected, evidence })
+    // authorize_selected refused a missing bundle; this is only the type.
+    let Some(bundle) = dma_proof else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    Ok(DriverAdmission {
+        location: binding.location,
+        selected,
+        evidence,
+        dma_domain: bundle.domain(),
+    })
 }
 
 fn authorize_selected<const N: usize>(
@@ -2228,8 +2248,38 @@ mod tests {
         .unwrap();
         assert_eq!(admission.location(), DEVICE_A);
         assert_eq!(admission.driver(), authorized);
-        let instance = driver_lifecycle::DriverInstance::load(admission, 0).unwrap();
+        assert_eq!(admission.dma_domain(), 3);
+        let mut instance = driver_lifecycle::DriverInstance::load(admission, 0).unwrap();
         assert_eq!((instance.device(), instance.driver_id()), (DEVICE_A, 7));
+        // Only the domain id the DMA proof covered may be attached
+        // (ADR-0160).
+        for step in [
+            InitStep::InterruptsMasked,
+            InitStep::DeviceQuiesced,
+            InitStep::RegistersConfigured,
+            InitStep::InterruptHandlerInstalled,
+        ] {
+            instance.record_init(step).unwrap();
+        }
+        let pci = crate::dma_protection::PciDevice {
+            segment: DEVICE_A.segment,
+            bus: DEVICE_A.bus,
+            device: DEVICE_A.device,
+            function: DEVICE_A.function,
+        };
+        let attached = |id| {
+            crate::dma_protection::DetachTarget::host_test_fixture(
+                0xfed9_0000,
+                crate::dma_protection::IommuFamily::IntelVtd,
+                pci,
+                id,
+            )
+        };
+        assert_eq!(
+            instance.record_dma_attached(attached(4)),
+            Err(driver_lifecycle::LifecycleError::DmaDomainNotAdmitted),
+        );
+        instance.record_dma_attached(attached(3)).unwrap();
         assert_eq!(
             admit_selected_driver(
                 &[trusted], &binding, &verified, &token, &mut store, &ledger,
