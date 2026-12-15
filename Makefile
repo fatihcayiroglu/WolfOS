@@ -1188,6 +1188,8 @@ test:
 	$(OUT)/msi_layout_tests
 	rustc --edition=2024 --test kernel/src/msix_affinity_plan.rs -o $(OUT)/msix_affinity_plan_tests
 	$(OUT)/msix_affinity_plan_tests
+	rustc --edition=2024 --test kernel/src/irq_affinity.rs -o $(OUT)/irq_affinity_tests
+	$(OUT)/irq_affinity_tests
 	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
 	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests

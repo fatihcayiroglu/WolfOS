@@ -144,6 +144,8 @@ mod ioapic_ap_irq_smoke;
 mod msix_affinity_smoke;
 #[cfg(feature = "msix-affinity-smoke")]
 mod msix_affinity_plan;
+#[cfg(feature = "msix-affinity-smoke")]
+mod irq_affinity;
 #[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
