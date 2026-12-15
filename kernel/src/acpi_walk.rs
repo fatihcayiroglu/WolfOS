@@ -1213,7 +1213,7 @@ fn find_fadt(
     let Ok(root_sdt) = (unsafe { load_sdt(root_phys, hhdm, memmap) }) else {
         return Err("root_unreadable");
     };
-    if root_sdt.signature != if want_xsdt { *b"XSDT" } else { *b"RSDT" } {
+    if root_sdt.signature() != if want_xsdt { *b"XSDT" } else { *b"RSDT" } {
         return Err("root_signature");
     }
     let Ok(root) = RootTable::parse(&root_sdt) else {
@@ -1228,11 +1228,11 @@ fn find_fadt(
         let Ok(table) = (unsafe { load_sdt(phys, hhdm, memmap) }) else {
             return Err("table_unreadable");
         };
-        if table.signature == *b"FACP" {
+        if table.signature() == *b"FACP" {
             if fadt.is_some() {
                 return Err("duplicate_fadt");
             }
-            fadt = Some(match parse_fadt(table.bytes) {
+            fadt = Some(match parse_fadt(table.bytes()) {
                 Ok(fadt) => fadt,
                 Err(error) => {
                     serial::write_fmt(format_args!("WOLFOS_ACPI_FADT_FAIL error={error:?}\n"));
@@ -1288,11 +1288,11 @@ pub fn power_plan(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> Result<PowerP
             serial::write_line("WOLFOS_ACPI_S5_MISSING reason=dsdt_unreadable");
             None
         }
-        Ok(dsdt) => match find_s5(dsdt.bytes) {
+        Ok(dsdt) => match find_s5(dsdt.bytes()) {
             Ok(types) => {
                 serial::write_fmt(format_args!(
                     "WOLFOS_ACPI_S5_OK dsdt_bytes={} slp_typ_a={} slp_typ_b={}\n",
-                    dsdt.bytes.len(),
+                    dsdt.bytes().len(),
                     types.a,
                     types.b
                 ));
