@@ -415,7 +415,7 @@ fn release_detached_domain_id(
         retired.detach_target(), second_level_root,
     )
     .and_then(|detached| Ok(domain_ids.release(retired, detached)?))
-    .and_then(|()| Ok(domain_ids.allocate()?));
+    .and_then(|_receipt| Ok(domain_ids.allocate()?));
     match released {
         Ok(reused) if retired_id == TEST_DOMAIN && reused.domain_id() == TEST_DOMAIN => {
             serial::write_fmt(format_args!(

@@ -491,6 +491,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   still-mapped observer IOVA is denied, then releases and reuses the id.
   New serial lines DOMAIN_DETACHED and DOMAIN_RETIRED are required in
   order by `scripts/qemu_amdvi_smoke.py`. Read denial is host-tested only.
+- feat/driver-dma-release-receipt (ADR-0158, stacked on ADR-0157): the
+  driver supervisor no longer accepts a bare DMA step. It records the
+  attached domain's `DetachTarget` (same PCI function only) and completes
+  the DMA teardown step only with the allocator's sealed
+  `DomainIdReleased` receipt for that domain and epoch. Host-tested only.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

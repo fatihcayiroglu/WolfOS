@@ -486,7 +486,7 @@ fn release_detached_domain_id(
         ));
         return false;
     }
-    if let Err(error) = ids.release(retired, detached) {
+    if let Err(error) = ids.release(retired, detached).map(drop) {
         serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL domain_release={error:?}\n"));
         return false;
     }

@@ -171,7 +171,10 @@ impl From<AmdViDomainInvalidated> for InvalidationEvidence {
 /// retired domain translated, its unit and IOMMU family, the id, and
 /// the retirement it belongs to. Only [`RetiredDomainId::detach_target`]
 /// builds one, so a producer can be asked to detach exactly what was
-/// retired and nothing a caller merely names.
+/// retired and nothing a caller merely names. A live domain also reports
+/// its own target ([`DmaDomain::detach_target`]) so a driver supervisor
+/// can bind the domain it attached to the release receipt it later
+/// requires (ADR-0158).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DetachTarget {
     allocator: u64,
@@ -208,6 +211,29 @@ impl DetachTarget {
         domain_id: u16,
     ) -> Self {
         Self { allocator: 0, instance: 0, unit_base, family, device, domain_id }
+    }
+}
+
+/// Sealed receipt that a retired domain id went back to its allocator
+/// with detach evidence for exactly that retirement (ADR-0156, ADR-0158).
+/// Not `Clone` or `Copy`; the only production constructor is
+/// [`DomainIdAllocator::release`]. A driver supervisor consumes it to
+/// complete the DMA step of a teardown.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct DomainIdReleased {
+    target: DetachTarget,
+}
+
+impl DomainIdReleased {
+    pub const fn target(&self) -> DetachTarget {
+        self.target
+    }
+
+    /// Host-test fixture for supervisor tests.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(target: DetachTarget) -> Self {
+        Self { target }
     }
 }
 
@@ -444,7 +470,7 @@ impl<const N: usize> DomainIdAllocator<N> {
         &mut self,
         retired: RetiredDomainId,
         detached: impl Into<DetachEvidence>,
-    ) -> Result<(), DmaError> {
+    ) -> Result<DomainIdReleased, DmaError> {
         if retired.allocator != self.allocator || retired.unit_base != self.unit_base {
             return Err(DmaError::ForeignDomainId);
         }
@@ -459,7 +485,7 @@ impl<const N: usize> DomainIdAllocator<N> {
         match self.slots.get(index) {
             Some(DomainIdSlot::Leased) if retired.domain_id >= self.first_id => {
                 self.slots[index] = DomainIdSlot::Free;
-                Ok(())
+                Ok(DomainIdReleased { target: retired.detach_target() })
             }
             _ => Err(DmaError::ForeignDomainId),
         }
@@ -811,6 +837,19 @@ impl<const N: usize> DmaDomain<N> {
         self.mappings[request.slot] = Some(mapping);
         self.invalidation_failed = true;
         Ok(())
+    }
+
+    /// The device, unit, family, id and instance this domain is, as a
+    /// detach of its retirement would name them (ADR-0158).
+    pub const fn detach_target(&self) -> DetachTarget {
+        DetachTarget {
+            allocator: self.allocator,
+            instance: self.instance,
+            unit_base: self.unit_base,
+            family: self.family,
+            device: self.device,
+            domain_id: self.domain_id,
+        }
     }
 
     /// Give the domain id back once no mapping is outstanding: every
@@ -1289,7 +1328,10 @@ mod tests {
         assert_eq!(retired.domain_id(), 5);
         assert_eq!(ids.leased(), 2);
         let evidence = detached(&retired);
-        ids.release(retired, evidence).unwrap();
+        let target = retired.detach_target();
+        let receipt = ids.release(retired, evidence).unwrap();
+        // The receipt names exactly the retirement that went back.
+        assert_eq!(receipt.target(), target);
         assert_eq!(ids.leased(), 1);
         // The id comes back, and only then.
         assert_eq!(ids.allocate().unwrap().domain_id(), 5);
@@ -1379,7 +1421,7 @@ mod tests {
             .retire()
             .unwrap();
         let (used, kept) = (detached(&earlier), detached(&earlier));
-        ids.release(earlier, used).unwrap();
+        let _receipt = ids.release(earlier, used).unwrap();
         let later = DmaDomain::<1>::new(&at(DEVICE_A, UNIT), ids.allocate().unwrap(), 48)
             .unwrap()
             .retire()

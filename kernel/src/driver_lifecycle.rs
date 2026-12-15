@@ -13,6 +13,7 @@ use super::{
     AuthorizationEvidence, DriverError, DriverInitTransaction, InitStep, PciLocation,
     ResourceLedger, RollbackPlan,
 };
+use crate::dma_protection::{DetachTarget, DomainIdReleased, PciDevice};
 
 /// Faults inside one window that put a driver into quarantine.
 pub(crate) const MAX_FAULTS_IN_WINDOW: usize = 3;
@@ -67,6 +68,15 @@ pub(crate) enum LifecycleError {
     TeardownIncomplete,
     /// `finish_stop` while the ledger still holds a claim for the device.
     ResourcesStillHeld,
+    /// The DMA step is recorded only with the domain it attached
+    /// (`record_dma_attached`) and torn down only with that domain's
+    /// sealed id-release receipt (`record_dma_released`), never by a
+    /// bare report (ADR-0158).
+    DmaStepNeedsEvidence,
+    /// The attached domain translates another PCI function.
+    DmaDomainForeign,
+    /// The release receipt is for another domain, instance or epoch.
+    DmaReleaseMismatch,
     /// Restart asked before the back-off delay elapsed.
     Backoff { not_before: u64 },
     /// Tick went backwards; the caller's clock is not monotonic.
@@ -83,6 +93,9 @@ pub(crate) struct DriverInstance {
     init: DriverInitTransaction,
     applied: usize,
     teardown: Option<RollbackPlan>,
+    /// The domain recorded at the DMA init step; cleared only by its
+    /// release receipt.
+    dma: Option<DetachTarget>,
     cause: Option<StopCause>,
     faults: [Option<u64>; MAX_FAULTS_IN_WINDOW],
     last_tick: u64,
@@ -106,6 +119,7 @@ impl DriverInstance {
             init: DriverInitTransaction::new(evidence),
             applied: 0,
             teardown: None,
+            dma: None,
             cause: None,
             faults: [None; MAX_FAULTS_IN_WINDOW],
             last_tick: now,
@@ -146,13 +160,45 @@ impl DriverInstance {
         Ok(())
     }
 
+    /// The DMA domain recorded for the current epoch, if any.
+    pub(crate) const fn attached_domain(&self) -> Option<DetachTarget> {
+        self.dma
+    }
+
     /// Records one init action that already took effect on the device.
+    /// The DMA step goes through [`Self::record_dma_attached`] instead.
     pub(crate) fn record_init(&mut self, step: InitStep) -> Result<(), LifecycleError> {
         if self.phase != Phase::Loading {
             return Err(LifecycleError::WrongPhase(self.phase));
         }
+        if step == InitStep::DmaDomainAttached {
+            return Err(LifecycleError::DmaStepNeedsEvidence);
+        }
+        self.record_init_step(step)
+    }
+
+    fn record_init_step(&mut self, step: InitStep) -> Result<(), LifecycleError> {
         self.init.record_applied(step).map_err(LifecycleError::Journal)?;
         self.applied += 1;
+        Ok(())
+    }
+
+    /// Records the DMA init step for the domain the device was attached
+    /// to. The domain must translate exactly this instance's PCI function;
+    /// its identity is kept so teardown can demand that domain's own
+    /// release receipt (ADR-0158).
+    pub(crate) fn record_dma_attached(
+        &mut self,
+        domain: DetachTarget,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Loading {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        if !same_function(domain.device(), self.device) {
+            return Err(LifecycleError::DmaDomainForeign);
+        }
+        self.record_init_step(InitStep::DmaDomainAttached)?;
+        self.dma = Some(domain);
         Ok(())
     }
 
@@ -218,14 +264,42 @@ impl DriverInstance {
 
     /// Records one teardown action that already took effect, in the plan's
     /// strict reverse order (bus mastering off before the DMA domain goes).
+    /// The DMA step goes through [`Self::record_dma_released`] instead.
     pub(crate) fn record_teardown(&mut self, step: InitStep) -> Result<(), LifecycleError> {
         if self.phase != Phase::Stopping {
             return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        if step == InitStep::DmaDomainAttached {
+            return Err(LifecycleError::DmaStepNeedsEvidence);
         }
         match self.teardown.as_mut() {
             Some(plan) => plan.record_completed(step).map_err(LifecycleError::Journal),
             None => Err(LifecycleError::WrongPhase(self.phase)),
         }
+    }
+
+    /// Completes the DMA teardown step with the sealed receipt that the
+    /// attached domain was retired, its device detached and the unit's
+    /// caches flushed, and its id returned (ADR-0156). A receipt for any
+    /// other domain, including this device's domain from an earlier
+    /// epoch, is refused and the step stays open. The receipt is consumed
+    /// either way, so it cannot complete a second teardown.
+    pub(crate) fn record_dma_released(
+        &mut self,
+        released: DomainIdReleased,
+    ) -> Result<(), LifecycleError> {
+        if self.phase != Phase::Stopping {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        }
+        let Some(plan) = self.teardown.as_mut() else {
+            return Err(LifecycleError::WrongPhase(self.phase));
+        };
+        if self.dma != Some(released.target()) {
+            return Err(LifecycleError::DmaReleaseMismatch);
+        }
+        plan.record_completed(InitStep::DmaDomainAttached).map_err(LifecycleError::Journal)?;
+        self.dma = None;
+        Ok(())
     }
 
     /// Ends teardown once every action is done and the ledger holds no
@@ -245,6 +319,10 @@ impl DriverInstance {
         }
         if ledger.holds_any(self.device) {
             return Err(LifecycleError::ResourcesStillHeld);
+        }
+        if self.dma.is_some() {
+            // Unreachable while the plan is complete; kept fail-closed.
+            return Err(LifecycleError::TeardownIncomplete);
         }
         self.teardown = None;
         let recent = self.faults_in_window(now);
@@ -292,12 +370,37 @@ impl DriverInstance {
     }
 }
 
+fn same_function(domain: PciDevice, device: PciLocation) -> bool {
+    domain.segment == device.segment
+        && domain.bus == device.bus
+        && domain.device == device.device
+        && domain.function == device.function
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{DmaIsolationEvidence, HardwareResource};
     use super::*;
+    use crate::dma_protection::{DmaDomain, DomainIdAllocator, IommuFamily};
 
     const DEVICE: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
+    const PCI: PciDevice = PciDevice { segment: 0, bus: 3, device: 0, function: 0 };
+    const UNIT: u64 = 0xfed9_0000;
+
+    fn target(device: PciDevice, domain_id: u16) -> DetachTarget {
+        DetachTarget::host_test_fixture(UNIT, IommuFamily::IntelVtd, device, domain_id)
+    }
+
+    /// Records every init step; the DMA step with a domain for `DEVICE`.
+    fn init_all(instance: &mut DriverInstance) {
+        for step in INIT_SEQUENCE {
+            if step == InitStep::DmaDomainAttached {
+                instance.record_dma_attached(target(PCI, 1)).unwrap();
+            } else {
+                instance.record_init(step).unwrap();
+            }
+        }
+    }
 
     fn evidence(signed: bool) -> AuthorizationEvidence {
         AuthorizationEvidence {
@@ -319,16 +422,21 @@ mod tests {
 
     fn running(now: u64) -> DriverInstance {
         let mut instance = DriverInstance::load(DEVICE, 7, evidence(true), now).unwrap();
-        for step in INIT_SEQUENCE {
-            instance.record_init(step).unwrap();
-        }
+        init_all(&mut instance);
         instance.mark_running().unwrap();
         instance
     }
 
+    /// Completes the teardown; the DMA step with a host-test receipt for
+    /// the domain the instance recorded.
     fn tear_down(instance: &mut DriverInstance) {
         while let Some(step) = instance.next_teardown() {
-            instance.record_teardown(step).unwrap();
+            if step == InitStep::DmaDomainAttached {
+                let domain = instance.attached_domain().unwrap();
+                instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+            } else {
+                instance.record_teardown(step).unwrap();
+            }
         }
     }
 
@@ -354,9 +462,10 @@ mod tests {
             instance.record_init(InitStep::BusMasterEnabled),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
-        for step in &INIT_SEQUENCE[..5] {
+        for step in &INIT_SEQUENCE[..4] {
             instance.record_init(*step).unwrap();
         }
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
         assert_eq!(instance.mark_running(), Err(LifecycleError::InitIncomplete));
         instance.record_init(InitStep::BusMasterEnabled).unwrap();
         instance.mark_running().unwrap();
@@ -378,7 +487,7 @@ mod tests {
         assert!(!instance.handle_is_live(1));
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(
-            instance.record_teardown(InitStep::DmaDomainAttached),
+            instance.record_teardown(InitStep::InterruptsMasked),
             Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
         );
         assert_eq!(instance.finish_stop(&ledger, 21), Err(LifecycleError::TeardownIncomplete));
@@ -420,9 +529,7 @@ mod tests {
         );
         let new = instance.restart(evidence(true), 100 + BASE_RESTART_DELAY_TICKS).unwrap();
         assert_eq!(new, old + 1);
-        for step in INIT_SEQUENCE {
-            instance.record_init(step).unwrap();
-        }
+        init_all(&mut instance);
         instance.mark_running().unwrap();
         assert!(!instance.handle_is_live(old));
         assert!(instance.handle_is_live(new));
@@ -451,9 +558,7 @@ mod tests {
                 assert_eq!(phase, Phase::Stopped);
                 now += BASE_RESTART_DELAY_TICKS << round;
                 instance.restart(evidence(true), now).unwrap();
-                for step in INIT_SEQUENCE {
-                    instance.record_init(step).unwrap();
-                }
+                init_all(&mut instance);
                 instance.mark_running().unwrap();
             } else {
                 assert_eq!(phase, Phase::Quarantined);
@@ -477,9 +582,7 @@ mod tests {
             assert_eq!(instance.finish_stop(&ledger, now), Ok(Phase::Stopped));
             now += BASE_RESTART_DELAY_TICKS;
             instance.restart(evidence(true), now).unwrap();
-            for step in INIT_SEQUENCE {
-                instance.record_init(step).unwrap();
-            }
+            init_all(&mut instance);
             instance.mark_running().unwrap();
         }
     }
@@ -516,5 +619,122 @@ mod tests {
             Err(LifecycleError::ClockRegressed),
         );
         assert_eq!(instance.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn the_dma_step_is_never_recorded_from_a_bare_report() {
+        let mut instance = DriverInstance::load(DEVICE, 7, evidence(true), 0).unwrap();
+        for step in &INIT_SEQUENCE[..4] {
+            instance.record_init(*step).unwrap();
+        }
+        assert_eq!(
+            instance.record_init(InitStep::DmaDomainAttached),
+            Err(LifecycleError::DmaStepNeedsEvidence),
+        );
+        // A domain that translates another function, even one differing
+        // only in segment, bus, device or function, is refused.
+        for foreign in [
+            PciDevice { segment: 1, ..PCI },
+            PciDevice { bus: 4, ..PCI },
+            PciDevice { device: 1, ..PCI },
+            PciDevice { function: 1, ..PCI },
+        ] {
+            assert_eq!(
+                instance.record_dma_attached(target(foreign, 1)),
+                Err(LifecycleError::DmaDomainForeign),
+            );
+        }
+        assert_eq!(instance.attached_domain(), None);
+        instance.record_dma_attached(target(PCI, 1)).unwrap();
+        assert_eq!(instance.attached_domain(), Some(target(PCI, 1)));
+        instance.record_init(InitStep::BusMasterEnabled).unwrap();
+        instance.mark_running().unwrap();
+        assert_eq!(
+            instance.record_dma_attached(target(PCI, 1)),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+        assert_eq!(
+            instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))),
+            Err(LifecycleError::WrongPhase(Phase::Running)),
+        );
+
+        let ledger = ResourceLedger::<1>::new();
+        instance.stop(StopCause::Fault(FaultKind::DmaFault), 1).unwrap();
+        // Out of order: the receipt cannot come before bus mastering is off.
+        assert_eq!(
+            instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))),
+            Err(LifecycleError::Journal(DriverError::InvalidInitialization)),
+        );
+        instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::DmaDomainAttached));
+        assert_eq!(
+            instance.record_teardown(InitStep::DmaDomainAttached),
+            Err(LifecycleError::DmaStepNeedsEvidence),
+        );
+        // A receipt for another id or another device leaves the step open.
+        for other in [target(PCI, 2), target(PciDevice { function: 1, ..PCI }, 1)] {
+            assert_eq!(
+                instance.record_dma_released(DomainIdReleased::host_test_fixture(other)),
+                Err(LifecycleError::DmaReleaseMismatch),
+            );
+        }
+        assert_eq!(instance.next_teardown(), Some(InitStep::DmaDomainAttached));
+        assert_eq!(instance.finish_stop(&ledger, 2), Err(LifecycleError::TeardownIncomplete));
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))).unwrap();
+        assert_eq!(instance.attached_domain(), None);
+        assert_eq!(instance.next_teardown(), Some(InitStep::InterruptHandlerInstalled));
+        tear_down(&mut instance);
+        assert_eq!(instance.finish_stop(&ledger, 3), Ok(Phase::Stopped));
+    }
+
+    #[test]
+    fn teardown_takes_the_allocator_receipt_for_this_epochs_domain_only() {
+        use crate::acpi_tables::TranslatedEndpoint;
+        use crate::iommu_backend::VtdDomainDetached;
+        let endpoint = TranslatedEndpoint::host_test_fixture(0, 3, 0, 0, UNIT);
+        let mut ids = DomainIdAllocator::<1>::new(UNIT, 1).unwrap();
+        let ledger = ResourceLedger::<1>::new();
+        let mut instance = DriverInstance::load(DEVICE, 7, evidence(true), 0).unwrap();
+
+        // Runs one epoch up to the DMA teardown step and returns the
+        // allocator's receipt for that epoch's domain.
+        let mut epoch = |instance: &mut DriverInstance, now: u64| {
+            for step in &INIT_SEQUENCE[..4] {
+                instance.record_init(*step).unwrap();
+            }
+            let domain = DmaDomain::<1>::new(&endpoint, ids.allocate().unwrap(), 48).unwrap();
+            let attached = domain.detach_target();
+            instance.record_dma_attached(attached).unwrap();
+            instance.record_init(InitStep::BusMasterEnabled).unwrap();
+            instance.mark_running().unwrap();
+            instance.stop(StopCause::Unload, now).unwrap();
+            instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+            let retired = domain.retire().unwrap();
+            let detached = VtdDomainDetached::host_test_fixture(retired.detach_target(), UNIT);
+            let receipt = ids.release(retired, detached).unwrap();
+            assert_eq!(receipt.target(), attached);
+            receipt
+        };
+
+        let first = epoch(&mut instance, 0);
+        let first_target = first.target();
+        instance.record_dma_released(first).unwrap();
+        tear_down(&mut instance);
+        instance.finish_stop(&ledger, 0).unwrap();
+        instance.restart(evidence(true), 0).unwrap();
+
+        let second = epoch(&mut instance, 1);
+        // The same id, device and unit leased again is another lease, so
+        // a replay of the first epoch's receipt does not match it.
+        assert_eq!(first_target.domain_id(), second.target().domain_id());
+        assert_ne!(first_target, second.target());
+        assert_eq!(
+            instance.record_dma_released(DomainIdReleased::host_test_fixture(first_target)),
+            Err(LifecycleError::DmaReleaseMismatch),
+        );
+        instance.record_dma_released(second).unwrap();
+        tear_down(&mut instance);
+        assert_eq!(instance.finish_stop(&ledger, 1), Ok(Phase::Stopped));
+        assert_eq!(ids.leased(), 0);
     }
 }
