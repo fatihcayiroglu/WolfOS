@@ -547,6 +547,12 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   AMD-Vi device table base); the DMA validator refuses unless the root
   it audited is the one published on the translating unit. Lower-level
   page identity is still a caller precondition. Host tests only.
+- feat/dma-table-frame-identity (ADR-0169, stacked on ADR-0168): every
+  table page the DMA validator audits must be identified by a
+  `TableFrameOracle` (page object at HHDM + its physical address, frame
+  held); the kernel oracle is the PMM (`pmm::KernelFrames`). The VT-d
+  QEMU smoke prints and the checker requires
+  `WOLFOS_QEMU_IOMMU_FRAMES_IDENTIFIED`. Pinning is still the caller's.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

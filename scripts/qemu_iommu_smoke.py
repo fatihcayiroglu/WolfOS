@@ -83,6 +83,34 @@ PROGRAM_FIELDS = re.compile(
 )
 
 
+FRAMES_IDENTIFIED = "WOLFOS_QEMU_IOMMU_FRAMES_IDENTIFIED"
+FRAMES_IDENTIFIED_FIELDS = re.compile(
+    rf"{FRAMES_IDENTIFIED} root=(0x[0-9a-f]{{1,16}}) context=(0x[0-9a-f]{{1,16}}) "
+    r"table_pages=4 source=pmm wrong_frame=refused freed=refused"
+)
+PROGRAM_TABLES = re.compile(rf"{PROGRAM} root=(0x[0-9a-f]{{1,16}}) context=(0x[0-9a-f]{{1,16}}) ")
+
+
+def validate_frames_identified(output: str) -> bool:
+    """ADR-0169: before any line that reports hardware programming or
+    DMA, the kernel proved once, against the physical frame allocator,
+    that the root, context and all four second-level table pages are the
+    held frames their physical addresses name, and that a wrong frame
+    and a freed frame are refused. The root and context it identified
+    are the ones the smoke then programmed."""
+    lines = output.splitlines()
+    identified = [i for i, line in enumerate(lines) if FRAMES_IDENTIFIED in line]
+    programs = [PROGRAM_TABLES.match(line) for line in lines if line.startswith(PROGRAM)]
+    hardware = [i for i, line in enumerate(lines)
+                if PROGRAM in line or IOTLB_EVIDENCE in line or STALE_FAULT in line]
+    if len(identified) != 1 or len(programs) != 1 or programs[0] is None or not hardware:
+        return False
+    fields = FRAMES_IDENTIFIED_FIELDS.fullmatch(lines[identified[0]])
+    return (fields is not None and identified[0] < min(hardware)
+            and fields.group(1) == programs[0].group(1)
+            and fields.group(2) == programs[0].group(2))
+
+
 ISOLATION = "WOLFOS_QEMU_IOMMU_DMA_ISOLATION_OK "
 SHUTDOWN = ("WOLFOS_QEMU_IOMMU_SHUTDOWN_VERIFIED base=0xfed90000 "
             "root_tokens_revoked=1 root_live=0")
@@ -460,6 +488,7 @@ def main(argv=None) -> int:
             or not validate_iotlb_evidence(output)
             or not validate_domain_retired(output)
             or not validate_endpoint_resolved(output)
+            or not validate_frames_identified(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_translation_under_ir(output)
@@ -476,7 +505,7 @@ def main(argv=None) -> int:
             print(result.stderr.decode(errors="replace"))
             return 1
 
-    print("PASS: QEMU ACPI DMAR, VT-d root/context, authorized EDU copy, domain IOTLB revocation, "
+    print("PASS: QEMU ACPI DMAR, VT-d root/context whose pages the frame allocator identified, authorized EDU copy, domain IOTLB revocation, "
           "hardware stale-translation rejection, plus an EDU DMA fault record; the retired domain "
           "id released only after a sealed context-entry detach whose next EDU read faulted as "
           "context-not-present; EDU bus mastering "

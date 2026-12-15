@@ -79,6 +79,7 @@ struct FrameState {
     metadata_phys: u64,
     metadata_frames: usize,
     metadata_first_bit: usize,
+    hhdm_offset: u64,
     initialized: bool,
 }
 
@@ -95,6 +96,7 @@ impl FrameState {
             metadata_phys: 0,
             metadata_frames: 0,
             metadata_first_bit: 0,
+            hhdm_offset: 0,
             initialized: false,
         }
     }
@@ -168,6 +170,31 @@ impl FrameState {
             }
         }
         None
+    }
+
+    /// Bit index of a managed frame, or `None` if `addr` is unaligned
+    /// or outside every managed region.
+    fn frame_index(&self, addr: u64) -> Option<usize> {
+        if addr % PAGE_SIZE as u64 != 0 { return None; }
+        self.regions[..self.count].iter().find_map(|r| {
+            let offset = addr.checked_sub(r.start)?;
+            let page = offset / PAGE_SIZE as u64;
+            (page < r.pages as u64).then(|| r.first_bit + page as usize)
+        })
+    }
+
+    /// ADR-0169: the object at `virtual_address` is the frame at
+    /// `physical` (it sits at exactly this allocator's HHDM offset
+    /// plus `physical`) and the frame is managed, not metadata, and
+    /// currently allocated.
+    fn backs(&self, virtual_address: u64, physical: u64) -> bool {
+        if !self.initialized
+            || self.hhdm_offset.checked_add(physical) != Some(virtual_address)
+        {
+            return false;
+        }
+        self.frame_index(physical)
+            .is_some_and(|index| !self.is_metadata_bit(index) && self.is_used(index))
     }
 
     fn free(&mut self, addr: u64) -> Result<(), FreeError> {
@@ -274,6 +301,7 @@ pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<Statistics, In
         state.metadata_phys = metadata_region.start;
         state.metadata_frames = metadata_frames;
         state.metadata_first_bit = metadata_region.first_bit;
+        state.hhdm_offset = hhdm_offset;
         state.used = 0;
         state.next = 0;
         state.initialized = true;
@@ -291,6 +319,16 @@ pub fn allocate_frame() -> Option<u64> {
 
 pub fn free_frame(addr: u64) -> Result<(), FreeError> {
     FRAMES.with(|state| state.free(addr))
+}
+
+/// The allocator as the authority on which frame backs an IOMMU table
+/// page object (ADR-0169): see [`FrameState::backs`].
+pub struct KernelFrames;
+
+impl crate::iommu_backend::TableFrameOracle for KernelFrames {
+    fn backs(&self, virtual_address: u64, physical: u64) -> bool {
+        FRAMES.with(|state| state.backs(virtual_address, physical))
+    }
 }
 
 pub fn statistics() -> Statistics {

@@ -26,7 +26,8 @@ use crate::dma_protection::{
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
-    PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, VtdRootTableVerified,
+    PciFunction, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
+    VtdRootTableVerified,
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
     install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
@@ -86,6 +87,41 @@ unsafe impl FrameAllocator<Size4KiB> for TableAllocator {
             pmm::allocate_frame()?,
         )))
     }
+}
+
+fn frames_identified(
+    hhdm: u64,
+    root_table: &VtdRootTable<'_>,
+    context_table: &VtdContextTable<'_>,
+    tables: &DmaPageTables<'_>,
+    root: u64,
+    context: u64,
+    table_pages: usize,
+) -> Result<(), IommuError> {
+    let frames = pmm::KernelFrames;
+    if !root_table.frames_identified(&frames)
+        || !context_table.frames_identified(&frames)
+        || !tables.frames_identified(&frames)
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL frames_identified");
+        return Err(IommuError::CorruptTable);
+    }
+    // The root page object presented as the context's frame.
+    let root_virtual = hhdm.checked_add(root).ok_or(IommuError::InvalidPage)?;
+    let wrong_frame_refused = !frames.backs(root_virtual, context);
+    // A frame the PMM no longer holds.
+    let freed = allocate_test_table_page(hhdm)?.physical;
+    pmm::free_frame(freed).map_err(|_| IommuError::InvalidPage)?;
+    let freed_virtual = hhdm.checked_add(freed).ok_or(IommuError::InvalidPage)?;
+    let freed_refused = !frames.backs(freed_virtual, freed);
+    if !wrong_frame_refused || !freed_refused {
+        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL frames_negative");
+        return Err(IommuError::CorruptTable);
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_FRAMES_IDENTIFIED root={root:#x} context={context:#x} table_pages={table_pages} source=pmm wrong_frame=refused freed=refused\n",
+    ));
+    Ok(())
 }
 
 struct TestTablePage {
@@ -982,6 +1018,13 @@ fn program_root_and_invalidate(
         if !context_table.contains_second_level(device, TEST_DOMAIN, tables.root_address()) {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
+        // ADR-0169: every table page is the PMM-held frame its physical
+        // address names. A page claiming a neighbour's frame and a frame
+        // already given back to the PMM are both refused.
+        frames_identified(
+            hhdm, &root_table, &context_table, &tables, root.physical, context.physical,
+            physical_pages.len(),
+        )?;
         // ADR-0154: both tables stay borrowed for the revocation proof, so
         // every flush can check the live root -> context -> table path.
 

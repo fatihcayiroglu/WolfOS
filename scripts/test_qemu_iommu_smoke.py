@@ -28,6 +28,10 @@ DETACHED_LINE = (
     "context_cache=global iotlb=domain sealed=1 fsts=0x2 fault_addr=0x2000 reason=0x2 "
     "context_not_present=1 fault_cleared=1 bme=0 te=0"
 )
+FRAMES_LINE = (
+    "WOLFOS_QEMU_IOMMU_FRAMES_IDENTIFIED root=0x65000 context=0x66000 table_pages=4 "
+    "source=pmm wrong_frame=refused freed=refused"
+)
 PROGRAM = (
     "WOLFOS_QEMU_IOMMU_PROGRAM_OK root=0x65000 context=0x66000 device=0000:00:02.0 "
     "root_status=1 invalidation_complete=1 timeout_path=bounded_zero_budget te=0 bme=0"
@@ -75,6 +79,7 @@ WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled=0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:01.0
 WOLFOS_QEMU_IOMMU_PCI_QUIESCED 00:1f.2
 WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 recovery=1 setup_writes=3 te=0 bme=0 test_dma_fault=1 production_dma=0
+{FRAMES_LINE}
 {IOTLB_EVIDENCE_LINE}
 {FAULT}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
@@ -518,6 +523,24 @@ class TestIommuSmoke(unittest.TestCase):
                                            "publish=global revoke=global")
         self.assertEqual(self.run_with_serial(
             COMPLETE_SERIAL.replace(IOTLB_EVIDENCE_LINE, line)), 0)
+
+    def test_table_frames_must_be_identified_once_before_programming(self):
+        self.assertEqual(self.run_with_serial(COMPLETE_SERIAL.replace(FRAMES_LINE + "\n", "")), 1)
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(FRAMES_LINE, FRAMES_LINE + "\n" + FRAMES_LINE)), 1)
+        # After the first hardware line.
+        moved = COMPLETE_SERIAL.replace(FRAMES_LINE + "\n", "").replace(
+            PROGRAM, PROGRAM + "\n" + FRAMES_LINE)
+        self.assertEqual(self.run_with_serial(moved), 1)
+        # Other frames than the ones programmed, and every changed field.
+        for old, new in (("root=0x65000", "root=0x67000"), ("context=0x66000", "context=0x65000"),
+                         ("table_pages=4", "table_pages=3"), ("source=pmm", "source=caller"),
+                         ("wrong_frame=refused", "wrong_frame=accepted"),
+                         ("freed=refused", "freed=accepted")):
+            self.assertEqual(self.run_with_serial(
+                COMPLETE_SERIAL.replace(FRAMES_LINE, FRAMES_LINE.replace(old, new))), 1, new)
+        self.assertEqual(self.run_with_serial(
+            COMPLETE_SERIAL.replace(FRAMES_LINE, FRAMES_LINE + " extra=1")), 1)
 
     def test_wrong_debug_exit_code_fails(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL, returncode=1), 1)

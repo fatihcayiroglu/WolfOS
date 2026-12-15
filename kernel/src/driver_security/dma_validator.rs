@@ -46,11 +46,14 @@
 //! translation-enable token recorded, for the unit that translates
 //! the device, when this OS published and read it back before
 //! enabling; the token being current says that publication still
-//! stands. The caller must still prove that every lower-level page
-//! (context tables, second-level and I/O page tables) is the pinned,
-//! identity-correct frame its claimed physical address names — table
-//! constructors take page and claimed physical address
-//! independently and never tie them together (see `iommu_backend`).
+//! stands. Since ADR-0169 every audited page (VT-d root, context and
+//! second-level pages; AMD-Vi device-table and I/O page-table pages)
+//! must also be identified by the `TableFrameOracle` the caller
+//! passes: the page object sits at the direct-map address of the
+//! physical address it claims, and that frame is held. In the kernel
+//! the oracle is the physical frame allocator (`pmm::KernelFrames`).
+//! Pinning remains the caller's: a held frame is not freed while its
+//! table is live only because the table owns it.
 //!
 //! Completeness contract: audits prove every *claimed* mapping is
 //! installed exactly, and since ADR-0167 that nothing else is:
@@ -69,12 +72,14 @@
 #[cfg(test)]
 use super::iommu_backend::{
     AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, FirmwareIommuBackend,
-    OsEnabledUnits, OsRemappedInterrupts, PciFunction, VtdContextTable, VtdRootTable,
+    OsEnabledUnits, OsRemappedInterrupts, PciFunction, TableFrameOracle, VtdContextTable,
+    VtdRootTable,
 };
 #[cfg(not(test))]
 use crate::iommu_backend::{
     AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, FirmwareIommuBackend,
-    OsEnabledUnits, OsRemappedInterrupts, PciFunction, VtdContextTable, VtdRootTable,
+    OsEnabledUnits, OsRemappedInterrupts, PciFunction, TableFrameOracle, VtdContextTable,
+    VtdRootTable,
 };
 
 use super::dma_proof::{
@@ -253,6 +258,7 @@ pub(super) fn validate_vtd<const N: usize>(
     group: &FirmwareIsolationGroup,
     config: &impl PciConfigRead,
     remap: &OsRemappedInterrupts,
+    frames: &impl TableFrameOracle,
 ) -> Result<DmaProofBundle, DriverError> {
     let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
         return Err(DriverError::IsolationUnavailable);
@@ -268,6 +274,14 @@ pub(super) fn validate_vtd<const N: usize>(
     }
     if !root.contains_context_table(device.bus, context.physical_address())
         || !context.contains_second_level(device, domain, tables.root_address())
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    // Every page audited must be the frame its physical address
+    // names (ADR-0169), or the audit read memory the IOMMU does not.
+    if !root.frames_identified(frames)
+        || !context.frames_identified(frames)
+        || !tables.frames_identified(frames)
     {
         return Err(DriverError::IsolationUnavailable);
     }
@@ -309,6 +323,7 @@ pub(super) fn validate_amdvi<const N: usize>(
     group: &FirmwareIsolationGroup,
     config: &impl PciConfigRead,
     remap: &OsRemappedInterrupts,
+    frames: &impl TableFrameOracle,
 ) -> Result<DmaProofBundle, DriverError> {
     let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
         return Err(DriverError::IsolationUnavailable);
@@ -325,6 +340,11 @@ pub(super) fn validate_amdvi<const N: usize>(
         tables.root_address(),
         device_permissions,
     ) {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    // Every page audited must be the frame its physical address
+    // names (ADR-0169).
+    if !device_table.frames_identified(frames) || !tables.frames_identified(frames) {
         return Err(DriverError::IsolationUnavailable);
     }
     let mapping_audit = mappings_audited(tables, device, mappings)?;
@@ -398,6 +418,34 @@ mod tests {
 
     const UNIT_BASE: u64 = 0xfed9_0000;
 
+    /// Test frame authority: exactly the (page object, physical
+    /// address) pairs registered with `add`/`add_all` are backed.
+    #[derive(Default)]
+    struct PageMap(Vec<(u64, u64)>);
+
+    impl PageMap {
+        fn add(&mut self, page: &IommuTablePage, physical: u64) {
+            self.0.push((page as *const IommuTablePage as u64, physical));
+        }
+
+        fn add_all(&mut self, pages: &[IommuTablePage], physical: &[u64]) {
+            for (page, &address) in pages.iter().zip(physical) {
+                self.add(page, address);
+            }
+        }
+
+        /// The same map without `physical`'s entries.
+        fn without(&self, physical: u64) -> Self {
+            Self(self.0.iter().copied().filter(|&(_, p)| p != physical).collect())
+        }
+    }
+
+    impl super::super::iommu_backend::TableFrameOracle for PageMap {
+        fn backs(&self, virtual_address: u64, physical: u64) -> bool {
+            self.0.contains(&(virtual_address, physical))
+        }
+    }
+
     /// The firmware group of DEVICE (02:40:03.1): both functions of
     /// a multi-function device on a bus no bridge forwards.
     fn vtd_group() -> FirmwareIsolationGroup {
@@ -456,6 +504,8 @@ mod tests {
 
         let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frame_map = PageMap::default();
+        frame_map.add_all(&pages, &physical);
         let mut frames = pages.each_mut();
         let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
         tables
@@ -463,12 +513,14 @@ mod tests {
             .unwrap();
 
         let mut context_page = IommuTablePage::zeroed();
+        frame_map.add(&context_page, 0x2000);
         let mut context = VtdContextTable::new(&mut context_page, 0x2000, 2, 48).unwrap();
         context
             .install_second_level(DEVICE, 3, tables.root_address())
             .unwrap();
 
         let mut root_page = IommuTablePage::zeroed();
+        frame_map.add(&root_page, 0x1000);
         let mut root = VtdRootTable::new(&mut root_page, 0x1000, 2, 48).unwrap();
         root.install_context_table(DEVICE.bus, &context).unwrap();
 
@@ -486,9 +538,25 @@ mod tests {
         let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
 
         let bundle = validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .unwrap();
+        // Frame identity (ADR-0169): the root, the context page and
+        // every page-table page, used or not, must be the frame its
+        // physical address names; so must they be with roles swapped.
+        for physical in [0x1000, 0x2000, 0x10_000, 0x13_000] {
+            assert!(validate_vtd(
+                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map.without(physical),
+            )
+            .is_err());
+        }
+        let mut swapped = frame_map.without(0x1000).without(0x2000);
+        swapped.add(root.page_for_test(), 0x2000);
+        swapped.add(context.page_for_test(), 0x1000);
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &swapped,
+        )
+        .is_err());
         assert_eq!(bundle.location(), LOCATION);
         assert_eq!(bundle.domain(), 3);
         assert_eq!(bundle.ledger_id(), lease.ledger_id());
@@ -500,7 +568,7 @@ mod tests {
 
         // No claimed mappings: the mappings token refuses zero coverage.
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &[], &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &[], &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // Duplicate IOVA claims refuse instead of inflating the count.
@@ -513,7 +581,7 @@ mod tests {
             &ledger,
             lease,
             &vtd_units(),
-            &vtd_group(), &config(), &vtd_remap(),
+            &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // The audited root must be the one published on the unit that
@@ -530,7 +598,7 @@ mod tests {
             published(&[(3, UNIT_BASE), (2, UNIT_BASE)], &[VTD_ROOT, VTD_ROOT + 0x1000]),
         ] {
             assert!(validate_vtd(
-                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &units, &vtd_group(), &config(), &vtd_remap(),
+                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &units, &vtd_group(), &config(), &vtd_remap(), &frame_map,
             )
             .is_err());
         }
@@ -539,29 +607,30 @@ mod tests {
             FirmwareIommuBackend::IntelVtd, 2, 2, &[(3, UNIT_BASE), (2, UNIT_BASE)], false,
         );
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &two, &vtd_group(), &config(), &two_remap,
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &two, &vtd_group(), &config(), &two_remap, &frame_map,
         )
         .is_ok());
         // A leaf nobody claimed refuses (ADR-0167): claimed ⊆
         // installed is not enough. Removing it restores the mint.
         tables.map_page(DEVICE, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         let both = [mappings[0], (0x21_000, 0x9_0000, READ_WRITE)];
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &both, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &both, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_ok());
         tables.unmap_page(DEVICE, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_ok());
         // AMD-encoded tables under the VT-d validator refuse on
         // format, even though every encoding audit would pass.
         let mut amd_pages = [const { IommuTablePage::zeroed() }; 4];
+        frame_map.add_all(&amd_pages, &physical);
         let mut amd_frames = amd_pages.each_mut();
         let amd_tables = DmaPageTables::with_format(
             super::super::iommu_backend::DmaTableFormat::AmdViMode4,
@@ -572,7 +641,7 @@ mod tests {
         )
         .unwrap();
         assert!(validate_vtd(
-            &root, &context, &amd_tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &amd_tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
 
@@ -581,13 +650,13 @@ mod tests {
         let partial =
             OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 2, &[(2, UNIT_BASE)], false);
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &partial, &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &partial, &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // A units token from the other backend family refuses, even
         // with complete counts over the right segment.
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &amd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &amd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // A units token that never enabled a unit in the claim's
@@ -595,19 +664,19 @@ mod tests {
         let other_segment =
             OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(0, UNIT_BASE)], false);
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &other_segment, &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &other_segment, &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // A stale units token (enable no longer in force) refuses.
         let stale = OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, UNIT_BASE)], true);
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &stale, &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &stale, &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // The same audit with the current token still mints: each
         // refusal above is the token's, not the tables'.
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_ok());
         // The interrupt-remapping gate is the sealed evidence, not a
@@ -631,7 +700,7 @@ mod tests {
             remap(vtd, 2, 2, &[(2, UNIT_BASE)], false),
         ] {
             assert!(validate_vtd(
-                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &bad,
+                &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &bad, &frame_map,
             )
             .is_err());
         }
@@ -640,16 +709,16 @@ mod tests {
         // did not enable, an AMD claim, or a claim missing the
         // owner's sibling each refuse with tables and token intact.
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config_on(0x40, 0x4), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config_on(0x40, 0x4), &vtd_remap(), &frame_map,
         )
         .is_err());
         let other_unit = OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, UNIT_BASE + 0x1000)], false);
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &other_unit, &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &other_unit, &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &amd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &amd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         let mut only_owner = [(0xff, 0xff, 0xff); MAX_DMAR_GROUP_DEVICES];
@@ -661,7 +730,7 @@ mod tests {
             true,
         ));
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &missing_sibling, &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &missing_sibling, &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // The peer hold cannot be dropped under the live domain, and
@@ -680,7 +749,7 @@ mod tests {
             .claim(LOCATION, HardwareResource::DmaDomain { segment: 2, domain: 3 })
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // A hold on the wrong peer does not count either.
@@ -688,12 +757,12 @@ mod tests {
             .claim(LOCATION, HardwareResource::QuiescedFunction { segment: 2, bus: 0x40, device: 4, function: 0 })
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         hold_peer(&mut unheld, LOCATION, 0x40);
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &unheld, unheld_lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_ok());
         // A device that is not the lease owner refuses.
@@ -709,7 +778,7 @@ mod tests {
             &ledger,
             lease,
             &vtd_units(),
-            &vtd_group(), &config(), &vtd_remap(),
+            &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // A claimed mapping that is not installed refuses.
@@ -722,7 +791,7 @@ mod tests {
             &ledger,
             lease,
             &vtd_units(),
-            &vtd_group(), &config(), &vtd_remap(),
+            &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // Domain binding: a same-owner lease for domain 4 refuses
@@ -738,24 +807,27 @@ mod tests {
             )
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger_c, lease_c, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger_c, lease_c, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // Owner binding, isolated: context/table state audits clean
         // for DEVICE under domain 4, but the lease is owned by
         // function 2, so validation refuses on ownership alone.
         let mut pages_b = [const { IommuTablePage::zeroed() }; 4];
+        frame_map.add_all(&pages_b, &physical);
         let mut frames_b = pages_b.each_mut();
         let mut tables_b = DmaPageTables::new(DEVICE, &mut frames_b, &physical, 48).unwrap();
         tables_b
             .map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
         let mut context_page_b = IommuTablePage::zeroed();
+        frame_map.add(&context_page_b, 0x3000);
         let mut context_b = VtdContextTable::new(&mut context_page_b, 0x3000, 2, 48).unwrap();
         context_b
             .install_second_level(DEVICE, 4, tables_b.root_address())
             .unwrap();
         let mut root_page_b = IommuTablePage::zeroed();
+        frame_map.add(&root_page_b, 0x1000);
         let mut root_b = VtdRootTable::new(&mut root_page_b, 0x1000, 2, 48).unwrap();
         root_b.install_context_table(DEVICE.bus, &context_b).unwrap();
         let mut ledger_b = ResourceLedger::<4>::new();
@@ -772,7 +844,7 @@ mod tests {
             )
             .unwrap();
         assert!(validate_vtd(
-            &root_b, &context_b, &tables_b, DEVICE, &mappings, &ledger_b, lease_b, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root_b, &context_b, &tables_b, DEVICE, &mappings, &ledger_b, lease_b, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
         // Removing the mapping makes the audit — and validation — refuse.
@@ -780,7 +852,7 @@ mod tests {
             .unmap_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
         assert!(validate_vtd(
-            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(),
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &frame_map,
         )
         .is_err());
     }
@@ -804,6 +876,8 @@ mod tests {
 
         let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frame_map = PageMap::default();
+        frame_map.add_all(&pages, &physical);
         let mut frames = pages.each_mut();
         let mut tables = DmaPageTables::with_format(
             DmaTableFormat::AmdViMode4,
@@ -818,6 +892,7 @@ mod tests {
             .unwrap();
 
         let mut dte_page = IommuTablePage::zeroed();
+        frame_map.add(&dte_page, 0x20_000);
         let mut device_table =
             AmdViDeviceTable::new(core::slice::from_mut(&mut dte_page), &[0x20_000], 2, 48)
                 .unwrap();
@@ -847,9 +922,17 @@ mod tests {
             &ledger,
             lease,
             &amd_units(),
-            &amd_group(), &amd_config(), &amd_remap(),
+            &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .unwrap();
+        // Frame identity (ADR-0169): the device table and every
+        // page-table page must be the frame its address names.
+        for physical in [0x20_000, 0x10_000, 0x12_000] {
+            assert!(validate_amdvi(
+                &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &frame_map.without(physical),
+            )
+            .is_err());
+        }
         assert_eq!(bundle.location(), location);
         assert_eq!(bundle.domain(), 5);
         assert_eq!(bundle.ledger_id(), lease.ledger_id());
@@ -867,7 +950,7 @@ mod tests {
         ] {
             assert!(validate_amdvi(
                 &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
-                &units, &amd_group(), &amd_config(), &amd_remap(),
+                &units, &amd_group(), &amd_config(), &amd_remap(), &frame_map,
             )
             .is_err());
         }
@@ -875,13 +958,13 @@ mod tests {
         tables.map_page(amd_device, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
         assert!(validate_amdvi(
             &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
-            &amd_units(), &amd_group(), &amd_config(), &amd_remap(),
+            &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_err());
         tables.unmap_page(amd_device, 0x21_000, 0x9_0000, READ_WRITE).unwrap();
         assert!(validate_amdvi(
             &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
-            &amd_units(), &amd_group(), &amd_config(), &amd_remap(),
+            &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_ok());
         // VT-d interrupt-remapping evidence never satisfies AMD-Vi,
@@ -892,7 +975,7 @@ mod tests {
         );
         assert!(validate_amdvi(
             &device_table, &tables, amd_device, READ_WRITE, &mappings, &ledger, lease,
-            &amd_units(), &amd_group(), &amd_config(), &vtd_evidence,
+            &amd_units(), &amd_group(), &amd_config(), &vtd_evidence, &frame_map,
         )
         .is_err());
 
@@ -909,7 +992,7 @@ mod tests {
             &ledger,
             lease,
             &amd_units(),
-            &amd_group(), &amd_config(), &amd_remap(),
+            &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_err());
         // Owner binding, isolated: the DTE audits clean for
@@ -937,7 +1020,7 @@ mod tests {
             &ledger_b,
             lease_b,
             &amd_units(),
-            &amd_group(), &amd_config(), &amd_remap(),
+            &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_err());
         // A stale AMD-Vi units token (owner epoch never minted, so
@@ -956,7 +1039,7 @@ mod tests {
                 &ledger,
                 lease,
                 &units,
-                &amd_group(), &amd_config(), &amd_remap(),
+                &amd_group(), &amd_config(), &amd_remap(), &frame_map,
             )
             .is_err());
         }
@@ -971,7 +1054,7 @@ mod tests {
                 &ledger,
                 lease,
                 &amd_units(),
-                &group, &config, &amd_remap(),
+                &group, &config, &amd_remap(), &frame_map,
             )
             .is_err());
         }
@@ -984,7 +1067,7 @@ mod tests {
             &ledger,
             lease,
             &amd_units(),
-            &amd_group(), &amd_config(), &amd_remap(),
+            &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_ok());
         // Removing the mapping makes the audit — and validation — refuse.
@@ -1000,7 +1083,7 @@ mod tests {
             &ledger,
             lease,
             &amd_units(),
-            &amd_group(), &amd_config(), &amd_remap(),
+            &amd_group(), &amd_config(), &amd_remap(), &frame_map,
         )
         .is_err());
     }

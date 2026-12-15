@@ -3285,8 +3285,9 @@ impl PciFunction {
 }
 
 /// One page of hardware-format entries. Its virtual storage is page-aligned;
-/// the caller must separately prove that `physical_address` is the pinned,
-/// identity-correct physical frame before any future hardware publication.
+/// a table built over it can prove that its claimed physical address is
+/// the frame behind it with `frames_identified` and a
+/// [`TableFrameOracle`] (ADR-0169). Pinning stays the caller's.
 #[repr(C, align(4096))]
 pub struct IommuTablePage {
     entries: [u64; 512],
@@ -3342,6 +3343,15 @@ impl<'a> AmdViDeviceTable<'a> {
 
     pub const fn physical_address(&self) -> u64 {
         self.physical_pages[0]
+    }
+
+    /// Whether this page object is the frame its physical address
+    /// names, per `oracle` (ADR-0169).
+    pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
+        self.pages
+            .iter()
+            .zip(self.physical_pages)
+            .all(|(page, &physical)| frame_identified(oracle, page, physical))
     }
 
     /// Value for the AMD-Vi device-table base register; the low size field
@@ -4191,6 +4201,28 @@ impl<'a> AmdViEventLog<'a> {
     }
 }
 
+/// The authority on which physical frame backs a table page object
+/// (ADR-0169). The kernel's implementation is the physical frame
+/// allocator: its direct-map offset is the one the bootloader handed
+/// it, a frame counts as held only when it is a managed, allocated,
+/// non-metadata frame, and a page object is identified with physical
+/// address `p` only when it lives at exactly the direct-map offset
+/// plus `p` and the allocator holds `p`. Then the frame the IOMMU
+/// walks is the memory this OS reads and writes.
+pub trait TableFrameOracle {
+    /// Whether the page object at `virtual_address` is the frame at
+    /// `physical`, and that frame is held for it.
+    fn backs(&self, virtual_address: u64, physical: u64) -> bool;
+}
+
+fn frame_identified(
+    oracle: &impl TableFrameOracle,
+    page: &IommuTablePage,
+    physical: u64,
+) -> bool {
+    oracle.backs(page as *const IommuTablePage as u64, physical)
+}
+
 fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
     if !(32..=52).contains(&width) {
         return Err(IommuError::InvalidPhysicalAddressWidth);
@@ -4233,6 +4265,18 @@ impl<'a> VtdRootTable<'a> {
 
     pub const fn physical_address(&self) -> u64 {
         self.physical_address
+    }
+
+    /// Whether this page object is the frame its physical address
+    /// names, per `oracle` (ADR-0169).
+    pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
+        frame_identified(oracle, self.page, self.physical_address)
+    }
+
+    /// The page object, for host tests that build frame maps.
+    #[cfg(test)]
+    pub fn page_for_test(&self) -> &IommuTablePage {
+        self.page
     }
 
     pub const fn segment(&self) -> u16 {
@@ -4293,6 +4337,18 @@ impl<'a> VtdContextTable<'a> {
 
     pub const fn physical_address(&self) -> u64 {
         self.physical_address
+    }
+
+    /// Whether this page object is the frame its physical address
+    /// names, per `oracle` (ADR-0169).
+    pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
+        frame_identified(oracle, self.page, self.physical_address)
+    }
+
+    /// The page object, for host tests that build frame maps.
+    #[cfg(test)]
+    pub fn page_for_test(&self) -> &IommuTablePage {
+        self.page
     }
 
     pub fn install_second_level(
@@ -4585,6 +4641,15 @@ impl<'a> DmaPageTables<'a> {
 
     pub const fn root_address(&self) -> u64 {
         self.physical_pages[0]
+    }
+
+    /// Whether every page object of the set, used or not, is the
+    /// frame its physical address names, per `oracle` (ADR-0169).
+    pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
+        self.pages
+            .iter()
+            .zip(self.physical_pages)
+            .all(|(page, &physical)| frame_identified(oracle, page, physical))
     }
 
     fn page_index(&self, address: u64) -> Result<usize, IommuError> {
@@ -8245,6 +8310,90 @@ mod tests {
             assert_eq!(tables.installed_exactly(DEVICE, &[]), Ok(()));
             assert_eq!(tables.installed_exactly(DEVICE, &EXACT_CLAIMS[..1]), Err(IommuError::MappingMismatch));
         }
+    }
+
+    /// Direct map at `offset`; holds exactly the frames in `held`.
+    struct FakeFrames<'a> {
+        offset: u64,
+        held: &'a [u64],
+    }
+
+    impl TableFrameOracle for FakeFrames<'_> {
+        fn backs(&self, virtual_address: u64, physical: u64) -> bool {
+            self.held.contains(&physical)
+                && self.offset.checked_add(physical) == Some(virtual_address)
+        }
+    }
+
+    /// The direct-map offset the frame-identity tests use; every page
+    /// object sits at `FRAME_OFFSET + physical`.
+    const FRAME_OFFSET: u64 = 0x1000;
+
+    fn physical_of(page: *const IommuTablePage) -> u64 {
+        page as u64 - FRAME_OFFSET
+    }
+
+    #[test]
+    fn single_page_tables_are_identified_only_with_their_own_held_frame() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 2];
+        let physical = [physical_of(&pages[0]), physical_of(&pages[1])];
+        let [root_page, context_page] = pages.each_mut();
+        let root = VtdRootTable::new(root_page, physical[0], 0, 48).unwrap();
+        let context = VtdContextTable::new(context_page, physical[1], 0, 48).unwrap();
+        let held = FakeFrames { offset: FRAME_OFFSET, held: &physical };
+        assert!(root.frames_identified(&held));
+        assert!(context.frames_identified(&held));
+        // The allocator does not hold the frame.
+        let unheld = FakeFrames { offset: FRAME_OFFSET, held: &physical[1..] };
+        assert!(!root.frames_identified(&unheld));
+        assert!(context.frames_identified(&unheld));
+        // Another direct map: the objects are not at offset + physical.
+        for offset in [0, FRAME_OFFSET + 0x1000, u64::MAX] {
+            let moved = FakeFrames { offset, held: &physical };
+            assert!(!root.frames_identified(&moved));
+            assert!(!context.frames_identified(&moved));
+        }
+        // A table claiming another held frame (here its neighbour's).
+        let mut stray = IommuTablePage::zeroed();
+        let liar = VtdRootTable::new(&mut stray, physical[1], 0, 48).unwrap();
+        assert!(!liar.frames_identified(&held));
+    }
+
+    #[test]
+    fn multi_page_tables_are_identified_page_by_page() {
+        let mut pages = [const { IommuTablePage::zeroed() }; 3];
+        let physical = [
+            physical_of(&pages[0]),
+            physical_of(&pages[1]),
+            physical_of(&pages[2]),
+        ];
+        let held = FakeFrames { offset: FRAME_OFFSET, held: &physical };
+        {
+            // DMA page tables: every page, used or not.
+            let mut frames = pages.each_mut();
+            let tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+            assert!(tables.frames_identified(&held));
+            for index in 0..3 {
+                let mut rest = physical;
+                rest[index] = 0;
+                let held_but_one = FakeFrames { offset: FRAME_OFFSET, held: &rest };
+                assert!(!tables.frames_identified(&held_but_one));
+            }
+        }
+        {
+            // Two pages presented with their physical addresses swapped.
+            let swapped = [physical[1], physical[0], physical[2]];
+            let mut frames = pages.each_mut();
+            let tables = DmaPageTables::new(DEVICE, &mut frames, &swapped, 48).unwrap();
+            assert!(!tables.frames_identified(&held));
+        }
+        // AMD-Vi device table: contiguous pages, each identified.
+        let device_table = AmdViDeviceTable::new(&mut pages[..2], &physical[..2], 0, 48).unwrap();
+        assert!(device_table.frames_identified(&held));
+        let first_only = FakeFrames { offset: FRAME_OFFSET, held: &physical[..1] };
+        assert!(!device_table.frames_identified(&first_only));
+        let moved = FakeFrames { offset: 0, held: &physical };
+        assert!(!device_table.frames_identified(&moved));
     }
 
     #[test]
