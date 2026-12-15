@@ -1,30 +1,37 @@
-//! Automatic driver admission: the single path that can turn a discovered PCI
-//! function into an authorized native-driver initialization.
+//! Automatic driver admission: the staged front end that turns a discovered
+//! PCI function into a sealed [`DriverAdmission`].
 //!
-//! The pipeline runs every check on real inputs in a fixed order:
+//! It owns the work that has to happen in a fixed order around the one
+//! authorization gate, and reports which stage refused:
 //!
-//! 1. exact registry match for the full PCI identity;
+//! 1. unique, eligible registry selection for the full PCI identity;
 //! 2. a package for that function is present;
 //! 3. loader ABI, package integrity and the manifest signature;
-//! 4. DMA isolation for the function;
-//! 5. exclusive ownership of every requested resource, all or nothing;
-//! 6. the durable release floor, which may advance irreversibly.
+//! 4. the verified package bound to the discovered function;
+//! 5. a DMA proof source that measures this function at all;
+//! 6. exclusive ownership of every requested resource, all or nothing;
+//! 7. a DMA proof bundle bound to this function and its claimed domain;
+//! 8. the durable release floor, which may advance irreversibly;
+//! 9. [`admit_selected_driver`], the canonical gate, which re-checks
+//!    selection, binding, release freshness, leases and the DMA proof.
 //!
-//! `AuthorizationEvidence` is assembled only here, after each check has
-//! passed, so no caller can claim evidence it did not produce. The checks
-//! that change nothing run first. The irreversible release-floor step runs
-//! last, so a refusal for isolation or resources never moves the floor.
+//! This module assembles no authorization evidence of its own: the gate is
+//! the only place that does (ADR-0204). The steps that change nothing run
+//! first. Claims are rolled back in reverse on any later refusal, and the
+//! irreversible release step runs only once every reversible check has
+//! passed, so a refusal for isolation or resources never moves the floor.
 //!
 //! With the production registries empty, every function is refused at the
 //! registry stage and nothing is bound. Production also has no package
-//! source, no provisioned release store and no live DMA isolation evidence,
-//! so each of those stages refuses on its own as well.
+//! source, no provisioned release store and no DMA proof source, so each of
+//! those stages refuses on its own as well.
 
 use super::driver_release::{DriverReleaseStore, RECORD_BYTES, ReleaseAnchor};
 use super::{
-    AuthorizationEvidence, DmaIsolationEvidence, DriverError, DriverInitTransaction, DriverPackage,
-    HardwareResource, PciIdentity, PciLocation, ResourceLease, ResourceLedger, TrustedDriver,
-    TrustedSigningKey, VerifiedDriverPackage, authorize_native_driver, find_trusted_driver,
+    DeviceBinding, DiscoveredDevice, DmaProofBundle, DriverAdmission, DriverError,
+    DriverInitTransaction, DriverPackage, DriverSelection, HardwareResource, PciIdentity,
+    PciLocation, ResourceLease, ResourceLedger, TrustedDriver, TrustedSigningKey,
+    VerifiedDriverPackage, admit_selected_driver, bound_dma_evidence, select_driver,
     trusted_registry, trusted_signing_keys, verify_driver_package_with_registries,
 };
 
@@ -126,21 +133,56 @@ impl<'r> Registries<'r> {
     }
 }
 
+/// Where DMA isolation proof for a function comes from. The front end asks
+/// [`Self::measures`] before it claims anything, and asks for the bundle
+/// only once the function holds its DMA domain, because a bundle captures
+/// the live domain lease it was measured for.
+pub trait DmaProofSource {
+    /// Whether this source measures isolation for `location` at all.
+    fn measures(&self, location: PciLocation) -> bool;
+
+    /// The proof bundle for the domain `domain_lease` holds, or `None`.
+    fn collect<const N: usize>(
+        &mut self,
+        ledger: &ResourceLedger<N>,
+        domain_lease: ResourceLease,
+    ) -> Option<DmaProofBundle>;
+}
+
+/// Production has no DMA validator wired to live hardware, so it measures
+/// nothing and every function is refused at the isolation stage.
+pub struct NoDmaProof;
+
+impl DmaProofSource for NoDmaProof {
+    fn measures(&self, _location: PciLocation) -> bool {
+        false
+    }
+
+    fn collect<const N: usize>(
+        &mut self,
+        _ledger: &ResourceLedger<N>,
+        _domain_lease: ResourceLease,
+    ) -> Option<DmaProofBundle> {
+        None
+    }
+}
+
 /// Everything the caller presents for one function.
 pub struct AdmissionRequest<'a, 'q> {
     pub candidate: Candidate,
     pub loader_abi: u16,
     pub package: Option<DriverPackage<'a>>,
     pub resources: &'q [HardwareResource],
-    pub dma: DmaIsolationEvidence,
 }
 
-/// A function that passed every stage: its verified package, the leases it
-/// owns and an authorized initialization journal. The kernel has no driver
-/// loader that consumes an admission yet, so only tests read these today.
+/// A function that passed every stage: the sealed admission the canonical
+/// gate issued, its verified package, the leases it owns and an authorized
+/// initialization journal. The kernel has no driver loader that consumes an
+/// admission yet, so only tests read these today.
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct Admission<'a> {
     candidate: Candidate,
+    admission: DriverAdmission,
     package: VerifiedDriverPackage<'a>,
     leases: [Option<ResourceLease>; MAX_RESOURCES],
     transaction: DriverInitTransaction,
@@ -150,6 +192,11 @@ pub struct Admission<'a> {
 impl<'a> Admission<'a> {
     pub const fn candidate(&self) -> Candidate {
         self.candidate
+    }
+
+    /// The sealed admission issued by [`admit_selected_driver`].
+    pub const fn admission(&self) -> &DriverAdmission {
+        &self.admission
     }
 
     pub const fn package(&self) -> &VerifiedDriverPackage<'a> {
@@ -187,6 +234,18 @@ fn release_all<const N: usize>(
     outcome
 }
 
+/// Give back every claim, then refuse. A failed release is reported in
+/// place of the original reason, because a leaked claim is the worse fault.
+fn roll_back<T, const N: usize>(
+    ledger: &mut ResourceLedger<N>,
+    leases: &[Option<ResourceLease>; MAX_RESOURCES],
+    stage: AdmissionStage,
+    error: DriverError,
+) -> Result<T, Refusal> {
+    let error = release_all(ledger, leases).err().unwrap_or(error);
+    refuse(stage, error)
+}
+
 fn signature_stage(error: DriverError) -> AdmissionStage {
     match error {
         DriverError::NotTrusted => AdmissionStage::Registry,
@@ -196,38 +255,66 @@ fn signature_stage(error: DriverError) -> AdmissionStage {
     }
 }
 
+/// The stage a refusal from the canonical gate is reported against.
+fn gate_stage(error: DriverError) -> AdmissionStage {
+    match error {
+        DriverError::NotTrusted => AdmissionStage::Registry,
+        DriverError::IncompatibleAbi => AdmissionStage::Abi,
+        DriverError::SignatureUnverified => AdmissionStage::Signature,
+        DriverError::InvalidManifest
+        | DriverError::ManifestIntegrityMismatch
+        | DriverError::ImageIntegrityMismatch => AdmissionStage::Integrity,
+        DriverError::RollbackUnverified => AdmissionStage::Release,
+        DriverError::ResourceConflict
+        | DriverError::ResourceTableFull
+        | DriverError::InvalidResource
+        | DriverError::StaleLease => AdmissionStage::Resources,
+        DriverError::IsolationUnavailable
+        | DriverError::InvalidInitialization
+        | DriverError::RollbackCapacityExceeded => AdmissionStage::Isolation,
+    }
+}
+
 /// A request must name exactly one DMA domain, in the function's own PCI
-/// segment, and at most `MAX_RESOURCES` resources in total.
+/// segment, and at most `MAX_RESOURCES` resources in total. Returns the
+/// position of the domain in the request.
 fn check_resource_request(
     location: PciLocation,
     resources: &[HardwareResource],
-) -> Result<(), DriverError> {
+) -> Result<usize, DriverError> {
     if resources.is_empty() || resources.len() > MAX_RESOURCES {
         return Err(DriverError::InvalidResource);
     }
     let mut domains = resources
         .iter()
-        .filter(|resource| matches!(resource, HardwareResource::DmaDomain { .. }));
+        .enumerate()
+        .filter(|(_, resource)| matches!(resource, HardwareResource::DmaDomain { .. }));
     match (domains.next(), domains.next()) {
-        (Some(HardwareResource::DmaDomain { segment, .. }), None)
+        (Some((index, HardwareResource::DmaDomain { segment, .. })), None)
             if *segment == location.segment =>
         {
-            Ok(())
+            Ok(index)
         }
         _ => Err(DriverError::InvalidResource),
     }
 }
 
-/// Run the whole admission pipeline for one function.
+/// Run the whole admission pipeline for one function. The only
+/// authorization is [`admit_selected_driver`]; every stage before it either
+/// changes nothing or is rolled back.
 pub fn admit<'a, const N: usize>(
     registries: &Registries<'_>,
     request: AdmissionRequest<'a, '_>,
     ledger: &mut ResourceLedger<N>,
     store: &mut impl DriverReleaseStore,
+    proof: &mut impl DmaProofSource,
 ) -> Result<Admission<'a>, Refusal> {
     let candidate = request.candidate;
-    if let Err(error) = find_trusted_driver(registries.drivers, candidate.hardware) {
-        return refuse(AdmissionStage::Registry, error);
+    if !matches!(
+        select_driver(registries.drivers, candidate.hardware),
+        DriverSelection::Selected { .. }
+    ) {
+        return refuse(AdmissionStage::Registry, DriverError::NotTrusted);
     }
     let Some(package) = request.package else {
         return refuse(AdmissionStage::Package, DriverError::NotTrusted);
@@ -242,46 +329,77 @@ pub fn admit<'a, const N: usize>(
         Ok(verified) => verified,
         Err(error) => return refuse(signature_stage(error), error),
     };
-    if !request.dma.permits_dma_for(candidate.location) {
+    let binding = match DeviceBinding::bind(
+        &verified,
+        DiscoveredDevice::new(candidate.hardware, candidate.location),
+    ) {
+        Ok(binding) => binding,
+        Err(error) => return refuse(AdmissionStage::Registry, error),
+    };
+    if !proof.measures(candidate.location) {
         return refuse(AdmissionStage::Isolation, DriverError::IsolationUnavailable);
     }
-    if let Err(error) = check_resource_request(candidate.location, request.resources) {
-        return refuse(AdmissionStage::Resources, error);
-    }
+    let domain_index = match check_resource_request(candidate.location, request.resources) {
+        Ok(index) => index,
+        Err(error) => return refuse(AdmissionStage::Resources, error),
+    };
 
     let mut leases = [None; MAX_RESOURCES];
     for (slot, resource) in leases.iter_mut().zip(request.resources) {
         match ledger.claim(candidate.location, *resource) {
             Ok(lease) => *slot = Some(lease),
-            Err(error) => {
-                let error = release_all(ledger, &leases).err().unwrap_or(error);
-                return refuse(AdmissionStage::Resources, error);
-            }
+            Err(error) => return roll_back(ledger, &leases, AdmissionStage::Resources, error),
         }
     }
-
-    if let Err(error) = verified.authorize_release(store) {
-        let error = release_all(ledger, &leases).err().unwrap_or(error);
-        return refuse(AdmissionStage::Release, error);
-    }
-
-    let evidence = AuthorizationEvidence {
-        exact_registry_match: true,
-        manifest_integrity_verified: true,
-        manifest_signature_verified: true,
-        release_sequence_verified: true,
-        exclusive_resources_owned: true,
-        dma: request.dma,
+    let count = request.resources.len();
+    let Some(domain_lease) = leases[domain_index] else {
+        return roll_back(ledger, &leases, AdmissionStage::Resources, DriverError::InvalidResource);
     };
-    if let Err(error) = authorize_native_driver(evidence) {
-        let error = release_all(ledger, &leases).err().unwrap_or(error);
-        return refuse(AdmissionStage::Isolation, error);
+    // Every slot below `count` holds a claim; the tail repeats the domain
+    // lease only to fill the array and is never read past `count`.
+    let mut claimed = [domain_lease; MAX_RESOURCES];
+    for (slot, lease) in claimed.iter_mut().zip(leases.iter().flatten()) {
+        *slot = *lease;
     }
+    let held = &claimed[..count];
+
+    let Some(bundle) = proof.collect(ledger, domain_lease) else {
+        return roll_back(
+            ledger,
+            &leases,
+            AdmissionStage::Isolation,
+            DriverError::IsolationUnavailable,
+        );
+    };
+    if let Err(error) = bound_dma_evidence(&bundle, candidate.location, ledger, held) {
+        return roll_back(ledger, &leases, AdmissionStage::Isolation, error);
+    }
+
+    let release = match verified.authorize_release_token(store) {
+        Ok(release) => release,
+        Err(error) => return roll_back(ledger, &leases, AdmissionStage::Release, error),
+    };
+
+    let admission = match admit_selected_driver(
+        registries.drivers,
+        &binding,
+        &verified,
+        &release,
+        store,
+        ledger,
+        held,
+        Some(&bundle),
+    ) {
+        Ok(admission) => admission,
+        Err(error) => return roll_back(ledger, &leases, gate_stage(error), error),
+    };
+    let transaction = DriverInitTransaction::new(admission.evidence());
     Ok(Admission {
         candidate,
+        admission,
         package: verified,
         leases,
-        transaction: DriverInitTransaction::new(evidence),
+        transaction,
     })
 }
 
@@ -323,7 +441,7 @@ impl DriverReleaseStore for UnprovisionedReleaseStore {
 
 /// Admit one discovered function with what production has today: the
 /// reviewed registries, no package source, no provisioned release store and
-/// no live DMA isolation evidence.
+/// no DMA proof source.
 pub fn admit_discovered<const N: usize>(
     candidate: Candidate,
     ledger: &mut ResourceLedger<N>,
@@ -335,10 +453,10 @@ pub fn admit_discovered<const N: usize>(
             loader_abi: LOADER_ABI,
             package: None,
             resources: &[],
-            dma: DmaIsolationEvidence::denies_all(),
         },
         ledger,
         &mut UnprovisionedReleaseStore,
+        &mut NoDmaProof,
     )
 }
 
@@ -366,7 +484,10 @@ impl AdmissionTally {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CANONICAL_MANIFEST_BYTES, DriverManifest, InitStep, SHA256_BYTES, sha256};
+    use super::super::{
+        CANONICAL_MANIFEST_BYTES, DriverManifest, InitStep, SHA256_BYTES, authorize_native_driver,
+        sha256,
+    };
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -456,33 +577,89 @@ mod tests {
         }
     }
 
-    fn isolated() -> DmaIsolationEvidence {
-        isolated_for(CANDIDATE.location)
+    const PROOF_UNIT: u64 = 0xfec1_0000;
+
+    /// One of the five gate tokens a DMA proof bundle needs.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Gate {
+        Tables,
+        Units,
+        InterruptRemap,
+        Group,
+        Mappings,
     }
 
-    fn isolated_for(location: PciLocation) -> DmaIsolationEvidence {
-        DmaIsolationEvidence {
-            remapping_table_valid: true,
-            iommu_unit_enabled: true,
-            interrupt_remapping_enabled: true,
-            device_group_isolated: true,
-            device_domain_attached: true,
-            mappings_validated: true,
-            subject: Some(location),
+    /// A bundle for the domain `lease` holds, with `missing` left
+    /// incomplete. Test fixtures only: production has no proof producer.
+    fn bundle<const N: usize>(
+        ledger: &ResourceLedger<N>,
+        lease: ResourceLease,
+        missing: Option<Gate>,
+    ) -> Option<DmaProofBundle> {
+        use super::super::dma_proof::{
+            GroupIsolationProof, InterruptRemapProof, MappingsValidated, TablesValidated,
+            UnitEnableProof,
+        };
+        let done = |gate| if missing == Some(gate) { 0 } else { 1 };
+        DmaProofBundle::collect(
+            ledger,
+            lease,
+            TablesValidated::validate(done(Gate::Tables), 1).ok()?,
+            UnitEnableProof::validate(done(Gate::Units), 1).ok()?,
+            InterruptRemapProof::validate(done(Gate::InterruptRemap), 1).ok()?,
+            GroupIsolationProof::validate(lease.owner().segment, PROOF_UNIT, done(Gate::Group), 1)
+                .ok()?,
+            MappingsValidated::validate(done(Gate::Mappings), 1).ok()?,
+        )
+        .ok()
+    }
+
+    /// A proof source that measures one function. It mints a bundle for
+    /// the domain the admission claimed, or hands back `substitute`.
+    struct Proof {
+        measured: PciLocation,
+        missing: Option<Gate>,
+        substitute: Option<DmaProofBundle>,
+        collected: u32,
+    }
+
+    impl Proof {
+        fn of(measured: PciLocation) -> Self {
+            Self { measured, missing: None, substitute: None, collected: 0 }
         }
+    }
+
+    impl DmaProofSource for Proof {
+        fn measures(&self, location: PciLocation) -> bool {
+            location == self.measured
+        }
+
+        fn collect<const N: usize>(
+            &mut self,
+            ledger: &ResourceLedger<N>,
+            domain_lease: ResourceLease,
+        ) -> Option<DmaProofBundle> {
+            self.collected += 1;
+            if let Some(substitute) = self.substitute {
+                return Some(substitute);
+            }
+            bundle(ledger, domain_lease, self.missing)
+        }
+    }
+
+    fn proof() -> Proof {
+        Proof::of(LOCATION)
     }
 
     fn request<'a, 'q>(
         package: Option<DriverPackage<'a>>,
         resources: &'q [HardwareResource],
-        dma: DmaIsolationEvidence,
     ) -> AdmissionRequest<'a, 'q> {
         AdmissionRequest {
             candidate: CANDIDATE,
             loader_abi: LOADER_ABI,
             package,
             resources,
-            dma,
         }
     }
 
@@ -601,9 +778,10 @@ mod tests {
         let mut store = Store::provisioned();
         let mut admission = admit(
             &signed.registries(),
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         )
         .expect("admission");
         assert_eq!(admission.candidate(), CANDIDATE);
@@ -644,10 +822,11 @@ mod tests {
             &registries,
             AdmissionRequest {
                 candidate: other,
-                ..request(Some(signed.package()), &RESOURCES, isolated())
+                ..request(Some(signed.package()), &RESOURCES)
             },
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -659,9 +838,10 @@ mod tests {
 
         let refusal = refused(admit(
             &registries,
-            request(None, &RESOURCES, isolated()),
+            request(None, &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -675,10 +855,11 @@ mod tests {
             &registries,
             AdmissionRequest {
                 loader_abi: LOADER_ABI + 1,
-                ..request(Some(signed.package()), &RESOURCES, isolated())
+                ..request(Some(signed.package()), &RESOURCES)
             },
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -694,9 +875,10 @@ mod tests {
         };
         let refusal = refused(admit(
             &registries,
-            request(Some(tampered), &RESOURCES, isolated()),
+            request(Some(tampered), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -714,9 +896,10 @@ mod tests {
         };
         let refusal = refused(admit(
             &registries,
-            request(Some(forged_package), &RESOURCES, isolated()),
+            request(Some(forged_package), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -729,9 +912,10 @@ mod tests {
         let no_keys = Registries::for_test(core::slice::from_ref(&signed.driver), &[]);
         let refusal = refused(admit(
             &no_keys,
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -743,13 +927,10 @@ mod tests {
 
         let refusal = refused(admit(
             &registries,
-            request(
-                Some(signed.package()),
-                &RESOURCES,
-                DmaIsolationEvidence::denies_all(),
-            ),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut NoDmaProof,
         ));
         assert_eq!(
             refusal,
@@ -761,9 +942,10 @@ mod tests {
 
         let refusal = refused(admit(
             &registries,
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut UnprovisionedReleaseStore,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -782,48 +964,71 @@ mod tests {
     }
 
     #[test]
-    fn every_missing_isolation_property_is_refused_before_any_state_changes() {
+    fn every_missing_isolation_property_is_refused_before_the_floor_moves() {
         let signed = Signed::new(4);
-        let full = isolated();
-        let partials = [
-            DmaIsolationEvidence {
-                remapping_table_valid: false,
-                ..full
-            },
-            DmaIsolationEvidence {
-                iommu_unit_enabled: false,
-                ..full
-            },
-            DmaIsolationEvidence {
-                interrupt_remapping_enabled: false,
-                ..full
-            },
-            DmaIsolationEvidence {
-                device_group_isolated: false,
-                ..full
-            },
-            DmaIsolationEvidence {
-                device_domain_attached: false,
-                ..full
-            },
-            DmaIsolationEvidence {
-                mappings_validated: false,
-                ..full
-            },
-        ];
         let mut ledger = ResourceLedger::<8>::new();
         let mut store = Store::provisioned();
-        for dma in partials {
+        for gate in [Gate::Tables, Gate::Units, Gate::InterruptRemap, Gate::Group, Gate::Mappings] {
+            let mut partial = Proof { missing: Some(gate), ..proof() };
             let refusal = refused(admit(
                 &signed.registries(),
-                request(Some(signed.package()), &RESOURCES, dma),
+                request(Some(signed.package()), &RESOURCES),
                 &mut ledger,
                 &mut store,
+                &mut partial,
             ));
-            assert_eq!(refusal.stage, AdmissionStage::Isolation);
+            assert_eq!(
+                refusal,
+                Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable },
+                "{gate:?}"
+            );
+            assert_eq!(partial.collected, 1, "{gate:?} was asked for after the claims");
+            assert_ledger_empty(&mut ledger);
         }
         assert_eq!((store.writes, store.commits), (0, 0));
-        assert_ledger_empty(&mut ledger);
+    }
+
+    #[test]
+    fn a_proof_that_does_not_speak_for_this_claim_is_refused_before_the_floor_moves() {
+        let signed = Signed::new(4);
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let neighbour = PciLocation { device: 5, ..LOCATION };
+        let other_domain = HardwareResource::DmaDomain { segment: 0, domain: 2 };
+
+        // Measured for a neighbour's domain on the same ledger.
+        let neighbours = ledger.claim(neighbour, other_domain).unwrap();
+        let for_neighbour = bundle(&ledger, neighbours, None).unwrap();
+        // Measured on another ledger instance for the same domain.
+        let mut elsewhere = ResourceLedger::<8>::new();
+        let foreign = elsewhere.claim(LOCATION, RESOURCES[2]).unwrap();
+        let on_another_ledger = bundle(&elsewhere, foreign, None).unwrap();
+        // Measured for this function's own earlier hold on the domain.
+        let earlier = ledger.claim(LOCATION, RESOURCES[2]).unwrap();
+        let stale = bundle(&ledger, earlier, None).unwrap();
+        ledger.release(earlier).unwrap();
+        // Measured for another domain this function holds.
+        let mine_too = ledger.claim(LOCATION, other_domain);
+        assert_eq!(mine_too, Err(DriverError::ResourceConflict), "domain 2 is the neighbour's");
+
+        for substitute in [for_neighbour, on_another_ledger, stale] {
+            let mut source = Proof { substitute: Some(substitute), ..proof() };
+            let refusal = refused(admit(
+                &signed.registries(),
+                request(Some(signed.package()), &RESOURCES),
+                &mut ledger,
+                &mut store,
+                &mut source,
+            ));
+            assert_eq!(
+                refusal,
+                Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable }
+            );
+            assert_ledger_empty(&mut ledger);
+        }
+        assert_eq!((store.writes, store.commits), (0, 0));
+        ledger.release(neighbours).unwrap();
+        elsewhere.release(foreign).unwrap();
     }
 
     #[test]
@@ -851,9 +1056,10 @@ mod tests {
         ] {
             let refusal = refused(admit(
                 &signed.registries(),
-                request(Some(signed.package()), resources, isolated()),
+                request(Some(signed.package()), resources),
                 &mut ledger,
                 &mut store,
+            &mut proof(),
             ));
             assert_eq!(
                 refusal,
@@ -881,9 +1087,10 @@ mod tests {
         let mut store = Store::provisioned();
         let refusal = refused(admit(
             &signed.registries(),
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -909,9 +1116,10 @@ mod tests {
         let mut store = Store::provisioned();
         let refusal = refused(admit(
             &signed.registries(),
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -939,9 +1147,10 @@ mod tests {
         let mut store = Store::provisioned();
         let admission = admit(
             &newer.registries(),
-            request(Some(newer.package()), &RESOURCES, isolated()),
+            request(Some(newer.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         )
         .expect("newer release admitted");
         admission.withdraw(&mut ledger).unwrap();
@@ -949,9 +1158,10 @@ mod tests {
 
         let refusal = refused(admit(
             &older.registries(),
-            request(Some(older.package()), &RESOURCES, isolated()),
+            request(Some(older.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         ));
         assert_eq!(
             refusal,
@@ -965,9 +1175,10 @@ mod tests {
 
         let again = admit(
             &newer.registries(),
-            request(Some(newer.package()), &RESOURCES, isolated()),
+            request(Some(newer.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         )
         .expect("the same release is admitted again without a new commit");
         assert_eq!(store.commits, 1);
@@ -981,9 +1192,10 @@ mod tests {
         let mut store = Store::provisioned();
         let first = admit(
             &signed.registries(),
-            request(Some(signed.package()), &RESOURCES, isolated()),
+            request(Some(signed.package()), &RESOURCES),
             &mut ledger,
             &mut store,
+            &mut proof(),
         )
         .expect("first function admitted");
         let twin = Candidate {
@@ -1001,10 +1213,11 @@ mod tests {
             &signed.registries(),
             AdmissionRequest {
                 candidate: twin,
-                ..request(Some(signed.package()), &shared_domain, isolated_for(twin.location))
+                ..request(Some(signed.package()), &shared_domain)
             },
             &mut ledger,
             &mut store,
+            &mut Proof::of(twin.location),
         ));
         assert_eq!(
             refusal,
@@ -1018,29 +1231,122 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_with_the_same_claim_history_cannot_lend_its_proof() {
+        let signed = Signed::new(4);
+        // The twin ledger claims what the admission will, in the same
+        // order, so its domain lease has the same slot, owner and
+        // generation. Only the ledger instance tells the two apart.
+        let mut twin = ResourceLedger::<8>::new();
+        let mut twin_leases = [None; MAX_RESOURCES];
+        for (slot, resource) in twin_leases.iter_mut().zip(RESOURCES) {
+            *slot = Some(twin.claim(LOCATION, resource).unwrap());
+        }
+        let lent = bundle(&twin, twin_leases[2].unwrap(), None).unwrap();
+
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let mut source = Proof { substitute: Some(lent), ..proof() };
+        let refusal = refused(admit(
+            &signed.registries(),
+            request(Some(signed.package()), &RESOURCES),
+            &mut ledger,
+            &mut store,
+            &mut source,
+        ));
+        assert_eq!(
+            refusal,
+            Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable }
+        );
+        assert_ledger_empty(&mut ledger);
+        assert_eq!((store.writes, store.commits), (0, 0));
+        release_all(&mut twin, &twin_leases).unwrap();
+    }
+
+    #[test]
     fn evidence_measured_for_another_function_is_refused_before_anything_changes() {
         let signed = Signed::new(4);
         let mut ledger = ResourceLedger::<8>::new();
         let mut store = Store::provisioned();
         let neighbour = PciLocation { device: 5, ..LOCATION };
-        for dma in [isolated_for(neighbour), isolated_for(PciLocation { segment: 1, ..LOCATION })] {
+        for measured in [neighbour, PciLocation { segment: 1, ..LOCATION }] {
+            let mut source = Proof::of(measured);
             let refusal = refused(admit(
                 &signed.registries(),
-                request(Some(signed.package()), &RESOURCES, dma),
+                request(Some(signed.package()), &RESOURCES),
                 &mut ledger,
                 &mut store,
+                &mut source,
             ));
             assert_eq!(
                 refusal,
                 Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable }
             );
+            assert_eq!(source.collected, 0, "nothing was claimed to measure");
         }
         // Nothing was claimed and the release floor never moved.
         assert_ledger_empty(&mut ledger);
         assert_eq!((store.writes, store.commits), (0, 0));
-        // The same request with evidence for this function is admitted.
-        admit(&signed.registries(), request(Some(signed.package()), &RESOURCES, isolated()), &mut ledger, &mut store)
-            .expect("evidence for the candidate itself");
+        // The same request with a source for this function is admitted.
+        admit(
+            &signed.registries(),
+            request(Some(signed.package()), &RESOURCES),
+            &mut ledger,
+            &mut store,
+            &mut proof(),
+        )
+        .expect("evidence for the candidate itself");
+    }
+
+    #[test]
+    fn the_admission_is_the_canonical_gates_sealed_record() {
+        let signed = Signed::new(4);
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let admitted = admit(
+            &signed.registries(),
+            request(Some(signed.package()), &RESOURCES),
+            &mut ledger,
+            &mut store,
+            &mut proof(),
+        )
+        .expect("admission");
+        let sealed = admitted.admission();
+        assert_eq!(sealed.location(), LOCATION);
+        assert_eq!(sealed.hardware(), HARDWARE);
+        assert_eq!(sealed.driver().driver_id(), 11);
+        assert_eq!(sealed.driver().release_sequence(), 4);
+        assert_eq!(sealed.driver().abi_version(), LOADER_ABI);
+        assert_eq!(sealed.dma_domain(), 1);
+        assert_eq!(sealed.dma_unit(), PROOF_UNIT);
+        assert_eq!(sealed.release_generation(), 1);
+        assert_eq!(authorize_native_driver(sealed.evidence()), Ok(()));
+        admitted.withdraw(&mut ledger).unwrap();
+        assert_ledger_empty(&mut ledger);
+    }
+
+    #[test]
+    fn an_ineligible_or_ambiguous_registry_never_selects() {
+        let signed = Signed::new(4);
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let twice = [signed.driver, signed.driver];
+        let unpinned = TrustedDriver { pinned_manifest_sha256: [7; SHA256_BYTES], ..signed.driver };
+        let keys = core::slice::from_ref(&signed.key);
+        for drivers in [&twice[..], core::slice::from_ref(&unpinned)] {
+            let refusal = refused(admit(
+                &Registries::for_test(drivers, keys),
+                request(Some(signed.package()), &RESOURCES),
+                &mut ledger,
+                &mut store,
+                &mut proof(),
+            ));
+            assert_eq!(
+                refusal,
+                Refusal { stage: AdmissionStage::Registry, error: DriverError::NotTrusted }
+            );
+        }
+        assert_ledger_empty(&mut ledger);
+        assert_eq!((store.writes, store.commits), (0, 0));
     }
 
     #[test]

@@ -705,21 +705,7 @@ fn authorize_selected<const N: usize>(
     let Some(bundle) = dma_proof else {
         return Err(DriverError::IsolationUnavailable);
     };
-    if bundle.location() != binding.location
-        || bundle.ledger_id() != ledger.id
-        || !leases.iter().any(|lease| {
-            lease.generation() == bundle.domain_generation()
-                && ledger.owns_domain(*lease, binding.location.segment, bundle.domain())
-        })
-    {
-        return Err(DriverError::IsolationUnavailable);
-    }
-    let Some(dma) = DmaIsolationEvidence::from_validated_runtime(bundle) else {
-        return Err(DriverError::IsolationUnavailable);
-    };
-    if !dma.permits_dma_for(binding.location) {
-        return Err(DriverError::IsolationUnavailable);
-    }
+    let dma = bound_dma_evidence(bundle, binding.location, ledger, leases)?;
     let evidence = AuthorizationEvidence {
         exact_registry_match: true,
         manifest_integrity_verified: true,
@@ -730,6 +716,37 @@ fn authorize_selected<const N: usize>(
     };
     authorize_native_driver(evidence)?;
     Ok((selected, evidence))
+}
+
+/// The one check that a DMA proof bundle speaks for `location` on this
+/// ledger right now: collected for that function, on this ledger
+/// instance, for a domain the function still holds at the lease
+/// generation the bundle captured, and complete. The authorization gate
+/// calls it, and the staged admission front end calls it before the
+/// irreversible release step so an unbound proof never moves the floor.
+fn bound_dma_evidence<const N: usize>(
+    bundle: &DmaProofBundle,
+    location: PciLocation,
+    ledger: &ResourceLedger<N>,
+    leases: &[ResourceLease],
+) -> Result<DmaIsolationEvidence, DriverError> {
+    if bundle.location() != location
+        || bundle.ledger_id() != ledger.id
+        || !leases.iter().any(|lease| {
+            lease.owner() == location
+                && lease.generation() == bundle.domain_generation()
+                && ledger.owns_domain(*lease, location.segment, bundle.domain())
+        })
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    let Some(dma) = DmaIsolationEvidence::from_validated_runtime(bundle) else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    if !dma.permits_dma_for(location) {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    Ok(dma)
 }
 
 pub fn trusted_registry() -> &'static [TrustedDriver] {
