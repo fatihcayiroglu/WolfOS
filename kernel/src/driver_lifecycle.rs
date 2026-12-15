@@ -1016,7 +1016,7 @@ impl DriverInstance {
     /// of one register at the fixture BAR: bit 0 set when configured,
     /// clear once reset. The window lease lives in a throwaway ledger.
     pub(crate) fn host_test_confirm_registers(&mut self, configured: bool) -> Result<(), LifecycleError> {
-        use super::group_audit::fake::{FakeConfig, FakeFunction};
+        use super::group_audit::fake::FakeConfig;
         use super::register_readback::fake::FakeMmio;
         static SET: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x1)];
         static CLEAR: &[(u64, u32)] = &[(HOST_TEST_BAR, 0x0)];
