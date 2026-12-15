@@ -35,6 +35,7 @@ pub enum MsiError {
     NoMsixCapability,
     BadBarIndicator,
     BarNotMemory32,
+    BarNotMemory,
     BarUnassigned,
     TableTooSmall,
     StructureCrossesPage,
@@ -52,6 +53,7 @@ impl MsiError {
             Self::NoMsixCapability => "no_msix_capability",
             Self::BadBarIndicator => "bad_bar_indicator",
             Self::BarNotMemory32 => "bar_not_memory32",
+            Self::BarNotMemory => "bar_not_memory",
             Self::BarUnassigned => "bar_unassigned",
             Self::TableTooSmall => "msix_table_too_small",
             Self::StructureCrossesPage => "msix_structure_crosses_page",
@@ -270,6 +272,39 @@ pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     Ok(base)
 }
 
+const BAR_MEMORY_TYPE_64: u32 = 0b100;
+
+/// Base of the assigned memory BAR `bir`, 32-bit or 64-bit, as the header
+/// records it. A 64-bit BAR takes the next register as its high dword, so
+/// it may not start in the last register; I/O BARs and the reserved memory
+/// type are refused.
+#[cfg_attr(not(feature = "nvme-msix-ap-smoke"), allow(dead_code))]
+pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
+    if bir >= BAR_COUNT {
+        return Err(MsiError::BadBarIndicator);
+    }
+    let raw = read_u32(config, BAR0 + 4 * usize::from(bir));
+    if raw & BAR_IO_SPACE != 0 {
+        return Err(MsiError::BarNotMemory);
+    }
+    let low = u64::from(raw & BAR_MEMORY_ADDRESS_MASK);
+    let base = match raw & BAR_MEMORY_TYPE_MASK {
+        0 => low,
+        BAR_MEMORY_TYPE_64 => {
+            if bir + 1 >= BAR_COUNT {
+                return Err(MsiError::BadBarIndicator);
+            }
+            let high = read_u32(config, BAR0 + 4 * usize::from(bir + 1));
+            low | (u64::from(high) << 32)
+        }
+        _ => return Err(MsiError::BarNotMemory),
+    };
+    if base == 0 {
+        return Err(MsiError::BarUnassigned);
+    }
+    Ok(base)
+}
+
 /// One MSI-X structure placed on a single physical page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsixWindow {
@@ -280,7 +315,11 @@ pub struct MsixWindow {
 }
 
 fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
-    let start = memory_bar32(config, bir)? + u64::from(offset);
+    place(memory_bar32(config, bir)?, offset, bytes)
+}
+
+fn place(base: u64, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
+    let start = base + u64::from(offset);
     let page = start & !(PAGE_BYTES - 1);
     let in_page = (start - page) as u32;
     if u64::from(in_page) + u64::from(bytes) > PAGE_BYTES {
@@ -321,6 +360,41 @@ pub fn msix_pba_window(
     window(
         config,
         cap.pba_bir(),
+        cap.pba_offset(),
+        4 * u32::from(entries).div_ceil(32),
+    )
+}
+
+/// Like `msix_table_window`, for a function whose table BAR may be 64-bit
+/// (`memory_bar`), as NVMe controllers' BAR0 is.
+#[cfg_attr(not(feature = "nvme-msix-ap-smoke"), allow(dead_code))]
+pub fn msix_table_window_any_bar(
+    config: &[u8; 256],
+    cap: MsixCapability,
+    entries: u16,
+) -> Result<MsixWindow, MsiError> {
+    if entries == 0 || entries > cap.table_size() {
+        return Err(MsiError::TableTooSmall);
+    }
+    place(
+        memory_bar(config, cap.table_bir())?,
+        cap.table_offset(),
+        u32::from(entries) * MSIX_ENTRY_BYTES,
+    )
+}
+
+/// Like `msix_pba_window`, for a function whose PBA BAR may be 64-bit.
+#[cfg_attr(not(feature = "nvme-msix-ap-smoke"), allow(dead_code))]
+pub fn msix_pba_window_any_bar(
+    config: &[u8; 256],
+    cap: MsixCapability,
+    entries: u16,
+) -> Result<MsixWindow, MsiError> {
+    if entries == 0 || entries > cap.table_size() {
+        return Err(MsiError::TableTooSmall);
+    }
+    place(
+        memory_bar(config, cap.pba_bir())?,
         cap.pba_offset(),
         4 * u32::from(entries).div_ceil(32),
     )
@@ -553,6 +627,59 @@ mod tests {
         assert_eq!(
             msix_table_window(&config, bad_bir, 4),
             Err(MsiError::BadBarIndicator)
+        );
+    }
+
+    #[test]
+    fn decodes_32bit_and_64bit_memory_bars() {
+        let config = e1000e_header();
+        assert_eq!(memory_bar(&config, 0), Ok(0xfeb8_0000));
+        assert_eq!(memory_bar(&config, 2), Err(MsiError::BarNotMemory));
+        assert_eq!(memory_bar(&config, 1), Err(MsiError::BarUnassigned));
+        assert_eq!(memory_bar(&config, 6), Err(MsiError::BadBarIndicator));
+        let mut wide = config;
+        wide[0x10..0x14].copy_from_slice(&0xfeb8_0004u32.to_le_bytes());
+        wide[0x14..0x18].copy_from_slice(&0x0000_0008u32.to_le_bytes());
+        assert_eq!(memory_bar(&wide, 0), Ok(0x8_feb8_0000));
+        // The 32-bit decoder still refuses it rather than half decoding.
+        assert_eq!(memory_bar32(&wide, 0), Err(MsiError::BarNotMemory32));
+        // Low dword zero and high dword set is still assigned.
+        wide[0x10..0x14].copy_from_slice(&0x0000_0004u32.to_le_bytes());
+        assert_eq!(memory_bar(&wide, 0), Ok(0x8_0000_0000));
+        wide[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(memory_bar(&wide, 0), Err(MsiError::BarUnassigned));
+        // A 64-bit BAR cannot start in the last register.
+        wide[0x24..0x28].copy_from_slice(&0xfec0_0004u32.to_le_bytes());
+        assert_eq!(memory_bar(&wide, 5), Err(MsiError::BadBarIndicator));
+        // Reserved memory type 0b01.
+        wide[0x18..0x1c].copy_from_slice(&0xfec0_0002u32.to_le_bytes());
+        assert_eq!(memory_bar(&wide, 2), Err(MsiError::BarNotMemory));
+    }
+
+    #[test]
+    fn places_msix_structures_behind_a_64bit_bar() {
+        let mut config = e1000e_header();
+        let cap = find_msix(&config).unwrap();
+        // Table and PBA both in BAR0, as QEMU's NVMe lays them out.
+        let cap = MsixCapability {
+            table: 0x2000,
+            pba: 0x3000,
+            ..cap
+        };
+        config[0x10..0x14].copy_from_slice(&0xfeb8_0004u32.to_le_bytes());
+        config[0x14..0x18].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        let table = msix_table_window_any_bar(&config, cap, 2).unwrap();
+        assert_eq!((table.page, table.offset), (0x1_feb8_2000, 0));
+        let pba = msix_pba_window_any_bar(&config, cap, 2).unwrap();
+        assert_eq!((pba.page, pba.offset), (0x1_feb8_3000, 0));
+        // The 32-bit window helpers keep refusing the same function.
+        assert_eq!(
+            msix_table_window(&config, cap, 2),
+            Err(MsiError::BarNotMemory32)
+        );
+        assert_eq!(
+            msix_table_window_any_bar(&config, cap, 0),
+            Err(MsiError::TableTooSmall)
         );
     }
 
