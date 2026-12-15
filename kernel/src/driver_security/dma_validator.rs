@@ -63,6 +63,12 @@
 //! (installed = claimed). Pages of the set that no entry reaches are
 //! not walked; the hardware never reads them through this root.
 //!
+//! Since ADR-0171 the audited page tables must also have been built
+//! over a `PinnedTableFrames` set pinned for exactly the validated
+//! domain (claim id, lease owner, translating unit, backend): those
+//! frames go back to the allocator only with that domain's
+//! `DomainIdReleased` receipt, after detach and cache flush.
+//!
 //! Build note: the table types are imported from
 //! `crate::iommu_backend` in the kernel build and from the
 //! `#[cfg(test)]` path module of the same name in the
@@ -82,6 +88,7 @@ use crate::iommu_backend::{
     VtdRootTable,
 };
 
+use crate::dma_protection::{DetachTarget, IommuFamily, PciDevice};
 use super::dma_proof::{
     DmaProofBundle, GroupIsolationProof, InterruptRemapProof, MappingsValidated,
     TablesValidated, UnitEnableProof,
@@ -125,6 +132,37 @@ impl MappingAudit {
     #[cfg(test)]
     pub(super) const fn test_fixture(mappings: u32) -> Self {
         Self { mappings }
+    }
+}
+
+/// Whether `pinned_for` names exactly this domain: its id, the device
+/// that owns it, the unit that translates it and that unit's backend.
+fn pinned_for_domain(
+    pinned_for: Option<DetachTarget>,
+    domain: u16,
+    owner: PciLocation,
+    unit_base: u64,
+    family: FirmwareIommuBackend,
+) -> bool {
+    pinned_for.is_some_and(|pin| {
+        pin.domain_id() == domain
+            && pin.device()
+                == PciDevice {
+                    segment: owner.segment,
+                    bus: owner.bus,
+                    device: owner.device,
+                    function: owner.function,
+                }
+            && pin.unit_base() == unit_base
+            && family_of(pin.family()) == family
+    })
+}
+
+/// The firmware backend a pinned domain's IOMMU family names.
+fn family_of(family: IommuFamily) -> FirmwareIommuBackend {
+    match family {
+        IommuFamily::IntelVtd => FirmwareIommuBackend::IntelVtd,
+        IommuFamily::AmdVi => FirmwareIommuBackend::AmdVi,
     }
 }
 
@@ -181,6 +219,7 @@ fn collect<const N: usize>(
     config: &impl PciConfigRead,
     remap: &OsRemappedInterrupts,
     translation_root: u64,
+    pinned_for: Option<DetachTarget>,
 ) -> Result<DmaProofBundle, DriverError> {
     // The units token must come from this backend's producer, must
     // have enabled a unit in the claim's segment, and must still be
@@ -218,6 +257,17 @@ fn collect<const N: usize>(
     if units.translation_root_of(audited.segment(), audited.register_base())
         != Some(translation_root)
     {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    // The audited page tables must sit in frames pinned for exactly
+    // this domain: the claim's domain id, the lease owner, and the
+    // unit and backend that translate it (ADR-0171). Pinned frames go
+    // back to the allocator only with that domain's release receipt,
+    // so they stay the tables' for as long as the IOMMU can walk them.
+    let Some((_, domain)) = ledger.domain_of(domain_lease) else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    if !pinned_for_domain(pinned_for, domain, owner, audited.register_base(), family) {
         return Err(DriverError::IsolationUnavailable);
     }
     // A readback proves the peers quiet now; the ledger keeps them
@@ -301,6 +351,7 @@ pub(super) fn validate_vtd<const N: usize>(
         config,
         remap,
         root.physical_address(),
+        tables.pinned_for(),
     )
 }
 
@@ -361,12 +412,17 @@ pub(super) fn validate_amdvi<const N: usize>(
         config,
         remap,
         device_table.register_value(),
+        tables.pinned_for(),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::iommu_backend::{DmaPermissions, IommuTablePage, PciFunction};
+    use super::super::iommu_backend::{
+        DmaPermissions, IommuTablePage, PciFunction, PinnedTableFrames, TablePageSource,
+    };
+    use crate::dma_protection::{DetachTarget, IommuFamily, PciDevice};
+    use core::ptr::NonNull;
     use super::super::{DmaIsolationEvidence, DriverError, HardwareResource, PciLocation, ResourceLedger};
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, OsRemappedInterrupts};
     use super::super::acpi_tables::{
@@ -420,7 +476,7 @@ mod tests {
 
     /// Test frame authority: exactly the (page object, physical
     /// address) pairs registered with `add`/`add_all` are backed.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct PageMap(Vec<(u64, u64)>);
 
     impl PageMap {
@@ -438,6 +494,62 @@ mod tests {
         fn without(&self, physical: u64) -> Self {
             Self(self.0.iter().copied().filter(|&(_, p)| p != physical).collect())
         }
+    }
+
+    impl PageMap {
+        fn add_set<const N: usize>(&mut self, set: &PinnedTableFrames<N>) {
+            for (&page, &physical) in set.page_addresses().iter().zip(set.physical()) {
+                self.0.push((page, physical));
+            }
+        }
+    }
+
+    /// A table-page source handing out fresh boxed pages at the given
+    /// physical addresses, in order (ADR-0171 fixtures).
+    struct FixedFrames {
+        pages: Vec<Box<IommuTablePage>>,
+        physical: Vec<u64>,
+        next: usize,
+    }
+
+    impl FixedFrames {
+        fn new(physical: &[u64]) -> Self {
+            Self {
+                pages: physical.iter().map(|_| Box::new(IommuTablePage::zeroed())).collect(),
+                physical: physical.to_vec(),
+                next: 0,
+            }
+        }
+    }
+
+    // SAFETY: each boxed page is handed out once and lives as long as
+    // the source; nothing is ever given back.
+    unsafe impl TablePageSource for FixedFrames {
+        fn allocate(&mut self) -> Option<(NonNull<IommuTablePage>, u64)> {
+            let index = self.next;
+            let page = self.pages.get_mut(index)?;
+            self.next += 1;
+            Some((NonNull::from(&mut **page), self.physical[index]))
+        }
+
+        fn release(&mut self, _physical: u64) -> bool {
+            false
+        }
+    }
+
+    /// The domain a table set is pinned for.
+    fn pin(device: PciFunction, domain: u16, unit_base: u64, family: IommuFamily) -> DetachTarget {
+        DetachTarget::host_test_fixture(
+            unit_base,
+            family,
+            PciDevice {
+                segment: device.segment,
+                bus: device.bus,
+                device: device.device,
+                function: device.function,
+            },
+            domain,
+        )
     }
 
     impl super::super::iommu_backend::TableFrameOracle for PageMap {
@@ -499,15 +611,47 @@ mod tests {
     }
 
     #[test]
-    fn vtd_validator_mints_from_audited_tables_and_refuses_drift() {
-        use super::super::iommu_backend::{DmaPageTables, VtdContextTable, VtdRootTable};
+    fn pinned_tables_must_name_exactly_the_validated_domain() {
+        use super::pinned_for_domain;
+        let owner = PciLocation { segment: 4, bus: 9, device: 7, function: 5 };
+        let device = PciFunction { segment: 4, bus: 9, device: 7, function: 5 };
+        let vtd = FirmwareIommuBackend::IntelVtd;
+        let exact = pin(device, 11, UNIT_BASE, IommuFamily::IntelVtd);
+        assert!(pinned_for_domain(Some(exact), 11, owner, UNIT_BASE, vtd));
+        assert!(!pinned_for_domain(None, 11, owner, UNIT_BASE, vtd));
+        assert!(!pinned_for_domain(Some(exact), 12, owner, UNIT_BASE, vtd));
+        assert!(!pinned_for_domain(Some(exact), 11, owner, UNIT_BASE + 0x1000, vtd));
+        assert!(!pinned_for_domain(Some(exact), 11, owner, UNIT_BASE, FirmwareIommuBackend::AmdVi));
+        for other in [
+            PciFunction { segment: 3, ..device },
+            PciFunction { bus: 8, ..device },
+            PciFunction { device: 6, ..device },
+            PciFunction { function: 4, ..device },
+        ] {
+            let moved = pin(other, 11, UNIT_BASE, IommuFamily::IntelVtd);
+            assert!(!pinned_for_domain(Some(moved), 11, owner, UNIT_BASE, vtd));
+        }
+        let amd = pin(device, 11, UNIT_BASE, IommuFamily::AmdVi);
+        assert!(pinned_for_domain(Some(amd), 11, owner, UNIT_BASE, FirmwareIommuBackend::AmdVi));
+        assert!(!pinned_for_domain(Some(amd), 11, owner, UNIT_BASE, vtd));
+    }
 
-        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+    #[test]
+    fn vtd_validator_mints_from_audited_tables_and_refuses_drift() {
+        use super::super::iommu_backend::{DmaPageTables, DmaTableFormat, VtdContextTable, VtdRootTable};
+
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut source = FixedFrames::new(&physical);
+        let mut set = PinnedTableFrames::<4>::acquire(
+            &mut source,
+            pin(DEVICE, 3, UNIT_BASE, IommuFamily::IntelVtd),
+        )
+        .unwrap();
         let mut frame_map = PageMap::default();
-        frame_map.add_all(&pages, &physical);
-        let mut frames = pages.each_mut();
-        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        frame_map.add_set(&set);
+        let mut pinned = set.pages_mut();
+        let mut tables =
+            DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, DEVICE, &mut pinned, 48).unwrap();
         tables
             .map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
@@ -555,6 +699,65 @@ mod tests {
         swapped.add(context.page_for_test(), 0x1000);
         assert!(validate_vtd(
             &root, &context, &tables, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &swapped,
+        )
+        .is_err());
+        // Pinned frames (ADR-0171): identical tables at the same frames
+        // mint only when pinned for this domain, device, unit and
+        // backend; unpinned tables refuse.
+        // The unit is the one the group's claim names, wherever it sits.
+        let moved_base = UNIT_BASE + 0x2000;
+        let moved_units = OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, moved_base)], false)
+            .with_translation_roots(&[VTD_ROOT]);
+        let moved_remap = OsRemappedInterrupts::test_fixture(
+            FirmwareIommuBackend::IntelVtd, 1, 1, &[(2, moved_base)], false,
+        );
+        let mut moved_members = [(0xff, 0xff, 0xff); MAX_DMAR_GROUP_DEVICES];
+        moved_members[0] = (0x40, 3, 0);
+        moved_members[1] = (0x40, 3, 1);
+        let moved_group = FirmwareIsolationGroup::from_dmar(&DmarIsolationGroup::for_test(
+            DmarClaim::for_test(2, moved_base, DmarClaimKind::Endpoint),
+            moved_members,
+            2,
+            true,
+        ));
+        let other_function = PciFunction { function: 0, ..DEVICE };
+        let (units, remap, group) = (vtd_units(), vtd_remap(), vtd_group());
+        for (target, units, remap, group, mints) in [
+            (pin(DEVICE, 3, UNIT_BASE, IommuFamily::IntelVtd), &units, &remap, &group, true),
+            (pin(DEVICE, 4, UNIT_BASE, IommuFamily::IntelVtd), &units, &remap, &group, false),
+            (pin(other_function, 3, UNIT_BASE, IommuFamily::IntelVtd), &units, &remap, &group, false),
+            (pin(DEVICE, 3, UNIT_BASE + 0x1000, IommuFamily::IntelVtd), &units, &remap, &group, false),
+            (pin(DEVICE, 3, UNIT_BASE, IommuFamily::AmdVi), &units, &remap, &group, false),
+            (pin(DEVICE, 3, moved_base, IommuFamily::IntelVtd), &moved_units, &moved_remap, &moved_group, true),
+            (pin(DEVICE, 3, UNIT_BASE, IommuFamily::IntelVtd), &moved_units, &moved_remap, &moved_group, false),
+        ] {
+            let mut alt_source = FixedFrames::new(&physical);
+            let mut alt_set = PinnedTableFrames::<4>::acquire(&mut alt_source, target).unwrap();
+            let mut alt_map = frame_map.clone();
+            alt_map.add_set(&alt_set);
+            let mut alt_pinned = alt_set.pages_mut();
+            let mut alt =
+                DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, DEVICE, &mut alt_pinned, 48)
+                    .unwrap();
+            alt.map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE).unwrap();
+            assert_eq!(alt.root_address(), tables.root_address());
+            assert_eq!(
+                validate_vtd(
+                    &root, &context, &alt, DEVICE, &mappings, &ledger, lease, units, group, &config(), remap, &alt_map,
+                )
+                .is_ok(),
+                mints
+            );
+        }
+        let mut loose_pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut loose_map = frame_map.clone();
+        loose_map.add_all(&loose_pages, &physical);
+        let mut loose_frames = loose_pages.each_mut();
+        let mut loose = DmaPageTables::new(DEVICE, &mut loose_frames, &physical, 48).unwrap();
+        loose.map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE).unwrap();
+        assert_eq!(loose.pinned_for(), None);
+        assert!(validate_vtd(
+            &root, &context, &loose, DEVICE, &mappings, &ledger, lease, &vtd_units(), &vtd_group(), &config(), &vtd_remap(), &loose_map,
         )
         .is_err());
         assert_eq!(bundle.location(), LOCATION);
@@ -813,10 +1016,16 @@ mod tests {
         // Owner binding, isolated: context/table state audits clean
         // for DEVICE under domain 4, but the lease is owned by
         // function 2, so validation refuses on ownership alone.
-        let mut pages_b = [const { IommuTablePage::zeroed() }; 4];
-        frame_map.add_all(&pages_b, &physical);
-        let mut frames_b = pages_b.each_mut();
-        let mut tables_b = DmaPageTables::new(DEVICE, &mut frames_b, &physical, 48).unwrap();
+        let mut source_b = FixedFrames::new(&physical);
+        let mut set_b = PinnedTableFrames::<4>::acquire(
+            &mut source_b,
+            pin(DEVICE, 4, UNIT_BASE, IommuFamily::IntelVtd),
+        )
+        .unwrap();
+        frame_map.add_set(&set_b);
+        let mut pinned_b = set_b.pages_mut();
+        let mut tables_b =
+            DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, DEVICE, &mut pinned_b, 48).unwrap();
         tables_b
             .map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
@@ -874,19 +1083,18 @@ mod tests {
             function: 1,
         };
 
-        let mut pages = [const { IommuTablePage::zeroed() }; 4];
         let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
-        let mut frame_map = PageMap::default();
-        frame_map.add_all(&pages, &physical);
-        let mut frames = pages.each_mut();
-        let mut tables = DmaPageTables::with_format(
-            DmaTableFormat::AmdViMode4,
-            amd_device,
-            &mut frames,
-            &physical,
-            48,
+        let mut source = FixedFrames::new(&physical);
+        let mut set = PinnedTableFrames::<4>::acquire(
+            &mut source,
+            pin(amd_device, 5, UNIT_BASE, IommuFamily::AmdVi),
         )
         .unwrap();
+        let mut frame_map = PageMap::default();
+        frame_map.add_set(&set);
+        let mut pinned = set.pages_mut();
+        let mut tables =
+            DmaPageTables::pinned(DmaTableFormat::AmdViMode4, amd_device, &mut pinned, 48).unwrap();
         tables
             .map_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE)
             .unwrap();
@@ -933,6 +1141,47 @@ mod tests {
             )
             .is_err());
         }
+        // Pinned frames (ADR-0171): pinned for another domain, or not
+        // pinned, refuses; pinned for this one mints.
+        for (target, mints) in [
+            (pin(amd_device, 5, UNIT_BASE, IommuFamily::AmdVi), true),
+            (pin(amd_device, 6, UNIT_BASE, IommuFamily::AmdVi), false),
+            (pin(amd_device, 5, UNIT_BASE, IommuFamily::IntelVtd), false),
+        ] {
+            let mut alt_source = FixedFrames::new(&physical);
+            let mut alt_set = PinnedTableFrames::<4>::acquire(&mut alt_source, target).unwrap();
+            let mut alt_map = frame_map.clone();
+            alt_map.add_set(&alt_set);
+            let mut alt_pinned = alt_set.pages_mut();
+            let mut alt =
+                DmaPageTables::pinned(DmaTableFormat::AmdViMode4, amd_device, &mut alt_pinned, 48)
+                    .unwrap();
+            alt.map_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE).unwrap();
+            assert_eq!(
+                validate_amdvi(
+                    &device_table, &alt, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &alt_map,
+                )
+                .is_ok(),
+                mints
+            );
+        }
+        let mut loose_pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut loose_map = frame_map.clone();
+        loose_map.add_all(&loose_pages, &physical);
+        let mut loose_frames = loose_pages.each_mut();
+        let mut loose = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4,
+            amd_device,
+            &mut loose_frames,
+            &physical,
+            48,
+        )
+        .unwrap();
+        loose.map_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE).unwrap();
+        assert!(validate_amdvi(
+            &device_table, &loose, amd_device, READ_WRITE, &mappings, &ledger, lease, &amd_units(), &amd_group(), &amd_config(), &amd_remap(), &loose_map,
+        )
+        .is_err());
         assert_eq!(bundle.location(), location);
         assert_eq!(bundle.domain(), 5);
         assert_eq!(bundle.ledger_id(), lease.ledger_id());

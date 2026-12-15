@@ -3386,12 +3386,24 @@ impl<const N: usize> PinnedTableFrames<N> {
         self.target
     }
 
+    /// The pages' own (virtual) addresses, in the order of `physical`.
+    pub fn page_addresses(&self) -> [u64; N] {
+        self.pages.map(|page| page.as_ptr() as u64)
+    }
+
     /// The pages, to build tables over. Borrowing the set keeps it
-    /// alive, and released, for as long as any table uses them.
-    pub fn pages_mut(&mut self) -> [&mut IommuTablePage; N] {
-        // SAFETY: the pages are distinct (checked at acquire) and owned
-        // by this set, and `&mut self` excludes every other borrow.
-        self.pages.map(|page| unsafe { &mut *page.as_ptr() })
+    /// alive, and unreleased, for as long as any table uses them;
+    /// tables built with [`DmaPageTables::pinned`] carry the set's
+    /// domain so a validator can require it (ADR-0171).
+    pub fn pages_mut(&mut self) -> PinnedPages<'_, N> {
+        PinnedPages {
+            // SAFETY: the pages are distinct (checked at acquire) and
+            // owned by this set, and `&mut self` excludes every other
+            // borrow.
+            pages: self.pages.map(|page| unsafe { &mut *page.as_ptr() }),
+            physical: self.physical,
+            target: self.target,
+        }
     }
 
     /// Give the frames back, only for this domain's release receipt.
@@ -3406,6 +3418,28 @@ impl<const N: usize> PinnedTableFrames<N> {
             return Err(self);
         }
         Ok(self.physical.iter().filter(|&&address| source.release(address)).count())
+    }
+}
+
+/// The pages of a [`PinnedTableFrames`] set on loan, with the frames
+/// behind them and the domain they are pinned for (ADR-0171).
+pub struct PinnedPages<'s, const N: usize> {
+    pages: [&'s mut IommuTablePage; N],
+    physical: [u64; N],
+    target: DetachTarget,
+}
+
+impl<'s, const N: usize> PinnedPages<'s, N> {
+    pub const fn physical(&self) -> &[u64; N] {
+        &self.physical
+    }
+
+    pub const fn target(&self) -> DetachTarget {
+        self.target
+    }
+
+    pub fn pages(&mut self) -> &mut [&'s mut IommuTablePage; N] {
+        &mut self.pages
     }
 }
 
@@ -4678,9 +4712,33 @@ pub struct DmaPageTables<'a> {
     physical_pages: &'a [u64],
     used_pages: usize,
     physical_width: u8,
+    pinned_for: Option<DetachTarget>,
 }
 
 impl<'a> DmaPageTables<'a> {
+    /// Tables over a pinned set's pages (ADR-0171). They record the
+    /// domain the set is pinned for; the frames cannot go back to their
+    /// source while these tables borrow them. Whether that domain is the
+    /// one being validated is the validator's check, not this one's.
+    pub fn pinned<const N: usize>(
+        format: DmaTableFormat,
+        device: PciFunction,
+        pinned: &'a mut PinnedPages<'a, N>,
+        physical_width: u8,
+    ) -> Result<Self, IommuError> {
+        let PinnedPages { pages, physical, target } = pinned;
+        let target = *target;
+        let mut tables = Self::with_format(format, device, pages, physical, physical_width)?;
+        tables.pinned_for = Some(target);
+        Ok(tables)
+    }
+
+    /// The domain these tables' frames are pinned for, if they were
+    /// built over a pinned set.
+    pub const fn pinned_for(&self) -> Option<DetachTarget> {
+        self.pinned_for
+    }
+
     /// VT-d second-level tables.
     pub fn new(
         device: PciFunction,
@@ -4728,6 +4786,7 @@ impl<'a> DmaPageTables<'a> {
             physical_pages,
             used_pages: 1,
             physical_width,
+            pinned_for: None,
         })
     }
 
@@ -8569,12 +8628,21 @@ mod tests {
         let physical = *frames.physical();
         {
             let mut pages = frames.pages_mut();
-            assert!(pages.iter().all(|page| page.entries.iter().all(|&entry| entry == 0)));
-            let mut tables = DmaPageTables::new(DEVICE, &mut pages, &physical, 48).unwrap();
+            assert_eq!(pages.physical(), &physical);
+            assert_eq!(pages.target(), pin_target(1));
+            assert!(pages.pages().iter().all(|page| page.entries.iter().all(|&entry| entry == 0)));
+            let mut tables =
+                DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, DEVICE, &mut pages, 48).unwrap();
             tables.map_page(DEVICE, 0x2000, 0x8_0000, DmaPermissions { device_read: true, device_write: false }).unwrap();
             assert_eq!(tables.root_address(), 0x40_000);
+            // ADR-0171: tables over the set carry the set's domain.
+            assert_eq!(tables.pinned_for(), Some(pin_target(1)));
         }
-        assert_ne!(frames.pages_mut()[0].entries, [0; 512]);
+        assert_ne!(frames.pages_mut().pages()[0].entries, [0; 512]);
+        assert_eq!(
+            frames.page_addresses().map(|address| address & (PAGE_SIZE - 1)),
+            [0; 4]
+        );
         // Another domain's receipt, or the same id on another device or
         // unit, gives the set back untouched and frees nothing.
         let other_device = DetachTarget::host_test_fixture(

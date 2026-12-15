@@ -559,6 +559,11 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   with that domain's `DomainIdReleased` receipt; dropped without it, the
   frames stay out of the allocator. The VT-d under-IR smoke stage uses
   it and reports `table_frames_released=4`.
+- feat/dma-validator-pinned-tables (ADR-0171, stacked on ADR-0170):
+  `DmaPageTables::pinned` builds tables over a pinned set and records
+  its domain; `validate_vtd`/`validate_amdvi` refuse unless the tables
+  are pinned for exactly the claim's domain id, owner, audited unit
+  and backend. The VT-d under-IR smoke builds its tables that way.
 - The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
   (`Do not know how to split the result of this operator!`) reproduces in
   codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly

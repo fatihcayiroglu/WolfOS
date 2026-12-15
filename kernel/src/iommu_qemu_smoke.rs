@@ -25,7 +25,7 @@ use crate::dma_protection::{
     InvalidationCompletion, DomainIdAllocator, DomainIdLease, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
-    DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
+    DeclaredUnit, DmaPageTables, DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage,
     PciFunction, PinnedTableFrames, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
     VtdRootTableVerified,
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
@@ -1365,7 +1365,12 @@ fn verify_translation_under_ir(
             PinnedTableFrames::<4>::acquire(&mut pmm::KernelFrames, domain.detach_target())?;
         let physical_pages = *second_level.physical();
         let mut pages = second_level.pages_mut();
-        let mut tables = DmaPageTables::new(device, &mut pages, &physical_pages, stage.width)?;
+        // ADR-0171: the tables carry the domain their frames are pinned for.
+        let mut tables =
+            DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, device, &mut pages, stage.width)?;
+        if tables.pinned_for() != Some(domain.detach_target()) {
+            return Err(SetupError::Device);
+        }
         let target = allocate_test_table_page(stage.hhdm)?;
         target_frame = Some(target.physical);
         let bytes = target.virtual_page.cast::<u8>().as_ptr();
