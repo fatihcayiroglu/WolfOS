@@ -1289,8 +1289,13 @@ impl MsiStage<'_, '_, '_, '_> {
         } else {
             self.edu_command
         };
+        // `qemu_edu_write_command` reads the register back. The config
+        // check (which refuses while bus mastering is on) is the extra
+        // proof that it is off again.
         pci::qemu_edu_write_command(self.edu_address, command)
-            && pci::qemu_edu_config(self.edu_address).is_ok_and(|config| config.command == command)
+            && (on
+                || pci::qemu_edu_config(self.edu_address)
+                    .is_ok_and(|config| config.command == command))
     }
 
     fn ack_edu(&self) -> bool {
