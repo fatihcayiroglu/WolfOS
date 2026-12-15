@@ -30,10 +30,11 @@ use crate::iommu_backend::{
     AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_COMMAND_BUFFER_RUNNING,
     AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
-    AmdViBasesVerified, AmdViEvent, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget,
+    AmdViBasesVerified, AmdViEventLog, AmdViEventPage, AmdViShutdownTarget,
     AmdViUnitOwner, DeclaredUnit, DmaPageTables, DmaTablesApplied,
     DmaPermissions, DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
-    claim_amdvi_unit, detach_amdvi_domain, enable_amdvi_unit_os_after_bases_verified,
+    claim_amdvi_unit, detach_amdvi_domain, drain_amdvi_dma_faults,
+    enable_amdvi_unit_os_after_bases_verified,
     invalidate_amdvi_domain,
     publish_and_verify_amdvi_bases, revoke_amdvi_bases_verified, verify_amdvi_unit_shutdown,
     AmdViCompletionWord,
@@ -323,7 +324,13 @@ fn edu_round_trip(
 /// expected result and the denial itself is proven by the DMA checks. The
 /// zeroed log page is scanned too, so a QEMU that starts logging such
 /// faults, or logs anything unexpected, is visible in the output.
+///
+/// The drain goes through the production producer (ADR-0181), which
+/// checks that this is the log the owner published and writes the head
+/// back; its result is printed as FAULT_DRAIN.
 fn event_log_is_clean(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
     window: &mut IommuMmioWindow<'_>,
     log: &mut AmdViEventLog<'_>,
     event_page: *const AmdViEventPage,
@@ -338,27 +345,32 @@ fn event_log_is_clean(
         return false;
     };
     let mut clean = status & AMDVI_STATUS_EVENT_OVERFLOW == 0;
-    let mut drained = 0;
-    loop {
-        match log.next_event(tail) {
-            Ok(None) => break,
-            Ok(Some(AmdViEvent::DmaFault(fault))) => {
-                drained += 1;
-                clean &= fault.requester == device && fault.address & !0xfff == REVOKED_IOVA;
-            }
-            Ok(Some(AmdViEvent::Other(raw))) => {
-                drained += 1;
-                clean = false;
-                serial::write_fmt(format_args!(
-                    "WOLFOS_QEMU_AMDVI_EVENT_OTHER raw={raw:02x?}\n"
-                ));
-            }
-            Err(_) => {
-                clean = false;
-                break;
-            }
+    let mut faults_ok = true;
+    let drain = drain_amdvi_dma_faults(owner, bases, window, log, EVENT_LOG_RECORDS, |logged| {
+        let fault = logged.fault();
+        faults_ok &= logged.register_base() == owner.register_base()
+            && fault.requester == device
+            && fault.address & !0xfff == REVOKED_IOVA;
+    });
+    let drained = match drain {
+        Ok(drain) => {
+            serial::write_fmt(format_args!(
+                "WOLFOS_QEMU_AMDVI_FAULT_DRAIN bound=1 faults={} other={} overflowed={} truncated={} head={:#x}\n",
+                drain.faults,
+                drain.other,
+                u8::from(drain.overflowed),
+                u8::from(drain.truncated),
+                log.head(),
+            ));
+            clean &= faults_ok && drain.other == 0 && !drain.truncated;
+            drain.faults + drain.other
         }
-    }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL fault_drain={error:?}\n"));
+            clean = false;
+            0
+        }
+    };
     let mut scanned = 0;
     for index in 0..EVENT_LOG_RECORDS {
         // SAFETY: bounded read of the pinned event-log frame; the event log
@@ -1046,8 +1058,13 @@ fn prove_dma_revocation(
                 && write_denied
                 && source == pattern(STALE_SOURCE_KEY)
         };
-    let events_clean =
-        stale_denied && event_log_is_clean(window, &mut event_log, event_page.as_ptr(), device);
+    let events_clean = stale_denied
+        && match &bases {
+            Ok(bases) => {
+                event_log_is_clean(&owner, bases, window, &mut event_log, event_page.as_ptr(), device)
+            }
+            Err(_) => false,
+        };
 
     // ADR-0178: with the EDU's translation still live, show its MSI
     // passing untranslated while IV=0, remapped through one valid

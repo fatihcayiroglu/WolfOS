@@ -16,7 +16,8 @@ use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
     RollbackPlan,
 };
-use crate::dma_protection::{DetachTarget, DomainIdReleased, PciDevice};
+use crate::dma_protection::{DetachTarget, DomainIdReleased, IommuFamily, PciDevice};
+use crate::iommu_backend::AmdViLoggedFault;
 
 /// Faults inside one window that put a driver into quarantine.
 pub(crate) const MAX_FAULTS_IN_WINDOW: usize = 3;
@@ -89,6 +90,13 @@ pub(crate) enum LifecycleError {
     Backoff { not_before: u64 },
     /// Tick went backwards; the caller's clock is not monotonic.
     ClockRegressed,
+    /// A DMA fault stops a driver only through [`DriverInstance::dma_fault`]
+    /// with a record its IOMMU's own fault log reported, never from a
+    /// caller's bare report (ADR-0181).
+    DmaFaultNeedsRecord,
+    /// The logged fault is not this epoch's: another unit, requester or
+    /// domain id, or no domain is attached. Nothing changed.
+    DmaFaultForeign,
 }
 
 /// One driver bound to one PCI function. Not `Clone`: there is exactly
@@ -261,7 +269,55 @@ impl DriverInstance {
     /// Begins teardown. An unload is accepted from Loading or Running; a
     /// fault is also accepted while already stopping (it is counted and the
     /// current teardown plan continues).
+    ///
+    /// A DMA fault is refused here (`DmaFaultNeedsRecord`); it goes through
+    /// [`Self::dma_fault`] with the IOMMU's own record.
     pub(crate) fn stop(&mut self, cause: StopCause, now: u64) -> Result<(), LifecycleError> {
+        if cause == StopCause::Fault(FaultKind::DmaFault) {
+            return Err(LifecycleError::DmaFaultNeedsRecord);
+        }
+        self.stop_for(cause, now)
+    }
+
+    /// Whether `fault` was raised by this instance's device through the
+    /// domain this epoch attached: the same AMD-Vi unit, the exact PCI
+    /// function as requester and the attached domain id.
+    pub(crate) fn owns_dma_fault(&self, fault: &AmdViLoggedFault) -> bool {
+        let Some(domain) = self.dma else {
+            return false;
+        };
+        let logged = fault.fault();
+        let requester = PciDevice {
+            segment: logged.requester.segment,
+            bus: logged.requester.bus,
+            device: logged.requester.device,
+            function: logged.requester.function,
+        };
+        domain.family() == IommuFamily::AmdVi
+            && fault.register_base() == domain.unit_base()
+            && logged.domain_id == domain.domain_id()
+            // The attached domain translates exactly this function
+            // (`record_dma_attached`), so this also matches its device.
+            && same_function(requester, self.device)
+    }
+
+    /// Stops the instance for a DMA fault its own IOMMU logged (ADR-0181).
+    /// The record is consumed. A record this instance does not own
+    /// ([`Self::owns_dma_fault`]) is refused with `DmaFaultForeign` and
+    /// changes nothing; while stopping, an owned fault is counted and the
+    /// teardown continues, as for any fault.
+    pub(crate) fn dma_fault(
+        &mut self,
+        fault: AmdViLoggedFault,
+        now: u64,
+    ) -> Result<(), LifecycleError> {
+        if !self.owns_dma_fault(&fault) {
+            return Err(LifecycleError::DmaFaultForeign);
+        }
+        self.stop_for(StopCause::Fault(FaultKind::DmaFault), now)
+    }
+
+    fn stop_for(&mut self, cause: StopCause, now: u64) -> Result<(), LifecycleError> {
         self.tick(now)?;
         match (self.phase, cause) {
             (Phase::Loading | Phase::Running, _) => {}
@@ -403,6 +459,21 @@ impl DriverInstance {
 /// Refuses an admission minted against an earlier release anchor: a
 /// newer release was committed since, so the admitted one may be rolled
 /// back (ADR-0162).
+/// Hands a logged DMA fault to the one instance that owns it (ADR-0181).
+/// `Ok(Some(index))` names the instance it stopped; `Ok(None)` means no
+/// instance owns it (for example a device left on a default-deny entry),
+/// so no driver is blamed. The record is consumed either way.
+pub(crate) fn attribute_dma_fault(
+    instances: &mut [DriverInstance],
+    fault: AmdViLoggedFault,
+    now: u64,
+) -> Result<Option<usize>, LifecycleError> {
+    match instances.iter().position(|instance| instance.owns_dma_fault(&fault)) {
+        Some(index) => instances[index].dma_fault(fault, now).map(|()| Some(index)),
+        None => Ok(None),
+    }
+}
+
 fn check_fresh(
     admission: &DriverAdmission,
     store: &mut impl DriverReleaseStore,
@@ -506,6 +577,46 @@ mod tests {
         instance
     }
 
+    /// A running instance on `device` whose DMA domain `domain` sits on the
+    /// AMD-Vi unit `UNIT`.
+    fn running_amd(device: PciLocation, domain: u16, now: u64) -> DriverInstance {
+        let admission = DriverAdmission::host_test_fixture(device, 7, raw_evidence(true), domain, UNIT);
+        let mut instance = DriverInstance::load(admission, &mut fresh(), now).unwrap();
+        let pci = PciDevice { segment: device.segment, bus: device.bus, device: device.device, function: device.function };
+        for step in INIT_SEQUENCE {
+            if step == InitStep::DmaDomainAttached {
+                instance
+                    .record_dma_attached(DetachTarget::host_test_fixture(UNIT, IommuFamily::AmdVi, pci, domain))
+                    .unwrap();
+            } else {
+                instance.record_init(step).unwrap();
+            }
+        }
+        instance.mark_running().unwrap();
+        instance
+    }
+
+    /// An event-log record for `requester` through domain `domain` on `unit`.
+    fn logged(requester: PciDevice, unit: u64, domain: u16) -> AmdViLoggedFault {
+        use crate::iommu_backend::{AmdViDmaFault, PciFunction};
+        AmdViLoggedFault::host_test_fixture(
+            AmdViDmaFault {
+                requester: PciFunction {
+                    segment: requester.segment,
+                    bus: requester.bus,
+                    device: requester.device,
+                    function: requester.function,
+                },
+                domain_id: domain,
+                address: 0x4000,
+                page_present: false,
+                access: None,
+                permission_denied: None,
+            },
+            unit,
+        )
+    }
+
     /// Completes the teardown; the DMA step with a host-test receipt for
     /// the domain the instance recorded.
     fn tear_down(instance: &mut DriverInstance) {
@@ -558,11 +669,11 @@ mod tests {
     #[test]
     fn a_crash_tears_down_in_reverse_and_waits_for_the_ledger() {
         let mut ledger = ResourceLedger::<4>::new();
-        let mut instance = running(10);
+        let mut instance = running_amd(DEVICE, 1, 10);
         let lease = ledger
             .claim(DEVICE, HardwareResource::DmaDomain { segment: 0, domain: 1 })
             .unwrap();
-        instance.stop(StopCause::Fault(FaultKind::DmaFault), 20).unwrap();
+        instance.dma_fault(logged(PCI, UNIT, 1), 20).unwrap();
         assert!(!instance.handle_is_live(1));
         assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
         assert_eq!(
@@ -738,7 +849,13 @@ mod tests {
         );
 
         let ledger = ResourceLedger::<1>::new();
-        instance.stop(StopCause::Fault(FaultKind::DmaFault), 1).unwrap();
+        // A bare DMA-fault report stops nothing (ADR-0181).
+        assert_eq!(
+            instance.stop(StopCause::Fault(FaultKind::DmaFault), 1),
+            Err(LifecycleError::DmaFaultNeedsRecord),
+        );
+        assert_eq!(instance.phase(), Phase::Running);
+        instance.stop(StopCause::Fault(FaultKind::Panic), 1).unwrap();
         // Out of order: the receipt cannot come before bus mastering is off.
         assert_eq!(
             instance.record_dma_released(DomainIdReleased::host_test_fixture(target(PCI, 1))),
@@ -905,5 +1022,74 @@ mod tests {
         }
         assert_eq!(instance.phase(), Phase::Stopped);
         assert_eq!(instance.restart(evidence(true), &mut fresh(), 1), Ok(2));
+    }
+
+    #[test]
+    fn only_a_logged_fault_from_this_epochs_device_and_domain_stops_the_instance() {
+        let mut instance = running_amd(DEVICE, 1, 0);
+        assert_eq!(
+            instance.stop(StopCause::Fault(FaultKind::DmaFault), 1),
+            Err(LifecycleError::DmaFaultNeedsRecord),
+        );
+        for foreign in [
+            logged(PCI, UNIT + 0x1000, 1),
+            logged(PCI, UNIT, 2),
+            logged(PciDevice { segment: 1, ..PCI }, UNIT, 1),
+            logged(PciDevice { bus: 4, ..PCI }, UNIT, 1),
+            logged(PciDevice { device: 1, ..PCI }, UNIT, 1),
+            logged(PciDevice { function: 1, ..PCI }, UNIT, 1),
+        ] {
+            assert_eq!(instance.dma_fault(foreign, 2), Err(LifecycleError::DmaFaultForeign));
+            assert_eq!((instance.phase(), instance.cause()), (Phase::Running, None));
+        }
+        // A foreign record does not move the clock either.
+        instance.dma_fault(logged(PCI, UNIT, 1), 2).unwrap();
+        assert_eq!(instance.phase(), Phase::Stopping);
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::DmaFault)));
+        // A second owned record while stopping counts and keeps the plan.
+        instance.dma_fault(logged(PCI, UNIT, 1), 3).unwrap();
+        assert_eq!(instance.next_teardown(), Some(InitStep::BusMasterEnabled));
+        instance.record_teardown(InitStep::BusMasterEnabled).unwrap();
+        let domain = instance.attached_domain().unwrap();
+        instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
+        // Once the domain is released, nothing owns a late record.
+        assert_eq!(instance.dma_fault(logged(PCI, UNIT, 1), 4), Err(LifecycleError::DmaFaultForeign));
+    }
+
+    #[test]
+    fn two_logged_faults_back_off_the_restart_like_any_other_faults() {
+        let mut instance = running_amd(DEVICE, 1, 0);
+        instance.dma_fault(logged(PCI, UNIT, 1), 10).unwrap();
+        instance.dma_fault(logged(PCI, UNIT, 1), 11).unwrap();
+        tear_down(&mut instance);
+        assert_eq!(instance.finish_stop(&ResourceLedger::<1>::new(), 12), Ok(Phase::Stopped));
+        let admission = DriverAdmission::host_test_fixture(DEVICE, 7, raw_evidence(true), 1, UNIT);
+        assert_eq!(
+            instance.restart(admission, &mut fresh(), 12),
+            Err(LifecycleError::Backoff { not_before: 12 + 2 * BASE_RESTART_DELAY_TICKS }),
+        );
+    }
+
+    #[test]
+    fn a_vtd_attached_instance_owns_no_amd_vi_record() {
+        let mut instance = running(0);
+        assert_eq!(instance.dma_fault(logged(PCI, UNIT, 1), 1), Err(LifecycleError::DmaFaultForeign));
+        assert_eq!(instance.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn a_logged_fault_is_attributed_to_its_owner_alone_or_to_no_driver() {
+        let other = PciLocation { device: 2, ..DEVICE };
+        let other_pci = PciDevice { device: 2, ..PCI };
+        let mut instances = [running_amd(DEVICE, 1, 0), running_amd(other, 2, 0)];
+        assert_eq!(attribute_dma_fault(&mut instances, logged(other_pci, UNIT, 2), 5), Ok(Some(1)));
+        assert_eq!((instances[0].phase(), instances[1].phase()), (Phase::Running, Phase::Stopping));
+        // The other device through the first device's domain, or an
+        // unclaimed requester: nobody is blamed.
+        assert_eq!(attribute_dma_fault(&mut instances, logged(other_pci, UNIT, 1), 6), Ok(None));
+        assert_eq!(attribute_dma_fault(&mut instances, logged(PciDevice { bus: 9, ..PCI }, UNIT, 1), 6), Ok(None));
+        assert_eq!(instances[0].phase(), Phase::Running);
+        assert_eq!(attribute_dma_fault(&mut instances, logged(PCI, UNIT, 1), 7), Ok(Some(0)));
+        assert_eq!(instances[0].phase(), Phase::Stopping);
     }
 }

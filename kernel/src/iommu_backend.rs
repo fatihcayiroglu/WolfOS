@@ -4729,6 +4729,109 @@ impl<'a> AmdViEventLog<'a> {
     }
 }
 
+/// One ordinary AMD-Vi DMA fault that the owned unit's own event log
+/// reported (ADR-0181). Fields are private and the only production
+/// constructor is [`drain_amdvi_dma_faults`], which first checks that the
+/// log is the one this owner published for this unit. Not `Clone` or
+/// `Copy`: a record blames a driver once. A driver supervisor accepts a
+/// DMA fault only in this form, never as a caller's bare report.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct AmdViLoggedFault {
+    fault: AmdViDmaFault,
+    register_base: u64,
+}
+
+impl AmdViLoggedFault {
+    pub const fn fault(&self) -> AmdViDmaFault {
+        self.fault
+    }
+
+    /// Register base of the unit whose event log held the record.
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    /// Host-test fixture for driver supervisor tests.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(fault: AmdViDmaFault, register_base: u64) -> Self {
+        Self { fault, register_base }
+    }
+}
+
+/// What one [`drain_amdvi_dma_faults`] call consumed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AmdViFaultDrain {
+    /// Ordinary DMA faults handed to the sink.
+    pub faults: usize,
+    /// Every other record (command, invalidation-timeout, table errors,
+    /// page faults with unsupported flags). Counted, never blamed on a
+    /// driver.
+    pub other: usize,
+    /// The status register reported a lost record before the drain;
+    /// what remains is incomplete.
+    pub overflowed: bool,
+    /// Records were still pending when `max_records` ran out.
+    pub truncated: bool,
+}
+
+/// Drain up to `max_records` records from the owned unit's event log and
+/// hand each ordinary DMA fault to `sink` as an [`AmdViLoggedFault`]
+/// (ADR-0181). Refuses, with no register write and nothing consumed,
+/// unless the owner is live, the accessor and token are this owner's,
+/// and the log is the one the token published (its register value and
+/// the live event-log base register both equal the token's). Reads
+/// STATUS and the event-log tail, consumes records, then writes the new
+/// head back. Does not clear the overflow bit.
+#[allow(dead_code)]
+pub fn drain_amdvi_dma_faults<R: IommuUnitRegisters>(
+    owner: &AmdViUnitOwner,
+    bases: &AmdViBasesVerified,
+    regs: &mut R,
+    log: &mut AmdViEventLog<'_>,
+    max_records: usize,
+    mut sink: impl FnMut(AmdViLoggedFault),
+) -> Result<AmdViFaultDrain, IommuError> {
+    if max_records == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    amdvi_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    amdvi_token_binds(owner, bases)?;
+    if log.register_value() != bases.event_log_base || log.segment != owner.segment {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    if regs.read64(AMDVI_REG_EVENT_LOG_BASE)? != bases.event_log_base {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let status = regs.read64(AMDVI_REG_STATUS)?;
+    let tail = regs.read64(AMDVI_REG_EVENT_LOG_TAIL)?;
+    if status == u64::MAX || tail == u64::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let mut drain = AmdViFaultDrain {
+        overflowed: status & AMDVI_STATUS_EVENT_OVERFLOW != 0,
+        ..AmdViFaultDrain::default()
+    };
+    // An invalid tail fails the first `next_event`, before anything
+    // is consumed or the head is written.
+    for _ in 0..max_records {
+        match log.next_event(tail)? {
+            None => break,
+            Some(AmdViEvent::DmaFault(fault)) => {
+                drain.faults += 1;
+                sink(AmdViLoggedFault { fault, register_base: owner.register_base });
+            }
+            Some(AmdViEvent::Other(_)) => drain.other += 1,
+        }
+    }
+    drain.truncated = log.pending(tail)? != 0;
+    regs.write64(AMDVI_REG_EVENT_LOG_HEAD, u64::from(log.head()))?;
+    Ok(drain)
+}
+
 /// The authority on which physical frame backs a table page object
 /// (ADR-0169). The kernel's implementation is the physical frame
 /// allocator: its direct-map offset is the one the bootloader handed
@@ -10698,5 +10801,145 @@ mod tests {
         );
         assert_eq!(result.err(), Some(IommuError::EnableTimeout));
         assert!(table.is_blocked(function_of(device)));
+    }
+
+    /// Event-log register model for the ADR-0181 drain.
+    struct EventFake {
+        base: u64,
+        event_log_base: u64,
+        status: u64,
+        tail: u64,
+        writes: std::vec::Vec<(u64, u64)>,
+    }
+
+    impl IommuUnitRegisters for EventFake {
+        fn register_base(&self) -> u64 {
+            self.base
+        }
+
+        fn read32(&mut self, _offset: u64) -> Result<u32, IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+
+        fn write32(&mut self, _offset: u64, _value: u32) -> Result<(), IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+
+        fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            match offset {
+                AMDVI_REG_EVENT_LOG_BASE => Ok(self.event_log_base),
+                AMDVI_REG_STATUS => Ok(self.status),
+                AMDVI_REG_EVENT_LOG_TAIL => Ok(self.tail),
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+            self.writes.push((offset, value));
+            match offset {
+                AMDVI_REG_EVENT_LOG_HEAD => Ok(()),
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+    }
+
+    const EVENT_PHYS: u64 = 0x9_0000;
+
+    /// Claim and publish an AMD-Vi unit whose event-log base is the log's
+    /// own register value.
+    fn amd_owned_with_log(log: &AmdViEventLog<'_>) -> (AmdViUnitOwner, AmdViBasesVerified) {
+        let unit = declared_amdvi(AMD_BASE);
+        let mut owner = claim_amdvi_unit(unit).unwrap();
+        let mut publisher = FakeUnitRegisters::amdvi(AMD_BASE, 0, Some(0));
+        let bases =
+            publish_and_verify_amdvi_bases(&mut owner, &mut publisher, unit, 0x1000, 0x2000, log.register_value())
+                .unwrap();
+        (owner, bases)
+    }
+
+    fn event_fake(bases: &AmdViBasesVerified, tail: u64) -> EventFake {
+        EventFake { base: AMD_BASE, event_log_base: bases.event_log_base, status: 0, tail, writes: vec![] }
+    }
+
+    #[test]
+    fn drain_hands_each_logged_fault_to_the_sink_counts_the_rest_and_writes_the_head() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViEventPage::zeroed();
+        let mut log = AmdViEventLog::new(&mut page, EVENT_PHYS, 1, 48).unwrap();
+        log.write_record_for_test(0, io_page_fault_record(0x1000, 0x2060_0005));
+        log.write_record_for_test(16, io_page_fault_record(0x2000, 0x5000_0000));
+        log.write_record_for_test(32, io_page_fault_record(0x3000, 0x2010_0005));
+        let (owner, bases) = amd_owned_with_log(&log);
+        let mut fake = event_fake(&bases, 48);
+        let mut seen = vec![];
+        let drain = drain_amdvi_dma_faults(&owner, &bases, &mut fake, &mut log, 8, |fault| seen.push(fault)).unwrap();
+        assert_eq!(drain, AmdViFaultDrain { faults: 2, other: 1, overflowed: false, truncated: false });
+        assert_eq!(fake.writes, vec![(AMDVI_REG_EVENT_LOG_HEAD, 48)]);
+        assert_eq!(seen.len(), 2);
+        let requester = PciFunction { segment: 1, bus: 0x40, device: 3, function: 1 };
+        for (logged, address) in seen.iter().zip([0x1000, 0x3000]) {
+            assert_eq!(logged.register_base(), AMD_BASE);
+            assert_eq!((logged.fault().requester, logged.fault().domain_id, logged.fault().address), (requester, 5, address));
+        }
+    }
+
+    #[test]
+    fn drain_reports_overflow_and_stops_at_its_budget() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViEventPage::zeroed();
+        let mut log = AmdViEventLog::new(&mut page, EVENT_PHYS, 1, 48).unwrap();
+        for index in 0..3 {
+            log.write_record_for_test(index * 16, io_page_fault_record(0x1000, 0x2060_0005));
+        }
+        let (owner, bases) = amd_owned_with_log(&log);
+        let mut fake = event_fake(&bases, 48);
+        fake.status = AMDVI_STATUS_EVENT_OVERFLOW;
+        let mut count = 0;
+        let drain = drain_amdvi_dma_faults(&owner, &bases, &mut fake, &mut log, 2, |_| count += 1).unwrap();
+        assert_eq!((drain.faults, drain.overflowed, drain.truncated, count), (2, true, true, 2));
+        assert_eq!(fake.writes, vec![(AMDVI_REG_EVENT_LOG_HEAD, 32)]);
+    }
+
+    #[test]
+    fn drain_refuses_before_consuming_unless_the_log_is_the_one_this_owner_published() {
+        let _state = amdvi_state_guard();
+        let mut page = AmdViEventPage::zeroed();
+        let mut log = AmdViEventLog::new(&mut page, EVENT_PHYS, 1, 48).unwrap();
+        log.write_record_for_test(0, io_page_fault_record(0x1000, 0x2060_0005));
+        let (mut owner, bases) = amd_owned_with_log(&log);
+        let mut other_page = AmdViEventPage::zeroed();
+        let mut other_log = AmdViEventLog::new(&mut other_page, EVENT_PHYS + 0x1000, 1, 48).unwrap();
+        let mut other_segment_page = AmdViEventPage::zeroed();
+        let mut other_segment = AmdViEventLog::new(&mut other_segment_page, EVENT_PHYS, 2, 48).unwrap();
+        // (log choice, accessor base, live event-log base, tail, budget, expected)
+        let cases = [
+            (1, AMD_BASE, bases.event_log_base, 16, 8, IommuError::BasesVerificationFailed),
+            (2, AMD_BASE, bases.event_log_base, 16, 8, IommuError::BasesVerificationFailed),
+            (0, AMD_BASE + 0x1000, bases.event_log_base, 16, 8, IommuError::DeviceMismatch),
+            (0, AMD_BASE, bases.event_log_base ^ 0x1000, 16, 8, IommuError::BasesVerificationFailed),
+            (0, AMD_BASE, bases.event_log_base, 17, 8, IommuError::InvalidEventTail),
+            (0, AMD_BASE, bases.event_log_base, 16, 0, IommuError::InvalidPollBudget),
+        ];
+        for (choice, base, live, tail, budget, expected) in cases {
+            let target = match choice {
+                0 => &mut log,
+                1 => &mut other_log,
+                _ => &mut other_segment,
+            };
+            let mut fake = EventFake { base, event_log_base: live, status: 0, tail, writes: vec![] };
+            let mut count = 0;
+            let result = drain_amdvi_dma_faults(&owner, &bases, &mut fake, target, budget, |_| count += 1);
+            assert_eq!(result.err(), Some(expected));
+            assert!(fake.writes.is_empty());
+            assert_eq!(count, 0);
+        }
+        assert_eq!(log.head(), 0);
+        // A revoked token refuses too, before any record is consumed.
+        revoke_amdvi_bases_verified(&mut owner);
+        let mut fake = event_fake(&bases, 16);
+        let result = drain_amdvi_dma_faults(&owner, &bases, &mut fake, &mut log, 8, |_| {});
+        assert_eq!(result.err(), Some(IommuError::BasesVerificationFailed));
+        assert!(fake.writes.is_empty());
+        assert_eq!(log.head(), 0);
     }
 }

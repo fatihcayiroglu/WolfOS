@@ -74,6 +74,8 @@ class TestAmdViSmoke(unittest.TestCase):
                      "edu_on_blocking=1 before_enable=1")
     MSI_DEFAULT_BLOCKED = ("WOLFOS_QEMU_AMDVI_MSI_DEFAULT_BLOCKED iv=1 intctl=remap table=0x7e5c000 "
                            "len_field=9 msi_addr=0xfee00000 msi_data=0x61 irte=0x0 irr=0 delivered=0")
+    FAULT_DRAIN = ("WOLFOS_QEMU_AMDVI_FAULT_DRAIN bound=1 faults=0 other=0 overflowed=0 "
+                   "truncated=0 head=0x0")
     # Serial order of a real run: detection and endpoint, the proof, the
     # detach and id release, then the unit's shutdown proof and frames.
     COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
@@ -86,6 +88,7 @@ class TestAmdViSmoke(unittest.TestCase):
                 "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK sample",
                 smoke.DOMAIN_PUBLISHED, smoke.STALE_HAZARD, smoke.DOMAIN_REVOKED,
                 smoke.DOMAIN_LEDGER, smoke.STALE_REJECT,
+                FAULT_DRAIN,
                 "WOLFOS_QEMU_AMDVI_EVENT_LOG sample",
                 MSI_DEFAULT_BLOCKED,
                 "WOLFOS_QEMU_AMDVI_SUBMIT command=invalidate_device_table completion_wait=1 tail=0x60",
@@ -410,6 +413,37 @@ class TestAmdViSmoke(unittest.TestCase):
         ]
         for lines in bad:
             with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+
+    def test_the_event_log_is_drained_once_through_the_bound_producer(self):
+        self.assertTrue(smoke.validate_fault_drain("\n".join(self.COMPLETE)))
+        two = self.FAULT_DRAIN.replace("faults=0", "faults=2").replace("head=0x0", "head=0x20")
+        good_two = [two if line == self.FAULT_DRAIN else line for line in self.COMPLETE]
+        self.assertTrue(smoke.validate_fault_drain("\n".join(good_two)))
+        for bad in (
+            self.FAULT_DRAIN.replace("bound=1", "bound=0"),
+            self.FAULT_DRAIN.replace("other=0", "other=1"),
+            self.FAULT_DRAIN.replace("overflowed=0", "overflowed=1"),
+            self.FAULT_DRAIN.replace("truncated=0", "truncated=1"),
+            self.FAULT_DRAIN.replace("head=0x0", "head=0x10"),
+            two.replace("head=0x20", "head=0x10"),
+            self.FAULT_DRAIN + " extra=1",
+        ):
+            with self.subTest(bad=bad):
+                lines = [bad if line == self.FAULT_DRAIN else line for line in self.COMPLETE]
+                self.assertFalse(smoke.validate_fault_drain("\n".join(lines)))
+                self.assertEqual(self.run_with_serial(lines), 1)
+        # Twice, or after the event-log line, or before the stale rejection.
+        twice = list(self.COMPLETE)
+        twice.insert(twice.index(self.FAULT_DRAIN), self.FAULT_DRAIN)
+        late = [line for line in self.COMPLETE if line != self.FAULT_DRAIN]
+        late.insert(late.index("WOLFOS_QEMU_AMDVI_EVENT_LOG sample") + 1, self.FAULT_DRAIN)
+        early = [line for line in self.COMPLETE if line != self.FAULT_DRAIN]
+        early.insert(early.index(smoke.STALE_REJECT), self.FAULT_DRAIN)
+        for lines in (twice, late, early):
+            with self.subTest(lines=lines):
+                self.assertFalse(smoke.validate_fault_drain("\n".join(lines)))
                 self.assertEqual(self.run_with_serial(lines), 1)
 
 

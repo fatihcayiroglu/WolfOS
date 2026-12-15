@@ -270,6 +270,34 @@ def validate_domain_release(output: str) -> bool:
     return order == sorted(order)
 
 
+FAULT_DRAIN = re.compile(
+    r"WOLFOS_QEMU_AMDVI_FAULT_DRAIN bound=1 faults=(\d+) other=0 overflowed=0 truncated=0"
+    r" head=0x([0-9a-f]+)"
+)
+
+
+def validate_fault_drain(output: str) -> bool:
+    """ADR-0181: after the stale rejection the event log was drained once
+    through the production producer, bound to the owned unit's published
+    log, with nothing but ordinary DMA faults, no overflow, and the head
+    written back just past every drained record. QEMU 8.2.2 logs no fault
+    for a cleared leaf, so faults=0 head=0x0 is the expected run; any
+    count is accepted only with a head that matches it."""
+    lines = output.splitlines()
+    drains = [index for index, line in enumerate(lines)
+              if line.startswith("WOLFOS_QEMU_AMDVI_FAULT_DRAIN ")]
+    event_log = [index for index, line in enumerate(lines) if line.startswith(EVENT_LOG_PREFIX)]
+    if len(drains) != 1 or len(event_log) != 1 or STALE_REJECT not in lines:
+        return False
+    match = FAULT_DRAIN.fullmatch(lines[drains[0]])
+    if match is None:
+        return False
+    faults, head = int(match.group(1)), int(match.group(2), 16)
+    if faults > 255 or head != faults * 16:
+        return False
+    return lines.index(STALE_REJECT) < drains[0] < event_log[0]
+
+
 REQUIRED_PREFIXES = (
     "WOLFOS_QEMU_AMDVI_REGS ",
     "WOLFOS_QEMU_AMDVI_AUTHORIZED_DMA_OK ",
@@ -385,6 +413,7 @@ def main(argv: list[str] | None = None) -> int:
             or not validate_default_deny(output)
             or not validate_ioapic_sources(output)
             or not validate_msi_remapping(output)
+            or not validate_fault_drain(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output
