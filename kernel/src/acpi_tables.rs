@@ -195,6 +195,38 @@ impl HpetTable {
     }
 }
 
+/// The fields of an ACPI HPET table, decoded once for both readers.
+/// Layout from the ACPI table definitions saved as
+/// `refs/linux-v6.12/actbl1.h` (`struct acpi_table_hpet`, packed):
+/// ID at 36, a Generic Address Structure at 40 (address space at 40,
+/// 64-bit address at 44), sequence at 52, minimum tick at 53, flags
+/// at 55; [`HPET_TABLE_LEN`] bytes. Decoding judges nothing beyond the
+/// signature and the length; each reader applies its own policy.
+struct HpetFields {
+    address_space: u8,
+    block: HpetTable,
+}
+
+/// The only place the HPET table's bytes are read.
+fn decode_hpet(table: &Sdt<'_>) -> Result<HpetFields, TableError> {
+    if table.signature != *b"HPET" {
+        return Err(TableError::WrongSignature);
+    }
+    let bytes = table.bytes.get(..HPET_TABLE_LEN).ok_or(TableError::InvalidHpet)?;
+    Ok(HpetFields {
+        address_space: bytes[40],
+        block: HpetTable {
+            base: u64::from_le_bytes(bytes[44..52].try_into().unwrap()),
+            block_id: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+            sequence: bytes[52],
+            minimum_tick: u16::from_le_bytes(bytes[53..55].try_into().unwrap()),
+        },
+    })
+}
+
+/// Address space ID of system memory in a Generic Address Structure.
+const GAS_SYSTEM_MEMORY: u8 = 0;
+
 #[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
 /// Parse the HPET table. The register window must be in system memory
 /// space (an HPET is never in I/O space), non-zero, page aligned so it can
@@ -203,30 +235,19 @@ impl HpetTable {
 ///
 /// Stricter than [`parse_hpet`], which only records a declared block's base
 /// so its MMIO window can be fenced; this one is for programming the block.
+/// Both read the table through [`decode_hpet`].
 pub fn parse_hpet_timer_block(table: &Sdt<'_>) -> Result<HpetTable, TableError> {
-    if table.signature != *b"HPET" {
-        return Err(TableError::WrongSignature);
-    }
-    let bytes = table.bytes;
-    if bytes.len() < HPET_TABLE_LEN {
-        return Err(TableError::InvalidHpet);
-    }
-    let block_id = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
-    let address_space = bytes[40];
-    let base = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
+    let HpetFields { address_space, block } = decode_hpet(table)?;
+    let base = block.base;
     // x86-64 physical addresses are at most 52 bits wide.
-    if address_space != 0 || base == 0 || base % 4096 != 0 || base >= 1 << 52 {
+    if address_space != GAS_SYSTEM_MEMORY || base == 0 || base % 4096 != 0 || base >= 1 << 52 {
         return Err(TableError::InvalidHpet);
     }
-    if block_id & 0xff == 0 || block_id >> 16 == 0 || block_id >> 16 == 0xffff {
+    let id = block.block_id;
+    if id & 0xff == 0 || id >> 16 == 0 || id >> 16 == 0xffff {
         return Err(TableError::InvalidHpet);
     }
-    Ok(HpetTable {
-        base,
-        block_id,
-        sequence: bytes[52],
-        minimum_tick: u16::from_le_bytes(bytes[53..55].try_into().unwrap()),
-    })
+    Ok(block)
 }
 
 pub struct RootTable<'a> {
@@ -1406,20 +1427,14 @@ pub fn tpm_fifo_base(interface: Tpm2Interface) -> Option<u64> {
     }
 }
 
-/// Parse an HPET table and return its event timer block's base.
-/// Layout from the ACPI table definitions saved as
-/// `refs/linux-v6.12/actbl1.h` (`struct acpi_table_hpet`, packed):
-/// ID at 36, a Generic Address Structure at 40 (address space at 40,
-/// 64-bit address at 44), sequence at 52, minimum tick at 53, flags
-/// at 55; 56 bytes. Only a system-memory address is accepted.
+/// Parse an HPET table and return its event timer block's base, for
+/// fencing its register window. Accepts any system-memory block whose
+/// 1 KiB window fits below 2^64, so even a block the timer code would
+/// refuse to program is still kept clear of other mappings.
 pub fn parse_hpet(table: &Sdt<'_>) -> Result<u64, TableError> {
-    const SPACE_SYSTEM_MEMORY: u8 = 0;
-    if table.signature != *b"HPET" {
-        return Err(TableError::WrongSignature);
-    }
-    let bytes = table.bytes.get(..56).ok_or(TableError::InvalidHpet)?;
-    let base = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
-    if bytes[40] != SPACE_SYSTEM_MEMORY || base == 0 || base.checked_add(HPET_REGISTER_BLOCK).is_none() {
+    let HpetFields { address_space, block } = decode_hpet(table)?;
+    let base = block.base;
+    if address_space != GAS_SYSTEM_MEMORY || base == 0 || base.checked_add(HPET_REGISTER_BLOCK).is_none() {
         return Err(TableError::InvalidHpet);
     }
     Ok(base)
@@ -2934,6 +2949,34 @@ mod tests {
             assert_eq!(parse_hpet(&hpet_table(&bad, 56)), Err(TableError::InvalidHpet), "{space} {base:#x}");
         }
         assert_eq!(parse_hpet(&hpet_table(&hpet(0, u64::MAX - 0x400, 56), 56)), Ok(u64::MAX - 0x400));
+    }
+
+    #[test]
+    fn every_programmable_hpet_block_is_also_fenced_at_the_same_base() {
+        // The timer reader is a strict subset of the fencing reader: a
+        // block that may be programmed must never escape the fence.
+        let spaces = [0u8, 1, 2, 0x7f];
+        let bases = [0, 0x1000, 0xfed0_0000, 0xfed0_0400, (1 << 52) - 0x1000, 1 << 52, u64::MAX - 0x3ff, u64::MAX & !0xfff];
+        let ids = [0x8086_a201, 0x8086_a200, 0x0000_a201, 0xffff_a201, 0x1022_0001];
+        for length in [55, 56, 64] {
+            for &space in &spaces {
+                for &base in &bases {
+                    for &id in &ids {
+                        let bytes = hpet_timer(length, space, base, id);
+                        let table = parse_sdt(&bytes[..length]).unwrap();
+                        let strict = parse_hpet_timer_block(&table);
+                        let fenced = parse_hpet(&table);
+                        if let Ok(block) = strict {
+                            assert_eq!(fenced, Ok(block.base), "{length} {space} {base:#x} {id:#x}");
+                        }
+                        if length < HPET_TABLE_LEN {
+                            assert_eq!(strict, Err(TableError::InvalidHpet));
+                            assert_eq!(fenced, Err(TableError::InvalidHpet));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
