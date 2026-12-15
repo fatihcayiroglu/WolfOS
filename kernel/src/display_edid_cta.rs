@@ -66,10 +66,18 @@ fn nominal_vic(vic: u8, preferred: bool) -> Result<DisplayMode, FullEdidError> {
     // silently fabricated into distinct user-selectable refresh rates.
     let (width,height,clock,htotal,vtotal): (u32,u32,u32,u32,u32) = match vic {
         1 => (640,480,25_175,800,525),     // 59.940 Hz (VIC 1)
+        2 => (720,480,27_000,858,525),     // 59.940 Hz (VIC 2)
         4 => (1280,720,74_250,1650,750),   // 60 Hz
         16 => (1920,1080,148_500,2200,1125), // 60 Hz
+        17 => (720,576,27_000,864,625),    // 50 Hz (VIC 17)
+        19 => (1280,720,74_250,1980,750),  // 50 Hz (VIC 19)
         31 => (1920,1080,148_500,2640,1125), // 50 Hz
+        32 => (1920,1080,74_250,2750,1125), // 24 Hz (VIC 32)
+        33 => (1920,1080,74_250,2640,1125), // 25 Hz (VIC 33)
+        34 => (1920,1080,74_250,2200,1125), // 30 Hz (VIC 34)
         89 => (2560,1080,185_625,3300,1125), // 50 Hz, CTA-861 64:27
+        93 => (3840,2160,297_000,5500,2250), // 24 Hz (VIC 93)
+        94 => (3840,2160,297_000,5280,2250), // 25 Hz (VIC 94)
         95 => (3840,2160,297_000,4400,2250), // 30 Hz
         96 => (3840,2160,594_000,5280,2250), // 50 Hz
         97 => (3840,2160,594_000,4400,2250), // 60 Hz
@@ -224,6 +232,63 @@ mod tests {
                        (w,h,clock,50_000));
         }
         assert_eq!(nominal_vic(127,false),Err(FullEdidError::UnsupportedVic));
+    }
+    #[test]
+    fn expanded_progressive_vics_have_exact_nominal_timings() {
+        // CTA-861 nominal timings; every clock/total quotient yields the
+        // exact millihertz shown (VIC 2 rounds 59940.06 down to 59940),
+        // cross-checking the published totals' quotient.
+        for (vic,w,h,clock,mhz) in [
+            (2,720,480,27_000,59_940),
+            (17,720,576,27_000,50_000),
+            (19,1280,720,74_250,50_000),
+            (32,1920,1080,74_250,24_000),
+            (33,1920,1080,74_250,25_000),
+            (34,1920,1080,74_250,30_000),
+            (93,3840,2160,297_000,24_000),
+            (94,3840,2160,297_000,25_000),
+        ] {
+            let m=nominal_vic(vic,false).unwrap();
+            assert_eq!((m.width,m.height,m.pixel_clock_khz,m.refresh_millihz),
+                       (w,h,clock,mhz),"VIC {vic}");
+            assert!(!m.interlaced);
+        }
+        // Near-miss codes stay unsupported rather than approximated:
+        // VIC 20 is interlaced 1080i50, VIC 118 (2160p120-class) is not
+        // in the deliberately small published subset.
+        for vic in [20,118] {
+            assert_eq!(nominal_vic(vic,false),Err(FullEdidError::UnsupportedVic));
+        }
+    }
+    #[test]
+    fn expanded_vics_parse_and_manual_refresh_override_stays_exact() {
+        let mut c=[0u8;128];
+        c[0]=2;c[1]=3;c[2]=10;
+        c[4]=0x45; // Five short video descriptors.
+        c[5..10].copy_from_slice(&[19,32,33,93,94]);
+        checksum(&mut c);
+        let r=parse_complete(&joined(base(),c)).unwrap();
+        assert_eq!(r.len(),6); // base 1080p60 DTD + 5 CTA modes
+        // 1080p24 is selectable only at its exact 24_000 mHz; asking for
+        // the base DTD's 60 Hz at 1080p still resolves to the DTD mode.
+        let p24=choose(r.modes(),gpu(),UserChoice{
+            resolution:ResolutionChoice::Exact{width:1920,height:1080},
+            refresh:RefreshChoice::ExactMilliHz(24_000),
+        }).unwrap();
+        assert_eq!((p24.refresh_millihz,p24.pixel_clock_khz),(24_000,74_250));
+        let p60=choose(r.modes(),gpu(),UserChoice{
+            resolution:ResolutionChoice::Exact{width:1920,height:1080},
+            refresh:RefreshChoice::ExactMilliHz(60_000),
+        }).unwrap();
+        assert_eq!(p60.pixel_clock_khz,148_500);
+        assert_eq!(choose(r.modes(),gpu(),UserChoice{
+            resolution:ResolutionChoice::Exact{width:3840,height:2160},
+            refresh:RefreshChoice::ExactMilliHz(25_000),
+        }).unwrap().refresh_millihz,25_000);
+        assert_eq!(choose(r.modes(),gpu(),UserChoice{
+            resolution:ResolutionChoice::Exact{width:3840,height:2160},
+            refresh:RefreshChoice::ExactMilliHz(24_001),
+        }),Err(ModeError::UnsupportedSelection));
     }
     #[test]
     fn all_qemu_generated_cta_modes_are_bounded_and_parseable() {
