@@ -17,9 +17,11 @@
 //!
 //! This module assembles no authorization evidence of its own: the gate is
 //! the only place that does (ADR-0204). The steps that change nothing run
-//! first. Claims are rolled back in reverse on any later refusal, and the
+//! first. Claims are rolled back on any later refusal, and the
 //! irreversible release step runs only once every reversible check has
 //! passed, so a refusal for isolation or resources never moves the floor.
+//! A refusal from the gate itself comes after that step and is reported at
+//! the release stage, because the floor may already have moved.
 //!
 //! With the production registries empty, every function is refused at the
 //! registry stage and nothing is bound. Production also has no package
@@ -221,14 +223,27 @@ impl<'a> Admission<'a> {
     }
 }
 
+/// Give back every lease, newest first, except that the DMA domain goes
+/// before anything else: the ledger keeps quiesced group peers held while
+/// their owner still holds a domain, so the domain has to be released
+/// first or those peers would leak.
 fn release_all<const N: usize>(
     ledger: &mut ResourceLedger<N>,
     leases: &[Option<ResourceLease>; MAX_RESOURCES],
 ) -> Result<(), DriverError> {
+    // Read which lease is the domain before anything is released, since a
+    // released lease no longer reads back as one.
+    let is_domain = leases.map(|lease| lease.is_some_and(|lease| ledger.domain_of(lease).is_some()));
     let mut outcome = Ok(());
-    for lease in leases.iter().rev().flatten() {
-        if let Err(error) = ledger.release(*lease) {
-            outcome = Err(error);
+    for domain_pass in [true, false] {
+        for (lease, domain) in leases.iter().zip(is_domain).rev() {
+            let Some(lease) = lease else { continue };
+            if domain != domain_pass {
+                continue;
+            }
+            if let Err(error) = ledger.release(*lease) {
+                outcome = Err(error);
+            }
         }
     }
     outcome
@@ -252,26 +267,6 @@ fn signature_stage(error: DriverError) -> AdmissionStage {
         DriverError::IncompatibleAbi => AdmissionStage::Abi,
         DriverError::SignatureUnverified => AdmissionStage::Signature,
         _ => AdmissionStage::Integrity,
-    }
-}
-
-/// The stage a refusal from the canonical gate is reported against.
-fn gate_stage(error: DriverError) -> AdmissionStage {
-    match error {
-        DriverError::NotTrusted => AdmissionStage::Registry,
-        DriverError::IncompatibleAbi => AdmissionStage::Abi,
-        DriverError::SignatureUnverified => AdmissionStage::Signature,
-        DriverError::InvalidManifest
-        | DriverError::ManifestIntegrityMismatch
-        | DriverError::ImageIntegrityMismatch => AdmissionStage::Integrity,
-        DriverError::RollbackUnverified => AdmissionStage::Release,
-        DriverError::ResourceConflict
-        | DriverError::ResourceTableFull
-        | DriverError::InvalidResource
-        | DriverError::StaleLease => AdmissionStage::Resources,
-        DriverError::IsolationUnavailable
-        | DriverError::InvalidInitialization
-        | DriverError::RollbackCapacityExceeded => AdmissionStage::Isolation,
     }
 }
 
@@ -334,7 +329,9 @@ pub fn admit<'a, const N: usize>(
         DiscoveredDevice::new(candidate.hardware, candidate.location),
     ) {
         Ok(binding) => binding,
-        Err(error) => return refuse(AdmissionStage::Registry, error),
+        // Selection and verification already matched the identity, so
+        // what is left to refuse here is the location itself.
+        Err(_) => return refuse(AdmissionStage::Resources, DriverError::InvalidResource),
     };
     if !proof.measures(candidate.location) {
         return refuse(AdmissionStage::Isolation, DriverError::IsolationUnavailable);
@@ -391,7 +388,9 @@ pub fn admit<'a, const N: usize>(
         Some(&bundle),
     ) {
         Ok(admission) => admission,
-        Err(error) => return roll_back(ledger, &leases, gate_stage(error), error),
+        // The floor may already have moved, so whatever the gate refuses is
+        // reported at the release stage; the error still says why.
+        Err(error) => return roll_back(ledger, &leases, AdmissionStage::Release, error),
     };
     let transaction = DriverInitTransaction::new(admission.evidence());
     Ok(Admission {
@@ -1007,9 +1006,12 @@ mod tests {
         let earlier = ledger.claim(LOCATION, RESOURCES[2]).unwrap();
         let stale = bundle(&ledger, earlier, None).unwrap();
         ledger.release(earlier).unwrap();
-        // Measured for another domain this function holds.
-        let mine_too = ledger.claim(LOCATION, other_domain);
-        assert_eq!(mine_too, Err(DriverError::ResourceConflict), "domain 2 is the neighbour's");
+        // A function never holds a second domain to be measured for: the
+        // ledger refuses it, so the admission's domain is the only one.
+        let own = ledger.claim(LOCATION, RESOURCES[2]).unwrap();
+        let second = HardwareResource::DmaDomain { segment: 0, domain: 3 };
+        assert_eq!(ledger.claim(LOCATION, second), Err(DriverError::ResourceConflict));
+        ledger.release(own).unwrap();
 
         for substitute in [for_neighbour, on_another_ledger, stale] {
             let mut source = Proof { substitute: Some(substitute), ..proof() };
@@ -1059,7 +1061,7 @@ mod tests {
                 request(Some(signed.package()), resources),
                 &mut ledger,
                 &mut store,
-            &mut proof(),
+                &mut proof(),
             ));
             assert_eq!(
                 refusal,
@@ -1344,6 +1346,79 @@ mod tests {
                 refusal,
                 Refusal { stage: AdmissionStage::Registry, error: DriverError::NotTrusted }
             );
+        }
+        assert_ledger_empty(&mut ledger);
+        assert_eq!((store.writes, store.commits), (0, 0));
+    }
+
+    #[test]
+    fn quiesced_group_peers_are_given_back_after_the_domain() {
+        let signed = Signed::new(4);
+        let peer = PciLocation { function: 1, ..LOCATION };
+        let quiesced = HardwareResource::QuiescedFunction {
+            segment: peer.segment,
+            bus: peer.bus,
+            device: peer.device,
+            function: peer.function,
+        };
+        // The domain comes before the peer, so a plain reverse release
+        // would try the peer while the domain is still held.
+        let resources = [RESOURCES[0], RESOURCES[2], quiesced];
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let mut partial = Proof { missing: Some(Gate::Group), ..proof() };
+        let refusal = refused(admit(
+            &signed.registries(),
+            request(Some(signed.package()), &resources),
+            &mut ledger,
+            &mut store,
+            &mut partial,
+        ));
+        assert_eq!(
+            refusal,
+            Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable }
+        );
+        let peer_claim = ledger.claim(peer, RESOURCES[1]).expect("the peer is free again");
+        ledger.release(peer_claim).unwrap();
+        assert_ledger_empty(&mut ledger);
+
+        let admitted = admit(
+            &signed.registries(),
+            request(Some(signed.package()), &resources),
+            &mut ledger,
+            &mut store,
+            &mut proof(),
+        )
+        .expect("admission with a quiesced peer");
+        assert_eq!(admitted.lease_count(), 3);
+        admitted.withdraw(&mut ledger).expect("withdraw gives back the peer too");
+        let peer_claim = ledger.claim(peer, RESOURCES[1]).expect("the peer is free again");
+        ledger.release(peer_claim).unwrap();
+        assert_ledger_empty(&mut ledger);
+    }
+
+    #[test]
+    fn a_function_outside_the_pci_address_space_is_refused_before_any_claim() {
+        let signed = Signed::new(4);
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        for location in [PciLocation { device: 32, ..LOCATION }, PciLocation { function: 8, ..LOCATION }] {
+            let mut source = Proof::of(location);
+            let refusal = refused(admit(
+                &signed.registries(),
+                AdmissionRequest {
+                    candidate: Candidate { location, ..CANDIDATE },
+                    ..request(Some(signed.package()), &RESOURCES)
+                },
+                &mut ledger,
+                &mut store,
+                &mut source,
+            ));
+            assert_eq!(
+                refusal,
+                Refusal { stage: AdmissionStage::Resources, error: DriverError::InvalidResource }
+            );
+            assert_eq!(source.collected, 0);
         }
         assert_ledger_empty(&mut ledger);
         assert_eq!((store.writes, store.commits), (0, 0));

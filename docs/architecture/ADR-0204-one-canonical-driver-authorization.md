@@ -46,9 +46,17 @@ every useful feature of the staged pipeline.
   ABI, stage-specific `Refusal`, `AdmissionTally`, all-or-nothing claims
   released in reverse on every later refusal, the release floor advanced
   last through `authorize_release_token`, `UnprovisionedReleaseStore` and
-  `admit_discovered` for the boot pass. A refusal from the gate after the
-  floor moved is mapped to its stage and the claims are released; the
-  floor stays, as before.
+  `admit_discovered` for the boot pass. A refusal from the gate itself
+  comes after the release step, so it is reported at the Release stage
+  (the error still says why) and the claims are released; the floor stays,
+  as before.
+- Claims are released newest first, except that the DMA domain goes first.
+  The ledger keeps quiesced group peers held while their owner holds a
+  domain, so a plain reverse release leaked a peer listed after the domain.
+  This also fixes `Admission::withdraw`, which had the same order before.
+- A candidate outside the PCI address space (device 32 or more, function 8
+  or more) fails `DeviceBinding::bind` and is refused at the Resources
+  stage with `InvalidResource`, before anything is claimed.
 
 ## What changed in order
 Isolation used to be judged before resources were claimed. A bundle needs
@@ -63,14 +71,22 @@ collected.
 - All 11 earlier pipeline tests are kept and pass against the new path.
   The four that passed `DmaIsolationEvidence` now pass a proof source; the
   missing-property test now leaves out each of the five bundle gate tokens.
-- Four new tests: a proof for a
+- Six new tests: a proof for a
   neighbour's domain, from another ledger, and a stale one from an earlier
   hold; a ledger with the same claim history lending its proof; an
-  ineligible or ambiguous registry; the sealed record the gate issues.
+  ineligible or ambiguous registry; the sealed record the gate issues; a
+  quiesced peer listed after the domain is given back on refusal and on
+  withdraw; a function outside the PCI address space.
 - Mutations caught: dropping the pre-release DMA binding check; refusing
   without releasing claims; tuple match instead of `select_driver`;
   dropping the `measures` pre-check; dropping the ledger-instance check and
-  the generation check in `bound_dma_evidence`.
+  the generation check in `bound_dma_evidence`; plain reverse release.
+- An independent review pass found the quiesced-peer leak, the stage of
+  post-release refusals, the stage of an out-of-range location and a test
+  comment that promised a case it never ran; all four are fixed here. It
+  also noted that an ambiguous registry and a missing driver are tallied
+  alike; `DriverError` has no separate value for ambiguity, so this is
+  left as it was.
 - Production behaviour is unchanged: empty registries refuse every function
   at the registry stage; trusted keys stay empty;
   `native_binding_available()` stays false; production DMA stays denied.
