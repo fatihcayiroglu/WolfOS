@@ -73,19 +73,9 @@ pub struct IoApicDeclaration {
     pub gsi_base: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Polarity {
-    Bus,
-    High,
-    Low,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
-    Bus,
-    Edge,
-    Level,
-}
+#[path = "ioapic_inti_flags.rs"]
+mod inti_flags;
+pub use self::inti_flags::{Polarity, Trigger};
 
 impl Polarity {
     pub const fn name(self) -> &'static str {
@@ -107,21 +97,13 @@ impl Trigger {
     }
 }
 
-/// Decode the MPS INTI flags. The value 2 in either field is reserved.
+/// Decode MPS INTI flags without ignoring reserved high bits.
 pub fn decode_inti_flags(flags: u16) -> Result<(Polarity, Trigger), TopologyError> {
-    let polarity = match flags & 0b11 {
-        0 => Polarity::Bus,
-        1 => Polarity::High,
-        3 => Polarity::Low,
-        _ => return Err(TopologyError::ReservedPolarity),
-    };
-    let trigger = match (flags >> 2) & 0b11 {
-        0 => Trigger::Bus,
-        1 => Trigger::Edge,
-        3 => Trigger::Level,
-        _ => return Err(TopologyError::ReservedTrigger),
-    };
-    Ok((polarity, trigger))
+    inti_flags::decode(flags).map_err(|error| match error {
+        inti_flags::IntiError::ReservedBits => TopologyError::InvalidEntry,
+        inti_flags::IntiError::ReservedPolarity => TopologyError::ReservedPolarity,
+        inti_flags::IntiError::ReservedTrigger => TopologyError::ReservedTrigger,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +693,45 @@ mod tests {
         assert_eq!(decode_inti_flags(0x5), Ok((Polarity::High, Trigger::Edge)));
         assert_eq!(decode_inti_flags(0x2), Err(TopologyError::ReservedPolarity));
         assert_eq!(decode_inti_flags(0x8), Err(TopologyError::ReservedTrigger));
+    }
+
+    #[test]
+    fn inti_flags_validate_all_sixteen_bits() {
+        for flags in 0..=u16::MAX {
+            let expected = if flags > 15 {
+                Err(TopologyError::InvalidEntry)
+            } else if flags % 4 == 2 {
+                Err(TopologyError::ReservedPolarity)
+            } else if flags / 4 == 2 {
+                Err(TopologyError::ReservedTrigger)
+            } else {
+                let polarity = match flags % 4 {
+                    0 => Polarity::Bus,
+                    1 => Polarity::High,
+                    3 => Polarity::Low,
+                    _ => unreachable!(),
+                };
+                let trigger = match flags / 4 {
+                    0 => Trigger::Bus,
+                    1 => Trigger::Edge,
+                    3 => Trigger::Level,
+                    _ => unreachable!(),
+                };
+                Ok((polarity, trigger))
+            };
+            assert_eq!(decode_inti_flags(flags), expected, "flags={flags:#06x}");
+        }
+    }
+
+    #[test]
+    fn reserved_override_bits_block_topology_readiness() {
+        let mut bytes = [0u8; 22];
+        bytes[..12].copy_from_slice(&io_apic(0, 0xfec0_0000, 0));
+        bytes[12..].copy_from_slice(&source_override(9, 9, 0x8005));
+        let topology = InterruptTopology::from_madt_entries(&bytes).unwrap();
+        assert_eq!(topology.io_apic_count(), 1);
+        assert_eq!(topology.override_count(), 0);
+        assert_eq!(topology.declaration_error(), Some(TopologyError::InvalidEntry));
     }
 
     #[test]

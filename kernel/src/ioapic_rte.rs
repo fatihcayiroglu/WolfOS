@@ -49,6 +49,8 @@ pub use self::register_geometry::{
     IOAPIC_REG_REDIRECTION_BASE, ioapic_redirection_entries,
 };
 use self::register_geometry::IOAPIC_MAX_REDIRECTION_ENTRIES;
+#[path = "ioapic_inti_flags.rs"]
+mod inti_flags;
 
 /// Entry bits (QEMU `IOAPIC_LVT_*_SHIFT`; Linux
 /// `struct IO_APIC_route_entry`): vector 7:0, delivery mode 10:8,
@@ -96,20 +98,13 @@ pub enum IoApicRteError {
 /// ISA interrupt that conforms is active high and edge. The reserved
 /// value 2 in either field and any bit above 3 are refused.
 pub const fn isa_inti(flags: u16) -> Result<(bool, bool), IoApicRteError> {
-    if flags & !0xf != 0 {
-        return Err(IoApicRteError::InvalidFlags);
+    match inti_flags::decode(flags) {
+        Ok((polarity, trigger)) => Ok((
+            matches!(polarity, inti_flags::Polarity::Low),
+            matches!(trigger, inti_flags::Trigger::Level),
+        )),
+        Err(_) => Err(IoApicRteError::InvalidFlags),
     }
-    let active_low = match flags & 0x3 {
-        0 | 1 => false,
-        3 => true,
-        _ => return Err(IoApicRteError::InvalidFlags),
-    };
-    let level = match (flags >> 2) & 0x3 {
-        0 | 1 => false,
-        3 => true,
-        _ => return Err(IoApicRteError::InvalidFlags),
-    };
-    Ok((active_low, level))
 }
 
 /// The entry that sends `pin`'s interrupt through AMD-Vi IRTE `index`
@@ -285,6 +280,22 @@ mod tests {
         assert_eq!(isa_inti(0xc), Ok((false, true)));
         for reserved in [0x2, 0x8, 0xa, 0x6, 0xe, 0x10, 0x8000] {
             assert_eq!(isa_inti(reserved), Err(IoApicRteError::InvalidFlags), "{reserved:#x}");
+        }
+    }
+
+    #[test]
+    fn isa_inti_exhaustively_accepts_only_the_nine_defined_encodings() {
+        // Independent whitelist rather than deriving expected values from
+        // the shared decoder. Bus-conforming ISA fields are high/edge.
+        for flags in 0..=u16::MAX {
+            let expected = match flags {
+                0 | 1 | 4 | 5 => Ok((false, false)),
+                3 | 7 => Ok((true, false)),
+                12 | 13 => Ok((false, true)),
+                15 => Ok((true, true)),
+                _ => Err(IoApicRteError::InvalidFlags),
+            };
+            assert_eq!(isa_inti(flags), expected, "flags={flags:#06x}");
         }
     }
 
