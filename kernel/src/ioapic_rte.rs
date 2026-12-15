@@ -43,9 +43,12 @@ pub const IOAPIC_IOREGSEL: usize = 0x00;
 pub const IOAPIC_IOWIN: usize = 0x10;
 /// Version register index (QEMU `IOAPIC_REG_VER`; Linux `reg_01`).
 pub const IOAPIC_REG_VERSION: u32 = 0x01;
-/// First redirection register index (QEMU `IOAPIC_REG_REDTBL_BASE`;
-/// Linux reads `0x10 + 2 * pin` and `0x11 + 2 * pin`).
-pub const IOAPIC_REG_REDIRECTION_BASE: u32 = 0x10;
+#[path = "ioapic_register_geometry.rs"]
+mod register_geometry;
+pub use self::register_geometry::{
+    IOAPIC_REG_REDIRECTION_BASE, ioapic_redirection_entries,
+};
+use self::register_geometry::IOAPIC_MAX_REDIRECTION_ENTRIES;
 
 /// Entry bits (QEMU `IOAPIC_LVT_*_SHIFT`; Linux
 /// `struct IO_APIC_route_entry`): vector 7:0, delivery mode 10:8,
@@ -67,17 +70,10 @@ pub const IOAPIC_RTE_READ_ONLY: u64 = IOAPIC_RTE_DELIVERY_STATUS | IOAPIC_RTE_RE
 /// IRTE indices an entry can name with fixed delivery.
 pub const IOAPIC_RTE_INDEX_LIMIT: u32 = 256;
 
-/// Redirection entries the I/O APIC has, from its version register:
-/// bits 23:16 hold the highest entry (QEMU `IOAPIC_VER_ENTRIES_SHIFT`,
-/// written as `IOAPIC_NUM_PINS - 1`; Linux `reg_01.bits.entries`).
-pub const fn ioapic_redirection_entries(version: u32) -> u32 {
-    ((version >> 16) & 0xff) + 1
-}
-
-/// The (low, high) register indices of `pin`'s redirection entry, or
-/// `None` when the pin is outside `entries`.
+/// The (low, high) register indices of `pin`'s redirection entry.
+/// Refuse an out-of-range pin or a reported table too large for IOREGSEL.
 pub const fn ioapic_rte_registers(pin: u32, entries: u32) -> Option<(u32, u32)> {
-    if pin >= entries || entries > 0x100 {
+    if pin >= entries || entries > IOAPIC_MAX_REDIRECTION_ENTRIES as u32 {
         return None;
     }
     let low = IOAPIC_REG_REDIRECTION_BASE + 2 * pin;
@@ -246,8 +242,35 @@ mod tests {
         assert_eq!(ioapic_rte_registers(23, 24), Some((0x3e, 0x3f)));
         assert_eq!(ioapic_rte_registers(24, 24), None);
         assert_eq!(ioapic_rte_registers(0, 0), None);
-        assert_eq!(ioapic_rte_registers(255, 256), Some((0x20e, 0x20f)));
+        assert_eq!(ioapic_rte_registers(119, 120), Some((0xfe, 0xff)));
+        assert_eq!(ioapic_rte_registers(120, 120), None);
+        assert_eq!(ioapic_rte_registers(0, 121), None);
+        assert_eq!(ioapic_rte_registers(120, 121), None);
+        assert_eq!(ioapic_rte_registers(255, 256), None);
         assert_eq!(ioapic_rte_registers(0, 257), None);
+    }
+
+    #[test]
+    fn every_reported_entry_count_respects_the_eight_bit_selector() {
+        // Independently derive the expected indices from the register
+        // layout, not the shared limit being tested.
+        for entries in 0u32..=256 {
+            for pin in 0u32..=256 {
+                let low = 0x10 + 2 * pin;
+                let expected = if entries <= 120 && pin < entries {
+                    Some((low, low + 1))
+                } else {
+                    None
+                };
+                let actual = ioapic_rte_registers(pin, entries);
+                assert_eq!(actual, expected, "entries={entries} pin={pin}");
+                if let Some((lo, hi)) = actual {
+                    assert!(lo >= 0x10 && hi <= 0xff);
+                }
+            }
+        }
+        assert_eq!(ioapic_rte_registers(u32::MAX, u32::MAX), None);
+        assert_eq!(ioapic_rte_registers(0, u32::MAX), None);
     }
 
     #[test]

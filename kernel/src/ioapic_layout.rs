@@ -12,12 +12,14 @@ pub const IOAPIC_WINDOW: usize = 0x10;
 pub const IOAPIC_APERTURE_BYTES: u64 = 0x14;
 pub const IOAPIC_REG_ID: u32 = 0x00;
 pub const IOAPIC_REG_VERSION: u32 = 0x01;
-pub const IOAPIC_REG_REDIRECTION_BASE: u32 = 0x10;
+#[path = "ioapic_register_geometry.rs"]
+mod register_geometry;
+pub use self::register_geometry::{
+    IOAPIC_MAX_REDIRECTION_ENTRIES, IOAPIC_REG_REDIRECTION_BASE,
+};
+use self::register_geometry::ioapic_redirection_entries;
 /// Delivery mask bit in the low dword of a redirection entry.
 pub const IOAPIC_REDIRECTION_MASKED: u32 = 1 << 16;
-/// IOREGSEL is an 8-bit index, so entry 119's high dword (0xff) is the last
-/// redirection register it can address.
-pub const IOAPIC_MAX_REDIRECTION_ENTRIES: u16 = 120;
 
 pub const MAX_IO_APICS: usize = 16;
 pub const MAX_SOURCE_OVERRIDES: usize = 16;
@@ -336,7 +338,7 @@ impl VerifiedIoApic {
         if !(0x10..=0x2f).contains(&version) {
             return Err(UnitError::UnsupportedVersion);
         }
-        let entries = ((version_register >> 16) & 0xff) as u16 + 1;
+        let entries = ioapic_redirection_entries(version_register) as u16;
         if entries > IOAPIC_MAX_REDIRECTION_ENTRIES {
             return Err(UnitError::TooManyEntries);
         }
