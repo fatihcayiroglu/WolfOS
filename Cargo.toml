@@ -126,6 +126,8 @@ smp-address-space-retirement-smoke = ["smoke-exit"]
 smp-retirement-ipi-hardware-smoke = ["smp-address-space-retirement-smoke"]
 exception-smoke = ["smoke-exit"]
 paging-fault-smoke = ["smoke-exit"]
+# ADR-0199: a write through a stack page's read-only HHDM alias faults.
+hhdm-alias-fault-smoke = ["smoke-exit"]
 timer-smoke = ["smoke-exit"]
 apic-timer-smoke = ["smoke-exit"]
 apic-calibration-smoke = ["smoke-exit"]

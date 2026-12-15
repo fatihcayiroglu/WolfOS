@@ -675,6 +675,10 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
             ));
             serial::qemu_exit_success();
         }
+        #[cfg(feature = "hhdm-alias-fault-smoke")]
+        if let Ok(fault_address) = address {
+            crate::hhdm_alias_fault_smoke::on_page_fault(fault_address.as_u64(), code);
+        }
         #[cfg(feature = "paging-fault-smoke")]
         if matches!(address, Ok(fault_address) if fault_address.as_u64() == crate::paging::TEST_VIRTUAL_ADDRESS)
             && !code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)

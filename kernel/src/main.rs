@@ -364,6 +364,8 @@ mod ap_stack;
 mod bsp_stack;
 mod hhdm_alias;
 mod hhdm_stack_alias;
+#[cfg(feature = "hhdm-alias-fault-smoke")]
+mod hhdm_alias_fault_smoke;
 mod scheduler;
 mod thread_scheduler;
 mod context_switch;
@@ -734,6 +736,9 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         stack_alias.totals.split_2m,
         hhdm_stack_alias::refusal_name(stack_alias.first_refusal),
     ));
+    #[cfg(feature = "hhdm-alias-fault-smoke")]
+    // SAFETY: BSP only, IF=0, right after `protect`, before any AP starts.
+    unsafe { hhdm_alias_fault_smoke::run(hhdm.offset, stack_alias.first_refusal.is_none()) };
     let pci_summary = pci::discover();
     if pci_summary.devices == 0 || pci_summary.displays == 0 {
         serial::write_line("WOLFOS_PCI_TEST_FAILED no supported QEMU VGA/PCI devices");
