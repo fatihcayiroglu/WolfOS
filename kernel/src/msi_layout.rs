@@ -39,6 +39,7 @@ pub enum MsiError {
     BarUnassigned,
     TableTooSmall,
     StructureCrossesPage,
+    AddressOverflow,
 }
 
 impl MsiError {
@@ -57,6 +58,7 @@ impl MsiError {
             Self::BarUnassigned => "bar_unassigned",
             Self::TableTooSmall => "msix_table_too_small",
             Self::StructureCrossesPage => "msix_structure_crosses_page",
+            Self::AddressOverflow => "msix_address_overflow",
         }
     }
 }
@@ -255,13 +257,32 @@ fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
     ])
 }
 
-/// Base of the 32-bit, assigned memory BAR `bir` as the header records it.
-/// 64-bit and I/O BARs are refused rather than half decoded.
-pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
+/// Read a BAR's low dword only at a genuine BAR start. A 64-bit
+/// memory BAR consumes two consecutive slots; its upper address word
+/// is not another BAR, regardless of the low bits of that word.
+fn bar_low(config: &[u8; 256], bir: u8) -> Result<u32, MsiError> {
     if bir >= BAR_COUNT {
         return Err(MsiError::BadBarIndicator);
     }
-    let raw = read_u32(config, BAR0 + 4 * usize::from(bir));
+    let mut index = 0u8;
+    while index < bir {
+        let raw = read_u32(config, BAR0 + 4 * usize::from(index));
+        if raw & BAR_IO_SPACE == 0 && raw & BAR_MEMORY_TYPE_MASK == BAR_MEMORY_TYPE_64 {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    if index != bir {
+        return Err(MsiError::BadBarIndicator);
+    }
+    Ok(read_u32(config, BAR0 + 4 * usize::from(bir)))
+}
+
+/// Base of the 32-bit, assigned memory BAR `bir` as the header records it.
+/// 64-bit and I/O BARs are refused rather than half decoded.
+pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
+    let raw = bar_low(config, bir)?;
     if raw & BAR_IO_SPACE != 0 || raw & BAR_MEMORY_TYPE_MASK != 0 {
         return Err(MsiError::BarNotMemory32);
     }
@@ -280,10 +301,7 @@ const BAR_MEMORY_TYPE_64: u32 = 0b100;
 /// type are refused.
 #[cfg_attr(not(feature = "nvme-msix-ap-smoke"), allow(dead_code))]
 pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
-    if bir >= BAR_COUNT {
-        return Err(MsiError::BadBarIndicator);
-    }
-    let raw = read_u32(config, BAR0 + 4 * usize::from(bir));
+    let raw = bar_low(config, bir)?;
     if raw & BAR_IO_SPACE != 0 {
         return Err(MsiError::BarNotMemory);
     }
@@ -319,7 +337,12 @@ fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWi
 }
 
 fn place(base: u64, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
-    let start = base + u64::from(offset);
+    let start = base.checked_add(u64::from(offset)).ok_or(MsiError::AddressOverflow)?;
+    // Check the last byte as well as the first. An overflowing address
+    // must never be rounded down into an unrelated physical page.
+    if bytes != 0 {
+        start.checked_add(u64::from(bytes - 1)).ok_or(MsiError::AddressOverflow)?;
+    }
     let page = start & !(PAGE_BYTES - 1);
     let in_page = (start - page) as u32;
     if u64::from(in_page) + u64::from(bytes) > PAGE_BYTES {
@@ -654,6 +677,53 @@ mod tests {
         // Reserved memory type 0b01.
         wide[0x18..0x1c].copy_from_slice(&0xfec0_0002u32.to_le_bytes());
         assert_eq!(memory_bar(&wide, 2), Err(MsiError::BarNotMemory));
+    }
+
+    #[test]
+    fn rejects_high_dword_as_bir_in_both_bar_readers() {
+        // Exercise each possible adjacent pair, including a high word
+        // that itself looks exactly like an assigned 32-bit BAR.
+        for first in 0u8..5 {
+            let mut config = [0u8; 256];
+            let low = BAR0 + 4 * usize::from(first);
+            config[low..low + 4].copy_from_slice(&0xfeb8_0004u32.to_le_bytes());
+            config[low + 4..low + 8].copy_from_slice(&0x1234_0000u32.to_le_bytes());
+            assert_eq!(memory_bar(&config, first), Ok(0x1234_0000_feb8_0000));
+            assert_eq!(memory_bar32(&config, first), Err(MsiError::BarNotMemory32));
+            assert_eq!(memory_bar(&config, first + 1), Err(MsiError::BadBarIndicator));
+            assert_eq!(memory_bar32(&config, first + 1), Err(MsiError::BadBarIndicator));
+            let cap = MsixCapability { offset: 0x40, control: 0, table: u32::from(first + 1), pba: u32::from(first + 1) };
+            assert_eq!(msix_table_window(&config, cap, 1), Err(MsiError::BadBarIndicator));
+            assert_eq!(msix_pba_window(&config, cap, 1), Err(MsiError::BadBarIndicator));
+            assert_eq!(msix_table_window_any_bar(&config, cap, 1), Err(MsiError::BadBarIndicator));
+            assert_eq!(msix_pba_window_any_bar(&config, cap, 1), Err(MsiError::BadBarIndicator));
+
+            // A high word with bits resembling a 64-bit BAR must not
+            // consume the next genuine BAR start.
+            config[low + 4..low + 8].copy_from_slice(&0x1234_0004u32.to_le_bytes());
+            if first + 2 < BAR_COUNT {
+                config[low + 8..low + 12].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
+                assert_eq!(memory_bar(&config, first + 2), Ok(0xfec0_0000));
+                assert_eq!(memory_bar32(&config, first + 2), Ok(0xfec0_0000));
+            }
+        }
+    }
+
+    #[test]
+    fn msix_windows_refuse_address_wrap() {
+        let mut config = [0u8; 256];
+        config[0x10..0x14].copy_from_slice(&0xffff_fff4u32.to_le_bytes());
+        config[0x14..0x18].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(memory_bar(&config, 0), Ok(u64::MAX - 15));
+        let cap = MsixCapability { offset: 0x40, control: 1, table: 0x10, pba: 0x10 };
+        assert_eq!(msix_table_window_any_bar(&config, cap, 1), Err(MsiError::AddressOverflow));
+        assert_eq!(msix_pba_window_any_bar(&config, cap, 1), Err(MsiError::AddressOverflow));
+        let at_base = MsixCapability { table: 0, pba: 0, ..cap };
+        assert_eq!(msix_table_window_any_bar(&config, at_base, 1),
+            Ok(MsixWindow { page: u64::MAX & !0xfff, offset: 0xff0 }));
+        assert_eq!(msix_table_window_any_bar(&config, at_base, 2), Err(MsiError::AddressOverflow));
+        let near_end = MsixCapability { table: 8, ..cap };
+        assert_eq!(msix_table_window_any_bar(&config, near_end, 1), Err(MsiError::AddressOverflow));
     }
 
     #[test]
