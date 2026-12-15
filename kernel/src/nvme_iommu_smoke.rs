@@ -1,26 +1,35 @@
 //! QEMU proof: the native NVMe driver core running behind an Intel VT-d
 //! domain, with every controller access translated and checked.
 //!
-//! ACPI discovery records the single DMAR remapping unit and confirms that
-//! the NVMe function is in its scope. After the APs park, the BSP (interrupts
-//! off) stops every bus master on bus 0, builds a legacy-mode root table, a
-//! context entry for the NVMe function only, and four-level second-level
-//! tables for domain 1. Each of the driver's eight frames is mapped at its
-//! own I/O virtual address far above RAM, with the least access its role
-//! needs: submission queues read-only, completion queues and the identify
-//! page write-only, the read targets write-only and the write source both.
-//! The kernel's DMA policy ledger (`dma_protection::DmaDomain`) holds the
-//! same mappings, and every translation is checked against it.
+//! ACPI discovery records the single DMAR remapping unit, confirms that
+//! the NVMe function is in its scope and records the DMAR resolution of that
+//! function (`acpi_tables::TranslatedEndpoint`). After the APs park, the BSP
+//! (interrupts off) stops every bus master on bus 0 and builds, all through
+//! the sealed API (ADR-0200): a domain id leased from a `DomainIdAllocator`,
+//! a `DmaDomain` bound to the resolved endpoint, second-level tables over
+//! `PinnedTableFrames` pinned for that domain, a context entry for the NVMe
+//! function only and a legacy-mode root table. Each of the driver's eight
+//! frames is mapped at its own I/O virtual address far above RAM, with the
+//! least access its role needs: submission queues read-only, completion
+//! queues and the identify page write-only, the read targets write-only and
+//! the write source both. The ledger (`dma_protection::DmaDomain`) records a
+//! mapping only on invalidation evidence produced by the unit, never on the
+//! smoke's own word, and every translation is checked against it.
 //!
-//! Before the controller may master the bus, the driver binding gate reads
-//! its isolation evidence back from the unit (`vtd_isolation_probe`): with
-//! translation alone, interrupt remapping must be the one missing property;
-//! then interrupt remapping goes on (an empty table, so every remappable
-//! interrupt is refused), every property must hold and `permits_dma` must be
-//! true. Remapping stays on for the whole run. Queued invalidation is on
-//! from just after the context cache is flushed until translation is off,
-//! so every IOTLB invalidation, including each revocation, is queued and
-//! completed by a wait: VT-d forbids register-based invalidation then.
+//! The unit is claimed once (`claim_vtd_unit`); its root table is published
+//! and read back (`publish_and_verify_vtd_root_table`), and translation goes
+//! on only with that token. Before interrupt remapping exists, each frame is
+//! published through the register IOTLB producer. Before the controller may
+//! master the bus, the driver binding gate reads its isolation evidence back
+//! from the unit (`vtd_isolation_probe`): with translation alone, interrupt
+//! remapping must be the one missing property. Translation then goes off,
+//! interrupt remapping comes on through `enable_vtd_interrupt_remapping`
+//! (an empty table, so every remappable interrupt is refused; queued
+//! invalidation on), translation comes back under it, every property must
+//! hold and `permits_dma` must be true. Remapping stays on for the whole
+//! run, and from then on every IOTLB invalidation, including each
+//! revocation and the domain detach, is queued and completed by a wait:
+//! VT-d forbids register-based invalidation then.
 //!
 //! With translation on, the unchanged driver proof runs on those addresses:
 //! reset, identify, polled I/O queue, reads, a write the host later finds in
@@ -44,22 +53,31 @@
 //! Proof flavor only: `driver_security::native_binding_available` stays
 //! false and no production DMA path is enabled.
 
+use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use limine::memmap::Entry;
 use x86_64::structures::paging::OffsetPageTable;
 
+use crate::acpi_tables::TranslatedEndpoint;
 use crate::dma_protection::{
     DmaAccess as PolicyAccess, DmaDomain, DmaMappingLease, DmaPermissions as PolicyPermissions,
-    InvalidationCompletion, InvalidationRequest, PciDevice,
+    DomainIdAllocator, InvalidationCompletion, InvalidationRequest, PciDevice,
 };
 use crate::driver_security::DmaIsolationEvidence;
 use crate::driver_security::vtd_isolation::KernelDomain;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{
-    DmaAccess, DmaPageTables, DmaPermissions, IommuMmioWindow, IommuTablePage, PciFunction,
-    VTD_REG_CAP, VTD_REG_CCMD, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS,
-    VTD_REG_RTADDR, VTD_REG_VERSION, VtdCapabilities, VtdContextTable, VtdRootTable,
+    DeclaredUnit, DmaAccess, DmaPageTables, DmaPermissions, DmaTableFormat, IommuError,
+    IommuMmioWindow, IommuTablePage, IommuUnitRegisters, PciFunction, PinnedTableFrames,
+    VTD_IR_TABLE_ENTRIES, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS,
+    VTD_REG_RTADDR, VTD_REG_VERSION, VtdCapabilities, VtdContextTable, VtdIotlbGranularity,
+    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdRootTable, VtdRootTableVerified, VtdUnitOwner,
+    claim_vtd_unit, detach_vtd_domain_queued, disable_vtd_interrupt_remapping,
+    disable_vtd_translation_under_ir, enable_vtd_interrupt_remapping,
+    enable_vtd_translation_under_ir, enable_vtd_unit_os_after_root_verified,
+    flush_vtd_domain_iotlb, flush_vtd_domain_iotlb_queued, publish_and_verify_vtd_root_table,
+    verify_vtd_unit_shutdown,
 };
 use crate::nvme_driver_smoke::{
     self as driver, ACQ, ASQ, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, DATA_A,
@@ -69,10 +87,7 @@ use crate::nvme_driver_smoke::{
 use crate::nvme_layout::{self as layout, PAGE_BYTES};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
-use crate::vtd_ir_layout::{
-    self as ir, Descriptor, FSTS_ICE, FSTS_IQE, FSTS_ITE, GCMD_IRE, GCMD_QIE, GCMD_SIRTP, GCMD_TE,
-    GSTS_IRES, GSTS_IRTPS, GSTS_QIES, GSTS_TES, REG_IQA, REG_IQH, REG_IQT, REG_IRTA,
-};
+use crate::vtd_ir_layout::{GSTS_IRES, GSTS_QIES, GSTS_TES, REG_IQA};
 use crate::vtd_isolation_probe as probe;
 use crate::{pmm, serial};
 
@@ -88,14 +103,7 @@ const SECOND_LEVEL_PAGES: usize = 4;
 const CANARY: u8 = 0x5a;
 const MAX_POLLS: usize = 1_000_000;
 
-const GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 const GSTS_ROOT_TABLE_POINTER: u32 = 1 << 30;
-const CCMD_INVALIDATE: u64 = 1 << 63;
-const CCMD_GLOBAL: u64 = 1 << 61;
-const IOTLB_INVALIDATE: u64 = 1 << 63;
-const IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
-const IOTLB_GRANULARITY: u64 = 3 << 57;
-const IOTLB_DOMAIN_DONE: u64 = 2 << 57;
 const FSTS_PFO: u32 = 1;
 const FSTS_PPF: u32 = 1 << 1;
 const FRCD_FAULT: u64 = 1 << 63;
@@ -145,6 +153,36 @@ pub fn record_unit(
             | u64::from(explicit_scope) << 48,
         Ordering::Release,
     );
+}
+
+/// The DMAR resolution of the NVMe function (ADR-0143), recorded once on
+/// the BSP during ACPI discovery, before any AP runs, and read once on the
+/// BSP by [`verify`].
+struct EndpointSlot(UnsafeCell<Option<TranslatedEndpoint>>);
+// SAFETY: written once and read once, both on the BSP, ordered by
+// ENDPOINT_SET (Release store after the write, Acquire load before the
+// read); no other access exists.
+unsafe impl Sync for EndpointSlot {}
+static ENDPOINT: EndpointSlot = EndpointSlot(UnsafeCell::new(None));
+static ENDPOINT_SET: AtomicBool = AtomicBool::new(false);
+
+/// ACPI discovery: the endpoint the DMAR resolution assigns to the NVMe
+/// function. Only the first record counts.
+pub fn record_endpoint(endpoint: TranslatedEndpoint) {
+    if ENDPOINT_SET.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: see EndpointSlot; not yet published, so nothing reads it.
+    unsafe { *ENDPOINT.0.get() = Some(endpoint) };
+    ENDPOINT_SET.store(true, Ordering::Release);
+}
+
+fn recorded_endpoint() -> Option<TranslatedEndpoint> {
+    if !ENDPOINT_SET.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: see EndpointSlot; published, and never written again.
+    unsafe { *ENDPOINT.0.get() }
 }
 
 #[derive(Clone, Copy)]
@@ -230,49 +268,113 @@ fn quiesce_other_bus_masters(keep: PciAddress) -> Result<usize, &'static str> {
     Ok(cleared)
 }
 
+/// The unit's register page, plus the three PMM frames the
+/// interrupt-remapping producer publishes (table, queue, status), reached
+/// through the HHDM. Every IR or queue write is volatile and its cache
+/// line is flushed, so no coherency capability is relied on.
 struct Unitregs<'a> {
     window: IommuMmioWindow<'a>,
+    hhdm: u64,
+    ir: VtdIrFrames,
     fault_records: u64,
     record_count: u64,
-    iotlb: u64,
-    queue: Option<InvQueue>,
-    /// Completed invalidations, by path.
+    /// Completed IOTLB invalidations, by path; each one was proven by a
+    /// sealed producer and accepted by the DMA ledger.
     iotlb_register: u32,
     iotlb_queued: u32,
+    /// Global interrupt-entry invalidations queued (one, on IR enable).
     iec_queued: u32,
-    /// IQA read back as the queue this run programmed, not the saved value:
+    /// IQA read back after IR is off as the queue this run programmed:
     /// QEMU 8.2.2 reads IQA from the address latched at QI enable.
     iqa_latched: bool,
 }
 
+fn flush_line(address: u64) {
+    // SAFETY: `address` is inside a frame this proof owns and the HHDM
+    // maps; CLFLUSH and MFENCE have no other effect.
+    unsafe {
+        core::arch::asm!("clflush [{0}]", "mfence", in(reg) address, options(nostack, preserves_flags));
+    }
+}
+
+impl IommuUnitRegisters for Unitregs<'_> {
+    fn register_base(&self) -> u64 {
+        self.window.physical_base()
+    }
+    fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+        self.window.read32(offset)
+    }
+    fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+        self.window.write32(offset, value)
+    }
+    fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+        self.window.read64(offset)
+    }
+    fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
+        self.window.write64(offset, value)
+    }
+}
+
+impl VtdIrPlatform for Unitregs<'_> {
+    fn ir_frames(&self) -> VtdIrFrames {
+        self.ir
+    }
+    fn write_irte(&mut self, index: usize, entry: [u64; 2]) {
+        assert!(index < VTD_IR_TABLE_ENTRIES);
+        let at = self.hhdm + self.ir.table + index as u64 * 16;
+        // SAFETY: index is inside the owned 4 KiB table frame.
+        unsafe { (at as *mut [u64; 2]).write_volatile(entry) };
+        flush_line(at);
+    }
+    fn read_irte(&mut self, index: usize) -> [u64; 2] {
+        assert!(index < VTD_IR_TABLE_ENTRIES);
+        // SAFETY: as above.
+        unsafe { ((self.hhdm + self.ir.table + index as u64 * 16) as *const [u64; 2]).read_volatile() }
+    }
+    fn write_descriptor(&mut self, slot: u16, descriptor: [u64; 2]) {
+        assert!(slot < 256);
+        let at = self.hhdm + self.ir.queue + u64::from(slot) * 16;
+        // SAFETY: slot is inside the owned 4 KiB queue frame.
+        unsafe { (at as *mut [u64; 2]).write_volatile(descriptor) };
+        flush_line(at);
+    }
+    fn read_descriptor(&mut self, slot: u16) -> [u64; 2] {
+        assert!(slot < 256);
+        // SAFETY: as above.
+        unsafe { ((self.hhdm + self.ir.queue + u64::from(slot) * 16) as *const [u64; 2]).read_volatile() }
+    }
+    fn write_status(&mut self, value: u32) {
+        let at = self.hhdm + self.ir.status;
+        // SAFETY: the status word lies in its own owned frame.
+        unsafe { (at as *mut u32).write_volatile(value) };
+        flush_line(at);
+    }
+    fn read_status(&mut self) -> u32 {
+        // SAFETY: as above.
+        unsafe { ((self.hhdm + self.ir.status) as *const u32).read_volatile() }
+    }
+}
+
 impl Unitregs<'_> {
-    fn read32(&mut self, offset: u64) -> Result<u32, &'static str> {
-        self.window
-            .read32(offset)
-            .map_err(|_| "iommu_register_read")
+    fn r32(&mut self, offset: u64) -> Result<u32, &'static str> {
+        self.window.read32(offset).map_err(|_| "iommu_register_read")
     }
 
-    fn read64(&mut self, offset: u64) -> Result<u64, &'static str> {
-        self.window
-            .read64(offset)
-            .map_err(|_| "iommu_register_read")
+    fn r64(&mut self, offset: u64) -> Result<u64, &'static str> {
+        self.window.read64(offset).map_err(|_| "iommu_register_read")
     }
 
-    fn write32(&mut self, offset: u64, value: u32) -> Result<(), &'static str> {
-        self.window
-            .write32(offset, value)
-            .map_err(|_| "iommu_register_write")
+    fn w32(&mut self, offset: u64, value: u32) -> Result<(), &'static str> {
+        self.window.write32(offset, value).map_err(|_| "iommu_register_write")
     }
 
-    fn write64(&mut self, offset: u64, value: u64) -> Result<(), &'static str> {
-        self.window
-            .write64(offset, value)
-            .map_err(|_| "iommu_register_write")
+    fn w64(&mut self, offset: u64, value: u64) -> Result<(), &'static str> {
+        self.window.write64(offset, value).map_err(|_| "iommu_register_write")
     }
 
     fn wait32(&mut self, offset: u64, mask: u32, set: bool) -> Result<(), &'static str> {
         for _ in 0..MAX_POLLS {
-            if (self.read32(offset)? & mask != 0) == set {
+            if (self.r32(offset)? & mask != 0) == set {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -280,174 +382,23 @@ impl Unitregs<'_> {
         Err("iommu_status_timeout")
     }
 
-    fn wait64(&mut self, offset: u64, mask: u64, set: bool) -> Result<(), &'static str> {
-        for _ in 0..MAX_POLLS {
-            if (self.read64(offset)? & mask != 0) == set {
-                return Ok(());
-            }
-            core::hint::spin_loop();
+    /// Translation off before interrupt remapping exists (no persistent
+    /// enable but TE is on then; RTPS is a one-shot status).
+    fn translation_off_before_ir(&mut self) -> Result<(), &'static str> {
+        if self.r32(VTD_REG_GSTS)? & (GSTS_QIES | GSTS_IRES) != 0 {
+            return Err("translation_off_with_ir_on");
         }
-        Err("iommu_command_timeout")
-    }
-
-    /// Domain-selective IOTLB invalidation, completed at domain granularity:
-    /// through the queue while it is on, through the register otherwise.
-    fn invalidate_domain(&mut self) -> Result<(), &'static str> {
-        if self.queue.is_some() {
-            let descriptor = ir::iotlb_domain(DOMAIN).map_err(|e| e.reason())?;
-            self.submit(descriptor)?;
-            self.iotlb_queued += 1;
-            return Ok(());
-        }
-        if self.read32(VTD_REG_GSTS)? & GSTS_QIES != 0 {
-            return Err("register_invalidation_with_queue_on");
-        }
-        if self.read64(self.iotlb)? & IOTLB_INVALIDATE != 0 {
-            return Err("iotlb_busy");
-        }
-        self.write64(
-            self.iotlb,
-            IOTLB_INVALIDATE | IOTLB_DOMAIN_REQUEST | u64::from(DOMAIN) << 32,
-        )?;
-        self.wait64(self.iotlb, IOTLB_INVALIDATE, false)?;
-        if self.read64(self.iotlb)? & IOTLB_GRANULARITY != IOTLB_DOMAIN_DONE {
-            return Err("iotlb_granularity");
-        }
-        self.iotlb_register += 1;
-        Ok(())
-    }
-
-    /// Submit `descriptor` and a wait, move the tail and wait for the status
-    /// write. The queue must then be empty and error-free.
-    fn submit(&mut self, descriptor: Descriptor) -> Result<(), &'static str> {
-        let Some(mut queue) = self.queue else {
-            return Err("queue_off");
-        };
-        let errors = FSTS_IQE | FSTS_ICE | FSTS_ITE;
-        if self.read32(VTD_REG_FSTS)? & errors != 0 {
-            return Err("queue_error_before_submit");
-        }
-        queue.sequence = queue.sequence.wrapping_add(1);
-        let wait = ir::wait(queue.sequence, queue.status, queue.width).map_err(|e| e.reason())?;
-        queue.put(descriptor);
-        queue.put(wait);
-        self.queue = Some(queue);
-        self.write64(REG_IQT, ir::queue_offset(queue.tail))?;
-        let mut done = false;
-        for _ in 0..MAX_POLLS {
-            if queue.status_word() == queue.sequence {
-                done = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !done {
-            return Err("queue_wait_timeout");
-        }
-        if self.read32(VTD_REG_FSTS)? & errors != 0 {
-            return Err("queue_error_after_wait");
-        }
-        if self.read64(REG_IQH)? != ir::queue_offset(queue.tail) {
-            return Err("queue_not_drained");
-        }
-        Ok(())
-    }
-
-    /// Queued invalidation on; register-based invalidation is over.
-    fn queue_on(&mut self, mut queue: InvQueue) -> Result<(), &'static str> {
-        let iqa = ir::iqa(queue.queue, queue.width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
-        queue.saved_iqa = self.read64(REG_IQA)?;
-        queue.saved_irta = self.read64(REG_IRTA)?;
-        queue.tail = 0;
-        self.queue = Some(queue);
-        self.write64(REG_IQT, 0)?;
-        self.write64(REG_IQA, iqa)?;
-        self.command(GCMD_QIE, 0, GSTS_QIES)?;
-        if self.read64(REG_IQH)? != 0 {
-            return Err("queue_head_not_zero");
-        }
-        Ok(())
-    }
-
-    /// Interrupt remapping on with the empty table: every remappable
-    /// interrupt is refused.
-    fn remapping_on(&mut self) -> Result<(), &'static str> {
-        let Some(queue) = self.queue else {
-            return Err("queue_off");
-        };
-        let irta =
-            ir::irta(queue.table, queue.width, IRT_SIZE_FIELD, false).map_err(|e| e.reason())?;
-        self.write64(REG_IRTA, irta)?;
-        self.command(GCMD_SIRTP, 0, GSTS_IRTPS)?;
-        self.submit(ir::iec_global())?;
-        self.iec_queued += 1;
-        self.command(GCMD_IRE, 0, GSTS_IRES)?;
-        if !self.clean()? {
-            return Err("fault_after_remapping_enable");
-        }
-        Ok(())
-    }
-
-    /// Remapping off, the queue drained and off, the registers as they were.
-    fn queue_off(&mut self) -> Result<(), &'static str> {
-        let Some(queue) = self.queue else {
-            return Err("queue_off");
-        };
-        let status = self.read32(VTD_REG_GSTS)?;
-        if status & GSTS_IRES != 0 {
-            self.command(0, GCMD_IRE, GSTS_IRES)?;
-        }
-        if status & GSTS_QIES != 0 {
-            self.submit(ir::iec_global())?;
-            self.iec_queued += 1;
-            self.command(0, GCMD_QIE, GSTS_QIES)?;
-        }
-        if self.read32(VTD_REG_GSTS)? & (GSTS_QIES | GSTS_IRES) != 0 {
-            return Err("remapping_still_on");
-        }
-        self.queue = None;
-        self.write64(REG_IQT, 0)?;
-        self.write64(REG_IQA, queue.saved_iqa)?;
-        self.write64(REG_IRTA, queue.saved_irta)?;
-        // QEMU 8.2.2 reads IQA back from the address it latched when QI was
-        // enabled, so the saved value may read back as this run's queue
-        // (reported as iqa_latched=1). Any other value fails.
-        let programmed =
-            ir::iqa(queue.queue, queue.width, IQ_SIZE_FIELD).map_err(|e| e.reason())?;
-        let readback = ir::iqa_readback(self.read64(REG_IQA)?, queue.saved_iqa, programmed);
-        if readback == ir::IqaReadback::Foreign
-            || self.read64(REG_IRTA)? != queue.saved_irta
-            || self.read64(REG_IQH)? != 0
-        {
-            return Err("remapping_registers_not_restored");
-        }
-        self.iqa_latched = readback == ir::IqaReadback::LatchedOurs;
-        Ok(())
-    }
-
-    /// One GCMD write that keeps every persistent enable the unit reports,
-    /// so switching one feature never switches another off.
-    fn command(&mut self, enable: u32, disable: u32, status_bit: u32) -> Result<(), &'static str> {
-        let status = self.read32(VTD_REG_GSTS)?;
-        self.write32(VTD_REG_GCMD, ir::command(status, enable, disable))?;
-        self.wait32(VTD_REG_GSTS, status_bit, enable & status_bit != 0)
-    }
-
-    fn set_translation(&mut self, on: bool) -> Result<(), &'static str> {
-        if on {
-            self.command(GCMD_TE, 0, GSTS_TES)
-        } else {
-            self.command(0, GCMD_TE, GSTS_TES)
-        }
+        self.w32(VTD_REG_GCMD, 0)?;
+        self.wait32(VTD_REG_GSTS, GSTS_TES, false)
     }
 
     /// Every fault record that is present, with nothing else pending.
     fn clean(&mut self) -> Result<bool, &'static str> {
-        if self.read32(VTD_REG_FSTS)? & (FSTS_PPF | FSTS_PFO) != 0 {
+        if self.r32(VTD_REG_FSTS)? & (FSTS_PPF | FSTS_PFO) != 0 {
             return Ok(false);
         }
         for index in 0..self.record_count {
-            if self.read64(self.fault_records + index * 16 + 8)? & FRCD_FAULT != 0 {
+            if self.r64(self.fault_records + index * 16 + 8)? & FRCD_FAULT != 0 {
                 return Ok(false);
             }
         }
@@ -457,14 +408,14 @@ impl Unitregs<'_> {
     /// The one recorded fault, then cleared. Overflow (further faults not
     /// recorded) is reported and cleared too; it does not hide the record.
     fn take_fault(&mut self) -> Result<Fault, &'static str> {
-        let status = self.read32(VTD_REG_FSTS)?;
+        let status = self.r32(VTD_REG_FSTS)?;
         if status & FSTS_PPF == 0 {
             return Err("no_fault_recorded");
         }
         let mut found = None;
         for index in 0..self.record_count {
             let at = self.fault_records + index * 16;
-            let high = self.read64(at + 8)?;
+            let high = self.r64(at + 8)?;
             if high & FRCD_FAULT == 0 {
                 continue;
             }
@@ -472,16 +423,16 @@ impl Unitregs<'_> {
                 return Err("more_than_one_fault_record");
             }
             found = Some(Fault {
-                address: self.read64(at)? & !0xfff,
+                address: self.r64(at)? & !0xfff,
                 source_id: high as u16,
                 reason: (high >> 32) as u8,
                 read: high & FRCD_READ != 0,
                 overflow: status & FSTS_PFO != 0,
             });
-            self.write64(at + 8, FRCD_FAULT)?;
+            self.w64(at + 8, FRCD_FAULT)?;
         }
         if status & FSTS_PFO != 0 {
-            self.write32(VTD_REG_FSTS, FSTS_PFO)?;
+            self.w32(VTD_REG_FSTS, FSTS_PFO)?;
         }
         let fault = found.ok_or("fault_status_without_record")?;
         if !self.clean()? {
@@ -529,49 +480,6 @@ struct Probes {
 const ISOLATION_BEFORE: [bool; 6] = [false; 6];
 const ISOLATION_LIVE: [bool; 6] = [true, true, false, true, true, true];
 const ISOLATION_GATE: [bool; 6] = [true; 6];
-/// The interrupt remapping table: 256 entries, one page, all not present,
-/// so every remappable interrupt is refused. The invalidation queue: 256
-/// descriptors, one page.
-const IRT_SIZE_FIELD: u8 = 7;
-const IQ_SIZE_FIELD: u8 = 0;
-
-/// Queued invalidation, on from just after the context cache is flushed
-/// until translation is off. While it is on VT-d forbids the register-based
-/// CCMD and IOTLB invalidations, so every IOTLB invalidation (enabling
-/// translation and each revocation) and every interrupt-entry invalidation
-/// goes through this queue and is completed by a wait descriptor.
-#[derive(Clone, Copy)]
-struct InvQueue {
-    hhdm: u64,
-    width: u8,
-    queue: u64,
-    table: u64,
-    status: u64,
-    tail: u32,
-    sequence: u32,
-    saved_iqa: u64,
-    saved_irta: u64,
-}
-
-impl InvQueue {
-    fn status_word(&self) -> u32 {
-        // SAFETY: the status frame was allocated for this proof and is
-        // reached through the HHDM; the unit writes it by DMA.
-        unsafe { ((self.hhdm + self.status) as *const u32).read_volatile() }
-    }
-
-    fn put(&mut self, descriptor: Descriptor) {
-        let at = self.hhdm + self.queue + ir::queue_offset(self.tail);
-        // SAFETY: `at` is inside the queue frame (tail < 256 entries of 16
-        // bytes); the unit only reads descriptors at or after its head.
-        unsafe {
-            (at as *mut u64).write_volatile(descriptor[0]);
-            ((at + 8) as *mut u64).write_volatile(descriptor[1]);
-        }
-        self.tail = (self.tail + 1) % ir::iq_entries(IQ_SIZE_FIELD);
-    }
-}
-
 fn table_page<'a>(hhdm: u64, physical: u64) -> &'a mut IommuTablePage {
     // SAFETY: the frame was allocated for this proof, is mapped by the HHDM
     // and is referenced only through the one table built over it.
@@ -629,18 +537,93 @@ fn agrees(
     Ok(())
 }
 
+/// The owner-gated state every sealed producer checks: the unit's
+/// exclusive owner, the verified root-table token with the tables it
+/// names, and, once interrupt remapping is on, its token (ADR-0200).
+struct Seal<'t, 'p> {
+    owner: VtdUnitOwner,
+    declared: DeclaredUnit,
+    root: VtdRootTableVerified,
+    root_table: &'t VtdRootTable<'p>,
+    context: &'t mut VtdContextTable<'p>,
+    ir: Option<VtdIrEnabled>,
+}
+
+/// A sealed producer refused: say which, with its error, for the log.
+fn refused(stage: &'static str) -> impl Fn(IommuError) -> &'static str {
+    move |error| {
+        serial::write_fmt(format_args!(
+            "WOLFOS_NVME_IOMMU_PRODUCER stage={stage} error={error:?}\n"
+        ));
+        stage
+    }
+}
+
+/// Apply one ledger request to the page tables, run `before` (TE on for
+/// the first publish), then prove the invalidation through the sealed
+/// producer for the unit's mode: the register producer before interrupt
+/// remapping, the queued one after (VT-d forbids register invalidation
+/// while QI is on). The ledger accepts the completion only with that
+/// producer's evidence for this exact request (ADR-0140); any failure
+/// records the request failed.
 fn complete(
     domain: &mut DmaDomain<FRAMES>,
     request: InvalidationRequest,
-    hardware: impl FnOnce() -> Result<(), &'static str>,
+    tables: &mut DmaPageTables<'_>,
+    unit: &mut Unitregs<'_>,
+    seal: &mut Seal<'_, '_>,
+    before: impl FnOnce(&mut Unitregs<'_>, &mut Seal<'_, '_>) -> Result<(), &'static str>,
 ) -> Result<InvalidationCompletion, &'static str> {
-    if let Err(reason) = hardware() {
-        let _ = domain.record_invalidation_failed(request);
-        return Err(reason);
+    let flushed = tables
+        .apply(request)
+        .map_err(refused("table_apply"))
+        .and_then(|applied| {
+            before(unit, seal)?;
+            match &seal.ir {
+                None => {
+                    let evidence = flush_vtd_domain_iotlb(
+                        &seal.owner,
+                        &seal.root,
+                        unit,
+                        seal.root_table,
+                        &*seal.context,
+                        applied,
+                        MAX_POLLS,
+                    )
+                    .map_err(refused("iotlb_register"))?;
+                    unit.iotlb_register += 1;
+                    Ok(evidence)
+                }
+                Some(ir) => {
+                    let evidence = flush_vtd_domain_iotlb_queued(
+                        &mut seal.owner,
+                        unit,
+                        seal.declared,
+                        &seal.root,
+                        ir,
+                        seal.root_table,
+                        &*seal.context,
+                        applied,
+                        MAX_POLLS,
+                    )
+                    .map_err(refused("iotlb_queued"))?;
+                    if !evidence.queued() || evidence.granularity() != VtdIotlbGranularity::Domain {
+                        return Err("iotlb_queued_granularity");
+                    }
+                    unit.iotlb_queued += 1;
+                    Ok(evidence)
+                }
+            }
+        });
+    match flushed {
+        Ok(evidence) => domain
+            .record_invalidation_complete(evidence)
+            .map_err(|_| "ledger_rejected_completion"),
+        Err(reason) => {
+            let _ = domain.record_invalidation_failed(request);
+            Err(reason)
+        }
     }
-    domain
-        .record_invalidation_complete(request)
-        .map_err(|_| "ledger_rejected_completion")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,20 +631,14 @@ fn revoke(
     domain: &mut DmaDomain<FRAMES>,
     tables: &mut DmaPageTables<'_>,
     unit: &mut Unitregs<'_>,
+    seal: &mut Seal<'_, '_>,
     leases: &mut [Option<DmaMappingLease>; FRAMES],
-    device: PciFunction,
     frames: &Frames,
     role: usize,
 ) -> Result<(), &'static str> {
     let lease = leases[role].take().ok_or("role_not_mapped")?;
     let request = domain.unmap(lease).map_err(|_| "ledger_unmap")?;
-    let (hardware, _) = permissions(role);
-    let completion = complete(domain, request, || {
-        tables
-            .unmap_page(device, iova(role), frames.phys[role], hardware)
-            .map_err(|_| "page_table_unmap")?;
-        unit.invalidate_domain()
-    })?;
+    let completion = complete(domain, request, tables, unit, seal, |_, _| Ok(()))?;
     let InvalidationCompletion::Revoked(range) = completion else {
         return Err("revocation_record_mismatch");
     };
@@ -680,22 +657,37 @@ fn read_lba0(io: &mut Queue, regs: Regs, target: u64, blocks: u32) -> Result<u16
         .status)
 }
 
-/// Translation on, driver proof, probes, revocation, translation off.
-/// `te_on` and `bme_on` stay true only while that may still be the case.
+/// What may still be live if the proof stops early.
+#[derive(Default)]
+struct Live {
+    te_on: bool,
+    bme_on: bool,
+    ir_on: bool,
+    controller_was_enabled: bool,
+}
+
+/// The sealed lifecycle (ADR-0200), with the driver proof inside it:
+/// claim the unit, publish the root table, map and publish each frame
+/// through the register producer with translation on (interrupt
+/// remapping the one missing property), translation off, interrupt
+/// remapping on, translation on under it (every property holds), the
+/// driver proof and probes with revocations through the queued producer,
+/// then revoke the rest, retire and detach the domain, release its id,
+/// translation and remapping off, and the second-level frames returned
+/// only with the release receipt.
 #[allow(clippy::too_many_arguments)]
 fn translated(
     hhdm: u64,
     unit_info: Unit,
+    endpoint: TranslatedEndpoint,
     unit: &mut Unitregs<'_>,
     function: PciAddress,
     original_command: u16,
     frames: &mut Frames,
-    tables_phys: &[u64; 2 + SECOND_LEVEL_PAGES],
-    remap_phys: [u64; 3],
+    root_phys: u64,
+    context_phys: u64,
     canary: u64,
-    te_on: &mut bool,
-    bme_on: &mut bool,
-    controller_was_enabled: &mut bool,
+    live: &mut Live,
 ) -> Result<(driver::Evidence, Probes), &'static str> {
     let device = unit_info.device;
     let policy = PciDevice {
@@ -704,12 +696,43 @@ fn translated(
         device: device.device,
         function: device.function,
     };
-    let [root_phys, context_phys, sl @ ..] = *tables_phys;
-    let mut sl_pages: [&mut IommuTablePage; SECOND_LEVEL_PAGES] =
-        sl.map(|physical| table_page(hhdm, physical));
-    let mut tables = DmaPageTables::new(device, &mut sl_pages[..], &sl, unit_info.width)
-        .map_err(|_| "page_tables_new")?;
+    if endpoint.unit_base() != unit_info.base
+        || (endpoint.segment(), endpoint.bus(), endpoint.device(), endpoint.function())
+            != (device.segment, device.bus, device.device, device.function)
+    {
+        return Err("endpoint_not_the_recorded_unit");
+    }
+    let declared = DeclaredUnit {
+        segment: device.segment,
+        register_base: unit_info.base,
+        physical_address_width: unit_info.width,
+    };
 
+    // ADR-0141/0143/0172: the domain is bound to the unit the DMAR
+    // resolution assigns to the NVMe function, and exists before its
+    // tables, whose frames are pinned for it.
+    let mut ids =
+        DomainIdAllocator::<1>::new(unit_info.base, DOMAIN).map_err(|_| "domain_ids_new")?;
+    let lease = ids.allocate().map_err(|_| "domain_id_lease")?;
+    let mut domain =
+        DmaDomain::<FRAMES>::new(&endpoint, lease, IOVA_WIDTH).map_err(|_| "ledger_new")?;
+    let mut second_level =
+        PinnedTableFrames::<SECOND_LEVEL_PAGES>::acquire(&mut pmm::KernelFrames, domain.detach_target())
+            .map_err(|_| "second_level_frames")?;
+    let sl = *second_level.physical();
+    let tables_phys: [u64; 2 + SECOND_LEVEL_PAGES] =
+        core::array::from_fn(|index| match index {
+            0 => root_phys,
+            1 => context_phys,
+            _ => sl[index - 2],
+        });
+    let mut pages = second_level.pages_mut();
+    let mut tables =
+        DmaPageTables::pinned(DmaTableFormat::VtdSecondLevel, device, &mut pages, unit_info.width)
+            .map_err(|_| "page_tables_new")?;
+    if tables.pinned_for() != Some(domain.detach_target()) {
+        return Err("page_tables_not_pinned_for_domain");
+    }
     let mut context = VtdContextTable::new(
         table_page(hhdm, context_phys),
         context_phys,
@@ -729,253 +752,310 @@ fn translated(
     .map_err(|_| "root_table_new")?;
     root.install_context_table(device.bus, &context)
         .map_err(|_| "root_entry")?;
-    if !root.contains_context_table(device.bus, context_phys) {
-        return Err("root_entry_readback");
+    if !root.contains_context_table(device.bus, context_phys)
+        || !context.contains_second_level(device, DOMAIN, tables.root_address())
+    {
+        return Err("table_readback");
     }
 
-    let status = unit.read32(VTD_REG_GSTS)?;
+    let status = unit.r32(VTD_REG_GSTS)?;
     if status & (GSTS_TES | GSTS_ROOT_TABLE_POINTER | GSTS_QIES | GSTS_IRES) != 0 {
         return Err("unit_already_active");
     }
-    let mut isolation = [None; 4];
     let observe = |unit: &mut Unitregs<'_>, kernel| -> Result<_, &'static str> {
         Ok(Some(probe::observe(
-            unit.read32(VTD_REG_GSTS)?,
-            unit.read64(VTD_REG_RTADDR)?,
+            unit.r32(VTD_REG_GSTS)?,
+            unit.r64(VTD_REG_RTADDR)?,
             unit_info.width,
             hhdm,
-            tables_phys,
+            &tables_phys,
             (device.bus, device.device, device.function),
             kernel,
         )))
     };
-    isolation[0] = observe(unit, None)?;
-    if isolation[0].map(DmaIsolationEvidence::flags) != Some(ISOLATION_BEFORE) {
+    let kernel_domain = KernelDomain {
+        domain_id: DOMAIN,
+        root: tables.root_address(),
+        address_width_code: 2,
+        mappings_validated: true,
+    };
+    let mut probes = Probes::default();
+    probes.isolation[0] = observe(unit, None)?;
+    if probes.isolation[0].map(DmaIsolationEvidence::flags) != Some(ISOLATION_BEFORE) {
         return Err("isolation_evidence_before_setup");
     }
     if !unit.clean()? {
         return Err("fault_pending_before_setup");
     }
-    unit.write64(VTD_REG_RTADDR, root_phys)?;
-    unit.write32(VTD_REG_GCMD, GCMD_SET_ROOT_TABLE)?;
-    unit.wait32(VTD_REG_GSTS, GSTS_ROOT_TABLE_POINTER, true)?;
-    if unit.read64(VTD_REG_RTADDR)? != root_phys {
-        return Err("root_pointer_readback");
-    }
-    unit.write64(VTD_REG_CCMD, CCMD_INVALIDATE | CCMD_GLOBAL)?;
-    unit.wait64(VTD_REG_CCMD, CCMD_INVALIDATE, false)?;
 
-    // From here every invalidation is queued.
-    let [queue, table, status] = remap_phys;
-    unit.queue_on(InvQueue {
-        hhdm,
-        width: unit_info.width,
-        queue,
-        table,
-        status,
-        tail: 0,
-        sequence: 0,
-        saved_iqa: 0,
-        saved_irta: 0,
-    })?;
-
-    // Publish every frame: ledger first, then the page table, then one
-    // domain invalidation once translation is on covers them all.
-    let mut domain =
-        DmaDomain::<FRAMES>::new(policy, DOMAIN, IOVA_WIDTH).map_err(|_| "ledger_new")?;
-    let mut leases = [None; FRAMES];
-    let mut publishes = [None; FRAMES];
-    for role in 0..FRAMES {
-        let (hardware, ledger) = permissions(role);
-        let (lease, publish) = domain
-            .map(iova(role), frames.phys[role], PAGE, ledger)
-            .map_err(|_| "ledger_map")?;
-        leases[role] = Some(lease);
-        publishes[role] = Some(publish);
-        tables
-            .map_page(device, iova(role), frames.phys[role], hardware)
-            .map_err(|_| "page_table_map")?;
-    }
-    *te_on = true;
-    let enabled = unit
-        .set_translation(true)
-        .and_then(|()| unit.invalidate_domain());
-    for publish in publishes.into_iter().flatten() {
-        let outcome = complete(&mut domain, publish, || enabled)?;
-        if outcome != InvalidationCompletion::Published {
-            return Err("publish_record_mismatch");
-        }
-    }
-    for role in 0..FRAMES {
-        agrees(&domain, &tables, policy, device, frames, role, true)?;
-        frames.dma[role] = iova(role);
-    }
-    // The canary is real RAM the domain never maps.
-    for access in [DmaAccess::DeviceRead, DmaAccess::DeviceWrite] {
-        if tables
-            .translate(device, canary, access)
-            .map_err(|_| "translate_failed")?
-            .is_some()
-        {
-            return Err("canary_translatable");
-        }
-    }
-    page_bytes(hhdm, canary).fill(CANARY);
-
-    // Every mapping agreed with the ledger above, so the kernel vouches for
-    // its own domain; the evidence must come from what the unit walks.
-    isolation[1] = observe(
-        unit,
-        Some(KernelDomain {
-            domain_id: DOMAIN,
-            root: tables.root_address(),
-            address_width_code: 2,
-            mappings_validated: true,
-        }),
-    )?;
-    if isolation[1].map(DmaIsolationEvidence::flags) != Some(ISOLATION_LIVE) {
-        return Err("isolation_evidence_while_translating");
-    }
-
-    // The point a loader would bind: translation live and interrupts
-    // remapped. Every property must now hold, read from the unit, and
-    // remapping stays on for the whole run.
-    unit.remapping_on()?;
-    isolation[2] = observe(
-        unit,
-        Some(KernelDomain {
-            domain_id: DOMAIN,
-            root: tables.root_address(),
-            address_width_code: 2,
-            mappings_validated: true,
-        }),
-    )?;
-    if isolation[2].map(DmaIsolationEvidence::flags) != Some(ISOLATION_GATE)
-        || !isolation[2].is_some_and(DmaIsolationEvidence::permits_dma)
-    {
-        return Err("isolation_evidence_at_the_gate");
-    }
-
-    *bme_on = true;
-    config_write_u16(
-        function,
-        PCI_COMMAND,
-        original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
-    );
-    let mut probes = Probes {
-        isolation,
-        ..Probes::default()
+    // Exclusive owner for the whole proof; if the proof stops with the
+    // root possibly live, dropping it poisons the unit (never
+    // re-claimable). Sealed publication: RTADDR, SRTP, RTPS, readback and
+    // a global context-cache invalidation to completion.
+    let mut owner = claim_vtd_unit(declared).map_err(refused("claim_unit"))?;
+    let root_token = publish_and_verify_vtd_root_table(&mut owner, unit, declared, root_phys, MAX_POLLS)
+        .map_err(refused("root_publish"))?;
+    let mut seal = Seal {
+        owner,
+        declared,
+        root: root_token,
+        root_table: &root,
+        context: &mut context,
+        ir: None,
     };
-    let evidence = driver::run_with(
-        &*frames,
-        controller_was_enabled,
-        |io, regs, frames, blocks| {
-            if !unit.clean()? {
-                return Err("fault_during_translated_io");
-            }
-            if unit.read32(VTD_REG_GSTS)? & (GSTS_TES | GSTS_QIES | GSTS_IRES)
-                != GSTS_TES | GSTS_QIES | GSTS_IRES
-            {
-                return Err("remapping_not_on_during_io");
-            }
+    let mut leases = [None; FRAMES];
 
-            // A read aimed straight at physical RAM, as a driver or device
-            // ignoring the domain would: the unit must refuse the write.
-            probes.bypass_status = read_lba0(io, regs, canary, blocks)?;
-            let fault = unit.take_fault()?;
-            if !fault.is_denied_write(canary, device) {
-                serial::write_fmt(format_args!(
-                    "WOLFOS_NVME_IOMMU_FAULT_MISMATCH probe=bypass address={:#x} sid={:#x} reason={} read={}\n",
-                    fault.address,
-                    fault.source_id,
-                    fault.reason,
-                    u8::from(fault.read),
-                ));
-                return Err("bypass_fault_mismatch");
+    let attempt = (|| {
+        // Publish every frame: ledger first, then its page-table entry,
+        // then the register producer's flush. Translation goes on with the
+        // first publish, before its flush.
+        for role in 0..FRAMES {
+            let (_, ledger) = permissions(role);
+            let (lease, publish) = domain
+                .map(iova(role), frames.phys[role], PAGE, ledger)
+                .map_err(|_| "ledger_map")?;
+            leases[role] = Some(lease);
+            let te_on = &mut live.te_on;
+            let outcome = complete(&mut domain, publish, &mut tables, unit, &mut seal, |unit, seal| {
+                if role == 0 {
+                    *te_on = true;
+                    enable_vtd_unit_os_after_root_verified(
+                        &mut seal.owner,
+                        unit,
+                        seal.declared,
+                        MAX_POLLS,
+                        seal.root,
+                    )
+                    .map_err(refused("translation_on"))?;
+                }
+                Ok(())
+            })?;
+            if outcome != InvalidationCompletion::Published {
+                return Err("publish_record_mismatch");
             }
-            probes.bypass_overflow = fault.overflow;
-            if page_bytes(hhdm, canary).iter().any(|byte| *byte != CANARY) {
-                return Err("canary_written");
-            }
-            frames.page(DATA_A).fill(MARK);
-            if read_lba0(io, regs, frames.dma[DATA_A], blocks)? != 0 {
-                return Err("controller_failed_after_fault");
-            }
-            driver::check_pattern(
-                frames,
-                DATA_A,
-                0,
-                layout::TAG_FIRST,
-                "read_after_fault_mismatch",
-            )?;
-
-            // Revoke one read target; its old address must stop working.
-            revoke(
-                &mut domain,
-                &mut tables,
-                unit,
-                &mut leases,
-                device,
-                frames,
-                DATA_B,
-            )?;
-            agrees(&domain, &tables, policy, device, frames, DATA_B, false)?;
-            frames.page(DATA_B).fill(MARK);
-            probes.revoke_status = read_lba0(io, regs, iova(DATA_B), blocks)?;
-            let fault = unit.take_fault()?;
-            if !fault.is_denied_write(iova(DATA_B), device) {
-                serial::write_fmt(format_args!(
-                    "WOLFOS_NVME_IOMMU_FAULT_MISMATCH probe=revoked address={:#x} sid={:#x} reason={} read={}\n",
-                    fault.address,
-                    fault.source_id,
-                    fault.reason,
-                    u8::from(fault.read),
-                ));
-                return Err("revoked_fault_mismatch");
-            }
-            probes.revoke_overflow = fault.overflow;
-            if frames.page(DATA_B).iter().any(|byte| *byte != MARK) {
-                return Err("revoked_frame_written");
-            }
-            Ok(())
-        },
-    )?;
-
-    // Stop the device before tearing down its translations.
-    if !driver::quiesce(function, original_command) {
-        return Err("controller_not_quiesced");
-    }
-    *bme_on = false;
-    if !unit.clean()? {
-        return Err("fault_during_shutdown");
-    }
-    for role in 0..FRAMES {
-        if leases[role].is_some() {
-            revoke(
-                &mut domain,
-                &mut tables,
-                unit,
-                &mut leases,
-                device,
-                frames,
-                role,
-            )?;
         }
-        agrees(&domain, &tables, policy, device, frames, role, false)?;
-        frames.dma[role] = frames.phys[role];
+        for role in 0..FRAMES {
+            agrees(&domain, &tables, policy, device, frames, role, true)?;
+            frames.dma[role] = iova(role);
+        }
+        // The canary is real RAM the domain never maps.
+        for access in [DmaAccess::DeviceRead, DmaAccess::DeviceWrite] {
+            if tables
+                .translate(device, canary, access)
+                .map_err(|_| "translate_failed")?
+                .is_some()
+            {
+                return Err("canary_translatable");
+            }
+        }
+        page_bytes(hhdm, canary).fill(CANARY);
+
+        // Every mapping agreed with the ledger above, so the kernel vouches
+        // for its own domain; the evidence must come from what the unit
+        // walks. Interrupt remapping is the one missing property.
+        probes.isolation[1] = observe(unit, Some(kernel_domain))?;
+        if probes.isolation[1].map(DmaIsolationEvidence::flags) != Some(ISOLATION_LIVE) {
+            return Err("isolation_evidence_while_translating");
+        }
+
+        // The sealed IR producer enables only with translation off, so
+        // translation goes off, interrupt remapping goes on (an empty
+        // table: every remappable interrupt is refused, one global
+        // interrupt-entry invalidation queued), and translation goes back
+        // on under it. The published mappings are unchanged throughout.
+        unit.translation_off_before_ir()?;
+        live.te_on = false;
+        let ir = enable_vtd_interrupt_remapping(&mut seal.owner, unit, declared, MAX_POLLS)
+            .map_err(refused("ir_enable"))?;
+        live.ir_on = true;
+        unit.iec_queued += 1;
+        live.te_on = true;
+        enable_vtd_translation_under_ir(&mut seal.owner, unit, declared, &seal.root, &ir, MAX_POLLS)
+            .map_err(refused("translation_on_under_ir"))?;
+        seal.ir = Some(ir);
+        if !unit.clean()? {
+            return Err("fault_after_remapping_enable");
+        }
+
+        // The point a loader would bind: translation live and interrupts
+        // remapped. Every property must now hold, read from the unit.
+        probes.isolation[2] = observe(unit, Some(kernel_domain))?;
+        if probes.isolation[2].map(DmaIsolationEvidence::flags) != Some(ISOLATION_GATE)
+            || !probes.isolation[2].is_some_and(DmaIsolationEvidence::permits_dma)
+        {
+            return Err("isolation_evidence_at_the_gate");
+        }
+
+        live.bme_on = true;
+        config_write_u16(
+            function,
+            PCI_COMMAND,
+            original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE,
+        );
+        let evidence = driver::run_with(
+            &*frames,
+            &mut live.controller_was_enabled,
+            |io, regs, frames, blocks| {
+                if !unit.clean()? {
+                    return Err("fault_during_translated_io");
+                }
+                if unit.r32(VTD_REG_GSTS)? & (GSTS_TES | GSTS_QIES | GSTS_IRES)
+                    != GSTS_TES | GSTS_QIES | GSTS_IRES
+                {
+                    return Err("remapping_not_on_during_io");
+                }
+
+                // A read aimed straight at physical RAM, as a driver or
+                // device ignoring the domain would: the unit must refuse
+                // the write.
+                probes.bypass_status = read_lba0(io, regs, canary, blocks)?;
+                let fault = unit.take_fault()?;
+                if !fault.is_denied_write(canary, device) {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_NVME_IOMMU_FAULT_MISMATCH probe=bypass address={:#x} sid={:#x} reason={} read={}\n",
+                        fault.address,
+                        fault.source_id,
+                        fault.reason,
+                        u8::from(fault.read),
+                    ));
+                    return Err("bypass_fault_mismatch");
+                }
+                probes.bypass_overflow = fault.overflow;
+                if page_bytes(hhdm, canary).iter().any(|byte| *byte != CANARY) {
+                    return Err("canary_written");
+                }
+                frames.page(DATA_A).fill(MARK);
+                if read_lba0(io, regs, frames.dma[DATA_A], blocks)? != 0 {
+                    return Err("controller_failed_after_fault");
+                }
+                driver::check_pattern(
+                    frames,
+                    DATA_A,
+                    0,
+                    layout::TAG_FIRST,
+                    "read_after_fault_mismatch",
+                )?;
+
+                // Revoke one read target through the queued producer; its
+                // old address must stop working.
+                revoke(&mut domain, &mut tables, unit, &mut seal, &mut leases, frames, DATA_B)?;
+                agrees(&domain, &tables, policy, device, frames, DATA_B, false)?;
+                frames.page(DATA_B).fill(MARK);
+                probes.revoke_status = read_lba0(io, regs, iova(DATA_B), blocks)?;
+                let fault = unit.take_fault()?;
+                if !fault.is_denied_write(iova(DATA_B), device) {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_NVME_IOMMU_FAULT_MISMATCH probe=revoked address={:#x} sid={:#x} reason={} read={}\n",
+                        fault.address,
+                        fault.source_id,
+                        fault.reason,
+                        u8::from(fault.read),
+                    ));
+                    return Err("revoked_fault_mismatch");
+                }
+                probes.revoke_overflow = fault.overflow;
+                if frames.page(DATA_B).iter().any(|byte| *byte != MARK) {
+                    return Err("revoked_frame_written");
+                }
+                Ok(())
+            },
+        )?;
+
+        // Stop the device before tearing down its translations.
+        if !driver::quiesce(function, original_command) {
+            return Err("controller_not_quiesced");
+        }
+        live.bme_on = false;
+        if !unit.clean()? {
+            return Err("fault_during_shutdown");
+        }
+        for role in 0..FRAMES {
+            if leases[role].is_some() {
+                revoke(&mut domain, &mut tables, unit, &mut seal, &mut leases, frames, role)?;
+            }
+            agrees(&domain, &tables, policy, device, frames, role, false)?;
+            frames.dma[role] = frames.phys[role];
+        }
+
+        // ADR-0156: the id goes back only with the detach evidence.
+        let Some(ir) = seal.ir else {
+            return Err("ir_token_missing");
+        };
+        let retired = domain.retire().map_err(|_| "ledger_retire")?;
+        let detached = detach_vtd_domain_queued(
+            &mut seal.owner,
+            unit,
+            declared,
+            &seal.root,
+            &ir,
+            seal.root_table,
+            seal.context,
+            retired.detach_target(),
+            tables.root_address(),
+            MAX_POLLS,
+        )
+        .map_err(refused("detach"))?;
+        if !detached.queued() || !seal.context.is_absent(device) {
+            return Err("detach_not_proven");
+        }
+        let receipt = ids.release(retired, detached).map_err(|_| "domain_id_release")?;
+
+        live.te_on = false;
+        disable_vtd_translation_under_ir(&mut seal.owner, unit, declared, &seal.root, &ir, MAX_POLLS)
+            .map_err(refused("translation_off_under_ir"))?;
+        disable_vtd_interrupt_remapping(&mut seal.owner, unit, declared, MAX_POLLS)
+            .map_err(refused("ir_disable"))?;
+        live.ir_on = false;
+        seal.ir = None;
+        unit.iqa_latched = unit.r64(REG_IQA)? == ir.iqa();
+        if !unit.clean()? {
+            return Err("fault_after_remapping_disable");
+        }
+        probes.isolation[3] = observe(unit, None)?;
+        if probes.isolation[3].is_none_or(|after| {
+            let [_, unit_on, ir, group, attached, mappings] = after.flags();
+            unit_on || ir || group || attached || mappings || after.permits_dma()
+        }) {
+            return Err("isolation_evidence_after_teardown");
+        }
+        verify_vtd_unit_shutdown(&mut seal.owner, unit, declared, MAX_POLLS)
+            .map_err(refused("root_shutdown"))?;
+        if seal.owner.root_may_be_live() {
+            return Err("root_still_live");
+        }
+
+        Ok((evidence, receipt))
+    })();
+
+    // Recovery, whatever happened: the device stops mastering first, then
+    // translation and remapping go off through the owner. Memory the device
+    // or the unit might still reach is kept by the caller, never freed.
+    if live.bme_on && driver::quiesce(function, original_command) {
+        live.bme_on = false;
     }
-    unit.set_translation(false)?;
-    *te_on = false;
-    unit.queue_off()?;
-    if !unit.clean()? {
-        return Err("fault_after_remapping_disable");
+    if !live.bme_on {
+        if let Some(ir) = seal.ir.take() {
+            if live.te_on
+                && disable_vtd_translation_under_ir(&mut seal.owner, unit, declared, &seal.root, &ir, MAX_POLLS)
+                    .is_ok()
+            {
+                live.te_on = false;
+            }
+            if !live.te_on && disable_vtd_interrupt_remapping(&mut seal.owner, unit, declared, MAX_POLLS).is_ok() {
+                live.ir_on = false;
+            }
+        } else if live.te_on && !live.ir_on && unit.translation_off_before_ir().is_ok() {
+            live.te_on = false;
+        }
     }
-    probes.isolation[3] = observe(unit, None)?;
-    if probes.isolation[3].is_none_or(|after| {
-        let [_, unit_on, ir, group, attached, mappings] = after.flags();
-        unit_on || ir || group || attached || mappings || after.permits_dma()
-    }) {
-        return Err("isolation_evidence_after_teardown");
+    let (evidence, receipt) = attempt?;
+    // Only now, with the unit shut down and the domain detached, can the
+    // unit no longer reach the second-level frames.
+    let released = second_level
+        .release(&mut pmm::KernelFrames, &receipt)
+        .map_err(|_| "table_frames_not_released")?;
+    if released != SECOND_LEVEL_PAGES {
+        return Err("table_frames_not_released");
     }
     Ok((evidence, probes))
 }
@@ -985,6 +1065,9 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
     let Some(unit_info) = recorded_unit() else {
         return fail("no_scoped_dmar_unit");
+    };
+    let Some(endpoint) = recorded_endpoint() else {
+        return fail("no_resolved_endpoint");
     };
     let Some(function) = pci::qemu_single_class_on_bus0(NVME_CLASS) else {
         return fail("no_single_nvme_function");
@@ -1091,24 +1174,16 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         unmap_all(&mut mapper);
         return fail("register_layout_outside_page");
     }
-    let mut unit = Unitregs {
-        window,
-        fault_records,
-        record_count,
-        iotlb,
-        queue: None,
-        iotlb_register: 0,
-        iotlb_queued: 0,
-        iec_queued: 0,
-        iqa_latched: false,
-    };
+    let _ = iotlb;
 
     let frames_before = pmm::statistics().allocated_frames;
     let Some(mut frames) = Frames::allocate(hhdm) else {
         unmap_all(&mut mapper);
         return fail("frame_allocation_failed");
     };
-    let mut extra = [0u64; 6 + SECOND_LEVEL_PAGES];
+    // Canary, root table, context table, then the IR table, queue and
+    // status frames. The second-level pages are pinned for the domain.
+    let mut extra = [0u64; 6];
     let mut allocated = 0;
     while allocated < extra.len() {
         let Some(frame) = pmm::allocate_frame() else {
@@ -1132,9 +1207,22 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
             "table_allocation_and_release_failed"
         });
     }
-    let canary = extra[0];
-    let tables_phys: [u64; 2 + SECOND_LEVEL_PAGES] = core::array::from_fn(|index| extra[index + 1]);
-    let remap_phys: [u64; 3] = core::array::from_fn(|index| extra[index + 3 + SECOND_LEVEL_PAGES]);
+    let [canary, root_phys, context_phys, ir_table, ir_queue, ir_status] = extra;
+    let mut unit = Unitregs {
+        window,
+        hhdm,
+        ir: VtdIrFrames {
+            table: ir_table,
+            queue: ir_queue,
+            status: ir_status,
+        },
+        fault_records,
+        record_count,
+        iotlb_register: 0,
+        iotlb_queued: 0,
+        iec_queued: 0,
+        iqa_latched: false,
+    };
 
     serial::write_fmt(format_args!(
         "WOLFOS_NVME_IOMMU_BEGIN bdf={:02x}:{:02x}.{} unit={:#x} version={:#x} cap={:#x} ecap={:#x} mgaw={} scope={} domain={} iova_base={:#x} other_bus_masters_stopped={} fault_records={}\n",
@@ -1157,31 +1245,30 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         record_count,
     ));
 
-    let (mut te_on, mut bme_on, mut controller_was_enabled) = (false, false, false);
+    let mut live = Live::default();
     let outcome = translated(
         hhdm,
         unit_info,
+        endpoint,
         &mut unit,
         function,
         original_command,
         &mut frames,
-        &tables_phys,
-        remap_phys,
+        root_phys,
+        context_phys,
         canary,
-        &mut te_on,
-        &mut bme_on,
-        &mut controller_was_enabled,
+        &mut live,
     );
+    let controller_was_enabled = live.controller_was_enabled;
 
-    // Whatever happened: device quiet first, then translation off. Memory
-    // the device or the unit might still reach is kept, never freed.
-    let device_quiet = !bme_on || driver::quiesce(function, original_command);
-    let unit_off = (!te_on || unit.set_translation(false).is_ok())
-        && (unit.queue.is_none() || unit.queue_off().is_ok());
-    let restored = device_quiet
-        && unit_off
+    // translated() already stopped the device and switched translation and
+    // remapping off through the owner where it could. Memory the device or
+    // the unit might still reach is kept, never freed.
+    let restored = !live.bme_on
+        && !live.te_on
+        && !live.ir_on
         && unit
-            .read32(VTD_REG_GSTS)
+            .r32(VTD_REG_GSTS)
             .is_ok_and(|status| status & (GSTS_TES | GSTS_QIES | GSTS_IRES) == 0);
     let returned = restored
         && frames.release()

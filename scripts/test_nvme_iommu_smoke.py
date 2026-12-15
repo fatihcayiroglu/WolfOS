@@ -10,7 +10,7 @@ def log(bdf="02.0", ok_bdf=None, sid="0x0010", mgaw=48, iova_base="0x4000000000"
         revoked="0x4000006000", revoked_count=8, extra="", boot=True, iso_bdf=None,
         before="000000", live="110111", permits=0,
         missing="interrupt_remapping_enabled", gate="111111", gate_permits=1,
-        gate_missing="none", through=1, iotlb_queued=9, iotlb_register=0, iec=2,
+        gate_missing="none", through=1, iotlb_queued=8, iotlb_register=8, iec=1,
         after="100000", isolation=True, latched=1):
     ok_bdf = ok_bdf or bdf
     lines = [
@@ -68,12 +68,14 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(gate_permits=0))
         self.rejected(log(gate_missing="interrupt_remapping_enabled"))
         self.rejected(log(through=0))
-        self.rejected(log(iotlb_queued=8))
-        self.rejected(log(iotlb_queued=10))
-        self.rejected(log(iotlb_register=1))
-        self.rejected(log(iotlb_queued=8, iotlb_register=1))
-        self.rejected(log(iec=1))
-        self.rejected(log(iec=3))
+        self.rejected(log(iotlb_queued=7))
+        self.rejected(log(iotlb_queued=9))
+        self.rejected(log(iotlb_register=7))
+        self.rejected(log(iotlb_register=0))
+        self.rejected(log(iotlb_queued=9, iotlb_register=7))
+        self.rejected(log(iotlb_queued=16, iotlb_register=0))
+        self.rejected(log(iec=0))
+        self.rejected(log(iec=2))
         self.rejected(log(latched=2))
         self.rejected(log(after="110000"))
         self.rejected(log(after="101000"))

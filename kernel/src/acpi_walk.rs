@@ -373,6 +373,29 @@ fn discover_inner(
                         ));
                     }
                 }
+                // ADR-0200: the NVMe proof's DMA domain is bound to the unit
+                // the DMAR resolution assigns to the controller, named or
+                // through INCLUDE_PCI_ALL (the scope check above).
+                #[cfg(feature = "nvme-iommu-smoke")]
+                {
+                    let Some(nvme) = crate::pci::qemu_single_class_on_bus0(
+                        crate::nvme_driver_smoke::NVME_CLASS,
+                    ) else {
+                        serial::write_line("WOLFOS_NVME_IOMMU_ERROR reason=no_single_nvme_function");
+                        return false;
+                    };
+                    match crate::acpi_tables::dmar_units(&table).and_then(|units| {
+                        crate::acpi_tables::dmar_translated_endpoint(units, 0, nvme.bus, nvme.device, nvme.function)
+                    }) {
+                        Ok(endpoint) => crate::nvme_iommu_smoke::record_endpoint(endpoint),
+                        Err(error) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_NVME_IOMMU_ERROR reason=endpoint_resolution error={error:?}\n"
+                            ));
+                            return false;
+                        }
+                    }
+                }
                 // ADR-0143: the smoke binds its DMA domain only to the
                 // unit the DMAR resolution assigns to the test endpoint
                 // (fail-closed on ambiguity), and only to an explicit
