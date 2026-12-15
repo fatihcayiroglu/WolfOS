@@ -16,8 +16,8 @@ use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciLocation, ResourceLedger,
     RollbackPlan,
 };
-use crate::dma_protection::{DetachTarget, DomainIdReleased, IommuFamily, PciDevice};
-use crate::iommu_backend::AmdViLoggedFault;
+use crate::dma_protection::{DetachTarget, DomainIdReleased, PciDevice};
+use crate::iommu_backend::LoggedDmaFault;
 
 /// Faults inside one window that put a driver into quarantine.
 pub(crate) const MAX_FAULTS_IN_WINDOW: usize = 3;
@@ -280,22 +280,25 @@ impl DriverInstance {
     }
 
     /// Whether `fault` was raised by this instance's device through the
-    /// domain this epoch attached: the same AMD-Vi unit, the exact PCI
-    /// function as requester and the attached domain id.
-    pub(crate) fn owns_dma_fault(&self, fault: &AmdViLoggedFault) -> bool {
+    /// domain this epoch attached: the same IOMMU family and unit, the
+    /// exact PCI function as requester and, where the record names one
+    /// (AMD-Vi), the attached domain id. A VT-d record names no domain;
+    /// the requester's context entry on that unit is the attached domain
+    /// for as long as it is recorded here (ADR-0182).
+    pub(crate) fn owns_dma_fault(&self, fault: &LoggedDmaFault) -> bool {
         let Some(domain) = self.dma else {
             return false;
         };
-        let logged = fault.fault();
+        let source = fault.requester();
         let requester = PciDevice {
-            segment: logged.requester.segment,
-            bus: logged.requester.bus,
-            device: logged.requester.device,
-            function: logged.requester.function,
+            segment: source.segment,
+            bus: source.bus,
+            device: source.device,
+            function: source.function,
         };
-        domain.family() == IommuFamily::AmdVi
+        domain.family() == fault.family()
             && fault.register_base() == domain.unit_base()
-            && logged.domain_id == domain.domain_id()
+            && fault.domain_id().is_none_or(|id| id == domain.domain_id())
             // The attached domain translates exactly this function
             // (`record_dma_attached`), so this also matches its device.
             && same_function(requester, self.device)
@@ -308,10 +311,10 @@ impl DriverInstance {
     /// teardown continues, as for any fault.
     pub(crate) fn dma_fault(
         &mut self,
-        fault: AmdViLoggedFault,
+        fault: impl Into<LoggedDmaFault>,
         now: u64,
     ) -> Result<(), LifecycleError> {
-        if !self.owns_dma_fault(&fault) {
+        if !self.owns_dma_fault(&fault.into()) {
             return Err(LifecycleError::DmaFaultForeign);
         }
         self.stop_for(StopCause::Fault(FaultKind::DmaFault), now)
@@ -465,9 +468,10 @@ impl DriverInstance {
 /// so no driver is blamed. The record is consumed either way.
 pub(crate) fn attribute_dma_fault(
     instances: &mut [DriverInstance],
-    fault: AmdViLoggedFault,
+    fault: impl Into<LoggedDmaFault>,
     now: u64,
 ) -> Result<Option<usize>, LifecycleError> {
+    let fault = fault.into();
     match instances.iter().position(|instance| instance.owns_dma_fault(&fault)) {
         Some(index) => instances[index].dma_fault(fault, now).map(|()| Some(index)),
         None => Ok(None),
@@ -499,6 +503,7 @@ mod tests {
     use super::super::{AuthorizationEvidence, DmaIsolationEvidence, HardwareResource};
     use super::*;
     use crate::dma_protection::{DmaDomain, DomainIdAllocator, IommuFamily};
+    use crate::iommu_backend::AmdViLoggedFault;
     use super::super::driver_release as release;
 
     const DEVICE: PciLocation = PciLocation { segment: 0, bus: 3, device: 0, function: 0 };
@@ -1068,6 +1073,41 @@ mod tests {
             instance.restart(admission, &mut fresh(), 12),
             Err(LifecycleError::Backoff { not_before: 12 + 2 * BASE_RESTART_DELAY_TICKS }),
         );
+    }
+
+    fn vtd_logged(requester: PciDevice, unit: u64) -> crate::iommu_backend::VtdLoggedFault {
+        crate::iommu_backend::VtdLoggedFault::host_test_fixture(
+            crate::iommu_backend::PciFunction {
+                segment: requester.segment,
+                bus: requester.bus,
+                device: requester.device,
+                function: requester.function,
+            },
+            unit,
+        )
+    }
+
+    #[test]
+    fn a_vtd_record_stops_the_instance_on_that_unit_whose_function_it_names() {
+        // `running` attaches a VT-d domain on UNIT for PCI.
+        let mut instance = running(0);
+        for foreign in [
+            vtd_logged(PCI, UNIT + 0x1000),
+            vtd_logged(PciDevice { segment: 1, ..PCI }, UNIT),
+            vtd_logged(PciDevice { bus: 4, ..PCI }, UNIT),
+            vtd_logged(PciDevice { device: 1, ..PCI }, UNIT),
+            vtd_logged(PciDevice { function: 1, ..PCI }, UNIT),
+        ] {
+            assert_eq!(instance.dma_fault(foreign, 1), Err(LifecycleError::DmaFaultForeign));
+            assert_eq!(instance.phase(), Phase::Running);
+        }
+        // An AMD-Vi record for the same function and unit is another family.
+        assert_eq!(instance.dma_fault(logged(PCI, UNIT, 1), 1), Err(LifecycleError::DmaFaultForeign));
+        instance.dma_fault(vtd_logged(PCI, UNIT), 2).unwrap();
+        assert_eq!(instance.cause(), Some(StopCause::Fault(FaultKind::DmaFault)));
+        let mut amd = running_amd(DEVICE, 1, 0);
+        assert_eq!(amd.dma_fault(vtd_logged(PCI, UNIT), 1), Err(LifecycleError::DmaFaultForeign));
+        assert_eq!(amd.phase(), Phase::Running);
     }
 
     #[test]

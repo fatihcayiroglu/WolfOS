@@ -11,6 +11,10 @@ FAULT = (
     "WOLFOS_QEMU_IOMMU_STALE_FAULT fsts=0x2 fault_addr=0x2000 "
     "frcd=0xc0ffff0600000010 sid=0x10 reason=0x6 read_type=1"
 )
+DRAIN = (
+    "WOLFOS_QEMU_IOMMU_FAULT_DRAIN bound=1 faults=1 other=0 overflowed=0 truncated=0 "
+    "sid=0x10 addr=0x2000 reason=0x6 read=1 unit=0xfed90000 domain_named=0"
+)
 IOTLB_EVIDENCE_LINE = (
     "WOLFOS_QEMU_IOMMU_IOTLB_EVIDENCE domain=1 unit=0xfed90000 publish=domain revoke=domain "
     "sealed=1 caller_asserted=0 publish_drain=rw revoke_drain=rw"
@@ -82,6 +86,7 @@ WOLFOS_QEMU_IOMMU_HARDWARE_STEPS root_context=1 invalidation=1 dma_isolation=1 r
 {FRAMES_LINE}
 {IOTLB_EVIDENCE_LINE}
 {FAULT}
+{DRAIN}
 WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0
 WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0
 {smoke.STALE_SUMMARY}
@@ -132,6 +137,30 @@ class TestIommuSmoke(unittest.TestCase):
 
     def test_complete_proof_passes(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)
+
+    def test_stale_record_must_be_consumed_by_the_owner_bound_producer(self):
+        self.assertTrue(smoke.validate_fault_drain(COMPLETE_SERIAL))
+        forged = [
+            COMPLETE_SERIAL.replace(DRAIN + "\n", ""),
+            COMPLETE_SERIAL + DRAIN + "\n",
+            COMPLETE_SERIAL.replace(DRAIN, "debug: " + DRAIN),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN + " extra=1"),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("sid=0x10", "sid=0x18")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("unit=0xfed90000", "unit=0xfed91000")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("faults=1", "faults=2")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("truncated=0", "truncated=1")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("bound=1", "bound=0")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("domain_named=0", "domain_named=1")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("read=1", "read=0")),
+            COMPLETE_SERIAL.replace(DRAIN, DRAIN.replace("reason=0x6", "reason=0x2")),
+            COMPLETE_SERIAL.replace(FAULT + "\n" + DRAIN, DRAIN + "\n" + FAULT),
+            COMPLETE_SERIAL.replace(DRAIN + "\n", "").replace(
+                smoke.STALE_SUMMARY, smoke.STALE_SUMMARY + "\n" + DRAIN),
+        ]
+        for output in forged:
+            with self.subTest(output=output.splitlines()):
+                self.assertFalse(smoke.validate_fault_drain(output))
+                self.assertEqual(self.run_with_serial(output), 1)
 
     def test_pr372_output_without_stale_rejection_fails(self):
         self.assertEqual(self.run_with_serial(PR372_ERA_SERIAL), 1)

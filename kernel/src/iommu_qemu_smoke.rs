@@ -20,13 +20,13 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::dma_protection::{
-    DetachTarget, DmaAccess, RetiredDomainId, DmaDomain, DmaError, DmaPermissions as PolicyPermissions,
+    DetachTarget, DmaAccess, IommuFamily, RetiredDomainId, DmaDomain, DmaError, DmaPermissions as PolicyPermissions,
     InvalidationCompletion, DomainIdAllocator, DomainIdLease, InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
     DeclaredUnit, DmaPageTables, DmaPermissions, DmaTableFormat, VtdContextCacheGranularity, IommuError, IommuMmioWindow, IommuTablePage,
     PciFunction, PinnedTableFrames, TableFrameOracle, VtdCapabilities, VtdContextTable, VtdRootTable,
-    VtdRootTableVerified,
+    VtdRootTableVerified, LoggedDmaFault, VtdFaultDrain, drain_vtd_dma_faults,
     VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdUnitOwner, VTD_IR_TABLE_ENTRIES, claim_vtd_unit,
     install_vtd_irte, remove_vtd_irte,
     disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
@@ -689,10 +689,55 @@ fn verify_mapping_revocation(
             return Err(SetupError::Device);
         }
 
-        // Clear the recorded fault with the architectural write-one-to-clear
-        // of the FRCD Fault bit, then prove the primary fault status returns
-        // to a clean state so later stages start from a known baseline.
-        window.write64(0x228, VT_D_FRCD_PRESENT)?;
+        // ADR-0182: consume the record through the owner-bound producer,
+        // which re-checks RTADDR against the sealed root token, mints the
+        // fault the supervisor attributes, and clears the record with the
+        // dword write-one-to-clear Linux uses (FRCD + 12, bit 31). The
+        // minted record must be exactly the raw record checked above.
+        let mut minted = None;
+        let mut extra = 0usize;
+        let drain = drain_vtd_dma_faults(owner, &root, window, 4, |fault| {
+            if minted.is_none() {
+                minted = Some(fault);
+            } else {
+                extra += 1;
+            }
+        })?;
+        let Some(minted) = minted else {
+            return Err(SetupError::Device);
+        };
+        let requester = minted.requester();
+        let (fault_address, access, reason) = (minted.address(), minted.access(), minted.reason());
+        // What the supervisor's attribution sees (ADR-0182): a VT-d record
+        // of this unit for this function, naming no domain.
+        let logged = LoggedDmaFault::from(minted);
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_FAULT_DRAIN bound=1 faults={} other={} overflowed={} truncated={} sid={:#x} addr={:#x} reason={:#x} read={} unit={:#x} domain_named={}\n",
+            drain.faults,
+            drain.other,
+            u8::from(drain.overflowed),
+            u8::from(drain.truncated),
+            (u16::from(requester.bus) << 8) | (u16::from(requester.device) << 3) | u16::from(requester.function),
+            fault_address,
+            reason,
+            u8::from(access == crate::iommu_backend::DmaAccess::DeviceRead),
+            logged.register_base(),
+            u8::from(logged.domain_id().is_some()),
+        ));
+        if drain != (VtdFaultDrain { faults: 1, other: 0, overflowed: false, truncated: false })
+            || extra != 0
+            || logged.family() != IommuFamily::IntelVtd
+            || logged.requester() != device
+            || logged.register_base() != unit.register_base
+            || logged.domain_id().is_some()
+            || fault_address != TEST_MAPPING_IOVA
+            || access != crate::iommu_backend::DmaAccess::DeviceRead
+            || reason != VT_D_FRCD_REASON_READ_PERMISSION
+        {
+            return Err(SetupError::Device);
+        }
+        // The record is consumed: the primary fault status returns to a
+        // clean state so later stages start from a known baseline.
         let cleared_fsts = window.read32(VTD_REG_FSTS)?;
         let cleared_record = window.read64(0x228)?;
         if cleared_fsts & (VT_D_FSTS_PPF | VT_D_FSTS_PFO) != 0

@@ -77,6 +77,13 @@ FAULT_FIELDS = re.compile(
     rf"{STALE_FAULT} fsts=0x([0-9a-f]{{1,8}}) fault_addr=0x([0-9a-f]{{1,16}}) "
     r"frcd=0x([0-9a-f]{1,16}) sid=0x([0-9a-f]{1,4}) reason=0x([0-9a-f]{1,2}) read_type=([01])"
 )
+# ADR-0182: the same stale-read record, consumed through the owner-bound
+# VT-d fault producer that mints what driver supervision attributes.
+FAULT_DRAIN = "WOLFOS_QEMU_IOMMU_FAULT_DRAIN"
+FAULT_DRAIN_FIELDS = re.compile(
+    rf"{FAULT_DRAIN} bound=1 faults=1 other=0 overflowed=0 truncated=0 "
+    r"sid=0x([0-9a-f]{1,4}) addr=0x2000 reason=0x6 read=1 unit=(0x[0-9a-f]+) domain_named=0"
+)
 PROGRAM_FIELDS = re.compile(
     rf"{PROGRAM} root=0x[0-9a-f]{{1,16}} context=0x[0-9a-f]{{1,16}} "
     r"device=0000:([0-9a-f]{2}):([01][0-9a-f])\.([0-7]) "
@@ -387,6 +394,26 @@ def validate_stale_fault(output: str) -> bool:
             and reason == ((record >> 32) & 0xff) == 6 and read_type == 1)
 
 
+def validate_fault_drain(output: str) -> bool:
+    """ADR-0182: the stale-read record was consumed exactly once through
+    the owner-bound producer, after the raw record was reported and before
+    the stale-rejection summary, on the detected unit, for the same
+    requester the raw record named, with no domain asserted by the record."""
+    lines = output.splitlines()
+    drains = [i for i, line in enumerate(lines) if FAULT_DRAIN in line]
+    faults = [i for i, line in enumerate(lines) if STALE_FAULT in line]
+    summaries = [i for i, line in enumerate(lines) if STALE_REJECT in line]
+    if len(drains) != 1 or len(faults) != 1 or len(summaries) != 1:
+        return False
+    drain = FAULT_DRAIN_FIELDS.fullmatch(lines[drains[0]])
+    fault = FAULT_FIELDS.fullmatch(lines[faults[0]])
+    if drain is None or fault is None:
+        return False
+    return (faults[0] < drains[0] < summaries[0]
+            and drain.group(2) == DETECTED_VTD_BASE
+            and int(drain.group(1), 16) == int(fault.group(4), 16))
+
+
 def validate_iotlb_evidence(output: str) -> bool:
     """ADR-0140: both the publish and the revoke were completed through the
     sealed domain-IOTLB flush producer (domain or global actual
@@ -486,6 +513,7 @@ def main(argv=None) -> int:
             or "WOLFOS_QEMU_IOMMU_REVOKE_OK domain=1 publish_iotlb=1 revoke_iotlb=1 target_released=1 bme=0 te=0" not in output
             or "WOLFOS_QEMU_IOMMU_AUTHORIZED_COPY_OK bytes=16 read=1 write=1 data_verified=1 bme=0 te=0" not in output
             or not validate_stale_fault(output)
+            or not validate_fault_drain(output)
             or not validate_iotlb_evidence(output)
             or not validate_domain_retired(output)
             or not validate_endpoint_resolved(output)

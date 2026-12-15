@@ -4832,6 +4832,226 @@ pub fn drain_amdvi_dma_faults<R: IommuUnitRegisters>(
     Ok(drain)
 }
 
+/// One VT-d primary fault record that the owned unit reported in its
+/// fault-recording registers (ADR-0182). The record carries no domain id:
+/// VT-d names the requester (source id), the page and the access only.
+/// Fields are private and the only production constructor is
+/// [`drain_vtd_dma_faults`]; not `Clone` or `Copy`.
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct VtdLoggedFault {
+    requester: PciFunction,
+    address: u64,
+    access: DmaAccess,
+    reason: u8,
+    register_base: u64,
+}
+
+impl VtdLoggedFault {
+    pub const fn requester(&self) -> PciFunction {
+        self.requester
+    }
+
+    /// Faulting page address (bits 11:0 clear).
+    pub const fn address(&self) -> u64 {
+        self.address
+    }
+
+    pub const fn access(&self) -> DmaAccess {
+        self.access
+    }
+
+    /// The unit's fault reason code (FR field).
+    pub const fn reason(&self) -> u8 {
+        self.reason
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        self.register_base
+    }
+
+    /// Host-test fixture for driver supervisor tests.
+    #[cfg(test)]
+    pub(crate) fn host_test_fixture(requester: PciFunction, register_base: u64) -> Self {
+        Self { requester, address: 0x4000, access: DmaAccess::DeviceRead, reason: 6, register_base }
+    }
+}
+
+/// A DMA fault record from either IOMMU family, as the driver supervisor
+/// takes it (ADR-0181, ADR-0182).
+#[derive(Debug, Eq, PartialEq)]
+pub enum LoggedDmaFault {
+    AmdVi(AmdViLoggedFault),
+    Vtd(VtdLoggedFault),
+}
+
+impl LoggedDmaFault {
+    pub const fn family(&self) -> IommuFamily {
+        match self {
+            Self::AmdVi(_) => IommuFamily::AmdVi,
+            Self::Vtd(_) => IommuFamily::IntelVtd,
+        }
+    }
+
+    pub const fn register_base(&self) -> u64 {
+        match self {
+            Self::AmdVi(fault) => fault.register_base,
+            Self::Vtd(fault) => fault.register_base,
+        }
+    }
+
+    pub const fn requester(&self) -> PciFunction {
+        match self {
+            Self::AmdVi(fault) => fault.fault.requester,
+            Self::Vtd(fault) => fault.requester,
+        }
+    }
+
+    /// The domain id the record names; VT-d records name none.
+    pub const fn domain_id(&self) -> Option<u16> {
+        match self {
+            Self::AmdVi(fault) => Some(fault.fault.domain_id),
+            Self::Vtd(_) => None,
+        }
+    }
+}
+
+impl From<AmdViLoggedFault> for LoggedDmaFault {
+    fn from(fault: AmdViLoggedFault) -> Self {
+        Self::AmdVi(fault)
+    }
+}
+
+impl From<VtdLoggedFault> for LoggedDmaFault {
+    fn from(fault: VtdLoggedFault) -> Self {
+        Self::Vtd(fault)
+    }
+}
+
+/// What one [`drain_vtd_dma_faults`] call consumed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VtdFaultDrain {
+    /// Records handed to the sink.
+    pub faults: usize,
+    /// Records with a PASID (PP=1), which this OS does not use. Cleared
+    /// and counted, never blamed on a driver.
+    pub other: usize,
+    /// FSTS.PFO was set: a fault was lost. Cleared after the drain.
+    pub overflowed: bool,
+    /// A record was still pending when `max_records` ran out.
+    pub truncated: bool,
+}
+
+// VT-d fault recording (VT-d spec 11.4.9, 11.4.14). Every field used here
+// is defined the same way by QEMU 8.2.2 intel_iommu_internal.h (VTD_CAP_FRO,
+// VTD_CAP_NFR, VTD_FSTS_*, VTD_FRCD_*) and Linux 6.12 intel-iommu.h
+// (cap_fault_reg_offset, cap_num_fault_regs, DMA_FSTS_*, DMA_FRCD_F,
+// dma_frcd_type, dma_frcd_fault_reason, dma_frcd_source_id,
+// dma_frcd_pasid_present, dma_frcd_page_addr).
+const VTD_FSTS_PFO: u32 = 1;
+const VTD_FSTS_PPF: u32 = 1 << 1;
+const VTD_FSTS_FRI_SHIFT: u32 = 8;
+const VTD_FRCD_FAULT: u64 = 1 << 63;
+const VTD_FRCD_READ: u64 = 1 << 62;
+const VTD_FRCD_PASID_PRESENT: u64 = 1 << 31;
+const VTD_FRCD_REASON_SHIFT: u32 = 32;
+/// Linux clears F with a 32-bit write of bit 31 at record + 12.
+const VTD_FRCD_CLEAR_FAULT_DWORD: u32 = 1 << 31;
+
+/// Fault-recording register offset and count from CAP (FRO, NFR).
+fn vtd_fault_recording(cap: u64) -> Result<(u64, usize), IommuError> {
+    let offset = ((cap >> 24) & 0x3ff) * 16;
+    let count = ((cap >> 40) & 0xff) as usize + 1;
+    if offset < 0x100 || offset + count as u64 * 16 > MMIO_PAGE_SIZE as u64 {
+        return Err(IommuError::DeviceMismatch);
+    }
+    Ok((offset, count))
+}
+
+/// Drain up to `max_records` primary fault records from the owned VT-d
+/// unit and hand each to `sink` as a [`VtdLoggedFault`] (ADR-0182).
+/// Refuses, with no register write, unless the owner is live, the accessor
+/// and root-table token are this owner's, and RTADDR still reads back the
+/// token's root table, so every record was raised while the unit walked
+/// this OS's tables. Starts at FSTS.FRI and wraps through the CAP.NFR
+/// records; reads each record before clearing its F bit; clears FSTS.PFO
+/// after the drain when it was set.
+#[allow(dead_code)]
+pub fn drain_vtd_dma_faults<R: IommuUnitRegisters>(
+    owner: &VtdUnitOwner,
+    root: &VtdRootTableVerified,
+    regs: &mut R,
+    max_records: usize,
+    mut sink: impl FnMut(VtdLoggedFault),
+) -> Result<VtdFaultDrain, IommuError> {
+    if max_records == 0 {
+        return Err(IommuError::InvalidPollBudget);
+    }
+    vtd_owner_is_live(owner)?;
+    if regs.register_base() != owner.register_base {
+        return Err(IommuError::DeviceMismatch);
+    }
+    vtd_token_binds(owner, root)?;
+    if regs.read64(VTD_REG_RTADDR)? != root.root_table_address {
+        return Err(IommuError::BasesVerificationFailed);
+    }
+    let cap = regs.read64(VTD_REG_CAP)?;
+    let fsts = regs.read32(VTD_REG_FSTS)?;
+    if cap == u64::MAX || fsts == u32::MAX {
+        return Err(IommuError::UnresponsiveRegisters);
+    }
+    let (offset, count) = vtd_fault_recording(cap)?;
+    let first = ((fsts >> VTD_FSTS_FRI_SHIFT) & 0xff) as usize;
+    if first >= count {
+        return Err(IommuError::DeviceMismatch);
+    }
+    let mut drain = VtdFaultDrain { overflowed: fsts & VTD_FSTS_PFO != 0, ..VtdFaultDrain::default() };
+    if fsts & VTD_FSTS_PPF != 0 {
+        let record_at = |slot: usize| offset + (slot % count) as u64 * 16;
+        let mut consumed = 0;
+        while consumed < count {
+            let at = record_at(first + consumed);
+            let high = regs.read64(at + 8)?;
+            if high & VTD_FRCD_FAULT == 0 {
+                break;
+            }
+            if consumed == max_records {
+                drain.truncated = true;
+                break;
+            }
+            let low = regs.read64(at)?;
+            regs.write32(at + 12, VTD_FRCD_CLEAR_FAULT_DWORD)?;
+            consumed += 1;
+            if high & VTD_FRCD_PASID_PRESENT != 0 {
+                drain.other += 1;
+                continue;
+            }
+            let source = high as u16;
+            drain.faults += 1;
+            sink(VtdLoggedFault {
+                requester: PciFunction {
+                    segment: owner.segment,
+                    bus: (source >> 8) as u8,
+                    device: ((source >> 3) & 0x1f) as u8,
+                    function: (source & 7) as u8,
+                },
+                address: low & !0xfff,
+                access: if high & VTD_FRCD_READ != 0 {
+                    DmaAccess::DeviceRead
+                } else {
+                    DmaAccess::DeviceWrite
+                },
+                reason: (high >> VTD_FRCD_REASON_SHIFT) as u8,
+                register_base: owner.register_base,
+            });
+        }
+    }
+    if drain.overflowed {
+        regs.write32(VTD_REG_FSTS, VTD_FSTS_PFO)?;
+    }
+    Ok(drain)
+}
+
 /// The authority on which physical frame backs a table page object
 /// (ADR-0169). The kernel's implementation is the physical frame
 /// allocator: its direct-map offset is the one the bootloader handed
@@ -10941,5 +11161,221 @@ mod tests {
         assert_eq!(result.err(), Some(IommuError::BasesVerificationFailed));
         assert!(fake.writes.is_empty());
         assert_eq!(log.head(), 0);
+    }
+
+    /// VT-d primary fault recording registers (ADR-0182): CAP with
+    /// FRO/NFR, FSTS with FRI/PPF/PFO and `frcd.len()` 128-bit records,
+    /// modelled on QEMU 8.2.2 `vtd_mem_read`/`vtd_mem_write`.
+    struct VtdFaultFake {
+        base: u64,
+        rtaddr: u64,
+        cap: u64,
+        fri: u32,
+        pfo: bool,
+        frcd: Vec<[u64; 2]>,
+        record_reads: usize,
+        writes: Vec<(u64, u32)>,
+    }
+
+    impl VtdFaultFake {
+        const FRO: u64 = 0x220;
+
+        fn new(base: u64, rtaddr: u64, records: usize) -> Self {
+            Self {
+                base,
+                rtaddr,
+                cap: ((Self::FRO / 16) << 24) | (((records as u64) - 1) << 40),
+                fri: 0,
+                pfo: false,
+                frcd: vec![[0; 2]; records],
+                record_reads: 0,
+                writes: Vec::new(),
+            }
+        }
+
+        fn log(&mut self, slot: usize, sid: u16, address: u64, read: bool, reason: u8, pasid: bool) {
+            self.frcd[slot] = [
+                address,
+                VTD_FRCD_FAULT
+                    | if read { VTD_FRCD_READ } else { 0 }
+                    | (u64::from(reason) << VTD_FRCD_REASON_SHIFT)
+                    | if pasid { VTD_FRCD_PASID_PRESENT } else { 0 }
+                    | u64::from(sid),
+            ];
+        }
+
+        fn record(&self, offset: u64) -> Option<(usize, u64)> {
+            let rel = offset.checked_sub(Self::FRO)?;
+            let slot = (rel / 16) as usize;
+            (slot < self.frcd.len()).then_some((slot, rel % 16))
+        }
+    }
+
+    impl IommuUnitRegisters for VtdFaultFake {
+        fn register_base(&self) -> u64 {
+            self.base
+        }
+
+        fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
+            match offset {
+                VTD_REG_FSTS => {
+                    let ppf = self.frcd.iter().any(|r| r[1] & VTD_FRCD_FAULT != 0);
+                    Ok((self.fri << VTD_FSTS_FRI_SHIFT)
+                        | if ppf { VTD_FSTS_PPF } else { 0 }
+                        | if self.pfo { VTD_FSTS_PFO } else { 0 })
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
+            self.writes.push((offset, value));
+            if offset == VTD_REG_FSTS {
+                if value & VTD_FSTS_PFO != 0 {
+                    self.pfo = false;
+                }
+                return Ok(());
+            }
+            match self.record(offset) {
+                Some((slot, 12)) => {
+                    if value & VTD_FRCD_CLEAR_FAULT_DWORD != 0 {
+                        self.frcd[slot][1] &= !VTD_FRCD_FAULT;
+                    }
+                    Ok(())
+                }
+                _ => Err(IommuError::RegisterOutOfRange),
+            }
+        }
+
+        fn read64(&mut self, offset: u64) -> Result<u64, IommuError> {
+            match offset {
+                VTD_REG_RTADDR => Ok(self.rtaddr),
+                VTD_REG_CAP => Ok(self.cap),
+                _ => match self.record(offset) {
+                    Some((slot, 0)) => {
+                        self.record_reads += 1;
+                        Ok(self.frcd[slot][0])
+                    }
+                    Some((slot, 8)) => {
+                        self.record_reads += 1;
+                        Ok(self.frcd[slot][1])
+                    }
+                    _ => Err(IommuError::RegisterOutOfRange),
+                },
+            }
+        }
+
+        fn write64(&mut self, _offset: u64, _value: u64) -> Result<(), IommuError> {
+            Err(IommuError::RegisterOutOfRange)
+        }
+    }
+
+    fn vtd_fault_unit(base: u64) -> (VtdUnitOwner, VtdRootTableVerified) {
+        // A non-zero segment: the record's 16-bit SID carries none, so the
+        // minted requester's segment must come from the owned unit.
+        let unit = DeclaredUnit { segment: 2, ..declared_vtd(base) };
+        let mut publisher = FakeUnitRegisters::vtd(base, 0, None);
+        vtd_owned_published(&mut publisher, unit, 0x30_000)
+    }
+
+    #[test]
+    fn vtd_fault_drain_mints_each_logged_record_once_from_fri_with_wrap() {
+        let _state = amdvi_state_guard();
+        let (owner, root) = vtd_fault_unit(0xfedb_0000);
+        let mut fake = VtdFaultFake::new(0xfedb_0000, 0x30_000, 4);
+        fake.fri = 3;
+        fake.log(3, 0x03f9, 0x4321, true, 6, false); // 03:1f.1, read
+        fake.log(0, 0x0102, 0x8000, false, 5, false); // 01:00.2, write
+        fake.log(1, 0x0200, 0x9000, true, 2, true); // PASID request
+        let mut seen = Vec::new();
+        let drain = drain_vtd_dma_faults(&owner, &root, &mut fake, 8, |f| seen.push(f)).unwrap();
+        assert_eq!(drain, VtdFaultDrain { faults: 2, other: 1, overflowed: false, truncated: false });
+        assert_eq!(seen.len(), 2);
+        let first = &seen[0];
+        assert_eq!(
+            first.requester(),
+            PciFunction { segment: 2, bus: 3, device: 0x1f, function: 1 }
+        );
+        assert_eq!((first.address(), first.access(), first.reason()), (0x4000, DmaAccess::DeviceRead, 6));
+        assert_eq!(first.register_base(), 0xfedb_0000);
+        let second = &seen[1];
+        assert_eq!(
+            second.requester(),
+            PciFunction { segment: 2, bus: 1, device: 0, function: 2 }
+        );
+        assert_eq!((second.address(), second.access(), second.reason()), (0x8000, DmaAccess::DeviceWrite, 5));
+        // Each consumed record is cleared with the dword Linux writes; the
+        // empty slot 2 ends the walk; no overflow, so FSTS is untouched.
+        assert_eq!(
+            fake.writes,
+            vec![(0x220 + 3 * 16 + 12, 1 << 31), (0x220 + 12, 1 << 31), (0x220 + 16 + 12, 1 << 31)]
+        );
+        assert!(fake.frcd.iter().all(|r| r[1] & VTD_FRCD_FAULT == 0));
+        // Nothing pending: FSTS.PPF is clear, so a second drain reads no
+        // record register and mints nothing.
+        let reads = fake.record_reads;
+        let again = drain_vtd_dma_faults(&owner, &root, &mut fake, 8, |_| panic!("re-minted")).unwrap();
+        assert_eq!(again, VtdFaultDrain::default());
+        assert_eq!(fake.record_reads, reads);
+    }
+
+    #[test]
+    fn vtd_fault_drain_stops_at_its_budget_and_clears_overflow() {
+        let _state = amdvi_state_guard();
+        let (owner, root) = vtd_fault_unit(0xfedc_0000);
+        let mut fake = VtdFaultFake::new(0xfedc_0000, 0x30_000, 2);
+        fake.log(0, 0x0008, 0x1000, false, 1, false);
+        fake.log(1, 0x0010, 0x2000, false, 1, false);
+        fake.pfo = true;
+        let mut seen = 0;
+        let drain = drain_vtd_dma_faults(&owner, &root, &mut fake, 1, |_| seen += 1).unwrap();
+        assert_eq!(drain, VtdFaultDrain { faults: 1, other: 0, overflowed: true, truncated: true });
+        assert_eq!(seen, 1);
+        assert_eq!(fake.frcd[1][1] & VTD_FRCD_FAULT, VTD_FRCD_FAULT);
+        assert_eq!(fake.writes, vec![(0x220 + 12, 1 << 31), (VTD_REG_FSTS, VTD_FSTS_PFO)]);
+        assert!(!fake.pfo);
+    }
+
+    #[test]
+    fn vtd_fault_drain_refuses_unbound_or_implausible_units_before_touching_records() {
+        let _state = amdvi_state_guard();
+        let (owner, root) = vtd_fault_unit(0xfedd_0000);
+        let fresh = || {
+            let mut fake = VtdFaultFake::new(0xfedd_0000, 0x30_000, 1);
+            fake.log(0, 0x0008, 0x1000, false, 1, false);
+            fake
+        };
+        let never = |_: VtdLoggedFault| panic!("minted");
+        let mut fake = fresh();
+        assert_eq!(drain_vtd_dma_faults(&owner, &root, &mut fake, 0, never).err(), Some(IommuError::InvalidPollBudget));
+        let mut fake = VtdFaultFake { base: 0xfede_0000, ..fresh() };
+        assert_eq!(drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(), Some(IommuError::DeviceMismatch));
+        let mut fake = VtdFaultFake { rtaddr: 0x31_000, ..fresh() };
+        assert_eq!(
+            drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(),
+            Some(IommuError::BasesVerificationFailed)
+        );
+        let mut fake = VtdFaultFake { cap: u64::MAX, ..fresh() };
+        assert_eq!(
+            drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(),
+            Some(IommuError::UnresponsiveRegisters)
+        );
+        // FRO inside the architectural register block, or a record array
+        // past the 4 KiB page, is not a fault recording layout.
+        let mut fake = VtdFaultFake { cap: (0x8 << 24), ..fresh() };
+        assert_eq!(drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(), Some(IommuError::DeviceMismatch));
+        let mut fake = VtdFaultFake { cap: (0xff << 24) | (0xff << 40), ..fresh() };
+        assert_eq!(drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(), Some(IommuError::DeviceMismatch));
+        let mut fake = VtdFaultFake { fri: 1, ..fresh() };
+        assert_eq!(drain_vtd_dma_faults(&owner, &root, &mut fake, 4, never).err(), Some(IommuError::DeviceMismatch));
+        let mut fake = fresh();
+        let (other_owner, other_root) = vtd_fault_unit(0xfedf_0000);
+        assert_eq!(
+            drain_vtd_dma_faults(&owner, &other_root, &mut fake, 4, never).err(),
+            Some(IommuError::DeviceMismatch)
+        );
+        drop(other_owner);
+        assert!(fake.writes.is_empty());
+        assert_eq!(fake.frcd[0][1] & VTD_FRCD_FAULT, VTD_FRCD_FAULT);
     }
 }
