@@ -12,6 +12,7 @@ use crate::acpi_tables::{
     dmar_units, ivrs_hardware_blocks, parse_dmar, parse_ivrs, parse_madt, parse_mcfg, parse_sdt,
     sdt_length,
     ecam_mmio_conflict, HpetBlocks, McfgSummary, MadtSummary, OwnedWindows, RootTable, Sdt, Tpm2Discovery, Tpm2Interface, MAX_ROOT_ENTRIES, SDT_HEADER_LEN,
+    IvrsSpecialDevices, IvrsSpecialVariety,
 };
 #[cfg(feature = "qemu-iommu-smoke")]
 use crate::acpi_tables::dmar_translated_endpoint;
@@ -27,6 +28,16 @@ use crate::serial;
 
 const MAX_IOMMU_UNIT_REPORTS: usize = 16;
 const MAX_IOMMU_SCOPE_REPORTS_PER_UNIT: usize = 16;
+
+/// `segment:bus:device.function` of an IVRS requester ID.
+struct Requester(u16, u16);
+
+impl core::fmt::Display for Requester {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Requester(segment, id) = *self;
+        write!(f, "{:04x}:{:02x}:{:02x}.{}", segment, id >> 8, (id >> 3) & 0x1f, id & 7)
+    }
+}
 
 fn allowed_firmware_region(physical: u64, length: usize, memmap: &[&Entry]) -> bool {
     let Some(end) = physical.checked_add(length as u64) else { return false; };
@@ -121,6 +132,9 @@ fn discover_inner(
     let mut ivrs_unit_count = None;
     let mut dmar_declared = DeclaredUnits::dmar();
     let mut ivrs_declared = DeclaredUnits::ivrs();
+    // ADR-0176: the IVHD special devices (I/O APICs and HPETs) of every
+    // block, or `None` inside once any block's list was refused.
+    let mut ivrs_specials: Option<Option<IvrsSpecialDevices>> = None;
     let cpu_physical_width = iommu_detect::cpu_physical_address_width();
     let mut tpm2 = Tpm2Discovery::Absent;
     let mut hpet = HpetBlocks::new();
@@ -354,6 +368,7 @@ fn discover_inner(
                         }
                     }
                 };
+                let mut specials = Some(IvrsSpecialDevices::empty());
                 for (unit_index, unit) in units.enumerate() {
                     let unit = match unit {
                         Ok(unit) => unit,
@@ -362,6 +377,42 @@ fn discover_inner(
                             return false;
                         }
                     };
+                    // Discovery only: nothing is remapped, and a refused
+                    // list only means the I/O APIC sources stay unknown.
+                    match (unit.special_devices(), specials.as_mut()) {
+                        (Ok(found), Some(all)) => {
+                            let first = all.len();
+                            if let Err(error) = all.merge(&found) {
+                                serial::write_fmt(format_args!(
+                                    "WOLFOS_ACPI_IVRS_SPECIAL_ERROR unit={:#x} {error:?}\n",
+                                    unit.register_base()
+                                ));
+                                specials = None;
+                            } else {
+                                for (offset, device) in found.iter().enumerate() {
+                                    serial::write_fmt(format_args!(
+                                        "WOLFOS_ACPI_IVRS_SPECIAL index={} variety={} handle={} device={} unit={:#x} intremap=0\n",
+                                        first + offset,
+                                        match device.variety() {
+                                            IvrsSpecialVariety::IoApic => "ioapic",
+                                            IvrsSpecialVariety::Hpet => "hpet",
+                                        },
+                                        device.handle(),
+                                        Requester(device.segment(), device.device_id()),
+                                        device.unit_base(),
+                                    ));
+                                }
+                            }
+                        }
+                        (Err(error), Some(_)) => {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_ACPI_IVRS_SPECIAL_ERROR unit={:#x} {error:?}\n",
+                                unit.register_base()
+                            ));
+                            specials = None;
+                        }
+                        (_, None) => {}
+                    }
                     ivrs_declared.push(DeclaredUnit {
                         segment: unit.segment(),
                         register_base: unit.register_base(),
@@ -395,6 +446,7 @@ fn discover_inner(
                         qemu_amdvi_unit = Some(candidate);
                     }
                 }
+                ivrs_specials = Some(specials);
                 #[cfg(feature = "qemu-amdvi-smoke")]
                 serial::write_fmt(format_args!(
                     "WOLFOS_QEMU_AMDVI_ENDPOINT_RESOLVED device={:04x}:{:02x}:{:02x}.{} unit={:#x} claim=specific source=ivrs\n",
@@ -410,6 +462,9 @@ fn discover_inner(
     }
     if dmar_unit_count.is_none() && ivrs_unit_count.is_none() {
         serial::write_line("WOLFOS_ACPI_IOMMU_INFO no DMAR/IVRS table; DMA isolation unavailable");
+    }
+    if let Some(specials) = ivrs_specials {
+        report_ioapic_sources(specials.as_ref(), madt.as_ref());
     }
     // Whether the TPM window is known not to alias any ECAM region: no
     // MCFG at all, or an ownership check that came back clear. Only the
@@ -793,6 +848,33 @@ fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &str {
 /// Whether every ECAM region is clear of the local APIC, I/O APIC and
 /// declared IOMMU register windows. Prints one ownership line either
 /// way; any doubt is reported as not clear, and nothing is mapped.
+/// ADR-0176: tie every MADT I/O APIC to the IVRS requester ID its
+/// interrupt messages carry (Linux v6.12 `check_ioapic_information`).
+/// Report only: interrupt remapping stays off, and until this reads
+/// complete no remapping table may be built for an I/O APIC source.
+fn report_ioapic_sources(specials: Option<&IvrsSpecialDevices>, madt: Option<&MadtSummary>) {
+    let Some(specials) = specials else {
+        serial::write_line("WOLFOS_ACPI_IVRS_IOAPIC_SOURCES status=unknown reason=invalid_special_entries intremap=0");
+        return;
+    };
+    let Some(madt) = madt else {
+        serial::write_line("WOLFOS_ACPI_IVRS_IOAPIC_SOURCES status=unknown reason=no_madt intremap=0");
+        return;
+    };
+    match specials.ioapic_sources(madt) {
+        Ok(tied) => serial::write_fmt(format_args!(
+            "WOLFOS_ACPI_IVRS_IOAPIC_SOURCES status=complete ioapics={} tied={} hpets={} intremap=0\n",
+            madt.io_apics,
+            tied,
+            specials.iter().filter(|device| device.variety() == IvrsSpecialVariety::Hpet).count(),
+        )),
+        Err(error) => serial::write_fmt(format_args!(
+            "WOLFOS_ACPI_IVRS_IOAPIC_SOURCES status=incomplete reason={error:?} ioapics={} intremap=0\n",
+            madt.io_apics,
+        )),
+    }
+}
+
 fn ecam_clear_of_owned_mmio(
     summary: &McfgSummary,
     madt: Option<&MadtSummary>,

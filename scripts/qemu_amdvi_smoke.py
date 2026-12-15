@@ -121,6 +121,35 @@ def validate_default_deny(output: str) -> bool:
     return len(dma) >= 1 and lines.index(DEFAULT_DENY) < dma[0]
 
 
+IVRS_SPECIAL_PREFIX = "WOLFOS_ACPI_IVRS_SPECIAL "
+# QEMU 8.2.2 build_amd_iommu with intremap=on lists the southbridge
+# I/O APIC (MADT ID 0) at 00:14.0 and no HPET.
+IVRS_SPECIAL = ("WOLFOS_ACPI_IVRS_SPECIAL index=0 variety=ioapic handle=0 device=0000:00:14.0 "
+                "unit=0xfed80000 intremap=0")
+IOAPIC_SOURCES_PREFIX = "WOLFOS_ACPI_IVRS_IOAPIC_SOURCES "
+IOAPIC_SOURCES = ("WOLFOS_ACPI_IVRS_IOAPIC_SOURCES status=complete ioapics=1 tied=1 hpets=0 "
+                  "intremap=0")
+
+
+def validate_ioapic_sources(output: str) -> bool:
+    """ADR-0176: the IVRS special entry for the one I/O APIC was read and
+    tied to the MADT's I/O APIC before the proof touched the unit, with
+    interrupt remapping still off and no special-entry error."""
+    lines = output.splitlines()
+    specials = [index for index, line in enumerate(lines) if line.startswith(IVRS_SPECIAL_PREFIX)]
+    sources = [index for index, line in enumerate(lines) if line.startswith(IOAPIC_SOURCES_PREFIX)]
+    registers = [index for index, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (
+        len(specials) == 1
+        and lines[specials[0]] == IVRS_SPECIAL
+        and len(sources) == 1
+        and lines[sources[0]] == IOAPIC_SOURCES
+        and len(registers) >= 1
+        and specials[0] < sources[0] < registers[0]
+        and "WOLFOS_ACPI_IVRS_SPECIAL_ERROR" not in output
+    )
+
+
 def validate_domain_release(output: str) -> bool:
     """ADR-0156: after the stale rejection and the event-log check, the EDU
     was detached with sealed evidence, a write to the observer IOVA the
@@ -252,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
             or not validate_domain_ledger(output)
             or not validate_domain_release(output)
             or not validate_default_deny(output)
+            or not validate_ioapic_sources(output)
             or FAIL_CLOSED_POLICY not in output
             or PCI_SAFE not in output
             or FRAMES_RELEASED not in output

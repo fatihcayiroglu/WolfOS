@@ -211,6 +211,9 @@ pub struct MadtSummary {
     /// Register addresses of the first [`MAX_RECORDED_IO_APICS`] I/O
     /// APICs, in table order.
     io_apic_bases: [u64; MAX_RECORDED_IO_APICS],
+    /// Their I/O APIC IDs (byte 2 of the type-1 entry: Linux v6.12
+    /// `struct acpi_madt_io_apic.id`, QEMU 8.2.2 `build_ioapic`).
+    io_apic_ids: [u8; MAX_RECORDED_IO_APICS],
 }
 
 /// I/O APIC addresses kept for MMIO ownership checks.
@@ -221,6 +224,12 @@ impl MadtSummary {
     /// listed more than could be kept, so no check can be complete.
     pub fn io_apic_bases(&self) -> Option<&[u64]> {
         self.io_apic_bases.get(..self.io_apics)
+    }
+
+    /// Every I/O APIC's ID, in table order, or `None` when the table
+    /// listed more than could be kept.
+    pub fn io_apic_ids(&self) -> Option<&[u8]> {
+        self.io_apic_ids.get(..self.io_apics)
     }
 }
 
@@ -241,6 +250,7 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
         io_apics: 0,
         entries: 0,
         io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+        io_apic_ids: [0; MAX_RECORDED_IO_APICS],
     };
     let mut seen_address_override = false;
     let mut cursor = MADT_FIXED_LEN;
@@ -279,6 +289,7 @@ pub fn parse_madt(table: &Sdt<'_>) -> Result<MadtSummary, TableError> {
                 }
                 if let Some(slot) = summary.io_apic_bases.get_mut(summary.io_apics) {
                     *slot = u64::from(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
+                    summary.io_apic_ids[summary.io_apics] = entry[2];
                 }
                 summary.io_apics += 1;
             }
@@ -1494,6 +1505,144 @@ pub struct IvrsClaim {
 /// Larger winners fail closed (`InvalidIvrs`).
 pub const MAX_IVRS_GROUP_DEVICES: usize = 64;
 
+/// IVHD device entry type for a special device (`IVHD_DEV_SPECIAL`).
+const IVHD_SPECIAL_DEVICE: u8 = 0x48;
+/// Special devices kept from all IVHD blocks; more refuses.
+pub const MAX_IVRS_SPECIAL_DEVICES: usize = 16;
+/// Requester ID of the southbridge I/O APIC, 00:14.0 (Linux v6.12
+/// and QEMU 8.2.2 `IOAPIC_SB_DEVID`).
+pub const IVRS_SOUTHBRIDGE_IOAPIC_DEVICE_ID: u16 = 0x14 << 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IvrsSpecialVariety {
+    IoApic,
+    Hpet,
+}
+
+/// One IVHD special device: an I/O APIC or HPET whose interrupt
+/// messages carry `device_id` and reach the unit at `unit_base`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvrsSpecialDevice {
+    variety: IvrsSpecialVariety,
+    handle: u8,
+    segment: u16,
+    device_id: u16,
+    unit_base: u64,
+}
+
+// Read by the boot walk; the host tests read the fields directly.
+#[cfg_attr(test, allow(dead_code))]
+impl IvrsSpecialDevice {
+    pub const fn variety(&self) -> IvrsSpecialVariety {
+        self.variety
+    }
+
+    pub const fn handle(&self) -> u8 {
+        self.handle
+    }
+
+    pub const fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub const fn device_id(&self) -> u16 {
+        self.device_id
+    }
+
+    pub const fn unit_base(&self) -> u64 {
+        self.unit_base
+    }
+}
+
+/// Every IVHD special device seen so far, across blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvrsSpecialDevices {
+    devices: [Option<IvrsSpecialDevice>; MAX_IVRS_SPECIAL_DEVICES],
+    count: usize,
+}
+
+/// Why the I/O APICs cannot all be tied to an IVRS requester ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoApicSourceError {
+    /// The MADT listed more I/O APICs than were kept.
+    MadtIncomplete,
+    /// No I/O APIC at all.
+    NoIoApic,
+    /// This MADT I/O APIC ID has no IVRS special entry (Linux v6.12
+    /// `check_ioapic_information`: "IOAPIC[id] not in IVRS table").
+    NotInIvrs(u8),
+    /// No I/O APIC uses the southbridge requester ID 00:14.0 on
+    /// segment 0 (Linux: "No southbridge IOAPIC found").
+    NoSouthbridgeIoApic,
+}
+
+// Read by the boot walk; the host tests read the fields directly.
+#[cfg_attr(test, allow(dead_code))]
+impl IvrsSpecialDevices {
+    pub const fn empty() -> Self {
+        Self {
+            devices: [None; MAX_IVRS_SPECIAL_DEVICES],
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, device: IvrsSpecialDevice) -> Result<(), TableError> {
+        if self
+            .iter()
+            .any(|known| known.variety == device.variety && known.handle == device.handle)
+        {
+            return Err(TableError::InvalidIvrs);
+        }
+        let slot = self.devices.get_mut(self.count).ok_or(TableError::InvalidIvrs)?;
+        *slot = Some(device);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Add another block's special devices; a (variety, handle) seen
+    /// in an earlier block, or overflow, refuses.
+    pub fn merge(&mut self, other: &IvrsSpecialDevices) -> Result<(), TableError> {
+        for device in other.iter() {
+            self.push(device)?;
+        }
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = IvrsSpecialDevice> + '_ {
+        self.devices[..self.count].iter().flatten().copied()
+    }
+
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Tie every MADT I/O APIC to its IVRS special entry, as Linux
+    /// v6.12 `check_ioapic_information` does before it enables
+    /// interrupt remapping: each ID must be listed, and one I/O APIC
+    /// must use the southbridge requester ID on segment 0. Returns
+    /// how many were tied. Only then can a remapping table for that
+    /// requester ID carry the I/O APIC's interrupts.
+    pub fn ioapic_sources(&self, madt: &MadtSummary) -> Result<usize, IoApicSourceError> {
+        let ids = madt.io_apic_ids().ok_or(IoApicSourceError::MadtIncomplete)?;
+        if ids.is_empty() {
+            return Err(IoApicSourceError::NoIoApic);
+        }
+        let mut southbridge = false;
+        for &id in ids {
+            let source = self
+                .iter()
+                .find(|device| device.variety == IvrsSpecialVariety::IoApic && device.handle == id)
+                .ok_or(IoApicSourceError::NotInIvrs(id))?;
+            southbridge |=
+                source.segment == 0 && source.device_id == IVRS_SOUTHBRIDGE_IOAPIC_DEVICE_ID;
+        }
+        if !southbridge {
+            return Err(IoApicSourceError::NoSouthbridgeIoApic);
+        }
+        Ok(ids.len())
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvrsIsolationGroup {
@@ -1627,6 +1776,43 @@ impl IvrsHardwareBlock<'_> {
 
     pub const fn segment(&self) -> u16 {
         self.segment
+    }
+
+    /// The IVHD special-device entries (type 0x48, Linux v6.12
+    /// `IVHD_DEV_SPECIAL` / ACPICA `acpi_ivrs_device8c`) of this block,
+    /// after validating the whole entry list. Byte 4 is the handle
+    /// (the I/O APIC or HPET ID), bytes 5..7 the requester ID, byte 7
+    /// the variety (1 I/O APIC, 2 HPET); QEMU 8.2.2 `build_amd_iommu`
+    /// writes the same layout. Any other variety refuses (Linux
+    /// `add_special_device` returns -EINVAL), as does the same
+    /// (variety, handle) twice or more entries than fit.
+    pub fn special_devices(&self) -> Result<IvrsSpecialDevices, TableError> {
+        self.scan(None, false)?;
+        let mut specials = IvrsSpecialDevices::empty();
+        let mut cursor = 0;
+        while cursor < self.device_entries.len() {
+            let entry = &self.device_entries[cursor..];
+            if entry[0] == 0x00 {
+                break;
+            }
+            if entry[0] == IVHD_SPECIAL_DEVICE {
+                let variety = match entry[7] {
+                    1 => IvrsSpecialVariety::IoApic,
+                    2 => IvrsSpecialVariety::Hpet,
+                    _ => return Err(TableError::InvalidIvrs),
+                };
+                specials.push(IvrsSpecialDevice {
+                    variety,
+                    handle: entry[4],
+                    segment: self.segment,
+                    device_id: u16::from_le_bytes([entry[5], entry[6]]),
+                    unit_base: self.register_base,
+                })?;
+            }
+            // scan() accepted every kind: bit 6 marks the 8-byte ones.
+            cursor += if entry[0] & 0x40 != 0 { 8 } else { 4 };
+        }
+        Ok(specials)
     }
 
     /// Validate the complete device-entry list and check whether it covers
@@ -1766,9 +1952,9 @@ impl IvrsHardwareBlock<'_> {
                         }
                     }
                     // 0x05/0x46/0x47/0x48 carry requesters this
-                    // resolver does not interpret (0x46/0x47/0x48
-                    // are the APM variable-range triple; their
-                    // layout is not guessed here). They never
+                    // resolver does not enumerate (0x46/0x47 are the
+                    // extended select/range, 0x48 a special I/O APIC
+                    // or HPET read by `special_devices`). They never
                     // match and always taint completeness.
                     0x05 | 0x46 | 0x47 | 0x48 => scan.saw_unenumerated = true,
                     _ => {}
@@ -1806,9 +1992,10 @@ impl IvrsHardwareBlock<'_> {
 /// Blocks sharing `(segment, register_base)` are one physical
 /// unit split across IVHD headers: their scans merge (members,
 /// overflow, taints) before resolution. Entry kinds this
-/// resolver does not interpret (0x05/0x46/0x47/0x48, including
-/// the APM variable-range triple whose layout is not guessed
-/// here) taint completeness in their own unit; the same kinds
+/// resolver does not enumerate (0x05, the extended select and
+/// range 0x46/0x47, and the special devices 0x48 that
+/// [`IvrsHardwareBlock::special_devices`] reads) taint
+/// completeness in their own unit; the same kinds
 /// in *any* same-segment unit block `All`/unclaimed outcomes
 /// as `AmbiguousIvrsClaim`, since an alias pair there could
 /// name the queried device. Every block is parse-validated
@@ -2247,6 +2434,7 @@ mod tests {
         assert_eq!(info.io_apics, 1);
         assert_eq!(info.entries, 3);
         assert_eq!(info.io_apic_bases(), Some(&[0xfec0_0000u64][..]));
+        assert_eq!(info.io_apic_ids(), Some(&[2u8][..]));
     }
 
     #[test]
@@ -2275,6 +2463,10 @@ mod tests {
         let over = build(MAX_RECORDED_IO_APICS + 1);
         assert_eq!(over.io_apics, MAX_RECORDED_IO_APICS + 1);
         assert_eq!(over.io_apic_bases(), None);
+        assert_eq!(over.io_apic_ids(), None);
+        let ids = kept.io_apic_ids().unwrap();
+        assert!(ids.iter().enumerate().all(|(index, &id)| id == index as u8));
+        assert_eq!(ids.len(), MAX_RECORDED_IO_APICS);
     }
 
     /// An HPET table as QEMU 8.2.2 `build_hpet` writes it: block ID
@@ -2341,6 +2533,7 @@ mod tests {
             io_apics: 0,
             entries: 1,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+            io_apic_ids: [0; MAX_RECORDED_IO_APICS],
         };
         let mut owned = OwnedWindows::from_madt(&madt);
         owned.add_hpet(0xfed0_0000);
@@ -2377,6 +2570,7 @@ mod tests {
             io_apics: 0,
             entries: 1,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+            io_apic_ids: [0; MAX_RECORDED_IO_APICS],
         };
         // QEMU's tpm-tis: TPM2 start method 6 with a zero address.
         let fifo = parse_tpm2(&parse_sdt(&tpm2(4, 76, 6, 0)).unwrap()).unwrap();
@@ -2433,6 +2627,7 @@ mod tests {
             io_apics: 1,
             entries: 2,
             io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+            io_apic_ids: [0; MAX_RECORDED_IO_APICS],
         };
         madt.io_apic_bases[0] = 0xfec0_0000;
         let mut owned = OwnedWindows::from_madt(&madt);
@@ -3379,9 +3574,165 @@ mod tests {
         assert_eq!(group.claim.register_base, 0x3000);
     }
 
+    /// An IVHD special entry: type 0x48, then handle, requester ID and
+    /// variety in the extended dword.
+    fn special(handle: u8, device_id: u16, variety: u8) -> [u8; 8] {
+        let id = device_id.to_le_bytes();
+        [0x48, 0, 0, 0, handle, id[0], id[1], variety]
+    }
+
+    fn madt_with_io_apics(ids: &[u8]) -> MadtSummary {
+        let mut madt = MadtSummary {
+            local_apic_phys: 0xfee0_0000,
+            flags: 0,
+            enabled_lapic: 1,
+            enabled_x2apic: 0,
+            online_capable: 0,
+            io_apics: ids.len(),
+            entries: 1 + ids.len(),
+            io_apic_bases: [0; MAX_RECORDED_IO_APICS],
+            io_apic_ids: [0; MAX_RECORDED_IO_APICS],
+        };
+        for (slot, &id) in madt.io_apic_ids.iter_mut().zip(ids) {
+            *slot = id;
+        }
+        madt
+    }
+
+    fn specials_of(bytes: &[u8]) -> Result<IvrsSpecialDevices, TableError> {
+        let table = parse_sdt(bytes).unwrap();
+        let mut all = IvrsSpecialDevices::empty();
+        for block in ivrs_hardware_blocks(&table).unwrap() {
+            all.merge(&block?.special_devices()?)?;
+        }
+        Ok(all)
+    }
+
+    #[test]
+    fn ivrs_special_entry_reads_qemu_southbridge_ioapic() {
+        // QEMU 8.2.2 build_amd_iommu with intremap=on:
+        // (1 << 56) | (IOAPIC_SB_DEVID << 40) | 0x48, little endian.
+        let qemu = ((1u64 << 56) | ((0x14u64 << 3) << 40) | 0x48).to_le_bytes();
+        assert_eq!(qemu, special(0, 0x00a0, 1));
+        let mut entries = vec![0x01, 0, 0, 0];
+        entries.extend_from_slice(&qemu);
+        entries.extend_from_slice(&special(7, 0x00a8, 2));
+        let specials = specials_of(&ivrs_bytes(&[(0, 0xfed8_0000, &entries)])).unwrap();
+        assert_eq!(specials.len(), 2);
+        let devices: Vec<_> = specials.iter().collect();
+        assert_eq!(devices[0].variety(), IvrsSpecialVariety::IoApic);
+        assert_eq!(devices[0].handle(), 0);
+        assert_eq!(devices[0].device_id(), IVRS_SOUTHBRIDGE_IOAPIC_DEVICE_ID);
+        assert_eq!(devices[0].segment(), 0);
+        assert_eq!(devices[0].unit_base(), 0xfed8_0000);
+        assert_eq!(devices[1].variety(), IvrsSpecialVariety::Hpet);
+        assert_eq!(devices[1].handle(), 7);
+        assert_eq!(devices[1].device_id(), 0x00a8);
+        // The QEMU table's one I/O APIC (MADT ID 0) is tied.
+        assert_eq!(specials.ioapic_sources(&madt_with_io_apics(&[0])), Ok(1));
+
+        // An entry after End is padding, not a special device.
+        let mut padded = vec![0x00, 0, 0, 0];
+        padded.extend_from_slice(&special(0, 0x00a0, 1));
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &padded)])).unwrap().len(), 0);
+        // A special entry on another segment keeps that segment.
+        let other = specials_of(&ivrs_bytes(&[(3, 0x1000, &special(0, 0x00a0, 1))])).unwrap();
+        assert_eq!(other.iter().next().unwrap().segment(), 3);
+    }
+
+    #[test]
+    fn ivrs_special_entries_refuse_unknown_duplicate_or_too_many() {
+        for variety in [0u8, 3, 0xff] {
+            assert_eq!(
+                specials_of(&ivrs_bytes(&[(0, 0x1000, &special(0, 0x00a0, variety))])),
+                Err(TableError::InvalidIvrs)
+            );
+        }
+        // The same I/O APIC twice, in one block or across two.
+        let mut twice = special(0, 0x00a0, 1).to_vec();
+        twice.extend_from_slice(&special(0, 0x00a8, 1));
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &twice)])), Err(TableError::InvalidIvrs));
+        let one = special(0, 0x00a0, 1);
+        assert_eq!(
+            specials_of(&ivrs_bytes(&[(0, 0x1000, &one), (0, 0x2000, &one)])),
+            Err(TableError::InvalidIvrs)
+        );
+        // The same handle as I/O APIC and HPET is two devices.
+        let mut both = special(0, 0x00a0, 1).to_vec();
+        both.extend_from_slice(&special(0, 0x00a8, 2));
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &both)])).unwrap().len(), 2);
+        // One more than fits refuses; exactly the limit is kept.
+        let many = |count: usize| {
+            let mut entries = Vec::new();
+            for handle in 0..count {
+                entries.extend_from_slice(&special(handle as u8, 0x00a0, 1));
+            }
+            entries
+        };
+        let full = many(MAX_IVRS_SPECIAL_DEVICES);
+        assert_eq!(
+            specials_of(&ivrs_bytes(&[(0, 0x1000, &full)])).unwrap().len(),
+            MAX_IVRS_SPECIAL_DEVICES
+        );
+        let over = many(MAX_IVRS_SPECIAL_DEVICES + 1);
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &over)])), Err(TableError::InvalidIvrs));
+        // A malformed list refuses before any special entry is read.
+        let mut broken = special(0, 0x00a0, 1).to_vec();
+        broken.extend_from_slice(&[0x03, 0, 0x20, 0]);
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &broken)])), Err(TableError::InvalidIvrs));
+        let mut truncated = special(0, 0x00a0, 1).to_vec();
+        truncated.extend_from_slice(&[0x48, 0, 0, 0]);
+        assert_eq!(specials_of(&ivrs_bytes(&[(0, 0x1000, &truncated)])), Err(TableError::InvalidIvrs));
+    }
+
+    #[test]
+    fn every_madt_ioapic_must_have_an_ivrs_source_and_one_the_southbridge() {
+        let sb = IVRS_SOUTHBRIDGE_IOAPIC_DEVICE_ID;
+        let build = |entries: &[[u8; 8]]| {
+            let flat: Vec<u8> = entries.iter().flatten().copied().collect();
+            specials_of(&ivrs_bytes(&[(0, 0x1000, &flat)])).unwrap()
+        };
+        let two = build(&[special(0, sb, 1), special(1, 0x00a1, 1)]);
+        assert_eq!(two.ioapic_sources(&madt_with_io_apics(&[0, 1])), Ok(2));
+        assert_eq!(two.ioapic_sources(&madt_with_io_apics(&[1, 0])), Ok(2));
+        assert_eq!(two.ioapic_sources(&madt_with_io_apics(&[0])), Ok(1));
+        assert_eq!(
+            two.ioapic_sources(&madt_with_io_apics(&[0, 2])),
+            Err(IoApicSourceError::NotInIvrs(2))
+        );
+        assert_eq!(
+            two.ioapic_sources(&madt_with_io_apics(&[1])),
+            Err(IoApicSourceError::NoSouthbridgeIoApic)
+        );
+        assert_eq!(two.ioapic_sources(&madt_with_io_apics(&[])), Err(IoApicSourceError::NoIoApic));
+        // An HPET with the I/O APIC's ID does not stand in for it.
+        let hpet = build(&[special(0, sb, 2)]);
+        assert_eq!(
+            hpet.ioapic_sources(&madt_with_io_apics(&[0])),
+            Err(IoApicSourceError::NotInIvrs(0))
+        );
+        // The southbridge ID on another segment is not the southbridge.
+        let flat = special(0, sb, 1);
+        let far = specials_of(&ivrs_bytes(&[(1, 0x1000, &flat)])).unwrap();
+        assert_eq!(
+            far.ioapic_sources(&madt_with_io_apics(&[0])),
+            Err(IoApicSourceError::NoSouthbridgeIoApic)
+        );
+        // Nothing listed at all.
+        assert_eq!(
+            IvrsSpecialDevices::empty().ioapic_sources(&madt_with_io_apics(&[0])),
+            Err(IoApicSourceError::NotInIvrs(0))
+        );
+        // More I/O APICs than the MADT summary kept.
+        let mut overflowing = madt_with_io_apics(&[0]);
+        overflowing.io_apics = MAX_RECORDED_IO_APICS + 1;
+        assert_eq!(two.ioapic_sources(&overflowing), Err(IoApicSourceError::MadtIncomplete));
+    }
+
     #[test]
     fn ivrs_group_taints_unenumerated_entries_and_merges_duplicate_bases() {
-        // APM variable-range triple (0x46/0x47/0x48): never matched,
+        // Extended select/range and a special entry (0x46/0x47/0x48):
+        // never matched by the group resolver,
         // never enumerated — completeness is tainted, and with no
         // other claimant the outcome is blocked as ambiguous.
         let variable: &[u8] = &[

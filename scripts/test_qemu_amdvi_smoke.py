@@ -65,7 +65,8 @@ class TestAmdViSmoke(unittest.TestCase):
                 "claim=specific source=ivrs")
     # Serial order of a real run: detection and endpoint, the proof, the
     # detach and id release, then the unit's shutdown proof and frames.
-    COMPLETE = [ENDPOINT, UNIT, smoke.DETECT,
+    COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
+                ENDPOINT, UNIT, smoke.DETECT,
                 "WOLFOS_ACPI_IVRS_OK sample",
                 "WOLFOS_QEMU_AMDVI_REGS sample",
                 smoke.DEFAULT_DENY,
@@ -203,6 +204,35 @@ class TestAmdViSmoke(unittest.TestCase):
             replace("blocked=255", "blocked=254"),
             replace("covered=256", "covered=128"),
             [*self.COMPLETE, smoke.DEFAULT_DENY.replace("untranslated=0", "untranslated=3")],
+        ]
+        for lines in bad:
+            with self.subTest(lines=lines):
+                self.assertEqual(self.run_with_serial(lines), 1)
+
+    def test_the_ioapic_must_be_tied_to_its_ivrs_source_before_the_proof(self):
+        def replace(line, old, new):
+            return [entry.replace(old, new) if entry == line else entry
+                    for entry in self.COMPLETE]
+
+        late = [entry for entry in self.COMPLETE if entry != smoke.IOAPIC_SOURCES]
+        late.insert(late.index("WOLFOS_QEMU_AMDVI_REGS sample") + 1, smoke.IOAPIC_SOURCES)
+        swapped = [*self.COMPLETE]
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        bad = [
+            late,
+            swapped,
+            [*self.COMPLETE, smoke.IOAPIC_SOURCES],
+            [*self.COMPLETE, smoke.IVRS_SPECIAL],
+            [smoke.IVRS_SPECIAL.replace("index=0", "index=1"), *self.COMPLETE],
+            [*self.COMPLETE, "WOLFOS_ACPI_IVRS_SPECIAL_ERROR unit=0xfed80000 InvalidIvrs"],
+            replace(smoke.IVRS_SPECIAL, "0000:00:14.0", "0000:00:14.1"),
+            replace(smoke.IVRS_SPECIAL, "variety=ioapic", "variety=hpet"),
+            replace(smoke.IVRS_SPECIAL, "handle=0", "handle=1"),
+            replace(smoke.IVRS_SPECIAL, "intremap=0", "intremap=1"),
+            replace(smoke.IOAPIC_SOURCES, "status=complete", "status=incomplete"),
+            replace(smoke.IOAPIC_SOURCES, "tied=1", "tied=0"),
+            replace(smoke.IOAPIC_SOURCES, "hpets=0", "hpets=1"),
+            replace(smoke.IOAPIC_SOURCES, "intremap=0", "intremap=1"),
         ]
         for lines in bad:
             with self.subTest(lines=lines):
