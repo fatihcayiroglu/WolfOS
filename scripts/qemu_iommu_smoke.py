@@ -99,6 +99,28 @@ FRAMES_IDENTIFIED_FIELDS = re.compile(
 PROGRAM_TABLES = re.compile(rf"{PROGRAM} root=(0x[0-9a-f]{{1,16}}) context=(0x[0-9a-f]{{1,16}}) ")
 
 
+# ADR-0192: the supervisor's register readback against EDU's BAR0. The
+# identification register (0x010000ed in QEMU 8.2.2 hw/misc/edu.c) must
+# match through the function's own decoding BAR, and each refusal must
+# fire: decode off, a wrong expected value, a window that is not the BAR,
+# an offset past the window. Two reads for the match and two for the
+# mismatch, none for any refusal before the reads.
+REGISTER_READBACK = re.compile(
+    r"WOLFOS_REGISTER_READBACK edu=00:02\.0 decode_on_entry=([01]) decode_off_refused=1 "
+    r"matched=1 mismatch_refused=1 foreign_window_refused=1 overlong_refused=1 "
+    r"mmio_reads=4 command_restored=1"
+)
+
+
+def validate_register_readback(output: str) -> bool:
+    lines = output.splitlines()
+    readbacks = [i for i, line in enumerate(lines) if line.startswith("WOLFOS_REGISTER_READBACK")]
+    registers = [i for i, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    return (len(readbacks) == 1 and len(registers) == 1
+            and REGISTER_READBACK.fullmatch(lines[readbacks[0]]) is not None
+            and readbacks[0] < registers[0])
+
+
 def validate_frames_identified(output: str) -> bool:
     """ADR-0169: before any line that reports hardware programming or
     DMA, the kernel proved once, against the physical frame allocator,
@@ -589,6 +611,7 @@ def main(argv=None) -> int:
             or not validate_domain_retired(output)
             or not validate_endpoint_resolved(output)
             or not validate_frames_identified(output)
+            or not validate_register_readback(output)
             or not validate_shutdown(output)
             or not validate_interrupt_remapping(output)
             or not validate_translation_under_ir(output)
@@ -615,7 +638,9 @@ def main(argv=None) -> int:
           "blocked once that IRTE was removed, a second EDU domain attached, translated, revoked with a stale-read fault, "
           "detached with a context-not-present fault and released, all through queued "
           "invalidation, translation switched off with remapping kept; remapping verified "
-          "disabled; the unit owner's shutdown proof revoked its root token.")
+          "disabled; the unit owner's shutdown proof revoked its root token; the driver register "
+          "readback matched EDU's identification register through its own BAR0 and refused "
+          "decode-off, mismatch, foreign-window and overlong checks.")
     return 0
 
 

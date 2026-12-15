@@ -1,6 +1,6 @@
 # ADR-0192: The registers step is read back through the function's own memory BAR
 
-Status: Accepted (draft PR; host tests only; no QEMU or physical hardware)
+Status: Accepted (draft PR; host tests and a QEMU EDU smoke; no physical hardware)
 
 ## Context
 
@@ -84,6 +84,17 @@ said so without the device agreeing", not "the driver is correct".
   nothing). `ledger.owns(window)` is already implied by `memory_of`, which
   checks the same ledger id and generation. Both are kept as defence in
   depth.
-- No QEMU smoke and no physical hardware. There is no production caller:
-  `MmioRead32` has no kernel implementation yet, and no driver loads while
-  the trusted key lists are empty and DMA isolation evidence denies all.
+- QEMU (`make qemu-iommu-smoke`, emulator only): `verify_registers` runs
+  against QEMU's EDU device while its BAR0 page is mapped uncached. It reads
+  config space through legacy mechanism #1 and the identification register
+  at BAR0 offset 0 (0x010000ed in QEMU 8.2.2 `hw/misc/edu.c`, case 0x00).
+  The stage turns Memory Space Enable off and on, on EDU only and with bus
+  mastering off, and then restores the command word the firmware left. The
+  checker requires one `WOLFOS_REGISTER_READBACK` line before the VT-d
+  register snapshot, with all of these: decode off refused with no MMIO
+  read, a match, a mismatch reporting 0x010000ed, a window other than the
+  BAR refused, an offset past the window refused, exactly 4 MMIO reads, and
+  the command word restored. The QEMU-only reader is not a production
+  `MmioRead32`.
+- No physical hardware. There is no production caller: no driver loads
+  while the trusted key lists are empty and DMA isolation evidence denies all.

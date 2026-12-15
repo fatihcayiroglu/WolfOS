@@ -1254,6 +1254,8 @@ mod group_audit;
 #[allow(dead_code)]
 #[path = "driver_security/register_readback.rs"]
 mod register_readback;
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) use register_readback::qemu_edu_readback;
 
 /// PCIe capability walk and ACS path policy (ADR-0126). Pure and
 /// read-only; no production caller and no ECAM reader yet, so the

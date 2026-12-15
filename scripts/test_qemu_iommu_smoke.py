@@ -82,6 +82,11 @@ UNDER_IR_LINES = (smoke.QI_ATTACH_LINE, smoke.TE_UNDER_IR, smoke.QI_COPY, smoke.
                   QI_STALE_LINE, QI_DETACHED_LINE, smoke.QI_RETIRED, smoke.TE_OFF_LINE)
 UNDER_IR = "\n".join(UNDER_IR_LINES)
 
+READBACK_LINE = (
+    "WOLFOS_REGISTER_READBACK edu=00:02.0 decode_on_entry=1 decode_off_refused=1 matched=1 "
+    "mismatch_refused=1 foreign_window_refused=1 overlong_refused=1 mmio_reads=4 command_restored=1"
+)
+
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
@@ -91,6 +96,7 @@ WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
 {ENDPOINT_LINE}
+{READBACK_LINE}
 WOLFOS_QEMU_IOMMU_REGS version=0x10 cap=0x... ecap=0x... acpi_width=48
 WOLFOS_BOOT_OK
 WOLFOS_QEMU_IOMMU_CAPS_OK version=16 cap=... ecap=...
@@ -647,6 +653,29 @@ class TestIommuSmoke(unittest.TestCase):
                 COMPLETE_SERIAL.replace(FRAMES_LINE, FRAMES_LINE.replace(old, new))), 1, new)
         self.assertEqual(self.run_with_serial(
             COMPLETE_SERIAL.replace(FRAMES_LINE, FRAMES_LINE + " extra=1")), 1)
+
+    def test_register_readback_is_required_once_before_the_unit_registers(self):
+        self.assertTrue(smoke.validate_register_readback(COMPLETE_SERIAL))
+        # Firmware may leave decode off; the stage turns it on itself.
+        off = COMPLETE_SERIAL.replace("decode_on_entry=1", "decode_on_entry=0")
+        self.assertEqual(self.run_with_serial(off), 0)
+        self.assertNotEqual(self.run_with_serial(COMPLETE_SERIAL.replace(READBACK_LINE + "\n", "")), 0)
+        for field in ("decode_off_refused", "matched", "mismatch_refused",
+                      "foreign_window_refused", "overlong_refused", "command_restored"):
+            broken = COMPLETE_SERIAL.replace(f"{field}=1", f"{field}=0")
+            self.assertNotEqual(self.run_with_serial(broken), 0, field)
+        for reads in ("0", "2", "6"):
+            broken = COMPLETE_SERIAL.replace("mmio_reads=4", f"mmio_reads={reads}")
+            self.assertNotEqual(self.run_with_serial(broken), 0, reads)
+        other = COMPLETE_SERIAL.replace("edu=00:02.0 decode_on_entry", "edu=00:03.0 decode_on_entry")
+        self.assertNotEqual(self.run_with_serial(other), 0)
+        twice = COMPLETE_SERIAL.replace(READBACK_LINE, READBACK_LINE + "\n" + READBACK_LINE)
+        self.assertNotEqual(self.run_with_serial(twice), 0)
+        late = COMPLETE_SERIAL.replace(READBACK_LINE + "\n", "").replace(
+            "WOLFOS_BOOT_OK", "WOLFOS_BOOT_OK\n" + READBACK_LINE)
+        self.assertNotEqual(self.run_with_serial(late), 0)
+        trailing = COMPLETE_SERIAL.replace(READBACK_LINE, READBACK_LINE + " extra=1")
+        self.assertNotEqual(self.run_with_serial(trailing), 0)
 
     def test_wrong_debug_exit_code_fails(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL, returncode=1), 1)

@@ -206,6 +206,120 @@ pub(super) fn verify_registers(
     Ok(())
 }
 
+/// The value QEMU 8.2.2's EDU device serves at BAR0 offset 0x00
+/// (`hw/misc/edu.c`, `edu_mmio_read`, case 0x00).
+#[cfg(feature = "qemu-iommu-smoke")]
+const QEMU_EDU_IDENTIFICATION: u32 = 0x0100_00ed;
+
+/// Config reads through legacy mechanism #1 only. No extended space is
+/// reachable, which the readback never asks for.
+#[cfg(feature = "qemu-iommu-smoke")]
+struct LegacyConfig;
+
+#[cfg(feature = "qemu-iommu-smoke")]
+impl PciConfigRead for LegacyConfig {
+    type Port = crate::ecam_window::MappedFunction;
+
+    fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+        if segment != 0 || device >= 32 || function >= 8 || offset & 3 != 0 {
+            return u32::MAX;
+        }
+        crate::pci::legacy_read_u32(crate::pci::PciAddress { bus, device, function }, offset)
+    }
+
+    fn with_port<R>(
+        &self,
+        _segment: u16,
+        _bus: u8,
+        _device: u8,
+        _function: u8,
+        _check: impl FnOnce(&Self::Port) -> R,
+    ) -> Option<R> {
+        None
+    }
+}
+
+/// One mapped 4 KiB page of a memory BAR. Reads outside the page, or
+/// unaligned, are refused; every read is counted.
+#[cfg(feature = "qemu-iommu-smoke")]
+struct MappedPage {
+    physical: u64,
+    mapped: *const u8,
+    reads: core::cell::Cell<u32>,
+}
+
+#[cfg(feature = "qemu-iommu-smoke")]
+impl MmioRead32 for MappedPage {
+    fn read_u32(&self, physical: u64) -> Option<u32> {
+        let offset = physical.checked_sub(self.physical)?;
+        if offset > 0x1000 - 4 || offset & 3 != 0 {
+            return None;
+        }
+        self.reads.set(self.reads.get() + 1);
+        // SAFETY: the caller mapped this page uncached, with no alias, for
+        // the whole call; the offset stays inside it and is aligned.
+        Some(u32::from_le(unsafe { self.mapped.add(offset as usize).cast::<u32>().read_volatile() }))
+    }
+}
+
+/// What the QEMU EDU readback stage measured.
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) struct EduReadback {
+    pub decode_off_refused: bool,
+    pub matched: bool,
+    pub mismatch_refused: bool,
+    pub foreign_window_refused: bool,
+    pub overlong_refused: bool,
+    pub mmio_reads: u32,
+}
+
+/// QEMU-only (ADR-0192): runs `verify_registers` against EDU's BAR0. The
+/// caller has mapped exactly the first page of BAR0 at `mapped`, and calls
+/// `set_decode(false)` / `set_decode(true)` to turn Memory Space Enable off
+/// and on (returning whether the write read back). Nothing here writes a
+/// device register.
+#[cfg(feature = "qemu-iommu-smoke")]
+pub(crate) fn qemu_edu_readback(
+    bus: u8,
+    device: u8,
+    function: u8,
+    bar0: u64,
+    mapped: *const u8,
+    mut set_decode: impl FnMut(bool) -> bool,
+) -> Option<EduReadback> {
+    let page = MappedPage { physical: bar0, mapped, reads: core::cell::Cell::new(0) };
+    let verify = |base: u64, length: u64, checks: &[RegisterCheck]| {
+        verify_registers(&LegacyConfig, &page, 0, bus, device, function, base, length, checks)
+    };
+    let identification = [RegisterCheck { offset: 0, mask: u32::MAX, expected: QEMU_EDU_IDENTIFICATION }];
+    let wrong = [RegisterCheck { offset: 0, mask: u32::MAX, expected: QEMU_EDU_IDENTIFICATION ^ 1 }];
+    let beyond = [RegisterCheck { offset: 0x1000, mask: u32::MAX, expected: QEMU_EDU_IDENTIFICATION }];
+
+    if !set_decode(false) {
+        return None;
+    }
+    let decode_off_refused = verify(bar0, 0x1000, &identification) == Err(RegisterRefusal::MemoryDecodeOff)
+        && page.reads.get() == 0;
+    if !set_decode(true) {
+        return None;
+    }
+    let matched = verify(bar0, 0x1000, &identification) == Ok(());
+    let mismatch_refused = verify(bar0, 0x1000, &wrong)
+        == Err(RegisterRefusal::Mismatch { index: 0, read: QEMU_EDU_IDENTIFICATION });
+    let before = page.reads.get();
+    let foreign_window_refused = verify(bar0 + 0x1000, 0x1000, &identification) == Err(RegisterRefusal::WindowNotOwnBar);
+    let overlong_refused = verify(bar0, 0x1000, &beyond) == Err(RegisterRefusal::CheckInvalid { index: 0 });
+    let untouched = page.reads.get() == before;
+    Some(EduReadback {
+        decode_off_refused,
+        matched,
+        mismatch_refused,
+        foreign_window_refused: foreign_window_refused && untouched,
+        overlong_refused: overlong_refused && untouched,
+        mmio_reads: page.reads.get(),
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod fake {
     use super::MmioRead32;
