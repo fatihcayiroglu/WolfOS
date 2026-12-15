@@ -979,6 +979,9 @@ test:
 	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
 	$(OUT)/display_driver_policy_tests
 	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin boot-image-check-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
 	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
