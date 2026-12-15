@@ -717,6 +717,9 @@ fn authorize_selected<const N: usize>(
     let Some(dma) = DmaIsolationEvidence::from_validated_runtime(bundle) else {
         return Err(DriverError::IsolationUnavailable);
     };
+    if !dma.permits_dma_for(binding.location) {
+        return Err(DriverError::IsolationUnavailable);
+    }
     let evidence = AuthorizationEvidence {
         exact_registry_match: true,
         manifest_integrity_verified: true,
@@ -903,6 +906,10 @@ pub struct DmaIsolationEvidence {
     device_group_isolated: bool,
     device_domain_attached: bool,
     mappings_validated: bool,
+    /// The one PCI function these properties were measured for. Evidence
+    /// is never transferable: a gate admits a function only with evidence
+    /// measured for that exact function (ADR-0203).
+    subject: Option<PciLocation>,
 }
 
 impl DmaIsolationEvidence {
@@ -914,9 +921,12 @@ impl DmaIsolationEvidence {
             device_group_isolated: false,
             device_domain_attached: false,
             mappings_validated: false,
+            subject: None,
         }
     }
 
+    /// Every property holds for the function the evidence names. Evidence
+    /// naming no function never permits DMA.
     pub const fn permits_dma(self) -> bool {
         self.remapping_table_valid
             && self.iommu_unit_enabled
@@ -924,6 +934,29 @@ impl DmaIsolationEvidence {
             && self.device_group_isolated
             && self.device_domain_attached
             && self.mappings_validated
+            && self.subject.is_some()
+    }
+
+    /// The function this evidence was measured for, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn measured_for(self) -> Option<PciLocation> {
+        self.subject
+    }
+
+    /// [`Self::permits_dma`], and measured for exactly `location`. Both
+    /// admission paths use this check, so neither can admit one function
+    /// on another function's evidence.
+    pub const fn permits_dma_for(self, location: PciLocation) -> bool {
+        self.permits_dma()
+            && match self.subject {
+                Some(subject) => {
+                    subject.segment == location.segment
+                        && subject.bus == location.bus
+                        && subject.device == location.device
+                        && subject.function == location.function
+                }
+                None => false,
+            }
     }
 
     /// Evidence generated from actual IOMMU detection runtime state.
@@ -977,6 +1010,7 @@ impl DmaIsolationEvidence {
             device_group_isolated: true,
             device_domain_attached: true,
             mappings_validated: true,
+            subject: Some(bundle.location()),
         })
     }
 
@@ -1966,6 +2000,7 @@ mod rollback_ledger_tests {
             device_group_isolated: true,
             device_domain_attached: true,
             mappings_validated: true,
+            subject: Some(PciLocation { segment: 0, bus: 0, device: 2, function: 0 }),
         }
     }
 
@@ -2107,6 +2142,7 @@ mod tests {
             device_group_isolated: true,
             device_domain_attached: true,
             mappings_validated: true,
+            subject: Some(PciLocation { segment: 0, bus: 0, device: 2, function: 0 }),
         }
     }
 

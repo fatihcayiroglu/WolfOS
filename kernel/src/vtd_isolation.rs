@@ -12,7 +12,7 @@
 //! Only the legacy (non-scalable) table format and second-level translation
 //! are accepted. Pass-through and first-level contexts give no evidence.
 
-use super::DmaIsolationEvidence;
+use super::{DmaIsolationEvidence, PciLocation};
 
 pub const GSTS_TES: u32 = 1 << 31;
 pub const GSTS_RTPS: u32 = 1 << 30;
@@ -54,6 +54,9 @@ pub struct KernelDomain {
 /// Words read from one unit for one function.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VtdFunctionView {
+    /// The function these words were read for: the evidence derived from
+    /// them is valid for this function and no other.
+    pub function: PciLocation,
     /// Host physical address width of the platform, in bits.
     pub address_width: u8,
     pub gsts: u32,
@@ -150,6 +153,7 @@ pub const fn evidence(
         device_group_isolated: isolated,
         device_domain_attached: attached,
         mappings_validated: mappings,
+        subject: Some(view.function),
     }
 }
 
@@ -163,8 +167,11 @@ mod tests {
     const DOMAIN: u16 = 7;
     const ALL: u32 = GSTS_TES | GSTS_RTPS | GSTS_IRES | GSTS_IRTPS;
 
+    const FUNCTION: PciLocation = PciLocation { segment: 0, bus: 0, device: 2, function: 0 };
+
     fn view() -> VtdFunctionView {
         VtdFunctionView {
+            function: FUNCTION,
             address_width: 39,
             gsts: ALL,
             rtaddr: ROOT,
@@ -190,6 +197,26 @@ mod tests {
         let evidence = evidence(&view(), kernel());
         assert!(evidence.permits_dma());
         assert_eq!(evidence.first_missing(), None);
+    }
+
+    #[test]
+    fn live_evidence_is_valid_only_for_the_function_it_was_read_for() {
+        let evidence = evidence(&view(), kernel());
+        assert_eq!(evidence.measured_for(), Some(FUNCTION));
+        assert!(evidence.permits_dma_for(FUNCTION));
+        for other in [
+            PciLocation { segment: 1, ..FUNCTION },
+            PciLocation { bus: 1, ..FUNCTION },
+            PciLocation { device: 3, ..FUNCTION },
+            PciLocation { function: 1, ..FUNCTION },
+        ] {
+            assert!(!evidence.permits_dma_for(other), "{other:?}");
+        }
+        // Complete properties naming no function permit nothing.
+        let anonymous = DmaIsolationEvidence { subject: None, ..evidence };
+        assert!(!anonymous.permits_dma());
+        assert!(!anonymous.permits_dma_for(FUNCTION));
+        assert!(!DmaIsolationEvidence::denies_all().permits_dma_for(FUNCTION));
     }
 
     #[test]

@@ -64,7 +64,7 @@ use crate::dma_protection::{
     DmaAccess as PolicyAccess, DmaDomain, DmaMappingLease, DmaPermissions as PolicyPermissions,
     DomainIdAllocator, InvalidationCompletion, InvalidationRequest, PciDevice,
 };
-use crate::driver_security::DmaIsolationEvidence;
+use crate::driver_security::{DmaIsolationEvidence, PciLocation};
 use crate::driver_security::vtd_isolation::KernelDomain;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{
@@ -769,7 +769,12 @@ fn translated(
             unit_info.width,
             hhdm,
             &tables_phys,
-            (device.bus, device.device, device.function),
+            PciLocation {
+                segment: device.segment,
+                bus: device.bus,
+                device: device.device,
+                function: device.function,
+            },
             kernel,
         )))
     };

@@ -7,7 +7,7 @@
 //! evidence fails closed. Register values come from the caller, read from
 //! the unit's own window just before the call.
 
-use crate::driver_security::DmaIsolationEvidence;
+use crate::driver_security::{DmaIsolationEvidence, PciLocation};
 use crate::driver_security::vtd_isolation::{self, KernelDomain, VtdFunctionView};
 
 const PAGE_MASK: u64 = 0xfff;
@@ -30,14 +30,15 @@ pub fn observe(
     address_width: u8,
     hhdm: u64,
     owned: &[u64],
-    function: (u8, u8, u8),
+    function: PciLocation,
     kernel: Option<KernelDomain>,
 ) -> DmaIsolationEvidence {
-    let (bus, device, func) = function;
+    let (bus, device, func) = (function.bus, function.device, function.function);
     let owns = |table: u64| table != 0 && table & PAGE_MASK == 0 && owned.contains(&table);
     let root = rtaddr & !PAGE_MASK;
     let slot = usize::from(device) * 8 + usize::from(func);
     let mut view = VtdFunctionView {
+        function,
         address_width,
         gsts,
         rtaddr,

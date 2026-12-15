@@ -51,7 +51,7 @@ use x86_64::structures::idt::InterruptStackFrame;
 use x86_64::structures::paging::OffsetPageTable;
 
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
-use crate::driver_security::DmaIsolationEvidence;
+use crate::driver_security::{DmaIsolationEvidence, PciLocation};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::iommu_backend::{
     IommuMmioWindow, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS,
@@ -265,7 +265,8 @@ impl Unit<'_> {
             self.width,
             self.hhdm,
             &[],
-            (function.bus, function.device, function.function),
+            // run() refuses any unit outside segment 0.
+            PciLocation { segment: 0, bus: function.bus, device: function.device, function: function.function },
             None,
         ))
     }

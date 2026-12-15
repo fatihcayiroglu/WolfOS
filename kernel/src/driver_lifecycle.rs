@@ -1260,6 +1260,7 @@ mod tests {
                 device_group_isolated: true,
                 device_domain_attached: true,
                 mappings_validated: true,
+                subject: Some(DEVICE),
             },
         }
     }

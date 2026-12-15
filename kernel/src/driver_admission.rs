@@ -242,7 +242,7 @@ pub fn admit<'a, const N: usize>(
         Ok(verified) => verified,
         Err(error) => return refuse(signature_stage(error), error),
     };
-    if !request.dma.permits_dma() {
+    if !request.dma.permits_dma_for(candidate.location) {
         return refuse(AdmissionStage::Isolation, DriverError::IsolationUnavailable);
     }
     if let Err(error) = check_resource_request(candidate.location, request.resources) {
@@ -457,6 +457,10 @@ mod tests {
     }
 
     fn isolated() -> DmaIsolationEvidence {
+        isolated_for(CANDIDATE.location)
+    }
+
+    fn isolated_for(location: PciLocation) -> DmaIsolationEvidence {
         DmaIsolationEvidence {
             remapping_table_valid: true,
             iommu_unit_enabled: true,
@@ -464,6 +468,7 @@ mod tests {
             device_group_isolated: true,
             device_domain_attached: true,
             mappings_validated: true,
+            subject: Some(location),
         }
     }
 
@@ -996,7 +1001,7 @@ mod tests {
             &signed.registries(),
             AdmissionRequest {
                 candidate: twin,
-                ..request(Some(signed.package()), &shared_domain, isolated())
+                ..request(Some(signed.package()), &shared_domain, isolated_for(twin.location))
             },
             &mut ledger,
             &mut store,
@@ -1010,6 +1015,32 @@ mod tests {
         );
         first.withdraw(&mut ledger).unwrap();
         assert_ledger_empty(&mut ledger);
+    }
+
+    #[test]
+    fn evidence_measured_for_another_function_is_refused_before_anything_changes() {
+        let signed = Signed::new(4);
+        let mut ledger = ResourceLedger::<8>::new();
+        let mut store = Store::provisioned();
+        let neighbour = PciLocation { device: 5, ..LOCATION };
+        for dma in [isolated_for(neighbour), isolated_for(PciLocation { segment: 1, ..LOCATION })] {
+            let refusal = refused(admit(
+                &signed.registries(),
+                request(Some(signed.package()), &RESOURCES, dma),
+                &mut ledger,
+                &mut store,
+            ));
+            assert_eq!(
+                refusal,
+                Refusal { stage: AdmissionStage::Isolation, error: DriverError::IsolationUnavailable }
+            );
+        }
+        // Nothing was claimed and the release floor never moved.
+        assert_ledger_empty(&mut ledger);
+        assert_eq!((store.writes, store.commits), (0, 0));
+        // The same request with evidence for this function is admitted.
+        admit(&signed.registries(), request(Some(signed.package()), &RESOURCES, isolated()), &mut ledger, &mut store)
+            .expect("evidence for the candidate itself");
     }
 
     #[test]
