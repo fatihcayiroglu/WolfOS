@@ -36,6 +36,9 @@
 //! use, that previous commit also stays whole on disk until the next change
 //! commits. Mount reports the generation it found.
 //!
+//! A rename, replacing any file already under the new name, is one more
+//! directory-only transaction (ADR-0206).
+//!
 //! Not yet: subdirectories, fragmentation
 //! (a file needs one free run), concurrent access. No allocation, no unsafe.
 
@@ -630,6 +633,48 @@ impl Volume {
             .position(|e| e.used() && e.name() == name)
             .ok_or(Error::NotFound)?;
         entries[index] = Entry::EMPTY;
+        let directory_count = directory_blocks(&entries, self.block_size);
+        let directory = self.allocate(directory_count, None).ok_or(Error::NoSpace)?;
+        self.commit(dev, scratch, &entries, directory, directory_count)
+    }
+
+    /// Give `from` the name `to` in one transaction, replacing a file
+    /// already called `to` (ADR-0206). Only the directory changes: the
+    /// renamed file keeps its extent and CRC, and a replaced file's blocks
+    /// become free once the change commits. Power lost before that leaves
+    /// both names as they were. Renaming a file to its own name writes
+    /// nothing.
+    pub fn rename(
+        &mut self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        from: &str,
+        to: &str,
+    ) -> Result<(), Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        if !valid_name(to) {
+            return Err(Error::BadName);
+        }
+        let mut entries = self.entries;
+        let source = entries
+            .iter()
+            .position(|e| e.used() && e.name() == from)
+            .ok_or(Error::NotFound)?;
+        if from == to {
+            return Ok(());
+        }
+        if let Some(target) = entries.iter().position(|e| e.used() && e.name() == to) {
+            entries[target] = Entry::EMPTY;
+        }
+        let mut name_bytes = [0u8; NAME_BYTES];
+        name_bytes[..to.len()].copy_from_slice(to.as_bytes());
+        entries[source].name = name_bytes;
+        entries[source].name_len = to.len() as u8;
         let directory_count = directory_blocks(&entries, self.block_size);
         let directory = self.allocate(directory_count, None).ok_or(Error::NoSpace)?;
         self.commit(dev, scratch, &entries, directory, directory_count)
@@ -1351,6 +1396,107 @@ mod tests {
             |dev, volume, scratch| volume.remove(dev, scratch, "f8"),
         );
         assert_eq!(writes, 2);
+    }
+
+    #[test]
+    fn a_rename_moves_the_file_and_replaces_its_target() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(700, 1)).unwrap();
+        volume.write(&mut dev, &mut scratch, "b", &pattern(1300, 2)).unwrap();
+        let generation = volume.generation();
+        let free = volume.free_blocks();
+        // To a new name: only the directory and the superblock are written,
+        // the extent and CRC stay the same.
+        let extent = *volume.find("a").unwrap();
+        dev.writes.clear();
+        volume.rename(&mut dev, &mut scratch, "a", "renamed.txt").unwrap();
+        assert_eq!(dev.writes.len(), 2);
+        assert_eq!(volume.generation(), generation + 1);
+        assert!(volume.find("a").is_none());
+        let moved = *volume.find("renamed.txt").unwrap();
+        assert_eq!((moved.first, moved.count, moved.size, moved.crc), (extent.first, extent.count, extent.size, extent.crc));
+        assert_eq!(volume.free_blocks(), free);
+        assert_eq!(
+            snapshot(&mut dev),
+            vec![("b".into(), pattern(1300, 2)), ("renamed.txt".into(), pattern(700, 1))]
+        );
+        // Over an existing name: the target's blocks are free afterwards.
+        volume.rename(&mut dev, &mut scratch, "renamed.txt", "b").unwrap();
+        assert_eq!(volume.free_blocks(), free + 3);
+        assert_eq!(snapshot(&mut dev), vec![("b".into(), pattern(700, 1))]);
+        let remounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(remounted.files().count(), 1);
+        assert_eq!(remounted.generation(), generation + 2);
+        // The freed blocks are reused.
+        volume.write(&mut dev, &mut scratch, "d", &pattern(1500, 3)).unwrap();
+        assert_eq!(
+            snapshot(&mut dev),
+            vec![("b".into(), pattern(700, 1)), ("d".into(), pattern(1500, 3))]
+        );
+    }
+
+    #[test]
+    fn a_refused_rename_changes_nothing() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.write(&mut dev, &mut scratch, "a", b"one").unwrap();
+        let before = snapshot(&mut dev);
+        let generation = volume.generation();
+        dev.writes.clear();
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "missing", "b"), Err(Error::NotFound));
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "a", ""), Err(Error::BadName));
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "a", "a/b"), Err(Error::BadName));
+        assert_eq!(
+            volume.rename(&mut dev, &mut vec![0u8; BS / 2], "a", "b"),
+            Err(Error::Geometry)
+        );
+        // The same name: nothing to do, nothing written.
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "a", "a"), Ok(()));
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "b", "b"), Err(Error::NotFound));
+        assert!(dev.writes.is_empty());
+        assert_eq!(volume.generation(), generation);
+        // The last generation and a stale volume refuse before any write.
+        volume.generation = u64::MAX;
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "a", "b"), Err(Error::GenerationExhausted));
+        volume.generation = generation;
+        volume.stale = true;
+        assert_eq!(volume.rename(&mut dev, &mut scratch, "a", "b"), Err(Error::Remount));
+        assert!(dev.writes.is_empty());
+        assert_eq!(snapshot(&mut dev), before);
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_a_rename_and_a_rename_over() {
+        let setup = |dev: &mut Mem, v: &mut Volume, s: &mut [u8]| {
+            v.write(dev, s, "keep", &pattern(600, 9)).unwrap();
+            v.write(dev, s, "new", &pattern(1100, 4)).unwrap();
+            v.write(dev, s, "doc", &pattern(900, 5)).unwrap();
+        };
+        assert_eq!(
+            power_cut_everywhere(setup, |dev, v, s| v.rename(dev, s, "new", "fresh")),
+            2
+        );
+        // The replaced file's blocks stay whole until the rename commits.
+        assert_eq!(
+            power_cut_everywhere(setup, |dev, v, s| v.rename(dev, s, "new", "doc")),
+            2
+        );
+    }
+
+    #[test]
+    fn a_rename_over_the_last_entry_shrinks_the_directory() {
+        let (mut dev, mut volume, mut scratch) = fresh(160);
+        for n in 0..9 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[n]).unwrap();
+        }
+        assert_eq!(volume.directory_blocks, 2);
+        volume.rename(&mut dev, &mut scratch, "f0", "f8").unwrap();
+        assert_eq!(volume.directory_blocks, 1);
+        let remounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(remounted.directory_blocks, 1);
+        assert_eq!(remounted.find("f8").map(|e| e.size), Some(1));
+        let mut out = [0u8; 1];
+        volume.read(&mut dev, &mut scratch, "f8", &mut out).unwrap();
+        assert_eq!(out, [0]);
     }
 
     #[test]

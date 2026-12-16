@@ -2,7 +2,7 @@
 """Require WolfFS to survive power cuts on a disk QEMU emulates.
 
 The validator attaches a blank 1 MiB disk (2048 blocks of 512 bytes) as an
-NVMe namespace and boots the nvme-wolffs-smoke kernel six times. Before each
+NVMe namespace and boots the nvme-wolffs-smoke kernel seven times. Before each
 boot it writes a plan into the last block: the boot number, the change at
 which the power goes, the write of that change it interrupts, and what that
 write leaves on the disk (nothing, its first half, its second half,
@@ -17,9 +17,12 @@ state it predicts: the old state for every cut, except where the
 interrupted write carried the whole superblock record (all of it, or its
 first half), which commits the change. Where the cut falls in the first
 change of a boot, it also requires that no block of the committed state
-changed. The sixth boot has no cut and must end in the final state.
+changed. The list ends with an update by rename (ADR-0206): a new copy
+under a temporary name, then a rename over the old file; the sixth boot
+cuts the rename's superblock, so the temporary file is still there, and the
+seventh has no cut and must end in the final state.
 
-A seventh boot asks for a /data/ session: with the list finished, kernel
+An eighth boot asks for a /data/ session: with the list finished, kernel
 processes use the volume through the VFS /data/ mount (vfs_data.rs). One
 holds readme.txt open to read while another appends to it and syncs; a
 third is refused a second writer; the reader still sees its snapshot; the
@@ -56,7 +59,8 @@ MAX_DIRECTORY_BLOCKS = MAX_FILES * ENTRY // BLOCK
 
 TEARS = ["nothing", "first_half", "second_half", "garbage", "whole"]
 
-# (name, length, seed) for a write, (name, None, None) for a remove.
+# (name, length, seed) for a write, (name, None, None) for a remove and
+# (name, None, new name) for a rename, replacing any file already so named.
 CHANGES = [
     ("readme.txt", 700, 1),
     ("notes.txt", 1500, 2),
@@ -65,6 +69,9 @@ CHANGES = [
     ("log", 0, 5),
     ("readme.txt", 300, 6),
     ("photo.raw", 2560, 7),
+    # An update by rename: the new copy, then a rename over the old one.
+    ("readme.new", 300, 6),
+    ("readme.new", None, "readme.txt"),
 ]
 
 # (cut change, cut write, tear). The cut write is 0-based within the change;
@@ -76,11 +83,12 @@ PLANS = [
     (3, 6, "second_half"),  # change 3's superblock: the record never lands
     (3, 6, "whole"),        # change 3's superblock lands whole: committed
     (5, 1, "first_half"),   # change 4 whole, change 5's superblock half: committed
+    (9, 1, "second_half"),  # changes 6-8, the rename's superblock: never lands
     (0, 0, "nothing"),      # finish the list
     (0, 0, "nothing"),      # the /data/ session (DATA_BOOT)
 ]
 
-DATA_BOOT = 7
+DATA_BOOT = 8
 
 
 def blocks(length: int) -> int:
@@ -108,8 +116,10 @@ def pattern(length: int, seed: int) -> bytes:
 def state_after(done: int) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for name, length, seed in CHANGES[:done]:
-        if length is None:
+        if length is None and seed is None:
             del files[name]
+        elif length is None:
+            files[seed] = files.pop(name)
         else:
             files[name] = pattern(length, seed)
     return files

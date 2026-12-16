@@ -23,7 +23,7 @@ class Kernel:
 
     def __init__(self, disk: bytearray, *, same_slot=False, no_tear_read=False,
                  keep_journal=False, writer_not_refused=False, stamp=b"WOLF",
-                 extra_commit=False):
+                 extra_commit=False, rename_keeps_target=False, rename_copies=False):
         self.disk = disk
         self.reads = self.writes = self.flushes = 0
         self.armed = None
@@ -33,6 +33,8 @@ class Kernel:
         self.same_slot = same_slot
         self.no_tear_read = no_tear_read
         self.keep_journal = keep_journal
+        self.rename_keeps_target = rename_keeps_target
+        self.rename_copies = rename_copies
         self.writer_not_refused = writer_not_refused
         self.stamp = stamp
         self.extra_commit = extra_commit
@@ -148,9 +150,24 @@ class Kernel:
 
     def change(self, number):
         name, length, seed = v.CHANGES[number - 1]
-        if length is None:
+        if length is None and seed is None:
             return self.remove_file(name)
+        if length is None:
+            return self.rename_file(name, seed)
         return self.write_file(name, v.pattern(length, seed))
+
+    def rename_file(self, name, new):
+        self.change_writes = 0
+        entries = list(self.vol["entries"])
+        index = next(i for i, e in enumerate(entries) if e and e[0] == name)
+        target = next((i for i, e in enumerate(entries) if e and e[0] == new), None)
+        if target is not None and not self.rename_keeps_target:
+            entries[target] = None
+        if self.rename_copies:                           # a copy, not a rename
+            entries[entries.index(None)] = (new,) + entries[index][1:]
+        else:
+            entries[index] = (new,) + entries[index][1:]
+        return self.commit(entries, self.allocate(1))
 
     def remove_file(self, name):
         self.change_writes = 0
@@ -267,12 +284,23 @@ def run_all(**bugs):
 class Validator(unittest.TestCase):
     def test_the_model_kernel_passes_every_boot(self):
         generation, summaries = run_all()
-        self.assertEqual(generation, 11)
-        self.assertEqual(summaries[6], "boot 7: /data/ session, generation 8 -> 11, 2 files on disk")
+        self.assertEqual(generation, 13)
+        self.assertEqual(summaries[7], "boot 8: /data/ session, generation 10 -> 13, 2 files on disk")
         self.assertEqual(summaries[0], "boot 1: generation 1 -> 3, 2 files on disk")
         self.assertEqual(summaries[3], "boot 4: generation 3 -> 4, 2 files on disk")
         self.assertEqual(summaries[4], "boot 5: generation 4 -> 6, 2 files on disk")
-        self.assertEqual(summaries[5], "boot 6: generation 6 -> 8, 3 files on disk")
+        # Changes 6-8 commit; the rename's superblock is cut before it lands,
+        # so readme.new is still on disk beside readme.txt.
+        self.assertEqual(summaries[5], "boot 6: generation 6 -> 9, 4 files on disk")
+        # The last boot renames readme.new over readme.txt: one file fewer.
+        self.assertEqual(summaries[6], "boot 7: generation 9 -> 10, 3 files on disk")
+
+    def test_a_rename_that_keeps_both_names_is_caught(self):
+        # A rename that leaves the replaced file, or the source, behind
+        # ends the list with one file too many.
+        for bug in ("rename_keeps_target", "rename_copies"):
+            with self.subTest(bug), self.assertRaises(v.Corrupt):
+                run_all(**{bug: True})
 
     def test_the_plans_cut_where_they_say(self):
         self.assertEqual(v.superblock_write(3), 6)
@@ -338,7 +366,7 @@ class Validator(unittest.TestCase):
             generation, _ = v.check_boot(number, plan, output, generation, before, bytes(after))
 
     def data_boot(self, **bugs):
-        """Boots 1-6 with the model, then boot 7's inputs and output."""
+        """Boots 1-7 with the model, then boot 8's inputs and output."""
         disk = bytearray(BLOCK * v.BLOCKS)
         generation = 0
         for number, plan in enumerate(v.PLANS, start=1):
@@ -352,12 +380,12 @@ class Validator(unittest.TestCase):
 
     def test_the_data_session_counts_and_files(self):
         self.assertEqual((v.DATA_READS, v.DATA_WRITES, v.DATA_FLUSHES), (16, 12, 6))
-        self.assertEqual(v.DATA_GENERATION, 11)
+        self.assertEqual(v.DATA_GENERATION, 13)
         self.assertEqual(sum(map(len, v.DATA_FINAL.values())), 3060)
         self.assertEqual(v.DATA_README[:300], v.pattern(300, 6))
         self.assertEqual(v.DATA_PHOTO[4:], v.pattern(2560, 7)[4:])
-        self.assertEqual(struct.unpack_from("<I", v.plan_block(7, 0, 0, "nothing"), 24)[0], 1)
-        self.assertEqual(struct.unpack_from("<I", v.plan_block(6, 0, 0, "nothing"), 24)[0], 0)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(8, 0, 0, "nothing"), 24)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(7, 0, 0, "nothing"), 24)[0], 0)
 
     def test_a_kept_journal_or_a_second_writer_is_caught(self):
         for bug in ("keep_journal", "writer_not_refused"):
@@ -371,7 +399,7 @@ class Validator(unittest.TestCase):
         for old, new in [("snapshot_ok=1", "snapshot_ok=0"), ("unlink_busy=1", "unlink_busy=0"),
                          ("exit_dropped=1", "exit_dropped=0"), ("contents_ok=1", "contents_ok=0"),
                          (" reads=16", " reads=17"), ("writes=12", "writes=11"),
-                         ("generation=11", "generation=10"), ("WOLFOS_VFS_DATA_OK", "WOLFOS_VFS_DATA_FAIL"),
+                         ("generation=13", "generation=12"), ("WOLFOS_VFS_DATA_OK", "WOLFOS_VFS_DATA_FAIL"),
                          ("journal_absent=1", "journal_absent=0"), ("writer_busy=1", "writer_busy=0")]:
             with self.subTest(old), self.assertRaises(v.Corrupt):
                 v.check_boot(v.DATA_BOOT, plan, output.replace(old, new, 1), generation, before, after)

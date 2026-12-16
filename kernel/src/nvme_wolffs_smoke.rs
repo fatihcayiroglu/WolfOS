@@ -18,7 +18,10 @@
 //! interrupted write carried the whole superblock. The last boot has no cut:
 //! it finishes the list and prints the final state.
 //!
-//! A plan may also ask for a `/data/` session (boot 7 in the validator):
+//! The list ends with an update by rename (ADR-0206): a new copy written
+//! under a temporary name, then renamed over the old file.
+//!
+//! A plan may also ask for a `/data/` session (boot 8 in the validator):
 //! after the list is finished, processes open, write, sync, close and
 //! unlink files through the VFS `/data/` mount (`vfs_data.rs`) on the same
 //! volume, and the validator reads the resulting files from the image.
@@ -50,10 +53,15 @@ enum Change {
     Remove {
         name: &'static str,
     },
+    /// Rename `from` to `to`, replacing a file already called `to`.
+    Rename {
+        from: &'static str,
+        to: &'static str,
+    },
 }
 
 /// Generation g of the volume is the state after the first g - 1 changes.
-const CHANGES: [Change; 7] = [
+const CHANGES: [Change; 9] = [
     Change::Write { name: "readme.txt", len: 700, seed: 1 },
     Change::Write { name: "notes.txt", len: 1500, seed: 2 },
     Change::Write { name: "readme.txt", len: 2100, seed: 3 },
@@ -61,6 +69,11 @@ const CHANGES: [Change; 7] = [
     Change::Write { name: "log", len: 0, seed: 5 },
     Change::Write { name: "readme.txt", len: 300, seed: 6 },
     Change::Write { name: "photo.raw", len: 2560, seed: 7 },
+    // An update by rename (ADR-0206): the new copy, then a rename over the
+    // old one. The contents are the same, so the `/data/` session's checks
+    // stay as they are; the file count shows the replaced entry went.
+    Change::Write { name: "readme.new", len: 300, seed: 6 },
+    Change::Rename { from: "readme.new", to: "readme.txt" },
 ];
 
 const fn pattern_byte(index: usize, seed: u8) -> u8 {
@@ -84,6 +97,14 @@ fn expected(done: usize) -> [Option<(&'static str, usize, u8)>; 4] {
             Change::Remove { name } => {
                 if let Some(slot) = files.iter().position(|f| f.is_some_and(|(n, _, _)| n == name)) {
                     files[slot] = None;
+                }
+            }
+            Change::Rename { from, to } => {
+                if let Some(slot) = files.iter().position(|f| f.is_some_and(|(n, _, _)| n == from)) {
+                    if let Some(target) = files.iter().position(|f| f.is_some_and(|(n, _, _)| n == to)) {
+                        files[target] = None;
+                    }
+                    files[slot] = files[slot].map(|(_, len, seed)| (to, len, seed));
                 }
             }
         }
@@ -303,6 +324,7 @@ fn apply(
             volume.write(disk, scratch, name, &data[..len])
         }
         Change::Remove { name } => volume.remove(disk, scratch, name),
+        Change::Rename { from, to } => volume.rename(disk, scratch, from, to),
     }
 }
 
