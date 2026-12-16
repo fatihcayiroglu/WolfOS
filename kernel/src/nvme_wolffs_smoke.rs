@@ -279,6 +279,12 @@ const fn error_name(error: Error) -> &'static str {
         Error::BufferTooSmall => "buffer_too_small",
         Error::GenerationExhausted => "generation_exhausted",
         Error::Remount => "remount",
+        Error::NotADirectory => "not_a_directory",
+        Error::IsADirectory => "is_a_directory",
+        Error::NotEmpty => "not_empty",
+        Error::AlreadyExists => "already_exists",
+        Error::TooDeep => "too_deep",
+        Error::IntoItself => "into_itself",
     }
 }
 

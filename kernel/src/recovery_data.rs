@@ -136,15 +136,23 @@ fn mount<'p, 'a, D: BlockDevice>(
 impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
         let (volume, _, _) = mount(&mut self.partition, &mut self.scratch)?;
+        let mut path = [0u8; wolffs::PATH_BYTES];
         for entry in volume.files() {
-            visit(entry.name(), entry.size);
+            // Each file by its path from the root (ADR-0209), so `show`
+            // takes back exactly what `list` prints.
+            visit(volume.path(entry, &mut path).unwrap_or(entry.name()), entry.size);
         }
         Ok(volume.generation())
     }
 
     fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
         let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
-        let size = volume.find(name).ok_or(FilesError::NotFound)?.size;
+        // `show` takes files only: a directory is no file of that name.
+        let size = volume
+            .find(name)
+            .filter(|entry| !entry.is_dir())
+            .ok_or(FilesError::NotFound)?
+            .size;
         if size > SHOW_MAX as u64 {
             return Err(FilesError::TooLarge(size));
         }
@@ -161,8 +169,9 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
         let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
         let verified = volume
             .verify(partition, scratch, |entry, error| {
+                let mut path = [0u8; wolffs::PATH_BYTES];
                 bad(
-                    entry.name(),
+                    volume.path(entry, &mut path).unwrap_or(entry.name()),
                     if error == wolffs::Error::Corrupt {
                         FilesError::FileDamaged
                     } else {
@@ -522,5 +531,48 @@ mod tests {
         assert_eq!(files.counts().1, 0);
         drop(files);
         assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn files_in_directories_go_by_their_paths() {
+        for size in [512, 4096] {
+            let mut mem = Mem::new(size, 200);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, DATA);
+            wolffs::format(&mut setup, &mut scratch).unwrap();
+            let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+            volume.write(&mut setup, &mut scratch, "notes", b"top\n").unwrap();
+            volume.mkdir(&mut setup, &mut scratch, "home").unwrap();
+            volume.mkdir(&mut setup, &mut scratch, "home/bedo").unwrap();
+            volume.write(&mut setup, &mut scratch, "home/bedo/notes", b"deep\n").unwrap();
+            volume.write(&mut setup, &mut scratch, "home/todo", b"later\n").unwrap();
+            let deep = volume.find("home/bedo/notes").unwrap().first;
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (mut seen, _) = listed(&mut files).unwrap();
+            seen.sort();
+            assert_eq!(
+                seen,
+                [("home/bedo/notes".to_string(), 5), ("home/todo".into(), 6), ("notes".into(), 4)]
+            );
+            // What list prints is what show takes; a directory is no file.
+            assert_eq!(files.read("home/bedo/notes").unwrap(), b"deep\n");
+            assert_eq!(files.read("notes").unwrap(), b"top\n");
+            assert_eq!(files.read("home").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("home/bedo").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("home/nobody").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("notes/x").err(), Some(FilesError::NotFound));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(result.unwrap().files, 3);
+            assert!(bad.is_empty());
+            drop(files);
+            assert_eq!(mem.bytes, before);
+            // A damaged file is named by its whole path.
+            mem.bytes[(DATA.first + deep) as usize * size] ^= 1;
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(result.unwrap().bad, 1);
+            assert_eq!(bad, [("home/bedo/notes".to_string(), FilesError::FileDamaged)]);
+        }
     }
 }
