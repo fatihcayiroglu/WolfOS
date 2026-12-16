@@ -243,7 +243,7 @@ fn prepare() -> bool {
     unsafe {
         (lo as *mut u64).write_volatile(CANARY);
         core::ptr::write_bytes(sp as *mut u8, 0, 8 * 8);
-        ((sp as *mut usize).add(6)).write(shared_task as usize);
+        ((sp as *mut usize).add(6)).write(shared_task as *const () as usize);
         (*slots()).0 = sp;
     }
     FX_INITIALIZED.store(false, Ordering::Relaxed);

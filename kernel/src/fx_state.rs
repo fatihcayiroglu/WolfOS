@@ -13,7 +13,9 @@
 
 use core::arch::{asm, x86_64::__cpuid};
 use core::cell::UnsafeCell;
-use core::mem::{align_of, size_of};
+#[cfg(test)]
+use core::mem::align_of;
+use core::mem::size_of;
 
 pub const FX_BYTES: usize = 512;
 pub const FX_TASKS: usize = 4;

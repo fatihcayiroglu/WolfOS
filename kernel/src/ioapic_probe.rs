@@ -13,9 +13,8 @@ use core::cell::UnsafeCell;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 use limine::memmap::Entry;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
+    Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -134,15 +133,7 @@ fn read_registers(window: &mut Window) -> (u32, u32, u16) {
 /// writer (interrupts disabled, APs parked). None if CR3 or the HHDM
 /// offset gives no canonical address.
 pub(crate) fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: CR3 is the live root reachable through the HHDM; callers run
-    // on the BSP with interrupts disabled, so nothing else edits it.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+    crate::paging::live_mapper(hhdm)
 }
 
 /// Map one device register page at `slot`: supervisor-only, NX and

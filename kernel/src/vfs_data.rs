@@ -412,13 +412,15 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         self.note(result)
     }
 
-    /// Visit each committed file's path and size.
+    /// Visit each committed file's path and size. `/data` names only the
+    /// files at the volume's root; the volume's directories (ADR-0209) are
+    /// not part of it yet.
     pub fn each(&self, mut visit: impl FnMut(&str, u64)) -> Result<usize, DataError> {
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let mut path = [0u8; PATH_BYTES];
         path[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
         let mut count = 0;
-        for entry in volume.files() {
+        for entry in volume.children(0).filter(|e| !e.is_dir()) {
             let name = entry.name().as_bytes();
             path[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name);
             visit(

@@ -12,7 +12,7 @@
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::{ramfs::{FileId, FileInfo, FsError, RamFs, MAX_FILE_BYTES}, serial};
+use crate::{ramfs::{FileInfo, FsError, RamFs, MAX_FILE_BYTES}, serial};
 
 const CAP: usize = MAX_FILE_BYTES;
 const FILES: usize = 2;

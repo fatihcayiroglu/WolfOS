@@ -24,7 +24,8 @@ class Kernel:
     def __init__(self, disk: bytearray, *, same_slot=False, no_tear_read=False,
                  keep_journal=False, writer_not_refused=False, stamp=b"WOLF",
                  extra_commit=False, rename_keeps_target=False, rename_copies=False,
-                 skip_verify=False, verify_bad=0):
+                 skip_verify=False, verify_bad=0, no_seal=False, seal_after=False,
+                 flat_tree=False):
         self.disk = disk
         self.reads = self.writes = self.flushes = 0
         self.armed = None
@@ -41,6 +42,9 @@ class Kernel:
         self.writer_not_refused = writer_not_refused
         self.stamp = stamp
         self.extra_commit = extra_commit
+        self.no_seal = no_seal
+        self.seal_after = seal_after
+        self.flat_tree = flat_tree
         self.lines = []
 
     def rd(self, lba):
@@ -85,12 +89,12 @@ class Kernel:
         for slot in (0, 1):
             raw = self.rd(slot)
             if raw[:8] == v.MAGIC and struct.unpack_from("<I", raw, 48)[0] == zlib.crc32(raw[:48]):
-                gen, _, _, _, directory, _, _ = struct.unpack_from("<QIIQQII", raw, 8)
+                gen, _, word, _, directory, _, _ = struct.unpack_from("<QIIQQII", raw, 8)
                 if best is None or gen > best[0]:
-                    best = (gen, slot, directory)
+                    best = (gen, slot, directory, bool(word & v.TREE))
         if best is None:
             return None
-        gen, slot, directory = best
+        gen, slot, directory, tree = best
         raw = self.rd(directory)
         entries = []
         for at in range(0, BLOCK, 64):
@@ -99,8 +103,9 @@ class Kernel:
                 entries.append(None)
                 continue
             size, first, n, crc = struct.unpack_from("<QQQI", e, 32)
-            entries.append((e[:32].rstrip(b"\0").decode(), size, first, n, crc))
-        self.vol = {"gen": gen, "slot": slot, "dir": directory, "entries": entries}
+            parent, kind = struct.unpack_from("<HB", e, 60)
+            entries.append((e[:32].rstrip(b"\0").decode(), size, first, n, crc, parent, kind))
+        self.vol = {"gen": gen, "slot": slot, "dir": directory, "entries": entries, "tree": tree}
         return self.vol
 
     def format(self):
@@ -111,8 +116,9 @@ class Kernel:
         self.fl()
 
     @staticmethod
-    def superblock(gen, directory, dir_crc, files):
-        head = v.MAGIC + struct.pack("<QIIQQII", gen, BLOCK, 0, v.VOLUME_BLOCKS, directory, dir_crc, files)
+    def superblock(gen, directory, dir_crc, files, tree=False):
+        word = v.TREE if tree else 0
+        head = v.MAGIC + struct.pack("<QIIQQII", gen, BLOCK, word, v.VOLUME_BLOCKS, directory, dir_crc, files)
         return head + struct.pack("<I", zlib.crc32(head)) + bytes(BLOCK - 52)
 
     def free(self, first, count):
@@ -131,11 +137,31 @@ class Kernel:
             first += 1
         raise AssertionError("no space")
 
-    def commit(self, entries, block):
-        raw = b"".join(
+    @staticmethod
+    def encode(entries):
+        return b"".join(
             bytes(64) if e is None else
-            e[0].encode().ljust(32, b"\0") + struct.pack("<QQQI", e[1], e[2], e[3], e[4]) + bytes(4)
+            e[0].encode().ljust(32, b"\0") + struct.pack("<QQQI", e[1], e[2], e[3], e[4])
+            + struct.pack("<HBB", *(e[5:7] if len(e) > 5 else (0, 0)), 0)
             for e in entries)
+
+    def seal(self):
+        """Write the committed state again, one generation on, with TREE,
+        into the other slot (ADR-0209)."""
+        raw = self.encode(self.vol["entries"])
+        other = 1 - self.vol["slot"]
+        try:
+            self.wr(other, self.superblock(self.vol["gen"] + 1, self.vol["dir"], zlib.crc32(raw),
+                                           sum(e is not None for e in self.vol["entries"]), True))
+            self.fl()
+        except PowerCut:
+            return "remount"
+        self.vol = dict(self.vol, gen=self.vol["gen"] + 1, slot=other, tree=True)
+        return None
+
+    def commit(self, entries, block):
+        raw = self.encode(entries)
+        tree = any(e is not None and len(e) > 5 and e[6] for e in entries) and not self.flat_tree
         try:
             self.wr(block, raw)
             self.fl()
@@ -144,12 +170,116 @@ class Kernel:
         slot = self.vol["slot"] if self.same_slot else 1 - self.vol["slot"]
         try:
             self.wr(slot, self.superblock(self.vol["gen"] + 1, block, zlib.crc32(raw),
-                                          sum(e is not None for e in entries)))
+                                          sum(e is not None for e in entries), tree))
             self.fl()
         except PowerCut:
             return "remount"
-        self.vol = {"gen": self.vol["gen"] + 1, "slot": slot, "dir": block, "entries": entries}
+        self.vol = {"gen": self.vol["gen"] + 1, "slot": slot, "dir": block, "entries": entries,
+                    "tree": tree}
         return None
+
+    # The tree session (ADR-0209)
+    def paths(self):
+        ids = {e[2]: (e[0], e[5]) for e in self.vol["entries"] if e and e[6]}
+
+        def path(name, parent):
+            names = [name]
+            while parent:
+                name, parent = ids[parent]
+                names.append(name)
+            return "/".join(reversed(names))
+        return {path(e[0], e[5]): i for i, e in enumerate(self.vol["entries"]) if e}
+
+    def lookup(self, path):
+        """(index of the entry or None, parent id, last name)."""
+        *dirs, name = path.split("/")
+        parent = 0
+        paths = self.paths()
+        if dirs:
+            parent = self.vol["entries"][paths["/".join(dirs)]][2]
+        return paths.get(path), parent, name
+
+    def tree_done(self):
+        paths = self.paths()
+        dirs = {p for p, i in paths.items() if self.vol["entries"][i][6]}
+        for done, (want, where) in enumerate(v.TREE_STATES):
+            if dirs == want and (where is None or where in paths):
+                if where:
+                    self.read_entry(self.vol["entries"][paths[where]])
+                return done
+        raise AssertionError("unknown tree state")
+
+    def read_entry(self, e):
+        return b"".join(self.rd(b) for b in range(e[2], e[2] + e[3]))[:e[1]]
+
+    def tree_change(self, number):
+        self.change_writes = 0
+        change = v.TREE_CHANGES[number - 1]
+        entries = list(self.vol["entries"])
+        if change[0] == "mkdir":
+            if not self.vol["tree"] and not self.no_seal and not self.seal_after:
+                result = self.seal()
+                if result:
+                    return result
+                entries = list(self.vol["entries"])
+            _, parent, name = self.lookup(change[1])
+            ids = {e[2] for e in entries if e and e[6]}
+            ident = min(set(range(1, 70)) - ids)
+            entries[entries.index(None)] = (name, 0, ident, 0, 0, parent, 1)
+            sealing = not self.vol["tree"] and self.seal_after
+            result = self.commit(entries, self.allocate(1))
+            if result is None and sealing:
+                result = self.seal()
+            return result
+        if change[0] == "write":
+            index, parent, name = self.lookup(change[1])
+            data = v.pattern(*v.PLAN_FILE)
+            count = -(-len(data) // BLOCK)
+            first = self.allocate(count)
+            directory = self.allocate(1, (first, count))
+            try:
+                for i in range(count):
+                    self.wr(first + i, data[i * BLOCK:(i + 1) * BLOCK].ljust(BLOCK, b"\0"))
+            except PowerCut:
+                return "io"
+            entries[index if index is not None else entries.index(None)] = (
+                name, len(data), first, count, zlib.crc32(data), parent, 0)
+            return self.commit(entries, directory)
+        index, _, _ = self.lookup(change[1])
+        _, parent, name = self.lookup(change[2])
+        entries[index] = (name,) + entries[index][1:5] + (parent, entries[index][6])
+        return self.commit(entries, self.allocate(1))
+
+    def tree_boot(self, number, plan):
+        cut_change, cut_write, tear = plan
+        self.rd(v.VOLUME_BLOCKS)
+        self.lines.append(f"WOLFOS_WOLFFS_PLAN boot={number} cut_change={cut_change} cut_write={cut_write} tear={tear}")
+        self.mount()
+        mounted = self.vol["gen"]
+        done = self.tree_done()
+        files = [e for e in self.vol["entries"] if e and not e[6]]
+        dirs = sum(1 for e in self.vol["entries"] if e and e[6])
+        for e in files:
+            self.read_entry(e)
+        self.lines.append(f"WOLFOS_WOLFFS_TREE_MOUNT boot={number} generation={mounted} done={done} files={len(files)} dirs={dirs} verified={len(files)} verify_bad=0")
+        cut = None
+        for change in range(done + 1, len(v.TREE_CHANGES) + 1):
+            if change == cut_change:
+                self.armed = (cut_write, tear)
+            result = self.tree_change(change)
+            if result is not None:
+                cut = (change, self.change_writes, result, self.torn, self.vol["gen"])
+                break
+        final = None if cut else self.tree_done()
+        self.lines.append(f"WOLFOS_WOLFFS_DISK block_bytes={BLOCK} volume_blocks={v.VOLUME_BLOCKS} reads={self.reads} writes={self.writes} flushes={self.flushes}")
+        if cut:
+            c, w, result, lba, held = cut
+            self.lines.append(f"WOLFOS_WOLFFS_TREE_CUT boot={number} change={c} write={w} lba={lba} tear={tear} result={result} held_generation={held} mounted_generation={mounted}")
+        else:
+            files = sum(1 for e in self.vol["entries"] if e and not e[6])
+            dirs = sum(1 for e in self.vol["entries"] if e and e[6])
+            self.lines.append(f"WOLFOS_WOLFFS_TREE_OK boot={number} mounted_generation={mounted} generation={self.vol['gen']} done={final} files={files} dirs={dirs}")
+        return "\n".join(self.lines) + "\nWOLFOS_BOOT_OK\n"
 
     def change(self, number):
         name, length, seed = v.CHANGES[number - 1]
@@ -238,6 +368,8 @@ class Kernel:
         return len(files), sum(e[1] for e in files)
 
     def boot(self, number, plan):
+        if number in v.TREE_BOOTS:
+            return self.tree_boot(number, plan)
         cut_change, cut_write, tear = plan
         self.rd(v.VOLUME_BLOCKS)
         self.lines.append(f"WOLFOS_WOLFFS_PLAN boot={number} cut_change={cut_change} cut_write={cut_write} tear={tear}")
@@ -289,7 +421,14 @@ def run_all(**bugs):
 class Validator(unittest.TestCase):
     def test_the_model_kernel_passes_every_boot(self):
         generation, summaries = run_all()
-        self.assertEqual(generation, 13)
+        # The first directory takes two generations: the seal, then itself.
+        self.assertEqual(generation, 19)
+        self.assertEqual(summaries[8], "boot 9: tree, generation 13 -> 14, 0 of 5 tree changes, "
+                                       "0 directories; an older kernel mounts the newest state")
+        self.assertEqual(summaries[9], "boot 10: tree, generation 14 -> 18, 4 of 5 tree changes, "
+                                       "2 directories; an older kernel mounts nothing")
+        self.assertEqual(summaries[10], "boot 11: tree, generation 18 -> 19, 5 of 5 tree changes, "
+                                        "2 directories; an older kernel mounts nothing")
         self.assertEqual(summaries[7], "boot 8: /data/ session, generation 10 -> 13, 2 files on disk")
         self.assertEqual(summaries[0], "boot 1: generation 1 -> 3, 2 files on disk")
         self.assertEqual(summaries[3], "boot 4: generation 3 -> 4, 2 files on disk")
@@ -475,6 +614,79 @@ class Validator(unittest.TestCase):
         disk[:BLOCK] = superblock(v.MAX_DIRECTORY_BLOCKS)
         with self.assertRaises(v.Corrupt):
             v.read_volume(bytes(disk))
+
+    def test_a_tree_without_its_seal_or_its_bit_is_caught(self):
+        # No seal, the seal after the commit (ADR-0205's old order), or
+        # directories under a superblock without TREE.
+        for bug in ("no_seal", "seal_after", "flat_tree"):
+            with self.subTest(bug), self.assertRaises(v.Corrupt):
+                run_all(**{bug: True})
+
+    def tree_boot(self, number):
+        """Boots before `number` with the model, then its inputs and output."""
+        disk = bytearray(BLOCK * v.BLOCKS)
+        generation = 0
+        for n, plan in enumerate(v.PLANS[:number], start=1):
+            disk[v.VOLUME_BLOCKS * BLOCK:] = v.plan_block(n, *plan)
+            before = bytes(disk)
+            output = Kernel(disk).boot(n, plan)
+            if n == number:
+                return plan, output, generation, before, bytes(disk)
+            generation, _ = v.check_boot(n, plan, output, generation, before, bytes(disk))
+        raise AssertionError("no such boot")
+
+    def test_wrong_tree_lines_and_disks_are_caught(self):
+        for number in v.TREE_BOOTS:
+            plan, output, generation, before, after = self.tree_boot(number)
+            v.check_boot(number, plan, output, generation, before, after)
+            for old, new in [("done=", "done=9"), ("dirs=", "dirs=9"), (" reads=", " reads=1"),
+                             ("writes=", "writes=1"), ("flushes=", "flushes=1"),
+                             ("verify_bad=0", "verify_bad=1"), ("held_generation=", "held_generation=1"),
+                             ("result=", "result=x"), ("generation=1", "generation=2")]:
+                if old not in output:
+                    continue
+                with self.subTest(number=number, old=old), self.assertRaises(v.Corrupt):
+                    v.check_boot(number, plan, output.replace(old, new, 1), generation, before, after)
+            with self.subTest(number=number), self.assertRaises(v.Corrupt):
+                v.check_boot(number, plan, output + "WOLFOS_WOLFFS_OK boot=1\n", generation, before, after)
+            # A disk the tree boot never touched.
+            with self.subTest(number=number), self.assertRaises(v.Corrupt):
+                v.check_boot(number, plan, output, generation, before, before)
+
+    def test_an_older_kernel_that_would_mount_an_old_state_is_caught(self):
+        # After boot 9 the unsealed slot is the /data/ state, which is also
+        # the newest state. Make that slot name an older directory: the
+        # newest state is unchanged, but an older kernel would see another.
+        plan, output, generation, before, after = self.tree_boot(9)
+        v.check_boot(9, plan, output, generation, before, after)
+        broken = bytearray(after)
+        for slot in (0, 1):
+            raw = broken[slot * BLOCK:(slot + 1) * BLOCK]
+            if not struct.unpack_from("<I", raw, 20)[0] & v.TREE:
+                old = bytes(BLOCK)
+                block = 1500
+                broken[block * BLOCK:(block + 1) * BLOCK] = old
+                head = bytearray(raw[:48])
+                struct.pack_into("<QII", head, 32, block, zlib.crc32(old), 0)
+                broken[slot * BLOCK:slot * BLOCK + 52] = bytes(head) + struct.pack("<I", zlib.crc32(bytes(head)))
+        with self.assertRaisesRegex(v.Corrupt, "older state"):
+            v.check_boot(9, plan, output, generation, before, bytes(broken))
+
+    def test_the_reader_follows_directories(self):
+        _, _, _, _, after = self.tree_boot(11)
+        generation, _, files, _, dirs, tree = v.read_tree(after)
+        self.assertTrue(tree)
+        self.assertEqual(dirs, {"archive", "archive/old"})
+        self.assertEqual(files["archive/old/plan"], v.pattern(*v.PLAN_FILE))
+        self.assertEqual(v.tree_state(files, dirs), 5)
+        with self.assertRaises(v.Corrupt):
+            v.read_tree(after, older=True)
+        self.assertEqual(v.tree_writes(1, False), ["seal", "directory", "super"])
+        self.assertEqual(v.tree_writes(1, True), ["directory", "super"])
+        self.assertEqual(v.tree_writes(2, True), ["data", "data", "directory", "super"])
+        self.assertEqual(v.flushes_before(["seal", "directory", "super"], 3), 3)
+        self.assertEqual(v.flushes_before(["data", "data", "directory", "super"], 2), 0)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(9, 0, 0, "nothing"), 24)[0], 2)
 
     def test_the_reader_refuses_bad_volumes(self):
         with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):

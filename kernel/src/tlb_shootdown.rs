@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 // Each constructed barrier receives a distinct identity, even when a caller
 // incorrectly creates two barriers for the same address-space generation.
-// Exhaustion fails closed: fetch_update never wraps or reuses an identity.
+// Exhaustion fails closed: try_update never wraps or reuses an identity.
 static NEXT_BARRIER_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +76,7 @@ impl<const CPUS: usize> ShootdownBarrier<CPUS> {
             return Err(Error::InvalidGeneration);
         }
         let instance = NEXT_BARRIER_INSTANCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .map_err(|_| Error::InstanceExhausted)?;

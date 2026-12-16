@@ -131,7 +131,7 @@ fn prepare(id: usize) -> bool {
         (base as *mut u64).write_volatile(CANARY ^ id as u64);
         core::ptr::write_bytes(rsp as *mut u8, 0, FRAME_WORDS * 8);
         (rsp as *mut usize).add(3).write(id); // r12
-        (rsp as *mut usize).add(6).write(wolfos_tick_worker_start as usize);
+        (rsp as *mut usize).add(6).write(wolfos_tick_worker_start as *const () as usize);
     }
     with_state(|s| s.rsp[id] = rsp);
     true

@@ -102,8 +102,12 @@ class DiskTests(unittest.TestCase):
 
     def test_data_reads_count_three_per_mount_and_the_shown_files(self):
         # files, show notes (1 block), show photo (1), show backup (too
-        # large, not read), show diary (missing).
-        self.assertEqual(smoke.expected_data_reads(), 3 + (3 + 1) + (3 + 1) + 3 + 3)
+        # large, not read), show diary (missing), then check, which reads
+        # every file: notes (1), photo (1) and backup (10, too large to show).
+        self.assertEqual(-(-len(smoke.BACKUP) // smoke.BLOCK), 10)
+        self.assertEqual(
+            smoke.expected_data_reads(), 3 + (3 + 1) + (3 + 1) + 3 + 3 + (3 + 1 + 1 + 10)
+        )
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -197,7 +201,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 13)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 14)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -217,6 +221,10 @@ class EvidenceTests(unittest.TestCase):
             ("Wi-Fi: home-5g", "Wi-Fi: home-6g"),
             ("photo.png is not plain text", "photo.png is plain text"),
             ("There is no file named diary.txt.", "This disk has no WolfOS data partition."),
+            ("all match their checksums.",
+             "1 damaged or unreadable. Recovery changed nothing."),
+            ("WOLFOS_RECOVERY_IN check\n", ""),
+            ("WOLFOS_RECOVERY_OUT check     check every file against its checksum\n", ""),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
@@ -226,7 +234,8 @@ class EvidenceTests(unittest.TestCase):
                 "volume_writes_refused=0\n")
         for new in (
             "",
-            line.replace("reads=17", "reads=16"),
+            line.replace(f"reads={smoke.expected_data_reads()} ",
+                         f"reads={smoke.expected_data_reads() - 1} "),
             line.replace("writes_refused=0 ", "writes_refused=1 "),
             line.replace("volume_writes_refused=0", "volume_writes_refused=1"),
             line + line,

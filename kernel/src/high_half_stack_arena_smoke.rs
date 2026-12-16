@@ -1,10 +1,13 @@
 //! One-BSP, disposable-QEMU proof of two independent guarded HIGH-HALF
 //! virtual stacks (never active RSP/TSS). HHDM physical aliases persist.
-use core::{arch::asm, sync::atomic::{AtomicBool,Ordering}};
+#[cfg(any(feature="high-half-stack-arena-lower-fault-smoke",
+          feature="high-half-stack-arena-upper-fault-smoke"))]
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool,Ordering};
 use x86_64::{VirtAddr, instructions::{interrupts,tlb}, registers::control::Cr3};
 use crate::{high_half_stack_arena::{
-    GuardedArena,Handle,PT_ENTRIES,OWNED,TABLE_PAGES,STACK_PAGES,
-    SLOTS,BASE,PAGE,ROOT_INDEX,lower_guard,upper_guard,bottom,top,
+    GuardedArena,PT_ENTRIES,OWNED,TABLE_PAGES,
+    BASE,PAGE,ROOT_INDEX,lower_guard,upper_guard,
 },pmm,serial};
 
 const CANARY:u64=0x5753_544b_4152_454e;

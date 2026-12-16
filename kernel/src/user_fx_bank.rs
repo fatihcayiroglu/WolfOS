@@ -7,6 +7,7 @@
 //! image excludes AVX upper YMM, AVX-512 and other XSAVE components.
 //! Never use this bank on CPUs with a different xstate/XCR0 contract.
 use core::arch::asm;
+#[cfg(test)]
 use core::mem::{align_of, size_of};
 
 pub const IMAGE_BYTES:usize=512;

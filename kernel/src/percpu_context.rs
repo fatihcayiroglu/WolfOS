@@ -188,7 +188,7 @@ fn prepare(cpu: usize, id: usize) -> bool {
         core::ptr::write_bytes(rsp as *mut u8, 0, WORDS * 8);
         (rsp as *mut usize).add(2).write(id);  // r13
         (rsp as *mut usize).add(3).write(cpu); // r12
-        (rsp as *mut usize).add(6).write(wolfos_percpu_context_start as usize);
+        (rsp as *mut usize).add(6).write(wolfos_percpu_context_start as *const () as usize);
     }
     with_cpu(cpu, |c| c.tasks[id].rsp = rsp);
     true

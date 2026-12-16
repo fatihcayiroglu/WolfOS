@@ -53,10 +53,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use limine::{memmap::Entry, mp::MpInfo};
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::InterruptStackFrame;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
+use x86_64::structures::paging::OffsetPageTable;
 
 use crate::acpi_tables::{Sdt, parse_hpet_timer_block};
 use crate::hpet_clock::decode_capabilities;
@@ -361,15 +359,7 @@ fn stop_aps(aps: &[Ap]) -> bool {
 }
 
 fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: the active PML4 is permanently mapped by the HHDM; only the
-    // BSP edits page tables while this proof runs.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+    crate::paging::live_mapper(hhdm)
 }
 
 /// BSP only, IF=0, right after `smp::boot_aps` returned and before any

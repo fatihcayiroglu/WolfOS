@@ -187,7 +187,7 @@ fn prepare(id: usize) -> bool {
         (bottom as *mut u64).write_volatile(CANARY ^ id as u64);
         core::ptr::write_bytes(sp as *mut u8, 0, FRAME_WORDS * 8);
         (sp as *mut usize).add(3).write(id); // r12
-        (sp as *mut usize).add(6).write(wolfos_batch_thread_start as usize);
+        (sp as *mut usize).add(6).write(wolfos_batch_thread_start as *const () as usize);
     }
     with_dispatcher(|d| d.tcbs[id].saved_rsp = sp);
     true

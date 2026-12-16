@@ -18,7 +18,7 @@ use x86_64::structures::idt::{
     InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
 };
 use x86_64::structures::tss::TaskStateSegment;
-use x86_64::{VirtAddr, registers::control::Cr2};
+use x86_64::VirtAddr;
 
 use crate::serial;
 use crate::smp::MAX_BOOT_CPUS;
@@ -713,7 +713,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
     crate::user_elf_run_smoke::retire_user_page_fault(&frame, code);
     #[cfg(not(feature = "user-page-fault-retire-smoke"))]
     {
-        let address = Cr2::read();
+        let address = x86_64::registers::control::Cr2::read();
         serial::write_fmt(format_args!(
             "WOLFOS_EXCEPTION_PF vector=14 address={:?} flags={:?} rip={:?}\n",
             address, code, frame.instruction_pointer

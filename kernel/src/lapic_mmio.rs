@@ -104,16 +104,12 @@ pub fn verify_bsp(expected_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool
         return false;
     }
 
+    let id = target.as_u64().wrapping_add(lapic_mmio_layout::XAPIC_ID_OFFSET as u64)
+        as *const u32;
+    let version = target.as_u64().wrapping_add(lapic_mmio_layout::XAPIC_VERSION_OFFSET as u64)
+        as *const u32;
     // SAFETY: mapped non-cacheable MMIO page is present throughout these
     // volatile 32-bit reads at architectural, aligned register offsets.
-    let id = unsafe {
-        target.as_u64().wrapping_add(lapic_mmio_layout::XAPIC_ID_OFFSET as u64)
-            as *const u32
-    };
-    let version = unsafe {
-        target.as_u64().wrapping_add(lapic_mmio_layout::XAPIC_VERSION_OFFSET as u64)
-            as *const u32
-    };
     let raw_id = unsafe { id.read_volatile() };
     let raw_version = unsafe { version.read_volatile() };
     // Unmap and invalidate TLB even if register contents are invalid.

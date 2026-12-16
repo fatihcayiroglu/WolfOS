@@ -5,6 +5,7 @@
 //! The bootloader's HHDM remains required to access page tables and RAM.
 //! One boot CPU only, with maskable interrupts disabled.
 
+#[cfg(feature = "paging-fault-smoke")]
 use core::arch::asm;
 
 use x86_64::registers::control::Cr3;
@@ -20,6 +21,26 @@ use crate::{pmm, serial};
 /// Do not expose this slot to userspace or general kernel applications.
 pub const TEST_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0000_0000;
 const MAGIC: u64 = 0x574f_4c46_4f53_5031; // "WOLFOSP1"
+
+/// The live page tables, reached through the HHDM: the one place that turns
+/// CR3 into an `OffsetPageTable`. `None` when the root or the HHDM offset is
+/// not a canonical address.
+///
+/// Callers must be the only page-table writer while they hold the mapper
+/// (the BSP, with interrupts disabled and any APs parked away from the
+/// pages being edited); every caller states its own reason at the call.
+pub(crate) fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    let (cr3_frame, _) = Cr3::read();
+    let pml4_va = hhdm
+        .checked_add(cr3_frame.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())?;
+    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
+    // SAFETY: CR3 holds the live root and Limine's HHDM maps it; the caller
+    // is the sole page-table writer for as long as the mapper lives.
+    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+    // SAFETY: the HHDM maps every physical frame the tables can point to.
+    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+}
 
 struct TableFrameAllocator {
     allocated: usize,
