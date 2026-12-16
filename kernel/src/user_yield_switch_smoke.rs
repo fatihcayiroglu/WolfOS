@@ -13,7 +13,7 @@ use core::{arch::asm,cell::UnsafeCell};
 use crate::ring3_runqueue::{Handle as RunHandle,Ring3RunQueue,State as RrState};
 #[cfg(feature = "p3-ring3-event-wait-hardware-smoke")]
 use crate::ring3_event_wait_gate::{
-    Commit as EventCommit, Delivery as EventDelivery, Error as EventError,
+    Commit as EventCommit, Delivery as EventDelivery,
     EventToken, EventWaitGate,
 };
 #[cfg(feature="p3-ring3-irq-event-wake-smoke")]
@@ -30,11 +30,11 @@ use crate::{
 };
 use crate::{
     elf64_preflight::preflight,elf64_page_image::{materialize,PAGE_SIZE},
-    high_half_stack_arena::{GuardedArena,Stack,ROOT_INDEX,BASE,PAGE},
+    high_half_stack_arena::{Stack,ROOT_INDEX,BASE,PAGE},
     process_table::ProcessTable,process_lifecycle::ProcessState,
     user_syscall_abi::{self,UserSyscallFrame},
     user_ring_entry::{self,Ring3Entry},
-    user_fx_bank::{FxImage,FxHandle,UserFxBank},
+    user_fx_bank::{FxImage,FxHandle},
     user_saved_frame_ledger::{Binding as SavedBinding,SavedFrameLedger},
     fx_state,kernel_half_shadow,interrupts,pmm,serial,
 };
@@ -72,11 +72,11 @@ const ARENA_FRAMES:usize=crate::high_half_stack_arena::OWNED;
 #[cfg(feature="p3-ring3-four-elf-live-smoke")]
 type RuntimeArena=FourPidGuardedArena;
 #[cfg(not(feature="p3-ring3-four-elf-live-smoke"))]
-type RuntimeArena=GuardedArena;
+type RuntimeArena=crate::high_half_stack_arena::GuardedArena;
 #[cfg(feature="p3-ring3-four-elf-live-smoke")]
 type RuntimeFxBank=FourPidFxBank;
 #[cfg(not(feature="p3-ring3-four-elf-live-smoke"))]
-type RuntimeFxBank=UserFxBank;
+type RuntimeFxBank=crate::user_fx_bank::UserFxBank;
 const PER_PID:usize=7;
 #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))]
 const PHYSICAL:usize=ARENA_FRAMES+COUNT*PER_PID+3; // 25 frames + 3 xAPIC high MMIO page tables
@@ -1419,7 +1419,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(
         let saved_frame_before=s.frames[0];
         let fx_before=s.fx.active_pid();
         if s.event_gate.signal(&mut s.rr,ticket,f.registers.rdi)
-                !=Err(EventError::WrongEvent)
+                !=Err(crate::ring3_event_wait_gate::Error::WrongEvent)
             || s.rr!=queue_before
             || s.event_gate!=gate_before
             || s.processes.snapshot(1)!=blocked_before

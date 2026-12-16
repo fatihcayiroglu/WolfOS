@@ -218,7 +218,7 @@ fn make_escape_frame(cpu: usize) -> Option<usize> {
     let fake = KernelTrapFrame {
         registers: SavedGprs::default(),
         hardware: HardwareReturnFrame {
-            rip: escape as usize as u64,
+            rip: escape as *const () as usize as u64,
             cs: cs as u64,
             // CPU returns to escape with IF=0 (no nested timer there).
             rflags: 0x2,
@@ -389,7 +389,7 @@ fn prepare_bsp() -> bool {
     unsafe {
         (low as *mut u64).write_volatile(CANARY);
         core::ptr::write_bytes(sp as *mut u8, 0, 64);
-        (sp as *mut usize).add(6).write(worker as usize);
+        (sp as *mut usize).add(6).write(worker as *const () as usize);
         (*RSP.0.get()).2 = sp;
     }
     CAPTURED.store(0, Ordering::Release);

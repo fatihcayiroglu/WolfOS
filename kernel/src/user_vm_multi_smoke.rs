@@ -274,7 +274,7 @@ fn prove(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
         let audited = kernel_half_shadow::audit_kernel_half(
             active, root, 0, old_user_entry, frames,
         );
-        let kernel_va = crate::kmain as usize as u64;
+        let kernel_va = crate::kmain as *const () as usize as u64;
         let kernel_idx = ((kernel_va >> 39) & 511) as usize;
         let hhdm_idx = ((hhdm >> 39) & 511) as usize;
         if !matches!(copied, Ok(n) if n >= 1)
@@ -462,7 +462,7 @@ fn prove_two_pt(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
         let audited = kernel_half_shadow::audit_kernel_half(
             active, root, 0, user_root_entry, frames,
         );
-        let kernel_idx = ((crate::kmain as usize as u64 >> 39) & 511) as usize;
+        let kernel_idx = ((crate::kmain as *const () as usize as u64 >> 39) & 511) as usize;
         let hhdm_idx = ((hhdm >> 39) & 511) as usize;
         if !matches!(copied, Ok(n) if n >= 1)
             || copied != audited || kernel_idx < 256 || hhdm_idx < 256
@@ -618,7 +618,7 @@ fn prove_relocated_two_pt(hhdm: u64, frames: &[u64; FRAME_TOTAL]) -> bool {
         let copied = kernel_half_shadow::graft_kernel_half(
             active, root, slot, user_entry, frames,
         );
-        let kernel_idx = ((crate::kmain as usize as u64 >> 39) & 511) as usize;
+        let kernel_idx = ((crate::kmain as *const () as usize as u64 >> 39) & 511) as usize;
         let hhdm_idx = ((hhdm >> 39) & 511) as usize;
         matches!(copied, Ok(n) if n > 0)
             && kernel_half_shadow::audit_kernel_half(

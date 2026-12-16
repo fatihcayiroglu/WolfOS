@@ -26,6 +26,17 @@ const FRAMES: usize = 7;
 const CODE_OFFSET: u64 = 0x401000;
 const DATA_OFFSET: u64 = 0x402000;
 const STACK_OFFSET: u64 = 0x403000;
+// The page tables below are filled by index: pdpt[0], pd[2], then pt[1]
+// code, pt[2] data and pt[3] stack. Tie those indexes to the offsets so
+// that changing one without the other does not build.
+const fn table_indexes(offset: u64) -> (u64, u64, u64) {
+    ((offset >> 30) & 511, (offset >> 21) & 511, (offset >> 12) & 511)
+}
+const _: () = assert!(
+    matches!(table_indexes(CODE_OFFSET), (0, 2, 1))
+        && matches!(table_indexes(DATA_OFFSET), (0, 2, 2))
+        && matches!(table_indexes(STACK_OFFSET), (0, 2, 3))
+);
 // Instruction bytes compiled from auditable x86-64 assembler. Four INT 0x80
 // returns at byte offsets [22,36,59,84], EXIT at 118; UD2 otherwise.
 // Actual user code branches to UD2 if ANY syscall RAX mismatches, or if
@@ -102,14 +113,13 @@ pub fn enter(hhdm: u64) -> ! {
     };
     let base = (slot as u64) << 39;
     let code = base + CODE_OFFSET;
-    let data = base + DATA_OFFSET;
     let stack = base + STACK_OFFSET;
     let top = stack + PAGE;
     if user_ring_entry::validate(Ring3Entry {
         rip: code, user_rsp: top, kernel_rsp0: rsp0,
         user_cs, user_ss, rflags: 2,
     }).is_err() { fail("entry_contract"); }
-    let kernel_code = crate::kmain as usize as u64;
+    let kernel_code = crate::kmain as *const () as usize as u64;
     let kernel_idx = ((kernel_code >> 39) & 511) as usize;
     let hhdm_idx = ((hhdm >> 39) & 511) as usize;
     if kernel_idx < 256 || hhdm_idx < 256

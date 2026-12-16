@@ -11,7 +11,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool,Ordering};
 use crate::{
-    serial, vfs::{Descriptor,Mode,Vfs,VfsError},
+    serial, vfs::{Mode,Vfs,VfsError},
     ramfs::{FsError, MAX_FILE_BYTES},
 };
 

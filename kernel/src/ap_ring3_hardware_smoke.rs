@@ -110,8 +110,8 @@ pub(crate) fn rsp0_guard_ok() -> bool {
 }
 
 fn current_lapic() -> u32 {
-    // SAFETY: CPUID leaf 1 reports the hardware initial xAPIC ID in EBX.
-    (unsafe { __cpuid(1) }.ebx >> 24) & 255
+    // CPUID leaf 1 reports the hardware initial xAPIC ID in EBX.
+    (__cpuid(1).ebx >> 24) & 255
 }
 fn root_phys() -> u64 { Cr3::read().0.start_address().as_u64() }
 fn local_ok() -> bool {

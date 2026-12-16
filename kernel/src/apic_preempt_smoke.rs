@@ -224,7 +224,7 @@ fn prepare() -> bool {
             // Six nonvolatile GPRs + return-to-entry + dummy return address.
             unsafe {
                 core::ptr::write_bytes(rsp as *mut u8, 0, 64);
-                (rsp as *mut usize).add(6).write(task0 as usize);
+                (rsp as *mut usize).add(6).write(task0 as *const () as usize);
                 *START_RSP.0.get() = rsp;
             }
             FRAME_RSP[id].store(0, Ordering::Relaxed);
@@ -306,7 +306,7 @@ fn timer_block_wake(current: usize) {
         if other_work <= BLOCK_OTHER_WORK.load(Ordering::Acquire) {
             BLOCK_ERRORS.fetch_add(1, Ordering::Relaxed);
         }
-        let result = RUNNABLE.fetch_update(
+        let result = RUNNABLE.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |mask| rr_policy::wake_unfinished(
                 mask, FINISHED.load(Ordering::Acquire), 1, TASK_COUNT
@@ -382,7 +382,7 @@ fn admit_live_task3() -> bool {
         let frame = KernelTrapFrame {
             registers: SavedGprs::default(),
             hardware: HardwareReturnFrame {
-                rip: task3 as usize as u64,
+                rip: task3 as *const () as usize as u64,
                 cs: u64::from(cs),
                 rflags: 0x202,
                 rsp: (top - 8) as u64,
@@ -412,7 +412,7 @@ fn admit_live_task3() -> bool {
         // Publish the admission phase BEFORE the Ready bit. Selection
         // never sees an uninitialized stack or missing FX image.
         LIVE_PHASE.store(1, Ordering::Release);
-        let wake = RUNNABLE.fetch_update(
+        let wake = RUNNABLE.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |mask| rr_policy::wake_runnable(mask, LIVE_TASK, SLOT_COUNT).ok()
         ).is_ok();
@@ -472,7 +472,7 @@ fn observe_live_block_and_wake(current: usize) {
         if other_work <= LIVE_BLOCK_OTHER_WORK.load(Ordering::Acquire) {
             LIVE_BLOCK_ERRORS.fetch_add(1, Ordering::Relaxed);
         }
-        let wake = RUNNABLE.fetch_update(
+        let wake = RUNNABLE.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |mask| rr_policy::wake_unfinished(
                 mask, FINISHED.load(Ordering::Acquire), LIVE_TASK, SLOT_COUNT
@@ -741,7 +741,7 @@ fn busy_task(id: usize) -> ! {
                 BLOCK_ERRORS.fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            let blocked = RUNNABLE.fetch_update(
+            let blocked = RUNNABLE.try_update(
                 Ordering::AcqRel, Ordering::Acquire,
                 |mask| rr_policy::block_runnable(mask, 1, TASK_COUNT).ok()
             ).is_ok();
@@ -786,7 +786,7 @@ fn busy_task(id: usize) -> ! {
                 FINISH_ERRORS.fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            let finished = RUNNABLE.fetch_update(
+            let finished = RUNNABLE.try_update(
                 Ordering::AcqRel, Ordering::Acquire,
                 |mask| rr_policy::finish_runnable(
                     mask, FINISHED.load(Ordering::Acquire), 2, SLOT_COUNT
@@ -897,7 +897,7 @@ extern "C" fn task3() -> ! {
                 LIVE_BLOCK_ERRORS.fetch_add(1, Ordering::Relaxed);
                 break;
             }
-            let blocked = RUNNABLE.fetch_update(
+            let blocked = RUNNABLE.try_update(
                 Ordering::AcqRel, Ordering::Acquire,
                 |mask| rr_policy::block_runnable(
                     mask, LIVE_TASK, SLOT_COUNT
@@ -944,7 +944,7 @@ extern "C" fn task3() -> ! {
     if PREEMPT_DEPTH.disable() != Ok(1) {
         LIVE_BAD.fetch_add(1, Ordering::Relaxed);
     } else {
-        let changed = RUNNABLE.fetch_update(
+        let changed = RUNNABLE.try_update(
             Ordering::AcqRel, Ordering::Acquire,
             |mask| rr_policy::finish_runnable(
                 mask, FINISHED.load(Ordering::Acquire), LIVE_TASK, SLOT_COUNT
