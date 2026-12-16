@@ -39,6 +39,9 @@
 //! A rename, replacing any file already under the new name, is one more
 //! directory-only transaction (ADR-0206).
 //!
+//! `Volume::verify` reads every committed file against its CRC, a block
+//! at a time, and reports each one that fails without stopping (ADR-0207).
+//!
 //! Not yet: subdirectories, fragmentation
 //! (a file needs one free run), concurrent access. No allocation, no unsafe.
 
@@ -280,6 +283,14 @@ impl Super {
     }
 }
 
+/// What `Volume::verify` read: every committed file, and how many failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Verified {
+    pub files: u32,
+    pub bytes: u64,
+    pub bad: u32,
+}
+
 /// A mounted volume: the committed directory, held in memory. An error
 /// before the superblock write leaves both the disk and this value at the
 /// committed state. An error at the superblock write leaves the disk at the
@@ -457,6 +468,57 @@ impl Volume {
             return Err(Error::Corrupt);
         }
         Ok(size)
+    }
+
+    /// Read every committed file and check it against its CRC, as `read`
+    /// does, a block at a time so no file has to fit in memory (ADR-0207).
+    /// A file that fails is passed to `bad`, with `Error::Corrupt` for a
+    /// checksum that does not hold or `Error::Io` for a block the device
+    /// would not read, and the check goes on to the next file: one damaged
+    /// file must not hide the state of the rest. Nothing is written or
+    /// repaired. Only a volume that cannot be checked at all is an `Err`.
+    pub fn verify(
+        &self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        mut bad: impl FnMut(&Entry, Error),
+    ) -> Result<Verified, Error> {
+        if self.stale {
+            return Err(Error::Remount);
+        }
+        if scratch.len() != self.block_size {
+            return Err(Error::Geometry);
+        }
+        let mut verified = Verified::default();
+        for entry in self.files() {
+            verified.files += 1;
+            verified.bytes += entry.size;
+            match self.file_crc(dev, scratch, entry) {
+                Ok(crc) if crc == entry.crc => {}
+                Ok(_) => {
+                    verified.bad += 1;
+                    bad(entry, Error::Corrupt);
+                }
+                Err(error) => {
+                    verified.bad += 1;
+                    bad(entry, error);
+                }
+            }
+        }
+        Ok(verified)
+    }
+
+    /// The CRC-32 of a file's `size` bytes, read a block at a time.
+    fn file_crc(&self, dev: &mut impl Disk, scratch: &mut [u8], entry: &Entry) -> Result<u32, Error> {
+        let mut crc = !0u32;
+        let mut left = entry.size;
+        for block in 0..entry.count {
+            dev.read(entry.first + block, scratch)?;
+            let take = left.min(self.block_size as u64) as usize;
+            crc = crc32_update(crc, &scratch[..take]);
+            left -= take as u64;
+        }
+        Ok(!crc)
     }
 
     /// Whether `[first, first + count)` is free in the committed state.
@@ -1606,5 +1668,75 @@ mod tests {
         assert_eq!(volume.read(&mut dev, &mut scratch, "a", &mut out), Err(Error::Io));
         dev.fail_read = Some(0);
         assert_eq!(Volume::mount(&mut dev, &mut scratch).err(), Some(Error::Io));
+    }
+
+    #[test]
+    fn verify_reads_every_file_and_writes_nothing() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        volume.write(&mut dev, &mut scratch, "empty", b"").unwrap();
+        volume.write(&mut dev, &mut scratch, "one", &pattern(BS, 1)).unwrap();
+        volume.write(&mut dev, &mut scratch, "three", &pattern(2 * BS + 7, 2)).unwrap();
+        dev.writes.clear();
+        let flushes = dev.flushes;
+        let mut reported = Vec::new();
+        let verified = volume
+            .verify(&mut dev, &mut scratch, |e, err| reported.push((e.name().to_string(), err)))
+            .unwrap();
+        assert_eq!(verified, Verified { files: 3, bytes: (3 * BS + 7) as u64, bad: 0 });
+        assert!(reported.is_empty());
+        assert!(dev.writes.is_empty() && dev.flushes == flushes && dev.pending.is_empty());
+        let (mut empty_dev, empty, mut scratch2) = fresh(16);
+        assert_eq!(
+            empty.verify(&mut empty_dev, &mut scratch2, |_, _| panic!("no files")),
+            Ok(Verified::default())
+        );
+    }
+
+    #[test]
+    fn verify_reports_each_damaged_file_and_goes_on() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(2 * BS + 9, 3)).unwrap();
+        volume.write(&mut dev, &mut scratch, "b", &pattern(700, 4)).unwrap();
+        volume.write(&mut dev, &mut scratch, "c", &pattern(40, 5)).unwrap();
+        volume.write(&mut dev, &mut scratch, "d", &pattern(BS + 1, 6)).unwrap();
+        let (a, b, c, d) = (
+            *volume.find("a").unwrap(),
+            *volume.find("b").unwrap(),
+            *volume.find("c").unwrap(),
+            *volume.find("d").unwrap(),
+        );
+        // A flipped byte in a's last block, a read error in c, and a byte
+        // flipped in d's last block past its size, which no checksum covers.
+        dev.block(a.first + 2)[8] ^= 0x40;
+        dev.fail_read = Some(c.first);
+        dev.block(d.first + 1)[BS - 1] ^= 1;
+        let mut reported = Vec::new();
+        let verified = volume
+            .verify(&mut dev, &mut scratch, |e, err| reported.push((e.name().to_string(), err)))
+            .unwrap();
+        assert_eq!(verified, Verified { files: 4, bytes: a.size + b.size + c.size + d.size, bad: 2 });
+        assert_eq!(reported, vec![("a".to_string(), Error::Corrupt), ("c".to_string(), Error::Io)]);
+        // The same verdict `read` gives for each file.
+        let mut out = vec![0u8; 4 * BS];
+        for (name, want) in [("a", Err(Error::Corrupt)), ("b", Ok(700)), ("c", Err(Error::Io)), ("d", Ok(BS + 1))] {
+            assert_eq!(volume.read(&mut dev, &mut scratch, name, &mut out), want, "{name}");
+        }
+        // A byte flipped in a's first block is found too.
+        dev.fail_read = None;
+        dev.block(a.first + 2)[8] ^= 0x40;
+        dev.block(a.first)[0] ^= 1;
+        let mut names = Vec::new();
+        let verified = volume.verify(&mut dev, &mut scratch, |e, _| names.push(e.name().to_string())).unwrap();
+        assert_eq!((verified.bad, names), (1, vec!["a".to_string()]));
+    }
+
+    #[test]
+    fn verify_refuses_a_stale_volume_and_a_wrong_scratch() {
+        let (mut dev, mut volume, mut scratch) = fresh(16);
+        volume.write(&mut dev, &mut scratch, "a", b"abc").unwrap();
+        let mut small = vec![0u8; BS / 2];
+        assert_eq!(volume.verify(&mut dev, &mut small, |_, _| {}), Err(Error::Geometry));
+        volume.stale = true;
+        assert_eq!(volume.verify(&mut dev, &mut scratch, |_, _| {}), Err(Error::Remount));
     }
 }

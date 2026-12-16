@@ -519,13 +519,21 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             .filter(|&d| d <= CHANGES.len())
             .ok_or("generation_out_of_range")?;
         let (files, bytes) = check_state(&mut disk, scratch, &volume, done)?;
+        // Every file read again a block at a time against its checksum
+        // (ADR-0207); it must agree with the expected state just checked.
+        let verified = volume.verify(&mut disk, scratch, |_, _| {}).map_err(error_name)?;
+        if verified.bad != 0 || verified.files as usize != files || verified.bytes as usize != bytes {
+            return Err("verify_disagrees");
+        }
         serial::write_fmt(format_args!(
-            "WOLFOS_WOLFFS_MOUNT boot={} generation={} formatted={} files={} bytes={} contents_ok=1\n",
+            "WOLFOS_WOLFFS_MOUNT boot={} generation={} formatted={} files={} bytes={} contents_ok=1 verified={} verify_bad={}\n",
             plan.boot,
             mounted_generation,
             u8::from(formatted),
             files,
             bytes,
+            verified.files,
+            verified.bad,
         ));
 
         let mut cut = None;

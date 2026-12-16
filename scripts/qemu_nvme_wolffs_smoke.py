@@ -221,7 +221,9 @@ def predicted_reads(boot: int, mounted: int, plan, end: int) -> int:
     cut_change, _, tear = plan
     reads = 1
     reads += 2 + 3 if boot == 1 else 3  # a blank mount reads both slots only
-    reads += sum(-(-len(d) // BLOCK) for d in state_after(mounted - 1).values())
+    # Each mounted file is read twice: checked against the expected state,
+    # then by the volume's own verify (ADR-0207).
+    reads += 2 * sum(-(-len(d) // BLOCK) for d in state_after(mounted - 1).values())
     if cut_change == 0:
         reads += sum(-(-len(d) // BLOCK) for d in state_after(end).values())
     elif tear != "nothing":
@@ -243,7 +245,7 @@ def check_boot(boot: int, plan, output: str, generation_before: int,
     got = one(r"^WOLFOS_WOLFFS_MOUNT (.*)$", output, "MOUNT")
     want = {"boot": str(boot), "generation": str(mounted), "formatted": str(int(boot == 1)),
             "files": str(len(files)), "bytes": str(sum(map(len, files.values()))),
-            "contents_ok": "1"}
+            "contents_ok": "1", "verified": str(len(files)), "verify_bad": "0"}
     if got != want:
         raise Corrupt(f"mount {got}, expected {want}")
 

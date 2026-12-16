@@ -23,7 +23,8 @@ class Kernel:
 
     def __init__(self, disk: bytearray, *, same_slot=False, no_tear_read=False,
                  keep_journal=False, writer_not_refused=False, stamp=b"WOLF",
-                 extra_commit=False, rename_keeps_target=False, rename_copies=False):
+                 extra_commit=False, rename_keeps_target=False, rename_copies=False,
+                 skip_verify=False, verify_bad=0):
         self.disk = disk
         self.reads = self.writes = self.flushes = 0
         self.armed = None
@@ -35,6 +36,8 @@ class Kernel:
         self.keep_journal = keep_journal
         self.rename_keeps_target = rename_keeps_target
         self.rename_copies = rename_copies
+        self.skip_verify = skip_verify
+        self.verify_bad = verify_bad
         self.writer_not_refused = writer_not_refused
         self.stamp = stamp
         self.extra_commit = extra_commit
@@ -245,7 +248,9 @@ class Kernel:
             formatted = 1
         mounted = self.vol["gen"]
         files, size = self.check_files()
-        self.lines.append(f"WOLFOS_WOLFFS_MOUNT boot={number} generation={mounted} formatted={formatted} files={files} bytes={size} contents_ok=1")
+        if not self.skip_verify:                         # verify reads every file again
+            self.check_files()
+        self.lines.append(f"WOLFOS_WOLFFS_MOUNT boot={number} generation={mounted} formatted={formatted} files={files} bytes={size} contents_ok=1 verified={files} verify_bad={self.verify_bad}")
         cut = None
         for change in range(mounted, len(v.CHANGES) + 1):
             if change == cut_change:
@@ -301,6 +306,13 @@ class Validator(unittest.TestCase):
         for bug in ("rename_keeps_target", "rename_copies"):
             with self.subTest(bug), self.assertRaises(v.Corrupt):
                 run_all(**{bug: True})
+
+    def test_a_mount_that_skips_or_fails_the_verify_is_caught(self):
+        # Skipping the verify reads too few blocks; a verify that reported a
+        # damaged file must not pass.
+        for bugs in ({"skip_verify": True}, {"verify_bad": 1}):
+            with self.subTest(bugs), self.assertRaises(v.Corrupt):
+                run_all(**bugs)
 
     def test_the_plans_cut_where_they_say(self):
         self.assertEqual(v.superblock_write(3), 6)
