@@ -324,6 +324,8 @@ compile_error!("virtio-net-smoke must be built without the other PCI and IOMMU p
 #[cfg(feature = "virtio-net-smoke")]
 mod net;
 #[cfg(feature = "virtio-net-smoke")]
+mod dhcp;
+#[cfg(feature = "virtio-net-smoke")]
 mod virtio_pci;
 #[cfg(feature = "virtio-net-smoke")]
 mod virtqueue;
