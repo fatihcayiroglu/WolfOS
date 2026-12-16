@@ -230,6 +230,11 @@ pub(crate) struct Queue {
     pub(crate) pair: QueuePair,
     next_cid: u16,
     pub(crate) commands: u64,
+    /// Called by `execute` after each completion with the number of
+    /// commands submitted so far. A proof that also takes this queue's
+    /// interrupt uses it to wait for each command's message before the
+    /// next command can raise another. `None` for polled-only queues.
+    pub(crate) settle: Option<fn(u64) -> Result<(), &'static str>>,
 }
 
 impl Queue {
@@ -241,6 +246,7 @@ impl Queue {
             pair: QueuePair::new(entries),
             next_cid: 1,
             commands: 0,
+            settle: None,
         }
     }
 
@@ -308,6 +314,9 @@ impl Queue {
         let completion = self.reap(regs)?;
         if completion.cid != cid {
             return Err("completion_for_other_command");
+        }
+        if let Some(settle) = self.settle {
+            settle(self.commands)?;
         }
         Ok(completion)
     }
@@ -398,6 +407,7 @@ pub(crate) fn bring_up(
     frames: &Frames,
     controller_was_enabled: &mut bool,
     mask_pin: bool,
+    settle: Option<fn(u64) -> Result<(), &'static str>>,
 ) -> Result<Controller, &'static str> {
     let caps = layout::decode_capabilities(Regs::read64(layout::REG_CAP));
     caps.check(u32::from(IO_ENTRIES), IO_QID)
@@ -432,6 +442,7 @@ pub(crate) fn bring_up(
     wait_status(layout::ready).ok_or("enable_timeout")?;
 
     let mut admin = Queue::new(0, frames, ASQ, ACQ, ADMIN_ENTRIES);
+    admin.settle = settle;
     let identify = frames.dma[IDENTIFY];
     admin.require(regs, "identify_controller_failed", |cid| {
         layout::identify(cid, 0, layout::CNS_CONTROLLER, identify)
@@ -494,7 +505,7 @@ pub(crate) fn bring_up_polled(
         mut admin,
         namespace,
         ..
-    } = bring_up(frames, controller_was_enabled, true)?;
+    } = bring_up(frames, controller_was_enabled, true, None)?;
     let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
     admin.require(regs, "create_io_cq_failed", |cid| {
         layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
@@ -538,7 +549,7 @@ pub(crate) fn run_with(
         controller,
         namespace,
         blocks,
-    } = bring_up(frames, controller_was_enabled, true)?;
+    } = bring_up(frames, controller_was_enabled, true, None)?;
     let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
     admin.require(regs, "create_io_cq_failed", |cid| {
         layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
