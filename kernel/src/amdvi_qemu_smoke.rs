@@ -1488,7 +1488,10 @@ impl MsiStage<'_, '_, '_, '_> {
         {
             return Err("dte_not_on_blocking_table");
         }
-        let compat_address = 0xfee0_0000 | (u32::from(apic_id) << 12);
+        let compat_address = match crate::amdvi_ir::compat_msi(IR_MSI_VECTOR, u32::from(apic_id)) {
+            Ok((address, vector)) if vector == IR_MSI_VECTOR => address,
+            _ => return Err("msi_compat_message"),
+        };
         if !crate::qemu_edu_msi::set(self.edu_address, saved.msi_cap, true, compat_address, u16::from(IR_MSI_VECTOR)) {
             return Err("msi_program_compat");
         }
