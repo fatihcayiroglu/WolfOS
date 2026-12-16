@@ -119,6 +119,123 @@ impl Exchange {
     }
 }
 
+
+/// Caller-clock lifecycle for an exclusive DNS exchange. All times are
+/// monotonic ticks in the same caller-defined unit. Counts successful packet
+/// encodings, not confirmed device transmissions. The caller must schedule
+/// polling, transmit the returned packet, and retire the endpoint before reuse.
+/// No entropy, hardware timer, transport queue or DNS authentication is provided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress { Ready, Waiting, RetryDue, Completed, TimedOut, Cancelled }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimedError {
+    InvalidPolicy,
+    ClockRegression,
+    NotDue,
+    Completed,
+    TimedOut,
+    Cancelled,
+    Exchange(Error),
+}
+
+pub struct TimedExchange {
+    exchange: Exchange,
+    interval: u64,
+    max_attempts: u8,
+    attempts: u8,
+    last_now: u64,
+    retry_at: u64,
+    expires_at: u64,
+    terminal: Option<Progress>,
+}
+
+impl TimedExchange {
+    /// Start a bounded lifetime at now. Late polling cannot extend the
+    /// absolute deadline. Only a fresh, never-encoded exchange is accepted.
+    pub fn new(exchange: Exchange, now: u64, interval: u64,
+               max_attempts: u8) -> Result<Self, TimedError> {
+        if interval == 0 || max_attempts == 0 || exchange.state != State::Ready {
+            return Err(TimedError::InvalidPolicy);
+        }
+        let lifetime = interval.checked_mul(u64::from(max_attempts))
+            .ok_or(TimedError::InvalidPolicy)?;
+        let expires_at = now.checked_add(lifetime).ok_or(TimedError::InvalidPolicy)?;
+        Ok(Self { exchange, interval, max_attempts, attempts: 0, last_now: now,
+                  retry_at: now, expires_at, terminal: None })
+    }
+
+    pub fn attempts(&self) -> u8 { self.attempts }
+
+    /// Observe the caller's clock and expire at the exact deadline, including
+    /// when a final attempt has already had its entire response window.
+    pub fn poll(&mut self, now: u64) -> Result<Progress, TimedError> {
+        if now < self.last_now {
+            return Err(TimedError::ClockRegression);
+        }
+        self.last_now = now;
+        if let Some(state) = self.terminal {
+            return Ok(state);
+        }
+        if now >= self.expires_at ||
+            (self.attempts == self.max_attempts && now >= self.retry_at) {
+            self.terminal = Some(Progress::TimedOut);
+            return Ok(Progress::TimedOut);
+        }
+        if self.attempts == 0 {
+            Ok(Progress::Ready)
+        } else if now >= self.retry_at {
+            Ok(Progress::RetryDue)
+        } else {
+            Ok(Progress::Waiting)
+        }
+    }
+
+    /// Encode at most one packet per retry window. An encoding failure
+    /// consumes no attempt and cannot postpone the absolute deadline.
+    pub fn write_at(&mut self, now: u64, identification: u16,
+                    out: &mut [u8]) -> Result<usize, TimedError> {
+        match self.poll(now)? {
+            Progress::Ready | Progress::RetryDue => {},
+            Progress::Waiting => return Err(TimedError::NotDue),
+            Progress::Completed => return Err(TimedError::Completed),
+            Progress::TimedOut => return Err(TimedError::TimedOut),
+            Progress::Cancelled => return Err(TimedError::Cancelled),
+        }
+        let n = self.exchange.write(identification, out).map_err(TimedError::Exchange)?;
+        self.attempts += 1;
+        self.retry_at = now.saturating_add(self.interval).min(self.expires_at);
+        Ok(n)
+    }
+
+    /// Accept a matching reply only during the live transaction. A reply
+    /// at or beyond expiration cannot revive an expired exchange.
+    pub fn receive_at(&mut self, now: u64, packet: &[u8])
+        -> Result<dns::Answer, TimedError> {
+        match self.poll(now)? {
+            Progress::Ready => return Err(TimedError::Exchange(Error::NotPending)),
+            Progress::Waiting | Progress::RetryDue => {},
+            Progress::Completed => return Err(TimedError::Completed),
+            Progress::TimedOut => return Err(TimedError::TimedOut),
+            Progress::Cancelled => return Err(TimedError::Cancelled),
+        }
+        let answer = self.exchange.receive(packet).map_err(TimedError::Exchange)?;
+        self.terminal = Some(Progress::Completed);
+        Ok(answer)
+    }
+
+    /// Cancel only a live exchange; preserve any existing terminal outcome.
+    pub fn cancel(&mut self, now: u64) -> Result<Progress, TimedError> {
+        match self.poll(now)? {
+            Progress::Ready | Progress::Waiting | Progress::RetryDue => {
+                self.terminal = Some(Progress::Cancelled);
+                Ok(Progress::Cancelled)
+            }
+            state => Ok(state),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +350,97 @@ mod tests {
         assert!(e.receive(&p).is_ok());
         assert_eq!(e.receive(&p), Err(Error::Finished));
         assert_eq!(e.write(2, &mut [0; 600]), Err(Error::Finished));
+    }
+
+    fn timed() -> TimedExchange {
+        TimedExchange::new(exchange(), 100, 10, 3).unwrap()
+    }
+
+    #[test]
+    fn timed_policy_rejects_invalid_and_overflowing_lifetimes() {
+        for (now, interval, max) in [(0, 0, 1), (0, 1, 0),
+                                     (0, u64::MAX, 2), (u64::MAX, 1, 1)] {
+            assert!(matches!(TimedExchange::new(exchange(), now, interval, max),
+                             Err(TimedError::InvalidPolicy)));
+        }
+        assert!(matches!(TimedExchange::new(pending(), 0, 1, 1),
+                         Err(TimedError::InvalidPolicy)));
+    }
+
+    #[test]
+    fn timed_retries_are_bounded_and_preserve_output_when_early() {
+        let mut t = timed();
+        let mut out = [0xa5; 600];
+        assert_eq!(t.poll(100), Ok(Progress::Ready));
+        assert_eq!(t.write_at(100, 1, &mut out[..1]), Err(TimedError::Exchange(Error::NoRoom)));
+        assert_eq!(t.attempts(), 0);
+        assert!(out.iter().all(|&b| b == 0xa5));
+        for (now, id) in [(100, 1), (110, 2), (120, 3)] {
+            assert!(t.write_at(now, id, &mut out).is_ok());
+            assert_eq!(t.attempts(), id as u8);
+            let before = out;
+            assert_eq!(t.write_at(now + 1, 9, &mut out), Err(TimedError::NotDue));
+            assert_eq!(out, before);
+        }
+        assert_eq!(t.poll(130), Ok(Progress::TimedOut));
+        assert_eq!(t.write_at(131, 4, &mut out), Err(TimedError::TimedOut));
+        assert_eq!(t.attempts(), 3);
+    }
+
+    #[test]
+    fn timed_late_poll_cannot_extend_absolute_deadline() {
+        let mut t = timed();
+        assert!(t.write_at(125, 1, &mut [0; 600]).is_ok());
+        assert_eq!(t.poll(129), Ok(Progress::Waiting));
+        assert_eq!(t.poll(130), Ok(Progress::TimedOut));
+        assert_eq!(t.attempts(), 1);
+        let mut never_sent = timed();
+        assert_eq!(never_sent.poll(130), Ok(Progress::TimedOut));
+    }
+
+    #[test]
+    fn timed_reply_is_consumed_or_rejected_at_exact_deadline() {
+        let p = packet(&response_data(), SERVER, LOCAL, DNS_PORT, PORT);
+        let mut t = timed();
+        assert_eq!(t.receive_at(100, &p), Err(TimedError::Exchange(Error::NotPending)));
+        t.write_at(100, 1, &mut [0; 600]).unwrap();
+        assert_eq!(t.poll(110), Ok(Progress::RetryDue));
+        assert!(t.receive_at(110, &p).is_ok());
+        assert_eq!(t.poll(130), Ok(Progress::Completed));
+        assert_eq!(t.receive_at(130, &p), Err(TimedError::Completed));
+        assert_eq!(t.cancel(131), Ok(Progress::Completed));
+        let mut expired = timed();
+        expired.write_at(100, 1, &mut [0; 600]).unwrap();
+        assert_eq!(expired.receive_at(130, &p), Err(TimedError::TimedOut));
+        assert_eq!(expired.cancel(131), Ok(Progress::TimedOut));
+    }
+
+    #[test]
+    fn timed_clock_regression_and_cancellation_are_fail_closed() {
+        let mut t = timed();
+        t.write_at(100, 1, &mut [0; 600]).unwrap();
+        assert_eq!(t.poll(105), Ok(Progress::Waiting));
+        let mut out = [0xa5; 600];
+        assert_eq!(t.write_at(104, 2, &mut out), Err(TimedError::ClockRegression));
+        assert!(out.iter().all(|&b| b == 0xa5));
+        assert_eq!(t.cancel(104), Err(TimedError::ClockRegression));
+        assert_eq!(t.cancel(105), Ok(Progress::Cancelled));
+        let p = packet(&response_data(), SERVER, LOCAL, DNS_PORT, PORT);
+        assert_eq!(t.receive_at(106, &p), Err(TimedError::Cancelled));
+        assert_eq!(t.write_at(110, 3, &mut out), Err(TimedError::Cancelled));
+        assert_eq!(t.poll(130), Ok(Progress::Cancelled));
+        assert_eq!(t.attempts(), 1);
+    }
+
+    #[test]
+    fn timed_bad_reply_does_not_extend_or_consume_transaction() {
+        let mut t = timed();
+        t.write_at(100, 1, &mut [0; 600]).unwrap();
+        let p = packet(&response_data(), SERVER, LOCAL, DNS_PORT + 1, PORT);
+        assert_eq!(t.receive_at(109, &p), Err(TimedError::Exchange(Error::Mismatch)));
+        assert_eq!(t.poll(110), Ok(Progress::RetryDue));
+        assert!(t.write_at(110, 2, &mut [0; 600]).is_ok());
+        let good = packet(&response_data(), SERVER, LOCAL, DNS_PORT, PORT);
+        assert!(t.receive_at(111, &good).is_ok());
     }
 }
