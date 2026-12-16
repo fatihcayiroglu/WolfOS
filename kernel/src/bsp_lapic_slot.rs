@@ -7,9 +7,7 @@
 //! time; each flavor compiles exactly one of them.
 
 use limine::memmap::Entry;
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
+use x86_64::structures::paging::OffsetPageTable;
 
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::{lapic_mmio, lapic_probe};
@@ -23,15 +21,7 @@ pub const IRR_BASE: usize = 0x200;
 /// The live page tables, for the BSP while it is the only page-table writer.
 #[cfg_attr(feature = "xhci-smoke", allow(dead_code))]
 pub fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: CR3 is the live root reachable through the HHDM; callers run
-    // on the BSP with the APs parked with IF=0, so nothing else edits it.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+    crate::paging::live_mapper(hhdm)
 }
 
 /// Map the BSP's xAPIC page UC at `SLOT`; returns its physical base.

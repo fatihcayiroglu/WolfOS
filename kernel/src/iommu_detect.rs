@@ -14,9 +14,8 @@ use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
     MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
 };
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
     Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
@@ -334,19 +333,11 @@ fn probe_units(
         }
         return true;
     }
-    let (cr3_frame, _) = Cr3::read();
-    let (Some(pml4_va), Ok(hhdm_va)) = (
-        hhdm.checked_add(cr3_frame.start_address().as_u64())
-            .and_then(|address| VirtAddr::try_new(address).ok()),
-        VirtAddr::try_new(hhdm),
-    ) else {
+    // The BSP runs alone and is the sole page-table writer at this point.
+    let Some(mut mapper) = crate::paging::live_mapper(hhdm) else {
         serial::write_line("WOLFOS_IOMMU_DETECT_ERROR invalid_cr3_or_hhdm");
         return false;
     };
-    // SAFETY: CR3 is the live root, reachable through Limine's HHDM; only
-    // the BSP runs and it is the sole page-table writer at this point.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
 
     for (index, unit) in units.iter().enumerate() {
         let Some(outcome) = read_unit(&mut mapper, hhdm, entries, backend, unit) else {
