@@ -18,6 +18,9 @@
 //! waits after its first slice until every AP has run one, so a slow vCPU
 //! still gets work. The tasks are retired after six slices each; their
 //! last frame stays parked on its stack.
+//! Task 0 blocks after its first timer IRQ. The seeder runs its remaining
+//! slices while that input frame and task progress stay frozen. A second
+//! AP wakes task 0 once and an AP other than the seeder resumes it.
 //!
 //! Each task checks, with interrupts off, that the scheduler names the CPU
 //! it is on as its owner, that its XMM0 tag and stack cookie survived each
@@ -41,7 +44,7 @@ use crate::{
     lapic_irq_layout, lapic_timer_layout, lapic_timer_plan,
     migrating_stack_contract::{self, STACK_BYTES},
     serial,
-    smp_sched::{Pick, Sched, TaskState, TaskWord},
+    smp_sched::{Pick, Sched, SchedError, TaskState, TaskWord},
     steal_deque::StealDeque,
 };
 
@@ -52,6 +55,9 @@ const TASKS: usize = 6;
 const SLICES: u32 = 6;
 /// AP 1 admits the tasks and seeds their first slices.
 const SEEDER: usize = 1;
+const WAKER: usize = 2;
+const PARK_TASK: usize = 0;
+const PARK_AFTER_SLICES: u32 = 1;
 const COUNT: u32 = 262_144;
 const DIVISOR: u32 = 16;
 const WAIT_SPINS: usize = 100_000_000;
@@ -83,6 +89,7 @@ const BAD_SCHED: u64 = 1 << 7;
 const BAD_ESCAPE: u64 = 1 << 8;
 const BAD_FX: u64 = 1 << 9;
 const BAD_WAIT: u64 = 1 << 10;
+const BAD_BLOCK: u64 = 1 << 11;
 
 #[repr(align(16))]
 struct Stack<const N: usize>([u8; N]);
@@ -145,6 +152,23 @@ static ACC: [AtomicU64; TASKS] = [const { AtomicU64::new(0) }; TASKS];
 static HOPS: [AtomicU64; TASKS] = [const { AtomicU64::new(0) }; TASKS];
 static SEEN_ON: [AtomicU64; TASKS] = [const { AtomicU64::new(0) }; TASKS];
 static PREEMPTS: [AtomicU64; TASKS] = [const { AtomicU64::new(0) }; TASKS];
+
+#[derive(Clone, Copy)]
+struct ParkedSnapshot {
+    address: usize,
+    frame: KernelTrapFrame,
+    iterations: u64,
+    digest: u64,
+    timer_irqs: u64,
+}
+
+struct ParkedCell(UnsafeCell<Option<ParkedSnapshot>>);
+// SAFETY: the seeder writes this once before publishing SEEDED. All
+// readers acquire SEEDED and read only the immutable snapshot.
+unsafe impl Sync for ParkedCell {}
+static PARKED: ParkedCell = ParkedCell(UnsafeCell::new(None));
+static PARKED_IRQS: AtomicU64 = AtomicU64::new(0);
+static RESUMED_ON: AtomicUsize = AtomicUsize::new(0);
 
 // Per CPU.
 static CURRENT: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
@@ -333,6 +357,63 @@ fn frame_ok(task: usize, frame: usize) -> bool {
             )
             .is_ok()
         }
+}
+
+fn parked_snapshot() -> Option<ParkedSnapshot> {
+    if !SEEDED.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: the acquire above observes the seeder's one write.
+    unsafe { *PARKED.0.get() }
+}
+
+fn record_parked() -> bool {
+    let address = CAPTURED[PARK_TASK].load(Ordering::Acquire);
+    if !frame_ok(PARK_TASK, address) {
+        return false;
+    }
+    // SAFETY: the seeder validated the saved frame and has yet to publish
+    // SEEDED. No other AP can claim the blocked task.
+    unsafe {
+        *PARKED.0.get() = Some(ParkedSnapshot {
+            address,
+            frame: (address as *const KernelTrapFrame).read(),
+            iterations: ITER[PARK_TASK].load(Ordering::Acquire),
+            digest: ACC[PARK_TASK].load(Ordering::Acquire),
+            timer_irqs: TIMER_IRQS[SEEDER].load(Ordering::Acquire),
+        });
+    }
+    true
+}
+
+/// The caller owns the task or is the only AP allowed to wake it.
+fn matches_parked(snapshot: ParkedSnapshot) -> bool {
+    let address = CAPTURED[PARK_TASK].load(Ordering::Acquire);
+    if address != snapshot.address || !frame_ok(PARK_TASK, address) {
+        return false;
+    }
+    // SAFETY: the checked frame cannot change under either caller.
+    let frame = unsafe { (address as *const KernelTrapFrame).read() };
+    frame == snapshot.frame
+        && ITER[PARK_TASK].load(Ordering::Acquire) == snapshot.iterations
+        && ACC[PARK_TASK].load(Ordering::Acquire) == snapshot.digest
+        && PREEMPTS[PARK_TASK].load(Ordering::Acquire) == u64::from(PARK_AFTER_SLICES)
+}
+
+fn wake_parked(sched: &Sched<'_>) -> bool {
+    let Some(snapshot) = parked_snapshot() else { return false; };
+    let irqs_while_blocked = TIMER_IRQS[SEEDER].load(Ordering::Acquire).checked_sub(snapshot.timer_irqs);
+    if irqs_while_blocked != Some((TASKS - 1) as u64)
+        || sched.state(PARK_TASK) != Ok(TaskState::Blocked { last: SEEDER, slices: PARK_AFTER_SLICES })
+        || OWNER[PARK_TASK].load(Ordering::Acquire) != 0
+        || !matches_parked(snapshot)
+        || sched.wake_blocked(WAKER, PARK_TASK, PARK_AFTER_SLICES).is_err()
+        || sched.wake_blocked(WAKER, PARK_TASK, PARK_AFTER_SLICES) != Err(SchedError::WrongState)
+    {
+        return false;
+    }
+    PARKED_IRQS.store((TASKS - 1) as u64, Ordering::Release);
+    true
 }
 
 #[repr(C)]
@@ -542,10 +623,28 @@ fn one_slice(cpu: usize, sched: &Sched<'_>) -> Option<bool> {
     };
     STEALS[cpu].fetch_add(u64::from(pick.stolen), Ordering::Relaxed);
     MIGRATIONS[cpu].fetch_add(u64::from(pick.migrated), Ordering::Relaxed);
+    let resuming_parked = pick.task == PARK_TASK && pick.slices == PARK_AFTER_SLICES;
+    if resuming_parked
+        && (cpu == SEEDER || !pick.migrated || pick.last != SEEDER
+            || !parked_snapshot().is_some_and(matches_parked))
+    {
+        bad(BAD_BLOCK);
+        return None;
+    }
     if !run_slice(cpu, &pick) {
         return None;
     }
-    let given = if pick.slices + 1 >= SLICES {
+    if resuming_parked && RESUMED_ON.compare_exchange(0, cpu, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        bad(BAD_BLOCK);
+        return None;
+    }
+    let given = if pick.task == PARK_TASK && pick.slices + 1 == PARK_AFTER_SLICES {
+        if cpu != SEEDER || !record_parked() {
+            bad(BAD_BLOCK);
+            return None;
+        }
+        sched.block(cpu, pick.task)
+    } else if pick.slices + 1 >= SLICES {
         sched.retire(cpu, pick.task).inspect(|_| {
             RETIRED.fetch_add(1, Ordering::AcqRel);
         })
@@ -608,6 +707,12 @@ fn coordinate(cpu: usize) -> bool {
         if !first_slice_done() {
             return false;
         }
+        // Let a different AP restore the parked frame before the seeder
+        // starts stealing again.
+        if !wait(|| RESUMED_ON.load(Ordering::Acquire) != 0 || STOP.load(Ordering::Acquire)) {
+            bad(BAD_BLOCK);
+            return false;
+        }
     } else if !wait(|| SEEDED.load(Ordering::Acquire) || STOP.load(Ordering::Acquire)) {
         bad(BAD_WAIT);
         return false;
@@ -619,6 +724,10 @@ fn coordinate(cpu: usize) -> bool {
             Some(false) => core::hint::spin_loop(),
             Some(true) => {
                 if !counted {
+                    if cpu == WAKER && !wake_parked(&sched) {
+                        bad(BAD_BLOCK);
+                        return false;
+                    }
                     counted = true;
                     if !first_slice_done() {
                         return false;
@@ -807,6 +916,13 @@ pub fn verify_bsp(bsp: u32, cpus: &[&MpInfo]) -> bool {
     let errors = ERRORS.load(Ordering::Acquire);
     let unexpected_ipi = ap_ipi_smoke::ipi_count();
     let spurious = ap_ipi_smoke::spurious_count();
+    let Some(parked) = parked_snapshot() else { return fail("missing_parked_task"); };
+    let parked_irqs = PARKED_IRQS.load(Ordering::Acquire);
+    let resume_cpu = RESUMED_ON.load(Ordering::Acquire);
+    let final_steps = ITER[PARK_TASK].load(Ordering::Acquire);
+    if parked_irqs != (TASKS - 1) as u64 || !(WAKER..count).contains(&resume_cpu) || final_steps <= parked.iterations {
+        return fail("missing_wake_or_progress");
+    }
     let good = tasks_ok == TASKS
         && slices == total
         && irqs == total
@@ -829,6 +945,10 @@ pub fn verify_bsp(bsp: u32, cpus: &[&MpInfo]) -> bool {
         ));
         return false;
     }
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_SCHED_WAKE task={} blocked_after={} blocked_cpu={} wake_cpu={} resume_cpu={} parked_timer_irqs={} frozen_steps={} final_steps={}\n",
+        PARK_TASK, PARK_AFTER_SLICES, SEEDER, WAKER, resume_cpu, parked_irqs, parked.iterations, final_steps,
+    ));
     serial::write_fmt(format_args!(
         "WOLFOS_AP_SCHED_OK cpus={} aps={} thieves={} tasks={} slices={} timer_irqs={} steals={} migrations={} task_hops={} tasks_moved={} empty_slices={} pushes={} tasks_ok={} owner_conflicts=0 xmm_bad=0 cookie_bad=0 queues_empty=1 bsp_ran=0 bsp_if=0 unexpected_ipi=0 spurious=0\n",
         count, count - 1, count - 2, TASKS, slices, irqs, steals, migrations, hops, moved, empty, pushes, tasks_ok,
