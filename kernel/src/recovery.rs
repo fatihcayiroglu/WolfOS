@@ -180,6 +180,15 @@ pub enum FilesError {
     TooLarge(u64),
 }
 
+/// What `check` read: the committed files and how many of them failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub files: u32,
+    pub bytes: u64,
+    pub bad: u32,
+    pub generation: u64,
+}
+
 /// Read-only access to the files on the data partition.
 pub trait UserFiles {
     /// Call `visit` with each file's name and size, then return the
@@ -187,6 +196,10 @@ pub trait UserFiles {
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError>;
     /// The whole contents of `name`, checked against its checksum.
     fn read(&mut self, name: &str) -> Result<&[u8], FilesError>;
+    /// Read every file, whatever its size, against its checksum. Each one
+    /// that fails is passed to `bad` with `FileDamaged` or `Io`, and the
+    /// check goes on. Nothing is written or repaired.
+    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError>;
 }
 
 /// Why a data command printed no files.
@@ -229,6 +242,47 @@ fn list(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result 
             "{count} file{}, {bytes} bytes, volume generation {generation}.",
             if count == 1 { "" } else { "s" }
         ),
+    }
+}
+
+fn check(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else {
+        return files_error(FilesError::NoPartition, out);
+    };
+    let mut written = Ok(());
+    let checked = files.check(&mut |name, error| {
+        if written.is_ok() {
+            written = if error == FilesError::FileDamaged {
+                writeln!(out, "{name} does not match its checksum.")
+            } else {
+                writeln!(out, "{name} could not be read.")
+            };
+        }
+    });
+    written?;
+    let checked = match checked {
+        Err(error) => return files_error(error, out),
+        Ok(checked) if checked.files == 0 => {
+            return writeln!(out, "The data partition has no files.");
+        }
+        Ok(checked) => checked,
+    };
+    write!(
+        out,
+        "Checked {} file{}, {} bytes, volume generation {}: ",
+        checked.files,
+        if checked.files == 1 { "" } else { "s" },
+        checked.bytes,
+        checked.generation
+    )?;
+    if checked.bad == 0 {
+        writeln!(out, "all match their checksums.")
+    } else {
+        writeln!(
+            out,
+            "{} damaged or unreadable. Recovery changed nothing.",
+            checked.bad
+        )
     }
 }
 
@@ -361,6 +415,11 @@ impl Console {
                 writeln!(out, "power off turn the machine off (type it twice)")?;
                 writeln!(out, "files     list your files on the data partition")?;
                 writeln!(out, "show NAME print a small text file (read only)")?;
+                writeln!(out, "check     check every file against its checksum")?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "check") && second.is_none() => {
+                check(files, out)?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "files") && second.is_none() => {
@@ -565,6 +624,8 @@ mod tests {
         files: Vec<(&'static str, Vec<u8>)>,
         fail: Option<FilesError>,
         reads: usize,
+        /// Files that `check` reports, with the error it gives each.
+        damaged: Vec<(&'static str, FilesError)>,
     }
 
     impl UserFiles for Fake {
@@ -593,6 +654,23 @@ mod tests {
             }
             Ok(bytes)
         }
+
+        fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+            if let Some(error) = self.fail {
+                return Err(error);
+            }
+            let mut checked = Checked { generation: 9, ..Checked::default() };
+            for (name, bytes) in &self.files {
+                self.reads += 1;
+                checked.files += 1;
+                checked.bytes += bytes.len() as u64;
+                if let Some((_, error)) = self.damaged.iter().find(|(n, _)| n == name) {
+                    checked.bad += 1;
+                    bad(name, *error);
+                }
+            }
+            Ok(checked)
+        }
     }
 
     fn fake() -> Fake {
@@ -606,6 +684,7 @@ mod tests {
             ],
             fail: None,
             reads: 0,
+            damaged: Vec::new(),
         }
     }
 
@@ -707,6 +786,49 @@ mod tests {
     }
 
     #[test]
+    fn check_reads_every_file_and_names_each_one_that_fails() {
+        let (mut c, mut f) = (console(), fake());
+        assert_eq!(
+            data(&mut c, &mut f, "CHECK"),
+            "Checked 5 files, 4282 bytes, volume generation 9: all match their checksums.\n"
+        );
+        // Every file is read, the one too big for show included.
+        assert_eq!(f.reads, 5);
+        f.damaged = vec![("big", FilesError::FileDamaged), ("my plan.txt", FilesError::Io)];
+        assert_eq!(
+            data(&mut c, &mut f, "check"),
+            "my plan.txt could not be read.\nbig does not match its checksum.\n\
+             Checked 5 files, 4282 bytes, volume generation 9: 2 damaged or unreadable. \
+             Recovery changed nothing.\n"
+        );
+        f.files.truncate(1);
+        f.damaged.clear();
+        assert_eq!(
+            data(&mut c, &mut f, "check"),
+            "Checked 1 file, 31 bytes, volume generation 9: all match their checksums.\n"
+        );
+        f.files.clear();
+        assert_eq!(data(&mut c, &mut f, "check"), "The data partition has no files.\n");
+        assert_eq!(data(&mut c, &mut f, "check notes"), "Unknown command. Type help to see the commands.\n");
+    }
+
+    #[test]
+    fn check_names_volume_errors_and_a_disk_without_data() {
+        let mut c = console();
+        for (error, said) in [
+            (FilesError::Io, "The data partition could not be read.\n"),
+            (FilesError::NoPartition, "This disk has no WolfOS data partition.\n"),
+        ] {
+            let mut f = fake();
+            f.fail = Some(error);
+            assert_eq!(data(&mut c, &mut f, "check"), said);
+        }
+        let (reply, said) = say(&mut c, "check");
+        assert_eq!(reply, Reply::Said);
+        assert_eq!(said, "This disk has no WolfOS data partition.\n");
+    }
+
+    #[test]
     fn data_commands_cancel_a_pending_confirmation_and_never_act() {
         let (mut c, mut f) = (console(), fake());
         say(&mut c, "reboot");
@@ -717,6 +839,10 @@ mod tests {
         assert_eq!(say(&mut c, "power off").0, Reply::Said);
         let (_, help) = say(&mut c, "help");
         assert!(help.contains("files     list your files") && help.contains("show NAME print"));
+        assert!(help.contains("check     check every file against its checksum"));
+        say(&mut c, "reboot");
+        data(&mut c, &mut f, "check");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
     }
 
     #[test]

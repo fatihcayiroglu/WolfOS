@@ -136,6 +136,7 @@ HELP = (
     "power off turn the machine off (type it twice)",
     "files     list your files on the data partition",
     "show NAME print a small text file (read only)",
+    "check     check every file against its checksum",
 )
 
 
@@ -160,6 +161,10 @@ SHOW_BACKUP = (
     f"backup.tar has {len(BACKUP)} bytes; Recovery shows files of at most {SHOW_MAX} bytes.",
 )
 SHOW_MISSING = ("There is no file named diary.txt.",)
+CHECK_ANSWER = (
+    f"Checked 3 files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
+    f"volume generation {WOLFFS_GENERATION}: all match their checksums.",
+)
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
@@ -171,6 +176,7 @@ CONSOLE_SCRIPT = (
     (b"show photo.png\r", "show photo.png", SHOW_PHOTO),
     (b"show backup.tar\r", "show backup.tar", SHOW_BACKUP),
     (b"show diary.txt\r", "show diary.txt", SHOW_MISSING),
+    (b"check\r", "check", CHECK_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
     (b"Frobnicate\n", "Frobnicate", (UNKNOWN,)),
     ("\u00e7\r".encode(), "not_ascii=1", (UNKNOWN,)),
@@ -207,12 +213,14 @@ DATA_LINE = re.compile(
 def expected_data_reads() -> int:
     """Each data command mounts afresh: both superblock slots and the
     directory. show then reads a file's blocks only if it fits SHOW_MAX
-    and exists."""
+    and exists; check reads every file's blocks, whatever its size."""
     mount = 3
     reads = 0
     for _, echoed, _ in CONSOLE_SCRIPT:
         if echoed == "files":
             reads += mount
+        elif echoed == "check":
+            reads += mount + sum(-(-len(data) // BLOCK) for _, data in DATA_FILES)
         elif echoed.startswith("show "):
             reads += mount
             data = dict(DATA_FILES).get(echoed[5:])

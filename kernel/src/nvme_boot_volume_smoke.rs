@@ -27,7 +27,7 @@
 //!
 //! The disk also has a data partition holding a WolfFS volume the
 //! validator wrote. The console runs while the NVMe controller is still up,
-//! so its `files` and `show` commands read that volume from the disk
+//! so its `files`, `show` and `check` commands read that volume from the disk
 //! through `recovery_data`; `WOLFOS_RECOVERY_DATA` then counts the blocks
 //! they read and the writes refused (none may be tried), and the validator
 //! checks again that the disk did not change.

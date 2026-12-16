@@ -7,7 +7,9 @@
 //! every write or flush is refused and counted, so nothing Recovery does
 //! can change the volume, a system slot or the boot record. `DataFiles`
 //! mounts the volume afresh for each command, so it always answers from
-//! what is on the disk now, and reads a file only if it fits `SHOW_MAX`.
+//! what is on the disk now. `read` reads a file only if it fits
+//! `SHOW_MAX`; `check` reads every file against its checksum through
+//! `Volume::verify` (ADR-0207) and reports each one that fails.
 //!
 //! No allocation, no unsafe.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -31,7 +33,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{FilesError, SHOW_MAX, UserFiles};
+use crate::recovery::{Checked, FilesError, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 #[cfg(not(test))]
 use crate::wolffs;
@@ -153,6 +155,28 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
                 other => volume_error(other),
             })?;
         Ok(&self.contents[..len])
+    }
+
+    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
+        let verified = volume
+            .verify(partition, scratch, |entry, error| {
+                bad(
+                    entry.name(),
+                    if error == wolffs::Error::Corrupt {
+                        FilesError::FileDamaged
+                    } else {
+                        FilesError::Io
+                    },
+                );
+            })
+            .map_err(volume_error)?;
+        Ok(Checked {
+            files: verified.files,
+            bytes: verified.bytes,
+            bad: verified.bad,
+            generation: volume.generation(),
+        })
     }
 }
 
@@ -375,6 +399,91 @@ mod tests {
         assert_eq!(files.read("exact").unwrap().len(), SHOW_MAX);
     }
 
+    fn first_block(mem: &mut Mem, name: &str) -> u64 {
+        let mut scratch = vec![0u8; mem.size];
+        let mut partition = Partition::new(mem, DATA);
+        let volume = Volume::mount(&mut partition, &mut scratch).unwrap();
+        DATA.first + volume.find(name).unwrap().first
+    }
+
+    fn checked(files: &mut impl UserFiles) -> (Result<Checked, FilesError>, Vec<(String, FilesError)>) {
+        let mut bad = Vec::new();
+        let result = files.check(&mut |name, error| bad.push((name.to_string(), error)));
+        (result, bad)
+    }
+
+    #[test]
+    fn check_reads_every_file_whatever_its_size_and_writes_nothing() {
+        for size in [512, 4096] {
+            let mut mem = written(size);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(
+                result,
+                Ok(Checked {
+                    files: 3,
+                    bytes: 30 + SHOW_MAX as u64 + 1 + SHOW_MAX as u64,
+                    bad: 0,
+                    generation: 4,
+                })
+            );
+            assert!(bad.is_empty());
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            // The file too big for show was read too.
+            let big = first_block(&mut mem, "big");
+            assert!(mem.reads.contains(&big));
+            assert!(mem.reads.iter().all(|lba| (DATA.first..=DATA.last).contains(lba)));
+            assert_eq!(mem.bytes, before);
+        }
+        // The generation is the volume's own: format, then one commit.
+        let mut one = volume(512, &[("only", b"x")]);
+        assert_eq!(
+            checked(&mut DataFiles::new(&mut one, Some(DATA))).0,
+            Ok(Checked { files: 1, bytes: 1, bad: 0, generation: 2 })
+        );
+    }
+
+    #[test]
+    fn check_names_each_damaged_or_unreadable_file_and_goes_on() {
+        let mut mem = written(512);
+        let big = first_block(&mut mem, "big");
+        let exact = first_block(&mut mem, "exact");
+        mem.bytes[big as usize * 512 + 7] ^= 1;
+        mem.fail_read = Some(exact);
+        let before = mem.bytes.clone();
+        let mut files = DataFiles::new(&mut mem, Some(DATA));
+        let (result, bad) = checked(&mut files);
+        assert_eq!(result.unwrap().bad, 2);
+        assert_eq!(
+            bad,
+            vec![("big".to_string(), FilesError::FileDamaged), ("exact".to_string(), FilesError::Io)]
+        );
+        assert_eq!(files.counts().1, 0);
+        drop(files);
+        assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn check_tells_a_missing_blank_or_damaged_volume_apart() {
+        let mut mem = written(512);
+        assert_eq!(checked(&mut DataFiles::new(&mut mem, None)).0, Err(FilesError::NoPartition));
+        let blank = Extent { first: 20, last: 99 };
+        assert_eq!(checked(&mut DataFiles::new(&mut mem, Some(blank))).0, Err(FilesError::NotFormatted));
+        let directory = {
+            let mut scratch = [0u8; 512];
+            let mut probe = Partition::new(&mut mem, DATA);
+            let _ = Volume::mount(&mut probe, &mut scratch).unwrap();
+            drop(probe);
+            *mem.reads.last().unwrap()
+        };
+        mem.bytes[directory as usize * 512 + 3] ^= 1;
+        let (result, bad) = checked(&mut DataFiles::new(&mut mem, Some(DATA)));
+        assert_eq!(result, Err(FilesError::Damaged));
+        assert!(bad.is_empty());
+    }
+
     struct Text(String);
 
     impl Write for Text {
@@ -397,7 +506,7 @@ mod tests {
             0,
         );
         let mut said = Text(String::new());
-        for line in ["files", "show notes", "show big", "show nope"] {
+        for line in ["files", "show notes", "show big", "show nope", "check"] {
             let reply = console.handle_with(line, &mut said, Some(&mut files)).unwrap();
             assert_eq!(reply, Reply::Said);
         }
@@ -407,7 +516,8 @@ mod tests {
              3 files, 8223 bytes, volume generation 4.\n\
              Wifi: home\nPrinter on floor 2\n(end of notes, 30 bytes)\n\
              big has 4097 bytes; Recovery shows files of at most 4096 bytes.\n\
-             There is no file named nope.\n"
+             There is no file named nope.\n\
+             Checked 3 files, 8223 bytes, volume generation 4: all match their checksums.\n"
         );
         assert_eq!(files.counts().1, 0);
         drop(files);
