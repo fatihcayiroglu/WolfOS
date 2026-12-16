@@ -130,6 +130,21 @@ fn read_registers(window: &mut Window) -> (u32, u32, u16) {
     (id, version, masked)
 }
 
+/// The live page tables, for the BSP while it is the only page-table
+/// writer (interrupts disabled, APs parked). None if CR3 or the HHDM
+/// offset gives no canonical address.
+pub(crate) fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    let (cr3_frame, _) = Cr3::read();
+    let pml4_va = hhdm
+        .checked_add(cr3_frame.start_address().as_u64())
+        .and_then(|address| VirtAddr::try_new(address).ok())?;
+    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
+    // SAFETY: CR3 is the live root reachable through the HHDM; callers run
+    // on the BSP with interrupts disabled, so nothing else edits it.
+    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
+    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
+}
+
 /// Map one device register page at `slot`: supervisor-only, NX and
 /// uncached (PCD|PWT -> PAT entry 3, which callers verify is strong UC),
 /// writable only because register selection needs a store. Rejects pages
@@ -302,19 +317,10 @@ pub fn discover(
             report(&TopologyVerdict::evaluate(&topology, &units));
             return true;
         }
-        let (cr3_frame, _) = Cr3::read();
-        let (Some(pml4_va), Ok(hhdm_va)) = (
-            hhdm.checked_add(cr3_frame.start_address().as_u64())
-                .and_then(|address| VirtAddr::try_new(address).ok()),
-            VirtAddr::try_new(hhdm),
-        ) else {
+        let Some(mut mapper) = live_mapper(hhdm) else {
             serial::write_line("WOLFOS_IOAPIC_ERROR invalid_cr3_or_hhdm");
             return false;
         };
-        // SAFETY: CR3 is the live root, reachable through Limine's HHDM; only
-        // the BSP runs and it is the sole page-table writer at this point.
-        let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-        let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
 
         for (index, unit) in topology.io_apics().enumerate() {
             let Some(outcome) = probe_unit(&mut mapper, hhdm, entries, unit) else {

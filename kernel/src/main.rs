@@ -302,8 +302,33 @@ mod edu_msi_smoke;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
 mod qemu_pci_write;
+#[cfg(all(
+    feature = "virtio-net-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke",
+        feature = "vtd-ir-smoke",
+        feature = "xhci-smoke"
+    )
+))]
+compile_error!("virtio-net-smoke must be built without the other PCI and IOMMU proofs: it owns the network function's COMMAND register and bus mastering, and hands the device untranslated physical addresses");
+#[cfg(feature = "virtio-net-smoke")]
+mod net;
+#[cfg(feature = "virtio-net-smoke")]
+mod virtio_pci;
+#[cfg(feature = "virtio-net-smoke")]
+mod virtqueue;
+#[cfg(feature = "virtio-net-smoke")]
+mod virtio_net_smoke;
 #[cfg(all(
     feature = "nvme-driver-smoke",
     any(
@@ -1922,6 +1947,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "nvme-wolffs-smoke")]
     if !nvme_wolffs_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_WOLFFS_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "virtio-net-smoke")]
+    if !virtio_net_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_VIRTIO_NET_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "nvme-iommu-smoke")]

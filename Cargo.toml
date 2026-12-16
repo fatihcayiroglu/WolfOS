@@ -181,6 +181,7 @@ ap-steal-smoke = ["smoke-exit"]
 ap-sched-smoke = ["smoke-exit"]
 hpet-ap-timer-smoke = ["smoke-exit"]
 nvme-driver-smoke = ["smoke-exit"]
+virtio-net-smoke = ["smoke-exit"]
 nvme-msix-ap-smoke = ["smoke-exit"]
 # QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
 # measures both A/B images and, with no provisioned keys, decides Recovery.
