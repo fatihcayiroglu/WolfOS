@@ -151,6 +151,10 @@ class DnsProofTests(unittest.TestCase):
         counts = dict(COUNTS, rx=32, tx=32)
         received = RECEIVED + [DNS_QUERY]
         self.assertIsNone(check_capture(frames, counts, received, dns=True))
+        # Same packets, counts and server transcript, but impossible ordering.
+        reversed_dns = frames[:-2] + [frames[-1], frames[-2]]
+        self.assertEqual(check_capture(reversed_dns, counts, received, dns=True),
+                         "DNS query must precede its unique reply in capture order")
         self.assertIsNotNone(check_capture(frames[:-1], counts, received, dns=True))
         self.assertIsNotNone(check_capture(frames[:-1] + [answer(DNS_REPLY[:-1] + b"\x2b")], counts, received, dns=True))
         self.assertIsNotNone(check_capture(frames, counts, RECEIVED, dns=True))
