@@ -41,7 +41,7 @@ use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
 use x86_64::structures::paging::OffsetPageTable;
 
-use crate::dhcp;
+use crate::{dhcp, dns, dns_udp};
 use crate::ioapic_probe::{live_mapper, map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
@@ -86,6 +86,10 @@ const GATEWAY_MAC: Mac = Mac([0x52, 0x55, 10, 0, 2, 2]);
 /// (`refs/libslirp-v4.7.0/socket.c`, `sotranslate_out4`).
 const ECHO_PORT: u16 = 47011;
 const LOCAL_PORT: u16 = 40000;
+const DNS_LOCAL_PORT: u16 = 40001;
+const DNS_ID: u16 = 0x5744;
+const DNS_NAME: &str = "wolfos.test";
+const DNS_ADDRESS: [u8; 4] = [192, 0, 2, 42];
 const PING_ID: u16 = 0x574f;
 const PINGS: u16 = 4;
 const PING_DATA: &[u8] = b"WOLFOS-VIRTIO-NET-PING-0123456789";
@@ -358,6 +362,7 @@ struct Evidence {
     dhcp_xid: u32,
     dhcp_sent: u64,
     lease: Option<dhcp::Lease>,
+    dns_answer: Option<dns::Answer>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
     wakeups: u64,
@@ -371,6 +376,7 @@ struct Driver<'a> {
     tx_free: [bool; TX_BUFFERS],
     host: Host,
     dhcp: dhcp::Client,
+    dns: Option<dns_udp::Exchange>,
     evidence: Evidence,
     /// Echo replies seen, by sequence number.
     pinged: [bool; PINGS as usize + 1],
@@ -488,6 +494,33 @@ impl Driver<'_> {
             self.evidence.pings += 1;
             return Ok(());
         }
+        // The local DNS fixture uses the same host UDP listener as the
+        // echo proof, but a distinct client port. Match Ethernet endpoints
+        // before handing the complete IPv4 packet to the DNS transaction.
+        if self.dns.is_some() {
+            if let Ok(eth) = Ethernet::parse(frame) {
+                if eth.ethertype == net::ETHERTYPE_IPV4 {
+                    if let Ok(ip) = Ipv4::parse(eth.payload) {
+                        if ip.protocol == net::PROTO_UDP {
+                            if let Ok(udp) = net::Udp::parse(ip.payload, ip.source, ip.destination) {
+                                if udp.destination_port == DNS_LOCAL_PORT {
+                                    if eth.source != GATEWAY_MAC || eth.destination != self.host.mac {
+                                        return Err("dns_ethernet_endpoint");
+                                    }
+                                    let answer = self.dns.as_mut().ok_or("dns_missing")?
+                                        .receive(eth.payload).map_err(|_| "dns_response")?;
+                                    if answer.address != DNS_ADDRESS || answer.ttl != 60 {
+                                        return Err("dns_unexpected_answer");
+                                    }
+                                    self.evidence.dns_answer = Some(answer);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut out = [0u8; net::ETH_MAX_FRAME];
         match self.host.handle(frame, &mut out) {
             Handled::Ignored => self.evidence.ignored += 1,
@@ -567,6 +600,23 @@ impl Driver<'_> {
         self.send(|out| {
             let length = request.write(&mut out[net::ETH_HEADER..])?;
             net::write_ethernet(out, Mac::BROADCAST, mac, net::ETHERTYPE_ARP, length)
+        })
+    }
+
+    fn send_dns(&mut self, gateway: Mac) -> Result<(), &'static str> {
+        let mut exchange = dns_udp::Exchange::for_smoke(
+            self.host.ip, GATEWAY_IP, DNS_LOCAL_PORT, ECHO_PORT, DNS_ID, DNS_NAME,
+        ).map_err(|_| "dns_create")?;
+        let mut packet = [0u8; net::ETH_MAX_FRAME];
+        let n = exchange.write(0x5744, &mut packet).map_err(|_| "dns_query")?;
+        let mac = self.host.mac;
+        self.dns = Some(exchange);
+        self.send(|out| {
+            if out.len() < net::ETH_HEADER + n {
+                return Err(net::Error::NoRoom);
+            }
+            out[net::ETH_HEADER..net::ETH_HEADER + n].copy_from_slice(&packet[..n]);
+            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, n)
         })
     }
 
@@ -682,6 +732,8 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
         driver.send_datagram(gateway, number)?;
     }
     driver.wait(|d| d.answered.iter().all(|seen| *seen), "no_udp_batch_answer")?;
+    driver.send_dns(gateway)?;
+    driver.wait(|d| d.evidence.dns_answer.is_some(), "no_dns_answer")?;
     // Let the device finish with every transmit buffer.
     driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
     Ok(())
@@ -751,6 +803,7 @@ fn run(
         tx_free: [true; TX_BUFFERS],
         host: Host::new(mac, Ipv4Addr::UNSPECIFIED),
         dhcp: dhcp::Client::new(mac, evidence.dhcp_xid),
+        dns: None,
         evidence: core::mem::take(evidence),
         pinged: [false; PINGS as usize + 1],
         answered: [false; DATAGRAMS],
@@ -1007,6 +1060,14 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         Dotted(lease.dns),
         lease.seconds,
         evidence.dhcp_sent,
+    ));
+    let Some(answer) = evidence.dns_answer else {
+        return fail("no_dns_answer");
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_VIRTIO_NET_DNS server={} port={} name={} address={} ttl={}\n",
+        Dotted(Some(GATEWAY_IP)), ECHO_PORT, DNS_NAME,
+        Dotted(Some(Ipv4Addr(answer.address))), answer.ttl,
     ));
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",

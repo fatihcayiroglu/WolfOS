@@ -36,6 +36,12 @@ GUEST_IP = bytes([10, 0, 2, 15])
 GATEWAY_IP = bytes([10, 0, 2, 2])
 ECHO_PORT = 47011
 LOCAL_PORT = 40000
+DNS_LOCAL_PORT = 40001
+# Deterministic fixture: no external resolver, no privileged port.
+DNS_QUERY = bytes.fromhex("574401000001000000000000") + b"\x06wolfos\x04test\x00\x00\x01\x00\x01"
+DNS_REPLY = (DNS_QUERY[:2] + bytes.fromhex("81800001000100000000") + DNS_QUERY[12:]
+             + bytes.fromhex("c00c000100010000003c0004c000022a"))
+DNS_LINE = "WOLFOS_VIRTIO_NET_DNS server=10.0.2.2 port=47011 name=wolfos.test address=192.0.2.42 ttl=60"
 PING_ID = 0x574F
 PINGS = 4
 PING_DATA = b"WOLFOS-VIRTIO-NET-PING-0123456789"
@@ -149,7 +155,7 @@ def check_msix(msix) -> str | None:
     return None
 
 
-def check_evidence(output: str, msix: bool = False):
+def check_evidence(output: str, msix: bool = False, dns: bool = False):
     """Returns (problem, counts) where counts are the kernel's rx/tx/answered."""
     for marker in FORBIDDEN:
         if marker in output:
@@ -170,6 +176,13 @@ def check_evidence(output: str, msix: bool = False):
     if problem:
         return problem, None
     lines = [begin, device, dhcp, ok]
+    if dns:
+        proof, problem = one(re.compile(r"(?m)^" + re.escape(DNS_LINE) + r"\r?$"), output, "DNS")
+        if problem or output.count("WOLFOS_VIRTIO_NET_DNS") != 1:
+            return problem or "duplicate or malformed DNS marker", None
+        lines.insert(-1, proof)
+    elif "WOLFOS_VIRTIO_NET_DNS" in output:
+        return "unexpected DNS marker", None
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -214,9 +227,9 @@ def check_evidence(output: str, msix: bool = False):
     rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
     if int(ok.group(10)) != 0:
         return f"{ok.group(10)} received frames dropped as malformed", None
-    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + answered:
+    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + answered + int(dns):
         return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams and answers", None
-    if rx < 2 + 1 + PINGS + DATAGRAMS:
+    if rx < 2 + 1 + PINGS + DATAGRAMS + int(dns):
         return f"rx_frames={rx}, fewer than the replies needed", None
     if rx < 3 * QUEUE_SIZE:
         return "the receive ring did not wrap", None
@@ -359,7 +372,7 @@ def check_dhcp_capture(sent, out, back):
     return None
 
 
-def check_capture(frames, counts, received):
+def check_capture(frames, counts, received, dns=False):
     sent = [f for f in frames if f[6:12] == GUEST_MAC]
     # QEMU starts virtio-net promiscuous, so every frame the network
     # sends reaches the guest.
@@ -384,12 +397,26 @@ def check_capture(frames, counts, received):
         return "the guest's echo requests are not the four expected"
     datagrams = [o for o in out[DHCP_SENT:] if o[0] == "udp"]
     want = [("udp", GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)) for n in range(DATAGRAMS)]
+    if dns:
+        want.append(("udp", GUEST_IP, GATEWAY_IP, DNS_LOCAL_PORT, ECHO_PORT, DNS_QUERY))
+        dns_back = [(f, b) for f, b in zip(delivered, back) if b and b[0] == "udp"
+                    and b[4] == DNS_LOCAL_PORT]
+        expected = ("udp", GATEWAY_IP, GUEST_IP, ECHO_PORT, DNS_LOCAL_PORT, DNS_REPLY)
+        if len(dns_back) != 1 or dns_back[0][1] != expected:
+            return "DNS answer missing, duplicated or incorrect"
+        dns_frames = [f for f, item in zip(sent, out) if item == want[-1]] + [dns_back[0][0]]
+        for f in dns_frames:
+            ip = parse_ipv4(f)
+            if ip is None or ip[3][6:8] == b"\0\0":
+                return "DNS UDP checksum missing"
+        if dns_back[0][0][:12] != GUEST_MAC + GATEWAY_MAC:
+            return "DNS reply Ethernet endpoints wrong"
     if datagrams != want:
         return "the guest's datagrams are not the 24 expected, in order"
     for frame, item in zip(sent[DHCP_SENT:], out[DHCP_SENT:]):
         if item[0] in ("icmp", "udp") and frame[0:6] != GATEWAY_MAC:
             return "an IPv4 frame from the guest is not addressed to the gateway's MAC"
-    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS
+    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS - int(dns)
     if answers != counts["answered"]:
         return f"{answers} answers from the guest in the capture, the kernel says {counts['answered']}"
     if not any(b == ("arp", 2, GATEWAY_MAC, GATEWAY_IP, GUEST_IP) for b in back):
@@ -400,7 +427,7 @@ def check_capture(frames, counts, received):
     echoes = sorted(b[5] for b in back if b and b[0] == "udp" and b[3:5] == (ECHO_PORT, LOCAL_PORT))
     if echoes != sorted(reply(n) for n in range(DATAGRAMS)):
         return "the 24 echo answers did not reach the guest"
-    if received != [request(n) for n in range(DATAGRAMS)]:
+    if received != [request(n) for n in range(DATAGRAMS)] + ([DNS_QUERY] if dns else []):
         return f"the echo server received {len(received)} datagrams, not the 24 expected in order"
     return None
 
@@ -421,7 +448,7 @@ class EchoServer:
             except socket.timeout:
                 continue
             self.received.append(data)
-            self.sock.sendto(b"ECHO:" + data, peer)
+            self.sock.sendto(DNS_REPLY if data == DNS_QUERY else b"ECHO:" + data, peer)
 
     def __enter__(self):
         self.thread.start()
@@ -461,7 +488,7 @@ def run(iso: Path, msix: bool = False) -> bool:
             return False
         output = serial.read_text(errors="replace") if serial.exists() else ""
         print(output)
-        problem, counts = check_evidence(output, msix)
+        problem, counts = check_evidence(output, msix, dns=True)
         if problem is None and result.returncode != 33:
             problem = f"QEMU exit {result.returncode}, expected 33"
         if problem is None:
@@ -470,7 +497,7 @@ def run(iso: Path, msix: bool = False) -> bool:
             except (OSError, ValueError) as error:
                 problem = f"capture unreadable: {error}"
             else:
-                problem = check_capture(frames, counts, received)
+                problem = check_capture(frames, counts, received, dns=True)
         if problem is not None:
             print(f"FAIL: {problem}")
             print(result.stderr.decode(errors="replace"))
@@ -479,7 +506,7 @@ def run(iso: Path, msix: bool = False) -> bool:
         print(
             f"PASS: WolfOS's virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, learned the gateway by ARP, had 4 pings answered and 24 UDP "
-            "datagrams echoed by the host, all confirmed in QEMU's packet capture, then reset "
+            "datagrams echoed by the host and one local DNS fixture answer, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )
         return True

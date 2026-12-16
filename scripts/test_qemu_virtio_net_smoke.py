@@ -5,7 +5,7 @@ import unittest
 from qemu_virtio_net_smoke import (
     BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DHCP_XID, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
     PING_DATA, PING_ID, PINGS, check_capture, check_evidence, frames_from_pcap, ones_complement,
-    reply, request,
+    reply, request, DNS_QUERY, DNS_REPLY, DNS_LINE, DNS_LOCAL_PORT,
 )
 
 
@@ -129,6 +129,31 @@ def pcap(frames):
 
 COUNTS = {"rx": 31, "tx": 31, "answered": 0}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
+
+
+class DnsProofTests(unittest.TestCase):
+    def test_dns_marker_and_counts(self):
+        good = log(rx=32, tx=32).replace("WOLFOS_VIRTIO_NET_OK", DNS_LINE + "\nWOLFOS_VIRTIO_NET_OK")
+        self.assertIsNone(check_evidence(good, dns=True)[0])
+        for bad in (good.replace(DNS_LINE + "\n", ""),
+                    good.replace("ttl=60", "ttl=61"),
+                    good.replace(DNS_LINE, DNS_LINE + "\n" + DNS_LINE),
+                    good.replace("tx_frames=32", "tx_frames=31")):
+            self.assertIsNotNone(check_evidence(bad, dns=True)[0])
+
+    def test_dns_capture(self):
+        query = ethernet(GATEWAY_MAC, GUEST_MAC, b"\x08\x00",
+                         ipv4(GUEST_IP, GATEWAY_IP, 17, udp(GUEST_IP, GATEWAY_IP, DNS_LOCAL_PORT, ECHO_PORT, DNS_QUERY)))
+        def answer(data):
+            return ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
+                            ipv4(GATEWAY_IP, GUEST_IP, 17, udp(GATEWAY_IP, GUEST_IP, ECHO_PORT, DNS_LOCAL_PORT, data)))
+        frames = exchange() + [query, answer(DNS_REPLY)]
+        counts = dict(COUNTS, rx=32, tx=32)
+        received = RECEIVED + [DNS_QUERY]
+        self.assertIsNone(check_capture(frames, counts, received, dns=True))
+        self.assertIsNotNone(check_capture(frames[:-1], counts, received, dns=True))
+        self.assertIsNotNone(check_capture(frames[:-1] + [answer(DNS_REPLY[:-1] + b"\x2b")], counts, received, dns=True))
+        self.assertIsNotNone(check_capture(frames, counts, RECEIVED, dns=True))
 
 
 class EvidenceTests(unittest.TestCase):

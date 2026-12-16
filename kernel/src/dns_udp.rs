@@ -37,6 +37,7 @@ pub struct Exchange {
     local: Ipv4Addr,
     server: Ipv4Addr,
     port: u16,
+    server_port: u16,
     state: State,
 }
 
@@ -51,8 +52,21 @@ impl Exchange {
         }
         Ok(Self {
             query: dns::Query::new(id, hostname).map_err(Error::Dns)?,
-            local, server, port, state: State::Ready,
+            local, server, port, server_port: DNS_PORT, state: State::Ready,
         })
+    }
+
+    /// QEMU fixture only: use an unprivileged loopback-forwarded test port.
+    /// Normal DNS exchanges always use port 53.
+    #[cfg(all(not(test), feature = "virtio-net-smoke"))]
+    pub(crate) fn for_smoke(local: Ipv4Addr, server: Ipv4Addr, port: u16, server_port: u16,
+                            id: u16, hostname: &str) -> Result<Self, Error> {
+        if server_port < 1024 {
+            return Err(Error::InvalidEndpoint);
+        }
+        let mut exchange = Self::new(local, server, port, id, hostname)?;
+        exchange.server_port = server_port;
+        Ok(exchange)
     }
 
     /// Write the complete IPv4 packet, or retransmit the same question.
@@ -70,7 +84,7 @@ impl Exchange {
         }
         out[start..len].copy_from_slice(&payload[..n]);
         let udp_len = net::write_udp(&mut out[IPV4_HEADER..len], self.local, self.server,
-                                     self.port, DNS_PORT, n).map_err(Error::Net)?;
+                                     self.port, self.server_port, n).map_err(Error::Net)?;
         let written = net::write_ipv4(&mut out[..len], self.local, self.server,
                                       PROTO_UDP, identification, udp_len).map_err(Error::Net)?;
         self.state = State::Pending;
@@ -93,7 +107,7 @@ impl Exchange {
             return Err(Error::Mismatch);
         }
         let udp = Udp::parse(ip.payload, ip.source, ip.destination).map_err(Error::Net)?;
-        if udp.source_port != DNS_PORT || udp.destination_port != self.port {
+        if udp.source_port != self.server_port || udp.destination_port != self.port {
             return Err(Error::Mismatch);
         }
         if ip.payload[6..8] == [0, 0] || udp.data.len() + UDP_HEADER != ip.payload.len() {
