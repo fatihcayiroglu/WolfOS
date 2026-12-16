@@ -349,12 +349,64 @@ fn messages() -> u64 {
     total(&ADMIN_HITS) + total(&IO_HITS)
 }
 
+/// Spins after which a teardown wait that is still not done prints once
+/// what it has counted. Under TCG the full `WAIT_SPINS` bound takes longer
+/// than the host's timeout, so without this a missing message or EOI shows
+/// only as a timeout. The wait goes on to its full bound either way:
+/// informational only, pass criteria unchanged.
+const SLOW_WAIT_SPINS: u64 = WAIT_SPINS / 16;
+
+/// One line with every count the teardown waits depend on, and the
+/// admin and I/O messages each CPU took.
+fn report_slow_wait(name: &str, expected: u64) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_MSIX_SLOW_WAIT name={} expected={} admin_messages={} io_messages={} eois={} per_cpu=",
+        name,
+        expected,
+        total(&ADMIN_HITS),
+        total(&IO_HITS),
+        EOIS.load(Ordering::Acquire),
+    ));
+    let mut any = false;
+    for cpu in 0..MAX_BOOT_CPUS {
+        let (admin, io) = (
+            ADMIN_HITS[cpu].load(Ordering::Acquire),
+            IO_HITS[cpu].load(Ordering::Acquire),
+        );
+        if admin != 0 || io != 0 {
+            let comma = if any { "," } else { "" };
+            serial::write_fmt(format_args!("{}{}:{}/{}", comma, cpu, admin, io));
+            any = true;
+        }
+    }
+    serial::write_fmt(format_args!("{}\n", if any { "" } else { "none" }));
+}
+
+/// After each admin completion, wait for that command's message. The
+/// completions are polled, so without this the next command could raise a
+/// second admin message while the first is still pending in the admin
+/// AP's IRR; the local APIC then holds one interrupt for both (QEMU 8.2.2
+/// `apic_set_irq` sets the IRR bit whether or not it is already set), and
+/// the count of one message per command could never be met. Seen as a
+/// host timeout after phase shut_down with 4 vCPUs, where an AP can wait
+/// longest for host CPU time (runs 49646393658, 49747786085).
+fn settle_admin(commands: u64) -> Result<(), &'static str> {
+    if wait_admin_messages(commands) {
+        Ok(())
+    } else {
+        Err("admin_message_missing")
+    }
+}
+
 /// Wait until the admin vector has taken `expected` messages, or more
 /// (an extra one is caught by the final evidence check).
 fn wait_admin_messages(expected: u64) -> bool {
-    for _ in 0..WAIT_SPINS {
+    for spin in 0..WAIT_SPINS {
         if total(&ADMIN_HITS) >= expected {
             return true;
+        }
+        if spin == SLOW_WAIT_SPINS {
+            report_slow_wait("admin_messages", expected);
         }
         core::hint::spin_loop();
     }
@@ -363,9 +415,13 @@ fn wait_admin_messages(expected: u64) -> bool {
 
 /// Wait until every message counted so far has been acknowledged.
 fn wait_acknowledged() -> bool {
-    for _ in 0..WAIT_SPINS {
-        if EOIS.load(Ordering::Acquire) == messages() {
+    for spin in 0..WAIT_SPINS {
+        let messages = messages();
+        if EOIS.load(Ordering::Acquire) == messages {
             return true;
+        }
+        if spin == SLOW_WAIT_SPINS {
+            report_slow_wait("acknowledged", messages);
         }
         core::hint::spin_loop();
     }
@@ -574,7 +630,7 @@ fn run(
         namespace,
         blocks,
         ..
-    } = core_driver::bring_up(frames, controller_was_enabled, false)?;
+    } = core_driver::bring_up(frames, controller_was_enabled, false, Some(settle_admin))?;
 
     // The handler's view of the I/O completion ring, before it exists.
     CQ_BASE.store(frames.hhdm + frames.phys[IOCQ], Ordering::Release);
@@ -821,13 +877,18 @@ fn run(
 
     phase("shut_down");
     core_driver::delete_io_and_shut_down(&mut admin, regs)?;
-    // The admin completions are polled, so the last ones (delete SQ and
-    // CQ) can be seen before their messages reach the admin AP. Wait for
-    // one message per admin command before counting acknowledgements;
-    // `wait_acknowledged` alone only covers messages already taken.
+    // Each admin command already waited for its own message
+    // (`settle_admin`); check the total once more before counting
+    // acknowledgements, since `wait_acknowledged` alone only covers
+    // messages already taken.
+    // Each wait below is bounded by spins, not time; under TCG with four
+    // vCPUs a bound can outlast the host's QEMU timeout. Naming each wait
+    // lets a run cut short by the host show which one it was in.
+    phase("admin_messages");
     if !wait_admin_messages(admin.commands) {
         return Err("teardown_admin_message_missing");
     }
+    phase("acknowledged");
     if !wait_acknowledged() {
         return Err("teardown_eoi_missing");
     }
