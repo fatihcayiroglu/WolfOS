@@ -1118,6 +1118,8 @@ test:
 	$(OUT)/net_tests
 	rustc --edition=2024 --test kernel/src/virtqueue.rs -o $(OUT)/virtqueue_tests
 	$(OUT)/virtqueue_tests
+	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
+	$(OUT)/virtio_pci_tests
 	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
