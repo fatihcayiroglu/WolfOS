@@ -19,8 +19,11 @@
 //!   most `MAX_FILES` of them whatever the block size. Each file is one
 //!   contiguous extent. A commit writes as many directory blocks as reach
 //!   its last used entry (ADR-0205), so a directory that fits one block is
-//!   byte for byte the v0 single-block layout, and a kernel that predates
-//!   longer directories refuses one (the field it reads as reserved zero).
+//!   byte for byte the v0 single-block layout. A kernel that predates
+//!   longer directories reads the field as reserved zero and skips such a
+//!   slot, so the commit that first grows the directory past one block is
+//!   written into both slots: that kernel then finds no slot it can read
+//!   and refuses the volume, instead of mounting the previous state.
 //! - everything else is data. Free space is whatever the committed
 //!   directory does not use, so there is no allocation map to keep in step.
 //!
@@ -491,6 +494,16 @@ impl Volume {
             .generation
             .checked_add(1)
             .ok_or(Error::GenerationExhausted)?;
+        // The other slot holds the previous commit. If that is a one-block
+        // directory and this one is longer, a kernel from before ADR-0205
+        // would skip the new slot as unreadable and mount the previous
+        // state, then commit over the newest one. Seal the volume against
+        // that: after this commit lands, write it again, one generation on,
+        // into the other slot too.
+        let seal = count > 1 && self.directory_blocks == 1;
+        if seal && generation == u64::MAX {
+            return Err(Error::GenerationExhausted);
+        }
         let mut files = 0u32;
         let mut crc = !0u32;
         for (index, chunk) in entries
@@ -511,7 +524,7 @@ impl Volume {
         // superblock names them.
         dev.flush()?;
         let slot = 1 - self.slot;
-        Super {
+        let mut sb = Super {
             generation,
             block_size: self.block_size as u32,
             blocks: self.blocks,
@@ -519,8 +532,8 @@ impl Volume {
             directory_blocks: count,
             directory_crc,
             files,
-        }
-        .encode(scratch);
+        };
+        sb.encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
             self.stale = true;
             return Err(Error::Remount);
@@ -530,6 +543,20 @@ impl Volume {
         self.directory = block;
         self.directory_blocks = count;
         self.entries = *entries;
+        if seal {
+            // The change is committed. The previous state may now be
+            // overwritten, exactly as the next change would; a failure
+            // here leaves either slot naming the same directory.
+            sb.generation = generation + 1;
+            sb.encode(scratch);
+            let other = 1 - slot;
+            if dev.write(other, scratch).is_err() || dev.flush().is_err() {
+                self.stale = true;
+                return Err(Error::Remount);
+            }
+            self.generation = sb.generation;
+            self.slot = other;
+        }
         Ok(())
     }
 
@@ -1197,18 +1224,120 @@ mod tests {
         assert_eq!(u32_at(&sb, 44), 8);
     }
 
+    /// The generation a kernel from before ADR-0205 would mount: it reads
+    /// bytes 20..24 as reserved zero, so it skips a longer directory's slot.
+    fn v0_kernel_mounts(dev: &mut Mem) -> Option<u64> {
+        let mut best = None;
+        for slot in 0..SLOTS {
+            let raw = dev.block(slot).to_vec();
+            if raw[20..24] != [0; 4] {
+                continue;
+            }
+            if let Some(found) = Super::decode(&raw, dev.size, dev.blocks())
+                && best.is_none_or(|g| found.generation > g)
+            {
+                best = Some(found.generation);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn growing_past_one_block_seals_both_slots_against_a_v0_kernel() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        for n in 0..8 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[n]).unwrap();
+        }
+        let before = volume.generation();
+        assert_eq!(v0_kernel_mounts(&mut dev), Some(before));
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, "f8", &[8]).unwrap();
+        // One data block, two directory blocks, then the superblock in
+        // each slot: the second one generation on.
+        assert_eq!(dev.writes.len(), 5);
+        assert_eq!(volume.generation(), before + 2);
+        assert_eq!(&dev.writes[3..], &[1 - volume.slot, volume.slot]);
+        // A v0 kernel now finds no slot it can read and refuses the
+        // volume, instead of mounting the eight-file state and later
+        // committing over the nine-file one.
+        assert_eq!(v0_kernel_mounts(&mut dev), None);
+        let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(mounted.generation(), before + 2);
+        assert_eq!(mounted.files().count(), 9);
+        // Staying longer than one block needs no second write.
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, "f9", &[9]).unwrap();
+        assert_eq!(dev.writes.len(), 4);
+        assert_eq!(volume.generation(), before + 3);
+        assert_eq!(v0_kernel_mounts(&mut dev), None);
+        // Shrinking back makes the newest slot v0 again, so a v0 kernel
+        // mounts the newest state.
+        volume.remove(&mut dev, &mut scratch, "f9").unwrap();
+        volume.remove(&mut dev, &mut scratch, "f8").unwrap();
+        assert_eq!(volume.directory_blocks, 1);
+        assert_eq!(v0_kernel_mounts(&mut dev), Some(volume.generation()));
+        // The seal needs two generations; with only one left, nothing is
+        // written.
+        let mut last = dev.clone();
+        let mut near = Volume::mount(&mut last, &mut scratch).unwrap();
+        near.generation = u64::MAX - 1;
+        last.writes.clear();
+        assert_eq!(near.write(&mut last, &mut scratch, "f8", &[8]), Err(Error::GenerationExhausted));
+        assert!(last.writes.iter().all(|&lba| lba >= SLOTS), "{:?}", last.writes);
+    }
+
     #[test]
     fn power_cut_at_every_write_of_a_change_that_grows_the_directory() {
-        let writes = power_cut_everywhere(
-            |dev, volume, scratch| {
-                for n in 0..8 {
-                    volume.write(dev, scratch, &format!("f{n}"), &[n]).unwrap();
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        for n in 0..8 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[n]).unwrap();
+        }
+        let before = snapshot(&mut dev);
+        let generation = volume.generation();
+        let change = |dev: &mut Mem, volume: &mut Volume, scratch: &mut [u8]| {
+            volume.write(dev, scratch, "ninth", &pattern(700, 9))
+        };
+        let mut done = dev.clone();
+        let mut done_volume = Volume::mount(&mut done, &mut scratch).unwrap();
+        done.writes.clear();
+        change(&mut done, &mut done_volume, &mut scratch).unwrap();
+        let after = snapshot(&mut done);
+        // Two data blocks, two directory blocks, the commit, the seal.
+        let writes = done.writes.len();
+        assert_eq!(writes, 6);
+        let (commit, seal) = (writes - 2, writes - 1);
+        for tear in [Tear::Nothing, Tear::FirstHalf, Tear::SecondHalf, Tear::Garbage, Tear::Whole] {
+            for cut in 0..=writes {
+                let mut dev = dev.clone();
+                dev.tear = tear;
+                let mut volume = Volume::mount(&mut dev, &mut scratch).unwrap();
+                dev.writes_left = Some(cut);
+                let result = change(&mut dev, &mut volume, &mut scratch);
+                for mut back in dev.outcomes() {
+                    let state = snapshot(&mut back);
+                    let remounted = Volume::mount(&mut back, &mut scratch).unwrap();
+                    if cut < commit {
+                        assert_eq!(result, Err(Error::Io), "{tear:?} cut at {cut}");
+                        assert_eq!(state, before, "{tear:?} cut at {cut}");
+                        assert_eq!(remounted.generation(), generation);
+                    } else if cut == commit {
+                        assert_eq!(result, Err(Error::Remount), "{tear:?}");
+                        assert!(state == before || state == after, "{tear:?}");
+                    } else if cut == seal {
+                        // Committed whatever the seal did; either slot
+                        // that holds names the new directory.
+                        assert_eq!(result, Err(Error::Remount), "{tear:?}");
+                        assert_eq!(state, after, "{tear:?}");
+                        assert!(remounted.generation() >= generation + 1);
+                    } else {
+                        assert_eq!(result, Ok(()));
+                        assert_eq!(state, after);
+                        assert_eq!(remounted.generation(), generation + 2);
+                        assert_eq!(v0_kernel_mounts(&mut back), None);
+                    }
                 }
-            },
-            |dev, volume, scratch| volume.write(dev, scratch, "ninth", &pattern(700, 9)),
-        );
-        // Two data blocks, two directory blocks, the superblock.
-        assert_eq!(writes, 5);
+            }
+        }
     }
 
     #[test]
