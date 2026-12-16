@@ -2,6 +2,8 @@
 
 Status: Proposed (draft PR; host tests and a QEMU NVMe smoke; no physical hardware evidence)
 
+Amended by ADR-0210: an extent record also needs `TREE` and seals a flat volume the same way.
+
 ## Context
 
 WolfFS (ADR-0205 to ADR-0208) keeps one flat list of at most 64 files. Every

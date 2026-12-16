@@ -436,6 +436,7 @@ const fn error_name(error: Error) -> &'static str {
         Error::AlreadyExists => "already_exists",
         Error::TooDeep => "too_deep",
         Error::IntoItself => "into_itself",
+        Error::TooFragmented => "too_fragmented",
     }
 }
 
