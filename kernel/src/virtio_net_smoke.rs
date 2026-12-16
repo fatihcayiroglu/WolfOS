@@ -11,6 +11,9 @@
 //! - builds receive queue 0 and transmit queue 1 with `virtqueue::Queue`
 //!   in kernel frames, reads the MAC under a stable configuration
 //!   generation and sets DRIVER_OK,
+//! - leases its address from QEMU's DHCP server with `dhcp::Client`
+//!   (ADR-0216); until the lease is bound the host owns no address and
+//!   answers nothing,
 //! - asks QEMU's user-mode network for its gateway's address with ARP,
 //!   pings the gateway, and sends UDP datagrams to the gateway's port that
 //!   QEMU forwards to the host, each answered by the validator's echo
@@ -38,6 +41,7 @@ use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
 use x86_64::structures::paging::OffsetPageTable;
 
+use crate::dhcp;
 use crate::ioapic_probe::{live_mapper, map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
@@ -349,6 +353,11 @@ struct Evidence {
     answered: u64,
     max_tx_in_flight: usize,
     max_rx_held_back: usize,
+    /// The DHCP exchange: its transaction id, the messages sent and the
+    /// lease granted.
+    dhcp_xid: u32,
+    dhcp_sent: u64,
+    lease: Option<dhcp::Lease>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
     wakeups: u64,
@@ -361,6 +370,7 @@ struct Driver<'a> {
     tx: Live,
     tx_free: [bool; TX_BUFFERS],
     host: Host,
+    dhcp: dhcp::Client,
     evidence: Evidence,
     /// Echo replies seen, by sequence number.
     pinged: [bool; PINGS as usize + 1],
@@ -454,6 +464,22 @@ impl Driver<'_> {
     }
 
     fn handle(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        if self.evidence.lease.is_none() {
+            let mut out = [0u8; dhcp::FRAME_BYTES];
+            match self.dhcp.handle(frame, &mut out) {
+                dhcp::Step::Ignored => {}
+                dhcp::Step::Dropped(_) => {
+                    self.evidence.dropped += 1;
+                    return Ok(());
+                }
+                dhcp::Step::Send(length) => return self.send_dhcp(&out[..length]),
+                dhcp::Step::Bound(lease) => {
+                    self.evidence.lease = Some(lease);
+                    return Ok(());
+                }
+                dhcp::Step::Refused => return Err("dhcp_refused"),
+            }
+        }
         if let Some(sequence) = echo_reply(frame, self.host.mac) {
             if sequence == 0 || sequence > PINGS || self.pinged[usize::from(sequence)] {
                 return Err("unexpected_echo_reply");
@@ -518,6 +544,15 @@ impl Driver<'_> {
             core::hint::spin_loop();
         }
         Err(reason)
+    }
+
+    fn send_dhcp(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        self.send(|buffer| {
+            buffer[..frame.len()].copy_from_slice(frame);
+            Ok(frame.len())
+        })?;
+        self.evidence.dhcp_sent += 1;
+        Ok(())
     }
 
     fn send_arp_request(&mut self) -> Result<(), &'static str> {
@@ -613,6 +648,18 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
     }
     driver.device.notify(driver.rx.index, driver.rx.notify);
 
+    // The address comes from QEMU's DHCP server, not from this file: the
+    // host owns no address, and answers nothing, until the lease is bound.
+    let mut discover = [0u8; dhcp::FRAME_BYTES];
+    let length = driver.dhcp.discover(&mut discover).map_err(|_| "dhcp_discover")?;
+    driver.send_dhcp(&discover[..length])?;
+    driver.wait(|d| d.evidence.lease.is_some(), "no_dhcp_lease")?;
+    let lease = driver.evidence.lease.ok_or("no_dhcp_lease")?;
+    if lease.address != GUEST_IP || lease.server != GATEWAY_IP || lease.router != Some(GATEWAY_IP) {
+        return Err("dhcp_lease_unexpected");
+    }
+    driver.host.ip = lease.address;
+
     driver.send_arp_request()?;
     driver.wait(|d| d.host.neighbours.lookup(GATEWAY_IP).is_some(), "no_arp_reply")?;
     let gateway = driver.host.neighbours.lookup(GATEWAY_IP).ok_or("no_gateway")?;
@@ -684,6 +731,9 @@ fn run(
         return Err("mac_not_unicast");
     }
     evidence.mac = mac.0;
+    // "WO" and the end of the MAC: fixed per run, so the capture can be
+    // matched to this line.
+    evidence.dhcp_xid = u32::from_be_bytes([b'W', b'O', mac.0[4], mac.0[5]]);
     #[cfg(feature = "virtio-net-msix-smoke")]
     if !msix.unmask() {
         return Err("msix_unmask_readback");
@@ -699,7 +749,8 @@ fn run(
         rx,
         tx,
         tx_free: [true; TX_BUFFERS],
-        host: Host::new(mac, GUEST_IP),
+        host: Host::new(mac, Ipv4Addr::UNSPECIFIED),
+        dhcp: dhcp::Client::new(mac, evidence.dhcp_xid),
         evidence: core::mem::take(evidence),
         pinged: [false; PINGS as usize + 1],
         answered: [false; DATAGRAMS],
@@ -778,6 +829,18 @@ fn unmap_all(mapper: &mut OffsetPageTable<'_>, base: u64, mapped: &mut [bool; BA
         }
     }
     unmapped
+}
+
+/// An IPv4 address in dotted decimal, or `none`.
+struct Dotted(Option<Ipv4Addr>);
+
+impl core::fmt::Display for Dotted {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(Ipv4Addr([a, b, c, d])) => write!(f, "{a}.{b}.{c}.{d}"),
+            None => f.write_str("none"),
+        }
+    }
 }
 
 fn hex(bytes: [u8; 6]) -> [u8; 17] {
@@ -931,6 +994,20 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     ));
     #[cfg(feature = "virtio-net-msix-smoke")]
     delivery.report(evidence.wakeups);
+    let Some(lease) = evidence.lease else {
+        return fail("no_dhcp_lease");
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_VIRTIO_NET_DHCP xid={:#010x} address={} server={} netmask={} router={} dns={} lease={} sent={}\n",
+        evidence.dhcp_xid,
+        Dotted(Some(lease.address)),
+        Dotted(Some(lease.server)),
+        Dotted(lease.netmask),
+        Dotted(lease.router),
+        Dotted(lease.dns),
+        lease.seconds,
+        evidence.dhcp_sent,
+    ));
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
         core::str::from_utf8(&gateway).unwrap_or("?"),

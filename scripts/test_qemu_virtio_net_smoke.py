@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from qemu_virtio_net_smoke import (
-    BROADCAST, DATAGRAMS, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
+    BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DHCP_XID, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
     PING_DATA, PING_ID, PINGS, check_capture, check_evidence, frames_from_pcap, ones_complement,
     reply, request,
 )
@@ -11,8 +11,8 @@ from qemu_virtio_net_smoke import (
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
-        pings=4, datagrams=24, replies=24, batch=4, rx=29, tx=29, answered=0, dropped=0,
-        in_flight=2, boot=True, extra="", msix=None):
+        pings=4, datagrams=24, replies=24, batch=4, rx=31, tx=31, answered=0, dropped=0,
+        in_flight=2, boot=True, extra="", msix=None, dhcp=None):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
         f"WOLFOS_VIRTIO_NET_BEGIN bdf=00:02.0 vendor=0x1af4 device={device} bar=4 "
@@ -21,6 +21,7 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         f"WOLFOS_VIRTIO_NET_DEVICE mac={mac} features_offered={offered} "
         f"features_accepted={accepted} num_queues={queues} rx_max=256 tx_max=256 "
         f"queue_size={size}",
+        dhcp if dhcp is not None else dhcp_line(),
         f"WOLFOS_VIRTIO_NET_OK gateway={gateway} pings={pings} datagrams={datagrams} "
         f"replies={replies} batch={batch} rx_frames={rx} tx_frames={tx} answered={answered} "
         f"ignored=0 dropped={dropped} max_tx_in_flight={in_flight} reset=1 bus_master_left=0 "
@@ -33,6 +34,12 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
     if boot:
         lines.append("WOLFOS_BOOT_OK")
     return "\n".join(lines) + "\n"
+
+
+def dhcp_line(xid=DHCP_XID, address="10.0.2.15", server="10.0.2.2", netmask="255.255.255.0",
+              router="10.0.2.2", dns="10.0.2.3", lease=86400, sent=2):
+    return (f"WOLFOS_VIRTIO_NET_DHCP xid={xid:#010x} address={address} server={server} "
+            f"netmask={netmask} router={router} dns={dns} lease={lease} sent={sent}")
 
 
 def checksum(data):
@@ -68,9 +75,37 @@ def udp(src, dst, sport, dport, data):
     return bytes(body)
 
 
+def bootp(op, kind, your=b"\0" * 4, options=b"", xid=DHCP_XID, mac=GUEST_MAC):
+    fixed = bytearray(236)
+    fixed[0:3] = bytes([op, 1, 6])
+    fixed[4:8] = xid.to_bytes(4, "big")
+    fixed[16:20] = your
+    fixed[28:34] = mac
+    message = bytes(fixed) + COOKIE + bytes([53, 1, kind]) + options + b"\xff"
+    return message + b"\0" * max(0, 300 - len(message))
+
+
+ANY, ALL = b"\0" * 4, b"\xff" * 4
+PARAMS = bytes([55, 4, 1, 3, 6, 51])
+SERVER_OPTIONS = (bytes([54, 4]) + GATEWAY_IP + bytes([1, 4]) + NETMASK + bytes([3, 4]) + GATEWAY_IP
+                  + bytes([6, 4]) + DHCP_DNS + bytes([51, 4, 0, 1, 0x51, 0x80]))
+
+
+def dhcp_frames():
+    request = bytes([50, 4]) + GUEST_IP + bytes([54, 4]) + GATEWAY_IP + PARAMS
+    return [
+        ethernet(BROADCAST, GUEST_MAC, b"\x08\x00", ipv4(ANY, ALL, 17, udp(ANY, ALL, 68, 67, bootp(1, 1, options=PARAMS)))),
+        ethernet(BROADCAST, GATEWAY_MAC, b"\x08\x00",
+                 ipv4(GATEWAY_IP, ALL, 17, udp(GATEWAY_IP, ALL, 67, 68, bootp(2, 2, GUEST_IP, SERVER_OPTIONS)))),
+        ethernet(BROADCAST, GUEST_MAC, b"\x08\x00", ipv4(ANY, ALL, 17, udp(ANY, ALL, 68, 67, bootp(1, 3, options=request)))),
+        ethernet(BROADCAST, GATEWAY_MAC, b"\x08\x00",
+                 ipv4(GATEWAY_IP, ALL, 17, udp(GATEWAY_IP, ALL, 67, 68, bootp(2, 5, GUEST_IP, SERVER_OPTIONS)))),
+    ]
+
+
 def exchange():
     """The frames of a good run, in capture order."""
-    frames = [
+    frames = dhcp_frames() + [
         ethernet(BROADCAST, GUEST_MAC, b"\x08\x06", arp(1, GUEST_MAC, GUEST_IP, b"\0" * 6, GATEWAY_IP)),
         ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x06", arp(2, GATEWAY_MAC, GATEWAY_IP, GUEST_MAC, GUEST_IP)),
     ]
@@ -92,7 +127,7 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 29, "tx": 29, "answered": 0}
+COUNTS = {"rx": 31, "tx": 31, "answered": 0}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
 
 
@@ -104,7 +139,7 @@ class EvidenceTests(unittest.TestCase):
         problem, counts = check_evidence(log())
         self.assertIsNone(problem)
         self.assertEqual(counts, COUNTS)
-        self.assertIsNone(check_evidence(log(rx=30, tx=30, answered=1))[0])
+        self.assertIsNone(check_evidence(log(rx=32, tx=32, answered=1))[0])
 
     def test_device_and_features(self):
         self.rejected(log(device="0x1000"))
@@ -121,11 +156,27 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(replies=23))
         self.rejected(log(datagrams=23))
         self.rejected(log(batch=1))
-        self.rejected(log(tx=30))
-        self.rejected(log(rx=23, tx=29))
+        self.rejected(log(tx=32))
+        self.rejected(log(rx=25, tx=31))
         self.rejected(log(dropped=1))
         self.rejected(log(in_flight=0))
         self.rejected(log(in_flight=5))
+
+    def test_dhcp_line(self):
+        self.rejected(log(dhcp=""))
+        self.rejected(log(dhcp=dhcp_line() + "\n" + dhcp_line()))
+        self.rejected(log(dhcp=dhcp_line(xid=DHCP_XID + 1)))
+        self.rejected(log(dhcp=dhcp_line(address="10.0.2.16")))
+        self.rejected(log(dhcp=dhcp_line(server="10.0.2.3")))
+        self.rejected(log(dhcp=dhcp_line(netmask="none")))
+        self.rejected(log(dhcp=dhcp_line(router="none")))
+        self.rejected(log(dhcp=dhcp_line(dns="10.0.2.2")))
+        self.rejected(log(dhcp=dhcp_line(lease=3600)))
+        self.rejected(log(dhcp=dhcp_line(sent=3), tx=32))
+        # Out of order: the lease line after the OK line.
+        lines = log().splitlines()
+        lines[3], lines[4] = lines[4], lines[3]
+        self.rejected("\n".join(lines) + "\n")
 
     def test_markers_and_order(self):
         self.rejected(log(boot=False))
@@ -182,9 +233,9 @@ class CaptureTests(unittest.TestCase):
 
     def test_counts_must_match(self):
         self.assertIsNotNone(self.check(exchange()[:-1]))
-        self.assertIsNotNone(self.check(exchange(), {"rx": 29, "tx": 30, "answered": 0}))
+        self.assertIsNotNone(self.check(exchange(), {"rx": 31, "tx": 32, "answered": 0}))
         frames = exchange()
-        del frames[2]
+        del frames[6]
         self.assertIsNotNone(self.check(frames))
 
     def test_bad_checksums_are_caught(self):
@@ -194,21 +245,44 @@ class CaptureTests(unittest.TestCase):
         frames[-2] = bytes(bad)
         self.assertIsNotNone(self.check(frames))
         frames = exchange()
-        bad = bytearray(frames[2])
+        bad = bytearray(frames[6])
         bad[14 + 8] = 63  # TTL changed without fixing the header checksum
-        frames[2] = bytes(bad)
+        frames[6] = bytes(bad)
         self.assertIsNotNone(self.check(frames))
 
     def test_order_and_content(self):
         frames = exchange()
-        frames[0], frames[2] = frames[2], frames[0]
+        frames[4], frames[6] = frames[6], frames[4]
         self.assertIsNotNone(self.check(frames))
         self.assertIsNotNone(self.check(exchange(), received=RECEIVED[1:]))
         self.assertIsNotNone(self.check(exchange(), received=RECEIVED[::-1]))
 
+    def test_dhcp_capture(self):
+        frames = exchange()
+        self.assertIsNotNone(self.check(frames[1:], {"rx": 31, "tx": 30, "answered": 0}))
+        # The ACK before the OFFER, or a second OFFER.
+        swapped = list(frames)
+        swapped[1], swapped[3] = swapped[3], swapped[1]
+        self.assertIsNotNone(self.check(swapped))
+        twice = list(frames)
+        twice[3] = frames[1]
+        self.assertIsNotNone(self.check(twice))
+        # The request without the server identifier, or with another xid.
+        from test_qemu_virtio_net_smoke import bootp
+        for message in (bootp(1, 3, options=bytes([50, 4]) + GUEST_IP),
+                        bootp(1, 3, options=bytes([50, 4]) + GUEST_IP + bytes([54, 4]) + GATEWAY_IP, xid=1)):
+            bad = list(frames)
+            bad[2] = ethernet(BROADCAST, GUEST_MAC, b"\x08\x00",
+                              ipv4(ANY, ALL, 17, udp(ANY, ALL, 68, 67, message)))
+            self.assertIsNotNone(self.check(bad))
+        # A discover sent to the gateway's MAC instead of broadcast.
+        bad = list(frames)
+        bad[0] = GATEWAY_MAC + frames[0][6:]
+        self.assertIsNotNone(self.check(bad))
+
     def test_missing_answers(self):
         frames = [f for f in exchange() if not (f[6:12] == GATEWAY_MAC and f[12:14] == b"\x08\x06")]
-        self.assertIsNotNone(self.check(frames, {"rx": 28, "tx": 29, "answered": 0}))
+        self.assertIsNotNone(self.check(frames, {"rx": 30, "tx": 31, "answered": 0}))
 
     def test_bad_pcap(self):
         with self.assertRaises(ValueError):
