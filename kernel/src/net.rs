@@ -570,6 +570,7 @@ impl Host {
     /// from any ARP packet; a sender not known is learned only from a
     /// packet whose target is this host. A request for this host's address
     /// is answered. A sender claiming this host's own address is ignored.
+    /// An ARP sender must match its Ethernet source and be nonzero.
     /// ICMP echo requests to this host's address are answered
     /// to the sender's Ethernet address. Nothing is answered whose source
     /// is a group Ethernet address or a broadcast, multicast or unspecified
@@ -582,7 +583,7 @@ impl Host {
         if ethernet.destination != self.mac && ethernet.destination != Mac::BROADCAST {
             return Handled::Ignored;
         }
-        if ethernet.source.is_group() {
+        if ethernet.source.is_group() || ethernet.source == Mac::ZERO {
             return Handled::Ignored;
         }
         match ethernet.ethertype {
@@ -599,7 +600,7 @@ impl Host {
         };
         // A sender claiming this host's own address is a conflict or a
         // spoof, never a binding to learn.
-        if arp.sender_mac.is_group() || !unicast_source(arp.sender_ip) || arp.sender_ip == self.ip {
+        if arp.sender_mac != ethernet.source || !unicast_source(arp.sender_ip) || arp.sender_ip == self.ip {
             return Handled::Ignored;
         }
         let known = self.neighbours.refresh(arp.sender_ip, arp.sender_mac);
@@ -1085,6 +1086,54 @@ mod tests {
         assert!(!Ipv4Addr([240, 0, 0, 0]).is_multicast());
         assert!(Ipv4Addr([224, 0, 0, 0]).is_multicast());
         assert!(Ipv4Addr([239, 255, 255, 255]).is_multicast());
+    }
+
+    #[test]
+    fn arp_sender_mismatch_cannot_create_or_refresh_a_binding() {
+        let mut host = Host::new(ME, MY_IP);
+        let mut out = [0xa5; ETH_MAX_FRAME];
+        let moved = Mac([0x52, 0x55, 0, 0, 0, 9]);
+        for op in [ArpOp::Request, ArpOp::Reply] {
+            let mut mismatch = arp_frame(op, (PEER, PEER_IP), MY_IP, ME);
+            mismatch[6..12].copy_from_slice(&moved.0);
+            assert_eq!(host.handle(&mismatch, &mut out), Handled::Ignored);
+            assert_eq!(host.neighbours.lookup(PEER_IP), None);
+            assert!(out.iter().all(|&byte| byte == 0xa5));
+        }
+        let valid = arp_frame(ArpOp::Reply, (PEER, PEER_IP), MY_IP, ME);
+        assert_eq!(host.handle(&valid, &mut out), Handled::Ignored);
+        assert_eq!(host.neighbours.lookup(PEER_IP), Some(PEER));
+
+        // Known neighbours must not be refreshed by inconsistent senders,
+        // including packets aimed at someone else under the ARP merge rule.
+        for target in [MY_IP, Ipv4Addr([10, 0, 2, 3])] {
+            for op in [ArpOp::Request, ArpOp::Reply] {
+                let mut mismatch = arp_frame(op, (moved, PEER_IP), target, Mac::BROADCAST);
+                mismatch[6..12].copy_from_slice(&PEER.0);
+                assert_eq!(host.handle(&mismatch, &mut out), Handled::Ignored);
+                assert_eq!(host.neighbours.lookup(PEER_IP), Some(PEER));
+                assert!(out.iter().all(|&byte| byte == 0xa5));
+            }
+        }
+        // A consistent address change remains allowed by the merge rule.
+        let valid_move = arp_frame(ArpOp::Reply, (moved, PEER_IP), MY_IP, ME);
+        assert_eq!(host.handle(&valid_move, &mut out), Handled::Ignored);
+        assert_eq!(host.neighbours.lookup(PEER_IP), Some(moved));
+    }
+
+    #[test]
+    fn zero_ethernet_source_is_not_learned_or_answered() {
+        let mut host = Host::new(ME, MY_IP);
+        let mut out = [0xa5; ETH_MAX_FRAME];
+        for op in [ArpOp::Request, ArpOp::Reply] {
+            let request = arp_frame(op, (Mac::ZERO, PEER_IP), MY_IP, Mac::BROADCAST);
+            assert_eq!(host.handle(&request, &mut out), Handled::Ignored);
+            assert_eq!(host.neighbours.lookup(PEER_IP), None);
+        }
+        let mut echo = ping(MY_IP, PEER_IP, b"zero source");
+        echo[6..12].fill(0);
+        assert_eq!(host.handle(&echo, &mut out), Handled::Ignored);
+        assert!(out.iter().all(|&byte| byte == 0xa5));
     }
 
     fn ping(destination_ip: Ipv4Addr, source_ip: Ipv4Addr, data: &[u8]) -> Vec<u8> {
