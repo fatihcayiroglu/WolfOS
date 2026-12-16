@@ -396,10 +396,12 @@ def run(iso: Path) -> bool:
             "PASS: WolfFS on the native NVMe driver kept exactly the old state through power "
             "cuts in a data block, the directory and the superblock (garbage, half and whole "
             "writes), committed exactly when the whole superblock record landed, never touched "
-            "a committed block during a cut change, and finished at generation 8 with the "
+            "a committed block during a cut change, and finished at generation "
+            f"{len(CHANGES) + 1} with the "
             "predicted files; then kernel processes used the volume through the VFS /data/ "
             "mount (snapshot reader, one writer, no removal while open, nothing left by a "
-            "process that exited without closing) and the host read generation 11 with the "
+            "process that exited without closing) and the host read generation "
+            f"{DATA_GENERATION} with the "
             "predicted files from the disk image"
         )
         return True
