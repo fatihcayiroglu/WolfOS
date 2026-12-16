@@ -1130,6 +1130,8 @@ test:
 	$(OUT)/net_tests
 	rustc --edition=2024 --test kernel/src/dhcp.rs -o $(OUT)/dhcp_tests
 	$(OUT)/dhcp_tests
+	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
+	$(OUT)/dns_tests
 	rustc --edition=2024 --test kernel/src/virtqueue.rs -o $(OUT)/virtqueue_tests
 	$(OUT)/virtqueue_tests
 	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
