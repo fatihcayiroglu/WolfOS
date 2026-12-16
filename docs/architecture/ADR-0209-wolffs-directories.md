@@ -1,6 +1,6 @@
 # ADR-0209: WolfFS directories and paths
 
-Status: Proposed (draft PR; host tests only so far; no QEMU or physical hardware evidence for directories yet)
+Status: Proposed (draft PR; host tests and a QEMU NVMe smoke; no physical hardware evidence)
 
 ## Context
 
@@ -130,8 +130,23 @@ for paths and the new seal order):
   `TREE` rule, depth, id, name and parent rules, move and remove refusals,
   kind byte, id choice, path separator) each fail at least one test.
 
-No QEMU run exercises directories yet, and nothing here has run on
-physical hardware.
+Emulator check (`make nvme-wolffs-smoke`, QEMU NVMe, 512-byte blocks):
+boots 9 to 11 of the smoke run a tree session on the volume the earlier
+boots left. It makes `docs`, writes `docs/plan`, makes `docs/old`, moves
+`docs/plan` into it and renames `docs` to `archive`. Boot 9 cuts power on
+the first directory's superblock write after the seal (second half torn),
+boot 10 makes the first three changes and cuts power right after the move's
+superblock lands whole, so the move holds, and boot 11 finishes
+the session. After each boot the host validator reads the disk itself and
+checks the generation, the tree, every file's bytes, that the cut write
+landed on no committed block, the kernel's read, write and flush counts,
+and that a reader from before directories mounts the newest state or
+nothing. The validator's own tests run a Python model of the kernel
+through every boot and show that a missing seal, a seal after the commit
+and directories without `TREE` are each caught. Whether a CI run passed
+on a given commit is recorded on the pull request, not here.
+
+Nothing here has run on physical hardware.
 
 ## Consequences
 

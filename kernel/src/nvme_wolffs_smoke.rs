@@ -26,6 +26,14 @@
 //! unlink files through the VFS `/data/` mount (`vfs_data.rs`) on the same
 //! volume, and the validator reads the resulting files from the image.
 //!
+//! A plan may instead ask for a tree session (boots 9 to 11), on the volume
+//! the `/data/` session left: directories (ADR-0209). It makes `docs`,
+//! writes `docs/plan`, makes `docs/old`, moves the file into it and renames
+//! `docs` to `archive`, with the power cut where the plan says, as for the
+//! list. The first directory seals the volume against older kernels before
+//! it commits; the validator checks on the image that such a kernel would
+//! mount the newest state or nothing.
+//!
 //! QEMU's NVMe device keeps no volatile write cache, so writes that complete
 //! but are lost before a flush are covered by the host tests only. This is
 //! emulator evidence: DMA goes to kernel frames without an IOMMU domain, as
@@ -112,6 +120,143 @@ fn expected(done: usize) -> [Option<(&'static str, usize, u8)>; 4] {
     files
 }
 
+/// The tree session's changes (ADR-0209), made on the volume the `/data/`
+/// session leaves, whose two files stay at the root.
+#[derive(Clone, Copy)]
+enum TreeChange {
+    Mkdir(&'static str),
+    Write { path: &'static str, len: usize, seed: u8 },
+    Rename { from: &'static str, to: &'static str },
+}
+
+const TREE_CHANGES: [TreeChange; 5] = [
+    TreeChange::Mkdir("docs"),
+    TreeChange::Write { path: "docs/plan", len: PLAN_LEN, seed: PLAN_SEED },
+    TreeChange::Mkdir("docs/old"),
+    TreeChange::Rename { from: "docs/plan", to: "docs/old/plan" },
+    TreeChange::Rename { from: "docs", to: "archive" },
+];
+
+const PLAN_LEN: usize = 900;
+const PLAN_SEED: u8 = 8;
+/// Files at the root, left by the `/data/` session.
+const ROOT_FILES: usize = 2;
+
+/// After the first `done` tree changes: the directories, and where the one
+/// file the session writes is.
+const TREE_STATES: [(&[&str], Option<&str>); 6] = [
+    (&[], None),
+    (&["docs"], None),
+    (&["docs"], Some("docs/plan")),
+    (&["docs", "docs/old"], Some("docs/plan")),
+    (&["docs", "docs/old"], Some("docs/old/plan")),
+    (&["archive", "archive/old"], Some("archive/old/plan")),
+];
+
+/// How many tree changes the volume holds, checked down to the contents of
+/// the session's file.
+fn tree_done(disk: &mut Cut<'_>, scratch: &mut [u8], volume: &Volume) -> Result<usize, &'static str> {
+    let dirs = volume.entries().filter(|e| e.is_dir()).count();
+    let root = volume.children(0).filter(|e| !e.is_dir()).count();
+    let done = TREE_STATES
+        .iter()
+        .position(|&(want, file)| {
+            dirs == want.len()
+                && want.iter().all(|d| volume.find(d).is_some_and(|e| e.is_dir()))
+                && root == ROOT_FILES
+                && volume.files().count() == ROOT_FILES + usize::from(file.is_some())
+                && file.is_none_or(|f| volume.find(f).is_some_and(|e| !e.is_dir()))
+        })
+        .ok_or("tree_state_unknown")?;
+    if let Some(path) = TREE_STATES[done].1 {
+        let mut data = [0u8; MAX_FILE];
+        let read = volume.read(disk, scratch, path, &mut data).map_err(error_name)?;
+        if read != PLAN_LEN || !matches(&data[..read], PLAN_SEED) {
+            return Err("tree_contents_mismatch");
+        }
+    }
+    Ok(done)
+}
+
+fn apply_tree(
+    disk: &mut Cut<'_>,
+    scratch: &mut [u8],
+    volume: &mut Volume,
+    change: TreeChange,
+) -> Result<(), Error> {
+    disk.change_writes = 0;
+    match change {
+        TreeChange::Mkdir(path) => volume.mkdir(disk, scratch, path),
+        TreeChange::Write { path, len, seed } => {
+            let mut data = [0u8; MAX_FILE];
+            fill(&mut data[..len], seed);
+            volume.write(disk, scratch, path, &data[..len])
+        }
+        TreeChange::Rename { from, to } => volume.rename(disk, scratch, from, to),
+    }
+}
+
+/// The tree session: what the volume held, the changes it still needs with
+/// the planned cut, and what it holds after.
+fn tree_session(
+    disk: &mut Cut<'_>,
+    scratch: &mut [u8],
+    volume: &mut Volume,
+    plan: &Plan,
+) -> Result<TreeEvidence, &'static str> {
+    let mounted_generation = volume.generation();
+    let done = tree_done(disk, scratch, volume)?;
+    let dirs = volume.entries().filter(|e| e.is_dir()).count();
+    let verified = volume.verify(disk, scratch, |_, _| {}).map_err(error_name)?;
+    serial::write_fmt(format_args!(
+        "WOLFOS_WOLFFS_TREE_MOUNT boot={} generation={} done={} files={} dirs={} verified={} verify_bad={}\n",
+        plan.boot, mounted_generation, done, verified.files, dirs, verified.files, verified.bad,
+    ));
+    if verified.bad != 0 {
+        return Err("verify_found_damage");
+    }
+    let mut cut = None;
+    for (index, change) in TREE_CHANGES.iter().enumerate().skip(done) {
+        let number = index + 1;
+        if number as u32 == plan.cut_change {
+            disk.armed = Some((plan.cut_write, plan.tear));
+        }
+        match apply_tree(disk, scratch, volume, *change) {
+            Ok(()) if disk.armed.is_none() => {}
+            Ok(()) => return Err("cut_after_last_write"),
+            Err(error) if disk.off => {
+                cut = Some((number, disk.change_writes, error, disk.torn_lba, volume.generation()));
+                break;
+            }
+            Err(error) => return Err(disk.error.unwrap_or(error_name(error))),
+        }
+    }
+    if let Some(error) = disk.error {
+        return Err(error);
+    }
+    if plan.cut_change != 0 && cut.is_none() {
+        return Err("cut_change_never_reached");
+    }
+    let final_done = if cut.is_none() { tree_done(disk, scratch, volume)? } else { done };
+    Ok(TreeEvidence {
+        mounted_generation,
+        cut,
+        final_generation: volume.generation(),
+        final_done,
+        final_files: volume.files().count(),
+        final_dirs: volume.entries().filter(|e| e.is_dir()).count(),
+    })
+}
+
+struct TreeEvidence {
+    mounted_generation: u64,
+    cut: Option<(usize, u32, Error, u64, u64)>,
+    final_generation: u64,
+    final_done: usize,
+    final_files: usize,
+    final_dirs: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tear {
     Nothing,
@@ -154,6 +299,9 @@ struct Plan {
     tear: Tear,
     /// Run the `/data/` session once the list is finished.
     data: bool,
+    /// Run the tree session instead of the list; the cut counts tree
+    /// changes.
+    tree: bool,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -173,11 +321,14 @@ fn parse_plan(block: &[u8]) -> Result<Plan, &'static str> {
         cut_write: u32_at(block, 16),
         tear: Tear::from(u32_at(block, 20)).ok_or("plan_tear")?,
         data: u32_at(block, 24) == 1,
+        tree: u32_at(block, 24) == 2,
     };
+    let changes = if plan.tree { TREE_CHANGES.len() } else { CHANGES.len() };
     if !(1..=16).contains(&plan.boot)
-        || plan.cut_change as usize > CHANGES.len()
+        || plan.cut_change as usize > changes
         || plan.cut_write >= 64
-        || u32_at(block, 24) > 1
+        || u32_at(block, 24) > 2
+        || (plan.tree && plan.boot == 1)
         || (plan.data && (plan.cut_change != 0 || plan.boot == 1))
     {
         return Err("plan_range");
@@ -479,6 +630,7 @@ struct Evidence {
     writes: u64,
     flushes: u64,
     data: Option<DataEvidence>,
+    tree: Option<TreeEvidence>,
 }
 
 fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
@@ -519,6 +671,28 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             }
             Err(error) => return Err(error_name(error)),
         };
+        if plan.tree {
+            let tree = tree_session(&mut disk, scratch, &mut volume, &plan)?;
+            let (reads, writes, flushes) = (disk.dev.reads, disk.dev.writes, disk.dev.flushes);
+            return Ok(Evidence {
+                plan,
+                block_bytes,
+                volume_blocks: disk.blocks,
+                formatted,
+                mounted_generation: tree.mounted_generation,
+                files: 0,
+                bytes: 0,
+                cut: None,
+                final_generation: 0,
+                final_files: 0,
+                final_bytes: 0,
+                reads,
+                writes,
+                flushes,
+                data: None,
+                tree: Some(tree),
+            });
+        }
         let mounted_generation = volume.generation();
         let done = usize::try_from(mounted_generation - 1)
             .ok()
@@ -599,6 +773,7 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             writes,
             flushes,
             data,
+            tree: None,
         })
     })();
     let shut_down = controller.shut_down();
@@ -616,6 +791,26 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         "WOLFOS_WOLFFS_DISK block_bytes={} volume_blocks={} reads={} writes={} flushes={}\n",
         e.block_bytes, e.volume_blocks, e.reads, e.writes, e.flushes,
     ));
+    if let Some(t) = e.tree {
+        match t.cut {
+            Some((change, writes, error, lba, held)) => serial::write_fmt(format_args!(
+                "WOLFOS_WOLFFS_TREE_CUT boot={} change={} write={} lba={} tear={} result={} held_generation={} mounted_generation={}\n",
+                e.plan.boot,
+                change,
+                writes,
+                lba,
+                e.plan.tear.name(),
+                error_name(error),
+                held,
+                t.mounted_generation,
+            )),
+            None => serial::write_fmt(format_args!(
+                "WOLFOS_WOLFFS_TREE_OK boot={} mounted_generation={} generation={} done={} files={} dirs={}\n",
+                e.plan.boot, t.mounted_generation, t.final_generation, t.final_done, t.final_files, t.final_dirs,
+            )),
+        }
+        return true;
+    }
     match e.cut {
         Some((change, writes, error, lba, held)) => serial::write_fmt(format_args!(
             "WOLFOS_WOLFFS_CUT boot={} change={} write={} lba={} tear={} result={} held_generation={} mounted_generation={}\n",

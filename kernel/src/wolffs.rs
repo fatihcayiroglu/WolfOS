@@ -583,6 +583,11 @@ impl Volume {
         self.entries.iter().filter(|e| e.file())
     }
 
+    /// Every file and directory, wherever it is.
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.used())
+    }
+
     /// The files and directories directly in directory `parent`; 0 is the
     /// root.
     pub fn children(&self, parent: u16) -> impl Iterator<Item = &Entry> {
