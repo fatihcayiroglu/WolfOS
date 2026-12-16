@@ -403,6 +403,39 @@ class Validator(unittest.TestCase):
                     v.check_boot(6, plan, output6 + data + "\n", generation, before, bytes(disk))
             generation, _ = v.check_boot(number, plan, output6, generation, before, bytes(disk))
 
+    def test_the_reader_takes_a_directory_of_several_blocks(self):
+        # Nine empty files need two 512-byte directory blocks (ADR-0205).
+        disk = bytearray(BLOCK * v.BLOCKS)
+        directory = 2
+        raw = bytearray(2 * BLOCK)
+        for n in range(9):
+            raw[n * v.ENTRY:n * v.ENTRY + 2] = f"f{n}".encode()
+        disk[directory * BLOCK:(directory + 2) * BLOCK] = raw
+
+        def superblock(extra, files=9, crc=None):
+            head = v.MAGIC + struct.pack("<QIIQQII", 2, BLOCK, extra, v.VOLUME_BLOCKS,
+                                         directory, zlib.crc32(raw) if crc is None else crc,
+                                         files)
+            return head + struct.pack("<I", zlib.crc32(head)) + bytes(BLOCK - 52)
+
+        disk[:BLOCK] = superblock(1)
+        generation, _, files, used = v.read_volume(bytes(disk))
+        self.assertEqual(generation, 2)
+        self.assertEqual(sorted(files), [f"f{n}" for n in range(9)])
+        self.assertTrue({2, 3} <= used)
+        # One block too few: the checksum covers both and no slot is valid.
+        disk[:BLOCK] = superblock(0, crc=zlib.crc32(raw[:BLOCK]))
+        with self.assertRaises(v.Corrupt):
+            v.read_volume(bytes(disk))
+        # One block too many: a commit never writes that.
+        disk[:BLOCK] = superblock(2, crc=zlib.crc32(bytes(raw) + bytes(BLOCK)))
+        with self.assertRaises(v.Corrupt):
+            v.read_volume(bytes(disk))
+        # More blocks than 64 entries need is not a superblock at all.
+        disk[:BLOCK] = superblock(v.MAX_DIRECTORY_BLOCKS)
+        with self.assertRaises(v.Corrupt):
+            v.read_volume(bytes(disk))
+
     def test_the_reader_refuses_bad_volumes(self):
         with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
             v.read_volume(bytes(BLOCK * v.BLOCKS))

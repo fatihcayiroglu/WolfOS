@@ -11,10 +11,16 @@
 //!
 //! Layout, little-endian, in blocks of the device's size (512..=4096):
 //! - blocks 0 and 1: superblock slots. Magic, generation, geometry, the
-//!   directory's block and its CRC-32, and the superblock's own CRC-32.
-//!   Mount takes the newest slot whose own CRC holds.
-//! - one directory block: 64-byte entries (name, size, first block, block
-//!   count, CRC-32 of the contents). Each file is one contiguous extent.
+//!   directory's first block, how many blocks it spans beyond the first,
+//!   its CRC-32, and the superblock's own CRC-32. Mount takes the newest
+//!   slot whose own CRC holds.
+//! - the directory: one contiguous run of blocks holding 64-byte entries
+//!   (name, size, first block, block count, CRC-32 of the contents), at
+//!   most `MAX_FILES` of them whatever the block size. Each file is one
+//!   contiguous extent. A commit writes as many directory blocks as reach
+//!   its last used entry (ADR-0205), so a directory that fits one block is
+//!   byte for byte the v0 single-block layout, and a kernel that predates
+//!   longer directories refuses one (the field it reads as reserved zero).
 //! - everything else is data. Free space is whatever the committed
 //!   directory does not use, so there is no allocation map to keep in step.
 //!
@@ -27,7 +33,7 @@
 //! use, that previous commit also stays whole on disk until the next change
 //! commits. Mount reports the generation it found.
 //!
-//! Not yet: more than one directory block, subdirectories, fragmentation
+//! Not yet: subdirectories, fragmentation
 //! (a file needs one free run), concurrent access. No allocation, no unsafe.
 
 #![cfg_attr(not(test), allow(dead_code))]
@@ -35,7 +41,8 @@
 pub const MAGIC: [u8; 8] = *b"WOLFFS01";
 pub const ENTRY_BYTES: usize = 64;
 pub const NAME_BYTES: usize = 32;
-/// Entries in the largest supported directory block (4096 bytes).
+/// Entries in the directory, at every block size: one 4096-byte block,
+/// or eight 512-byte blocks.
 pub const MAX_FILES: usize = 4096 / ENTRY_BYTES;
 const SLOTS: u64 = 2;
 const SUPER_BYTES: usize = 48;
@@ -87,7 +94,12 @@ impl From<IoError> for Error {
 }
 
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
+    !crc32_update(!0, bytes)
+}
+
+/// Feed `bytes` into a running CRC-32 state (start at `!0`, finish with `!`),
+/// so a directory spread over several blocks has one checksum.
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
@@ -95,7 +107,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xedb8_8320 & mask);
         }
     }
-    !crc
+    crc
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -186,12 +198,31 @@ fn blocks_for(size: u64, block_size: usize) -> u64 {
     size.div_ceil(block_size as u64)
 }
 
+/// Directory entries one block holds.
+const fn per_block(block_size: usize) -> usize {
+    block_size / ENTRY_BYTES
+}
+
+/// The most directory blocks a volume of this block size may use.
+const fn max_directory_blocks(block_size: usize) -> u64 {
+    (MAX_FILES / per_block(block_size)) as u64
+}
+
+/// Directory blocks that reach the last used entry; at least one.
+fn directory_blocks(entries: &[Entry; MAX_FILES], block_size: usize) -> u64 {
+    let reach = entries.iter().rposition(Entry::used).map_or(1, |last| last + 1);
+    blocks_for((reach * ENTRY_BYTES) as u64, block_size).max(1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Super {
     generation: u64,
     block_size: u32,
     blocks: u64,
     directory: u64,
+    /// Blocks the directory spans, at least one. Stored as the count beyond
+    /// the first, in the bytes the single-block layout kept zero.
+    directory_blocks: u64,
     directory_crc: u32,
     files: u32,
 }
@@ -202,6 +233,7 @@ impl Super {
         out[..8].copy_from_slice(&MAGIC);
         out[8..16].copy_from_slice(&self.generation.to_le_bytes());
         out[16..20].copy_from_slice(&self.block_size.to_le_bytes());
+        out[20..24].copy_from_slice(&((self.directory_blocks - 1) as u32).to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
         out[40..44].copy_from_slice(&self.directory_crc.to_le_bytes());
@@ -214,7 +246,6 @@ impl Super {
     fn decode(bytes: &[u8], block_size: usize, blocks: u64) -> Option<Self> {
         if bytes[..8] != MAGIC
             || u32_at(bytes, SUPER_BYTES) != crc32(&bytes[..SUPER_BYTES])
-            || bytes[20..24] != [0; 4]
             || bytes[SUPER_BYTES + 4..].iter().any(|&b| b != 0)
         {
             return None;
@@ -224,13 +255,20 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
+            directory_blocks: u64::from(u32_at(bytes, 20)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
         };
         let fits = found.block_size as usize == block_size
             && found.blocks >= SLOTS + 1
             && found.blocks <= blocks
-            && (SLOTS..found.blocks).contains(&found.directory)
+            && found.directory_blocks <= max_directory_blocks(block_size)
+            && found.directory >= SLOTS
+            && found
+                .directory
+                .checked_add(found.directory_blocks)
+                .is_some_and(|end| end <= found.blocks)
+            && found.files as usize <= MAX_FILES
             && found.generation != 0;
         fits.then_some(found)
     }
@@ -248,8 +286,8 @@ pub struct Volume {
     /// The slot holding the committed superblock.
     slot: u64,
     directory: u64,
+    directory_blocks: u64,
     entries: [Entry; MAX_FILES],
-    capacity: usize,
     stale: bool,
 }
 
@@ -279,6 +317,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         block_size: size as u32,
         blocks,
         directory: SLOTS,
+        directory_blocks: 1,
         directory_crc: empty_crc,
         files: 0,
     }
@@ -301,16 +340,27 @@ impl Volume {
             }
         }
         let (sb, slot) = newest.ok_or(Error::NotFormatted)?;
-        dev.read(sb.directory, scratch)?;
-        if crc32(scratch) != sb.directory_crc {
-            return Err(Error::Corrupt);
-        }
-        let capacity = (size / ENTRY_BYTES).min(MAX_FILES);
         let mut entries = [Entry::EMPTY; MAX_FILES];
         let mut files = 0u32;
-        for (index, entry) in entries[..capacity].iter_mut().enumerate() {
-            *entry = Entry::decode(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES])?;
-            files += u32::from(entry.used());
+        let mut crc = !0u32;
+        let per = per_block(size);
+        for (block, chunk) in entries
+            .chunks_mut(per)
+            .take(sb.directory_blocks as usize)
+            .enumerate()
+        {
+            dev.read(sb.directory + block as u64, scratch)?;
+            crc = crc32_update(crc, scratch);
+            for (index, entry) in chunk.iter_mut().enumerate() {
+                *entry = Entry::decode(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES])?;
+                files += u32::from(entry.used());
+            }
+        }
+        // The checksum covers every block before any entry is trusted, and
+        // a directory longer than its last used entry is not one a commit
+        // writes.
+        if !crc != sb.directory_crc || directory_blocks(&entries, size) != sb.directory_blocks {
+            return Err(Error::Corrupt);
         }
         let volume = Self {
             block_size: size,
@@ -318,8 +368,8 @@ impl Volume {
             generation: sb.generation,
             slot,
             directory: sb.directory,
+            directory_blocks: sb.directory_blocks,
             entries,
-            capacity,
             stale: false,
         };
         if files != sb.files || !volume.consistent() {
@@ -331,7 +381,8 @@ impl Volume {
     /// Every extent inside the data area, sized for its file, and no block
     /// used twice; names unique.
     fn consistent(&self) -> bool {
-        let used = &self.entries[..self.capacity];
+        let used = &self.entries[..];
+        let directory = self.directory..self.directory + self.directory_blocks;
         for (i, a) in used.iter().enumerate().filter(|(_, e)| e.used()) {
             let fits = if a.count == 0 {
                 a.size == 0 && a.first == 0
@@ -339,7 +390,7 @@ impl Volume {
                 a.count == blocks_for(a.size, self.block_size)
                     && a.first >= SLOTS
                     && a.first.checked_add(a.count).is_some_and(|end| end <= self.blocks)
-                    && !(a.first..a.first + a.count).contains(&self.directory)
+                    && (a.first + a.count <= directory.start || directory.end <= a.first)
             };
             if !fits {
                 return false;
@@ -362,7 +413,7 @@ impl Volume {
     }
 
     pub fn files(&self) -> impl Iterator<Item = &Entry> {
-        self.entries[..self.capacity].iter().filter(|e| e.used())
+        self.entries.iter().filter(|e| e.used())
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -372,7 +423,7 @@ impl Volume {
     /// Blocks not used by the committed state.
     pub fn free_blocks(&self) -> u64 {
         let used: u64 = self.files().map(|e| e.count).sum();
-        self.blocks - SLOTS - 1 - used
+        self.blocks - SLOTS - self.directory_blocks - used
     }
 
     /// Read a whole file into `out`; its length is returned.
@@ -406,7 +457,7 @@ impl Volume {
     fn run_free(&self, first: u64, count: u64) -> bool {
         first >= SLOTS
             && first + count <= self.blocks
-            && !(first..first + count).contains(&self.directory)
+            && (first + count <= self.directory || self.directory + self.directory_blocks <= first)
             && self
                 .files()
                 .all(|e| e.count == 0 || first + count <= e.first || e.first + e.count <= first)
@@ -425,27 +476,37 @@ impl Volume {
         None
     }
 
-    /// Write `entries` to `block`, then commit them with a new superblock
-    /// in the other slot. Only then does this volume take the new state.
+    /// Write `entries` to the `count` blocks from `block`, then commit them
+    /// with a new superblock in the other slot. Only then does this volume
+    /// take the new state.
     fn commit(
         &mut self,
         dev: &mut impl Disk,
         scratch: &mut [u8],
         entries: &[Entry; MAX_FILES],
         block: u64,
+        count: u64,
     ) -> Result<(), Error> {
         let generation = self
             .generation
             .checked_add(1)
             .ok_or(Error::GenerationExhausted)?;
-        scratch.fill(0);
         let mut files = 0u32;
-        for (index, entry) in entries[..self.capacity].iter().enumerate() {
-            entry.encode(&mut scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES]);
-            files += u32::from(entry.used());
+        let mut crc = !0u32;
+        for (index, chunk) in entries
+            .chunks(per_block(self.block_size))
+            .take(count as usize)
+            .enumerate()
+        {
+            scratch.fill(0);
+            for (slot, entry) in chunk.iter().enumerate() {
+                entry.encode(&mut scratch[slot * ENTRY_BYTES..(slot + 1) * ENTRY_BYTES]);
+                files += u32::from(entry.used());
+            }
+            crc = crc32_update(crc, scratch);
+            dev.write(block + index as u64, scratch)?;
         }
-        let directory_crc = crc32(scratch);
-        dev.write(block, scratch)?;
+        let directory_crc = !crc;
         // The data and the directory must be on the medium before any
         // superblock names them.
         dev.flush()?;
@@ -455,6 +516,7 @@ impl Volume {
             block_size: self.block_size as u32,
             blocks: self.blocks,
             directory: block,
+            directory_blocks: count,
             directory_crc,
             files,
         }
@@ -466,6 +528,7 @@ impl Volume {
         self.generation = generation;
         self.slot = slot;
         self.directory = block;
+        self.directory_blocks = count;
         self.entries = *entries;
         Ok(())
     }
@@ -491,9 +554,9 @@ impl Volume {
             return Err(Error::GenerationExhausted);
         }
         let mut entries = self.entries;
-        let index = match entries[..self.capacity].iter().position(|e| e.used() && e.name() == name) {
+        let index = match entries.iter().position(|e| e.used() && e.name() == name) {
             Some(index) => index,
-            None => entries[..self.capacity]
+            None => entries
                 .iter()
                 .position(|e| !e.used())
                 .ok_or(Error::DirectoryFull)?,
@@ -504,14 +567,6 @@ impl Volume {
         } else {
             self.allocate(count, None).ok_or(Error::NoSpace)?
         };
-        let directory = self
-            .allocate(1, (count != 0).then_some((first, count)))
-            .ok_or(Error::NoSpace)?;
-        for (index, chunk) in data.chunks(self.block_size).enumerate() {
-            scratch.fill(0);
-            scratch[..chunk.len()].copy_from_slice(chunk);
-            dev.write(first + index as u64, scratch)?;
-        }
         let mut name_bytes = [0u8; NAME_BYTES];
         name_bytes[..name.len()].copy_from_slice(name.as_bytes());
         entries[index] = Entry {
@@ -522,7 +577,16 @@ impl Volume {
             count,
             crc: crc32(data),
         };
-        self.commit(dev, scratch, &entries, directory)
+        let directory_count = directory_blocks(&entries, self.block_size);
+        let directory = self
+            .allocate(directory_count, (count != 0).then_some((first, count)))
+            .ok_or(Error::NoSpace)?;
+        for (index, chunk) in data.chunks(self.block_size).enumerate() {
+            scratch.fill(0);
+            scratch[..chunk.len()].copy_from_slice(chunk);
+            dev.write(first + index as u64, scratch)?;
+        }
+        self.commit(dev, scratch, &entries, directory, directory_count)
     }
 
     /// Remove `name` in one transaction.
@@ -534,13 +598,14 @@ impl Volume {
             return Err(Error::Geometry);
         }
         let mut entries = self.entries;
-        let index = entries[..self.capacity]
+        let index = entries
             .iter()
             .position(|e| e.used() && e.name() == name)
             .ok_or(Error::NotFound)?;
         entries[index] = Entry::EMPTY;
-        let directory = self.allocate(1, None).ok_or(Error::NoSpace)?;
-        self.commit(dev, scratch, &entries, directory)
+        let directory_count = directory_blocks(&entries, self.block_size);
+        let directory = self.allocate(directory_count, None).ok_or(Error::NoSpace)?;
+        self.commit(dev, scratch, &entries, directory, directory_count)
     }
 }
 
@@ -780,6 +845,28 @@ mod tests {
         assert_eq!(dev.writes.last(), Some(&(1 - committed[committed.len() - 1])));
     }
 
+    #[test]
+    fn a_change_never_writes_over_any_block_of_a_committed_directory() {
+        // Every change from a two-block directory, with files of every
+        // size placed wherever the lowest free run falls.
+        let (mut dev, mut volume, mut scratch) = fresh(40);
+        for n in 0..9 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[]).unwrap();
+        }
+        for (step, size) in [1usize, 600, 1, 1100, 0, 300].into_iter().enumerate() {
+            assert_eq!(volume.directory_blocks, 2);
+            let mut committed: Vec<u64> = (volume.directory..volume.directory + 2).collect();
+            for e in volume.files() {
+                committed.extend(e.first..e.first + e.count);
+            }
+            committed.push(volume.slot);
+            dev.writes.clear();
+            let name = format!("d{}", step % 3);
+            volume.write(&mut dev, &mut scratch, &name, &pattern(size, step as u8)).unwrap();
+            assert!(dev.writes.iter().all(|lba| !committed.contains(lba)), "step {step}: {:?}", dev.writes);
+        }
+    }
+
     /// Run `change` with the power cut at every write it makes, torn writes
     /// included; the volume must mount as exactly the old or the new state.
     fn power_cut_everywhere(
@@ -917,7 +1004,7 @@ mod tests {
             let mut entries = volume.entries;
             edit(&mut entries);
             let block = volume.allocate(1, None).unwrap();
-            volume.commit(dev, &mut scratch, &entries, block).unwrap();
+            volume.commit(dev, &mut scratch, &entries, block, 1).unwrap();
             Volume::mount(dev, &mut scratch).err()
         };
         let a = *volume.find("a").unwrap();
@@ -962,14 +1049,179 @@ mod tests {
             Err(Error::NoSpace)
         );
         volume.remove(&mut dev, &mut scratch, "fits").unwrap();
-        // 512-byte blocks hold 8 entries.
+        // One 512-byte directory block holds 8 entries; the ninth file
+        // needs a two-block directory beside the committed one.
         for n in 0..8 {
             volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[]).unwrap();
         }
-        assert_eq!(volume.write(&mut dev, &mut scratch, "f8", &[]), Err(Error::DirectoryFull));
+        assert_eq!(volume.directory_blocks, 1);
+        volume.write(&mut dev, &mut scratch, "f8", &[]).unwrap();
+        assert_eq!(volume.directory_blocks, 2);
         // Replacing an existing name needs no new entry.
         volume.write(&mut dev, &mut scratch, "f3", b"z").unwrap();
-        assert_eq!(snapshot(&mut dev).len(), 8);
+        assert_eq!(snapshot(&mut dev).len(), 9);
+    }
+
+    /// The committed superblock's bytes.
+    fn committed_super(dev: &mut Mem, volume: &Volume) -> Vec<u8> {
+        dev.block(volume.slot).to_vec()
+    }
+
+    #[test]
+    fn the_directory_spans_blocks_up_to_max_files_and_shrinks_back() {
+        let (mut dev, mut volume, mut scratch) = fresh(160);
+        for n in 0..MAX_FILES {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[n as u8]).unwrap();
+            let expected = (n / per_block(BS) + 1) as u64;
+            assert_eq!(volume.directory_blocks, expected, "after f{n}");
+        }
+        assert_eq!(max_directory_blocks(BS), 8);
+        assert_eq!(volume.directory_blocks, 8);
+        assert_eq!(volume.write(&mut dev, &mut scratch, "full", &[]), Err(Error::DirectoryFull));
+        // Every entry survives a mount, from all eight blocks.
+        let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(mounted.files().count(), MAX_FILES);
+        let mut out = [0u8; 1];
+        assert_eq!(mounted.read(&mut dev, &mut scratch, "f63", &mut out), Ok(1));
+        assert_eq!(out, [63]);
+        // Two slots, the eight-block directory and one block per file.
+        assert_eq!(volume.free_blocks(), 160 - 2 - 8 - MAX_FILES as u64);
+        // Removing from the end shrinks the directory to what still holds
+        // a used entry, down to one block with the v0 superblock bytes.
+        for n in (1..MAX_FILES).rev() {
+            volume.remove(&mut dev, &mut scratch, &format!("f{n}")).unwrap();
+        }
+        assert_eq!(volume.directory_blocks, 1);
+        assert_eq!(committed_super(&mut dev, &volume)[20..24], [0; 4]);
+        assert_eq!(snapshot(&mut dev), vec![("f0".into(), vec![0u8])]);
+    }
+
+    #[test]
+    fn a_hole_keeps_the_directory_as_long_as_its_last_entry() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        for n in 0..10 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[]).unwrap();
+        }
+        volume.remove(&mut dev, &mut scratch, "f2").unwrap();
+        assert_eq!(volume.directory_blocks, 2);
+        // A new name fills the hole and the directory does not grow.
+        volume.write(&mut dev, &mut scratch, "new", &[]).unwrap();
+        assert_eq!(volume.directory_blocks, 2);
+        assert_eq!(volume.entries[2].name(), "new");
+        let sb = committed_super(&mut dev, &volume);
+        assert_eq!(u32_at(&sb, 20), 1);
+        assert_eq!(snapshot(&mut dev).len(), 10);
+        // Emptying the first block keeps the second, which still holds f8
+        // and f9: the length follows the last used entry, not the count.
+        for n in [0, 1, 3, 4, 5, 6, 7] {
+            volume.remove(&mut dev, &mut scratch, &format!("f{n}")).unwrap();
+        }
+        volume.remove(&mut dev, &mut scratch, "new").unwrap();
+        assert_eq!(volume.directory_blocks, 2);
+        let names: Vec<String> = snapshot(&mut dev).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["f8", "f9"]);
+    }
+
+    #[test]
+    fn a_directory_superblock_that_does_not_fit_is_refused() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        for n in 0..9 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[]).unwrap();
+        }
+        let good = committed_super(&mut dev, &volume);
+        let sb = Super::decode(&good, BS, 48).unwrap();
+        assert_eq!(sb.directory_blocks, 2);
+        let with = |edit: Super| {
+            let mut bad = dev.clone();
+            edit.encode(bad.block(volume.slot));
+            // The other slot must not be taken as a fallback here.
+            bad.block(1 - volume.slot).fill(0);
+            Volume::mount(&mut bad, &mut vec![0u8; BS]).err()
+        };
+        // Longer than its last used entry: a commit never writes that,
+        // even with a third block of empty entries the checksum covers.
+        assert_eq!(with(Super { directory_blocks: 3, ..sb }), Some(Error::Corrupt));
+        let mut padded = dev.clone();
+        let mut crc = !0u32;
+        for index in 0..3 {
+            if index == 2 {
+                padded.block(sb.directory + 2).fill(0);
+            }
+            crc = crc32_update(crc, padded.block(sb.directory + index));
+        }
+        Super { directory_blocks: 3, directory_crc: !crc, ..sb }.encode(padded.block(volume.slot));
+        padded.block(1 - volume.slot).fill(0);
+        assert_eq!(Volume::mount(&mut padded, &mut scratch).err(), Some(Error::Corrupt));
+        // Shorter: the checksum covers only what is read, and the ninth
+        // entry would be lost; refused.
+        assert_eq!(with(Super { directory_blocks: 1, ..sb }), Some(Error::Corrupt));
+        // More blocks than MAX_FILES needs, or past the volume's end:
+        // not a superblock at all.
+        assert_eq!(with(Super { directory_blocks: 9, ..sb }), Some(Error::NotFormatted));
+        assert_eq!(with(Super { directory: 47, ..sb }), Some(Error::NotFormatted));
+        // A flipped byte in the second directory block.
+        let mut bad = dev.clone();
+        bad.block(volume.directory + 1)[40] ^= 1;
+        assert_eq!(Volume::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
+        // A data extent that overlaps the directory's second block.
+        let mut entries = volume.entries;
+        entries[0].first = volume.directory + 1;
+        entries[0].count = 1;
+        entries[0].size = 1;
+        let mut bad = dev.clone();
+        let mut crc = !0u32;
+        for (index, chunk) in entries.chunks(per_block(BS)).take(2).enumerate() {
+            let block = bad.block(volume.directory + index as u64);
+            block.fill(0);
+            for (slot, entry) in chunk.iter().enumerate() {
+                entry.encode(&mut block[slot * ENTRY_BYTES..(slot + 1) * ENTRY_BYTES]);
+            }
+            crc = crc32_update(crc, block);
+        }
+        Super { directory_crc: !crc, ..sb }.encode(bad.block(volume.slot));
+        assert_eq!(Volume::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
+    }
+
+    #[test]
+    fn a_single_block_directory_keeps_the_v0_superblock_bytes() {
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        for n in 0..8 {
+            volume.write(&mut dev, &mut scratch, &format!("f{n}"), b"x").unwrap();
+            assert_eq!(committed_super(&mut dev, &volume)[20..24], [0; 4]);
+        }
+        // The superblock and directory are exactly what the single-block
+        // layout wrote: crc over the one block, entry count, reserved zero.
+        let sb = committed_super(&mut dev, &volume);
+        let directory = dev.block(volume.directory).to_vec();
+        assert_eq!(u32_at(&sb, 40), crc32(&directory));
+        assert_eq!(u32_at(&sb, 44), 8);
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_a_change_that_grows_the_directory() {
+        let writes = power_cut_everywhere(
+            |dev, volume, scratch| {
+                for n in 0..8 {
+                    volume.write(dev, scratch, &format!("f{n}"), &[n]).unwrap();
+                }
+            },
+            |dev, volume, scratch| volume.write(dev, scratch, "ninth", &pattern(700, 9)),
+        );
+        // Two data blocks, two directory blocks, the superblock.
+        assert_eq!(writes, 5);
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_a_change_that_shrinks_the_directory() {
+        let writes = power_cut_everywhere(
+            |dev, volume, scratch| {
+                for n in 0..9 {
+                    volume.write(dev, scratch, &format!("f{n}"), &[n]).unwrap();
+                }
+            },
+            |dev, volume, scratch| volume.remove(dev, scratch, "f8"),
+        );
+        assert_eq!(writes, 2);
     }
 
     #[test]
@@ -983,7 +1235,8 @@ mod tests {
         let mut big = vec![0u8; 4096];
         format(&mut dev, &mut big).unwrap();
         let mut volume = Volume::mount(&mut dev, &mut big).unwrap();
-        assert_eq!(volume.capacity, 64);
+        assert_eq!(volume.directory_blocks, 1);
+        assert_eq!(max_directory_blocks(4096), 1);
         volume.write(&mut dev, &mut big, "a", &pattern(5000, 1)).unwrap();
         assert_eq!(snapshot(&mut dev), vec![("a".into(), pattern(5000, 1))]);
         // A volume mounted on a smaller device is refused.

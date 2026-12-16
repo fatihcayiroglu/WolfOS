@@ -51,6 +51,8 @@ SERIAL = "wolfos-fs0"
 MAGIC = b"WOLFFS01"
 PLAN_MAGIC = b"WOLFCTL1"
 ENTRY = 64
+MAX_FILES = 64
+MAX_DIRECTORY_BLOCKS = MAX_FILES * ENTRY // BLOCK
 
 TEARS = ["nothing", "first_half", "second_half", "garbage", "whole"]
 
@@ -144,25 +146,32 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
         raw = disk[slot * BLOCK:(slot + 1) * BLOCK]
         if raw[:8] != MAGIC or struct.unpack_from("<I", raw, 48)[0] != zlib.crc32(raw[:48]):
             continue
-        if raw[20:24] != bytes(4) or any(raw[52:]):
+        if any(raw[52:]):
             continue
-        generation, size, _, blocks, directory, dir_crc, files = struct.unpack_from(
+        # Bytes 20..24: directory blocks beyond the first (ADR-0205).
+        generation, size, extra, blocks, directory, dir_crc, files = struct.unpack_from(
             "<QIIQQII", raw, 8)
-        if size != BLOCK or not 3 <= blocks <= VOLUME_BLOCKS or not 2 <= directory < blocks:
+        span = extra + 1
+        if size != BLOCK or not 3 <= blocks <= VOLUME_BLOCKS or span > MAX_DIRECTORY_BLOCKS:
+            continue
+        if not 2 <= directory or directory + span > blocks or files > MAX_FILES:
             continue
         if generation == 0:
             continue
         if best is None or generation > best[0]:
-            best = (generation, slot, blocks, directory, dir_crc, files)
+            best = (generation, slot, blocks, directory, span, dir_crc, files)
     if best is None:
         raise Corrupt("no valid superblock")
-    generation, slot, blocks, directory, dir_crc, count = best
-    raw = disk[directory * BLOCK:(directory + 1) * BLOCK]
+    generation, slot, blocks, directory, span, dir_crc, count = best
+    raw = disk[directory * BLOCK:(directory + span) * BLOCK]
     if zlib.crc32(raw) != dir_crc:
         raise Corrupt("directory checksum")
+    last = max((at for at in range(0, len(raw), ENTRY) if any(raw[at:at + ENTRY])), default=0)
+    if max(1, -(-(last + ENTRY) // BLOCK)) != span:
+        raise Corrupt("directory length")
     files: dict[str, bytes] = {}
-    used = {slot, directory}
-    for at in range(0, BLOCK, ENTRY):
+    used = {slot, *range(directory, directory + span)}
+    for at in range(0, len(raw), ENTRY):
         entry = raw[at:at + ENTRY]
         if not any(entry):
             continue

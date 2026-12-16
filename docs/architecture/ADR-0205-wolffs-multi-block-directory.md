@@ -1,0 +1,70 @@
+# ADR-0205: A WolfFS directory may span several blocks
+
+Status: proposed (2026-12-16)
+
+## Context
+
+WolfFS v0 (`kernel/src/wolffs.rs`) kept its whole directory in one block of
+64-byte entries. On the 512-byte blocks QEMU's NVMe namespace reports, and that
+`recovery_data` and the `/data/` store use, that meant eight files per volume.
+`MAX_FILES` was 64 only for 4096-byte blocks.
+
+## Decision
+
+The directory is one contiguous run of blocks. A commit writes as many blocks
+as reach its last used entry, at least one and at most `MAX_FILES * 64 /
+block size` (eight at 512 bytes, one at 4096). So 64 files fit at every block
+size.
+
+The superblock stores the run's length as "blocks beyond the first" in bytes
+20..24, which v0 wrote as zero and required to be zero. Its consequences:
+
+- A directory that fits one block is byte for byte the v0 layout. Existing
+  volumes mount unchanged, and the host models in
+  `scripts/qemu_nvme_wolffs_smoke.py` and `scripts/qemu_nvme_boot_volume_smoke.py`
+  stay valid.
+- A kernel from before this change refuses a longer directory, because it
+  sees a non-zero reserved field. It does not read only the first block and
+  lose the rest.
+
+The directory CRC-32 now runs over every block of the run, streamed block by
+block. The crash rule does not change: data and the whole new directory go to
+blocks the committed state does not use, then one flush, then the
+superblock in the other slot, then a flush.
+
+Mount refuses:
+
+- a run longer than the maximum, or running past the volume: not a
+  superblock (`NotFormatted` if no other slot holds);
+- a checksum that does not cover exactly the blocks read: `Corrupt`;
+- a run longer or shorter than its last used entry: `Corrupt`, because a commit
+  never writes one;
+- any data extent overlapping any block of the run: `Corrupt`.
+
+Allocation and the free count treat every block of the committed run as
+used.
+
+## Evidence
+
+- Host: `make test` runs `kernel/src/wolffs.rs` as a test binary, which now
+  has 17 tests. They cover the directory growing to eight blocks and 64
+  files and shrinking back to the v0 bytes; a hole keeping its length;
+  every refusal above; no write landing on any committed directory block;
+  and a power cut, with five kinds of tear, at every write of a change that
+  grows the directory from one block to two and of one that shrinks it.
+- Mutation check: removing the length rule, the end-of-volume check or the
+  maximum, or limiting allocation, overlap or the free count to the first
+  block, or sizing by the number of used entries instead of the last one:
+  each of the 7 mutations fails at least one test.
+- Host model: `read_volume` reads multi-block directories with the same
+  rules, and one new unit test exercises it.
+- QEMU: the NVMe WolfFS and boot-volume smokes are unchanged and must stay
+  green. They use at most eight files, so they exercise the single-block
+  layout this keeps.
+- Physical hardware: none.
+
+## Not done
+
+There are still no subdirectories and no fragmented files (a file needs one
+free run). A full directory needs a second free run of its own length beside
+the committed one, as a single-block directory needed one block.
