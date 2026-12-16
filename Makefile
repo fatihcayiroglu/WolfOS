@@ -1114,6 +1114,8 @@ test:
 	$(OUT)/boot_slots_tests
 	rustc --edition=2024 --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
 	$(OUT)/wolffs_tests
+	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
+	$(OUT)/net_tests
 	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
 	$(OUT)/vfs_data_tests
 	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
