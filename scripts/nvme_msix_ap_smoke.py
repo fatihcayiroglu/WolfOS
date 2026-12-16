@@ -77,6 +77,15 @@ def last_phase(output: str) -> str | None:
     return phases[-1] if phases else None
 
 
+SLOW_WAIT = re.compile(r"(?m)^WOLFOS_NVME_MSIX_SLOW_WAIT (.*?)\r?$")
+
+
+def last_slow_wait(output: str) -> str | None:
+    """What a teardown wait had counted when it ran long, if it said so."""
+    waits = SLOW_WAIT.findall(output)
+    return waits[-1] if waits else None
+
+
 def check_evidence(output: str, cpus: int) -> str | None:
     for marker in FORBIDDEN:
         if marker in output:
@@ -161,7 +170,8 @@ def run_once(iso: Path, cpus: int) -> bool:
             output = serial.read_text(errors="replace") if serial.exists() else ""
             print(
                 f"FAIL: NVMe MSI-X smoke timed out with {cpus} vCPUs; "
-                f"last phase: {last_phase(output) or 'none'}"
+                f"last phase: {last_phase(output) or 'none'}; "
+                f"slow wait: {last_slow_wait(output) or 'none'}"
             )
             print(output)
             return False

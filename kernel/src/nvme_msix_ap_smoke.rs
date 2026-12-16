@@ -349,12 +349,48 @@ fn messages() -> u64 {
     total(&ADMIN_HITS) + total(&IO_HITS)
 }
 
+/// Spins after which a teardown wait that is still not done prints once
+/// what it has counted. Under TCG the full `WAIT_SPINS` bound takes longer
+/// than the host's timeout, so without this a missing message or EOI shows
+/// only as a timeout. The wait goes on to its full bound either way:
+/// informational only, pass criteria unchanged.
+const SLOW_WAIT_SPINS: u64 = WAIT_SPINS / 16;
+
+/// One line with every count the teardown waits depend on, and the
+/// admin and I/O messages each CPU took.
+fn report_slow_wait(name: &str, expected: u64) {
+    serial::write_fmt(format_args!(
+        "WOLFOS_NVME_MSIX_SLOW_WAIT name={} expected={} admin_messages={} io_messages={} eois={} per_cpu=",
+        name,
+        expected,
+        total(&ADMIN_HITS),
+        total(&IO_HITS),
+        EOIS.load(Ordering::Acquire),
+    ));
+    let mut any = false;
+    for cpu in 0..MAX_BOOT_CPUS {
+        let (admin, io) = (
+            ADMIN_HITS[cpu].load(Ordering::Acquire),
+            IO_HITS[cpu].load(Ordering::Acquire),
+        );
+        if admin != 0 || io != 0 {
+            let comma = if any { "," } else { "" };
+            serial::write_fmt(format_args!("{}{}:{}/{}", comma, cpu, admin, io));
+            any = true;
+        }
+    }
+    serial::write_fmt(format_args!("{}\n", if any { "" } else { "none" }));
+}
+
 /// Wait until the admin vector has taken `expected` messages, or more
 /// (an extra one is caught by the final evidence check).
 fn wait_admin_messages(expected: u64) -> bool {
-    for _ in 0..WAIT_SPINS {
+    for spin in 0..WAIT_SPINS {
         if total(&ADMIN_HITS) >= expected {
             return true;
+        }
+        if spin == SLOW_WAIT_SPINS {
+            report_slow_wait("admin_messages", expected);
         }
         core::hint::spin_loop();
     }
@@ -363,9 +399,13 @@ fn wait_admin_messages(expected: u64) -> bool {
 
 /// Wait until every message counted so far has been acknowledged.
 fn wait_acknowledged() -> bool {
-    for _ in 0..WAIT_SPINS {
-        if EOIS.load(Ordering::Acquire) == messages() {
+    for spin in 0..WAIT_SPINS {
+        let messages = messages();
+        if EOIS.load(Ordering::Acquire) == messages {
             return true;
+        }
+        if spin == SLOW_WAIT_SPINS {
+            report_slow_wait("acknowledged", messages);
         }
         core::hint::spin_loop();
     }

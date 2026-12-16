@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import unittest
 
-from nvme_msix_ap_smoke import check_evidence, last_phase
+from nvme_msix_ap_smoke import check_evidence, last_phase, last_slow_wait
 
 PHASES = ("enable", "bring_up", "affinity", "batch", "migration", "out_of_range",
           "shut_down", "admin_messages", "acknowledged", "teardown")
@@ -111,6 +111,19 @@ class PhaseTests(unittest.TestCase):
             cut += f"WOLFOS_NVME_MSIX_PHASE name={wait}\n"
             self.assertEqual(last_phase(cut), wait)
             self.assertIsNotNone(check_evidence(cut, 3))
+
+    def test_a_slow_wait_line_is_reported_and_changes_no_verdict(self):
+        slow = ("WOLFOS_NVME_MSIX_SLOW_WAIT name=admin_messages expected=6 admin_messages=5 "
+                "io_messages=51 eois=56 per_cpu=1:5/0,2:0/13,3:0/38")
+        cut = log().split("WOLFOS_NVME_MSIX_PHASE name=acknowledged")[0] + slow + "\n"
+        self.assertEqual(last_slow_wait(cut), slow.split(" ", 1)[1])
+        self.assertEqual(last_phase(cut), "admin_messages")
+        self.assertIsNotNone(check_evidence(cut, 4))
+        self.assertIsNone(last_slow_wait(log()))
+        # A wait that ran long but finished: the run passes on its evidence.
+        passing = log(cpus=4).replace("WOLFOS_NVME_MSIX_PHASE name=acknowledged",
+                                      slow + "\nWOLFOS_NVME_MSIX_PHASE name=acknowledged")
+        self.assertEqual(check_evidence(passing, 4), check_evidence(log(cpus=4), 4))
 
 
 if __name__ == "__main__":
