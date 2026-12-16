@@ -12,7 +12,7 @@ from qemu_virtio_net_smoke import (
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
         pings=4, datagrams=24, replies=24, batch=4, rx=29, tx=29, answered=0, dropped=0,
-        in_flight=2, boot=True, extra=""):
+        in_flight=2, boot=True, extra="", msix=None):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
         f"WOLFOS_VIRTIO_NET_BEGIN bdf=00:02.0 vendor=0x1af4 device={device} bar=4 "
@@ -26,6 +26,8 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         f"ignored=0 dropped={dropped} max_tx_in_flight={in_flight} reset=1 bus_master_left=0 "
         "frames_returned=1 unmapped=1",
     ]
+    if msix is not None:
+        lines.insert(3, msix)
     if extra:
         lines.append(extra)
     if boot:
@@ -130,6 +132,45 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(extra="WOLFOS_VIRTIO_NET_ERROR reason=x"))
         self.rejected(log(extra="WOLFOS_EXCEPTION_PF"))
         self.rejected(log() + log())
+
+
+def msix_line(table=3, rx=27, tx=21, eoi=48, wakeups=40, spurious=0, restored=1):
+    return (
+        f"WOLFOS_VIRTIO_NET_MSIX table_size={table} entries=2 rx_vector=0x46 tx_vector=0x47 "
+        f"config_vector=none apic=0 rx_messages={rx} tx_messages={tx} eoi={eoi} "
+        f"wakeups={wakeups} spurious={spurious} pending_after=0 lapic_idle=1 restored={restored}"
+    )
+
+
+class MsixTests(unittest.TestCase):
+    def rejected(self, output):
+        self.assertIsNotNone(check_evidence(output, msix=True)[0])
+
+    def test_good_msix_log(self):
+        problem, counts = check_evidence(log(msix=msix_line()), msix=True)
+        self.assertIsNone(problem)
+        self.assertEqual(counts, COUNTS)
+
+    def test_msix_line_required_only_in_its_flavor(self):
+        self.rejected(log())
+        self.assertIsNotNone(check_evidence(log(msix=msix_line()))[0])
+
+    def test_msix_counts(self):
+        self.rejected(log(msix=msix_line(table=1)))
+        self.rejected(log(msix=msix_line(rx=0, eoi=21)))
+        self.rejected(log(msix=msix_line(tx=0, eoi=27)))
+        self.rejected(log(msix=msix_line(eoi=47)))
+        self.rejected(log(msix=msix_line(wakeups=0)))
+        self.rejected(log(msix=msix_line(wakeups=49)))
+        self.rejected(log(msix=msix_line(spurious=1)))
+        self.rejected(log(msix=msix_line(restored=0)))
+
+    def test_msix_line_order(self):
+        output = log(msix=msix_line())
+        lines = output.splitlines()
+        moved = "\n".join(lines[:1] + [lines[3]] + lines[1:3] + lines[4:]) + "\n"
+        self.rejected(moved)
+        self.rejected(log(msix=msix_line(), extra=msix_line()))
 
 
 class CaptureTests(unittest.TestCase):

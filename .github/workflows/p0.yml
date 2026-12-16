@@ -327,6 +327,8 @@ jobs:
         run: make nvme-driver-smoke
       - name: virtio-net path negotiates with QEMU's modern virtio-net device, ARPs, pings and echoes 24 UDP datagrams through the host; host checks the packet capture
         run: make virtio-net-smoke
+      - name: virtio-net path driven by MSI-X (receive and transmit entries aimed at the BSP), not polling; same exchange and packet-capture checks, every register put back
+        run: make virtio-net-msix-smoke
       - name: NVMe I/O completions reaped by an MSI-X handler on a chosen AP, vector moved while masked, admin completions signalled (3 and 4 vCPUs)
         run: make nvme-msix-ap-smoke
       - name: A/B boot decision on a real disk; the NVMe driver core reads a GPT boot volume, both images are measured and, with no provisioned keys, refused (Recovery, nothing written)

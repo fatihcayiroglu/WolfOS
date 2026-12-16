@@ -512,6 +512,14 @@ pub fn initialize() {
         idt[crate::xhci_smoke::VECTOR].set_handler_fn(crate::xhci_smoke::msi);
         idt[crate::xhci_smoke::SPURIOUS_VECTOR].set_handler_fn(crate::xhci_smoke::spurious);
     }
+    // The virtio-net MSI-X proof's receive and transmit entries (ADR-0215).
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    {
+        idt[crate::virtio_net_smoke::irq::RX_VECTOR].set_handler_fn(crate::virtio_net_smoke::irq::rx);
+        idt[crate::virtio_net_smoke::irq::TX_VECTOR].set_handler_fn(crate::virtio_net_smoke::irq::tx);
+        idt[crate::virtio_net_smoke::irq::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::virtio_net_smoke::irq::spurious);
+    }
     // Only the isolated PCI MSI delivery proof owns this vector pair.
     #[cfg(feature = "edu-msi-smoke")]
     {

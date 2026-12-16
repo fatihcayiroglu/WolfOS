@@ -69,6 +69,11 @@ DEVICE = re.compile(
     r"features_accepted=(0x[0-9a-f]{16}) num_queues=([0-9]+) rx_max=([0-9]+) "
     r"tx_max=([0-9]+) queue_size=([0-9]+)\r?$"
 )
+MSIX = re.compile(
+    r"(?m)^WOLFOS_VIRTIO_NET_MSIX table_size=([0-9]+) entries=2 rx_vector=0x46 tx_vector=0x47 "
+    r"config_vector=none apic=([0-9]+) rx_messages=([0-9]+) tx_messages=([0-9]+) eoi=([0-9]+) "
+    r"wakeups=([0-9]+) spurious=0 pending_after=0 lapic_idle=1 restored=1\r?$"
+)
 OK = re.compile(
     r"(?m)^WOLFOS_VIRTIO_NET_OK gateway=([0-9a-f:]{17}) pings=([0-9]+) datagrams=([0-9]+) "
     r"replies=([0-9]+) batch=([0-9]+) rx_frames=([0-9]+) tx_frames=([0-9]+) "
@@ -96,7 +101,21 @@ def one(regex: re.Pattern, output: str, name: str):
     return found[0], None
 
 
-def check_evidence(output: str):
+def check_msix(msix) -> str | None:
+    """The MSI-X line of the interrupt-driven flavor (ADR-0215)."""
+    if int(msix.group(1)) < 2:
+        return f"MSI-X table of {msix.group(1)} entries, need 2"
+    rx, tx, eoi, wakeups = (int(msix.group(i)) for i in (3, 4, 5, 6))
+    if rx == 0 or tx == 0:
+        return "a queue never sent an MSI-X message"
+    if eoi != rx + tx:
+        return f"eoi={eoi}, want one per message ({rx + tx})"
+    if not 1 <= wakeups <= rx + tx:
+        return f"wakeups={wakeups} not earned by the {rx + tx} messages"
+    return None
+
+
+def check_evidence(output: str, msix: bool = False):
     """Returns (problem, counts) where counts are the kernel's rx/tx/answered."""
     for marker in FORBIDDEN:
         if marker in output:
@@ -110,6 +129,17 @@ def check_evidence(output: str):
     ok, problem = one(OK, output, "OK")
     if problem:
         return problem, None
+    lines = [begin, device, ok]
+    if msix:
+        interrupts, problem = one(MSIX, output, "MSIX")
+        if problem:
+            return problem, None
+        problem = check_msix(interrupts)
+        if problem:
+            return problem, None
+        lines.insert(2, interrupts)
+    elif "WOLFOS_VIRTIO_NET_MSIX" in output:
+        return "an MSI-X line from the polling flavor", None
     if (begin.group(3), begin.group(4)) != ("0x1af4", "0x1041"):
         return "the function is not a modern virtio-net device (1af4:1041)", None
     base = int(begin.group(6), 16)
@@ -152,7 +182,7 @@ def check_evidence(output: str):
         return "the receive ring did not wrap", None
     if not 1 <= int(ok.group(11)) <= BATCH:
         return f"max_tx_in_flight={ok.group(11)} outside 1..{BATCH}", None
-    order = [m.start() for m in (begin, device, ok)]
+    order = [m.start() for m in lines]
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof", None
@@ -310,7 +340,7 @@ class EchoServer:
         self.sock.close()
 
 
-def run(iso: Path) -> bool:
+def run(iso: Path, msix: bool = False) -> bool:
     with tempfile.TemporaryDirectory(prefix="wolfos-virtio-net-") as tmp:
         serial = Path(tmp) / "serial.log"
         capture = Path(tmp) / "net.pcap"
@@ -338,7 +368,7 @@ def run(iso: Path) -> bool:
             return False
         output = serial.read_text(errors="replace") if serial.exists() else ""
         print(output)
-        problem, counts = check_evidence(output)
+        problem, counts = check_evidence(output, msix)
         if problem is None and result.returncode != 33:
             problem = f"QEMU exit {result.returncode}, expected 33"
         if problem is None:
@@ -352,8 +382,9 @@ def run(iso: Path) -> bool:
             print(f"FAIL: {problem}")
             print(result.stderr.decode(errors="replace"))
             return False
+        how = "driven by MSI-X messages, " if msix else ""
         print(
-            "PASS: WolfOS's virtio-net path negotiated VERSION_1 and MAC with QEMU's modern "
+            f"PASS: WolfOS's virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, learned the gateway by ARP, had 4 pings answered and 24 UDP "
             "datagrams echoed by the host, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
@@ -362,10 +393,14 @@ def run(iso: Path) -> bool:
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
-        print("Usage: qemu_virtio_net_smoke.py ISO")
+    args = sys.argv[1:]
+    msix = args[:1] == ["--msix"]
+    if msix:
+        args = args[1:]
+    if len(args) != 1 or not Path(args[0]).is_file():
+        print("Usage: qemu_virtio_net_smoke.py [--msix] ISO")
         return 2
-    return 0 if run(Path(sys.argv[1])) else 1
+    return 0 if run(Path(args[0]), msix) else 1
 
 
 if __name__ == "__main__":

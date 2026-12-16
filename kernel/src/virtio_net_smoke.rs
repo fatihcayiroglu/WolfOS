@@ -22,6 +22,13 @@
 //! polled; no interrupt is enabled. The validator checks the packets
 //! independently from QEMU's packet capture and its echo server's log.
 //!
+//! With `virtio-net-msix-smoke` (ADR-0215) the same exchange is driven by
+//! MSI-X instead of polling: MSI-X entry 0 serves the receive queue and
+//! entry 1 the transmit queue, both aimed at the BSP's xAPIC, the
+//! configuration-change vector stays `VIRTIO_MSI_NO_VECTOR`, and the driver
+//! looks at the used rings only after a message arrives. Afterwards the
+//! entries, the MSI-X control word, the SVR and the 8259 masks are put back.
+//!
 //! This is a proof flavor, not production binding: the device reads and
 //! writes kernel frames by physical address without an IOMMU domain, so
 //! `driver_security::native_binding_available` stays false. It shows only
@@ -291,6 +298,15 @@ struct Live {
 /// enables it.
 fn set_up_queue(device: Device, frames: &Frames, role: usize, index: u16) -> Result<Live, &'static str> {
     device.write16(common::QUEUE_SELECT, index);
+    // The device answers VIRTIO_MSI_NO_VECTOR when it cannot use the entry.
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    {
+        let entry = irq::entry_for(index);
+        device.write16(common::QUEUE_MSIX_VECTOR, entry);
+        if device.read16(common::QUEUE_MSIX_VECTOR) != entry {
+            return Err("queue_vector_refused");
+        }
+    }
     let max_size = device.read16(common::QUEUE_SIZE);
     if max_size < QUEUE_SIZE {
         return Err("queue_too_small");
@@ -333,6 +349,9 @@ struct Evidence {
     answered: u64,
     max_tx_in_flight: usize,
     max_rx_held_back: usize,
+    /// Waits that ended because an MSI-X message arrived.
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    wakeups: u64,
 }
 
 struct Driver<'a> {
@@ -469,6 +488,26 @@ impl Driver<'_> {
         Ok(())
     }
 
+    /// Look at the used rings only after a message: the count is read
+    /// before the look, so a message that lands during it is not lost.
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    fn wait(&mut self, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
+        let mut budget = WAIT_SPINS;
+        loop {
+            let seen = irq::messages();
+            self.poll()?;
+            self.reclaim_tx()?;
+            if done(self) {
+                return Ok(());
+            }
+            if !irq::wait_past(seen, &mut budget) {
+                return Err(reason);
+            }
+            self.evidence.wakeups += 1;
+        }
+    }
+
+    #[cfg(not(feature = "virtio-net-msix-smoke"))]
     fn wait(&mut self, done: impl Fn(&Self) -> bool, reason: &'static str) -> Result<(), &'static str> {
         for _ in 0..WAIT_SPINS {
             self.poll()?;
@@ -603,7 +642,12 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
 
 /// Device handshake, queues and the exchange. The device is reset by the
 /// caller whatever this reaches.
-fn run(device: Device, frames: &Frames, evidence: &mut Evidence) -> Result<(), &'static str> {
+fn run(
+    device: Device,
+    frames: &Frames,
+    evidence: &mut Evidence,
+    #[cfg(feature = "virtio-net-msix-smoke")] msix: &irq::Path,
+) -> Result<(), &'static str> {
     if !device.reset() {
         return Err("reset_timeout");
     }
@@ -624,6 +668,13 @@ fn run(device: Device, frames: &Frames, evidence: &mut Evidence) -> Result<(), &
     if evidence.num_queues < 2 {
         return Err("too_few_queues");
     }
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    {
+        device.write16(common::MSIX_CONFIG, virtio_pci::NO_VECTOR);
+        if device.read16(common::MSIX_CONFIG) != virtio_pci::NO_VECTOR {
+            return Err("config_vector_not_cleared");
+        }
+    }
     let rx = set_up_queue(device, frames, RX_RING, RX_QUEUE)?;
     let tx = set_up_queue(device, frames, TX_RING, TX_QUEUE)?;
     evidence.rx_max = rx.max_size;
@@ -633,6 +684,10 @@ fn run(device: Device, frames: &Frames, evidence: &mut Evidence) -> Result<(), &
         return Err("mac_not_unicast");
     }
     evidence.mac = mac.0;
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    if !msix.unmask() {
+        return Err("msix_unmask_readback");
+    }
     device.write8(common::DEVICE_STATUS, driver_bits | status::FEATURES_OK | status::DRIVER_OK);
     if device.status() & (status::NEEDS_RESET | status::FAILED) != 0 {
         return Err("device_needs_reset");
@@ -736,7 +791,8 @@ fn hex(bytes: [u8; 6]) -> [u8; 17] {
 }
 
 /// BSP only, interrupts disabled, after the APs park.
-pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+#[cfg_attr(not(feature = "virtio-net-msix-smoke"), allow(unused_variables))]
+pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
     let Some(function) = pci::qemu_single_class_on_bus0(ETHERNET_CLASS) else {
         return fail("no_single_ethernet_function");
@@ -748,6 +804,11 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     };
     let (bar, base, pages) = match check_regions(&config, &caps) {
         Ok(found) => found,
+        Err(reason) => return fail(reason),
+    };
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let windows = match irq::windows(&config, base, &pages) {
+        Ok(windows) => windows,
         Err(reason) => return fail(reason),
     };
     let original_command = u16::from_le_bytes([config[4], config[5]]);
@@ -766,6 +827,15 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let Some(mut frames) = Frames::allocate(hhdm) else {
         unmap_all(&mut mapper, base, &mut mapped);
         return fail("frame_allocation_failed");
+    };
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let msix_pages = match irq::map(&mut mapper, hhdm, entries, &windows, bsp_lapic_id) {
+        Ok(mapped) => mapped,
+        Err(reason) => {
+            frames.release();
+            unmap_all(&mut mapper, base, &mut mapped);
+            return fail(reason);
+        }
     };
 
     serial::write_fmt(format_args!(
@@ -793,16 +863,38 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     );
     let device = Device { caps };
     let mut evidence = Evidence::default();
+    #[cfg(not(feature = "virtio-net-msix-smoke"))]
     let outcome = run(device, &frames, &mut evidence);
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let (outcome, delivery) = {
+        let path = irq::Path::new(function, &windows, bsp_lapic_id);
+        match irq::on(&path) {
+            Ok(session) => {
+                let outcome = run(device, &frames, &mut evidence, &path);
+                // Stop the queues before the entries change back, so no
+                // message is in flight towards a restored entry.
+                let stopped = device.reset();
+                let delivery = irq::off(&path, &session);
+                (if stopped { outcome } else { outcome.and(Err("reset_timeout")) }, Some(delivery))
+            }
+            Err(reason) => (Err(reason), None),
+        }
+    };
     let quiesced = quiesce(device, function, original_command);
     let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_all(&mut mapper, base, &mut mapped);
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let unmapped = irq::unmap(&mut mapper, msix_pages) && unmapped;
 
     if let Err(reason) = outcome {
         serial::write_fmt(format_args!(
             "WOLFOS_VIRTIO_NET_PROGRESS rx_frames={} tx_frames={} pings={} replies={}\n",
             evidence.rx_frames, evidence.tx_frames, evidence.pings, evidence.replies
         ));
+        #[cfg(feature = "virtio-net-msix-smoke")]
+        if let Some(delivery) = &delivery {
+            delivery.diagnose(evidence.wakeups);
+        }
         return fail(reason);
     }
     if !quiesced {
@@ -814,6 +906,17 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     if !unmapped {
         return fail("unmap_failed");
     }
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let delivery = match delivery {
+        Some(delivery) => match delivery.check(evidence.wakeups) {
+            Ok(()) => delivery,
+            Err(reason) => {
+                delivery.diagnose(evidence.wakeups);
+                return fail(reason);
+            }
+        },
+        None => return fail("msix_not_on"),
+    };
     let mac = hex(evidence.mac);
     let gateway = hex(evidence.gateway);
     serial::write_fmt(format_args!(
@@ -826,6 +929,8 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         evidence.tx_max,
         QUEUE_SIZE,
     ));
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    delivery.report(evidence.wakeups);
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
         core::str::from_utf8(&gateway).unwrap_or("?"),
@@ -841,4 +946,404 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
         evidence.max_tx_in_flight,
     ));
     true
+}
+
+/// The MSI-X path of `virtio-net-msix-smoke` (ADR-0215): two table entries
+/// aimed at the BSP, their handlers, and putting everything back.
+#[cfg(feature = "virtio-net-msix-smoke")]
+pub mod irq {
+    use core::arch::asm;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use limine::memmap::Entry;
+    use x86_64::structures::idt::InterruptStackFrame;
+    use x86_64::structures::paging::OffsetPageTable;
+
+    use super::{BAR_PAGES, PAGE, SLOT_BASE};
+    use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
+    use crate::ioapic_probe::{map_device_page, unmap_device_page};
+    use crate::lapic_irq_layout;
+    use crate::msi_layout::{
+        MSIX_ENTRY_ADDRESS_HIGH, MSIX_ENTRY_ADDRESS_LOW, MSIX_ENTRY_DATA, MSIX_ENTRY_VECTOR_CONTROL,
+        MSIX_VECTOR_MASKED, MsixCapability, MsixWindow, find_msi, find_msix, msix_entry_field,
+        msix_pba_window_any_bar, msix_pending_bit, msix_table_window_any_bar, xapic_message,
+    };
+    use crate::pci::{PciAddress, config_read_u16};
+    use crate::qemu_pci_write::config_write_u16;
+    use crate::serial;
+
+    /// Priority class 4, like the other single-CPU MSI proofs; unused by
+    /// the 8259 under firmware defaults and by the kernel remap.
+    pub const RX_VECTOR: u8 = 0x46;
+    pub const TX_VECTOR: u8 = 0x47;
+    pub const SPURIOUS_VECTOR: u8 = 0xff;
+    const RX_ENTRY: u16 = 0;
+    const TX_ENTRY: u16 = 1;
+    const ENTRIES: u16 = 2;
+    const TABLE_SLOT: u64 = SLOT_BASE + (BAR_PAGES * PAGE) as u64;
+    const PBA_SLOT: u64 = TABLE_SLOT + PAGE as u64;
+    const SETTLE_SPINS: u64 = 4_000_000;
+    const PIC_MASTER_DATA: u16 = 0x21;
+    const PIC_SLAVE_DATA: u16 = 0xa1;
+    const FIELDS: [u32; 4] = [
+        MSIX_ENTRY_ADDRESS_LOW,
+        MSIX_ENTRY_ADDRESS_HIGH,
+        MSIX_ENTRY_DATA,
+        MSIX_ENTRY_VECTOR_CONTROL,
+    ];
+
+    static RX: AtomicU64 = AtomicU64::new(0);
+    static TX: AtomicU64 = AtomicU64::new(0);
+    static EOIS: AtomicU64 = AtomicU64::new(0);
+    static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+
+    fn eoi() {
+        let (offset, value) = lapic_irq_layout::eoi_write();
+        lapic_write(offset, value);
+        EOIS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The receive queue's message: counted and acknowledged. The driver
+    /// itself takes the used entries once the wait sees the count move.
+    pub extern "x86-interrupt" fn rx(_frame: InterruptStackFrame) {
+        RX.fetch_add(1, Ordering::AcqRel);
+        eoi();
+    }
+
+    pub extern "x86-interrupt" fn tx(_frame: InterruptStackFrame) {
+        TX.fetch_add(1, Ordering::AcqRel);
+        eoi();
+    }
+
+    /// Spurious LAPIC interrupts are counted and never acknowledged.
+    pub extern "x86-interrupt" fn spurious(_frame: InterruptStackFrame) {
+        SPURIOUS.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The MSI-X table entry serving virtqueue `index`.
+    pub const fn entry_for(index: u16) -> u16 {
+        if index == super::RX_QUEUE { RX_ENTRY } else { TX_ENTRY }
+    }
+
+    pub fn messages() -> u64 {
+        RX.load(Ordering::Acquire) + TX.load(Ordering::Acquire)
+    }
+
+    /// IF=1 until a message arrives past `seen`, out of `budget` spins.
+    pub fn wait_past(seen: u64, budget: &mut u64) -> bool {
+        x86_64::instructions::interrupts::enable();
+        let mut arrived = false;
+        while *budget > 0 {
+            *budget -= 1;
+            if messages() > seen {
+                arrived = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        arrived
+    }
+
+    fn outb(port: u16, value: u8) {
+        // SAFETY: legacy PIC data ports on the BSP at CPL0, QEMU-only flavor.
+        unsafe {
+            asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    fn inb(port: u16) -> u8 {
+        let value: u8;
+        // SAFETY: as for `outb`; reading a PIC mask has no side effect.
+        unsafe {
+            asm!("in al, dx", in("dx") port, lateout("al") value, options(nomem, nostack, preserves_flags));
+        }
+        value
+    }
+
+    fn pic_masks() -> u16 {
+        u16::from(inb(PIC_MASTER_DATA)) | (u16::from(inb(PIC_SLAVE_DATA)) << 8)
+    }
+
+    fn set_pic_masks(masks: u16) {
+        outb(PIC_MASTER_DATA, masks as u8);
+        outb(PIC_SLAVE_DATA, (masks >> 8) as u8);
+    }
+
+    /// Where the first two entries and their pending bits are.
+    pub struct Windows {
+        cap: MsixCapability,
+        table: MsixWindow,
+        pba: MsixWindow,
+    }
+
+    /// MSI-X present and off, MSI off, both structures on pages that hold
+    /// none of the virtio structures.
+    pub fn windows(config: &[u8; 256], base: u64, pages: &[bool; BAR_PAGES]) -> Result<Windows, &'static str> {
+        let cap = find_msix(config).map_err(|error| error.reason())?;
+        if cap.enabled() {
+            return Err("msix_already_enabled");
+        }
+        if find_msi(config).is_ok_and(|msi| msi.enabled()) {
+            return Err("msi_already_enabled");
+        }
+        let table = msix_table_window_any_bar(config, cap, ENTRIES).map_err(|error| error.reason())?;
+        let pba = msix_pba_window_any_bar(config, cap, ENTRIES).map_err(|error| error.reason())?;
+        let shared = |page: u64| (0..BAR_PAGES).any(|index| pages[index] && base + (index * PAGE) as u64 == page);
+        if shared(table.page) || shared(pba.page) {
+            return Err("msix_shares_a_structure_page");
+        }
+        Ok(Windows { cap, table, pba })
+    }
+
+    /// What `map` mapped, for `unmap`.
+    pub struct Mapped {
+        table: u64,
+        pba: Option<u64>,
+        lapic: Option<u64>,
+    }
+
+    pub fn map(
+        mapper: &mut OffsetPageTable<'_>,
+        hhdm: u64,
+        entries: &[&Entry],
+        windows: &Windows,
+        bsp_lapic_id: u32,
+    ) -> Result<Mapped, &'static str> {
+        map_device_page(mapper, hhdm, entries, TABLE_SLOT, windows.table.page)?;
+        let mut mapped = Mapped { table: windows.table.page, pba: None, lapic: None };
+        if windows.pba.page != windows.table.page {
+            if let Err(reason) = map_device_page(mapper, hhdm, entries, PBA_SLOT, windows.pba.page) {
+                unmap(mapper, mapped);
+                return Err(reason);
+            }
+            mapped.pba = Some(windows.pba.page);
+        }
+        match lapic::map(mapper, hhdm, entries, bsp_lapic_id) {
+            Ok(base) => mapped.lapic = Some(base),
+            Err(reason) => {
+                unmap(mapper, mapped);
+                return Err(reason);
+            }
+        }
+        Ok(mapped)
+    }
+
+    pub fn unmap(mapper: &mut OffsetPageTable<'_>, mapped: Mapped) -> bool {
+        let lapic = mapped.lapic.is_none_or(|base| lapic::unmap(mapper, base));
+        let pba = mapped.pba.is_none_or(|page| unmap_device_page(mapper, PBA_SLOT, page));
+        lapic & pba & unmap_device_page(mapper, TABLE_SLOT, mapped.table)
+    }
+
+    /// The function's MSI-X control word and first two entries, mapped UC.
+    pub struct Path {
+        function: PciAddress,
+        cap: MsixCapability,
+        table: u64,
+        pba: u64,
+        apic: u32,
+    }
+
+    impl Path {
+        pub fn new(function: PciAddress, windows: &Windows, apic: u32) -> Self {
+            let pba_slot = if windows.pba.page == windows.table.page { TABLE_SLOT } else { PBA_SLOT };
+            Path {
+                function,
+                cap: windows.cap,
+                table: TABLE_SLOT + u64::from(windows.table.offset),
+                pba: pba_slot + u64::from(windows.pba.offset),
+                apic,
+            }
+        }
+        fn read(&self, entry: u16, field: u32) -> u32 {
+            // SAFETY: `msix_table_window_any_bar` proved both entries lie on
+            // the page mapped UC at TABLE_SLOT while the proof runs.
+            unsafe { ((self.table + u64::from(msix_entry_field(entry, field))) as *const u32).read_volatile() }
+        }
+        fn write(&self, entry: u16, field: u32, value: u32) {
+            // SAFETY: as for `read`.
+            unsafe { ((self.table + u64::from(msix_entry_field(entry, field))) as *mut u32).write_volatile(value) }
+        }
+        fn pending(&self, entry: u16) -> bool {
+            let (offset, bit) = msix_pending_bit(entry);
+            // SAFETY: `msix_pba_window_any_bar` proved the dword is on a
+            // mapped page; reading the PBA has no side effect.
+            unsafe { ((self.pba + u64::from(offset)) as *const u32).read_volatile() & bit != 0 }
+        }
+        fn mask(&self, entry: u16, masked: bool) -> bool {
+            let value = if masked { MSIX_VECTOR_MASKED } else { 0 };
+            self.write(entry, MSIX_ENTRY_VECTOR_CONTROL, value);
+            self.read(entry, MSIX_ENTRY_VECTOR_CONTROL) & MSIX_VECTOR_MASKED == value
+        }
+        /// Aim the (masked) entry at the BSP on `vector`; read back.
+        fn aim(&self, entry: u16, vector: u8) -> bool {
+            let Ok((low, high, data)) = xapic_message(vector, self.apic) else {
+                return false;
+            };
+            self.write(entry, MSIX_ENTRY_ADDRESS_LOW, low);
+            self.write(entry, MSIX_ENTRY_ADDRESS_HIGH, high);
+            self.write(entry, MSIX_ENTRY_DATA, u32::from(data));
+            self.read(entry, MSIX_ENTRY_ADDRESS_LOW) == low
+                && self.read(entry, MSIX_ENTRY_ADDRESS_HIGH) == high
+                && self.read(entry, MSIX_ENTRY_DATA) == u32::from(data)
+        }
+        fn control(&self) -> u16 {
+            config_read_u16(self.function, self.cap.control_offset())
+        }
+        fn set_control(&self, value: u16) -> bool {
+            config_write_u16(self.function, self.cap.control_offset(), value);
+            self.control() == value
+        }
+        fn save(&self, entry: u16) -> [u32; 4] {
+            FIELDS.map(|field| self.read(entry, field))
+        }
+        /// Put the entry back, masked while its message changes.
+        fn restore(&self, entry: u16, saved: &[u32; 4]) -> bool {
+            let mut restored = self.mask(entry, true);
+            for (field, value) in FIELDS.iter().zip(saved).take(3) {
+                self.write(entry, *field, *value);
+                restored &= self.read(entry, *field) == *value;
+            }
+            self.write(entry, MSIX_ENTRY_VECTOR_CONTROL, saved[3]);
+            restored && self.read(entry, MSIX_ENTRY_VECTOR_CONTROL) == saved[3]
+        }
+        /// Let both entries deliver; called just before DRIVER_OK.
+        pub fn unmask(&self) -> bool {
+            self.mask(RX_ENTRY, false) && self.mask(TX_ENTRY, false)
+        }
+    }
+
+    /// Everything `on` changed, for `off` to put back.
+    pub struct Session {
+        svr: u32,
+        pic: u16,
+        control: u16,
+        entries: [[u32; 4]; ENTRIES as usize],
+    }
+
+    /// Both entries aimed and still masked, MSI-X enabled, the LAPIC
+    /// software-enabled and the 8259 masked. On any failure everything is
+    /// put back before returning.
+    pub fn on(path: &Path) -> Result<Session, &'static str> {
+        if lapic::tpr_blocks(RX_VECTOR) || lapic::tpr_blocks(TX_VECTOR) {
+            return Err("tpr_blocks_vector");
+        }
+        if !lapic::vector_idle(RX_VECTOR) || !lapic::vector_idle(TX_VECTOR) {
+            return Err("vector_busy_before_msix");
+        }
+        let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
+        let session = Session {
+            svr: lapic_read(svr_offset),
+            pic: pic_masks(),
+            control: path.control(),
+            entries: [path.save(RX_ENTRY), path.save(TX_ENTRY)],
+        };
+        let enabled_svr = lapic_irq_layout::enabled_svr(session.svr, SPURIOUS_VECTOR, RX_VECTOR)
+            .map_err(|_| "invalid_svr")?;
+        set_pic_masks(0xffff);
+        lapic_write(svr_offset, enabled_svr);
+        for count in [&RX, &TX, &EOIS, &SPURIOUS] {
+            count.store(0, Ordering::Release);
+        }
+        let programmed = path.mask(RX_ENTRY, true)
+            && path.mask(TX_ENTRY, true)
+            && path.aim(RX_ENTRY, RX_VECTOR)
+            && path.aim(TX_ENTRY, TX_VECTOR)
+            && path.set_control(path.cap.enabled_unmasked());
+        if !programmed {
+            off(path, &session);
+            return Err("msix_programming_readback");
+        }
+        Ok(session)
+    }
+
+    /// How the exchange's completions reached the driver.
+    pub struct Delivery {
+        table_size: u16,
+        apic: u32,
+        enabled: bool,
+        rx: u64,
+        tx: u64,
+        eois: u64,
+        spurious: u64,
+        pending_after: bool,
+        lapic_idle: bool,
+        restored: bool,
+    }
+
+    /// The device has been reset: let any message in flight land, then put
+    /// the entries, the control word, the SVR and the 8259 masks back.
+    pub fn off(path: &Path, session: &Session) -> Delivery {
+        let enabled = path.control() == path.cap.enabled_unmasked();
+        x86_64::instructions::interrupts::enable();
+        for _ in 0..SETTLE_SPINS {
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::interrupts::disable();
+        let masked = path.mask(RX_ENTRY, true) & path.mask(TX_ENTRY, true);
+        let pending_after = path.pending(RX_ENTRY) || path.pending(TX_ENTRY);
+        let mut restored = masked
+            & path.restore(RX_ENTRY, &session.entries[0])
+            & path.restore(TX_ENTRY, &session.entries[1]);
+        restored &= path.set_control(session.control);
+        let lapic_idle = lapic::vector_idle(RX_VECTOR) && lapic::vector_idle(TX_VECTOR);
+        let svr_offset = lapic_irq_layout::SPURIOUS_VECTOR_OFFSET;
+        lapic_write(svr_offset, session.svr);
+        set_pic_masks(session.pic);
+        restored &= lapic_read(svr_offset) == session.svr && pic_masks() == session.pic;
+        Delivery {
+            table_size: path.cap.table_size(),
+            apic: path.apic,
+            enabled,
+            rx: RX.load(Ordering::Acquire),
+            tx: TX.load(Ordering::Acquire),
+            eois: EOIS.load(Ordering::Acquire),
+            spurious: SPURIOUS.load(Ordering::Acquire),
+            pending_after,
+            lapic_idle,
+            restored,
+        }
+    }
+
+    impl Delivery {
+        /// Both queues signalled, every message acknowledged once, every
+        /// wake earned by a message, nothing spurious or left behind, and
+        /// every register put back.
+        pub fn check(&self, wakeups: u64) -> Result<(), &'static str> {
+            if !self.restored {
+                return Err("msix_state_not_restored");
+            }
+            if !self.enabled {
+                return Err("msix_not_enabled");
+            }
+            if self.rx == 0 || self.tx == 0 {
+                return Err("queue_never_signalled");
+            }
+            if self.eois != self.rx + self.tx {
+                return Err("interrupt_not_acknowledged");
+            }
+            if wakeups == 0 || wakeups > self.rx + self.tx {
+                return Err("wakeups_without_messages");
+            }
+            if self.spurious != 0 || self.pending_after || !self.lapic_idle {
+                return Err("interrupt_state_left_behind");
+            }
+            Ok(())
+        }
+
+        /// The raw counts, printed when the proof fails.
+        pub fn diagnose(&self, wakeups: u64) {
+            serial::write_fmt(format_args!(
+                "WOLFOS_VIRTIO_NET_MSIX_PROGRESS enabled={} rx_messages={} tx_messages={} eoi={} wakeups={} spurious={} pending_after={} lapic_idle={} restored={}\n",
+                u8::from(self.enabled), self.rx, self.tx, self.eois, wakeups, self.spurious,
+                u8::from(self.pending_after), u8::from(self.lapic_idle), u8::from(self.restored),
+            ));
+        }
+
+        pub fn report(&self, wakeups: u64) {
+            serial::write_fmt(format_args!(
+                "WOLFOS_VIRTIO_NET_MSIX table_size={} entries={} rx_vector={:#x} tx_vector={:#x} config_vector=none apic={} rx_messages={} tx_messages={} eoi={} wakeups={} spurious={} pending_after=0 lapic_idle=1 restored=1\n",
+                self.table_size, ENTRIES, RX_VECTOR, TX_VECTOR, self.apic, self.rx, self.tx, self.eois, wakeups, self.spurious,
+            ));
+        }
+    }
 }
