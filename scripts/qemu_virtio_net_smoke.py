@@ -405,6 +405,15 @@ def check_capture(frames, counts, received, dns=False):
         if len(dns_back) != 1 or dns_back[0][1] != expected:
             return "DNS answer missing, duplicated or incorrect"
         dns_frames = [f for f, item in zip(sent, out) if item == want[-1]] + [dns_back[0][0]]
+        # Preserve the original capture order: independently collected TX/RX
+        # lists alone would also accept a reply observed before its query.
+        query_positions = [i for i, f in enumerate(frames) if f[6:12] == GUEST_MAC
+                           and classify(f) == want[-1]]
+        reply_positions = [i for i, f in enumerate(frames) if f[6:12] != GUEST_MAC
+                           and classify(f) == expected]
+        if (len(query_positions) != 1 or len(reply_positions) != 1
+                or query_positions[0] >= reply_positions[0]):
+            return "DNS query must precede its unique reply in capture order"
         for f in dns_frames:
             ip = parse_ipv4(f)
             if ip is None or ip[3][6:8] == b"\0\0":
