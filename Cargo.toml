@@ -226,6 +226,7 @@ ap-ring3-private-cr3-smoke = ["ap-ring3-hardware-smoke"]
 ap-ring3-elf-smoke = ["ap-ring3-private-cr3-smoke"]
 # Two non-BSP APs execute independent ELF guests under disjoint private roots.
 ap-ring3-dual-elf-smoke = ["ap-ring3-elf-smoke"]
+ap-ring3-context-migration-smoke = ["ap-ring3-dual-elf-smoke"]
 # Terminal one-owner AP ELF root retirement: actual AP CR3 departure,
 # BSP lease revocation, physical scrub, seven-frame PMM release and audit.
 ap-ring3-elf-reclaim-smoke = ["ap-ring3-elf-smoke"]

@@ -75,6 +75,28 @@ fn main() {
             assert!(fs::metadata(&elf2).unwrap().len() < 16384);
             assert_ne!(fs::read(&elf).unwrap(), fs::read(&elf2).unwrap());
         }
+        if env::var_os("CARGO_FEATURE_AP_RING3_CONTEXT_MIGRATION_SMOKE").is_some() {
+            println!("cargo:rerun-if-changed=user/ap_ring3_migrate.S");
+            for (slot, first, second) in [(0, 0x11, 0x22), (1, 0x33, 0x44)] {
+                let obj = out_dir.join(format!("wolfos-ap-migrate-{slot}.o"));
+                let elf = out_dir.join(format!("wolfos-ap-migrate-{slot}.elf"));
+                checked("as", &["--64", "--defsym", &format!("WOLFOS_FIRST_NONCE={first}"),
+                    "--defsym", &format!("WOLFOS_SECOND_NONCE={second}"), "-o",
+                    obj.to_str().unwrap(), "user/ap_ring3_migrate.S"]);
+                checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
+                    "-T", "user/ap_ring3.ld", "-o", elf.to_str().unwrap(), obj.to_str().unwrap()]);
+                let nm = Command::new("nm").arg("-n").arg(&elf).output().expect("migration ELF nm");
+                assert!(nm.status.success());
+                let map = String::from_utf8(nm.stdout).unwrap();
+                for (name, expected) in [
+                    ("_start", 0x401000), ("ap_nonce", 0x402000),
+                    ("_after_first_int80", 0x401062), ("_after_second_int80", 0x40106b),
+                    ("_text_end", 0x40106d),
+                ] {
+                    assert_eq!(nm_symbol(&map, name), expected, "migration symbol {name}");
+                }
+            }
+        }
         return;
     }
     println!("cargo:rerun-if-changed=user/yield.S");

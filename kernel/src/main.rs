@@ -897,7 +897,7 @@ mod apic_timer_smoke;
 mod irq_frame_observation;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-smp-preempt-smoke",
-           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
+           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-context-migration-smoke"))]
 mod kernel_trap_frame;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]

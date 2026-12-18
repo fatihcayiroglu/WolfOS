@@ -13,8 +13,9 @@ use x86_64::{
     VirtAddr,
     instructions::{interrupts as irq, segmentation::{CS, Segment}},
     registers::control::{Cr3, Cr4, Cr4Flags},
-    structures::idt::InterruptStackFrame,
 };
+#[cfg(not(feature = "ap-ring3-context-migration-smoke"))]
+use x86_64::structures::idt::InterruptStackFrame;
 use crate::{elf64_page_image, elf64_preflight, interrupts, kernel_half_shadow,
             pmm, serial, user_ring_entry::{self, Ring3Entry}};
 
@@ -37,10 +38,23 @@ const CANARY: u64 = 0x574f_4c46_4455_414c;
 const SPINS: usize = 400_000_000;
 const FIRST_NONCE: [u8; GUESTS] = [0x11, 0x33];
 const SECOND_NONCE: [u8; GUESTS] = [0x22, 0x44];
+#[cfg(not(feature = "ap-ring3-context-migration-smoke"))]
 const ELFS: [&[u8]; GUESTS] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-ring3.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-ring3-peer.elf")),
 ];
+
+#[cfg(feature = "ap-ring3-context-migration-smoke")]
+const ELFS: [&[u8]; GUESTS] = [
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-0.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-1.elf")),
+];
+const TEXT_BYTES: u64 = if cfg!(feature = "ap-ring3-context-migration-smoke") { 0x6d } else { 20 };
+#[cfg(feature = "ap-ring3-context-migration-smoke")]
+#[path = "ap_ring3_context_migration.rs"]
+mod migration;
+#[cfg(feature = "ap-ring3-context-migration-smoke")]
+pub(crate) use migration::migration_address;
 
 #[repr(align(16))]
 struct Stack([u8; RSP0_BYTES]);
@@ -162,14 +176,14 @@ unsafe fn stage(hhdm: u64, source: &[u64; 512], user_slot: usize,
         || rx.page_start != CODE || rx.page_end != CODE + PAGE
         || rw.page_start != DATA || rw.page_end != DATA + PAGE
         || !rx.executable || rx.writable || rw.executable || !rw.writable
-        || rx.file_size != 20 || rx.memory_size != 20
+        || rx.file_size != TEXT_BYTES || rx.memory_size != TEXT_BYTES
         || rw.file_size != 1 || rw.memory_size != 1 { return None; }
     unsafe {
         let text = &mut *pages[3].cast::<[u8; 4096]>();
         let data = &mut *pages[4].cast::<[u8; 4096]>();
         let got = elf64_page_image::materialize_batch(
             elf, [(&rx, CODE), (&rw, DATA)], [&mut *text, &mut *data]).ok()?;
-        if !got[0].executable || got[0].writable || got[0].copied != 20
+        if !got[0].executable || got[0].writable || got[0].copied as u64 != TEXT_BYTES
             || got[1].executable || !got[1].writable || got[1].copied != 1
             || data[0] != 0
             || elf64_page_image::audit_materialized_batch(
@@ -291,6 +305,7 @@ fn nonce(p: Plan, slot: usize) -> Option<u8> {
     Some(unsafe { data.read_volatile() })
 }
 
+#[cfg(not(feature = "ap-ring3-context-migration-smoke"))]
 pub extern "x86-interrupt" fn interrupt_80(frame: InterruptStackFrame) {
     let Some(p) = plan() else { fail_ap(4); };
     let Some(slot) = p.guests.iter().position(|g| g.lapic == lapic()) else { fail_ap(5); };
@@ -379,6 +394,8 @@ fn audit_departed(p: Plan, slot: usize, source: &[u64; 512], all: &[u64]) -> boo
         || source[256..].iter().filter(|&&v| v != 0).count() != g.grafts
         || g.grafts == 0 || !guard_ok(slot) || nonce(p, slot) != Some(SECOND_NONCE[slot])
     { return false; }
+    #[cfg(feature = "ap-ring3-context-migration-smoke")]
+    if !migration::stack_ok(p, slot) { return false; }
     source[256..].iter().zip(root[256..].iter()).all(|(&boot, &private)| {
         if boot == 0 { return private == 0; }
         let phys = boot & kernel_half_shadow::PHYS_MASK;
@@ -401,6 +418,8 @@ fn reap_allowed(p: Plan) -> bool {
 pub(crate) fn verify_bsp() -> bool {
     let Some(p) = plan() else { return fail_bsp("no_plan"); };
     if !local_ok() || lapic() != p.bsp || cr3() != p.boot { return fail_bsp("bsp_root"); }
+    #[cfg(feature = "ap-ring3-context-migration-smoke")]
+    if !migration::release_gap(p) { return fail_bsp("migration_gap"); }
     for _ in 0..SPINS {
         if ERROR.load(Ordering::Acquire) != 0 { return fail_bsp("ap"); }
         if HELD.load(Ordering::Acquire) && DONE.load(Ordering::Acquire) == 1 { break; }
@@ -427,6 +446,8 @@ pub(crate) fn verify_bsp() -> bool {
     if !all_distinct(&all, p.boot) || source[p.user_slot] != 0 ||
         (0..GUESTS).any(|slot| !audit_departed(p, slot, &source, &all))
     { return fail_bsp("audit"); }
+    #[cfg(feature = "ap-ring3-context-migration-smoke")]
+    if !migration::verify_and_log(p) { return fail_bsp("migration_evidence"); }
     for (slot, g) in p.guests.iter().enumerate() {
         serial::write_fmt(format_args!(
             "WOLFOS_AP_RING3_DUAL_GUEST slot={} index={} lapic={} root={:#x} data={:#x} rsp0={:#x} first={:#x} final={:#x} traps=2 restored=1 lease={:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}\n",
@@ -447,7 +468,8 @@ pub(crate) fn verify_bsp() -> bool {
         || pmm::statistics().allocated_frames != p.before
         || plan().is_some() || cr3() != p.boot { return fail_bsp("final"); }
     serial::write_fmt(format_args!(
-        "WOLFOS_AP_RING3_DUAL_OK cpus={} bsp={} boot_root={:#x} user_va={:#x} guests=2 overlap=1 held_refused=1 distinct_roots=2 distinct_frames=14 first_traps=2 iret_returns=2 terminal_traps=2 restored=2 scrubbed=14 freed=14 pmm_no_leak=1 revoked=1 double_free_denied=1\n",
+        "{} cpus={} bsp={} boot_root={:#x} user_va={:#x} guests=2 overlap=1 held_refused=1 distinct_roots=2 distinct_frames=14 first_traps=2 iret_returns=2 terminal_traps=2 restored=2 scrubbed=14 freed=14 pmm_no_leak=1 revoked=1 double_free_denied=1\n",
+        if cfg!(feature = "ap-ring3-context-migration-smoke") { "WOLFOS_AP_RING3_MIGRATE_OK" } else { "WOLFOS_AP_RING3_DUAL_OK" },
         p.count, p.bsp, p.boot, p.base() + DATA));
     true
 }
