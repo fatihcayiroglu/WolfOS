@@ -177,6 +177,8 @@ else ifeq ($(FLAVOR),ap-ring3-private-cr3)
 FEATURES := --features ap-ring3-private-cr3-smoke
 else ifeq ($(FLAVOR),ap-ring3-elf)
 FEATURES := --features ap-ring3-elf-smoke
+else ifeq ($(FLAVOR),ap-ring3-dual-elf)
+FEATURES := --features ap-ring3-dual-elf-smoke
 else ifeq ($(FLAVOR),ap-ring3-elf-reclaim)
 FEATURES := --features ap-ring3-elf-reclaim-smoke
 else ifeq ($(FLAVOR),ap-ring3-elf-multi-owner)
@@ -853,6 +855,11 @@ ap-ring3-elf-smoke:
 	$(MAKE) iso FLAVOR=ap-ring3-elf
 	python3 scripts/ap_ring3_elf_smoke.py $(OUT)/wolfos-ap-ring3-elf.iso
 
+.PHONY: ap-ring3-dual-elf-smoke
+ap-ring3-dual-elf-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-dual-elf
+	python3 scripts/ap_ring3_dual_elf_smoke.py $(OUT)/wolfos-ap-ring3-dual-elf.iso
+
 .PHONY: ap-ring3-elf-reclaim-smoke
 ap-ring3-elf-reclaim-smoke:
 	$(MAKE) iso FLAVOR=ap-ring3-elf-reclaim
@@ -1298,6 +1305,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_private_cr3_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_reclaim_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_dual_elf_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_multi_owner_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_missing_borrower_smoke.py' -v
 	mkdir -p $(OUT)

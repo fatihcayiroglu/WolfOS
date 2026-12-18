@@ -97,6 +97,14 @@ static RECLAIM_REFUSED_LIVE_BORROWER: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn target_index() -> usize { TARGET.load(Ordering::Acquire) }
 
+pub(crate) fn is_target(index: usize) -> bool { target_index() == index }
+pub(crate) fn rsp0_bounds_for(index: usize) -> Option<(u64, u64)> {
+    is_target(index).then(rsp0_bounds)
+}
+pub(crate) fn rsp0_guard_ok_for(index: usize) -> bool {
+    is_target(index) && rsp0_guard_ok()
+}
+
 pub(crate) fn rsp0_bounds() -> (u64, u64) {
     let base = (&raw const AP_RSP0_STACK).cast::<u8>() as u64;
     (base, base + RSP0_BYTES as u64)

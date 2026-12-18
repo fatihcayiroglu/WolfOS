@@ -194,14 +194,17 @@ static AP_IDT: [BootCell<InterruptDescriptorTable>; MAX_BOOT_CPUS] =
     [const { BootCell::new() }; MAX_BOOT_CPUS];
 static AP_BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "ap-ring3-hardware-smoke")]
-static AP_RING3_RSP0_EXPECTED: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+static AP_RING3_RSP0_EXPECTED: [core::sync::atomic::AtomicU64; MAX_BOOT_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_BOOT_CPUS];
 #[cfg(feature = "ap-ring3-hardware-smoke")]
-static AP_RING3_CS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+static AP_RING3_CS_EXPECTED: [AtomicUsize; MAX_BOOT_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 #[cfg(feature = "ap-ring3-hardware-smoke")]
-static AP_RING3_DS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+static AP_RING3_DS_EXPECTED: [AtomicUsize; MAX_BOOT_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 #[cfg(feature = "ap-ring3-hardware-smoke")]
-static AP_RING3_TR_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+static AP_RING3_TR_EXPECTED: [AtomicUsize; MAX_BOOT_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
 
 
 /// BSP-only observation of the number of APs that completed #BP handlers.
@@ -227,18 +230,18 @@ pub fn initialize_secondary(index: usize) -> bool {
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
         VirtAddr::new(stack_top as u64);
-    // The FIRST genuine AP CPL3 proof has a separate, statically pinned
-    // target AP RSP0 stack. Neither BSP nor another AP uses this stack.
+    // Every AP selected by a Ring3 fixture has its own statically pinned
+    // RSP0 stack. Neither BSP nor another AP uses that stack.
     #[cfg(feature = "ap-ring3-hardware-smoke")]
-    let ring3_target = crate::ap_ring3_hardware_smoke::target_index() == index;
+    let ring3_target = crate::ap_ring3_hardware_smoke::is_target(index);
     #[cfg(feature = "ap-ring3-hardware-smoke")]
     if ring3_target {
-        let (base, top) = crate::ap_ring3_hardware_smoke::rsp0_bounds();
+        let Some((base, top)) = crate::ap_ring3_hardware_smoke::rsp0_bounds_for(index) else { return false; };
         if base < 0xffff_8000_0000_0000 || top & 15 != 0
-            || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok()
+            || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok_for(index)
         { return false; }
         tss.privilege_stack_table[0] = VirtAddr::new(top);
-        AP_RING3_RSP0_EXPECTED.store(top, Ordering::Release);
+        AP_RING3_RSP0_EXPECTED[index].store(top, Ordering::Release);
     }
     // SAFETY: exactly one AP initializes the unique indexed TSS.
     let tss_ref = unsafe { AP_TSS[index].initialize(tss) };
@@ -251,9 +254,9 @@ pub fn initialize_secondary(index: usize) -> bool {
     if ring3_target {
         let user_ds = gdt.append(Descriptor::user_data_segment());
         let user_cs = gdt.append(Descriptor::user_code_segment());
-        AP_RING3_DS_EXPECTED.store(usize::from(user_ds.0 | 3), Ordering::Release);
-        AP_RING3_CS_EXPECTED.store(usize::from(user_cs.0 | 3), Ordering::Release);
-        AP_RING3_TR_EXPECTED.store(usize::from(tss_selector.0), Ordering::Release);
+        AP_RING3_DS_EXPECTED[index].store(usize::from(user_ds.0 | 3), Ordering::Release);
+        AP_RING3_CS_EXPECTED[index].store(usize::from(user_cs.0 | 3), Ordering::Release);
+        AP_RING3_TR_EXPECTED[index].store(usize::from(tss_selector.0), Ordering::Release);
     }
     // SAFETY: each AP writes its private permanent GDT once.
     let gdt_ref = unsafe { AP_GDT[index].initialize(gdt) };
@@ -357,7 +360,7 @@ pub fn initialize_secondary(index: usize) -> bool {
 #[cfg(feature = "ap-ring3-hardware-smoke")]
 pub(crate) fn ap_ring3_cpu_state(index: usize) -> Option<(u16, u16, u64)> {
     if index >= MAX_BOOT_CPUS
-        || crate::ap_ring3_hardware_smoke::target_index() != index
+        || !crate::ap_ring3_hardware_smoke::is_target(index)
     { return None; }
     let mut actual_tr: u16;
     // SAFETY: STR only reads this local processor's task register.
@@ -371,15 +374,15 @@ pub(crate) fn ap_ring3_cpu_state(index: usize) -> Option<(u16, u16, u64)> {
     let actual_rsp0 = unsafe {
         core::ptr::addr_of!(tss.privilege_stack_table[0]).read_unaligned()
     }.as_u64();
-    let expected_rsp0 = AP_RING3_RSP0_EXPECTED.load(Ordering::Acquire);
-    let cs = AP_RING3_CS_EXPECTED.load(Ordering::Acquire) as u16;
-    let ds = AP_RING3_DS_EXPECTED.load(Ordering::Acquire) as u16;
-    let tr = AP_RING3_TR_EXPECTED.load(Ordering::Acquire) as u16;
+    let expected_rsp0 = AP_RING3_RSP0_EXPECTED[index].load(Ordering::Acquire);
+    let cs = AP_RING3_CS_EXPECTED[index].load(Ordering::Acquire) as u16;
+    let ds = AP_RING3_DS_EXPECTED[index].load(Ordering::Acquire) as u16;
+    let tr = AP_RING3_TR_EXPECTED[index].load(Ordering::Acquire) as u16;
     if expected_rsp0 == 0 || actual_rsp0 != expected_rsp0
         || actual_tr == 0 || actual_tr != tr
         || cs & 7 != 3 || ds & 7 != 3 || cs == ds
         || CS::get_reg().0 != 8
-        || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok()
+        || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok_for(index)
     { return None; }
     Some((cs, ds, actual_rsp0))
 }

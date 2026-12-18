@@ -807,7 +807,10 @@ mod tpm_tis;
 mod tpm_tis_probe;
 mod pcie_port_report;
 mod smp;
-#[cfg(feature = "ap-ring3-hardware-smoke")]
+#[cfg(all(feature = "ap-ring3-hardware-smoke", not(feature = "ap-ring3-dual-elf-smoke")))]
+mod ap_ring3_hardware_smoke;
+#[cfg(feature = "ap-ring3-dual-elf-smoke")]
+#[path = "ap_ring3_dual_smoke.rs"]
 mod ap_ring3_hardware_smoke;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
