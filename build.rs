@@ -53,6 +53,28 @@ fn main() {
         }
         assert!(fs::metadata(&elf).unwrap().len() < 16384,
                 "AP ELF unexpectedly large");
+        if env::var_os("CARGO_FEATURE_AP_RING3_DUAL_ELF_SMOKE").is_some() {
+            let obj2 = out_dir.join("wolfos-ap-ring3-peer.o");
+            let elf2 = out_dir.join("wolfos-ap-ring3-peer.elf");
+            checked("as", &["--64", "--defsym", "WOLFOS_FIRST_NONCE=0x33",
+                            "--defsym", "WOLFOS_SECOND_NONCE=0x44", "-o",
+                            obj2.to_str().unwrap(), "user/ap_ring3.S"]);
+            checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
+                             "-T", "user/ap_ring3.ld", "-o",
+                             elf2.to_str().unwrap(), obj2.to_str().unwrap()]);
+            let nm = Command::new("nm").arg("-n").arg(&elf2).output()
+                .expect("nm required for second AP ELF");
+            assert!(nm.status.success(), "peer AP ELF nm failed");
+            let map = String::from_utf8(nm.stdout).expect("peer AP ELF nm not UTF-8");
+            for (name, expected) in [
+                ("_start", 0x401000), ("_after_first_int80", 0x401009),
+                ("_after_second_int80", 0x401012), ("ap_nonce", 0x402000),
+            ] {
+                assert_eq!(nm_symbol(&map, name), expected, "peer AP ELF symbol mismatch");
+            }
+            assert!(fs::metadata(&elf2).unwrap().len() < 16384);
+            assert_ne!(fs::read(&elf).unwrap(), fs::read(&elf2).unwrap());
+        }
         return;
     }
     println!("cargo:rerun-if-changed=user/yield.S");

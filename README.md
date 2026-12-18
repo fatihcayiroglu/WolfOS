@@ -35,6 +35,18 @@ All smoke targets build CD ISO files under `out/`. They do not write physical di
 
 ## What is and is not implemented
 
+The separate dual-AP Ring 3 QEMU fixture runs two independently linked,
+trusted ELF programs on different non-BSP CPUs under distinct private
+CR3 roots. Both first INT80s overlap with their roots still active, with
+different data bytes written at equal virtual addresses. Each returns to
+its own CPL3 code and exits through a second INT80. One terminal AP is
+held on its private CR3 to verify the retirement gate refuses reclamation;
+after both restore boot CR3, the BSP audits, scrubs and frees exactly
+fourteen PMM frames. Run `make ap-ring3-dual-elf-smoke` for 3/4-vCPU proof.
+This fixed IF=0 fixture is isolated from general process scheduling and
+migration; see [ADR-0230](docs/architecture/ADR-0230-dual-ap-ring3-elf.md).
+
+
 The bounded single-process ELF execution path shares an ELF-derived one/two-PT
 builder across its independently linked 6/7/8/9-frame QEMU cases. It derives
 the exact table budget from LOAD leaves and the separate NX stack, validates
