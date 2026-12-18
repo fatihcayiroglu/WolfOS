@@ -93,8 +93,12 @@ FORBIDDEN = (
     "WOLFOS_EXCEPTION_PF",
     "WOLFOS_PANIC",
 )
+# Seeding draws: the eight of the self-test and eight credited with 32
+# bits each (kernel/src/entropy.rs).
+SEED_DRAWS = 16
 ENTROPY = re.compile(
-    r"(?m)^WOLFOS_ENTROPY source=(rdseed|rdrand) self_test=8 seeded_bits=256\r?$"
+    r"(?m)^WOLFOS_ENTROPY source=(rdseed|rdrand) fallback=(rdrand|none) self_test=8 "
+    r"seeded_bits=256 fallbacks=([0-9]+)\r?$"
 )
 BEGIN = re.compile(
     r"(?m)^WOLFOS_VIRTIO_NET_BEGIN bdf=00:([0-9a-f]{2})\.([0-7]) vendor=(0x[0-9a-f]{4}) "
@@ -241,6 +245,13 @@ def check_evidence(output: str, msix: bool = False):
     entropy, problem = one(ENTROPY, output, "ENTROPY")
     if problem:
         return problem, None
+    source, fallback, fallbacks = entropy.group(1), entropy.group(2), int(entropy.group(3))
+    if source == "rdrand" and fallback != "none":
+        return "RDRAND named as the fallback of itself", None
+    if fallback == "none" and fallbacks:
+        return f"{fallbacks} draws from a fallback the kernel says it does not have", None
+    if fallbacks > SEED_DRAWS:
+        return f"{fallbacks} fallback draws, more than the {SEED_DRAWS} draws seeding takes", None
     begin, problem = one(BEGIN, output, "BEGIN")
     if problem:
         return problem, None
@@ -320,7 +331,7 @@ def check_evidence(output: str, msix: bool = False):
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof", None
     return None, {
-        "rx": rx, "tx": tx, "answered": answered, "entropy": entropy.group(1),
+        "rx": rx, "tx": tx, "answered": answered, "entropy": source, "fallback": fallback, "fallbacks": fallbacks,
         "xid": int(dhcp.group(1), 16), "dns_id": int(dns.group(1), 16), "dns_port": int(dns.group(2)),
     }
 
@@ -602,9 +613,13 @@ def run(iso: Path, msix: bool = False) -> bool:
         output = serial.read_text(errors="replace") if serial.exists() else ""
         print(output)
         problem, counts = check_evidence(output, msix)
-        expected = "rdrand" if msix else "rdseed"
-        if problem is None and counts["entropy"] != expected:
-            problem = f"the kernel seeded from {counts['entropy']}, but QEMU offered {expected} as the one to use"
+        # Under TCG, QEMU's RDSEED and RDRAND always deliver, so a draw
+        # taken from the fallback means the primary path is broken.
+        expected = ("rdrand", "none", 0) if msix else ("rdseed", "rdrand", 0)
+        if problem is None and (counts["entropy"], counts["fallback"], counts["fallbacks"]) != expected:
+            problem = (f"the kernel seeded from {counts['entropy']} with fallback {counts['fallback']} "
+                       f"({counts['fallbacks']} fallback draws), but QEMU offered {expected[0]} with "
+                       f"fallback {expected[1]}, and under TCG neither runs dry")
         if problem is None and result.returncode != 33:
             problem = f"QEMU exit {result.returncode}, expected 33"
         if problem is None:

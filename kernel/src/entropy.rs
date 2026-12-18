@@ -12,8 +12,10 @@
 //! 7 subleaf 0, EBX bit 18 (the bit positions as in QEMU's `i386/cpu.h`
 //! and Linux's `cpufeatures.h`, kept in `refs/`). Either instruction sets
 //! the carry flag when it delivered a value, and may not when the hardware
-//! has none ready; a draw is tried a bounded number of times and then
-//! reported unavailable, never replaced by something weaker.
+//! has none ready; a draw is tried a bounded number of times. When RDSEED
+//! has none and the CPU also has RDRAND, the draw comes from RDRAND
+//! (ADR-0224); otherwise it is reported unavailable. Nothing outside the
+//! CPU's generator, such as the TSC, ever stands in.
 //!
 //! Health. A draw of all zero or all one bits, or the same value twice in
 //! a row, fails the source for good, and before first use eight draws must
@@ -140,9 +142,14 @@ impl Instruction {
     }
 }
 
-/// The CPU's own source: RDSEED where the CPU has it, else RDRAND.
+/// The CPU's own source: RDSEED where the CPU has it, else RDRAND. With
+/// both, a draw that RDSEED cannot deliver after every try is taken from
+/// RDRAND instead (ADR-0224): RDSEED can run dry when many draws compete
+/// for it, and RDRAND is reseeded by the same hardware.
 pub struct Cpu {
     instruction: Instruction,
+    fallback: Option<Instruction>,
+    fallbacks: u32,
 }
 
 impl Cpu {
@@ -152,42 +159,83 @@ impl Cpu {
     }
 
     fn choose(rdseed: bool, rdrand: bool) -> Option<Self> {
-        let instruction = if rdseed {
-            Instruction::Rdseed
-        } else if rdrand {
-            Instruction::Rdrand
-        } else {
-            return None;
+        let (instruction, fallback) = match (rdseed, rdrand) {
+            (true, true) => (Instruction::Rdseed, Some(Instruction::Rdrand)),
+            (true, false) => (Instruction::Rdseed, None),
+            (false, true) => (Instruction::Rdrand, None),
+            (false, false) => return None,
         };
-        Some(Self { instruction })
+        Some(Self { instruction, fallback, fallbacks: 0 })
     }
 
     pub const fn instruction(&self) -> Instruction {
         self.instruction
     }
+
+    /// The instruction used when `instruction` has no value, if any.
+    pub const fn fallback(&self) -> Option<Instruction> {
+        self.fallback
+    }
+
+    /// Draws that came from the fallback.
+    pub const fn fallbacks(&self) -> u32 {
+        self.fallbacks
+    }
+}
+
+/// `primary` if it delivered, else `fallback()`, counting in `fallbacks`
+/// each value the fallback delivered.
+fn prefer(primary: Option<u64>, fallback: impl FnOnce() -> Option<u64>, fallbacks: &mut u32) -> Option<u64> {
+    if primary.is_some() {
+        return primary;
+    }
+    let value = fallback();
+    if value.is_some() {
+        *fallbacks = fallbacks.saturating_add(1);
+    }
+    value
+}
+
+/// One value from `instruction`, tried its bounded number of times.
+///
+/// # Safety
+/// CPUID must have reported `instruction`.
+unsafe fn draw_with(instruction: Instruction) -> Option<u64> {
+    let tries = match instruction {
+        Instruction::Rdseed => RDSEED_TRIES,
+        Instruction::Rdrand => RDRAND_TRIES,
+    };
+    for _ in 0..tries {
+        // SAFETY: the caller's contract: CPUID reported `instruction`.
+        let value = unsafe {
+            match instruction {
+                Instruction::Rdseed => rdseed(),
+                Instruction::Rdrand => rdrand(),
+            }
+        };
+        if value.is_some() {
+            return value;
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+impl Cpu {
+    /// One draw: `instruction`, then `fallback` if it had nothing, each
+    /// taken with `draw`.
+    fn draw_using(&mut self, mut draw: impl FnMut(Instruction) -> Option<u64>) -> Option<u64> {
+        let fallback = self.fallback;
+        let primary = draw(self.instruction);
+        prefer(primary, || fallback.and_then(&mut draw), &mut self.fallbacks)
+    }
 }
 
 impl Source for Cpu {
     fn draw(&mut self) -> Option<u64> {
-        let tries = match self.instruction {
-            Instruction::Rdseed => RDSEED_TRIES,
-            Instruction::Rdrand => RDRAND_TRIES,
-        };
-        for _ in 0..tries {
-            // SAFETY: `Cpu` exists only after CPUID reported this
-            // instruction (`detect` through `choose`).
-            let value = unsafe {
-                match self.instruction {
-                    Instruction::Rdseed => rdseed(),
-                    Instruction::Rdrand => rdrand(),
-                }
-            };
-            if value.is_some() {
-                return value;
-            }
-            core::hint::spin_loop();
-        }
-        None
+        // SAFETY: a `Cpu` is built only by `detect`, from what CPUID
+        // reported; `instruction` and `fallback` are both among it.
+        self.draw_using(|instruction| unsafe { draw_with(instruction) })
     }
 }
 
@@ -262,7 +310,6 @@ impl<S: Source> Checked<S> {
         Self { source, last: None, failed: false }
     }
 
-    #[cfg(test)]
     pub fn source(&self) -> &S {
         &self.source
     }
@@ -580,9 +627,67 @@ mod tests {
 
     #[test]
     fn the_cpu_source_is_chosen_by_what_cpuid_reports() {
-        assert_eq!(Cpu::choose(true, true).map(|c| c.instruction()), Some(Instruction::Rdseed));
-        assert_eq!(Cpu::choose(false, true).map(|c| c.instruction()), Some(Instruction::Rdrand));
-        assert!(Cpu::choose(false, false).is_none());
+        let pick = |rdseed, rdrand| Cpu::choose(rdseed, rdrand).map(|c| (c.instruction(), c.fallback()));
+        assert_eq!(pick(true, true), Some((Instruction::Rdseed, Some(Instruction::Rdrand))));
+        assert_eq!(pick(true, false), Some((Instruction::Rdseed, None)));
+        assert_eq!(pick(false, true), Some((Instruction::Rdrand, None)));
+        assert_eq!(pick(false, false), None);
+        assert_eq!(Cpu::choose(true, true).map(|c| c.fallbacks()), Some(0));
+    }
+
+    #[test]
+    fn a_dry_primary_falls_back_and_is_counted() {
+        let mut fallbacks = 0;
+        // The primary delivered: the fallback is never asked.
+        assert_eq!(prefer(Some(7), || panic!("asked the fallback"), &mut fallbacks), Some(7));
+        assert_eq!(fallbacks, 0);
+        // The primary ran dry: the fallback's value, counted.
+        assert_eq!(prefer(None, || Some(9), &mut fallbacks), Some(9));
+        assert_eq!(fallbacks, 1);
+        // Both dry: nothing, and nothing counted.
+        assert_eq!(prefer(None, || None, &mut fallbacks), None);
+        assert_eq!(fallbacks, 1);
+        // Fallback values still pass the health checks: a fallback that
+        // repeats the primary's last value fails the source.
+        let mut primary = vec![Some(5), None].into_iter();
+        let mut source = Checked::new(Fake(move || prefer(primary.next().flatten(), || Some(5), &mut 0)));
+        assert_eq!(source.draw(), Ok(5));
+        assert_eq!(source.draw(), Err(Error::SourceFailed));
+    }
+
+    #[test]
+    fn the_cpu_asks_its_instruction_then_its_fallback() {
+        // RDSEED dry on the second draw: RDRAND answers it, and is counted.
+        let mut cpu = Cpu::choose(true, true).unwrap();
+        let mut asked = Vec::new();
+        let mut rdseed = vec![Some(11), None].into_iter();
+        for _ in 0..2 {
+            cpu.draw_using(|instruction| {
+                asked.push(instruction);
+                match instruction {
+                    Instruction::Rdseed => rdseed.next().flatten(),
+                    Instruction::Rdrand => Some(22),
+                }
+            });
+        }
+        assert_eq!(asked, [Instruction::Rdseed, Instruction::Rdseed, Instruction::Rdrand]);
+        assert_eq!(cpu.fallbacks(), 1);
+        // Without a fallback, a dry draw is nothing and nothing else is asked.
+        for (rdseed, rdrand, only) in [(true, false, Instruction::Rdseed), (false, true, Instruction::Rdrand)] {
+            let mut cpu = Cpu::choose(rdseed, rdrand).unwrap();
+            let mut asked = Vec::new();
+            assert_eq!(cpu.draw_using(|instruction| { asked.push(instruction); None }), None);
+            assert_eq!(asked, [only]);
+            assert_eq!(cpu.fallbacks(), 0);
+        }
+    }
+
+    struct Fake<F: FnMut() -> Option<u64>>(F);
+
+    impl<F: FnMut() -> Option<u64>> Source for Fake<F> {
+        fn draw(&mut self) -> Option<u64> {
+            (self.0)()
+        }
     }
 
     /// The real instruction on the CPU running the tests, where it has one.
@@ -595,11 +700,12 @@ mod tests {
             return;
         };
         let name = cpu.instruction().name();
+        let fallback = cpu.fallback().map_or("none", Instruction::name);
         let mut source = Checked::new(cpu);
         let mut generator = Generator::new();
         generator.seed_from(&mut source).unwrap();
         let (a, b) = (generator.u32().unwrap(), generator.u32().unwrap());
         assert_ne!(a, b);
-        std::println!("entropy: seeded from {name}");
+        std::println!("entropy: seeded from {name}, fallback {fallback}");
     }
 }

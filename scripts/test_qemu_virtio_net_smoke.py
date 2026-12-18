@@ -12,7 +12,7 @@ from qemu_virtio_net_smoke import (
 DHCP_XID = 0x9E3779B9
 DNS_ID = 0xC0DE
 DNS_LOCAL_PORT = 51871
-ENTROPY = "WOLFOS_ENTROPY source=rdseed self_test=8 seeded_bits=256"
+ENTROPY = "WOLFOS_ENTROPY source=rdseed fallback=rdrand self_test=8 seeded_bits=256 fallbacks=0"
 
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
@@ -173,7 +173,7 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 34, "tx": 34, "answered": 0, "entropy": "rdseed",
+COUNTS = {"rx": 34, "tx": 34, "answered": 0, "entropy": "rdseed", "fallback": "rdrand", "fallbacks": 0,
           "xid": DHCP_XID, "dns_id": DNS_ID, "dns_port": DNS_LOCAL_PORT}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
 QUERIES = [dns_query(DNS_ID)]
@@ -257,9 +257,21 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(counts["dns_port"], port)
 
     def test_entropy_line(self):
-        problem, counts = check_evidence(log(entropy=ENTROPY.replace("rdseed", "rdrand")))
+        rdrand = "WOLFOS_ENTROPY source=rdrand fallback=none self_test=8 seeded_bits=256 fallbacks=0"
+        problem, counts = check_evidence(log(entropy=rdrand))
         self.assertIsNone(problem)
-        self.assertEqual(counts["entropy"], "rdrand")
+        self.assertEqual((counts["entropy"], counts["fallback"]), ("rdrand", "none"))
+        # RDSEED that ran dry for some draws, with or without a fallback.
+        for fallbacks in (1, 16):
+            problem, counts = check_evidence(log(entropy=ENTROPY.replace("fallbacks=0", f"fallbacks={fallbacks}")))
+            self.assertIsNone(problem)
+        self.assertIsNone(check_evidence(log(entropy=ENTROPY.replace("fallback=rdrand", "fallback=none")))[0])
+        self.rejected(log(entropy=ENTROPY.replace("fallbacks=0", "fallbacks=17")))
+        self.rejected(log(entropy=ENTROPY.replace("fallback=rdrand", "fallback=none").replace("fallbacks=0", "fallbacks=1")))
+        self.rejected(log(entropy=rdrand.replace("fallback=none", "fallback=rdrand")))
+        self.rejected(log(entropy=rdrand.replace("fallbacks=0", "fallbacks=1")))
+        self.rejected(log(entropy=ENTROPY.replace(" fallbacks=0", "")))
+        self.rejected(log(entropy=ENTROPY.replace("fallback=rdrand", "fallback=rdseed")))
         self.rejected(log(entropy=""))
         self.rejected(log(entropy=ENTROPY + "\n" + ENTROPY))
         self.rejected(log(entropy=ENTROPY.replace("rdseed", "rdtsc")))

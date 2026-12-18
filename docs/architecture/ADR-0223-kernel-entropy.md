@@ -101,8 +101,8 @@ responder's log use exactly those values.
 - No check shows that the values differ from boot to boot: one run cannot
   show that, and a generator stuck on one value would still pass the QEMU
   validator. The host tests cover the generator itself.
-- If RDSEED runs dry (it can, on busy hardware), seeding fails rather than
-  falling back to RDRAND. A fallback is later work.
+- If RDSEED runs dry (it can, on busy hardware), seeding failed rather than
+  falling back to RDRAND. ADR-0224 adds the fallback.
 - The generator is seeded once per boot and never reseeded. Reseeding,
   a kernel-wide instance with locking, and other sources (for example
   interrupt timing) are later work.
