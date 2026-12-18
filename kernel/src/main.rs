@@ -328,6 +328,8 @@ mod dhcp;
 #[cfg(feature = "virtio-net-smoke")]
 mod dns;
 #[cfg(feature = "virtio-net-smoke")]
+mod entropy;
+#[cfg(feature = "virtio-net-smoke")]
 mod virtio_pci;
 #[cfg(feature = "virtio-net-smoke")]
 mod virtqueue;

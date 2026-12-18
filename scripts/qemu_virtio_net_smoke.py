@@ -4,7 +4,10 @@
 The validator starts a UDP echo server on 127.0.0.1:47011, then boots the
 virtio-net-smoke kernel with one modern (non-transitional) virtio-net-pci
 device on QEMU's user-mode network and a packet capture of that network.
-The kernel must find the device, negotiate VERSION_1 and MAC only, build
+Before it touches the device the kernel seeds its generator from the CPU's
+RDSEED (RDRAND alone in the MSI-X flavor, so the fallback runs too)
+(ADR-0223). The kernel must then find
+the device, negotiate VERSION_1 and MAC only, build
 one receive and one transmit queue, lease its address from QEMU's DHCP
 server and renew and rebind that lease on its own clock, ask the gateway's
 Ethernet address
@@ -47,10 +50,10 @@ QUEUE_SIZE = 8
 VERSION_1 = 1 << 32
 NET_MAC = 1 << 5
 ACCESS_PLATFORM = 1 << 33
-# DHCP (refs/libslirp-v4.7.0/bootp.c): the kernel's transaction id is "WO"
-# and the last two octets of its MAC; QEMU leases the first address of
-# its pool for LEASE_TIME (24 hours) with itself as server and router.
-DHCP_XID = int.from_bytes(b"WO" + GUEST_MAC[4:], "big")
+# DHCP (refs/libslirp-v4.7.0/bootp.c): QEMU leases the first address of
+# its pool for LEASE_TIME (24 hours) with itself as server and router. The
+# kernel draws its transaction id from its generator and names it on the
+# DHCP line; the capture must use that id and no other.
 DHCP_DNS = bytes([10, 0, 2, 3])
 NETMASK = bytes([255, 255, 255, 0])
 LEASE_SECONDS = 24 * 3600
@@ -68,8 +71,10 @@ COOKIE = bytes([99, 130, 83, 99])
 # The validator's DNS responder, reached through the gateway like the echo
 # server, so the answer does not depend on the CI machine's resolver.
 DNS_PORT = 47053
-DNS_LOCAL_PORT = 40053
-DNS_ID = 0x5744
+# The query's id and source port come from the kernel's generator and are
+# named on the DNS line; the port from the dynamic range (RFC 6335).
+DNS_PORT_LOW = 49152
+DNS_PORT_HIGH = 65535
 DNS_NAME = "wolfos.test"
 DNS_TARGET = "host.wolfos.test"
 DNS_ADDRESS = bytes([192, 0, 2, 10])
@@ -87,6 +92,9 @@ FORBIDDEN = (
     "WOLFOS_EXCEPTION_GP",
     "WOLFOS_EXCEPTION_PF",
     "WOLFOS_PANIC",
+)
+ENTROPY = re.compile(
+    r"(?m)^WOLFOS_ENTROPY source=(rdseed|rdrand) self_test=8 seeded_bits=256\r?$"
 )
 BEGIN = re.compile(
     r"(?m)^WOLFOS_VIRTIO_NET_BEGIN bdf=00:([0-9a-f]{2})\.([0-7]) vendor=(0x[0-9a-f]{4}) "
@@ -121,8 +129,8 @@ DHCP = re.compile(
 
 
 DNS = re.compile(
-    r"(?m)^WOLFOS_VIRTIO_NET_DNS id=(0x[0-9a-f]{4}) name=(\S+) server=([0-9.]+):([0-9]+) "
-    r"address=([0-9.]+) addresses=([0-9]+) aliases=([0-9]+) ttl=([0-9]+)\r?$"
+    r"(?m)^WOLFOS_VIRTIO_NET_DNS id=(0x[0-9a-f]{4}) local_port=([0-9]+) name=(\S+) "
+    r"server=([0-9.]+):([0-9]+) address=([0-9.]+) addresses=([0-9]+) aliases=([0-9]+) ttl=([0-9]+)\r?$"
 )
 
 
@@ -130,10 +138,10 @@ def dns_name(name: str) -> bytes:
     return b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
 
 
-def dns_query() -> bytes:
-    """The one query the guest must send: recursion desired, one question,
-    the A records of DNS_NAME."""
-    return struct.pack("!HHHHHH", DNS_ID, 0x0100, 1, 0, 0, 0) + dns_name(DNS_NAME) + struct.pack("!HH", 1, 1)
+def dns_query(identifier: int) -> bytes:
+    """The one query the guest must send: id `identifier`, recursion
+    desired, one question, the A records of DNS_NAME."""
+    return struct.pack("!HHHHHH", identifier, 0x0100, 1, 0, 0, 0) + dns_name(DNS_NAME) + struct.pack("!HH", 1, 1)
 
 
 def dns_response(query: bytes) -> bytes | None:
@@ -155,16 +163,18 @@ def dns_response(query: bytes) -> bytes | None:
 
 
 def check_dns(line) -> str | None:
-    if int(line.group(1), 16) != DNS_ID or line.group(2) != DNS_NAME:
-        return f"DNS query id {line.group(1)} for {line.group(2)}, want {DNS_ID:#06x} for {DNS_NAME}"
-    if (line.group(3), int(line.group(4))) != (dotted(GATEWAY_IP), DNS_PORT):
-        return f"DNS server {line.group(3)}:{line.group(4)}, want the gateway's port {DNS_PORT}"
-    if line.group(5) != dotted(DNS_ADDRESS) or int(line.group(6)) != 1:
-        return f"DNS answer {line.group(5)} ({line.group(6)} addresses), want {dotted(DNS_ADDRESS)} alone"
-    if int(line.group(7)) != 1:
-        return f"{line.group(7)} aliases followed, want the one CNAME"
-    if int(line.group(8)) != min(DNS_CNAME_TTL, DNS_A_TTL):
-        return f"TTL {line.group(8)}, want the smallest of the records used"
+    if line.group(3) != DNS_NAME:
+        return f"DNS query for {line.group(3)}, want {DNS_NAME}"
+    if not DNS_PORT_LOW <= int(line.group(2)) <= DNS_PORT_HIGH:
+        return f"DNS source port {line.group(2)} outside the dynamic range {DNS_PORT_LOW}..{DNS_PORT_HIGH}"
+    if (line.group(4), int(line.group(5))) != (dotted(GATEWAY_IP), DNS_PORT):
+        return f"DNS server {line.group(4)}:{line.group(5)}, want the gateway's port {DNS_PORT}"
+    if line.group(6) != dotted(DNS_ADDRESS) or int(line.group(7)) != 1:
+        return f"DNS answer {line.group(6)} ({line.group(7)} addresses), want {dotted(DNS_ADDRESS)} alone"
+    if int(line.group(8)) != 1:
+        return f"{line.group(8)} aliases followed, want the one CNAME"
+    if int(line.group(9)) != min(DNS_CNAME_TTL, DNS_A_TTL):
+        return f"TTL {line.group(9)}, want the smallest of the records used"
     return None
 
 
@@ -173,8 +183,6 @@ def dotted(address: bytes) -> str:
 
 
 def check_dhcp(line) -> str | None:
-    if int(line.group(1), 16) != DHCP_XID:
-        return f"DHCP xid {line.group(1)}, want {DHCP_XID:#010x}"
     want = [dotted(GUEST_IP), dotted(GATEWAY_IP), dotted(NETMASK), dotted(GATEWAY_IP), dotted(DHCP_DNS)]
     if [line.group(i) for i in range(2, 7)] != want:
         return "the DHCP lease is not QEMU's (address, server, netmask, router, dns): " + " ".join(
@@ -230,6 +238,9 @@ def check_evidence(output: str, msix: bool = False):
     for marker in FORBIDDEN:
         if marker in output:
             return f"forbidden marker {marker}", None
+    entropy, problem = one(ENTROPY, output, "ENTROPY")
+    if problem:
+        return problem, None
     begin, problem = one(BEGIN, output, "BEGIN")
     if problem:
         return problem, None
@@ -251,7 +262,7 @@ def check_evidence(output: str, msix: bool = False):
     problem = check_dns(dns)
     if problem:
         return problem, None
-    lines = [begin, device, dhcp, dns, ok]
+    lines = [entropy, begin, device, dhcp, dns, ok]
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -259,7 +270,7 @@ def check_evidence(output: str, msix: bool = False):
         problem = check_msix(interrupts)
         if problem:
             return problem, None
-        lines.insert(2, interrupts)
+        lines.insert(3, interrupts)
     elif "WOLFOS_VIRTIO_NET_MSIX" in output:
         return "an MSI-X line from the polling flavor", None
     if (begin.group(3), begin.group(4)) != ("0x1af4", "0x1041"):
@@ -308,7 +319,10 @@ def check_evidence(output: str, msix: bool = False):
     boot = output.find("WOLFOS_BOOT_OK")
     if order != sorted(order) or boot < order[-1]:
         return "lines out of order or WOLFOS_BOOT_OK missing after the proof", None
-    return None, {"rx": rx, "tx": tx, "answered": answered}
+    return None, {
+        "rx": rx, "tx": tx, "answered": answered, "entropy": entropy.group(1),
+        "xid": int(dhcp.group(1), 16), "dns_id": int(dns.group(1), 16), "dns_port": int(dns.group(2)),
+    }
 
 
 def frames_from_pcap(data: bytes):
@@ -413,12 +427,13 @@ def dhcp_message(item):
     return data[0], int.from_bytes(data[4:8], "big"), data[28:34], data[16:20], options, data[12:16]
 
 
-def check_dhcp_capture(sent, out, back, ordered):
+def check_dhcp_capture(sent, out, back, ordered, want_xid):
     """The guest's first four frames are its DHCP messages: DISCOVER and
     REQUEST broadcast from 0.0.0.0; the renewal sent to the gateway alone,
     from the leased address, which it names only in ciaddr; the rebinding
-    broadcast from that address. QEMU's OFFER and three ACKs for the same
-    address reach it in that order, each before the guest's next message."""
+    broadcast from that address, all with transaction id `want_xid`. QEMU's
+    OFFER and three ACKs for the same address reach it in that order, each
+    before the guest's next message."""
     selecting = (BROADCAST, bytes(4), b"\xff" * 4, bytes(4))
     want = [
         (1, {}, selecting),
@@ -435,7 +450,7 @@ def check_dhcp_capture(sent, out, back, ordered):
         if (frame[0:6], item[1], item[2], item[3], item[4]) != (mac, source, destination, 68, 67):
             return f"the guest's DHCP message type {kind} is not addressed as it must be"
         op, xid, chaddr, yiaddr, options, sent_ciaddr = message
-        if (op, xid, chaddr, yiaddr, sent_ciaddr) != (1, DHCP_XID, GUEST_MAC, bytes(4), ciaddr):
+        if (op, xid, chaddr, yiaddr, sent_ciaddr) != (1, want_xid, GUEST_MAC, bytes(4), ciaddr):
             return "a DHCP message from the guest has the wrong op, xid, hardware address or ciaddr"
         if options.get(53) != bytes([kind]) or any(options.get(k) != v for k, v in extra.items()):
             return f"the guest's DHCP message type {kind} does not carry what it must"
@@ -445,7 +460,7 @@ def check_dhcp_capture(sent, out, back, ordered):
         if message is None or item[3:5] != (67, 68):
             continue
         op, xid, chaddr, yiaddr, options, _ = message
-        if (op, xid, chaddr) == (2, DHCP_XID, GUEST_MAC) and item[1] == GATEWAY_IP:
+        if (op, xid, chaddr) == (2, want_xid, GUEST_MAC) and item[1] == GATEWAY_IP:
             answers.append((options.get(53), yiaddr, options.get(54)))
     ack = (b"\x05", GUEST_IP, GATEWAY_IP)
     if answers != [(b"\x02", GUEST_IP, GATEWAY_IP), ack, ack, ack]:
@@ -453,7 +468,7 @@ def check_dhcp_capture(sent, out, back, ordered):
     exchange = []
     for item in ordered:
         message = dhcp_message(item)
-        if message is not None and message[1:3] == (DHCP_XID, GUEST_MAC):
+        if message is not None and message[1:3] == (want_xid, GUEST_MAC):
             exchange.append((message[0], message[4].get(53)))
     request = [(1, b"\x03"), (2, b"\x05")]
     if exchange != [(1, b"\x01"), (2, b"\x02")] + request * 3:
@@ -474,7 +489,7 @@ def check_capture(frames, counts, received, queries):
     if any(item is None for item in out):
         return "a frame from the guest is malformed or has a bad checksum"
     back = [classify(f) for f in delivered]
-    problem = check_dhcp_capture(sent, out, back, [classify(f) for f in frames])
+    problem = check_dhcp_capture(sent, out, back, [classify(f) for f in frames], counts["xid"])
     if problem:
         return problem
     if len(out) <= DHCP_SENT or sent[DHCP_SENT][0:6] != BROADCAST or out[DHCP_SENT] != (
@@ -491,8 +506,9 @@ def check_capture(frames, counts, received, queries):
     for frame, item in zip(sent[DHCP_SENT:], out[DHCP_SENT:]):
         if item[0] in ("icmp", "udp") and frame[0:6] != GATEWAY_MAC:
             return "an IPv4 frame from the guest is not addressed to the gateway's MAC"
+    query, port = dns_query(counts["dns_id"]), counts["dns_port"]
     asked = [o for o in out[DHCP_SENT:] if o[0] == "udp" and o[4] != ECHO_PORT]
-    if asked != [("udp", GUEST_IP, GATEWAY_IP, DNS_LOCAL_PORT, DNS_PORT, dns_query())]:
+    if asked != [("udp", GUEST_IP, GATEWAY_IP, port, DNS_PORT, query)]:
         return "the guest's DNS traffic is not the one expected query"
     if out.index(asked[0]) < len(out) - 1 - counts["answered"]:
         return "the guest's DNS query is not its last frame but answers"
@@ -509,10 +525,10 @@ def check_capture(frames, counts, received, queries):
         return "the 24 echo answers did not reach the guest"
     if received != [request(n) for n in range(DATAGRAMS)]:
         return f"the echo server received {len(received)} datagrams, not the 24 expected in order"
-    resolved = [b for b in back if b and b[0] == "udp" and b[3:5] == (DNS_PORT, DNS_LOCAL_PORT)]
-    if resolved != [("udp", GATEWAY_IP, GUEST_IP, DNS_PORT, DNS_LOCAL_PORT, dns_response(dns_query()))]:
+    resolved = [b for b in back if b and b[0] == "udp" and b[3:5] == (DNS_PORT, port)]
+    if resolved != [("udp", GATEWAY_IP, GUEST_IP, DNS_PORT, port, dns_response(query))]:
         return "the DNS responder's one answer did not reach the guest"
-    if queries != [dns_query()]:
+    if queries != [query]:
         return f"the DNS responder received {len(queries)} queries, not the one expected"
     return None
 
@@ -557,6 +573,11 @@ def run(iso: Path, msix: bool = False) -> bool:
         capture = Path(tmp) / "net.pcap"
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2",
+            # The kernel's entropy source, refused at startup if QEMU cannot
+            # give it (enforce). The polling flavor offers RDSEED, which the
+            # kernel prefers; the MSI-X flavor offers RDRAND alone, so its
+            # fallback runs too.
+            "-cpu", "qemu64,+rdrand,-rdseed,enforce" if msix else "qemu64,+rdrand,+rdseed,enforce",
             "-vga", "std", "-cdrom", str(iso.resolve()), "-boot", "d",
             "-serial", f"file:{serial}", "-display", "none", "-no-reboot",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -581,6 +602,9 @@ def run(iso: Path, msix: bool = False) -> bool:
         output = serial.read_text(errors="replace") if serial.exists() else ""
         print(output)
         problem, counts = check_evidence(output, msix)
+        expected = "rdrand" if msix else "rdseed"
+        if problem is None and counts["entropy"] != expected:
+            problem = f"the kernel seeded from {counts['entropy']}, but QEMU offered {expected} as the one to use"
         if problem is None and result.returncode != 33:
             problem = f"QEMU exit {result.returncode}, expected 33"
         if problem is None:
@@ -596,9 +620,10 @@ def run(iso: Path, msix: bool = False) -> bool:
             return False
         how = "driven by MSI-X messages, " if msix else ""
         print(
-            f"PASS: WolfOS's virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
+            f"PASS: WolfOS seeded its generator from {counts['entropy']}; its virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, renewed and rebound the lease, learned the gateway by ARP, had 4 pings answered and 24 UDP "
-            "datagrams echoed by the host, resolved wolfos.test through a CNAME to 192.0.2.10, all confirmed in QEMU's packet capture, then reset "
+            "datagrams echoed by the host, resolved wolfos.test through a CNAME to 192.0.2.10, with the DHCP "
+            "transaction id and the DNS id and source port it drew, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )
         return True

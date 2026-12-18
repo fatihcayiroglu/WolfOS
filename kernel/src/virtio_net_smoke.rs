@@ -45,6 +45,7 @@ use x86_64::structures::paging::OffsetPageTable;
 
 use crate::dhcp;
 use crate::dns;
+use crate::entropy;
 use crate::ioapic_probe::{live_mapper, map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
@@ -100,8 +101,10 @@ const REPLY_TAG: &[u8] = b"ECHO:";
 /// The validator answers DNS queries on this port of the host's loopback,
 /// so the answer does not depend on the CI machine's own resolver.
 const DNS_PORT: u16 = 47053;
-const DNS_LOCAL_PORT: u16 = 40053;
-const DNS_ID: u16 = 0x5744;
+/// The resolver's source port is drawn from the dynamic range (RFC 6335,
+/// section 6), so an off-path sender has to guess it as well as the id.
+const DNS_PORT_LOW: u16 = 49152;
+const DNS_PORT_HIGH: u16 = 65535;
 const DNS_NAME: &str = "wolfos.test";
 /// What the validator's responder gives for `DNS_NAME`: a CNAME to
 /// `host.wolfos.test`, and one A record for it.
@@ -111,6 +114,26 @@ const DNS_ALIASES: usize = 1;
 /// Polls per wait. QEMU answers from its main loop, so the polling CPU
 /// only waits for another host thread.
 const WAIT_SPINS: u64 = 400_000_000 / 64;
+
+/// The kernel's generator, seeded from the CPU's RDSEED, or RDRAND where
+/// RDSEED is missing, through the health checks in `entropy`.
+fn seed() -> Result<entropy::Generator, &'static str> {
+    let cpu = entropy::Cpu::detect().ok_or("entropy_unavailable")?;
+    let instruction = cpu.instruction();
+    let mut source = entropy::Checked::new(cpu);
+    let mut random = entropy::Generator::new();
+    random.seed_from(&mut source).map_err(|error| match error {
+        entropy::Error::Unavailable => "entropy_source_ran_dry",
+        _ => "entropy_source_failed",
+    })?;
+    serial::write_fmt(format_args!(
+        "WOLFOS_ENTROPY source={} self_test={} seeded_bits={}\n",
+        instruction.name(),
+        entropy::SELF_TEST_DRAWS,
+        random.credited(),
+    ));
+    Ok(random)
+}
 
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_VIRTIO_NET_ERROR reason={}\n", reason));
@@ -366,8 +389,8 @@ struct Evidence {
     answered: u64,
     max_tx_in_flight: usize,
     max_rx_held_back: usize,
-    /// The DHCP exchange: its transaction id, the messages sent and the
-    /// lease granted.
+    /// The DHCP exchange: its transaction id, drawn from the kernel's
+    /// generator, the messages sent and the lease granted.
     dhcp_xid: u32,
     dhcp_sent: u64,
     lease: Option<dhcp::Lease>,
@@ -376,7 +399,10 @@ struct Evidence {
     dhcp_extended: u64,
     renewed_at: u64,
     rebound_at: u64,
-    /// The resolver's answer for `DNS_NAME`.
+    /// The query's id and source port, both drawn from the generator, and
+    /// the resolver's answer for `DNS_NAME`.
+    dns_id: u16,
+    dns_port: u16,
     dns: Option<dns::Answer>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
@@ -527,12 +553,12 @@ impl Driver<'_> {
                 })?;
             }
             Handled::Datagram { from, udp }
-                if from == GATEWAY_IP && udp.source_port == DNS_PORT && udp.destination_port == DNS_LOCAL_PORT =>
+                if from == GATEWAY_IP && udp.source_port == DNS_PORT && udp.destination_port == self.evidence.dns_port =>
             {
                 if self.evidence.dns.is_some() {
                     return Err("dns_answered_twice");
                 }
-                let answer = dns::Answer::parse(DNS_ID, DNS_NAME, udp.data).map_err(|_| "dns_answer_refused")?;
+                let answer = dns::Answer::parse(self.evidence.dns_id, DNS_NAME, udp.data).map_err(|_| "dns_answer_refused")?;
                 self.evidence.dns = Some(answer);
             }
             Handled::Datagram { from, udp } => {
@@ -619,16 +645,17 @@ impl Driver<'_> {
 
     fn send_dns_query(&mut self, gateway: Mac) -> Result<(), &'static str> {
         let mut buffer = [0u8; dns::HEADER + dns::MAX_NAME + 4];
-        let length = dns::query(DNS_ID, DNS_NAME, &mut buffer).map_err(|_| "dns_query")?;
+        let length = dns::query(self.evidence.dns_id, DNS_NAME, &mut buffer).map_err(|_| "dns_query")?;
         let query = &buffer[..length];
         let mac = self.host.mac;
         let ip = self.host.ip;
+        let port = self.evidence.dns_port;
         self.send(|out| {
             let data = net::ETH_HEADER + net::IPV4_HEADER + net::UDP_HEADER;
             let length = query.len();
             out.get_mut(data..data + length).ok_or(net::Error::NoRoom)?.copy_from_slice(query);
             let length =
-                net::write_udp(&mut out[net::ETH_HEADER + net::IPV4_HEADER..], ip, GATEWAY_IP, DNS_LOCAL_PORT, DNS_PORT, length)?;
+                net::write_udp(&mut out[net::ETH_HEADER + net::IPV4_HEADER..], ip, GATEWAY_IP, port, DNS_PORT, length)?;
             let length = net::write_ipv4(&mut out[net::ETH_HEADER..], ip, GATEWAY_IP, net::PROTO_UDP, 0x200, length)?;
             net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
         })
@@ -786,6 +813,7 @@ fn run(
     device: Device,
     frames: &Frames,
     evidence: &mut Evidence,
+    random: &mut entropy::Generator,
     #[cfg(feature = "virtio-net-msix-smoke")] msix: &irq::Path,
 ) -> Result<(), &'static str> {
     if !device.reset() {
@@ -824,9 +852,12 @@ fn run(
         return Err("mac_not_unicast");
     }
     evidence.mac = mac.0;
-    // "WO" and the end of the MAC: fixed per run, so the capture can be
-    // matched to this line.
-    evidence.dhcp_xid = u32::from_be_bytes([b'W', b'O', mac.0[4], mac.0[5]]);
+    // Unpredictable per boot (RFC 2131, section 4.1: "a random number"),
+    // like the DNS id and source port; the DHCP and DNS lines name them,
+    // and the validator matches the capture to those lines.
+    evidence.dhcp_xid = random.u32().map_err(|_| "entropy_not_seeded")?;
+    evidence.dns_id = random.u16().map_err(|_| "entropy_not_seeded")?;
+    evidence.dns_port = random.u16_in(DNS_PORT_LOW, DNS_PORT_HIGH).map_err(|_| "entropy_not_seeded")?;
     #[cfg(feature = "virtio-net-msix-smoke")]
     if !msix.unmask() {
         return Err("msix_unmask_readback");
@@ -951,6 +982,12 @@ fn hex(bytes: [u8; 6]) -> [u8; 17] {
 #[cfg_attr(not(feature = "virtio-net-msix-smoke"), allow(unused_variables))]
 pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
+    // Seeded before the device is touched: without a working CPU source
+    // the proof stops here, with nothing to undo.
+    let mut random = match seed() {
+        Ok(random) => random,
+        Err(reason) => return fail(reason),
+    };
     let Some(function) = pci::qemu_single_class_on_bus0(ETHERNET_CLASS) else {
         return fail("no_single_ethernet_function");
     };
@@ -1021,13 +1058,13 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     let device = Device { caps };
     let mut evidence = Evidence::default();
     #[cfg(not(feature = "virtio-net-msix-smoke"))]
-    let outcome = run(device, &frames, &mut evidence);
+    let outcome = run(device, &frames, &mut evidence, &mut random);
     #[cfg(feature = "virtio-net-msix-smoke")]
     let (outcome, delivery) = {
         let path = irq::Path::new(function, &windows, bsp_lapic_id);
         match irq::on(&path) {
             Ok(session) => {
-                let outcome = run(device, &frames, &mut evidence, &path);
+                let outcome = run(device, &frames, &mut evidence, &mut random, &path);
                 // Stop the queues before the entries change back, so no
                 // message is in flight towards a restored entry.
                 let stopped = device.reset();
@@ -1111,8 +1148,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         return fail("no_dns_answer");
     };
     serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_DNS id={:#06x} name={} server={}:{} address={} addresses={} aliases={} ttl={}\n",
-        DNS_ID,
+        "WOLFOS_VIRTIO_NET_DNS id={:#06x} local_port={} name={} server={}:{} address={} addresses={} aliases={} ttl={}\n",
+        evidence.dns_id,
+        evidence.dns_port,
         DNS_NAME,
         Dotted(Some(GATEWAY_IP)),
         DNS_PORT,
