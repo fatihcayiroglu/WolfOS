@@ -52,6 +52,13 @@
 //! In memory the directory is kept as its bytes on disk, 64 to an entry,
 //! and each entry is decoded when it is read (ADR-0219).
 //!
+//! The directory holds up to `MAX_FILES` (128) entries. Kernels from
+//! ADR-0205 to ADR-0219 read at most 64, so the commit that first grows
+//! the directory past 64 is sealed the same way: the committed state is
+//! written again one generation on with `WIDE` into the other slot, and
+//! those kernels refuse the volume instead of mounting an older state
+//! (ADR-0220).
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 #![cfg_attr(not(test), allow(dead_code))]
@@ -59,9 +66,12 @@
 pub const MAGIC: [u8; 8] = *b"WOLFFS01";
 pub const ENTRY_BYTES: usize = 64;
 pub const NAME_BYTES: usize = 32;
-/// Entries in the directory, at every block size: one 4096-byte block,
-/// or eight 512-byte blocks.
-pub const MAX_FILES: usize = 4096 / ENTRY_BYTES;
+/// Entries in the directory, at every block size: two 4096-byte blocks,
+/// or sixteen 512-byte blocks (ADR-0220).
+pub const MAX_FILES: usize = 8192 / ENTRY_BYTES;
+/// The entries a kernel from ADR-0205 to ADR-0219 reads: one 4096-byte
+/// block, or eight 512-byte blocks.
+const NARROW_FILES: usize = 4096 / ENTRY_BYTES;
 const SLOTS: u64 = 2;
 const SUPER_BYTES: usize = 48;
 
@@ -388,6 +398,11 @@ const fn max_directory_blocks(block_size: usize) -> u64 {
     (MAX_FILES / per_block(block_size)) as u64
 }
 
+/// The most directory blocks a kernel from before ADR-0220 reads.
+const fn narrow_directory_blocks(block_size: usize) -> u64 {
+    (NARROW_FILES / per_block(block_size)) as u64
+}
+
 /// Directory blocks that reach the last used entry; at least one.
 fn directory_blocks(entries: &Table, block_size: usize) -> u64 {
     let reach = entries.0.iter().rposition(|raw| occupied(raw)).map_or(1, |last| last + 1);
@@ -409,10 +424,17 @@ struct Super {
     /// directory length word, so a kernel that predates directories reads
     /// an impossible length and skips the slot.
     tree: bool,
+    /// The slot is a seal against kernels from before ADR-0220 (see
+    /// `Volume::commit`). Kept in the next bit of the same word, which
+    /// those kernels read as part of an impossible length.
+    wide: bool,
 }
 
 /// The directory-length word's bit that marks a volume with directories.
 const TREE: u32 = 1 << 31;
+/// The directory-length word's bit that seals a volume against kernels that
+/// read at most `NARROW_FILES` entries (ADR-0220).
+const WIDE: u32 = 1 << 30;
 
 impl Super {
     fn encode(&self, out: &mut [u8]) {
@@ -420,7 +442,9 @@ impl Super {
         out[..8].copy_from_slice(&MAGIC);
         out[8..16].copy_from_slice(&self.generation.to_le_bytes());
         out[16..20].copy_from_slice(&self.block_size.to_le_bytes());
-        let extra = (self.directory_blocks - 1) as u32 | if self.tree { TREE } else { 0 };
+        let extra = (self.directory_blocks - 1) as u32
+            | if self.tree { TREE } else { 0 }
+            | if self.wide { WIDE } else { 0 };
         out[20..24].copy_from_slice(&extra.to_le_bytes());
         out[24..32].copy_from_slice(&self.blocks.to_le_bytes());
         out[32..40].copy_from_slice(&self.directory.to_le_bytes());
@@ -443,10 +467,11 @@ impl Super {
             block_size: u32_at(bytes, 16),
             blocks: u64_at(bytes, 24),
             directory: u64_at(bytes, 32),
-            directory_blocks: u64::from(u32_at(bytes, 20) & !TREE) + 1,
+            directory_blocks: u64::from(u32_at(bytes, 20) & !(TREE | WIDE)) + 1,
             directory_crc: u32_at(bytes, 40),
             files: u32_at(bytes, 44),
             tree: u32_at(bytes, 20) & TREE != 0,
+            wide: u32_at(bytes, 20) & WIDE != 0,
         };
         let fits = found.block_size as usize == block_size
             && found.blocks >= SLOTS + 1
@@ -487,6 +512,8 @@ pub struct Volume {
     entries: Table,
     /// The committed superblock carries `TREE`.
     tree: bool,
+    /// The committed superblock carries `WIDE`.
+    wide: bool,
     stale: bool,
 }
 
@@ -673,6 +700,7 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         directory_crc: empty_crc,
         files: 0,
         tree: false,
+        wide: false,
     }
     .encode(scratch);
     dev.write(0, scratch)?;
@@ -726,6 +754,7 @@ impl Volume {
             directory_blocks: sb.directory_blocks,
             entries,
             tree: sb.tree,
+            wide: sb.wide,
             stale: false,
         };
         // A volume with a directory or an extent record must say so where an
@@ -1040,10 +1069,19 @@ impl Volume {
         // slot. Neither kernel reads that copy, and it names the same
         // directory, so a power cut at any write leaves an older kernel
         // either the committed state or nothing, never an old one.
+        //
+        // A kernel from ADR-0209 to ADR-0219 reads at most `NARROW_FILES`
+        // entries, so it refuses a directory longer than that by its length
+        // alone; when this commit is the first such, the seal also carries
+        // `WIDE`, which that kernel reads as an impossible length
+        // (ADR-0220). Kernels before ADR-0209 skip `WIDE` slots too.
         let tree = needs_tree(entries);
-        let older_reads_committed = !self.tree;
-        let older_reads_new = !tree && (count == 1 || self.directory_blocks > 1);
-        if older_reads_committed && !older_reads_new {
+        let narrow = narrow_directory_blocks(self.block_size);
+        let narrow_reads_committed = !self.wide && self.directory_blocks <= narrow;
+        let older_reads_committed = !self.tree && narrow_reads_committed;
+        let older_reads_new = !tree && count <= narrow && (count == 1 || self.directory_blocks > 1);
+        let wide = narrow_reads_committed && count > narrow;
+        if (older_reads_committed && !older_reads_new) || wide {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
@@ -1058,6 +1096,7 @@ impl Volume {
                 directory_crc,
                 files,
                 tree: true,
+                wide,
             }
             .encode(scratch);
             let other = 1 - self.slot;
@@ -1068,6 +1107,7 @@ impl Volume {
             self.generation += 1;
             self.slot = other;
             self.tree = true;
+            self.wide = wide;
         }
         let generation = self.generation + 1;
         let (directory_crc, files) =
@@ -1085,6 +1125,7 @@ impl Volume {
             directory_crc,
             files,
             tree,
+            wide: false,
         }
         .encode(scratch);
         if dev.write(slot, scratch).is_err() || dev.flush().is_err() {
@@ -1097,6 +1138,7 @@ impl Volume {
         self.directory_blocks = count;
         self.entries = *entries;
         self.tree = tree;
+        self.wide = false;
         Ok(())
     }
 
@@ -1800,23 +1842,23 @@ mod tests {
 
     #[test]
     fn the_directory_spans_blocks_up_to_max_files_and_shrinks_back() {
-        let (mut dev, mut volume, mut scratch) = fresh(160);
+        let (mut dev, mut volume, mut scratch) = fresh(200);
         for n in 0..MAX_FILES {
             volume.write(&mut dev, &mut scratch, &format!("f{n}"), &[n as u8]).unwrap();
             let expected = (n / per_block(BS) + 1) as u64;
             assert_eq!(volume.directory_blocks, expected, "after f{n}");
         }
-        assert_eq!(max_directory_blocks(BS), 8);
-        assert_eq!(volume.directory_blocks, 8);
+        assert_eq!(max_directory_blocks(BS), 16);
+        assert_eq!(volume.directory_blocks, 16);
         assert_eq!(volume.write(&mut dev, &mut scratch, "full", &[]), Err(Error::DirectoryFull));
-        // Every entry survives a mount, from all eight blocks.
+        // Every entry survives a mount, from all sixteen blocks.
         let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
         assert_eq!(mounted.files().count(), MAX_FILES);
         let mut out = [0u8; 1];
-        assert_eq!(mounted.read(&mut dev, &mut scratch, "f63", &mut out), Ok(1));
-        assert_eq!(out, [63]);
-        // Two slots, the eight-block directory and one block per file.
-        assert_eq!(volume.free_blocks(), 160 - 2 - 8 - MAX_FILES as u64);
+        assert_eq!(mounted.read(&mut dev, &mut scratch, "f127", &mut out), Ok(1));
+        assert_eq!(out, [127]);
+        // Two slots, the sixteen-block directory and one block per file.
+        assert_eq!(volume.free_blocks(), 200 - 2 - 16 - MAX_FILES as u64);
         // Removing from the end shrinks the directory to what still holds
         // a used entry, down to one block with the v0 superblock bytes.
         for n in (1..MAX_FILES).rev() {
@@ -1888,7 +1930,7 @@ mod tests {
         assert_eq!(with(Super { directory_blocks: 1, ..sb }), Some(Error::Corrupt));
         // More blocks than MAX_FILES needs, or past the volume's end:
         // not a superblock at all.
-        assert_eq!(with(Super { directory_blocks: 9, ..sb }), Some(Error::NotFormatted));
+        assert_eq!(with(Super { directory_blocks: 17, ..sb }), Some(Error::NotFormatted));
         assert_eq!(with(Super { directory: 47, ..sb }), Some(Error::NotFormatted));
         // A flipped byte in the second directory block.
         let mut bad = dev.clone();
@@ -2205,7 +2247,7 @@ mod tests {
         format(&mut dev, &mut big).unwrap();
         let mut volume = Volume::mount(&mut dev, &mut big).unwrap();
         assert_eq!(volume.directory_blocks, 1);
-        assert_eq!(max_directory_blocks(4096), 1);
+        assert_eq!(max_directory_blocks(4096), 2);
         volume.write(&mut dev, &mut big, "a", &pattern(5000, 1)).unwrap();
         assert_eq!(snapshot(&mut dev), vec![("a".into(), pattern(5000, 1))]);
         // A volume mounted on a smaller device is refused.
@@ -2379,7 +2421,13 @@ mod tests {
         let mut best = None;
         for slot in 0..SLOTS {
             let raw = dev.block(slot).to_vec();
-            if u32_at(&raw, 20) & TREE != 0 {
+            // It reads the whole word as the length, and at most
+            // `NARROW_FILES` entries (ADR-0220).
+            let word = u32_at(&raw, 20);
+            if word & (TREE | WIDE) != 0
+                || u64::from(word) + 1 > narrow_directory_blocks(dev.size)
+                || u32_at(&raw, 44) as usize > NARROW_FILES
+            {
                 continue;
             }
             if let Some(found) = Super::decode(&raw, dev.size, dev.blocks())
@@ -3372,5 +3420,181 @@ mod tests {
     fn the_directory_in_memory_is_its_bytes_on_disk() {
         assert_eq!(core::mem::size_of::<Table>(), MAX_FILES * ENTRY_BYTES);
         assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 64);
+    }
+
+    /// The generation a kernel from ADR-0209 to ADR-0219 would mount: it
+    /// reads at most `NARROW_FILES` entries, and the length word without
+    /// its `TREE` bit, so it skips a longer directory's slot and a `WIDE`
+    /// one (ADR-0220).
+    fn narrow_kernel_mounts(dev: &mut Mem) -> Option<u64> {
+        let mut best = None;
+        for slot in 0..SLOTS {
+            let raw = dev.block(slot).to_vec();
+            let span = u64::from(u32_at(&raw, 20) & !TREE) + 1;
+            if span > narrow_directory_blocks(dev.size) || u32_at(&raw, 44) as usize > NARROW_FILES {
+                continue;
+            }
+            if let Some(found) = Super::decode(&raw, dev.size, dev.blocks())
+                && best.is_none_or(|g| found.generation > g)
+            {
+                best = Some(found.generation);
+            }
+        }
+        best
+    }
+
+    /// `count` empty files `f0`, `f1`, ...: entries with no blocks.
+    fn empty_files(dev: &mut Mem, volume: &mut Volume, scratch: &mut [u8], count: usize) {
+        for n in 0..count {
+            volume.write(dev, scratch, &format!("f{n}"), &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn growing_past_narrow_files_seals_against_a_narrow_kernel() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        empty_files(&mut dev, &mut volume, &mut scratch, NARROW_FILES - 1);
+        // Reaching the narrow limit exactly needs no seal: eight
+        // directory blocks and the commit.
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, &format!("f{}", NARROW_FILES - 1), &[]).unwrap();
+        assert_eq!(dev.writes.len(), 9);
+        assert_eq!(volume.directory_blocks, narrow_directory_blocks(BS));
+        let before = volume.generation();
+        assert_eq!(narrow_kernel_mounts(&mut dev), Some(before));
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, "one more", &[]).unwrap();
+        // The seal in the other slot, nine directory blocks, then the
+        // commit in the slot that held the old state.
+        assert_eq!(dev.writes.len(), 11);
+        assert_eq!(volume.generation(), before + 2);
+        assert_eq!([dev.writes[0], dev.writes[10]], [1 - volume.slot, volume.slot]);
+        let seal = u32_at(dev.block(1 - volume.slot), 20);
+        assert_eq!(seal & (TREE | WIDE), TREE | WIDE);
+        // No older kernel finds a slot it reads, so none mounts the 64-file
+        // state and later commits over the 65-file one.
+        assert_eq!(narrow_kernel_mounts(&mut dev), None);
+        assert_eq!(pre_tree_kernel_mounts(&mut dev), None);
+        assert_eq!(v0_kernel_mounts(&mut dev), None);
+        let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(mounted.files().count(), NARROW_FILES + 1);
+        assert!(!mounted.wide);
+        // Staying longer needs no second superblock write.
+        dev.writes.clear();
+        volume.write(&mut dev, &mut scratch, "and another", &[]).unwrap();
+        assert_eq!(dev.writes.len(), 10);
+        assert_eq!(narrow_kernel_mounts(&mut dev), None);
+        // Shrinking back makes the newest slot one a narrow kernel reads.
+        volume.remove(&mut dev, &mut scratch, "and another").unwrap();
+        volume.remove(&mut dev, &mut scratch, "one more").unwrap();
+        assert_eq!(volume.directory_blocks, narrow_directory_blocks(BS));
+        assert_eq!(narrow_kernel_mounts(&mut dev), Some(volume.generation()));
+        // Growing again seals again.
+        let before = volume.generation();
+        volume.write(&mut dev, &mut scratch, "one more", &[]).unwrap();
+        assert_eq!(volume.generation(), before + 2);
+        assert_eq!(narrow_kernel_mounts(&mut dev), None);
+        // A volume with directories is sealed the same way.
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        volume.mkdir(&mut dev, &mut scratch, "docs").unwrap();
+        empty_files(&mut dev, &mut volume, &mut scratch, NARROW_FILES - 1);
+        let before = volume.generation();
+        assert_eq!(narrow_kernel_mounts(&mut dev), Some(before));
+        assert_eq!(pre_tree_kernel_mounts(&mut dev), None);
+        volume.write(&mut dev, &mut scratch, "docs/one more", &[]).unwrap();
+        assert_eq!(volume.generation(), before + 2);
+        assert_eq!(narrow_kernel_mounts(&mut dev), None);
+        // With 4096-byte blocks the narrow limit is one block, and the
+        // second block is sealed against both older kernels at once.
+        let mut dev = Mem::new(16, 4096);
+        let mut big = vec![0u8; 4096];
+        format(&mut dev, &mut big).unwrap();
+        let mut volume = Volume::mount(&mut dev, &mut big).unwrap();
+        empty_files(&mut dev, &mut volume, &mut big, NARROW_FILES);
+        assert_eq!(narrow_kernel_mounts(&mut dev), Some(volume.generation()));
+        assert_eq!(v0_kernel_mounts(&mut dev), Some(volume.generation()));
+        volume.write(&mut dev, &mut big, "one more", &[]).unwrap();
+        assert_eq!(volume.directory_blocks, 2);
+        assert_eq!(narrow_kernel_mounts(&mut dev), None);
+        assert_eq!(v0_kernel_mounts(&mut dev), None);
+        assert_eq!(Volume::mount(&mut dev, &mut big).unwrap().files().count(), NARROW_FILES + 1);
+        // Between the two, the narrow limit is four or two blocks.
+        for (size, narrow) in [(1024, 4), (2048, 2)] {
+            let mut dev = Mem::new(32, size);
+            let mut big = vec![0u8; size];
+            format(&mut dev, &mut big).unwrap();
+            let mut volume = Volume::mount(&mut dev, &mut big).unwrap();
+            empty_files(&mut dev, &mut volume, &mut big, NARROW_FILES);
+            assert_eq!(volume.directory_blocks, narrow);
+            assert_eq!(narrow_kernel_mounts(&mut dev), Some(volume.generation()));
+            let before = volume.generation();
+            dev.writes.clear();
+            volume.write(&mut dev, &mut big, "one more", &[]).unwrap();
+            assert_eq!(dev.writes.len(), 1 + (narrow as usize + 1) + 1, "{size}");
+            assert_eq!(volume.generation(), before + 2, "{size}");
+            assert_eq!(narrow_kernel_mounts(&mut dev), None, "{size}");
+            assert_eq!(Volume::mount(&mut dev, &mut big).unwrap().files().count(), NARROW_FILES + 1);
+        }
+    }
+
+    #[test]
+    fn power_cut_at_every_write_of_the_first_wide_directory() {
+        let setup = |dev: &mut Mem, v: &mut Volume, s: &mut [u8]| {
+            empty_files(dev, v, s, NARROW_FILES);
+        };
+        let grow = |d: &mut Mem, v: &mut Volume, s: &mut [u8]| v.write(d, s, "one more", &[]);
+        let writes = power_cut_through_a_seal(setup, grow, narrow_kernel_mounts);
+        assert_eq!(writes, 1 + 9 + 1);
+        // A flat volume of 512-byte blocks is also read by a kernel from
+        // before ADR-0209 until the seal.
+        let writes = power_cut_through_a_seal(setup, grow, pre_tree_kernel_mounts);
+        assert_eq!(writes, 1 + 9 + 1);
+    }
+
+    /// Power lost after the seal leaves the volume mounting the sealed copy:
+    /// the narrow kernel already cannot read it, so growing from there needs
+    /// no second seal, and shrinking writes no `WIDE` bit.
+    #[test]
+    fn a_volume_mounted_from_its_seal_is_not_sealed_twice() {
+        let (mut dev, mut volume, mut scratch) = fresh(48);
+        empty_files(&mut dev, &mut volume, &mut scratch, NARROW_FILES);
+        let before = volume.generation();
+        let mut cut = dev.clone();
+        let mut cut_volume = Volume::mount(&mut cut, &mut scratch).unwrap();
+        // The power goes after the seal, at the first directory block.
+        cut.writes_left = Some(1);
+        assert_eq!(cut_volume.write(&mut cut, &mut scratch, "one more", &[]), Err(Error::Io));
+        // The volume that met the error knows its committed slot is the
+        // seal, and grows from there with no second seal either.
+        let mut again = cut.clone();
+        again.fail_read = None;
+        again.writes.clear();
+        cut_volume.write(&mut again, &mut scratch, "one more", &[]).unwrap();
+        assert_eq!(again.writes.len(), 10);
+        assert_eq!(narrow_kernel_mounts(&mut again), None);
+        let mut sealed = Volume::mount(&mut cut, &mut scratch).unwrap();
+        assert_eq!(sealed.generation(), before + 1);
+        assert!(sealed.wide && sealed.tree);
+        assert_eq!(sealed.files().count(), NARROW_FILES);
+        assert_eq!(narrow_kernel_mounts(&mut cut), Some(before));
+        cut.fail_read = None;
+        cut.writes.clear();
+        sealed.write(&mut cut, &mut scratch, "one more", &[]).unwrap();
+        // Nine directory blocks and the commit; the commit goes over the
+        // old state, the one slot the narrow kernel read.
+        assert_eq!(cut.writes.len(), 10);
+        assert_eq!(sealed.generation(), before + 2);
+        assert_eq!(narrow_kernel_mounts(&mut cut), None);
+        // From the sealed copy again, a change that stays narrow commits
+        // without `WIDE`, and the narrow kernel mounts it.
+        let mut cut = dev.clone();
+        let mut cut_volume = Volume::mount(&mut cut, &mut scratch).unwrap();
+        cut.writes_left = Some(1);
+        assert_eq!(cut_volume.write(&mut cut, &mut scratch, "one more", &[]), Err(Error::Io));
+        let mut sealed = Volume::mount(&mut cut, &mut scratch).unwrap();
+        cut.fail_read = None;
+        sealed.remove(&mut cut, &mut scratch, "f0").unwrap();
+        assert_eq!(u32_at(&committed_super(&mut cut, &sealed), 20) & WIDE, 0);
+        assert_eq!(narrow_kernel_mounts(&mut cut), Some(sealed.generation()));
     }
 }

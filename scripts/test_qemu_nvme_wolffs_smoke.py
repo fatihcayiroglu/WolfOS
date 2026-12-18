@@ -610,7 +610,7 @@ class Validator(unittest.TestCase):
         disk[:BLOCK] = superblock(2, crc=zlib.crc32(bytes(raw) + bytes(BLOCK)))
         with self.assertRaises(v.Corrupt):
             v.read_volume(bytes(disk))
-        # More blocks than 64 entries need is not a superblock at all.
+        # More blocks than MAX_FILES entries need is not a superblock at all.
         disk[:BLOCK] = superblock(v.MAX_DIRECTORY_BLOCKS)
         with self.assertRaises(v.Corrupt):
             v.read_volume(bytes(disk))
@@ -687,6 +687,34 @@ class Validator(unittest.TestCase):
         self.assertEqual(v.flushes_before(["seal", "directory", "super"], 3), 3)
         self.assertEqual(v.flushes_before(["data", "data", "directory", "super"], 2), 0)
         self.assertEqual(struct.unpack_from("<I", v.plan_block(9, 0, 0, "nothing"), 24)[0], 2)
+
+    def test_the_reader_takes_a_wide_seal_and_an_older_kernel_does_not(self):
+        # ADR-0220: WIDE in the newest slot seals the volume against
+        # kernels that read at most 64 entries; this kernel masks it off.
+        _, _, _, _, after = self.tree_boot(11)
+        generation, slot, files, _, dirs, _ = v.read_tree(after)
+        wide = bytearray(after)
+        raw = wide[slot * BLOCK:(slot + 1) * BLOCK]
+        head = bytearray(raw[:48])
+        word = struct.unpack_from("<I", head, 20)[0]
+        struct.pack_into("<I", head, 20, word | v.WIDE)
+        wide[slot * BLOCK:slot * BLOCK + 52] = bytes(head) + struct.pack("<I", zlib.crc32(bytes(head)))
+        self.assertEqual(v.read_tree(bytes(wide))[:5], (generation, slot, files, v.read_tree(after)[3], dirs))
+        self.assertEqual(v.MAX_FILES, 128)
+        self.assertEqual(v.MAX_DIRECTORY_BLOCKS, 16)
+        # A flat volume's newest slot, readable by an older kernel until it
+        # carries WIDE or names more than 64 entries.
+        _, _, _, _, flat = self.tree_boot(9)
+        generation, slot, files, _, _, _ = v.read_tree(flat, older=True)
+        for edit in (lambda h: struct.pack_into("<I", h, 20, struct.unpack_from("<I", h, 20)[0] | v.WIDE),
+                     lambda h: struct.pack_into("<I", h, 44, 65)):
+            sealed = bytearray(flat)
+            for at in (0, 1):
+                head = bytearray(sealed[at * BLOCK:at * BLOCK + 48])
+                edit(head)
+                sealed[at * BLOCK:at * BLOCK + 52] = bytes(head) + struct.pack("<I", zlib.crc32(bytes(head)))
+            with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
+                v.read_tree(bytes(sealed), older=True)
 
     def test_the_reader_refuses_bad_volumes(self):
         with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):

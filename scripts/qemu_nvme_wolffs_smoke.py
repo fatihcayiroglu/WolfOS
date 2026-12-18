@@ -63,11 +63,17 @@ SERIAL = "wolfos-fs0"
 MAGIC = b"WOLFFS01"
 PLAN_MAGIC = b"WOLFCTL1"
 ENTRY = 64
-MAX_FILES = 64
+MAX_FILES = 128
 MAX_DIRECTORY_BLOCKS = MAX_FILES * ENTRY // BLOCK
+# What kernels from before ADR-0220 read.
+NARROW_FILES = 64
+NARROW_DIRECTORY_BLOCKS = NARROW_FILES * ENTRY // BLOCK
 # Bit 31 of the directory-length word: the slot holds directories, or seals
 # the volume against kernels from before them (ADR-0209).
 TREE = 1 << 31
+# Bit 30: the slot seals the volume against kernels that read at most
+# NARROW_FILES entries (ADR-0220).
+WIDE = 1 << 30
 
 TEARS = ["nothing", "first_half", "second_half", "garbage", "whole"]
 
@@ -194,8 +200,8 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
 def read_tree(disk: bytes, older: bool = False):
     """(generation, slot, files by path, blocks in use, directories, TREE)
     of the committed state. With `older`, as a kernel from before
-    directories reads it: slots with TREE are skipped and entries must be
-    plain root files. Raises Corrupt if nothing can be mounted."""
+    directories reads it: slots with TREE or WIDE, or past 64 entries
+    (ADR-0220), are skipped and entries must be plain root files. Raises Corrupt if nothing can be mounted."""
     best = None
     for slot in (0, 1):
         raw = disk[slot * BLOCK:(slot + 1) * BLOCK]
@@ -208,9 +214,10 @@ def read_tree(disk: bytes, older: bool = False):
         generation, size, word, blocks, directory, dir_crc, files = struct.unpack_from(
             "<QIIQQII", raw, 8)
         tree = bool(word & TREE)
-        if tree and older:
+        if older and (word & (TREE | WIDE) or word + 1 > NARROW_DIRECTORY_BLOCKS
+                      or files > NARROW_FILES):
             continue
-        span = (word & ~TREE) + 1
+        span = (word & ~(TREE | WIDE)) + 1
         if size != BLOCK or not 3 <= blocks <= VOLUME_BLOCKS or span > MAX_DIRECTORY_BLOCKS:
             continue
         if not 2 <= directory or directory + span > blocks or files > MAX_FILES:
