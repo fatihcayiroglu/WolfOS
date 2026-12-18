@@ -162,25 +162,21 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         if self.open.iter().any(|o| o.used) {
             return Err(DataError::Busy);
         }
-        self.volume = None;
         self.stale = false;
         let size = dev.block_size().min(SCRATCH);
-        let volume = Volume::mount(dev, &mut self.scratch[..size])?;
-        let generation = volume.generation();
-        self.volume = Some(volume);
-        Ok(generation)
+        // Read straight into the mount table: no copy of the directory on
+        // the stack (ADR-0221).
+        Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
+        Ok(self.volume.as_ref().map_or(0, Volume::generation))
     }
 
     /// Read the disk again after `Fs(Remount)`. Open descriptors keep their
     /// copies; the next `sync` of a dirty one stores it again.
     pub fn remount(&mut self, dev: &mut impl Disk) -> Result<u64, DataError> {
-        self.volume = None;
         let size = dev.block_size().min(SCRATCH);
-        let volume = Volume::mount(dev, &mut self.scratch[..size])?;
-        let generation = volume.generation();
-        self.volume = Some(volume);
+        Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
         self.stale = false;
-        Ok(generation)
+        Ok(self.volume.as_ref().map_or(0, Volume::generation))
     }
 
     pub fn generation(&self) -> Option<u64> {

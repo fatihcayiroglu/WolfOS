@@ -710,6 +710,25 @@ pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
 
 impl Volume {
     pub fn mount(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<Self, Error> {
+        let mut volume = None;
+        Self::mount_into(&mut volume, dev, scratch)?;
+        volume.ok_or(Error::Corrupt)
+    }
+
+    /// `mount`, into storage the caller already holds, such as a mount
+    /// table: the directory is read straight into `volume`, so nothing the
+    /// size of the directory is copied or moved on the way (ADR-0221).
+    /// `volume` is `None` unless the mount succeeds.
+    pub fn mount_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
+        *volume = None;
+        let result = Self::read_into(volume, dev, scratch);
+        if result.is_err() {
+            *volume = None;
+        }
+        result
+    }
+
+    fn read_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         let (size, blocks) = check_geometry(dev, scratch)?;
         let mut newest: Option<(Super, u64)> = None;
         for slot in 0..SLOTS {
@@ -721,11 +740,23 @@ impl Volume {
             }
         }
         let (sb, slot) = newest.ok_or(Error::NotFormatted)?;
-        let mut entries = Table::EMPTY;
+        let volume = volume.insert(Self {
+            block_size: size,
+            blocks: sb.blocks,
+            generation: sb.generation,
+            slot,
+            directory: sb.directory,
+            directory_blocks: sb.directory_blocks,
+            entries: Table::EMPTY,
+            tree: sb.tree,
+            wide: sb.wide,
+            stale: false,
+        });
         let mut files = 0u32;
         let mut crc = !0u32;
         let per = per_block(size);
-        for (block, chunk) in entries
+        for (block, chunk) in volume
+            .entries
             .0
             .chunks_mut(per)
             .take(sb.directory_blocks as usize)
@@ -742,28 +773,16 @@ impl Volume {
         // The checksum covers every block before any entry is trusted, and
         // a directory longer than its last used entry is not one a commit
         // writes.
-        if !crc != sb.directory_crc || directory_blocks(&entries, size) != sb.directory_blocks {
+        if !crc != sb.directory_crc || directory_blocks(&volume.entries, size) != sb.directory_blocks {
             return Err(Error::Corrupt);
         }
-        let volume = Self {
-            block_size: size,
-            blocks: sb.blocks,
-            generation: sb.generation,
-            slot,
-            directory: sb.directory,
-            directory_blocks: sb.directory_blocks,
-            entries,
-            tree: sb.tree,
-            wide: sb.wide,
-            stale: false,
-        };
         // A volume with a directory or an extent record must say so where an
         // older kernel will refuse it. `TREE` without one is a seal (see
         // `commit`).
-        if files != sb.files || (needs_tree(&entries) && !sb.tree) || !volume.consistent() {
+        if files != sb.files || (needs_tree(&volume.entries) && !sb.tree) || !volume.consistent() {
             return Err(Error::Corrupt);
         }
-        Ok(volume)
+        Ok(())
     }
 
     /// Every run inside the data area, a file's runs adding up to its size
@@ -1231,9 +1250,11 @@ impl Volume {
         let count = blocks_for(data.len() as u64, self.block_size);
         let mut runs = [(0u64, 0u64); MAX_RUNS];
         let mut taken = self.place(count, (0, 0), &mut runs)?;
-        let mut placed = entries;
-        put_file(&mut placed, index, file, &runs[..taken])?;
-        let mut directory_count = directory_blocks(&placed, self.block_size);
+        // One working copy of the directory: a second placement takes the
+        // first one's records out again rather than starting from a copy
+        // (ADR-0221).
+        put_file(&mut entries, index, file, &runs[..taken])?;
+        let mut directory_count = directory_blocks(&entries, self.block_size);
         let mut directory = self.allocate(directory_count, &runs[..taken]);
         if directory.is_none() && taken != 0 {
             // The runs took the room the directory needed: keep a run for it
@@ -1241,16 +1262,15 @@ impl Volume {
             // directory may need less of that run, never more.
             let keep = self.allocate(directory_count, &[]).ok_or(Error::NoSpace)?;
             taken = self.place(count, (keep, directory_count), &mut runs)?;
-            placed = entries;
-            put_file(&mut placed, index, file, &runs[..taken])?;
-            let needed = directory_blocks(&placed, self.block_size);
+            clear_records(&mut entries, index);
+            put_file(&mut entries, index, file, &runs[..taken])?;
+            let needed = directory_blocks(&entries, self.block_size);
             if needed <= directory_count {
                 directory = Some(keep);
                 directory_count = needed;
             }
         }
         let directory = directory.ok_or(Error::NoSpace)?;
-        let entries = placed;
         let blocks = runs[..taken].iter().flat_map(|&(first, count)| first..first + count);
         for (chunk, lba) in data.chunks(self.block_size).zip(blocks) {
             scratch.fill(0);
@@ -3416,6 +3436,86 @@ mod tests {
 
     /// The directory a volume holds, and each working copy a change makes,
     /// is the directory's bytes on disk and little more (ADR-0219).
+    #[test]
+    fn a_second_placement_in_the_same_copy_matches_a_fresh_copy() {
+        // `write` places a file twice in one working copy, taking the first
+        // placement's records out in between (ADR-0221). Whatever the table
+        // and the two placements, that ends where placing once into a fresh
+        // copy of the table ends.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let runs = |rnd: &mut dyn FnMut(u64) -> u64| {
+            let n = rnd(MAX_RUNS as u64 + 1) as usize;
+            let mut r = [(0u64, 0u64); MAX_RUNS];
+            for (i, run) in r.iter_mut().enumerate().take(n) {
+                *run = (100 + 10 * i as u64, 1 + rnd(4));
+            }
+            (r, n)
+        };
+        let (mut fewer, mut full) = (0, 0);
+        for _ in 0..20_000 {
+            let mut base = Table::EMPTY;
+            let fill = 90 + rnd(11);
+            for slot in 0..MAX_FILES {
+                if rnd(100) < fill {
+                    base.set(slot, &named(&format!("f{slot}"), 0));
+                }
+            }
+            let index = rnd(MAX_FILES as u64) as usize;
+            if rnd(2) == 0 {
+                base.set(index, &Entry::EMPTY);
+            }
+            clear_records(&mut base, index);
+            let file = Entry { size: 1, ..named("x", 0) };
+            let (first, n1) = runs(&mut rnd);
+            let (second, n2) = runs(&mut rnd);
+            let mut fresh = base;
+            let expected = put_file(&mut fresh, index, file, &second[..n2]);
+            let mut same = base;
+            if put_file(&mut same, index, file, &first[..n1]).is_err() {
+                continue;
+            }
+            clear_records(&mut same, index);
+            let got = put_file(&mut same, index, file, &second[..n2]);
+            assert_eq!(got, expected);
+            if got.is_ok() {
+                assert_eq!(same, fresh);
+            } else {
+                full += 1;
+            }
+            let records = |n: usize| n.saturating_sub(1).div_ceil(RUNS_PER_RECORD);
+            fewer += usize::from(records(n2) < records(n1));
+        }
+        assert!(fewer > 1000 && full > 0, "{fewer} {full}");
+    }
+
+    #[test]
+    fn mount_into_holds_a_volume_only_when_the_mount_succeeds() {
+        let (mut dev, mut volume, mut scratch) = fresh(64);
+        volume.mkdir(&mut dev, &mut scratch, "d").unwrap();
+        volume.write(&mut dev, &mut scratch, "d/f", &[1; 700]).unwrap();
+        let mut slot = None;
+        Volume::mount_into(&mut slot, &mut dev, &mut scratch).unwrap();
+        let mounted = slot.as_ref().unwrap();
+        assert_eq!(mounted.entries, volume.entries);
+        assert_eq!(mounted.generation(), volume.generation());
+        assert_eq!(Volume::mount(&mut dev, &mut scratch).unwrap().entries, volume.entries);
+        // A failed mount leaves nothing behind, whatever was there.
+        let mut blank = Mem::new(64, 512);
+        assert_eq!(Volume::mount_into(&mut slot, &mut blank, &mut scratch), Err(Error::NotFormatted));
+        assert!(slot.is_none());
+        Volume::mount_into(&mut slot, &mut dev, &mut scratch).unwrap();
+        let directory = volume.directory;
+        dev.block(directory)[3] ^= 1;
+        assert_eq!(Volume::mount_into(&mut slot, &mut dev, &mut scratch), Err(Error::Corrupt));
+        assert!(slot.is_none());
+    }
+
     #[test]
     fn the_directory_in_memory_is_its_bytes_on_disk() {
         assert_eq!(core::mem::size_of::<Table>(), MAX_FILES * ENTRY_BYTES);
