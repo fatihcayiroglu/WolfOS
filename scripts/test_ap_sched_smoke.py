@@ -58,6 +58,7 @@ def log(cpus=4, cpu_rows=None, task_rows=None, ok_overrides=None, extra_before_o
         "WOLFOS_AP_SCHED_WAKE task=0 blocked_after=1 blocked_cpu=1 wake_cpu=2 "
         f"resume_cpu=2 parked_timer_irqs=5 frozen_steps=10 final_steps={task_rows[0]['steps']}"
     )
+    lines.append(f"WOLFOS_AP_SCHED_STALE rejected={TOTAL - TASKS}")
     if extra_before_ok:
         lines.append(extra_before_ok)
     ok = dict(
@@ -112,6 +113,18 @@ class ApSchedEvidenceTests(unittest.TestCase):
             cpu_rows, task_rows = plan(4)
             task_rows[2][key] = value
             self.assertIsNotNone(check_evidence(log(4, cpu_rows, task_rows), 4), key)
+
+    def test_stale_claim_evidence_is_required_exact_and_unique(self):
+        good = log(4)
+        marker = f"WOLFOS_AP_SCHED_STALE rejected={TOTAL - TASKS}"
+        for changed in (
+            good.replace(marker + "\n", ""),
+            good.replace(marker, marker + "\n" + marker),
+            good.replace(marker, f"WOLFOS_AP_SCHED_STALE rejected={TOTAL - TASKS - 1}"),
+            good.replace(marker, f"WOLFOS_AP_SCHED_STALE rejected={TOTAL - TASKS + 1}"),
+            good.replace(marker, "WOLFOS_AP_SCHED_STALE invalid"),
+        ):
+            self.assertIsNotNone(check_evidence(changed, 4))
 
     def test_wake_line_is_required_and_unique(self):
         good = log(4)

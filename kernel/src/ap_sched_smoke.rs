@@ -44,7 +44,7 @@ use crate::{
     lapic_irq_layout, lapic_timer_layout, lapic_timer_plan,
     migrating_stack_contract::{self, STACK_BYTES},
     serial,
-    smp_sched::{Pick, Sched, SchedError, TaskState, TaskWord},
+    smp_sched::{Pick, Sched, SchedError, TaskState, TaskWord, WaitTicket},
     steal_deque::StealDeque,
 };
 
@@ -160,6 +160,7 @@ struct ParkedSnapshot {
     iterations: u64,
     digest: u64,
     timer_irqs: u64,
+    ticket: WaitTicket,
 }
 
 struct ParkedCell(UnsafeCell<Option<ParkedSnapshot>>);
@@ -183,6 +184,14 @@ static FINISHED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX
 static FAILED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 static ERRORS: AtomicU64 = AtomicU64::new(0);
+// A previous dispatch is written by its exclusive owner before it queues
+// or blocks the task, then read by the CPU that claims the next dispatch.
+struct PreviousPicks(UnsafeCell<[Option<Pick>; TASKS]>);
+// SAFETY: the scheduler's release/acquire claim transfer serializes access
+// to each cell and no reader keeps a reference after giving the task back.
+unsafe impl Sync for PreviousPicks {}
+static PREVIOUS: PreviousPicks = PreviousPicks(UnsafeCell::new([None; TASKS]));
+static STALE_REJECTED: AtomicU64 = AtomicU64::new(0);
 static RETIRED: AtomicUsize = AtomicUsize::new(0);
 static SEEDED: AtomicBool = AtomicBool::new(false);
 /// APs that have run their first slice after seeding.
@@ -367,7 +376,7 @@ fn parked_snapshot() -> Option<ParkedSnapshot> {
     unsafe { *PARKED.0.get() }
 }
 
-fn record_parked() -> bool {
+fn record_parked(ticket: WaitTicket) -> bool {
     let address = CAPTURED[PARK_TASK].load(Ordering::Acquire);
     if !frame_ok(PARK_TASK, address) {
         return false;
@@ -381,6 +390,7 @@ fn record_parked() -> bool {
             iterations: ITER[PARK_TASK].load(Ordering::Acquire),
             digest: ACC[PARK_TASK].load(Ordering::Acquire),
             timer_irqs: TIMER_IRQS[SEEDER].load(Ordering::Acquire),
+            ticket,
         });
     }
     true
@@ -407,8 +417,9 @@ fn wake_parked(sched: &Sched<'_>) -> bool {
         || sched.state(PARK_TASK) != Ok(TaskState::Blocked { last: SEEDER, slices: PARK_AFTER_SLICES })
         || OWNER[PARK_TASK].load(Ordering::Acquire) != 0
         || !matches_parked(snapshot)
-        || sched.wake_blocked(WAKER, PARK_TASK, PARK_AFTER_SLICES).is_err()
-        || sched.wake_blocked(WAKER, PARK_TASK, PARK_AFTER_SLICES) != Err(SchedError::WrongState)
+        || sched.wake_blocked(WAKER, snapshot.ticket).is_err()
+        || sched.wake_blocked(WAKER, snapshot.ticket) != Err(SchedError::WrongState)
+        || sched.cancel_blocked(WAKER, snapshot.ticket) != Err(SchedError::WrongState)
     {
         return false;
     }
@@ -527,12 +538,12 @@ pub extern "C" fn wolfos_ap_migrate_timer_irq_dispatch(frame: *const KernelTrapF
 
 /// Run one slice of `pick` on `cpu`, IF=0 on entry and exit.
 fn run_slice(cpu: usize, pick: &Pick) -> bool {
-    let task = pick.task;
+    let task = pick.task();
     if OWNER[task].compare_exchange(0, cpu + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
         bad(BAD_CLAIM);
         return false;
     }
-    let resume = if pick.slices == 0 {
+    let resume = if pick.slices() == 0 {
         None
     } else {
         let saved = CAPTURED[task].load(Ordering::Acquire);
@@ -623,7 +634,7 @@ fn one_slice(cpu: usize, sched: &Sched<'_>) -> Option<bool> {
     };
     STEALS[cpu].fetch_add(u64::from(pick.stolen), Ordering::Relaxed);
     MIGRATIONS[cpu].fetch_add(u64::from(pick.migrated), Ordering::Relaxed);
-    let resuming_parked = pick.task == PARK_TASK && pick.slices == PARK_AFTER_SLICES;
+    let resuming_parked = pick.task() == PARK_TASK && pick.slices() == PARK_AFTER_SLICES;
     if resuming_parked
         && (cpu == SEEDER || !pick.migrated || pick.last != SEEDER
             || !parked_snapshot().is_some_and(matches_parked))
@@ -631,27 +642,57 @@ fn one_slice(cpu: usize, sched: &Sched<'_>) -> Option<bool> {
         bad(BAD_BLOCK);
         return None;
     }
+    // This CPU owns precisely this dispatch. Replaying the previous claim
+    // must not release the current task even if it returned to the same AP.
+    let previous = unsafe { (*PREVIOUS.0.get())[pick.task()] };
+    if let Some(old) = previous {
+        if pick.slices() != old.slices() + 1
+            || sched.preempted(cpu, &old) != Err(SchedError::WrongState)
+            || sched.block(cpu, &old) != Err(SchedError::WrongState)
+            || sched.retire(cpu, &old) != Err(SchedError::WrongState)
+            || sched.state(pick.task()) != Ok(TaskState::Running { cpu, slices: pick.slices() })
+        {
+            bad(BAD_SCHED);
+            return None;
+        }
+        STALE_REJECTED.fetch_add(1, Ordering::Relaxed);
+    } else if pick.slices() != 0 {
+        bad(BAD_SCHED);
+        return None;
+    }
     if !run_slice(cpu, &pick) {
         return None;
     }
+    // Publish the old dispatch before the next queue token becomes visible.
+    unsafe { (*PREVIOUS.0.get())[pick.task()] = Some(pick); }
     if resuming_parked && RESUMED_ON.compare_exchange(0, cpu, Ordering::AcqRel, Ordering::Acquire).is_err() {
         bad(BAD_BLOCK);
         return None;
     }
-    let given = if pick.task == PARK_TASK && pick.slices + 1 == PARK_AFTER_SLICES {
-        if cpu != SEEDER || !record_parked() {
+    let given = if pick.task() == PARK_TASK && pick.slices() + 1 == PARK_AFTER_SLICES {
+        if cpu != SEEDER {
             bad(BAD_BLOCK);
             return None;
         }
-        sched.block(cpu, pick.task)
-    } else if pick.slices + 1 >= SLICES {
-        sched.retire(cpu, pick.task).inspect(|_| {
+        let Ok(ticket) = sched.block(cpu, &pick) else {
+            bad(BAD_BLOCK);
+            return None;
+        };
+        // Only WAKER after SEEDED can release this wait. Its snapshot
+        // includes the exact ticket produced by the live dispatch.
+        if !record_parked(ticket) {
+            bad(BAD_BLOCK);
+            return None;
+        }
+        Ok(ticket.completed_slices())
+    } else if pick.slices() + 1 >= SLICES {
+        sched.retire(cpu, &pick).inspect(|_| {
             RETIRED.fetch_add(1, Ordering::AcqRel);
         })
     } else {
-        sched.preempted(cpu, pick.task)
+        sched.preempted(cpu, &pick)
     };
-    if given != Ok(pick.slices + 1) {
+    if given != Ok(pick.slices() + 1) {
         bad(BAD_SCHED);
         return None;
     }
@@ -924,6 +965,7 @@ pub fn verify_bsp(bsp: u32, cpus: &[&MpInfo]) -> bool {
         return fail("missing_wake_or_progress");
     }
     let good = tasks_ok == TASKS
+        && STALE_REJECTED.load(Ordering::Acquire) == total - TASKS as u64
         && slices == total
         && irqs == total
         && counts_match
@@ -948,6 +990,10 @@ pub fn verify_bsp(bsp: u32, cpus: &[&MpInfo]) -> bool {
     serial::write_fmt(format_args!(
         "WOLFOS_AP_SCHED_WAKE task={} blocked_after={} blocked_cpu={} wake_cpu={} resume_cpu={} parked_timer_irqs={} frozen_steps={} final_steps={}\n",
         PARK_TASK, PARK_AFTER_SLICES, SEEDER, WAKER, resume_cpu, parked_irqs, parked.iterations, final_steps,
+    ));
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_SCHED_STALE rejected={}\n",
+        STALE_REJECTED.load(Ordering::Acquire),
     ));
     serial::write_fmt(format_args!(
         "WOLFOS_AP_SCHED_OK cpus={} aps={} thieves={} tasks={} slices={} timer_irqs={} steals={} migrations={} task_hops={} tasks_moved={} empty_slices={} pushes={} tasks_ok={} owner_conflicts=0 xmm_bad=0 cookie_bad=0 queues_empty=1 bsp_ran=0 bsp_if=0 unexpected_ipi=0 spurious=0\n",

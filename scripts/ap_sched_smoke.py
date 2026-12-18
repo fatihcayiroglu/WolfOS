@@ -42,6 +42,7 @@ WAKE = re.compile(
     r"wake_cpu=([0-9]+) resume_cpu=([0-9]+) parked_timer_irqs=([0-9]+) "
     r"frozen_steps=([0-9]+) final_steps=([0-9]+)\r?$"
 )
+STALE = re.compile(r"(?m)^WOLFOS_AP_SCHED_STALE rejected=([0-9]+)\r?$")
 OK = re.compile(
     r"(?m)^WOLFOS_AP_SCHED_OK cpus=([0-9]+) aps=([0-9]+) thieves=([0-9]+) tasks=6 "
     r"slices=([0-9]+) timer_irqs=([0-9]+) steals=([0-9]+) migrations=([0-9]+) "
@@ -76,6 +77,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
     for name, pattern, marker in (
         ("begin", BEGIN, "WOLFOS_AP_SCHED_BEGIN"),
         ("wake", WAKE, "WOLFOS_AP_SCHED_WAKE"),
+        ("stale", STALE, "WOLFOS_AP_SCHED_STALE"),
         ("ok", OK, "WOLFOS_AP_SCHED_OK"),
     ):
         # Count bare markers too, so an extra malformed copy cannot hide.
@@ -92,13 +94,16 @@ def check_evidence(output: str, cpus: int) -> str | None:
         return f"expected exactly one AP boot line for {cpus} CPUs with BSP {BSP}"
     begin = BEGIN.search(output)
     wake = WAKE.search(output)
+    stale = STALE.search(output)
     ok = OK.search(output)
     boot = output.find("WOLFOS_BOOT_OK")
     order = [output.find(smp_marker), begin.start()]
     order += [line.start() for line in tasks] + [line.start() for line in lines]
-    order += [wake.start(), ok.start(), boot]
+    order += [wake.start(), stale.start(), ok.start(), boot]
     if boot < 0 or order != sorted(order):
         return "evidence lines are missing or out of order"
+    if int(stale.group(1)) != TOTAL - TASKS:
+        return "not every resumed slice rejected the earlier dispatch claim"
     if tuple(map(int, begin.groups())) != (cpus, aps, thieves):
         return f"proof ran with {begin.group(1)} CPUs, QEMU had {cpus}"
 

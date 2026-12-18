@@ -11,7 +11,8 @@
 //! one CPU, Blocked without a queue token, or Done. Taking a token claims
 //! the task with a compare-and-swap from Queued to Running. Only the CPU that
 //! holds the claim can give the task back, block it or retire it. A
-//! token taken twice, a task given back by a CPU that does not run it, or
+//! token from an earlier slice, a stale running claim, a task given back
+//! by a CPU that does not run it, or
 //! a deque push that does not fit all fail closed with an error instead of
 //! letting two CPUs share one task.
 //!
@@ -20,8 +21,12 @@
 //! CPU wrote before `preempted` (the saved frame, the saved x87/SSE image)
 //! is visible to the CPU that claims the task next.
 //! Waking a blocked task publishes one token on the waking CPU's deque.
-//! The completed-slice count identifies the exact blocked wait, so a
-//! duplicate or late wake cannot release a subsequent wait by that task.
+//! A queue token names both the task and its completed-slice count.
+//! The running claim retains that count and the claiming CPU. An old
+//! claim cannot preempt, block or retire a later slice, even on the
+//! same CPU. A wait ticket identifies one blocked wait; duplicate or
+//! late wake/cancellation cannot affect another wait by the task.
+//! Slots are admitted once and not recycled in this scheduler.
 //!
 //! No interrupts, locks or allocation. A deque holds at most one token per
 //! task, so `new` refuses more tasks than a deque's capacity and a push can
@@ -106,7 +111,7 @@ pub enum SchedError {
 /// A task this CPU now runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Pick {
-    pub task: usize,
+    task: usize,
     /// Taken from another CPU's queue.
     pub stolen: bool,
     /// Last ran on another CPU: its saved context moves to this one.
@@ -114,7 +119,25 @@ pub struct Pick {
     /// The CPU it last ran on, or NO_CPU.
     pub last: usize,
     /// Slices it had completed before this one.
-    pub slices: u32,
+    slices: u32,
+    cpu: usize,
+}
+
+impl Pick {
+    pub fn task(&self) -> usize { self.task }
+    pub fn slices(&self) -> u32 { self.slices }
+}
+
+/// Identifies one blocked wait. The caller must still authenticate the
+/// event or cancellation request before acting on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WaitTicket {
+    task: usize,
+    slices: u32,
+}
+
+impl WaitTicket {
+    pub fn completed_slices(&self) -> u32 { self.slices }
 }
 
 pub struct Sched<'a> {
@@ -122,8 +145,10 @@ pub struct Sched<'a> {
     tasks: &'a [TaskWord],
 }
 
-const fn token(task: usize) -> u64 {
-    task as u64 + 1
+// The low word is a nonzero task index; the high word identifies the
+// exact queue publication. CAPACITY is far below u32::MAX.
+const fn token(task: usize, slices: u32) -> u64 {
+    ((slices as u64) << 32) | (task as u64 + 1)
 }
 
 impl<'a> Sched<'a> {
@@ -174,7 +199,7 @@ impl<'a> Sched<'a> {
         word.0.compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| SchedError::WrongState)?;
         if kind(next) == QUEUED {
-            if let Err(error) = self.deques[cpu].push(cpu, token(task)) {
+            if let Err(error) = self.deques[cpu].push(cpu, token(task, slices_of(next))) {
                 // A failed push never publishes a token, so no picker
                 // can have claimed the task from this QUEUED state.
                 word.0.store(previous, Ordering::Release);
@@ -203,10 +228,10 @@ impl<'a> Sched<'a> {
     }
 
     fn claim(&self, cpu: usize, taken: u64, stolen: bool) -> Result<Pick, SchedError> {
-        let task = taken.checked_sub(1).ok_or(SchedError::BadToken)? as usize;
+        let task = (taken as u32).checked_sub(1).ok_or(SchedError::BadToken)? as usize;
         let word = self.word(task).map_err(|_| SchedError::BadToken)?;
         let seen = word.0.load(Ordering::Acquire);
-        if kind(seen) != QUEUED {
+        if kind(seen) != QUEUED || slices_of(seen) != (taken >> 32) as u32 {
             return Err(SchedError::WrongState);
         }
         let last = cpu_of(seen);
@@ -214,47 +239,58 @@ impl<'a> Sched<'a> {
         word.0
             .compare_exchange(seen, pack(RUNNING, cpu, slices), Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| SchedError::WrongState)?;
-        Ok(Pick { task, stolen, migrated: last != NO_CPU && last != cpu, last, slices })
+        Ok(Pick { task, stolen, migrated: last != NO_CPU && last != cpu, last, slices, cpu })
     }
 
-    fn give_back(&self, cpu: usize, task: usize, next: u64) -> Result<u32, SchedError> {
+    fn give_back(&self, cpu: usize, pick: &Pick, next: u64) -> Result<u32, SchedError> {
         self.check_cpu(cpu)?;
-        let word = self.word(task)?;
-        let seen = word.0.load(Ordering::Acquire);
-        if kind(seen) != RUNNING || cpu_of(seen) != cpu {
+        let word = self.word(pick.task)?;
+        // The CPU must own precisely this dispatch, not just this slot.
+        let seen = pack(RUNNING, cpu, pick.slices);
+        if pick.cpu != cpu || word.0.load(Ordering::Acquire) != seen {
             return Err(SchedError::WrongState);
         }
-        let slices = slices_of(seen).checked_add(1).ok_or(SchedError::WrongState)?;
-        self.publish(cpu, task, seen, pack(next, cpu, slices))?;
+        let slices = pick.slices.checked_add(1).ok_or(SchedError::WrongState)?;
+        self.publish(cpu, pick.task, seen, pack(next, cpu, slices))?;
         Ok(slices)
     }
 
-    /// `cpu` stopped running `task` at the end of a slice: queue it on
-    /// `cpu`. Returns the task's completed slices.
-    pub fn preempted(&self, cpu: usize, task: usize) -> Result<u32, SchedError> {
-        self.give_back(cpu, task, QUEUED)
+    /// The caller has stopped this exact dispatch and saved its context.
+    pub fn preempted(&self, cpu: usize, pick: &Pick) -> Result<u32, SchedError> {
+        self.give_back(cpu, pick, QUEUED)
     }
 
-    /// Park a task after `cpu` has stopped it and saved its context.
-    /// The returned completed-slice count identifies this blocked wait.
-    pub fn block(&self, cpu: usize, task: usize) -> Result<u32, SchedError> {
-        self.give_back(cpu, task, BLOCKED)
+    /// Park this exact dispatch after the caller has stopped the task
+    /// and saved its context. The ticket names the resulting wait.
+    pub fn block(&self, cpu: usize, pick: &Pick) -> Result<WaitTicket, SchedError> {
+        let slices = self.give_back(cpu, pick, BLOCKED)?;
+        Ok(WaitTicket { task: pick.task, slices })
     }
 
-    /// Wake the task waiting after `blocked_at` completed slices. `cpu`
-    /// must be the calling CPU, whose deque receives the task.
-    pub fn wake_blocked(&self, cpu: usize, task: usize, blocked_at: u32) -> Result<(), SchedError> {
+    /// Wake this exact blocked wait. The calling CPU owns its deque.
+    pub fn wake_blocked(&self, cpu: usize, ticket: WaitTicket) -> Result<(), SchedError> {
+        self.finish_wait(cpu, ticket, QUEUED)
+    }
+
+    /// Retire this exact blocked wait without requeuing it. A cancellation
+    /// is not another timer slice. The caller must arrange resource cleanup
+    /// separately, after proving that every CPU/device reference is gone.
+    pub fn cancel_blocked(&self, cpu: usize, ticket: WaitTicket) -> Result<(), SchedError> {
+        self.finish_wait(cpu, ticket, DONE)
+    }
+
+    fn finish_wait(&self, cpu: usize, ticket: WaitTicket, next: u64) -> Result<(), SchedError> {
         self.check_cpu(cpu)?;
-        let seen = self.word(task)?.0.load(Ordering::Acquire);
-        if kind(seen) != BLOCKED || slices_of(seen) != blocked_at {
+        let seen = self.word(ticket.task)?.0.load(Ordering::Acquire);
+        if kind(seen) != BLOCKED || slices_of(seen) != ticket.slices {
             return Err(SchedError::WrongState);
         }
-        self.publish(cpu, task, seen, pack(QUEUED, cpu_of(seen), blocked_at))
+        self.publish(cpu, ticket.task, seen, pack(next, cpu_of(seen), ticket.slices))
     }
 
-    /// `cpu` ran `task`'s last slice: it is never queued again.
-    pub fn retire(&self, cpu: usize, task: usize) -> Result<u32, SchedError> {
-        self.give_back(cpu, task, DONE)
+    /// The caller has stopped this exact dispatch for the final time.
+    pub fn retire(&self, cpu: usize, pick: &Pick) -> Result<u32, SchedError> {
+        self.give_back(cpu, pick, DONE)
     }
 
     /// Tokens queued on `cpu`'s deque, exact only when nothing runs.
@@ -310,7 +346,7 @@ mod tests {
             let pick = s.pick(0).unwrap().unwrap();
             assert!(!pick.stolen && !pick.migrated);
             order.push(pick.task);
-            s.preempted(0, pick.task).unwrap();
+            s.preempted(0, &pick).unwrap();
         }
         assert_eq!(order, vec![0, 1, 2, 0, 1, 2, 0]);
         assert_eq!(s.state(0).unwrap(), TaskState::Queued { last: 0, slices: 3 });
@@ -326,16 +362,16 @@ mod tests {
         s.admit(1, 1).unwrap();
         // A task that never ran moves without migrating a context.
         let first = s.pick(2).unwrap().unwrap();
-        assert_eq!(first, Pick { task: 0, stolen: true, migrated: false, last: NO_CPU, slices: 0 });
-        s.preempted(2, 0).unwrap();
+        assert_eq!(first, Pick { task: 0, stolen: true, migrated: false, last: NO_CPU, slices: 0, cpu: 2 });
+        s.preempted(2, &first).unwrap();
         // CPU 1 takes its own task, then CPU 0 steals task 0 from CPU 2.
         let own = s.pick(1).unwrap().unwrap();
         assert_eq!((own.task, own.stolen), (1, false));
         let moved = s.pick(0).unwrap().unwrap();
-        assert_eq!(moved, Pick { task: 0, stolen: true, migrated: true, last: 2, slices: 1 });
+        assert_eq!(moved, Pick { task: 0, stolen: true, migrated: true, last: 2, slices: 1, cpu: 0 });
         assert_eq!(s.state(0).unwrap(), TaskState::Running { cpu: 0, slices: 1 });
         // A CPU that took a task back from its own queue did not migrate it.
-        s.preempted(0, 0).unwrap();
+        s.preempted(0, &moved).unwrap();
         let again = s.pick(0).unwrap().unwrap();
         assert_eq!((again.task, again.stolen, again.migrated), (0, false, false));
     }
@@ -354,26 +390,28 @@ mod tests {
     }
 
     #[test]
-    fn only_the_running_cpu_gives_a_task_back() {
+    fn only_the_exact_running_claim_can_give_a_task_back() {
         let d = deques(2);
         let t = words(1);
         let s = Sched::new(&d, &t).unwrap();
-        assert_eq!(s.preempted(0, 0), Err(SchedError::WrongState));
-        assert_eq!(s.retire(0, 0), Err(SchedError::WrongState));
         s.admit(0, 0).unwrap();
         assert_eq!(s.admit(0, 0), Err(SchedError::WrongState));
-        assert_eq!(s.preempted(0, 0), Err(SchedError::WrongState));
-        let pick = s.pick(1).unwrap().unwrap();
-        assert_eq!(pick.task, 0);
-        assert_eq!(s.preempted(0, 0), Err(SchedError::WrongState));
-        assert_eq!(s.retire(0, 0), Err(SchedError::WrongState));
-        assert_eq!(s.retire(1, 0), Ok(1));
-        assert_eq!(s.state(0).unwrap(), TaskState::Done { last: 1, slices: 1 });
-        assert_eq!(s.preempted(1, 0), Err(SchedError::WrongState));
-        assert_eq!(s.retire(1, 0), Err(SchedError::WrongState));
-        // Retired tasks are never queued again.
-        assert_eq!(s.pick(0).unwrap(), None);
-        assert_eq!(s.pick(1).unwrap(), None);
+        let first = s.pick(1).unwrap().unwrap();
+        assert_eq!(s.preempted(0, &first), Err(SchedError::WrongState));
+        assert_eq!(s.retire(0, &first), Err(SchedError::WrongState));
+        assert_eq!(s.preempted(1, &first), Ok(1));
+        assert_eq!(s.preempted(1, &first), Err(SchedError::WrongState));
+        let second = s.pick(1).unwrap().unwrap();
+        assert_eq!(second.slices(), 1);
+        assert_eq!(s.preempted(1, &first), Err(SchedError::WrongState));
+        assert_eq!(s.block(1, &first), Err(SchedError::WrongState));
+        assert_eq!(s.retire(1, &first), Err(SchedError::WrongState));
+        assert_eq!(s.state(0), Ok(TaskState::Running { cpu: 1, slices: 1 }));
+        assert_eq!(s.retire(1, &second), Ok(2));
+        assert_eq!(s.state(0), Ok(TaskState::Done { last: 1, slices: 2 }));
+        assert_eq!(s.retire(1, &second), Err(SchedError::WrongState));
+        assert_eq!(s.pick(0), Ok(None));
+        assert_eq!(s.pick(1), Ok(None));
     }
 
     #[test]
@@ -381,30 +419,29 @@ mod tests {
         let d = deques(2);
         let t = words(1);
         let s = Sched::new(&d, &t).unwrap();
-        assert_eq!(s.wake_blocked(1, 0, 1), Err(SchedError::WrongState));
         s.admit(0, 0).unwrap();
-        assert_eq!(s.block(0, 0), Err(SchedError::WrongState));
-        assert_eq!(s.pick(0).unwrap().unwrap().task, 0);
-        assert_eq!(s.block(1, 0), Err(SchedError::WrongState));
-        let first_wait = s.block(0, 0).unwrap();
-        assert_eq!(first_wait, 1);
+        let first = s.pick(0).unwrap().unwrap();
+        assert_eq!(s.block(1, &first), Err(SchedError::WrongState));
+        let first_wait = s.block(0, &first).unwrap();
+        assert_eq!(first_wait.completed_slices(), 1);
         assert_eq!(s.state(0), Ok(TaskState::Blocked { last: 0, slices: 1 }));
-        assert_eq!(s.retire(0, 0), Err(SchedError::WrongState));
+        assert_eq!(s.retire(0, &first), Err(SchedError::WrongState));
         assert_eq!(s.pick(0), Ok(None));
         assert_eq!(s.pick(1), Ok(None));
-
-        s.wake_blocked(1, 0, first_wait).unwrap();
-        assert_eq!(s.wake_blocked(0, 0, first_wait), Err(SchedError::WrongState));
-        assert_eq!(s.pick(1), Ok(Some(Pick { task: 0, stolen: false, migrated: true, last: 0, slices: 1 })));
-        let second_wait = s.block(1, 0).unwrap();
-        assert_eq!(second_wait, 2);
-        assert_eq!(s.wake_blocked(0, 0, first_wait), Err(SchedError::WrongState));
+        s.wake_blocked(1, first_wait).unwrap();
+        assert_eq!(s.wake_blocked(0, first_wait), Err(SchedError::WrongState));
+        let second = s.pick(1).unwrap().unwrap();
+        assert_eq!((second.task(), second.slices(), second.migrated), (0, 1, true));
+        let second_wait = s.block(1, &second).unwrap();
+        assert_eq!(second_wait.completed_slices(), 2);
+        assert_eq!(s.wake_blocked(0, first_wait), Err(SchedError::WrongState));
+        assert_eq!(s.cancel_blocked(0, first_wait), Err(SchedError::WrongState));
         assert_eq!(s.state(0), Ok(TaskState::Blocked { last: 1, slices: 2 }));
-
-        s.wake_blocked(0, 0, second_wait).unwrap();
-        assert_eq!(s.pick(0), Ok(Some(Pick { task: 0, stolen: false, migrated: true, last: 1, slices: 2 })));
-        assert_eq!(s.retire(0, 0), Ok(3));
-        assert_eq!(s.wake_blocked(1, 0, second_wait), Err(SchedError::WrongState));
+        s.wake_blocked(0, second_wait).unwrap();
+        let third = s.pick(0).unwrap().unwrap();
+        assert_eq!((third.task(), third.slices(), third.migrated), (0, 2, true));
+        assert_eq!(s.retire(0, &third), Ok(3));
+        assert_eq!(s.wake_blocked(1, second_wait), Err(SchedError::WrongState));
     }
 
     #[test]
@@ -413,26 +450,59 @@ mod tests {
         let t = words(1);
         let s = Sched::new(&d, &t).unwrap();
         s.admit(0, 0).unwrap();
-        assert_eq!(s.pick(0).unwrap().unwrap().task, 0);
-        let blocked_at = s.block(0, 0).unwrap();
-
+        let pick = s.pick(0).unwrap().unwrap();
+        let ticket = s.block(0, &pick).unwrap();
         let start = std::sync::Barrier::new(2);
         let (first, second) = thread::scope(|scope| {
             let first = scope.spawn(|| {
                 start.wait();
-                s.wake_blocked(1, 0, blocked_at)
+                s.wake_blocked(1, ticket)
             });
             let second = scope.spawn(|| {
                 start.wait();
-                s.wake_blocked(2, 0, blocked_at)
+                s.wake_blocked(2, ticket)
             });
             (first.join().unwrap(), second.join().unwrap())
         });
         assert!(matches!((first, second), (Ok(()), Err(SchedError::WrongState)) | (Err(SchedError::WrongState), Ok(()))));
         assert_eq!(s.pushed_on(1) + s.pushed_on(2), 1);
-        assert_eq!(s.pick(0).unwrap().unwrap().slices, blocked_at);
+        assert_eq!(s.pick(0).unwrap().unwrap().slices(), ticket.completed_slices());
         assert_eq!(s.pick(1), Ok(None));
         assert_eq!(s.pick(2), Ok(None));
+    }
+
+    #[test]
+    fn wake_racing_cancel_has_one_winner() {
+        for _ in 0..128 {
+            let d = deques(3);
+            let t = words(1);
+            let s = Sched::new(&d, &t).unwrap();
+            s.admit(0, 0).unwrap();
+            let pick = s.pick(0).unwrap().unwrap();
+            let ticket = s.block(0, &pick).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (wake, cancel) = thread::scope(|scope| {
+                let wake = scope.spawn(|| { barrier.wait(); s.wake_blocked(1, ticket) });
+                let cancel = scope.spawn(|| { barrier.wait(); s.cancel_blocked(2, ticket) });
+                (wake.join().unwrap(), cancel.join().unwrap())
+            });
+            match (wake, cancel) {
+                (Ok(()), Err(SchedError::WrongState)) => {
+                    let resumed = s.pick(2).unwrap().unwrap();
+                    assert_eq!(resumed.slices(), 1);
+                    assert_eq!(s.retire(2, &resumed), Ok(2));
+                    assert_eq!(s.pushed_on(1), 1);
+                }
+                (Err(SchedError::WrongState), Ok(())) => {
+                    assert_eq!(s.state(0), Ok(TaskState::Done { last: 0, slices: 1 }));
+                    assert_eq!(s.pushed_on(1), 0);
+                }
+                other => panic!("two winners or no winner: {other:?}"),
+            }
+            assert_eq!(s.wake_blocked(0, ticket), Err(SchedError::WrongState));
+            assert_eq!(s.cancel_blocked(0, ticket), Err(SchedError::WrongState));
+            assert_eq!(s.pick(0), Ok(None));
+        }
     }
 
     #[test]
@@ -441,17 +511,33 @@ mod tests {
         let t = words(1);
         let s = Sched::new(&d, &t).unwrap();
         s.admit(0, 0).unwrap();
-        assert_eq!(s.pick(0).unwrap().unwrap().task, 0);
-        let blocked_at = s.block(0, 0).unwrap();
-        // Force the deque's failure path with tokens outside this scheduler.
+        let pick = s.pick(0).unwrap().unwrap();
+        let ticket = s.block(0, &pick).unwrap();
         for _ in 0..CAPACITY {
             d[1].push(1, 99).unwrap();
         }
-        assert_eq!(s.wake_blocked(1, 0, blocked_at), Err(SchedError::Deque(DequeError::Full)));
-        assert_eq!(s.state(0), Ok(TaskState::Blocked { last: 0, slices: blocked_at }));
+        assert_eq!(s.wake_blocked(1, ticket), Err(SchedError::Deque(DequeError::Full)));
+        assert_eq!(s.state(0), Ok(TaskState::Blocked { last: 0, slices: 1 }));
         assert_eq!(d[1].steal(), Steal::Taken(99));
-        assert_eq!(s.wake_blocked(1, 0, blocked_at), Ok(()));
-        assert_eq!(s.state(0), Ok(TaskState::Queued { last: 0, slices: blocked_at }));
+        assert_eq!(s.wake_blocked(1, ticket), Ok(()));
+        assert_eq!(s.state(0), Ok(TaskState::Queued { last: 0, slices: 1 }));
+    }
+
+    #[test]
+    fn stale_token_cannot_claim_a_newer_queue_publication() {
+        let d = deques(2);
+        let t = words(1);
+        let s = Sched::new(&d, &t).unwrap();
+        s.admit(0, 0).unwrap();
+        let first = s.pick(0).unwrap().unwrap();
+        d[1].push(1, token(0, 0)).unwrap();
+        assert_eq!(s.preempted(0, &first), Ok(1));
+        assert_eq!(s.pick(1), Err(SchedError::WrongState));
+        assert_eq!(s.state(0), Ok(TaskState::Queued { last: 0, slices: 1 }));
+        let current = s.pick(1).unwrap().unwrap();
+        assert_eq!(current.slices(), 1);
+        assert_eq!(s.retire(1, &current), Ok(2));
+        assert_eq!(s.pick(0), Ok(None));
     }
 
     #[test]
@@ -475,7 +561,7 @@ mod tests {
         let s = Sched::new(&d, &t).unwrap();
         s.admit(0, 0).unwrap();
         // Forge a second token for the same task on CPU 1's deque.
-        d[1].push(1, token(0)).unwrap();
+        d[1].push(1, token(0, 0)).unwrap();
         assert_eq!(s.pick(0).unwrap().unwrap().task, 0);
         // CPU 1 takes the stray token while task 0 runs on CPU 0.
         assert_eq!(s.pick(1), Err(SchedError::WrongState));
@@ -496,7 +582,7 @@ mod tests {
             let pick = s.pick(cpu).unwrap().unwrap();
             assert_eq!(pick.slices, slice);
             assert_eq!(pick.migrated, slice > 0);
-            assert_eq!(s.preempted(cpu, 0), Ok(slice + 1));
+            assert_eq!(s.preempted(cpu, &pick), Ok(slice + 1));
         }
         assert_eq!(s.pushed_on(0) + s.pushed_on(1), 11);
         assert_eq!(s.queued_on(0) + s.queued_on(1), 1);
@@ -538,7 +624,7 @@ mod tests {
                     for _ in 0..TASKS {
                         let pick = s.pick(0).unwrap().unwrap();
                         run(pick);
-                        s.preempted(0, pick.task).unwrap();
+                        s.preempted(0, &pick).unwrap();
                         picks += 1;
                     }
                     go.store(true, Ordering::Release);
@@ -561,10 +647,10 @@ mod tests {
                     steals += u64::from(pick.stolen);
                     run(pick);
                     if pick.slices + 1 == SLICES {
-                        assert_eq!(s.retire(cpu, pick.task), Ok(SLICES));
+                        assert_eq!(s.retire(cpu, &pick), Ok(SLICES));
                         done.fetch_add(1, Ordering::AcqRel);
                     } else {
-                        assert_eq!(s.preempted(cpu, pick.task), Ok(pick.slices + 1));
+                        assert_eq!(s.preempted(cpu, &pick), Ok(pick.slices + 1));
                     }
                     if !counted {
                         // Hold on until every CPU has run a slice, so two
