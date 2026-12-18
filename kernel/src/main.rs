@@ -283,10 +283,10 @@ mod irq_affinity;
 #[cfg(feature = "ap-steal-smoke")]
 mod ap_steal_smoke;
 // Each proof uses part of the deque's API; host tests cover all of it.
-#[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke"))]
+#[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
 #[allow(dead_code)]
 mod steal_deque;
-#[cfg(feature = "ap-sched-smoke")]
+#[cfg(any(feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
 mod smp_sched;
 #[cfg(feature = "ap-sched-smoke")]
 mod ap_sched_smoke;

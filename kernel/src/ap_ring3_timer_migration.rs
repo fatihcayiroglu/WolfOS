@@ -74,6 +74,11 @@ pub(super) fn arm(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
         || release_byte(p, slot) != Some(0) || ARMED.fetch_or(bit, Ordering::AcqRel) & bit != 0
         || ACKED.load(Ordering::Acquire) & bit != 0 || read(ISR) & ISR_BIT != 0
     { return false; }
+    start_local()
+}
+
+pub(super) fn start_local() -> bool {
+    if !local_ok() || !identity_ok() || read(ISR) & ISR_BIT != 0 { return false; }
     let Ok(svr) = irq_layout::enabled_svr(read(irq_layout::SPURIOUS_VECTOR_OFFSET), SPURIOUS, TIMER_VECTOR)
     else { return false; };
     let Ok(plan) = lapic_timer_plan::one_shot_timer_plan(TIMER_VECTOR, 16, COUNT) else { return false; };
@@ -112,6 +117,15 @@ pub(super) fn capture(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
         || ACKED.load(Ordering::Acquire) & bit != 0 || read(ISR) & ISR_BIT == 0
         || read(layout::CURRENT_COUNT_OFFSET) != 0
     { return false; }
+    if !ack_local() { return false; }
+    IRQ_RIP[slot].store(frame.hardware.rip, Ordering::Relaxed);
+    IRQ_FLAGS[slot].store(frame.hardware.rflags, Ordering::Relaxed);
+    ACKED.fetch_or(bit, Ordering::AcqRel) & bit == 0
+}
+
+pub(super) fn ack_local() -> bool {
+    if !local_ok() || !identity_ok() || read(ISR) & ISR_BIT == 0
+        || read(layout::CURRENT_COUNT_OFFSET) != 0 { return false; }
     let Ok(lvt) = layout::parse_lvt(read(layout::LVT_TIMER_OFFSET)) else { return false; };
     if lvt.vector != TIMER_VECTOR || lvt.mode != layout::TimerMode::OneShot || lvt.masked { return false; }
     write(layout::LVT_TIMER_OFFSET, read(layout::LVT_TIMER_OFFSET) | layout::LVT_MASKED);
@@ -120,9 +134,12 @@ pub(super) fn capture(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
     if read(ISR) & ISR_BIT != 0 || read(layout::CURRENT_COUNT_OFFSET) != 0
         || read(layout::INITIAL_COUNT_OFFSET) != 0 || read(layout::LVT_TIMER_OFFSET) & layout::LVT_MASKED == 0
     { return false; }
-    IRQ_RIP[slot].store(frame.hardware.rip, Ordering::Relaxed);
-    IRQ_FLAGS[slot].store(frame.hardware.rflags, Ordering::Relaxed);
-    ACKED.fetch_or(bit, Ordering::AcqRel) & bit == 0
+    true
+}
+pub(super) fn stopped_local() -> bool {
+    local_ok() && identity_ok() && read(ISR) & ISR_BIT == 0
+        && read(layout::CURRENT_COUNT_OFFSET) == 0 && read(layout::INITIAL_COUNT_OFFSET) == 0
+        && read(layout::LVT_TIMER_OFFSET) & layout::LVT_MASKED != 0
 }
 fn release_byte(p: Plan, slot: usize) -> Option<u8> {
     ptr(p.hhdm, p.guests[slot].frames[4]).map(|v| unsafe { v.add(1).read_volatile() })

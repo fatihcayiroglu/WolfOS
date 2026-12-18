@@ -62,6 +62,11 @@ _after_first_int80:
  * IF in the return frame. There is no yield or syscall in this spin.
  * The peer may release the private byte only after accepting the context. */
 .global _timer_cmp, _timer_branch
+.ifdef WOLFOS_REPEAT_MIGRATION
+.global _timer_pause
+    mov BYTE PTR [rip + ap_progress], 1
+_timer_pause:
+.endif
     pause
 _timer_cmp:
     cmp BYTE PTR [rip + ap_release], 0
@@ -163,4 +168,10 @@ fx_xmm15:
     .quad 0x1122334400000000 + TAG + 16
     .quad 0x99aabbcc00000000 + TAG + 16
 fx_data_end:
+.ifdef WOLFOS_REPEAT_MIGRATION
+.global ap_progress, repeat_data_end
+ap_progress:
+    .byte 0
+repeat_data_end:
+.endif
 .endif

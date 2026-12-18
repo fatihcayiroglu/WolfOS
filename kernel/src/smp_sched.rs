@@ -227,6 +227,24 @@ impl<'a> Sched<'a> {
         Ok(None)
     }
 
+    /// Explicit remote-queue dispatch for a caller-selected placement
+    /// policy. The victim queue is consumed with the same exact-token
+    /// claim as ordinary local-first picking. Does not bypass admission,
+    /// generation, capacity or the caller's CPU ownership contract.
+    pub fn steal_from(&self, cpu: usize, source: usize) -> Result<Option<Pick>, SchedError> {
+        self.check_cpu(cpu)?;
+        self.check_cpu(source)?;
+        if cpu == source { return Err(SchedError::BadLayout); }
+        for _ in 0..STEAL_RETRIES {
+            match self.deques[source].steal() {
+                Steal::Taken(taken) => return self.claim(cpu, taken, true).map(Some),
+                Steal::Retry => continue,
+                Steal::Empty => break,
+            }
+        }
+        Ok(None)
+    }
+
     fn claim(&self, cpu: usize, taken: u64, stolen: bool) -> Result<Pick, SchedError> {
         let task = (taken as u32).checked_sub(1).ok_or(SchedError::BadToken)? as usize;
         let word = self.word(task).map_err(|_| SchedError::BadToken)?;
@@ -374,6 +392,45 @@ mod tests {
         s.preempted(0, &moved).unwrap();
         let again = s.pick(0).unwrap().unwrap();
         assert_eq!((again.task, again.stolen, again.migrated), (0, false, false));
+    }
+
+    #[test]
+    fn explicit_peer_claim_preserves_own_queue_and_exact_generation() {
+        let d = deques(2);
+        let t = words(2);
+        let s = Sched::new(&d, &t).unwrap();
+        assert_eq!(s.steal_from(0, 0), Err(SchedError::BadLayout));
+        assert_eq!(s.steal_from(0, 2), Err(SchedError::NoSuchCpu));
+        assert_eq!(s.steal_from(0, 1), Ok(None));
+        s.admit(0, 0).unwrap();
+        s.admit(1, 1).unwrap();
+        let first = [s.pick(0).unwrap().unwrap(), s.pick(1).unwrap().unwrap()];
+        let mut current = first;
+        for round in 1..=5 {
+            for cpu in 0..2 {
+                assert_eq!(s.preempted(cpu, &current[cpu]), Ok(round));
+                assert_eq!(s.preempted(cpu, &current[cpu]), Err(SchedError::WrongState));
+            }
+            assert_eq!(s.queued_on(0), 1);
+            assert_eq!(s.queued_on(1), 1);
+            let next0 = s.steal_from(0, 1).unwrap().unwrap();
+            assert_eq!(s.queued_on(0), 1);
+            assert_eq!(s.steal_from(0, 1), Ok(None));
+            let next1 = s.steal_from(1, 0).unwrap().unwrap();
+            current = [next0, next1];
+            for cpu in 0..2 {
+                assert_eq!(current[cpu].task(), cpu ^ (round as usize & 1));
+                assert_eq!(current[cpu].slices(), round);
+                assert!(current[cpu].stolen && current[cpu].migrated);
+                if round > 1 {
+                    assert_eq!(s.preempted(cpu, &first[cpu]), Err(SchedError::WrongState));
+                }
+            }
+        }
+        for cpu in 0..2 {
+            assert_eq!(s.retire(cpu, &current[cpu]), Ok(6));
+            assert_eq!(s.queued_on(cpu), 0);
+        }
     }
 
     #[test]

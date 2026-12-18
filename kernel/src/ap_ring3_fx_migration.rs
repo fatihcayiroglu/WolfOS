@@ -8,7 +8,7 @@ use core::sync::atomic::AtomicU64;
 pub(super) const BYTES: usize = 512;
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-pub(super) struct Image([u8; BYTES]);
+pub(super) struct Image(pub(super) [u8; BYTES]);
 const _: () = assert!(core::mem::size_of::<Image>() == BYTES && core::mem::align_of::<Image>() == 16);
 struct Bank(UnsafeCell<[Image; GUESTS]>);
 // SAFETY: source writes once before DETACHED publishes, destination
@@ -56,7 +56,7 @@ impl Image {
     fn u16(&self, at: usize) -> u16 { u16::from_le_bytes(self.0[at..at+2].try_into().unwrap()) }
     fn u32(&self, at: usize) -> u32 { u32::from_le_bytes(self.0[at..at+4].try_into().unwrap()) }
     fn u64(&self, at: usize) -> u64 { u64::from_le_bytes(self.0[at..at+8].try_into().unwrap()) }
-    fn expected(&self, slot: usize) -> bool {
+    pub(super) fn expected(&self, slot: usize) -> bool {
         let t = tag(slot);
         if self.u16(0) != fcw(slot) || self.u16(2) != 0 || self.0[4] != 0xff
             || self.u32(24) != mxcsr(slot) || self.u32(28) == 0
@@ -78,7 +78,7 @@ impl Image {
     }
     // Digest meaningful checked legacy fields only: padding, reserved
     // bytes, x87 FIP/FDP/FOP and mask are not portable acceptance data.
-    fn signature(&self) -> u64 {
+    pub(super) fn signature(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mut add = |b: &[u8]| for &v in b { h = (h ^ u64::from(v)).wrapping_mul(0x100_0000_01b3); };
         add(&self.0[..5]);
