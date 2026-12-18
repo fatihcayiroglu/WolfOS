@@ -22,6 +22,14 @@ COUNTS = "arm_traps=2 arm_iret_returns=2 timer_traps=2 migration_iret_returns=2"
 
 
 def validate(output: str, exit_code: int, cpus: int) -> bool:
+    return validate_timer_layout(output, exit_code, cpus, first_offset=0x62)
+
+
+def validate_timer_layout(output: str, exit_code: int, cpus: int, *, first_offset: int) -> bool:
+    if first_offset not in (0x62, 0x129):
+        return False
+    if first_offset == 0x62 and "WOLFOS_AP_RING3_FX_MIGRATE_" in output:
+        return False
     lines = output.splitlines()
     irqs = [line for line in lines if "WOLFOS_AP_RING3_TIMER_MIGRATE_IRQS" in line]
     gaps = [line for line in lines if "WOLFOS_AP_RING3_MIGRATE_GAP" in line]
@@ -74,15 +82,16 @@ def validate(output: str, exit_code: int, cpus: int) -> bool:
         # trampoline is allowed to clear at destination IRET.
         if irq_flags & ~(1 << 16) != resume_flags:
             return False
-        if rip in (data - 0xf9e, data - 0xf9c):
+        first_rip = data - 0x1000 + first_offset
+        if rip in (first_rip, first_rip + 2):
             if resume_flags not in (0x203, 0x246):
                 return False
-        elif rip == data - 0xf95:
+        elif rip == first_rip + 9:
             if resume_flags != 0x246:
                 return False
         else:
             return False
-        if (tag, final_rip, rsp) != ((0x51001110, 0x51003310)[slot], data - 0xf89, data + 0x1ff8):
+        if (tag, final_rip, rsp) != ((0x51001110, 0x51003310)[slot], first_rip + 0x15, data + 0x1ff8):
             return False
     return True
 

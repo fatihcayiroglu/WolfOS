@@ -187,6 +187,8 @@ jobs:
         run: make ap-ring3-context-migration-smoke
       - name: Two genuine CPL3 local xAPIC one-shot IRQs trigger cross-AP saved-frame migration with exact EOI and reap
         run: make ap-ring3-timer-migration-smoke
+      - name: Cross-AP timer migration preserves each user x87 and all sixteen XMM registers and restores local FX baseline
+        run: make ap-ring3-fx-migration-smoke
       - name: Real non-BSP CPL3 ELF plus two CPL0 AP borrowers, all CR3 departures before seven-frame reclaim
         run: make ap-ring3-elf-multi-owner-smoke
       - name: Withhold one real AP private CR3 departure and prove seven-frame PMM reclaim is refused

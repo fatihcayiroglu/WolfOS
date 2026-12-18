@@ -7,8 +7,13 @@ use super::*;
 use core::arch::global_asm;
 use crate::kernel_trap_frame::{KernelTrapFrame, SavedGprs, TOTAL_FRAME_BYTES};
 
-const FIRST_RIP: u64 = CODE + 0x62;
-const LAST_RIP: u64 = CODE + if cfg!(feature = "ap-ring3-timer-migration-smoke") { 0x77 } else { 0x6b };
+const FIRST_RIP: u64 = CODE + if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x129 } else { 0x62 };
+const LAST_RIP: u64 = if cfg!(feature = "ap-ring3-timer-migration-smoke") { FIRST_RIP + 0x15 } else { FIRST_RIP + 9 };
+#[cfg(feature = "ap-ring3-fx-migration-smoke")]
+#[path = "ap_ring3_fx_migration.rs"]
+mod fx;
+#[cfg(feature = "ap-ring3-fx-migration-smoke")]
+pub(super) use fx::prepare_fx_cpu;
 #[cfg(feature = "ap-ring3-timer-migration-smoke")]
 #[path = "ap_ring3_timer_migration.rs"]
 mod timer;
@@ -39,12 +44,25 @@ global_asm!(
     "mov rdi, rsp", "mov esi, 1",
     ".Lwolfos_user_migration_common:",
     "and rsp, -16", "cld",
+    ".if {fx_enabled}",
+    // Aligned, fully initialized local scratch. Save before Rust can
+    // touch any extended state. GPRs/flags have already been captured.
+    "sub rsp, 512", "mov rdi, rsp", "xor eax, eax", "mov ecx, 64", "rep stosq",
+    "mov rdx, rsp", "fxsave64 [rdx]", "lea rdi, [rsp + 512]",
+    ".else", "xor edx, edx", ".endif",
     "call wolfos_ap_user_migration_dispatch",
+    ".if {fx_enabled}",
+    // Rust has replaced this local image with the claimed peer image.
+    // Restore and scrub without any Rust call before IRET.
+    "fxrstor64 [rsp]", "mov r11, rax", "mov rdi, rsp", "xor eax, eax", "mov ecx, 64",
+    "rep stosq", "mov rax, r11",
+    ".endif",
     "mov rsp, rax",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10",
     "pop r9", "pop r8", "pop rbp", "pop rdi", "pop rsi", "pop rdx",
     "pop rcx", "pop rbx", "pop rax", "iretq",
     ".size wolfos_ap_user_migration_timer, .-wolfos_ap_user_migration_timer",
+    fx_enabled = const cfg!(feature = "ap-ring3-fx-migration-smoke") as u8,
 );
 unsafe extern "C" {
     fn wolfos_ap_user_migration_int80();
@@ -113,7 +131,7 @@ fn install(root: u64) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reason: u64) -> *mut KernelTrapFrame {
+extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reason: u64, scratch: *mut u8) -> *mut KernelTrapFrame {
     let Some(p) = plan() else { fail_ap(31); };
     let Some(cpu) = p.guests.iter().position(|g| g.lapic == lapic()) else { fail_ap(32); };
     let Some((cs, ss, rsp0)) = interrupts::ap_ring3_cpu_state(p.guests[cpu].index) else { fail_ap(33); };
@@ -123,6 +141,18 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     // SAFETY: exact current CPU's validated RSP0 hardware+assembly frame.
     // Copy by value; no reference into source RSP0 stack ever escapes.
     let frame = unsafe { raw.read() };
+    #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+    let fx_image = {
+        let ptr = scratch.cast::<fx::Image>();
+        if !fx::valid_pointer(raw, ptr) || (ptr as u64) < bounds(cpu).0 + 512 {
+            fail_ap(71);
+        }
+        // SAFETY: assembly allocated, aligned and initialized this
+        // exact disjoint scratch on the current AP's validated stack.
+        unsafe { &mut *ptr }
+    };
+    #[cfg(not(feature = "ap-ring3-fx-migration-smoke"))]
+    if !scratch.is_null() { fail_ap(71); }
     let peer = cpu ^ 1;
     let terminal = CLAIMED.load(Ordering::Acquire) & (1 << peer) != 0;
     let slot = if terminal { peer } else { cpu };
@@ -137,6 +167,8 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
             // It does not publish, detach, claim or resume a peer.
             if !common_frame(p, slot, &frame, cs, ss, false) || FIRST.load(Ordering::Acquire) & bit != 0
                 || !timer::arm(p, slot, &frame) { fail_ap(61); }
+            #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+            if !fx::arm_ok(slot, fx_image) { fail_ap(72); }
             let mut armed = frame;
             armed.hardware.rflags = 0x203;
             unsafe { raw.write(armed); }
@@ -149,6 +181,8 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     if reason != 0 { fail_ap(62); }
     if !valid_frame(p, slot, &frame, cs, ss, terminal) { fail_ap(35); }
     if !terminal {
+        #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+        if !fx::capture(slot, fx_image) { fail_ap(73); }
         FIRST_VALUE[slot].store(usize::from(FIRST_NONCE[slot]), Ordering::Release);
         if PHASE[slot].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() { fail_ap(36); }
         let prior = FIRST.fetch_or(bit, Ordering::AcqRel);
@@ -179,6 +213,8 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
         if ACTIVE.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(45); }
         #[cfg(feature = "ap-ring3-timer-migration-smoke")]
         if !timer::release_peer(p, peer, &mut saved) { fail_ap(64); }
+        #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+        if !fx::restore(peer, fx_image) { fail_ap(74); }
         // The destination has its own stack and loaded TSS. Only the
         // architectural user frame is restored; the local Rust call
         // chain returns normally to the assembly entry on this CPU.
@@ -191,6 +227,8 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     if !GAP_RELEASE.load(Ordering::Acquire) || ARRIVED.load(Ordering::Acquire) & bit == 0
         || PHASE[slot].compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err()
     { fail_ap(47); }
+    #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+    if !fx::terminal(slot, fx_image) { fail_ap(75); }
     FINAL_CPU[slot].store(cpu, Ordering::Release);
     FINAL_VALUE[slot].store(usize::from(SECOND_NONCE[slot]), Ordering::Release);
     if slot == 1 {
@@ -200,6 +238,8 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     }
     install(p.boot);
     if ACTIVE.fetch_and(!bit, Ordering::AcqRel) & bit == 0 { fail_ap(50); }
+    #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+    if !fx::restore_kernel(cpu, fx_image) { fail_ap(76); }
     if DONE.fetch_or(bit, Ordering::AcqRel) & bit != 0 { fail_ap(51); }
     crate::halt_forever()
 }
@@ -219,6 +259,8 @@ pub(super) fn release_gap(p: Plan) -> bool {
     #[cfg(feature = "ap-ring3-timer-migration-smoke")]
     {
         if !timer::gap_ok() { return false; }
+        #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+        if !fx::gap_ok() { return false; }
         serial::write_line("WOLFOS_AP_RING3_TIMER_MIGRATE_IRQS armed=2 irq=2 eoi=2 stopped=2 voluntary_migrations=0");
     }
     serial::write_line("WOLFOS_AP_RING3_MIGRATE_GAP detached=2 active=0 claimed=0 done=0 pinned=14 reap_refused=1");
@@ -230,6 +272,8 @@ pub(super) fn verify_and_log(p: Plan) -> bool {
         || CLAIMED.load(Ordering::Acquire) != BOTH || ARRIVED.load(Ordering::Acquire) != BOTH
         || (0..GUESTS).any(|s| FINAL_CPU[s].load(Ordering::Acquire) != (s ^ 1))
     { return false; }
+    #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+    if !fx::verify_log() { return false; }
     for s in 0..GUESTS {
         let dst = FINAL_CPU[s].load(Ordering::Acquire);
         #[cfg(feature = "ap-ring3-timer-migration-smoke")]
