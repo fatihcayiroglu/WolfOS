@@ -1,0 +1,877 @@
+//! WolfOS Recovery: what the person at the machine is told, and what they
+//! may do, when no system slot may start.
+//!
+//! `explain` turns the boot decision's reasons into plain sentences: one
+//! for the volume, or one per slot, and a line when this build has no
+//! trusted image keys at all. `Console` reads typed lines and answers with
+//! text or with one of four acts for the caller: retry the decision,
+//! reboot, power off. Nothing here can start an image the boot decision
+//! refused, mark a slot good, or change the record: Recovery offers no
+//! way around the signature check or the anti-rollback floor.
+//!
+//! The console can also list the person's files on the data partition
+//! (`files`) and show a small plain-text file (`show NAME`), through
+//! `UserFiles`, so notes or settings can be read while no system starts.
+//! `UserFiles` has no way to write: Recovery reads data, it never changes
+//! it.
+//!
+//! No allocation; output goes to any `core::fmt::Write`.
+#![cfg_attr(not(test), allow(dead_code))]
+
+#[cfg(test)]
+#[path = "boot_image_check.rs"]
+mod boot_image_check;
+#[cfg(test)]
+#[path = "boot_slots.rs"]
+mod boot_slots;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "boot_volume.rs"]
+mod boot_volume;
+
+use core::fmt::{self, Write};
+
+use crate::boot_slots::{Decision, Refusal};
+use crate::boot_volume::{GptError, Prepared, SlotReadError, VolumeError};
+
+/// Why Recovery was entered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Volume(VolumeError),
+    Slots {
+        refusals: [Refusal; 2],
+        unread: [Option<SlotReadError>; 2],
+    },
+}
+
+/// The cause, if the outcome of `boot_volume::prepare_boot` starts nothing.
+pub fn cause(outcome: &Result<Prepared, VolumeError>) -> Option<Cause> {
+    match outcome {
+        Err(error) => Some(Cause::Volume(*error)),
+        Ok(Prepared {
+            decision: Decision::Recovery { refusals },
+            unread,
+            ..
+        }) => Some(Cause::Slots {
+            refusals: *refusals,
+            unread: *unread,
+        }),
+        Ok(_) => None,
+    }
+}
+
+const fn gpt(error: GptError) -> &'static str {
+    match error {
+        GptError::Io => "could not be read",
+        GptError::BlockSize => "uses an unsupported block size",
+        GptError::ProtectiveMbr => "has no protective MBR",
+        GptError::Signature => "is missing",
+        GptError::Revision => "has an unsupported revision",
+        GptError::HeaderSize => "has an invalid header size",
+        GptError::HeaderCrc => "is damaged (header checksum)",
+        GptError::Location => "is at the wrong place on the disk",
+        GptError::Bounds => "describes areas outside the disk",
+        GptError::EntryShape => "has an unsupported entry layout",
+        GptError::EntriesCrc => "is damaged (partition list checksum)",
+    }
+}
+
+const fn read_error(error: SlotReadError) -> &'static str {
+    match error {
+        SlotReadError::Io => "the disk returned a read error",
+        SlotReadError::Magic => "it holds no WolfOS system image",
+        SlotReadError::Format => "its image format is not supported",
+        SlotReadError::Padding => "its header is damaged",
+        SlotReadError::TooLong => "its header claims more data than the slot holds",
+    }
+}
+
+const fn refusal(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Empty => "holds no system",
+        Refusal::Bad => "was marked bad after it failed to start or verify",
+        Refusal::OutOfTries => "is an update that did not confirm within its tries",
+        Refusal::BelowFloor => "is older than the installed security version (rollback refused)",
+        Refusal::ImageRejected => {
+            "is not signed by a trusted key or does not match its boot record"
+        }
+        Refusal::RecordExhausted => "cannot be started because the boot record is worn out",
+    }
+}
+
+/// Plain sentences for the screen and the serial console, one per line.
+pub fn explain(cause: &Cause, trusted_keys: usize, out: &mut impl Write) -> fmt::Result {
+    writeln!(out, "WolfOS Recovery: no system was started.")?;
+    match cause {
+        Cause::Volume(VolumeError::NoGpt { primary, backup }) => writeln!(
+            out,
+            "The boot disk's partition table {}, and its backup copy {}.",
+            gpt(*primary),
+            gpt(*backup)
+        )?,
+        Cause::Volume(error) => writeln!(
+            out,
+            "{}",
+            match error {
+                VolumeError::PartitionMissing =>
+                    "The disk has no complete set of WolfOS partitions.",
+                VolumeError::PartitionDuplicate => {
+                    "The disk has more than one partition for the same WolfOS role."
+                }
+                VolumeError::PartitionBounds => {
+                    "A WolfOS partition lies outside the disk's usable area."
+                }
+                VolumeError::PartitionOverlap => "Two WolfOS partitions overlap.",
+                VolumeError::RecordTooSmall => "The boot record partition is too small.",
+                VolumeError::RecordIo => "The boot record could not be read.",
+                VolumeError::NoRecord => "Both copies of the boot record are damaged.",
+                VolumeError::RecordWrite => {
+                    "The boot record could not be updated, so nothing was started."
+                }
+                VolumeError::Scratch | VolumeError::NoGpt { .. } => {
+                    "The boot disk could not be read."
+                }
+            }
+        )?,
+        Cause::Slots { refusals, unread } => {
+            for (index, name) in ["A", "B"].iter().enumerate() {
+                match (refusals[index], unread[index]) {
+                    (Refusal::ImageRejected, Some(error)) => writeln!(
+                        out,
+                        "System slot {name} could not be checked: {}.",
+                        read_error(error)
+                    )?,
+                    (why, _) => writeln!(out, "System slot {name} {}.", refusal(why))?,
+                }
+            }
+        }
+    }
+    if trusted_keys == 0 {
+        writeln!(
+            out,
+            "This build has no trusted system image keys, so no system image can start."
+        )?;
+    }
+    writeln!(out, "Type help to see what you can do.")
+}
+
+pub const MAX_LINE: usize = 64;
+
+/// The largest file `show` prints.
+pub const SHOW_MAX: usize = 4096;
+/// Printed lines of a shown file are cut into pieces of at most this many
+/// characters, so each fits a console line.
+pub const SHOW_WIDTH: usize = 72;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilesError {
+    /// The disk has no data partition.
+    NoPartition,
+    /// A read from the disk failed.
+    Io,
+    /// The partition holds no WolfFS volume.
+    NotFormatted,
+    /// The volume does not match its checksums or its rules.
+    Damaged,
+    NotFound,
+    /// The file's contents do not match its checksum.
+    FileDamaged,
+    /// The file is larger than `SHOW_MAX`; its size.
+    TooLarge(u64),
+}
+
+/// What `check` read: the committed files and how many of them failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub files: u32,
+    pub bytes: u64,
+    pub bad: u32,
+    pub generation: u64,
+}
+
+/// Read-only access to the files on the data partition.
+pub trait UserFiles {
+    /// Call `visit` with each file's name and size, then return the
+    /// volume's generation.
+    fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError>;
+    /// The whole contents of `name`, checked against its checksum.
+    fn read(&mut self, name: &str) -> Result<&[u8], FilesError>;
+    /// Read every file, whatever its size, against its checksum. Each one
+    /// that fails is passed to `bad` with `FileDamaged` or `Io`, and the
+    /// check goes on. Nothing is written or repaired.
+    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError>;
+}
+
+/// Why a data command printed no files.
+fn files_error(error: FilesError, out: &mut impl Write) -> fmt::Result {
+    match error {
+        FilesError::NoPartition => writeln!(out, "This disk has no WolfOS data partition."),
+        FilesError::Io => writeln!(out, "The data partition could not be read."),
+        FilesError::NotFormatted => writeln!(out, "The data partition holds no WolfFS volume."),
+        FilesError::Damaged => writeln!(
+            out,
+            "The data partition is damaged; Recovery shows nothing from it and changes nothing."
+        ),
+        // Answered per file by `show`.
+        FilesError::NotFound | FilesError::FileDamaged | FilesError::TooLarge(_) => {
+            writeln!(out, "The data partition could not be read.")
+        }
+    }
+}
+
+fn list(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else {
+        return files_error(FilesError::NoPartition, out);
+    };
+    let mut written = Ok(());
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let listed = files.each(&mut |name, size| {
+        count += 1;
+        bytes += size;
+        if written.is_ok() {
+            written = writeln!(out, "{name}  {size} bytes");
+        }
+    });
+    written?;
+    match listed {
+        Err(error) => files_error(error, out),
+        Ok(_) if count == 0 => writeln!(out, "The data partition has no files."),
+        Ok(generation) => writeln!(
+            out,
+            "{count} file{}, {bytes} bytes, volume generation {generation}.",
+            if count == 1 { "" } else { "s" }
+        ),
+    }
+}
+
+fn check(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else {
+        return files_error(FilesError::NoPartition, out);
+    };
+    let mut written = Ok(());
+    let checked = files.check(&mut |name, error| {
+        if written.is_ok() {
+            written = if error == FilesError::FileDamaged {
+                writeln!(out, "{name} does not match its checksum.")
+            } else {
+                writeln!(out, "{name} could not be read.")
+            };
+        }
+    });
+    written?;
+    let checked = match checked {
+        Err(error) => return files_error(error, out),
+        Ok(checked) if checked.files == 0 => {
+            return writeln!(out, "The data partition has no files.");
+        }
+        Ok(checked) => checked,
+    };
+    write!(
+        out,
+        "Checked {} file{}, {} bytes, volume generation {}: ",
+        checked.files,
+        if checked.files == 1 { "" } else { "s" },
+        checked.bytes,
+        checked.generation
+    )?;
+    if checked.bad == 0 {
+        writeln!(out, "all match their checksums.")
+    } else {
+        writeln!(
+            out,
+            "{} damaged or unreadable. Recovery changed nothing.",
+            checked.bad
+        )
+    }
+}
+
+/// Plain text that fits the console: printable ASCII, spaces and line
+/// breaks. Anything else is refused whole, never cut or rewritten.
+fn plain_text(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b == b'\n' || (b' '..=b'~').contains(&b))
+}
+
+fn show(files: Option<&mut dyn UserFiles>, name: &str, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else {
+        return files_error(FilesError::NoPartition, out);
+    };
+    let bytes = match files.read(name) {
+        Ok(bytes) => bytes,
+        Err(FilesError::NotFound) => return writeln!(out, "There is no file named {name}."),
+        Err(FilesError::TooLarge(size)) => {
+            return writeln!(
+                out,
+                "{name} has {size} bytes; Recovery shows files of at most {SHOW_MAX} bytes."
+            );
+        }
+        Err(FilesError::FileDamaged) => {
+            return writeln!(
+                out,
+                "{name} does not match its checksum, so it is not shown."
+            );
+        }
+        Err(error) => return files_error(error, out),
+    };
+    if !plain_text(bytes) {
+        return writeln!(
+            out,
+            "{name} is not plain text ({} bytes), so it is not shown.",
+            bytes.len()
+        );
+    }
+    let len = bytes.len();
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if !body.is_empty() {
+        for line in body.split(|&b| b == b'\n') {
+            if line.is_empty() {
+                writeln!(out)?;
+            }
+            for piece in line.chunks(SHOW_WIDTH) {
+                // Checked above: ASCII only.
+                writeln!(out, "{}", core::str::from_utf8(piece).map_err(|_| fmt::Error)?)?;
+            }
+        }
+    }
+    writeln!(out, "(end of {name}, {len} bytes)")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Run the boot decision again, for example after reconnecting a disk.
+    Retry,
+    Reboot,
+    PowerOff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// Text was written; keep reading.
+    Said,
+    Act(Act),
+}
+
+/// Typed-line handling for the Recovery console. `power off` and `reboot`
+/// ask to be typed twice in a row, so one stray line never stops the
+/// machine.
+pub struct Console {
+    cause: Cause,
+    trusted_keys: usize,
+    pending: Option<Act>,
+}
+
+impl Console {
+    pub const fn new(cause: Cause, trusted_keys: usize) -> Self {
+        Self {
+            cause,
+            trusted_keys,
+            pending: None,
+        }
+    }
+
+    /// `handle` on a disk without a data partition.
+    pub fn handle(&mut self, line: &str, out: &mut impl Write) -> Result<Reply, fmt::Error> {
+        self.handle_with(line, out, None)
+    }
+
+    pub fn handle_with(
+        &mut self,
+        line: &str,
+        out: &mut impl Write,
+        files: Option<&mut dyn UserFiles>,
+    ) -> Result<Reply, fmt::Error> {
+        let pending = self.pending.take();
+        let line = line.trim();
+        if line.len() > MAX_LINE {
+            writeln!(out, "That line is too long. Type help to see the commands.")?;
+            return Ok(Reply::Said);
+        }
+        let is =
+            |word: Option<&str>, want: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(want));
+        let mut words = line.split_ascii_whitespace();
+        let (first, second, rest) = (words.next(), words.next(), words.next());
+        if is(first, "show") {
+            // The rest of the line is the name: WolfFS names may hold spaces.
+            let name = line[first.map_or(0, str::len)..].trim();
+            if name.is_empty() {
+                writeln!(out, "Type show and a file name, for example show notes.")?;
+            } else {
+                show(files, name, out)?;
+            }
+            return Ok(Reply::Said);
+        }
+        if rest.is_some() {
+            writeln!(out, "Unknown command. Type help to see the commands.")?;
+            return Ok(Reply::Said);
+        }
+        let act = match (first, second) {
+            (None, None) => return Ok(Reply::Said),
+            _ if is(first, "help") && second.is_none() => {
+                writeln!(out, "status    say again why no system started")?;
+                writeln!(out, "retry     check the disk and the system slots again")?;
+                writeln!(out, "reboot    restart the machine (type it twice)")?;
+                writeln!(out, "power off turn the machine off (type it twice)")?;
+                writeln!(out, "files     list your files on the data partition")?;
+                writeln!(out, "show NAME print a small text file (read only)")?;
+                writeln!(out, "check     check every file against its checksum")?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "check") && second.is_none() => {
+                check(files, out)?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "files") && second.is_none() => {
+                list(files, out)?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "status") && second.is_none() => {
+                explain(&self.cause, self.trusted_keys, out)?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "retry") && second.is_none() => return Ok(Reply::Act(Act::Retry)),
+            _ if is(first, "reboot") && second.is_none() => Act::Reboot,
+            _ if is(first, "power") && is(second, "off") => Act::PowerOff,
+            _ if is(first, "poweroff") && second.is_none() => Act::PowerOff,
+            _ => {
+                writeln!(out, "Unknown command. Type help to see the commands.")?;
+                return Ok(Reply::Said);
+            }
+        };
+        if pending == Some(act) {
+            return Ok(Reply::Act(act));
+        }
+        self.pending = Some(act);
+        writeln!(
+            out,
+            "Type {} again to confirm.",
+            if act == Act::Reboot {
+                "reboot"
+            } else {
+                "power off"
+            }
+        )?;
+        Ok(Reply::Said)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot_slots::{Decision, Slot};
+    use crate::boot_volume::{Extent, Layout};
+
+    struct Text(String);
+
+    impl Write for Text {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+
+    fn text(cause: &Cause, keys: usize) -> String {
+        let mut out = Text(String::new());
+        explain(cause, keys, &mut out).unwrap();
+        out.0
+    }
+
+    const LAYOUT: Layout = Layout {
+        record: Extent {
+            first: 40,
+            last: 41,
+        },
+        slots: [
+            Extent {
+                first: 64,
+                last: 127,
+            },
+            Extent {
+                first: 128,
+                last: 191,
+            },
+        ],
+        data: None,
+    };
+
+    fn prepared(decision: Decision, unread: [Option<SlotReadError>; 2]) -> Prepared {
+        Prepared {
+            layout: LAYOUT,
+            decision,
+            unread,
+        }
+    }
+
+    #[test]
+    fn a_boot_needs_no_recovery() {
+        let boot = Decision::Boot {
+            slot: Slot::A,
+            record: None,
+            fallback_from: None,
+        };
+        assert_eq!(cause(&Ok(prepared(boot, [None, None]))), None);
+    }
+
+    #[test]
+    fn the_keyless_build_on_two_unsigned_images_says_why() {
+        let outcome = Ok(prepared(
+            Decision::Recovery {
+                refusals: [Refusal::ImageRejected; 2],
+            },
+            [None, None],
+        ));
+        let cause = cause(&outcome).unwrap();
+        assert_eq!(
+            text(&cause, 0),
+            "WolfOS Recovery: no system was started.\n\
+             System slot A is not signed by a trusted key or does not match its boot record.\n\
+             System slot B is not signed by a trusted key or does not match its boot record.\n\
+             This build has no trusted system image keys, so no system image can start.\n\
+             Type help to see what you can do.\n"
+        );
+        assert!(!text(&cause, 1).contains("no trusted system image keys"));
+    }
+
+    #[test]
+    fn each_slot_gets_its_own_reason_and_read_errors_are_named() {
+        let cause = Cause::Slots {
+            refusals: [Refusal::BelowFloor, Refusal::ImageRejected],
+            unread: [None, Some(SlotReadError::Io)],
+        };
+        let said = text(&cause, 1);
+        assert!(said.contains("System slot A is older than the installed security version"));
+        assert!(
+            said.contains("System slot B could not be checked: the disk returned a read error.")
+        );
+        let cause = Cause::Slots {
+            refusals: [Refusal::Empty, Refusal::OutOfTries],
+            unread: [None, None],
+        };
+        let said = text(&cause, 1);
+        assert!(said.contains("System slot A holds no system."));
+        assert!(said.contains("System slot B is an update that did not confirm"));
+    }
+
+    #[test]
+    fn volume_errors_name_both_partition_tables() {
+        let said = text(
+            &cause(&Err(VolumeError::NoGpt {
+                primary: GptError::HeaderCrc,
+                backup: GptError::Signature,
+            }))
+            .unwrap(),
+            0,
+        );
+        assert!(said.contains(
+            "The boot disk's partition table is damaged (header checksum), and its backup copy is missing."
+        ));
+        assert!(
+            text(&Cause::Volume(VolumeError::NoRecord), 1)
+                .contains("Both copies of the boot record are damaged.")
+        );
+        assert!(text(&Cause::Volume(VolumeError::RecordWrite), 1).contains("nothing was started"));
+    }
+
+    fn console() -> Console {
+        Console::new(
+            Cause::Slots {
+                refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None],
+            },
+            0,
+        )
+    }
+
+    fn say(console: &mut Console, line: &str) -> (Reply, String) {
+        let mut out = Text(String::new());
+        let reply = console.handle(line, &mut out).unwrap();
+        (reply, out.0)
+    }
+
+    #[test]
+    fn help_status_and_retry() {
+        let mut c = console();
+        let (reply, said) = say(&mut c, "  HELP ");
+        assert_eq!(reply, Reply::Said);
+        assert!(said.contains("retry") && said.contains("power off"));
+        let (_, said) = say(&mut c, "status");
+        assert!(said.starts_with("WolfOS Recovery: no system was started."));
+        assert_eq!(say(&mut c, "Retry").0, Reply::Act(Act::Retry));
+        assert_eq!(say(&mut c, "").0, Reply::Said);
+    }
+
+    #[test]
+    fn reboot_and_power_off_need_two_lines_in_a_row() {
+        let mut c = console();
+        let (reply, said) = say(&mut c, "reboot");
+        assert_eq!(reply, Reply::Said);
+        assert_eq!(said, "Type reboot again to confirm.\n");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Act(Act::Reboot));
+        // Anything in between cancels the first one.
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        assert_eq!(say(&mut c, "status").0, Reply::Said);
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        assert_eq!(say(&mut c, "poweroff").0, Reply::Act(Act::PowerOff));
+        // A different act does not confirm.
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        assert_eq!(say(&mut c, "power off").0, Reply::Act(Act::PowerOff));
+    }
+
+    /// Files in memory; `fail` answers every call with that error.
+    struct Fake {
+        files: Vec<(&'static str, Vec<u8>)>,
+        fail: Option<FilesError>,
+        reads: usize,
+        /// Files that `check` reports, with the error it gives each.
+        damaged: Vec<(&'static str, FilesError)>,
+    }
+
+    impl UserFiles for Fake {
+        fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+            if let Some(error) = self.fail {
+                return Err(error);
+            }
+            for (name, bytes) in &self.files {
+                visit(name, bytes.len() as u64);
+            }
+            Ok(9)
+        }
+
+        fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
+            self.reads += 1;
+            if let Some(error) = self.fail {
+                return Err(error);
+            }
+            let (_, bytes) = self
+                .files
+                .iter()
+                .find(|(n, _)| *n == name)
+                .ok_or(FilesError::NotFound)?;
+            if bytes.len() > SHOW_MAX {
+                return Err(FilesError::TooLarge(bytes.len() as u64));
+            }
+            Ok(bytes)
+        }
+
+        fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+            if let Some(error) = self.fail {
+                return Err(error);
+            }
+            let mut checked = Checked { generation: 9, ..Checked::default() };
+            for (name, bytes) in &self.files {
+                self.reads += 1;
+                checked.files += 1;
+                checked.bytes += bytes.len() as u64;
+                if let Some((_, error)) = self.damaged.iter().find(|(n, _)| n == name) {
+                    checked.bad += 1;
+                    bad(name, *error);
+                }
+            }
+            Ok(checked)
+        }
+    }
+
+    fn fake() -> Fake {
+        Fake {
+            files: vec![
+                ("notes", b"Wifi: home\n\nPrinter on floor 2\n".to_vec()),
+                ("my plan.txt", b"x".repeat(150)),
+                ("photo", vec![0x89, b'P', b'N', b'G']),
+                ("big", vec![b'a'; SHOW_MAX + 1]),
+                ("empty", Vec::new()),
+            ],
+            fail: None,
+            reads: 0,
+            damaged: Vec::new(),
+        }
+    }
+
+    fn data(console: &mut Console, files: &mut Fake, line: &str) -> String {
+        let mut out = Text(String::new());
+        let reply = console.handle_with(line, &mut out, Some(files)).unwrap();
+        assert_eq!(reply, Reply::Said, "{line}");
+        out.0
+    }
+
+    #[test]
+    fn files_lists_names_and_sizes_and_the_generation() {
+        let (mut c, mut f) = (console(), fake());
+        assert_eq!(
+            data(&mut c, &mut f, "FILES"),
+            "notes  31 bytes\nmy plan.txt  150 bytes\nphoto  4 bytes\nbig  4097 bytes\n\
+             empty  0 bytes\n5 files, 4282 bytes, volume generation 9.\n"
+        );
+        f.files.truncate(1);
+        assert!(data(&mut c, &mut f, "files").ends_with("1 file, 31 bytes, volume generation 9.\n"));
+        f.files.clear();
+        assert_eq!(data(&mut c, &mut f, "files"), "The data partition has no files.\n");
+        assert_eq!(data(&mut c, &mut f, "files now"), "Unknown command. Type help to see the commands.\n");
+    }
+
+    #[test]
+    fn show_prints_plain_text_whole_and_refuses_anything_else() {
+        let (mut c, mut f) = (console(), fake());
+        assert_eq!(
+            data(&mut c, &mut f, "show notes"),
+            "Wifi: home\n\nPrinter on floor 2\n(end of notes, 31 bytes)\n"
+        );
+        // Names may hold spaces; long lines are cut, never dropped.
+        let said = data(&mut c, &mut f, "  show   my plan.txt ");
+        let x = "x".repeat(SHOW_WIDTH);
+        assert_eq!(
+            said,
+            format!("{x}\n{x}\n{}\n(end of my plan.txt, 150 bytes)\n", "x".repeat(150 - 2 * SHOW_WIDTH))
+        );
+        assert_eq!(
+            data(&mut c, &mut f, "show photo"),
+            "photo is not plain text (4 bytes), so it is not shown.\n"
+        );
+        assert_eq!(
+            data(&mut c, &mut f, "show big"),
+            "big has 4097 bytes; Recovery shows files of at most 4096 bytes.\n"
+        );
+        assert_eq!(data(&mut c, &mut f, "show empty"), "(end of empty, 0 bytes)\n");
+        assert_eq!(data(&mut c, &mut f, "show nope"), "There is no file named nope.\n");
+        assert_eq!(
+            data(&mut c, &mut f, "show"),
+            "Type show and a file name, for example show notes.\n"
+        );
+        // Names are matched exactly.
+        assert_eq!(data(&mut c, &mut f, "show NOTES"), "There is no file named NOTES.\n");
+    }
+
+    #[test]
+    fn text_with_control_bytes_or_non_ascii_is_not_shown() {
+        for bad in [&b"tab\there"[..], b"cr\r\n", b"bell\x07", "\u{e7}".as_bytes(), b"del\x7f"] {
+            let (mut c, mut f) = (console(), fake());
+            f.files = vec![("t", bad.to_vec())];
+            assert_eq!(
+                data(&mut c, &mut f, "show t"),
+                format!("t is not plain text ({} bytes), so it is not shown.\n", bad.len()),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_errors_are_named_and_a_disk_without_data_says_so() {
+        let mut c = console();
+        for (error, said) in [
+            (FilesError::Io, "The data partition could not be read.\n"),
+            (FilesError::NotFormatted, "The data partition holds no WolfFS volume.\n"),
+            (
+                FilesError::Damaged,
+                "The data partition is damaged; Recovery shows nothing from it and changes nothing.\n",
+            ),
+            (FilesError::NoPartition, "This disk has no WolfOS data partition.\n"),
+        ] {
+            let mut f = fake();
+            f.fail = Some(error);
+            assert_eq!(data(&mut c, &mut f, "files"), said);
+            assert_eq!(data(&mut c, &mut f, "show notes"), said);
+        }
+        let mut f = fake();
+        f.fail = Some(FilesError::FileDamaged);
+        assert_eq!(
+            data(&mut c, &mut f, "show notes"),
+            "notes does not match its checksum, so it is not shown.\n"
+        );
+        for line in ["files", "show notes"] {
+            let (reply, said) = say(&mut c, line);
+            assert_eq!(reply, Reply::Said);
+            assert_eq!(said, "This disk has no WolfOS data partition.\n");
+        }
+    }
+
+    #[test]
+    fn check_reads_every_file_and_names_each_one_that_fails() {
+        let (mut c, mut f) = (console(), fake());
+        assert_eq!(
+            data(&mut c, &mut f, "CHECK"),
+            "Checked 5 files, 4282 bytes, volume generation 9: all match their checksums.\n"
+        );
+        // Every file is read, the one too big for show included.
+        assert_eq!(f.reads, 5);
+        f.damaged = vec![("big", FilesError::FileDamaged), ("my plan.txt", FilesError::Io)];
+        assert_eq!(
+            data(&mut c, &mut f, "check"),
+            "my plan.txt could not be read.\nbig does not match its checksum.\n\
+             Checked 5 files, 4282 bytes, volume generation 9: 2 damaged or unreadable. \
+             Recovery changed nothing.\n"
+        );
+        f.files.truncate(1);
+        f.damaged.clear();
+        assert_eq!(
+            data(&mut c, &mut f, "check"),
+            "Checked 1 file, 31 bytes, volume generation 9: all match their checksums.\n"
+        );
+        f.files.clear();
+        assert_eq!(data(&mut c, &mut f, "check"), "The data partition has no files.\n");
+        assert_eq!(data(&mut c, &mut f, "check notes"), "Unknown command. Type help to see the commands.\n");
+    }
+
+    #[test]
+    fn check_names_volume_errors_and_a_disk_without_data() {
+        let mut c = console();
+        for (error, said) in [
+            (FilesError::Io, "The data partition could not be read.\n"),
+            (FilesError::NoPartition, "This disk has no WolfOS data partition.\n"),
+        ] {
+            let mut f = fake();
+            f.fail = Some(error);
+            assert_eq!(data(&mut c, &mut f, "check"), said);
+        }
+        let (reply, said) = say(&mut c, "check");
+        assert_eq!(reply, Reply::Said);
+        assert_eq!(said, "This disk has no WolfOS data partition.\n");
+    }
+
+    #[test]
+    fn data_commands_cancel_a_pending_confirmation_and_never_act() {
+        let (mut c, mut f) = (console(), fake());
+        say(&mut c, "reboot");
+        data(&mut c, &mut f, "files");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+        say(&mut c, "power off");
+        data(&mut c, &mut f, "show reboot");
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        let (_, help) = say(&mut c, "help");
+        assert!(help.contains("files     list your files") && help.contains("show NAME print"));
+        assert!(help.contains("check     check every file against its checksum"));
+        say(&mut c, "reboot");
+        data(&mut c, &mut f, "check");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+    }
+
+    #[test]
+    fn nothing_typed_can_start_a_refused_slot() {
+        let mut c = console();
+        for line in [
+            "boot a",
+            "boot",
+            "start b",
+            "confirm a",
+            "trust",
+            "force",
+            "reboot now",
+            "power",
+            "power off now",
+            "retry a",
+            "help me",
+        ] {
+            let (reply, said) = say(&mut c, line);
+            assert_eq!(reply, Reply::Said, "{line}");
+            assert!(said.starts_with("Unknown command."), "{line}");
+        }
+        let long = "x".repeat(MAX_LINE + 1);
+        let (reply, said) = say(&mut c, &long);
+        assert_eq!(reply, Reply::Said);
+        assert!(said.starts_with("That line is too long."));
+        // A refused line also cancels a pending confirmation.
+        say(&mut c, "reboot");
+        say(&mut c, "boot a");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+    }
+}

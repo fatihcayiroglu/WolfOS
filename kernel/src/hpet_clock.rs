@@ -104,13 +104,13 @@ pub fn deadline_reached(start: u64, now: u64, period_fs: u32, window_ms: u64) ->
     elapsed_ms(start, now, period_fs) >= window_ms
 }
 
-#[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "virtio-net-smoke"))]
 mod mmio {
     use super::*;
     use limine::memmap::Entry;
-    use x86_64::registers::control::Cr3;
+    use crate::paging::{live_mapper_checked, LiveMapperError};
     use x86_64::structures::paging::{
-        FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame,
+        FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame,
         Size4KiB, Translate,
     };
     use x86_64::{PhysAddr, VirtAddr};
@@ -140,22 +140,20 @@ mod mmio {
             serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=overlaps_managed_ram");
             return false;
         }
-        let (cr3_frame, _) = Cr3::read();
-        let Some(pml4_va) = hhdm
-            .checked_add(cr3_frame.start_address().as_u64())
-            .and_then(|a| VirtAddr::try_new(a).ok())
-        else {
-            serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=bad_cr3_hhdm");
-            return false;
+        // SAFETY: the BSP initializes HPET before the proof creates its
+        // device mapper. APs are parked, interrupts disabled, CR3 stable,
+        // and no other reference to these page tables is live.
+        let mut mapper = match unsafe { live_mapper_checked(hhdm) } {
+            Ok(mapper) => mapper,
+            Err(LiveMapperError::Root) => {
+                serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=bad_cr3_hhdm");
+                return false;
+            }
+            Err(LiveMapperError::Offset) => {
+                serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=bad_hhdm");
+                return false;
+            }
         };
-        let Some(hhdm_va) = VirtAddr::try_new(hhdm).ok() else {
-            serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=bad_hhdm");
-            return false;
-        };
-        // SAFETY: the active PML4 is permanently mapped by Limine's HHDM and
-        // only this boot CPU mutates it during the smoke proof.
-        let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-        let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
         let target = VirtAddr::new(HPET_VIRTUAL_ADDRESS);
         if mapper.translate_addr(target).is_some() {
             serial::write_line("WOLFOS_HPET_CLOCK_ABSENT reason=virtual_slot_occupied");
@@ -291,11 +289,11 @@ mod mmio {
     }
 }
 
-#[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "virtio-net-smoke"))]
 pub use mmio::{counter, init, period_fs};
 
 /// Milliseconds since the counter started, from the validated device clock.
-#[cfg(feature = "qemu-virtio-gpu-desktop-scanout-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "virtio-net-smoke"))]
 pub fn now_ms() -> Option<u64> {
     Some(ticks_to_ms(counter()?, period_fs()?))
 }

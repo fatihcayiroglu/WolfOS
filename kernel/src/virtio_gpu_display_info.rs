@@ -40,6 +40,7 @@ use crate::virtio_gpu_scanout_contract as scanout;
 #[derive(Clone,Copy)]
 struct EdidProof{
     size:u32,modes:usize,width:u32,height:u32,refresh_millihz:u32,
+    monitor: crate::display_edid_base::MonitorIdentity,
     // Every advertised connector geometry, retained only so the display mode
     // catalog can prove each one is refused without host-verified GPU proof.
     geometries:[(u32,u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
@@ -152,6 +153,7 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
     Ok(EdidProof{
         size,modes:verified.modes().len(),width:preferred.width,
         height:preferred.height,refresh_millihz:preferred.refresh_millihz,
+        monitor: verified.monitor(),
         geometries,geometry_len,
     })
 }
@@ -819,9 +821,12 @@ fn query_display_now(
             *b=unsafe{response_ptr.add(i).read_volatile()};
         }
     }
-    display::validate_index_fenced(
+    // All-scanout validation: a malformed later scanout refuses the
+    // readback instead of letting scanout 0 pass on a partially
+    // trusted response. The caller still consumes scanout 0.
+    display::validate_index_fenced_all(
         index,selected,used_index,head,len,&response,TX_READBACK_FENCE
-    ).map_err(|_|"display_readback")
+    ).map(|all|all.primary()).map_err(|_|"display_readback")
 }
 
 /// The host's answer for the applied-mode stage: the elapsed time the window is
@@ -2105,11 +2110,15 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                 ((vas[4]+n as u64)as *const u8).read_volatile()
                             };
                         }
-                        if let Ok(mode)=display::validate(
+                        if let Ok(all)=display::validate_all(
                             layout.selected,used_idx,used_head,used_len,&resp
                         ){
                             completed=true;
-                            display_info=Some(mode);
+                            display_info=Some(all.primary());
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled={} total={}\n",
+                                all.enabled_count(),display::MAX_SCANOUTS,
+                            ));
                         }
                     }
                     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
@@ -2312,6 +2321,17 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     ));
     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
     if let Some(edid)=edid_info{
+        let manufacturer = edid.monitor.manufacturer.as_ref()
+            .and_then(|code| core::str::from_utf8(code).ok()).unwrap_or("unknown");
+        serial::write_fmt(format_args!(
+            "WOLFOS_VIRTIO_GPU_MONITOR_ID scanout=0 manufacturer={} product={:04x}\n",
+            manufacturer, edid.monitor.product_code,
+        ));
+        if let Some(name) = edid.monitor.display_name() {
+            serial::write_fmt(format_args!(
+                "WOLFOS_VIRTIO_GPU_MONITOR_NAME scanout=0 name={}\n", name,
+            ));
+        }
         serial::write_fmt(format_args!(
             "WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size={} modes={} preferred_width={} preferred_height={} refresh_millihz={} gpu_timing_proof_required=1 mode_writes=0 used_idx=2 used_head=0 used_len=1056 fence_verified=1 negotiated_edid=1 notify_writes=2 driver_ok=15 reset=0 queue_disabled=1 frames_allocated={} frames_released={} pmm_leak=0 qemu_only=1\n",
             edid.size,edid.modes,edid.width,edid.height,edid.refresh_millihz,FRAMES,FRAMES

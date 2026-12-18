@@ -54,5 +54,5 @@ unsafe extern "C" {
     fn wolfos_ap_preempt_irq_entry();
 }
 pub fn address() -> VirtAddr {
-    VirtAddr::new(wolfos_ap_preempt_irq_entry as usize as u64)
+    VirtAddr::new(wolfos_ap_preempt_irq_entry as *const () as usize as u64)
 }

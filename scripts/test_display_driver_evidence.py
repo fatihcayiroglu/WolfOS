@@ -2,7 +2,7 @@
 import unittest
 from display_driver_evidence import validate_display_evidence
 
-GOOD = "WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=00 slot=01\nWOLFOS_GPU_DRIVER_POLICY vendor=1234 device=1111 family=qemu native=none cfg_write=0\nWOLFOS_PCI_OK devices=5 displays=1 networks=1 storage=1\nWOLFOS_PCI_TEST_OK\nWOLFOS_DISPLAY_BOOT_POLICY backend=limine-framebuffer native_accel=0 driver_loaded=0\nWOLFOS_FRAMEBUFFER_OK 1024x768\n"
+GOOD = "WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=00 slot=01\nWOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga\nWOLFOS_GPU_DRIVER_POLICY vendor=1234 device=1111 family=qemu native=none cfg_write=0\nWOLFOS_PCI_OK devices=5 displays=1 networks=1 storage=1\nWOLFOS_PCI_TEST_OK\nWOLFOS_DISPLAY_BOOT_POLICY backend=limine-framebuffer native_accel=0 driver_loaded=0\nWOLFOS_FRAMEBUFFER_OK 1024x768\n"
 
 class DisplayDriverEvidenceTests(unittest.TestCase):
     def test_verified_read_only_qemu_fallback(self):
@@ -13,6 +13,19 @@ class DisplayDriverEvidenceTests(unittest.TestCase):
 
     def test_no_policy(self):
         self.assertFalse(validate_display_evidence(GOOD.replace("WOLFOS_GPU_DRIVER_POLICY", "NOT_GPU_DRIVER_POLICY")))
+
+    def test_requires_exact_model_identity(self):
+        self.assertFalse(validate_display_evidence(
+            GOOD.replace("model=qemu-standard-vga", "model=virtio-gpu")
+        ))
+        self.assertFalse(validate_display_evidence(
+            GOOD.replace("model=qemu-standard-vga", "model=unknown")
+        ))
+
+    def test_requires_model_row_between_pci_identity_and_driver_policy(self):
+        self.assertFalse(validate_display_evidence(
+            GOOD.replace("WOLFOS_GPU_MODEL", "WOLFOS_GPU_UNKNOWN")
+        ))
 
     def test_wrong_vendor(self):
         self.assertFalse(validate_display_evidence(GOOD.replace("vendor=1234 device=1111 family=qemu", "vendor=8086 device=1111 family=qemu")))
@@ -50,11 +63,19 @@ class DisplayDriverEvidenceTests(unittest.TestCase):
                 self.assertFalse(validate_display_evidence(GOOD.replace("family=qemu", "family=" + family)))
 
     def test_vendor_family_mapping(self):
-        for vendor, family in (("10de", "nvidia"), ("1002", "amd"),
-                               ("8086", "intel"), ("1b36", "qemu"),
-                               ("1af4", "virtio"), ("9999", "other")):
-            with self.subTest(vendor=vendor):
-                evidence = GOOD.replace("vendor=1234", "vendor=" + vendor).replace("family=qemu", "family=" + family)
+        for vendor, device, family, model in (
+            ("10de", "2222", "nvidia", "unknown"),
+            ("1002", "2222", "amd", "unknown"),
+            ("8086", "2222", "intel", "unknown"),
+            ("1b36", "0100", "qemu", "qemu-qxl"),
+            ("1af4", "1050", "virtio", "virtio-gpu"),
+            ("9999", "2222", "other", "unknown"),
+        ):
+            with self.subTest(vendor=vendor, device=device):
+                evidence = (GOOD.replace("vendor=1234", "vendor=" + vendor)
+                            .replace("device=1111", "device=" + device)
+                            .replace("family=qemu", "family=" + family)
+                            .replace("model=qemu-standard-vga", "model=" + model))
                 self.assertTrue(validate_display_evidence(evidence))
 
     def test_invalid_vendor_identity(self):
@@ -83,17 +104,29 @@ class DisplayDriverEvidenceTests(unittest.TestCase):
 
     def test_duplicate_policy(self):
         self.assertFalse(validate_display_evidence(GOOD.replace(
-            "WOLFOS_PCI_OK", GOOD.splitlines()[1] + "\nWOLFOS_PCI_OK")))
+            "WOLFOS_PCI_OK",
+            next(row for row in GOOD.splitlines()
+                 if row.startswith("WOLFOS_GPU_DRIVER_POLICY ")) + "\nWOLFOS_PCI_OK",
+        )))
 
     def test_duplicate_boot(self):
-        self.assertFalse(validate_display_evidence(GOOD + GOOD.splitlines()[4] + "\n"))
+        boot = next(row for row in GOOD.splitlines()
+                    if row.startswith("WOLFOS_DISPLAY_BOOT_POLICY "))
+        self.assertFalse(validate_display_evidence(GOOD + boot + "\n"))
+
+    def test_duplicate_model(self):
+        model = next(row for row in GOOD.splitlines()
+                     if row.startswith("WOLFOS_GPU_MODEL "))
+        self.assertFalse(validate_display_evidence(GOOD + model + "\n"))
 
     def test_duplicate_pci_summary(self):
         self.assertFalse(validate_display_evidence(GOOD + GOOD.splitlines()[2] + "\n"))
 
     def test_wrong_order(self):
         lines = GOOD.splitlines()
-        lines[4], lines[5] = lines[5], lines[4]
+        boot = next(i for i, row in enumerate(lines)
+                    if row.startswith("WOLFOS_DISPLAY_BOOT_POLICY "))
+        lines[boot], lines[boot + 1] = lines[boot + 1], lines[boot]
         self.assertFalse(validate_display_evidence("\n".join(lines)))
 
     def test_declared_loaded_driver(self):
@@ -101,19 +134,25 @@ class DisplayDriverEvidenceTests(unittest.TestCase):
 
     def test_two_valid_distinct_displays(self):
         lines = GOOD.splitlines()
-        lines.insert(2, "WOLFOS_GPU_DETECTED vendor=10de device=2222 bus=00 slot=02")
-        lines.insert(3, "WOLFOS_GPU_DRIVER_POLICY vendor=10de device=2222 family=nvidia native=none cfg_write=0")
+        lines.insert(3, "WOLFOS_GPU_DETECTED vendor=10de device=2222 bus=00 slot=02")
+        lines.insert(4, "WOLFOS_GPU_MODEL vendor=10de device=2222 model=unknown")
+        lines.insert(5, "WOLFOS_GPU_DRIVER_POLICY vendor=10de device=2222 family=nvidia native=none cfg_write=0")
         self.assertTrue(validate_display_evidence("\n".join(lines) + "\n"))
 
     def test_second_display_identity_mismatch(self):
         lines = GOOD.splitlines()
-        lines.insert(2, "WOLFOS_GPU_DETECTED vendor=10de device=2222 bus=00 slot=02")
-        lines.insert(3, "WOLFOS_GPU_DRIVER_POLICY vendor=1002 device=2222 family=amd native=none cfg_write=0")
+        lines.insert(3, "WOLFOS_GPU_DETECTED vendor=10de device=2222 bus=00 slot=02")
+        lines.insert(4, "WOLFOS_GPU_MODEL vendor=10de device=2222 model=unknown")
+        lines.insert(5, "WOLFOS_GPU_DRIVER_POLICY vendor=1002 device=2222 family=amd native=none cfg_write=0")
         self.assertFalse(validate_display_evidence("\n".join(lines) + "\n"))
 
     def test_policy_before_detection(self):
         lines = GOOD.splitlines()
-        lines[0], lines[1] = lines[1], lines[0]
+        detection = next(i for i, row in enumerate(lines)
+                         if row.startswith("WOLFOS_GPU_DETECTED "))
+        policy = next(i for i, row in enumerate(lines)
+                      if row.startswith("WOLFOS_GPU_DRIVER_POLICY "))
+        lines[detection], lines[policy] = lines[policy], lines[detection]
         self.assertFalse(validate_display_evidence("\n".join(lines) + "\n"))
 
 if __name__ == "__main__":

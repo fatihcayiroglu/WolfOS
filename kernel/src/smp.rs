@@ -117,15 +117,26 @@ extern "C" fn wolfos_ap_stack_rust(info_ptr: *const MpInfo, index: usize) -> ! {
     }
     AP_RESULT[index].store(result, Ordering::Release);
     AP_DONE[index].store(expected_ack(info), Ordering::Release);
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    if ap_stack::overflow::target() == Some(index) {
+        ap_stack::overflow::run(index);
+    }
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    crate::ap_ring3_hardware_smoke::secondary(index);
     #[cfg(feature = "smp-address-space-retirement-smoke")]
     if !crate::smp_address_space_retirement_smoke::secondary(index) {
         crate::halt_forever();
     }
+    #[cfg(feature = "user-elf-smp-ipi-retire-smoke")]
+    if !crate::user_elf_smp_ipi_retire_smoke::secondary(index) {
+        crate::halt_forever();
+    }
     // Dedicated QEMU IPI proof only: AP installs its own SVR, enables IF
     // briefly, accepts directed fixed IPIs, EOI-acks and reparks with IF=0.
-    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke",
+    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
-               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
     if !crate::ap_ipi_smoke::secondary_wait(index, info.lapic_id) {
         crate::halt_forever();
     }
@@ -134,7 +145,7 @@ extern "C" fn wolfos_ap_stack_rust(info_ptr: *const MpInfo, index: usize) -> ! {
 
 /// BSP starts APs and validates stack-switch, exception and work completion.
 /// APs remain parked; BSP remains sole serial-logger and hardware manager.
-pub fn boot_aps(mp: &MpRespData) -> bool {
+pub fn boot_aps(mp: &MpRespData, hhdm_offset: u64) -> bool {
     let cpus = mp.cpus();
     if cpus.is_empty() || cpus.len() > MAX_BOOT_CPUS {
         serial::write_fmt(format_args!(
@@ -184,6 +195,49 @@ pub fn boot_aps(mp: &MpRespData) -> bool {
             serial::write_line("WOLFOS_SMP_ERROR cannot_prepare_stack");
             return false;
         }
+    }
+    // Guard pages go in after every canary and before any AP runs, so no
+    // other CPU can hold a translation for a guard address (ADR-0138).
+    let bsp_lapic_id = mp.bsp_lapic_id;
+    let guards = ap_stack::install_guards(
+        hhdm_offset,
+        cpus.iter().enumerate().filter(|(_, cpu)| cpu.lapic_id != bsp_lapic_id).map(|(index, _)| index),
+    );
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_STACK_GUARD slots={} guarded={} refused={} first_refusal={} guard_kib={} hhdm_alias=unguarded\n",
+        guards.slots,
+        guards.guarded,
+        guards.slots - guards.guarded,
+        match guards.first_refusal {
+            None => "none",
+            Some(ap_stack::GuardRefusal::BadSlot) => "bad_slot",
+            Some(ap_stack::GuardRefusal::GuardNotMapped) => "guard_not_mapped",
+            Some(ap_stack::GuardRefusal::HugeLeaf) => "huge_leaf",
+            Some(ap_stack::GuardRefusal::Readback) => "readback",
+        },
+        ap_stack::GUARD_SIZE / 1024
+    ));
+    // ADR-0180: each AP's #DF IST slot gets its guard the same way, before
+    // the AP can take a fault.
+    // SAFETY: BSP only, IF=0, no AP started yet.
+    let ist_guards = unsafe {
+        crate::interrupts::guard_ap_ists(
+            hhdm_offset,
+            cpus.iter().enumerate().filter(|(_, cpu)| cpu.lapic_id != bsp_lapic_id).map(|(index, _)| index),
+        )
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_AP_IST_GUARD slots={} guarded={} refused={} first_refusal={} ist_kib={} guard_kib={} hhdm_alias=unguarded\n",
+        ist_guards.slots,
+        ist_guards.guarded,
+        ist_guards.slots - ist_guards.guarded,
+        crate::bsp_stack::refusal_name(ist_guards.first_refusal),
+        crate::interrupts::DOUBLE_FAULT_STACK_SIZE / 1024,
+        crate::interrupts::IST_GUARD_SIZE / 1024,
+    ));
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    if let Some((index, _)) = cpus.iter().enumerate().find(|(_, cpu)| cpu.lapic_id != bsp_lapic_id) {
+        ap_stack::overflow::choose(index);
     }
     for (index, cpu) in cpus.iter().enumerate() {
         if cpu.lapic_id == mp.bsp_lapic_id { continue; }

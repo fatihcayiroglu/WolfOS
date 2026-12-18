@@ -10,6 +10,7 @@ const BASE_LEN: usize = 128;
 const DTD_START: usize = 54;
 const DTD_SIZE: usize = 18;
 const MODE_CAP: usize = 4;
+const DISPLAY_NAME_HEADER: [u8; 5] = [0, 0, 0, 0xfc, 0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdidError {
@@ -19,7 +20,25 @@ pub enum EdidError {
     UnsupportedVersion,
     UnparsedExtensions,
     InvalidDetailedTiming,
+    UnsupportedStereoTiming,
     MissingDetailedTiming,
+}
+
+/// Identification reported by a checksummed EDID. Connector identity and
+/// generation remain driver-owned even when these model fields match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorIdentity {
+    pub manufacturer: Option<[u8; 3]>,
+    pub product_code: u16,
+    pub physical_size_cm: Option<(u8, u8)>,
+    display_name: Option<[u8; 13]>,
+}
+
+impl MonitorIdentity {
+    /// The display's optional EDID label. It does not identify a connector.
+    pub fn display_name(&self) -> Option<&str> {
+        core::str::from_utf8(self.display_name.as_ref()?).ok().map(str::trim_end)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +46,7 @@ pub struct BaseModes {
     modes: [DisplayMode; MODE_CAP],
     len: usize,
     pub revision: u8,
+    pub monitor: MonitorIdentity,
 }
 
 impl BaseModes {
@@ -40,12 +60,56 @@ const ZERO_MODE: DisplayMode = DisplayMode {
     pixel_clock_khz: 0, preferred: false, interlaced: false,
 };
 
+fn monitor_identity(edid: &[u8]) -> MonitorIdentity {
+    let encoded = u16::from_be_bytes([edid[8], edid[9]]);
+    let letters = [10, 5, 0].map(|shift| ((encoded >> shift) & 0x1f) as u8);
+    let manufacturer = (encoded & 0x8000 == 0 && letters.iter().all(|n| (1..=26).contains(n)))
+        .then(|| letters.map(|n| b'A' + n - 1));
+    let (width, height) = (edid[21], edid[22]);
+    MonitorIdentity {
+        manufacturer,
+        product_code: u16::from_le_bytes([edid[10], edid[11]]),
+        // A single zero can encode aspect ratio in EDID 1.4. Physical
+        // size is known only when both dimensions are present.
+        physical_size_cm: (width != 0 && height != 0).then_some((width, height)),
+        display_name: monitor_display_name(edid),
+    }
+}
+
+fn monitor_display_name(edid: &[u8]) -> Option<[u8; 13]> {
+    let mut descriptors = edid[DTD_START..DTD_START + MODE_CAP * DTD_SIZE]
+        .chunks_exact(DTD_SIZE)
+        .filter_map(|descriptor| descriptor.strip_prefix(&DISPLAY_NAME_HEADER));
+    let payload = descriptors.next()?;
+    if descriptors.next().is_some() {
+        return None;
+    }
+
+    let name = match payload.iter().position(|&byte| byte == b'\n') {
+        Some(end) if payload[end + 1..].iter().all(|&byte| byte == b' ') => &payload[..end],
+        Some(_) => return None,
+        None => payload,
+    };
+    if !name.iter().all(|&byte| byte.is_ascii_graphic() || byte == b' ')
+        || !name.iter().any(u8::is_ascii_graphic)
+    {
+        return None;
+    }
+
+    let mut label = [b' '; 13];
+    label[..name.len()].copy_from_slice(name);
+    Some(label)
+}
+
 pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidError> {
     let pixel_clock_units = u16::from_le_bytes([bytes[0], bytes[1]]);
     if pixel_clock_units == 0 {
         // EDID monitor name/range/serial descriptors are not timings.
         // They must not be guessed as refresh/resolution capabilities.
         return Ok(None);
+    }
+    if bytes[17] & 0x60 != 0 {
+        return Err(EdidError::UnsupportedStereoTiming);
     }
     let h_active = u32::from(bytes[2]) | (u32::from(bytes[4] & 0xf0) << 4);
     let h_blank = u32::from(bytes[3]) | (u32::from(bytes[4] & 0x0f) << 8);
@@ -119,6 +183,7 @@ fn parse_base_inner(edid: &[u8], extensions_checked: bool) -> Result<BaseModes, 
         modes: [ZERO_MODE; MODE_CAP],
         len: 0,
         revision: edid[19],
+        monitor: monitor_identity(edid),
     };
     // EDID 1.4 always treats the first detailed mode as preferred.
     // EDID <= 1.3 requires the feature flag bit 1.
@@ -144,6 +209,64 @@ mod tests {
     use crate::display_mode_policy::{
         choose,PipelineLimits,UserChoice,ResolutionChoice,RefreshChoice,ModeError,
     };
+
+    #[test]
+    fn monitor_metadata_requires_a_valid_base_and_handles_unknown_fields() {
+        let mut base = edid();
+        base[8..12].copy_from_slice(&[0x49, 0x14, 0x34, 0x12]);
+        base[21..23].copy_from_slice(&[52, 32]);
+        assert_eq!(parse_base(&base), Err(EdidError::InvalidChecksum));
+        checksum(&mut base);
+        let monitor = parse_base(&base).unwrap().monitor;
+        assert_eq!(monitor.manufacturer, Some(*b"RHT"));
+        assert_eq!(monitor.product_code, 0x1234);
+        assert_eq!(monitor.physical_size_cm, Some((52, 32)));
+
+        base[8] |= 0x80;
+        base[22] = 0;
+        checksum(&mut base);
+        let monitor = parse_base(&base).unwrap().monitor;
+        assert_eq!(monitor.manufacturer, None);
+        assert_eq!(monitor.physical_size_cm, None);
+    }
+
+    #[test]
+    fn monitor_display_name_accepts_terminated_and_full_width_descriptors() {
+        let mut base = edid();
+        base[72..77].copy_from_slice(&DISPLAY_NAME_HEADER);
+        base[77..90].copy_from_slice(b"Wolf Monitor\n");
+        checksum(&mut base);
+        let parsed = parse_base(&base).unwrap();
+        assert_eq!(parsed.monitor.display_name(), Some("Wolf Monitor"));
+        assert_eq!(parsed.len(), 1);
+
+        base[77..90].copy_from_slice(b"WolfOS Panel1");
+        checksum(&mut base);
+        assert_eq!(parse_base(&base).unwrap().monitor.display_name(), Some("WolfOS Panel1"));
+    }
+
+    #[test]
+    fn malformed_and_duplicate_names_leave_valid_timings_available() {
+        let mut base = edid();
+        base[72..77].copy_from_slice(&DISPLAY_NAME_HEADER);
+        for payload in [b"Test\nInjected", b"Test\x1b        ", b"             "] {
+            base[77..90].copy_from_slice(payload);
+            checksum(&mut base);
+            let parsed = parse_base(&base).unwrap();
+            assert_eq!(parsed.monitor.display_name(), None);
+            assert_eq!(parsed.len(), 1);
+        }
+
+        base[77..90].copy_from_slice(b"EDID\n        ");
+        checksum(&mut base);
+        assert_eq!(parse_base(&base).unwrap().monitor.display_name(), Some("EDID"));
+
+        base.copy_within(72..90, 90);
+        checksum(&mut base);
+        let parsed = parse_base(&base).unwrap();
+        assert_eq!(parsed.monitor.display_name(), None);
+        assert_eq!(parsed.len(), 1);
+    }
 
     fn edid() -> [u8;BASE_LEN] {
         let mut e=[0u8;BASE_LEN];
@@ -262,6 +385,15 @@ mod tests {
         assert!(modes.modes()[0].interlaced);
         assert_eq!(choose(modes.modes(),pipeline(),UserChoice::AUTOMATIC),
                    Err(ModeError::UnsupportedSelection));
+    }
+    #[test]
+    fn stereo_encoded_detailed_timings_are_never_exposed_as_ordinary_modes() {
+        for stereo in [0x20, 0x40, 0x60] {
+            let mut e=edid();
+            e[54+17]=stereo;
+            checksum(&mut e);
+            assert_eq!(parse_base(&e),Err(EdidError::UnsupportedStereoTiming));
+        }
     }
     #[test]
     fn interlaced_1080i60_exposes_full_height_and_field_rate() {

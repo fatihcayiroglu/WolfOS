@@ -215,7 +215,7 @@ fn prepare(cpu: usize) -> bool {
             let sp = end - 8 * size_of::<usize>();
             unsafe {
                 core::ptr::write_bytes(sp as *mut u8, 0, 64);
-                (sp as *mut usize).add(6).write(task0 as usize);
+                (sp as *mut usize).add(6).write(task0 as *const () as usize);
                 (*RSP.0.get())[cpu][1] = sp;
             }
         } else {
@@ -223,7 +223,7 @@ fn prepare(cpu: usize) -> bool {
             let frame = KernelTrapFrame {
                 registers: SavedGprs::default(),
                 hardware: HardwareReturnFrame {
-                    rip: task1 as usize as u64,
+                    rip: task1 as *const () as usize as u64,
                     cs: u64::from(cs),
                     rflags: 0x202,
                     rsp: (end - 8) as u64,

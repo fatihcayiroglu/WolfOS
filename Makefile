@@ -9,10 +9,26 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),pmm-high-memory)
+FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
 FEATURES := --features qemu-stdvga-dispi-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-pci)
 FEATURES := --features qemu-virtio-gpu-pci-smoke
+else ifeq ($(FLAVOR),qemu-qxl-rom)
+FEATURES := --features qemu-qxl-rom-smoke
+else ifeq ($(FLAVOR),qemu-iommu)
+FEATURES := --features qemu-iommu-smoke
+else ifeq ($(FLAVOR),acpi-poweroff)
+FEATURES := --features acpi-poweroff-smoke
+else ifeq ($(FLAVOR),acpi-reset)
+FEATURES := --features acpi-reset-smoke
+else ifeq ($(FLAVOR),qemu-amdvi)
+FEATURES := --features qemu-amdvi-smoke
+else ifeq ($(FLAVOR),qemu-tpm-tis)
+FEATURES := --features qemu-tpm-tis-smoke
+else ifeq ($(FLAVOR),qemu-tpm-crb)
+FEATURES := --features qemu-tpm-crb-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bars)
 FEATURES := --features qemu-virtio-gpu-bars-smoke
 else ifeq ($(FLAVOR),qemu-virtio-gpu-bar-size)
@@ -69,12 +85,24 @@ else ifeq ($(FLAVOR),qemu-stdvga-mode-rollback)
 FEATURES := --features qemu-stdvga-mode-rollback-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-software-queue)
 FEATURES := --features qemu-stdvga-software-queue-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-raster)
+FEATURES := --features qemu-stdvga-raster-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-compositor)
+FEATURES := --features qemu-stdvga-compositor-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-terminal)
+FEATURES := --features qemu-stdvga-terminal-smoke
+else ifeq ($(FLAVOR),qemu-stdvga-desktop-terminal)
+FEATURES := --features qemu-stdvga-desktop-terminal-smoke
 else ifeq ($(FLAVOR),serial-shell)
 FEATURES := --features serial-shell
+else ifeq ($(FLAVOR),ps2-desktop-terminal)
+FEATURES := --features ps2-desktop-terminal-smoke
 else ifeq ($(FLAVOR),ps2-graphics-overflow)
 FEATURES := --features ps2-graphics-overflow-smoke
 else ifeq ($(FLAVOR),ps2-graphics-irq)
 FEATURES := --features ps2-graphics-irq-smoke
+else ifeq ($(FLAVOR),ps2-graphics-ioapic)
+FEATURES := --features ps2-graphics-ioapic-smoke
 else ifeq ($(FLAVOR),ps2-graphics-edit)
 FEATURES := --features ps2-graphics-edit-smoke
 else ifeq ($(FLAVOR),ps2-graphics-info)
@@ -91,10 +119,50 @@ else ifeq ($(FLAVOR),address-space-retirement)
 FEATURES := --features address-space-retirement-smoke
 else ifeq ($(FLAVOR),smp-address-space-retirement)
 FEATURES := --features smp-address-space-retirement-smoke
+else ifeq ($(FLAVOR),smp-retirement-ipi-hardware)
+FEATURES := --features smp-retirement-ipi-hardware-smoke
 else ifeq ($(FLAVOR),paging-fault)
 FEATURES := --features paging-fault-smoke
+else ifeq ($(FLAVOR),hhdm-alias-fault)
+FEATURES := --features hhdm-alias-fault-smoke
 else ifeq ($(FLAVOR),timer)
 FEATURES := --features timer-smoke
+else ifeq ($(FLAVOR),edu-msi)
+FEATURES := --features edu-msi-smoke
+else ifeq ($(FLAVOR),ioapic-irq)
+FEATURES := --features ioapic-irq-smoke
+else ifeq ($(FLAVOR),ioapic-ap-irq)
+FEATURES := --features ioapic-ap-irq-smoke
+else ifeq ($(FLAVOR),msix-affinity)
+FEATURES := --features msix-affinity-smoke
+else ifeq ($(FLAVOR),ap-steal)
+FEATURES := --features ap-steal-smoke
+else ifeq ($(FLAVOR),ap-sched)
+FEATURES := --features ap-sched-smoke
+else ifeq ($(FLAVOR),hpet-ap-timer)
+FEATURES := --features hpet-ap-timer-smoke
+else ifeq ($(FLAVOR),nvme-driver)
+FEATURES := --features nvme-driver-smoke
+else ifeq ($(FLAVOR),nvme-msix-ap)
+FEATURES := --features nvme-msix-ap-smoke
+else ifeq ($(FLAVOR),nvme-boot-volume)
+FEATURES := --features nvme-boot-volume-smoke
+else ifeq ($(FLAVOR),nvme-wolffs)
+FEATURES := --features nvme-wolffs-smoke
+else ifeq ($(FLAVOR),nvme-iommu)
+FEATURES := --features nvme-iommu-smoke
+else ifeq ($(FLAVOR),virtio-net)
+FEATURES := --features virtio-net-smoke
+else ifeq ($(FLAVOR),virtio-net-msix)
+FEATURES := --features virtio-net-msix-smoke
+else ifeq ($(FLAVOR),vtd-ir)
+FEATURES := --features vtd-ir-smoke
+else ifeq ($(FLAVOR),xhci)
+FEATURES := --features xhci-smoke
+else ifeq ($(FLAVOR),usb-desktop-terminal)
+FEATURES := --features usb-desktop-terminal-smoke
+else ifeq ($(FLAVOR),usb-desktop-pointer)
+FEATURES := --features usb-desktop-pointer-smoke
 else ifeq ($(FLAVOR),apic-timer)
 FEATURES := --features apic-timer-smoke
 else ifeq ($(FLAVOR),apic-calibration)
@@ -103,6 +171,18 @@ else ifeq ($(FLAVOR),apic-preempt)
 FEATURES := --features apic-preempt-smoke
 else ifeq ($(FLAVOR),ap-ipi)
 FEATURES := --features ap-ipi-smoke
+else ifeq ($(FLAVOR),ap-ring3-hardware)
+FEATURES := --features ap-ring3-hardware-smoke
+else ifeq ($(FLAVOR),ap-ring3-private-cr3)
+FEATURES := --features ap-ring3-private-cr3-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf)
+FEATURES := --features ap-ring3-elf-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-reclaim)
+FEATURES := --features ap-ring3-elf-reclaim-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-multi-owner)
+FEATURES := --features ap-ring3-elf-multi-owner-smoke
+else ifeq ($(FLAVOR),ap-ring3-elf-missing-borrower)
+FEATURES := --features ap-ring3-elf-missing-borrower-smoke
 else ifeq ($(FLAVOR),tlb-shootdown-hardware)
 FEATURES := --features tlb-shootdown-hardware-smoke
 else ifeq ($(FLAVOR),ap-local-timer)
@@ -139,6 +219,10 @@ else ifeq ($(FLAVOR),user-surface-ud)
 FEATURES := --features user-surface-ud-retire-smoke
 else ifeq ($(FLAVOR),user-surface-pf)
 FEATURES := --features user-surface-pf-retire-smoke
+else ifeq ($(FLAVOR),user-elf-smp-ipi-retire)
+FEATURES := --features user-elf-smp-ipi-retire-smoke
+else ifeq ($(FLAVOR),user-elf-smp-ipi-missing-ack)
+FEATURES := --features user-elf-smp-ipi-missing-ack-smoke
 else ifeq ($(FLAVOR),user-elf-one-load-run)
 FEATURES := --features user-elf-one-load-run-smoke
 else ifeq ($(FLAVOR),user-elf-two-pt-run)
@@ -195,6 +279,14 @@ else ifeq ($(FLAVOR),kernel-stack-guard-fault)
 FEATURES := --features kernel-stack-guard-fault-smoke
 else ifeq ($(FLAVOR),kernel-stack-guard-upper-fault)
 FEATURES := --features kernel-stack-guard-upper-fault-smoke
+else ifeq ($(FLAVOR),ap-stack-guard-overflow)
+FEATURES := --features ap-stack-guard-overflow-smoke
+else ifeq ($(FLAVOR),bsp-stack-guard-overflow)
+FEATURES := --features bsp-stack-guard-overflow-smoke
+else ifeq ($(FLAVOR),bsp-ist-guard-overflow)
+FEATURES := --features bsp-ist-guard-overflow-smoke
+else ifeq ($(FLAVOR),ap-ist-guard-overflow)
+FEATURES := --features ap-ist-guard-overflow-smoke
 else ifeq ($(FLAVOR),kernel-stack-lease)
 FEATURES := --features kernel-stack-lease-smoke
 else ifeq ($(FLAVOR),user-context)
@@ -219,7 +311,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke ap-steal-smoke ap-sched-smoke hpet-ap-timer-smoke nvme-driver-smoke nvme-msix-ap-smoke nvme-boot-volume-smoke nvme-wolffs-smoke nvme-iommu-smoke vtd-ir-smoke xhci-smoke virtio-net-smoke virtio-net-msix-smoke
 all: iso
 
 limine/limine:
@@ -227,7 +319,7 @@ limine/limine:
 	$(MAKE) -C limine
 
 kernel:
-	cargo build --release --target $(TARGET) $(FEATURES)
+	cargo build --release --target $(TARGET) $(FEATURES) --bin wolfos-kernel
 	mkdir -p $(OUT)
 	cp target/$(TARGET)/release/wolfos-kernel $(OUT)/wolfos-kernel-$(FLAVOR)
 
@@ -253,6 +345,11 @@ serial-shell-smoke:
 	$(MAKE) iso FLAVOR=serial-shell
 	python3 scripts/serial_shell_smoke.py $(OUT)/wolfos-serial-shell.iso
 
+.PHONY: serial-shell-power-smoke
+serial-shell-power-smoke:
+	$(MAKE) iso FLAVOR=serial-shell
+	python3 scripts/shell_power_smoke.py $(OUT)/wolfos-serial-shell.iso
+
 .PHONY: ps2-graphics-smoke
 ps2-graphics-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics
@@ -275,10 +372,20 @@ ps2-graphics-edit-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-edit
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-edit.iso --edit-mode
 
+.PHONY: ps2-desktop-terminal-smoke
+ps2-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=ps2-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_live_smoke.py $(OUT)/wolfos-ps2-desktop-terminal.iso
+
 .PHONY: ps2-graphics-irq-smoke
 ps2-graphics-irq-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-irq
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-irq.iso --irq-mode
+
+.PHONY: ps2-graphics-ioapic-smoke
+ps2-graphics-ioapic-smoke:
+	$(MAKE) iso FLAVOR=ps2-graphics-ioapic
+	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-ioapic.iso --ioapic-mode
 
 .PHONY: ps2-graphics-overflow-smoke
 ps2-graphics-overflow-smoke:
@@ -301,11 +408,53 @@ run-uefi: iso
 smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/smoke.py $(OUT)/wolfos-smoke.iso
+	$(MAKE) iso FLAVOR=pmm-high-memory
+	python3 scripts/pmm_high_memory_smoke.py $(OUT)/wolfos-pmm-high-memory.iso
 
-.PHONY: qemu-virtio-gpu-pci-smoke
+.PHONY: pcie-acs-smoke
+# Read-only PCIe root-port ACS report on q35 (ADR-0130); no ACS writes.
+pcie-acs-smoke:
+	$(MAKE) iso FLAVOR=smoke
+	python3 scripts/pcie_acs_smoke.py $(OUT)/wolfos-smoke.iso
+
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
+.PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
+acpi-poweroff-smoke:
+	$(MAKE) iso FLAVOR=acpi-poweroff
+	python3 scripts/acpi_poweroff_smoke.py $(OUT)/wolfos-acpi-poweroff.iso
+
+acpi-reset-smoke:
+	$(MAKE) iso FLAVOR=acpi-reset
+	python3 scripts/acpi_reset_smoke.py $(OUT)/wolfos-acpi-reset.iso
+
+qemu-iommu-smoke:
+	$(MAKE) iso FLAVOR=qemu-iommu
+	python3 scripts/qemu_iommu_smoke.py $(OUT)/wolfos-qemu-iommu.iso
+
+qemu-amdvi-smoke:
+	$(MAKE) iso FLAVOR=qemu-amdvi
+	python3 scripts/qemu_amdvi_smoke.py $(OUT)/wolfos-qemu-amdvi.iso --serial-log $(OUT)/wolfos-qemu-amdvi.serial.log
+
+# ADR-0147/0148/0149: QEMU tpm-tis backed by swtpm; locality 0 identity,
+# one TPM2_GetRandom, and the anti-rollback NV counter across two boots.
+qemu-tpm-tis-smoke:
+	$(MAKE) iso FLAVOR=qemu-tpm-tis
+	python3 scripts/qemu_tpm_tis_smoke.py $(OUT)/wolfos-qemu-tpm-tis.iso
+
+# ADR-0163: QEMU tpm-crb backed by swtpm; the CRB command transport, one
+# TPM2_GetRandom and the anti-rollback NV counter across two boots.
+qemu-tpm-crb-smoke:
+	$(MAKE) iso FLAVOR=qemu-tpm-crb
+	python3 scripts/qemu_tpm_crb_smoke.py $(OUT)/wolfos-qemu-tpm-crb.iso
+
 qemu-virtio-gpu-pci-smoke:
 	$(MAKE) iso FLAVOR=qemu-virtio-gpu-pci
 	python3 scripts/qemu_virtio_gpu_pci_smoke.py $(OUT)/wolfos-qemu-virtio-gpu-pci.iso
+
+.PHONY: qemu-qxl-rom-smoke
+qemu-qxl-rom-smoke:
+	$(MAKE) iso FLAVOR=qemu-qxl-rom
+	python3 scripts/qemu_qxl_rom_smoke.py $(OUT)/wolfos-qemu-qxl-rom.iso
 
 .PHONY: qemu-virtio-gpu-bars-smoke
 qemu-virtio-gpu-bars-smoke:
@@ -547,6 +696,26 @@ qemu-stdvga-software-queue-smoke:
 	$(MAKE) iso FLAVOR=qemu-stdvga-software-queue
 	python3 scripts/qemu_gpu_sw_queue_smoke.py $(OUT)/wolfos-qemu-stdvga-software-queue.iso
 
+.PHONY: qemu-stdvga-raster-smoke
+qemu-stdvga-raster-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-raster
+	python3 scripts/qemu_gfx_raster_smoke.py $(OUT)/wolfos-qemu-stdvga-raster.iso
+
+.PHONY: qemu-stdvga-compositor-smoke
+qemu-stdvga-compositor-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-compositor
+	python3 scripts/qemu_compositor_smoke.py $(OUT)/wolfos-qemu-stdvga-compositor.iso
+
+.PHONY: qemu-stdvga-terminal-smoke
+qemu-stdvga-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-terminal
+	python3 scripts/qemu_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-terminal.iso
+
+.PHONY: qemu-stdvga-desktop-terminal-smoke
+qemu-stdvga-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=qemu-stdvga-desktop-terminal
+	python3 scripts/qemu_desktop_terminal_smoke.py $(OUT)/wolfos-qemu-stdvga-desktop-terminal.iso
+
 .PHONY: address-space-retirement-smoke
 address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=address-space-retirement
@@ -557,6 +726,11 @@ smp-address-space-retirement-smoke:
 	$(MAKE) iso FLAVOR=smp-address-space-retirement
 	python3 scripts/address_space_retirement_smoke.py $(OUT)/wolfos-smp-address-space-retirement.iso --smp
 
+.PHONY: smp-retirement-ipi-hardware-smoke
+smp-retirement-ipi-hardware-smoke:
+	$(MAKE) iso FLAVOR=smp-retirement-ipi-hardware
+	python3 scripts/smp_retirement_ipi_hardware_smoke.py $(OUT)/wolfos-smp-retirement-ipi-hardware.iso
+
 exception-smoke:
 	$(MAKE) iso FLAVOR=exception
 	python3 scripts/exception_smoke.py $(OUT)/wolfos-exception.iso
@@ -565,6 +739,10 @@ paging-fault-smoke:
 	$(MAKE) iso FLAVOR=paging-fault
 	python3 scripts/paging_fault_smoke.py $(OUT)/wolfos-paging-fault.iso
 
+hhdm-alias-fault-smoke:
+	$(MAKE) iso FLAVOR=hhdm-alias-fault
+	python3 scripts/hhdm_alias_fault_smoke.py $(OUT)/wolfos-hhdm-alias-fault.iso
+
 topology-smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/topology_smoke.py $(OUT)/wolfos-smoke.iso
@@ -572,6 +750,77 @@ topology-smoke:
 timer-smoke:
 	$(MAKE) iso FLAVOR=timer
 	python3 scripts/timer_smoke.py $(OUT)/wolfos-timer.iso
+
+ioapic-irq-smoke:
+	$(MAKE) iso FLAVOR=ioapic-irq
+	python3 scripts/ioapic_irq_smoke.py $(OUT)/wolfos-ioapic-irq.iso
+
+ioapic-ap-irq-smoke:
+	$(MAKE) iso FLAVOR=ioapic-ap-irq
+	python3 scripts/ioapic_ap_irq_smoke.py $(OUT)/wolfos-ioapic-ap-irq.iso
+
+msix-affinity-smoke:
+	$(MAKE) iso FLAVOR=msix-affinity
+	python3 scripts/msix_affinity_smoke.py $(OUT)/wolfos-msix-affinity.iso
+
+ap-steal-smoke:
+	$(MAKE) iso FLAVOR=ap-steal
+	python3 scripts/ap_steal_smoke.py $(OUT)/wolfos-ap-steal.iso
+
+ap-sched-smoke:
+	$(MAKE) iso FLAVOR=ap-sched
+	python3 scripts/ap_sched_smoke.py $(OUT)/wolfos-ap-sched.iso
+hpet-ap-timer-smoke:
+	$(MAKE) iso FLAVOR=hpet-ap-timer
+	python3 scripts/hpet_ap_timer_smoke.py $(OUT)/wolfos-hpet-ap-timer.iso
+
+nvme-driver-smoke:
+	$(MAKE) iso FLAVOR=nvme-driver
+	python3 scripts/nvme_driver_smoke.py $(OUT)/wolfos-nvme-driver.iso
+
+virtio-net-smoke:
+	$(MAKE) iso FLAVOR=virtio-net
+	python3 scripts/qemu_virtio_net_smoke.py $(OUT)/wolfos-virtio-net.iso
+
+virtio-net-msix-smoke:
+	$(MAKE) iso FLAVOR=virtio-net-msix
+	python3 scripts/qemu_virtio_net_smoke.py --msix $(OUT)/wolfos-virtio-net-msix.iso
+
+nvme-msix-ap-smoke:
+	$(MAKE) iso FLAVOR=nvme-msix-ap
+	PYTHONPATH=scripts python3 scripts/nvme_msix_ap_smoke.py $(OUT)/wolfos-nvme-msix-ap.iso
+nvme-boot-volume-smoke:
+	$(MAKE) iso FLAVOR=nvme-boot-volume
+	python3 scripts/qemu_nvme_boot_volume_smoke.py $(OUT)/wolfos-nvme-boot-volume.iso
+
+nvme-wolffs-smoke:
+	$(MAKE) iso FLAVOR=nvme-wolffs
+	python3 scripts/qemu_nvme_wolffs_smoke.py $(OUT)/wolfos-nvme-wolffs.iso
+
+nvme-iommu-smoke:
+	$(MAKE) iso FLAVOR=nvme-iommu
+	PYTHONPATH=scripts python3 scripts/nvme_iommu_smoke.py $(OUT)/wolfos-nvme-iommu.iso
+
+vtd-ir-smoke:
+	$(MAKE) iso FLAVOR=vtd-ir
+	PYTHONPATH=scripts python3 scripts/vtd_ir_smoke.py $(OUT)/wolfos-vtd-ir.iso
+xhci-smoke:
+	$(MAKE) iso FLAVOR=xhci
+	python3 scripts/xhci_smoke.py $(OUT)/wolfos-xhci.iso
+
+.PHONY: usb-desktop-terminal-smoke
+usb-desktop-terminal-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-terminal
+	python3 scripts/qemu_usb_desktop_terminal_smoke.py $(OUT)/wolfos-usb-desktop-terminal.iso
+
+.PHONY: usb-desktop-pointer-smoke
+usb-desktop-pointer-smoke:
+	$(MAKE) iso FLAVOR=usb-desktop-pointer
+	python3 scripts/qemu_usb_desktop_pointer_smoke.py $(OUT)/wolfos-usb-desktop-pointer.iso
+
+edu-msi-smoke:
+	$(MAKE) iso FLAVOR=edu-msi
+	python3 scripts/edu_msi_smoke.py $(OUT)/wolfos-edu-msi.iso
 
 apic-timer-smoke:
 	$(MAKE) iso FLAVOR=apic-timer
@@ -588,6 +837,36 @@ apic-preempt-smoke:
 ap-ipi-smoke:
 	$(MAKE) iso FLAVOR=ap-ipi
 	python3 scripts/ap_ipi_smoke.py $(OUT)/wolfos-ap-ipi.iso
+
+.PHONY: ap-ring3-hardware-smoke
+ap-ring3-hardware-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-hardware
+	python3 scripts/ap_ring3_hardware_smoke.py $(OUT)/wolfos-ap-ring3-hardware.iso
+
+.PHONY: ap-ring3-private-cr3-smoke
+ap-ring3-private-cr3-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-private-cr3
+	python3 scripts/ap_ring3_private_cr3_smoke.py $(OUT)/wolfos-ap-ring3-private-cr3.iso
+
+.PHONY: ap-ring3-elf-smoke
+ap-ring3-elf-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf
+	python3 scripts/ap_ring3_elf_smoke.py $(OUT)/wolfos-ap-ring3-elf.iso
+
+.PHONY: ap-ring3-elf-reclaim-smoke
+ap-ring3-elf-reclaim-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-reclaim
+	python3 scripts/ap_ring3_elf_reclaim_smoke.py $(OUT)/wolfos-ap-ring3-elf-reclaim.iso
+
+.PHONY: ap-ring3-elf-multi-owner-smoke
+ap-ring3-elf-multi-owner-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-multi-owner
+	python3 scripts/ap_ring3_elf_multi_owner_smoke.py $(OUT)/wolfos-ap-ring3-elf-multi-owner.iso
+
+.PHONY: ap-ring3-elf-missing-borrower-smoke
+ap-ring3-elf-missing-borrower-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-elf-missing-borrower
+	python3 scripts/ap_ring3_elf_missing_borrower_smoke.py $(OUT)/wolfos-ap-ring3-elf-missing-borrower.iso
 
 tlb-shootdown-hardware-smoke:
 	$(MAKE) iso FLAVOR=tlb-shootdown-hardware
@@ -662,6 +941,15 @@ user-surface-ud-retire-smoke:
 user-surface-pf-retire-smoke:
 	$(MAKE) iso FLAVOR=user-surface-pf
 	python3 scripts/user_elf_run_smoke.py $(OUT)/wolfos-user-surface-pf.iso --surface-pf
+.PHONY: user-elf-smp-ipi-retire-smoke
+user-elf-smp-ipi-retire-smoke:
+	$(MAKE) iso FLAVOR=user-elf-smp-ipi-retire
+	python3 scripts/user_elf_smp_ipi_retire_smoke.py $(OUT)/wolfos-user-elf-smp-ipi-retire.iso
+
+.PHONY: user-elf-smp-ipi-missing-ack-smoke
+user-elf-smp-ipi-missing-ack-smoke:
+	$(MAKE) iso FLAVOR=user-elf-smp-ipi-missing-ack
+	python3 scripts/user_elf_smp_ipi_missing_ack_smoke.py $(OUT)/wolfos-user-elf-smp-ipi-missing-ack.iso
 
 user-elf-two-pt-run-smoke:
 	$(MAKE) iso FLAVOR=user-elf-two-pt-run
@@ -756,6 +1044,22 @@ kernel-stack-guard-fault-smoke:
 	$(MAKE) iso FLAVOR=kernel-stack-guard-fault
 	python3 scripts/kernel_stack_guard_smoke.py $(OUT)/wolfos-kernel-stack-guard-fault.iso lower
 
+ap-stack-guard-overflow-smoke:
+	$(MAKE) iso FLAVOR=ap-stack-guard-overflow
+	python3 scripts/ap_stack_overflow_smoke.py $(OUT)/wolfos-ap-stack-guard-overflow.iso
+
+bsp-stack-guard-overflow-smoke:
+	$(MAKE) iso FLAVOR=bsp-stack-guard-overflow
+	python3 scripts/bsp_stack_overflow_smoke.py $(OUT)/wolfos-bsp-stack-guard-overflow.iso
+
+bsp-ist-guard-overflow-smoke:
+	$(MAKE) iso FLAVOR=bsp-ist-guard-overflow
+	python3 scripts/bsp_ist_overflow_smoke.py $(OUT)/wolfos-bsp-ist-guard-overflow.iso
+
+ap-ist-guard-overflow-smoke:
+	$(MAKE) iso FLAVOR=ap-ist-guard-overflow
+	python3 scripts/ap_ist_overflow_smoke.py $(OUT)/wolfos-ap-ist-guard-overflow.iso
+
 kernel-stack-guard-upper-fault-smoke:
 	$(MAKE) iso FLAVOR=kernel-stack-guard-upper-fault
 	python3 scripts/kernel_stack_guard_smoke.py $(OUT)/wolfos-kernel-stack-guard-upper-fault.iso upper
@@ -818,6 +1122,28 @@ p3-ring3-four-live-smoke:
 
 test:
 	mkdir -p $(OUT)
+	rustc --edition=2024 --test kernel/src/boot_slots.rs -o $(OUT)/boot_slots_tests
+	$(OUT)/boot_slots_tests
+	rustc --edition=2024 --test kernel/src/wolffs.rs -o $(OUT)/wolffs_tests
+	$(OUT)/wolffs_tests
+	rustc --edition=2024 --test kernel/src/net.rs -o $(OUT)/net_tests
+	$(OUT)/net_tests
+	rustc --edition=2024 --test kernel/src/dhcp.rs -o $(OUT)/dhcp_tests
+	$(OUT)/dhcp_tests
+	rustc --edition=2024 --test kernel/src/dns.rs -o $(OUT)/dns_tests
+	$(OUT)/dns_tests
+	rustc --edition=2024 --test kernel/src/dns_udp.rs -o $(OUT)/dns_udp_tests
+	$(OUT)/dns_udp_tests
+	rustc --edition=2024 --test kernel/src/entropy.rs -o $(OUT)/entropy_tests
+	$(OUT)/entropy_tests
+	rustc --edition=2024 --test kernel/src/virtqueue.rs -o $(OUT)/virtqueue_tests
+	$(OUT)/virtqueue_tests
+	rustc --edition=2024 --test kernel/src/virtio_pci.rs -o $(OUT)/virtio_pci_tests
+	$(OUT)/virtio_pci_tests
+	rustc --edition=2024 --test kernel/src/vfs_data.rs -o $(OUT)/vfs_data_tests
+	$(OUT)/vfs_data_tests
+	rustc --edition=2024 --test user/wolfbrowser/navigation.rs -o $(OUT)/wolfbrowser_navigation_tests
+	$(OUT)/wolfbrowser_navigation_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_caps.rs -o $(OUT)/virtio_gpu_pci_caps_tests
 	$(OUT)/virtio_gpu_pci_caps_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_pci_bars.rs -o $(OUT)/virtio_gpu_pci_bars_tests
@@ -842,12 +1168,53 @@ test:
 	$(OUT)/virtio_gpu_notify_contract_tests
 	rustc --edition=2024 --test kernel/src/virtio_gpu_display_info_contract.rs -o $(OUT)/virtio_gpu_display_info_contract_tests
 	$(OUT)/virtio_gpu_display_info_contract_tests
+	rustc --edition=2024 --test kernel/src/hhdm_alias.rs -o $(OUT)/hhdm_alias_tests
+	$(OUT)/hhdm_alias_tests
 	rustc --edition=2024 --test kernel/src/display_driver_policy.rs -o $(OUT)/display_driver_policy_tests
 	$(OUT)/display_driver_policy_tests
+	rustc --edition=2024 --test kernel/src/vtd_ir_layout.rs -o $(OUT)/vtd_ir_layout_tests
+	$(OUT)/vtd_ir_layout_tests
+	cargo test --bin driver-security-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin boot-image-check-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin boot-volume-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin recovery-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	cargo test --bin recovery-data-tests --target $$(rustc -vV | sed -n 's/^host: //p')
+	rustc --edition=2024 --test kernel/src/line_input.rs -o $(OUT)/line_input_tests
+	$(OUT)/line_input_tests
+	rustc --edition=2024 --test kernel/src/prefixed_lines.rs -o $(OUT)/prefixed_lines_tests
+	$(OUT)/prefixed_lines_tests
 	rustc --edition=2024 --test kernel/src/display_edid_host.rs -o $(OUT)/display_edid_policy_tests
 	$(OUT)/display_edid_policy_tests
+	rustc --edition=2024 --test kernel/src/display_scale.rs -o $(OUT)/display_scale_tests
+	$(OUT)/display_scale_tests
+	rustc --edition=2024 --test kernel/src/terminal.rs -o $(OUT)/terminal_tests
+	$(OUT)/terminal_tests
+	rustc --edition=2024 --test kernel/src/terminal_render.rs -o $(OUT)/terminal_render_tests
+	$(OUT)/terminal_render_tests --skip terminal::
+	rustc --edition=2024 --test kernel/src/terminal_keys.rs -o $(OUT)/terminal_keys_tests
+	$(OUT)/terminal_keys_tests --skip terminal::
+	rustc --edition=2024 --test kernel/src/display_multi_host.rs -o $(OUT)/display_multi_tests
+	$(OUT)/display_multi_tests
+	rustc --edition=2024 --test kernel/src/qxl_rom_contract.rs -o $(OUT)/qxl_rom_contract_tests
+	$(OUT)/qxl_rom_contract_tests
 	rustc --edition=2024 --test kernel/src/gpu_sw_queue_contract.rs -o $(OUT)/gpu_sw_queue_contract_tests
 	$(OUT)/gpu_sw_queue_contract_tests
+	rustc --edition=2024 --test kernel/src/gfx_raster.rs -o $(OUT)/gfx_raster_tests
+	$(OUT)/gfx_raster_tests
+	rustc --edition=2024 --test kernel/src/compositor.rs -o $(OUT)/compositor_tests
+	$(OUT)/compositor_tests --skip gfx_raster::
+	rustc --edition=2024 --test kernel/src/desktop_input.rs -o $(OUT)/desktop_input_tests
+	$(OUT)/desktop_input_tests --skip compositor::
+	rustc --edition=2024 --test kernel/src/hid_keymap.rs -o $(OUT)/hid_keymap_tests
+	$(OUT)/hid_keymap_tests --skip terminal_keys::
+	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
+	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
+	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
+	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
+	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
+	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window:: --skip usb_boot_hid::
+	rustc --edition=2024 --test kernel/src/usb_boot_hid.rs -o $(OUT)/usb_boot_hid_tests
+	$(OUT)/usb_boot_hid_tests
 	rustc --edition=2024 --test kernel/src/qemu_dispi_contract.rs -o $(OUT)/qemu_dispi_contract_tests
 	$(OUT)/qemu_dispi_contract_tests
 	rustc --edition=2024 --test kernel/src/qemu_display_attestation_host.rs -o $(OUT)/qemu_display_attestation_tests
@@ -867,6 +1234,20 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
+	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
+	python3 -m unittest discover -s scripts -p test_acpi_fadt_evidence.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_hhdm_stack_alias_evidence.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_hhdm_alias_fault_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_bsp_stack_overflow_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_bsp_ist_overflow_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_ist_overflow_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_tis_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_tpm_crb_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_qxl_rom_smoke.py' -v
 	rustc --edition=2024 --test kernel/src/virtio_gpu_desktop_wire.rs -o $(OUT)/virtio_gpu_desktop_wire_tests
 	$(OUT)/virtio_gpu_desktop_wire_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_gpu_desktop_scanout.py' -v
@@ -878,22 +1259,62 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_full_state_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_vbe_mode_rollback_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gpu_sw_queue_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_gfx_raster_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_compositor_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_four_live_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_wait_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_event_irq_wake_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_ring_prep_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_smp_preempt_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_local_timer_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_irq_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ioapic_ap_irq_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_msix_affinity_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_steal_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_sched_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_hpet_ap_timer_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_driver_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_virtio_net_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_xhci_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_msix_ap_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_nvme_boot_volume_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_nvme_wolffs_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_iommu_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_vtd_ir_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_driver_admission_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ps2_ioapic_evidence.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_pmm_high_memory_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_smp_retirement_ipi_hardware_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_retire_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_elf_smp_ipi_missing_ack_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_hardware_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_private_cr3_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_reclaim_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_multi_owner_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_missing_borrower_smoke.py' -v
 	mkdir -p $(OUT)
 	rustc --edition=2024 --test kernel/src/ap_preempt_progress_budget.rs -o $(OUT)/ap_preempt_progress_budget_tests
 	$(OUT)/ap_preempt_progress_budget_tests
+	rustc --edition=2024 --test kernel/src/pmm_bitmap_scan.rs -o $(OUT)/pmm_bitmap_scan_tests
+	$(OUT)/pmm_bitmap_scan_tests
 	rustc --edition=2024 --test kernel/src/pmm_layout.rs -o $(OUT)/pmm_layout_tests
+	rustc --edition=2024 --test kernel/src/cpu_identity.rs -o $(OUT)/cpu_identity_tests
 	rustc --edition=2024 --test tests/pmm_frame_batch.rs -o $(OUT)/pmm_frame_batch_tests
 	$(OUT)/pmm_frame_batch_tests
 	rustc --edition=2024 --test kernel/src/address_space_retirement.rs -o $(OUT)/address_space_retirement_tests
 	$(OUT)/address_space_retirement_tests
 	rustc --edition=2024 --test kernel/src/tlb_shootdown.rs -o $(OUT)/tlb_shootdown_tests
 	$(OUT)/tlb_shootdown_tests
+	rustc --edition=2024 --test tests/retirement_tlb_round.rs -o $(OUT)/retirement_tlb_round_tests
+	$(OUT)/retirement_tlb_round_tests
 	rustc --edition=2024 --test kernel/src/saved_context_retirement.rs -o $(OUT)/saved_context_retirement_tests
 	$(OUT)/saved_context_retirement_tests
 	rustc --edition=2024 --test tests/active_address_space.rs -o $(OUT)/active_address_space_tests
@@ -902,7 +1323,41 @@ test:
 	$(OUT)/acpi_layout_tests
 	rustc --edition=2024 --test kernel/src/acpi_tables.rs -o $(OUT)/acpi_tables_tests
 	$(OUT)/acpi_tables_tests
+	rustc --edition=2024 --test kernel/src/acpi_power.rs -o $(OUT)/acpi_power_tests
+	$(OUT)/acpi_power_tests
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v
 	$(OUT)/pmm_layout_tests
+	$(OUT)/cpu_identity_tests
+	rustc --edition=2024 --test kernel/src/msi_address.rs -o $(OUT)/msi_address_tests
+	$(OUT)/msi_address_tests
+	rustc --edition=2024 --test kernel/src/msi_layout.rs -o $(OUT)/msi_layout_tests
+	$(OUT)/msi_layout_tests
+	rustc --edition=2024 --test kernel/src/msix_affinity_plan.rs -o $(OUT)/msix_affinity_plan_tests
+	$(OUT)/msix_affinity_plan_tests
+	rustc --edition=2024 --test kernel/src/irq_affinity.rs -o $(OUT)/irq_affinity_tests
+	$(OUT)/irq_affinity_tests
+	rustc --edition=2024 --test kernel/src/steal_deque.rs -o $(OUT)/steal_deque_tests
+	$(OUT)/steal_deque_tests
+	rustc --edition=2024 --test kernel/src/smp_sched.rs -o $(OUT)/smp_sched_tests
+	$(OUT)/smp_sched_tests
+	rustc --edition=2024 --test kernel/src/hpet_timer_plan.rs -o $(OUT)/hpet_timer_plan_tests
+	$(OUT)/hpet_timer_plan_tests
+	rustc --edition=2024 --test kernel/src/nvme_layout.rs -o $(OUT)/nvme_layout_tests
+	$(OUT)/nvme_layout_tests
+	rustc --edition=2024 --test kernel/src/xhci_layout.rs -o $(OUT)/xhci_layout_tests
+	$(OUT)/xhci_layout_tests
+	rustc --edition=2024 --test kernel/src/xhci_device.rs -o $(OUT)/xhci_device_tests
+	$(OUT)/xhci_device_tests
+	rustc --edition=2024 --test kernel/src/hid_report.rs -o $(OUT)/hid_report_tests
+	$(OUT)/hid_report_tests
+	rustc --edition=2024 --test kernel/src/usb_keyboard.rs -o $(OUT)/usb_keyboard_tests
+	$(OUT)/usb_keyboard_tests
+	rustc --edition=2024 --test kernel/src/input_event.rs -o $(OUT)/input_event_tests
+	$(OUT)/input_event_tests
+	rustc --edition=2024 --test kernel/src/ioapic_layout.rs -o $(OUT)/ioapic_layout_tests
+	$(OUT)/ioapic_layout_tests
 	rustc --edition=2024 --test kernel/src/lapic_layout.rs -o $(OUT)/lapic_layout_tests
 	$(OUT)/lapic_layout_tests
 	rustc --edition=2024 --test kernel/src/user_apic_mmio_shadow.rs -o $(OUT)/user_apic_mmio_shadow_tests
@@ -995,6 +1450,8 @@ test:
 	$(OUT)/user_copy_tests
 	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
+	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests
+	$(OUT)/data_file_io_contract_tests
 	rustc --edition=2024 --test kernel/src/app_permissions.rs -o $(OUT)/app_permissions_tests
 	$(OUT)/app_permissions_tests
 	rustc --edition=2024 --test kernel/src/user_syscall_abi.rs -o $(OUT)/user_syscall_abi_tests

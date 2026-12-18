@@ -101,6 +101,8 @@ pub struct VerifiedScanout {
 impl VerifiedScanout {
     pub fn modes(&self) -> &[DisplayMode] { self.modes.modes() }
 
+    pub fn monitor(&self) -> crate::display_edid_base::MonitorIdentity { self.modes.monitor }
+
     /// Re-check generation immediately before using this list. Downstream
     /// modeset code must still validate GPU link limits and real register
     /// readback, and must apply its own 15-second rollback on user changes.

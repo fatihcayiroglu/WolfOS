@@ -3,12 +3,17 @@
 //!
 //! Not a PCIe ECAM driver or driver installer. Only early-boot (BSP) access
 //! with interrupts disabled is supported; CF8/CFC are shared I/O ports.
-//! Device configuration stays read-only except the feature-gated, QEMU-only
-//! BAR-size smoke, which disables decode, restores all BARs/command and checks
-//! the restore before claiming success. Never use this on physical devices.
+//! Device configuration stays read-only except feature-gated QEMU-only tests:
+//! the BAR-size smoke restores BARs/command, and the IOMMU smoke quiesces
+//! QEMU's boot VGA/AHCI bus-master bits before a controlled EDU DMA test.
+//! Never use these paths on physical devices.
 
 use core::arch::asm;
-use crate::{display_driver_policy::DisplayIdentity, serial};
+use crate::{
+    display_driver_policy::DisplayIdentity,
+    driver_security::{DiscoveredDevice, DisplayIdentitySlots, PciIdentity},
+    serial,
+};
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
 use crate::virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
@@ -18,6 +23,18 @@ use crate::virtio_gpu_pci_bars;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const MAX_LOGGED: usize = 20;
+/// Bounded selection-grade identities retained from PCI discovery. Every
+/// display-class function is counted; functions beyond this bound are
+/// counted but not retained, and selection reporting must fail closed on
+/// the incomplete enumeration rather than guess.
+pub const MAX_DISPLAY_IDENTITIES: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciAddress {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PciSummary {
@@ -25,8 +42,25 @@ pub struct PciSummary {
     pub displays: usize,
     pub networks: usize,
     pub storage: usize,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub bus_master_enabled: usize,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub qemu_edu_count: usize,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub qemu_edu: Option<PciAddress>,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub qemu_stdvga_bdf: Option<PciAddress>,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub qemu_ahci_count: usize,
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    pub qemu_ahci_bdf: Option<PciAddress>,
     /// Read-only count of exact QEMU PCI Standard VGA 1234:1111 functions.
     pub qemu_stdvga: usize,
+    /// Exact identities (vendor/device/subsystem/revision/class) of the
+    /// first [`MAX_DISPLAY_IDENTITIES`] display-class functions, for
+    /// trusted-driver selection. Overflow functions are counted by the
+    /// slot store but not retained. Read-only discovery data only.
+    pub display_identities: DisplayIdentitySlots<MAX_DISPLAY_IDENTITIES>,
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
     pub virtio_gpu_caps_verified: usize,
     #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -37,6 +71,11 @@ pub struct PciSummary {
     pub notify_window: Option<QemuNotifyWindow>,
     #[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
     pub device_window: Option<QemuDeviceWindow>,
+    /// Count of exact QEMU QXL 1b36:0100 functions (ROM BAR stage).
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    pub qemu_qxl_count: usize,
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    pub qxl_rom_window: Option<QemuQxlRomWindow>,
 }
 
 /// Read an aligned u32 from a function's first 256 PCI config bytes.
@@ -60,7 +99,86 @@ fn read_u32(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
     response
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+/// Legacy mechanism #1 read of an aligned dword in the first 256 bytes,
+/// used to cross-check an ECAM read of the same function (ADR-0128).
+/// Same constraints as [`read_u32`]: BSP only, interrupts disabled.
+pub(crate) fn legacy_read_u32(address: PciAddress, offset: u8) -> u32 {
+    read_u32(address.bus, address.device, address.function, offset)
+}
+
+/// QEMU-only interrupt proofs: the single function on bus 0 whose first
+/// configuration dword is `identity` (device << 16 | vendor). None if absent
+/// or if more than one is present.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "vtd-ir-smoke"))]
+pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> {
+    let mut found = None;
+    for device in 0..32u8 {
+        for function in 0..8u8 {
+            if read_u32(0, device, function, 0x00) == identity {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(PciAddress { bus: 0, device, function });
+            }
+        }
+    }
+    found
+}
+
+/// QEMU-only driver proofs: the single function on bus 0 whose class,
+/// subclass and programming interface are `class` (as the top 24 bits of
+/// configuration dword 0x08). None if absent or if more than one matches.
+#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
+pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
+    let mut found = None;
+    for device in 0..32u8 {
+        for function in 0..8u8 {
+            if read_u32(0, device, function, 0x00) == u32::MAX {
+                continue;
+            }
+            if read_u32(0, device, function, 0x08) >> 8 == class {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(PciAddress { bus: 0, device, function });
+            }
+        }
+    }
+    found
+}
+
+/// QEMU-only MSI proof: the single EDU (1234:11e8) function on bus 0.
+/// None if absent or if more than one is present.
+#[cfg(any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
+pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
+    qemu_single_function_on_bus0(0x11e8_1234)
+}
+
+/// QEMU-only interrupt proofs: the function's whole legacy configuration
+/// header.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
+pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
+    let mut config = [0u8; 256];
+    for offset in (0..256).step_by(4) {
+        let value = read_u32(address.bus, address.device, address.function, offset as u8);
+        config[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    config
+}
+
+/// QEMU-only interrupt proofs: read one aligned dword of configuration space.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
+pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
+    read_u32(address.bus, address.device, address.function, offset)
+}
+
+/// QEMU-only interrupt proofs: the aligned 16-bit field at `offset`.
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
+pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
+    (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
+}
+
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -69,7 +187,7 @@ fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
         | (u32::from(offset) & 0xfc)
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     // Dedicated QEMU-only BAR-size test. Never exported to regular PCI
     // discovery or enabled for physical hardware.
@@ -82,7 +200,7 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     }
 }
 
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke"))]
 fn write_command_u16(bus:u8,slot:u8,function:u8,value:u16) {
     // A 16-bit write to COMMAND only; the upper PCI STATUS half-word
     // includes W1C bits and MUST NEVER be written back from a u32 read.
@@ -93,6 +211,125 @@ fn write_command_u16(bus:u8,slot:u8,function:u8,value:u16) {
         asm!("out dx, ax",in("dx") CONFIG_DATA,in("ax") value,
             options(nomem,nostack,preserves_flags));
     }
+}
+
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QemuEduConfig {
+    pub bar0: u64,
+    pub command: u16,
+}
+
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+pub(crate) fn qemu_edu_config(address: PciAddress) -> Result<QemuEduConfig, &'static str> {
+    let identity = read_u32(address.bus, address.device, address.function, 0x00);
+    if identity as u16 != 0x1234 || (identity >> 16) as u16 != 0x11e8 {
+        return Err("EDU identity changed");
+    }
+    let command = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    if command & (1 << 2) != 0 {
+        return Err("EDU bus mastering was already enabled");
+    }
+    let bar = read_u32(address.bus, address.device, address.function, 0x10);
+    let bar0 = u64::from(bar & 0xffff_fff0);
+    if bar & 1 != 0 || bar & 0x6 != 0 || bar0 == 0 || bar0 & 0x000f_ffff != 0 {
+        return Err("EDU BAR0 is not an assigned 1-MiB memory BAR");
+    }
+    Ok(QemuEduConfig { bar0, command })
+}
+
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+pub(crate) fn qemu_edu_write_command(address: PciAddress, command: u16) -> bool {
+    let identity = read_u32(address.bus, address.device, address.function, 0x00);
+    if identity as u16 != 0x1234 || (identity >> 16) as u16 != 0x11e8 {
+        return false;
+    }
+    write_command_u16(address.bus, address.device, address.function, command);
+    let observed = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    if observed != command {
+        serial::write_fmt(format_args!(
+            "WOLFOS_QEMU_IOMMU_EDU_COMMAND_FAIL expected={:#x} observed={:#x}\n",
+            command, observed,
+        ));
+        return false;
+    }
+    true
+}
+
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+fn qemu_iommu_disable_bus_master(
+    address: PciAddress,
+    vendor: u16,
+    device: u16,
+) -> bool {
+    let identity = read_u32(address.bus, address.device, address.function, 0x00);
+    if identity as u16 != vendor || (identity >> 16) as u16 != device {
+        return false;
+    }
+    let command = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    let disabled = command & !(1 << 2);
+    if command != disabled {
+        write_command_u16(address.bus, address.device, address.function, disabled);
+    }
+    let observed = read_u32(address.bus, address.device, address.function, 0x04) as u16;
+    let verified = observed == disabled;
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_PCI_QUIESCED vendor={:04x} device={:04x} bdf={:02x}:{:02x}.{} initial_bme={} final_bme={} verified={}\n",
+        vendor, device, address.bus, address.device, address.function,
+        u8::from(command & (1 << 2) != 0),
+        u8::from(observed & (1 << 2) != 0),
+        u8::from(verified),
+    ));
+    verified
+}
+
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+pub(crate) fn qemu_iommu_quiesce_boot_devices(summary: PciSummary) -> bool {
+    let Some(stdvga) = summary.qemu_stdvga_bdf.filter(|_| summary.qemu_stdvga == 1) else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL stdvga_count");
+        return false;
+    };
+    let Some(ahci) = summary.qemu_ahci_bdf.filter(|_| summary.qemu_ahci_count == 1) else {
+        serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL ahci_count");
+        return false;
+    };
+    if !qemu_iommu_disable_bus_master(stdvga, 0x1234, 0x1111)
+        || !qemu_iommu_disable_bus_master(ahci, 0x8086, 0x2922)
+    {
+        serial::write_line("WOLFOS_QEMU_IOMMU_PCI_QUIESCE_FAIL command");
+        return false;
+    }
+
+    let mut enabled = 0usize;
+    for bus in 0u16..=255 {
+        for slot in 0u8..32 {
+            let b = bus as u8;
+            let Some((vendor, device)) = probe(b, slot, 0) else { continue; };
+            let mut inspect = |function: u8, vendor: u16, device: u16| {
+                let command = read_u32(b, slot, function, 0x04) as u16;
+                if command & (1 << 2) != 0 {
+                    enabled += 1;
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_QEMU_IOMMU_BME_PRESENT vendor={:04x} device={:04x} bdf={:02x}:{:02x}.{}\n",
+                        vendor, device, b, slot, function,
+                    ));
+                }
+            };
+            inspect(0, vendor, device);
+            if (read_u32(b, slot, 0, 0x0c) >> 16) as u8 & 0x80 != 0 {
+                for function in 1u8..8 {
+                    if let Some((vendor, device)) = probe(b, slot, function) {
+                        inspect(function, vendor, device);
+                    }
+                }
+            }
+        }
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_PCI_SAFE bus_master_enabled={}\n",
+        enabled,
+    ));
+    enabled == 0
 }
 
 #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -123,6 +360,108 @@ pub(crate) struct QemuDeviceWindow {
     pub is_memory: bool,
     pub device_offset: u32,
     pub device_length: u32,
+}
+
+/// QXL ROM BAR (index 2, per QEMU `hw/display/qxl.c` BAR registration
+/// order and the Linux QXL driver's `pci_resource_start(pdev, 2)`):
+/// a memory BAR whose aperture QEMU sizes to the ROM image (8192-byte
+/// cap, page-aligned). Sized here with the same decode-off/all-ones/
+/// restore transaction as the VirtIO proof; no MMIO read in this stage.
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QemuQxlRomWindow {
+    pub physical_base: u64,
+    pub aperture_bytes: u64,
+    pub is_memory_64: bool,
+}
+
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+fn prove_qemu_qxl_rom_bar(bus: u8, slot: u8, function: u8) -> Option<QemuQxlRomWindow> {
+    use crate::virtio_gpu_bar_size_contract::{BarKind, aperture_size};
+
+    // Type-0 header only: BAR layout differs for bridges, and the
+    // subsystem/ROM interpretation must never run on a bridge header.
+    // (Header byte at config 0x0E, multifunction bit masked off; the
+    // shared decoder lands with the typed-authorization stack.)
+    let header_type = ((read_u32(bus, slot, function, 0x0c) >> 16) as u8) & 0x7f;
+    if header_type != 0 {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL header_type");
+        return None;
+    }
+    let low_reg = 0x18u8; // BAR2
+    let original_low = read_u32(bus, slot, function, low_reg);
+    // QEMU registers the ROM as PCI_BASE_ADDRESS_SPACE_MEMORY (32-bit,
+    // no MEM_TYPE_64), capped at QXL_ROM_SZ=8192. A 64-bit or I/O BAR
+    // at index 2 is a different device/BAR and refuses before probing.
+    let kind = match original_low & 0x7 {
+        0 => BarKind::Memory32,
+        _ => {
+            serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL bar_kind");
+            return None;
+        }
+    };
+    let wide = false;
+    let hi_reg = low_reg + 4;
+    let original_high = if wide { read_u32(bus, slot, function, hi_reg) } else { 0 };
+    let original_command = read_u32(bus, slot, function, 0x04) as u16;
+    let disabled_command = original_command & !0x0007u16;
+
+    // Exactly one transaction with guaranteed program-flow rollback;
+    // decoder and bus mastering stay off while all-ones masks show.
+    write_command_u16(bus, slot, function, disabled_command);
+    if (read_u32(bus, slot, function, 0x04) as u16) != disabled_command {
+        write_command_u16(bus, slot, function, original_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL decode_not_disabled");
+        return None;
+    }
+    write_config_u32(bus, slot, function, low_reg, u32::MAX);
+    if wide { write_config_u32(bus, slot, function, hi_reg, u32::MAX); }
+    let mask_low = read_u32(bus, slot, function, low_reg);
+    let mask_high = if wide { read_u32(bus, slot, function, hi_reg) } else { 0 };
+    if wide { write_config_u32(bus, slot, function, hi_reg, original_high); }
+    write_config_u32(bus, slot, function, low_reg, original_low);
+    let bars_restored = read_u32(bus, slot, function, low_reg) == original_low
+        && (!wide || read_u32(bus, slot, function, hi_reg) == original_high)
+        && (read_u32(bus, slot, function, 0x04) as u16) == disabled_command;
+    if !bars_restored {
+        write_command_u16(bus, slot, function, disabled_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL restore_mismatch_decode_off");
+        return None;
+    }
+    write_command_u16(bus, slot, function, original_command);
+    let restored = (read_u32(bus, slot, function, 0x04) as u16) == original_command
+        && read_u32(bus, slot, function, low_reg) == original_low
+        && (!wide || read_u32(bus, slot, function, hi_reg) == original_high);
+    if !restored {
+        write_command_u16(bus, slot, function, disabled_command);
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL restore_mismatch");
+        return None;
+    }
+    let Ok(bytes) = aperture_size(kind, mask_low, mask_high) else {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL invalid_mask");
+        return None;
+    };
+    let base = u64::from(original_low & !15);
+    // The measured aperture must be the ROM itself: page-aligned,
+    // at most the QXL_ROM_SZ cap, and naturally aligned for its size.
+    if bytes < 4096
+        || bytes > 8192
+        || crate::virtio_gpu_bar_size_contract::validate_window(base, bytes, 0, bytes as u32).is_err()
+    {
+        serial::write_line("WOLFOS_QXL_ROM_BAR_FAIL bad_window");
+        return None;
+    }
+    let bar_writes = if wide { 4 } else { 2 };
+    serial::write_fmt(format_args!(
+        "WOLFOS_QXL_ROM_BAR_OK kind={} bytes={} command_writes=2 bar_writes={} restored=1 decode_stopped=1 mmio=0 dma=0\n",
+        kind.label(), bytes, bar_writes,
+    ));
+    Some(QemuQxlRomWindow {
+        physical_base: base,
+        aperture_bytes: bytes,
+        is_memory_64: wide,
+    })
 }
 
 #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -213,6 +552,50 @@ fn prove_qemu_common_bar_aperture(
         common_length: region_length,
         is_memory: kind != BarKind::Io,
     })
+}
+
+/// Visit every present function in the same order as `discover`: 256 buses,
+/// 32 slots, and functions 1..7 only for multifunction devices. Read-only.
+pub fn for_each_function(mut visit: impl FnMut(PciAddress)) {
+    for bus in 0u16..=255 {
+        for slot in 0u8..32 {
+            let b = bus as u8;
+            if probe(b, slot, 0).is_none() { continue; }
+            visit(PciAddress { bus: b, device: slot, function: 0 });
+            let header = (read_u32(b, slot, 0, 0x0c) >> 16) as u8;
+            if header & 0x80 == 0 { continue; }
+            for function in 1u8..8 {
+                if probe(b, slot, function).is_some() {
+                    visit(PciAddress { bus: b, device: slot, function });
+                }
+            }
+        }
+    }
+}
+
+/// The full identity the driver registry pins, read from configuration
+/// space. Only a type 0 header carries subsystem IDs; bridges report zero.
+pub fn function_identity(address: PciAddress) -> PciIdentity {
+    let PciAddress { bus, device, function } = address;
+    let ids = read_u32(bus, device, function, 0x00);
+    let class = read_u32(bus, device, function, 0x08);
+    let header = (read_u32(bus, device, function, 0x0c) >> 16) as u8;
+    let subsystem = if header & 0x7f == 0 { read_u32(bus, device, function, 0x2c) } else { 0 };
+    PciIdentity {
+        vendor_id: ids as u16,
+        device_id: (ids >> 16) as u16,
+        subsystem_vendor_id: subsystem as u16,
+        subsystem_device_id: (subsystem >> 16) as u16,
+        revision: class as u8,
+        class: (class >> 24) as u8,
+        subclass: (class >> 16) as u8,
+        programming_interface: (class >> 8) as u8,
+    }
+}
+
+/// The function's COMMAND register, read-only.
+pub fn command_register(address: PciAddress) -> u16 {
+    read_u32(address.bus, address.device, address.function, 0x04) as u16
 }
 
 fn probe(bus: u8, slot: u8, function: u8) -> Option<(u16, u16)> {
@@ -322,6 +705,30 @@ fn record(
     vendor: u16,
     device: u16,
 ) {
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    let command = read_u32(bus, slot, function, 0x04) as u16;
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if command & (1 << 2) != 0 {
+        summary.bus_master_enabled += 1;
+    }
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if vendor == 0x1234 && device == 0x11e8 {
+        summary.qemu_edu_count += 1;
+        summary.qemu_edu = Some(PciAddress {
+            bus,
+            device: slot,
+            function,
+        });
+    }
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    if vendor == 0x8086 && device == 0x2922 {
+        summary.qemu_ahci_count += 1;
+        summary.qemu_ahci_bdf = Some(PciAddress {
+            bus,
+            device: slot,
+            function,
+        });
+    }
     let revision_and_class = read_u32(bus, slot, function, 0x08);
     let class = (revision_and_class >> 24) as u8;
     let subclass = (revision_and_class >> 16) as u8;
@@ -341,6 +748,14 @@ fn record(
             summary.displays += 1;
             if vendor == 0x1234 && device == 0x1111 {
                 summary.qemu_stdvga += 1;
+                #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+                {
+                    summary.qemu_stdvga_bdf = Some(PciAddress {
+                        bus,
+                        device: slot,
+                        function,
+                    });
+                }
             }
             serial::write_fmt(format_args!(
                 "WOLFOS_GPU_DETECTED vendor={:04x} device={:04x} bus={:02x} slot={:02x}\n",
@@ -350,19 +765,85 @@ fn record(
             // driver. This stage neither configures BARs nor touches DMA.
             if let Some(identity) = DisplayIdentity::from_pci(vendor, device, class) {
                 serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_MODEL vendor={:04x} device={:04x} model={}\n",
+                    vendor, device, identity.model.label(),
+                ));
+                serial::write_fmt(format_args!(
                     "WOLFOS_GPU_DRIVER_POLICY vendor={:04x} device={:04x} family={} native=none cfg_write=0\n",
                     vendor, device, identity.family.label(),
                 ));
             }
+            // Selection-grade exact identity: subsystem IDs (0x2C) join the
+            // vendor/device/revision/class words already read. One extra
+            // read-only config dword per display function; nothing is
+            // written to the device and selection still binds nothing.
+            // The subsystem registers exist only in a type-0 header, so
+            // the header type (0x0C byte 3, low 7 bits) is validated
+            // BEFORE interpreting offset 0x2C: a non-type-0 function is
+            // counted as a display device above but never yields a
+            // selection identity (its 0x2C bytes are bridge registers,
+            // not subsystem IDs). Multifunction bit 7 is masked off.
+            let header_type = crate::driver_security::pci_header_type(
+                read_u32(bus, slot, function, 0x0c),
+            );
+            if header_type != 0 {
+                // Counted as a skipped enumeration entry, so stored
+                // completeness can never claim `complete` over it.
+                summary.display_identities.record_skipped();
+                serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_IDENTITY_SKIP vendor={:04x} device={:04x} header_type={} reason=non_type0 stored=0 cfg_write=0\n",
+                    vendor, device, header_type,
+                ));
+            } else {
+                let subsystem = read_u32(bus, slot, function, 0x2c);
+                let exact = PciIdentity::from_config_words(
+                    (u32::from(device) << 16) | u32::from(vendor),
+                    revision_and_class,
+                    subsystem,
+                );
+                // Legacy CF8/CFC discovery is segment 0 by construction.
+                let discovered = DiscoveredDevice::new(
+                    exact,
+                    crate::driver_security::PciLocation {
+                        segment: 0,
+                        bus,
+                        device: slot,
+                        function,
+                    },
+                );
+                let (index, stored) = summary.display_identities.record(discovered);
+                serial::write_fmt(format_args!(
+                    "WOLFOS_GPU_IDENTITY vendor={:04x} device={:04x} subsystem_vendor={:04x} subsystem_device={:04x} revision={:02x} class={:02x} subclass={:02x} prog_if={:02x} index={} stored={} cfg_write=0\n",
+                    exact.vendor_id,
+                    exact.device_id,
+                    exact.subsystem_vendor_id,
+                    exact.subsystem_device_id,
+                    exact.revision,
+                    exact.class,
+                    exact.subclass,
+                    exact.programming_interface,
+                    index,
+                    u8::from(stored),
+                ));
+                // QXL ROM BAR sizing (QEMU-only stage): exact 1b36:0100
+                // display function, sane restored probe, no MMIO yet.
+                #[cfg(feature = "qemu-qxl-rom-smoke")]
+                if vendor == 0x1b36 && device == 0x0100 {
+                    summary.qemu_qxl_count += 1;
+                    summary.qxl_rom_window = prove_qemu_qxl_rom_bar(bus, slot, function);
+                }
+            }
             #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-            if vendor == virtio_gpu_pci_caps::VIRTIO_VENDOR
-                && device == virtio_gpu_pci_caps::VIRTIO_GPU_DEVICE
-                && subclass == 0x00
-                && inspect_qemu_virtio_gpu(bus,slot,function,summary)
-            {
-                summary.virtio_gpu_caps_verified += 1;
-                #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
-                { summary.virtio_gpu_bar_size_verified += 1; }
+            if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
+                vendor, device, class, subclass,
+            ) {
+                if !probe.permits_device_writes()
+                    && inspect_qemu_virtio_gpu(bus,slot,function,summary)
+                {
+                    summary.virtio_gpu_caps_verified += 1;
+                    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                    { summary.virtio_gpu_bar_size_verified += 1; }
+                }
             }
         }
         _ => {}
@@ -374,6 +855,19 @@ fn record(
 pub fn discover() -> PciSummary {
     let mut summary = PciSummary {
         devices: 0, displays: 0, networks: 0, storage: 0, qemu_stdvga: 0,
+        display_identities: DisplayIdentitySlots::new(),
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        bus_master_enabled: 0,
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        qemu_edu_count: 0,
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        qemu_edu: None,
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        qemu_stdvga_bdf: None,
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        qemu_ahci_count: 0,
+        #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+        qemu_ahci_bdf: None,
         #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
         virtio_gpu_caps_verified: 0,
         #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
@@ -384,6 +878,10 @@ pub fn discover() -> PciSummary {
         notify_window: None,
         #[cfg(feature = "qemu-virtio-gpu-device-mmio-smoke")]
         device_window: None,
+        #[cfg(feature = "qemu-qxl-rom-smoke")]
+        qemu_qxl_count: 0,
+        #[cfg(feature = "qemu-qxl-rom-smoke")]
+        qxl_rom_window: None,
     };
     for bus in 0u16..=255 {
         for slot in 0u8..32 {
@@ -402,6 +900,11 @@ pub fn discover() -> PciSummary {
     serial::write_fmt(format_args!(
         "WOLFOS_PCI_OK devices={} displays={} networks={} storage={}\n",
         summary.devices, summary.displays, summary.networks, summary.storage
+    ));
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    serial::write_fmt(format_args!(
+        "WOLFOS_QEMU_IOMMU_PCI_INITIAL bus_master_enabled={}\n",
+        summary.bus_master_enabled
     ));
     summary
 }

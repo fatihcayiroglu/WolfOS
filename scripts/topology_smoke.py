@@ -7,6 +7,44 @@ import sys
 import tempfile
 
 EXPECTED_CPUS = 4
+# Every AP stack gets its guard page removed from the live kernel mapping
+# before any AP starts (ADR-0138). The HHDM alias is reported as unguarded.
+GUARD = re.compile(
+    r"WOLFOS_AP_STACK_GUARD slots=(\d+) guarded=(\d+) refused=(\d+)"
+    r" first_refusal=([a-z_]+) guard_kib=(\d+) hhdm_alias=unguarded"
+)
+
+
+def validate_guards(output: str, aps: int = EXPECTED_CPUS - 1) -> bool:
+    """Exactly one report, every AP slot guarded, nothing refused."""
+    lines = [line for line in output.splitlines() if line.startswith("WOLFOS_AP_STACK_GUARD")]
+    if len(lines) != 1:
+        return False
+    match = GUARD.fullmatch(lines[0])
+    if match is None:
+        return False
+    slots, guarded, refused, first, kib = match.groups()
+    return (int(slots), int(guarded), int(refused), first, int(kib)) == (aps, aps, 0, "none", 4)
+
+# Every AP's #DF IST stack gets its own guard page too (ADR-0180).
+IST_GUARD = re.compile(
+    r"WOLFOS_AP_IST_GUARD slots=(\d+) guarded=(\d+) refused=(\d+)"
+    r" first_refusal=([a-z_]+) ist_kib=(\d+) guard_kib=(\d+) hhdm_alias=unguarded"
+)
+
+
+def validate_ist_guards(output: str, aps: int = EXPECTED_CPUS - 1) -> bool:
+    """Exactly one report, after the stack-guard report, every AP IST guarded."""
+    lines = output.splitlines()
+    ist = [index for index, line in enumerate(lines) if line.startswith("WOLFOS_AP_IST_GUARD")]
+    stack = [index for index, line in enumerate(lines) if line.startswith("WOLFOS_AP_STACK_GUARD")]
+    if len(ist) != 1 or len(stack) != 1 or ist[0] < stack[0]:
+        return False
+    match = IST_GUARD.fullmatch(lines[ist[0]])
+    if match is None:
+        return False
+    slots, guarded, refused, first, ist_kib, kib = match.groups()
+    return (int(slots), int(guarded), int(refused), first, int(ist_kib), int(kib)) == (aps, aps, 0, "none", 20, 4)
 
 def main() -> int:
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
@@ -80,6 +118,12 @@ def main() -> int:
         if per_cpu is None or tuple(map(int, per_cpu.groups())) != (EXPECTED_CPUS, 3, 3):
             print("FAIL: AP-local IDT and exception return were not verified")
             return 1
+        if not validate_guards(output):
+            print("FAIL: every AP stack must have its guard page removed before the AP starts")
+            return 1
+        if not validate_ist_guards(output):
+            print("FAIL: every AP #DF IST stack must have its guard page removed")
+            return 1
         stack = re.search(r"WOLFOS_SMP_STACK_OK total=(\d+) switched=(\d+) stack_kib=(\d+)", output)
         if stack is None or tuple(map(int, stack.groups())) != (EXPECTED_CPUS, 3, 32):
             print("FAIL: 3 APs did not switch to independent 32 KiB WolfOS kernel stacks")
@@ -121,7 +165,8 @@ def main() -> int:
         if "WOLFOS_BOOT_OK" not in output or run.returncode != 33:
             print(f"FAIL: kernel not fully booted, QEMU exit={run.returncode}")
             return 1
-        print("PASS: four CPUs each switched two private Rust contexts; 256 BSP TCBs remain verified")
+        print("PASS: four CPUs each switched two private Rust contexts; 256 BSP TCBs remain verified;"
+              " 3 AP stack and 3 AP IST guard pages unmapped")
         return 0
 
 if __name__ == "__main__":

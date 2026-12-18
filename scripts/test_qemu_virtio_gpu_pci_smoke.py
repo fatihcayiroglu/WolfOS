@@ -5,6 +5,7 @@ from qemu_virtio_gpu_pci_smoke import validate
 SAMPLE = "\n".join([
     "WOLFOS_LIMINE_OK",
     "WOLFOS_GPU_DETECTED vendor=1af4 device=1050 bus=00 slot=02",
+    "WOLFOS_GPU_MODEL vendor=1af4 device=1050 model=virtio-gpu",
     "WOLFOS_GPU_DRIVER_POLICY vendor=1af4 device=1050 family=virtio native=none cfg_write=0",
     "WOLFOS_VIRTIO_GPU_PCI_CAPS_OK vendor=1af4 device=1050 common=4 notify=4 isr=4 device=4 multiplier=4 cap_reads=64 cfg_writes=0 dma=0 accel=0",
     "WOLFOS_PCI_OK devices=5 displays=1 networks=0 storage=2",
@@ -166,8 +167,20 @@ class VirtioGpuPciEvidenceTests(unittest.TestCase):
 
     def test_wrong_order_fails(self):
         rows=SAMPLE.splitlines()
-        rows[3],rows[5]=rows[5],rows[3]
+        model = next(i for i, row in enumerate(rows)
+                     if row.startswith("WOLFOS_GPU_MODEL "))
+        policy = next(i for i, row in enumerate(rows)
+                      if row.startswith("WOLFOS_GPU_DRIVER_POLICY "))
+        rows[model],rows[policy]=rows[policy],rows[model]
         self.assertFalse(validate("\n".join(rows),33))
+
+    def test_exact_model_is_required(self):
+        self.assertFalse(validate(
+            SAMPLE.replace("model=virtio-gpu", "model=unknown"), 33
+        ))
+        self.assertFalse(validate(
+            SAMPLE.replace("WOLFOS_GPU_MODEL ", "WOLFOS_GPU_UNKNOWN "), 33
+        ))
 
     def test_strict_bar_proof_only_in_bar_mode(self):
         self.assertTrue(validate(WITH_BARS,33,require_bars=True))

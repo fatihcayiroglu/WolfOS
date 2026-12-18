@@ -4,6 +4,7 @@ from qemu_vbe_full_state_smoke import validate
 
 GOOD = (
     "WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=00 slot=01\n"
+    "WOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga\n"
     "WOLFOS_PCI_TEST_OK\n"
     "WOLFOS_QEMU_DISPI_PROBE_OK pci=1234:1111 id=b0c5 "
     "xres=1280 yres=800 bpp=32 enabled=65 vram64k=256 "

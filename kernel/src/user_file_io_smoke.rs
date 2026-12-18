@@ -204,7 +204,7 @@ pub fn dispatch(pid: u64, cr3: u64, nr: u64, a0: u64, a1: u64, a2: u64) -> u64 {
 pub fn verify_exit(pid: u64) {
     let state = checked(pid);
     if state.fs.open_count() != 0
-        || state.fs.close_all(pid) != Ok(0)
+        || user_file_io::FileTable::close_all(&mut state.fs, pid) != Ok(0)
         || state.fs.immutable(PATH).ok() != Some(CONTENT.as_slice())
         || state.fs.immutable(PRIVATE_PATH).ok() != Some(&b"PRIVATE\n"[..])
         || !state.grants.allows(pid, Permission::FileRead)

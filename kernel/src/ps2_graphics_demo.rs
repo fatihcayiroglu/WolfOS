@@ -38,7 +38,10 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
         // Install PIC IRQ1 only after BSP's IDT and mapped framebuffer exist.
         // The actual ISR does not touch TextConsole or other Rust input state.
         crate::ps2_irq::start();
-        serial::write_line("WOLFOS_PS2_IRQ_READY vector=33 queue=64");
+        serial::write_fmt(format_args!(
+            "WOLFOS_PS2_IRQ_READY vector={} queue=64\n",
+            crate::ps2_irq::VECTOR
+        ));
     }
     serial::write_line("WOLFOS_PS2_READY mode=polling keyboard=set1 graphical=1");
     if stage == 1 {
@@ -243,10 +246,33 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
                                 // Freeze BSP IRQ dispatch while sampling a
                                 // consistent ISR/EOI snapshot for QEMU proof.
                                 x86_64::instructions::interrupts::disable();
+                                // The I/O APIC flavor masks its pin and
+                                // drains an edge owed to this CPU first, so
+                                // the counts below include it.
+                                #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+                                let (pic_masked, spurious, lapic_idle, entry_idle) =
+                                    crate::ps2_ioapic_route::finish(crate::ps2_irq::VECTOR);
                                 let (irqs, eois, dropped, poisoned) = crate::ps2_irq::evidence();
                                 if irqs < accepted || eois != irqs || dropped != 0 || poisoned {
                                     serial::write_line("WOLFOS_PS2_IRQ_FAILED missing_ack_or_dropped");
                                     crate::halt_forever();
+                                }
+                                #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+                                {
+                                    // Every counted IRQ1 came through the
+                                    // I/O APIC only if the PIC never left
+                                    // fully masked.
+                                    if !pic_masked || spurious != 0 || !lapic_idle || !entry_idle {
+                                        serial::write_fmt(format_args!(
+                                            "WOLFOS_PS2_IOAPIC_TEST_FAILED pic_masked={} spurious={} lapic_idle={} entry_idle={}\n",
+                                            u8::from(pic_masked), spurious, u8::from(lapic_idle), u8::from(entry_idle),
+                                        ));
+                                        crate::halt_forever();
+                                    }
+                                    serial::write_fmt(format_args!(
+                                        "WOLFOS_PS2_IOAPIC_IRQ_OK keys={} irqs={} eois={} spurious=0 pic=masked lapic_idle=1 entry_idle=1\n",
+                                        accepted, irqs, eois,
+                                    ));
                                 }
                                 serial::write_fmt(format_args!(
                                     "WOLFOS_PS2_IRQ_OK keys={} irqs={} eois={} drops={} pixels=verified\n",

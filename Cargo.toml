@@ -9,18 +9,58 @@ publish = false
 name = "wolfos-kernel"
 path = "kernel/src/main.rs"
 
+[[bin]]
+name = "driver-security-tests"
+path = "kernel/src/driver_security.rs"
+
+[[bin]]
+name = "boot-image-check-tests"
+path = "kernel/src/boot_image_check.rs"
+
+[[bin]]
+name = "boot-volume-tests"
+path = "kernel/src/boot_volume.rs"
+
+[[bin]]
+name = "recovery-tests"
+path = "kernel/src/recovery.rs"
+
+[[bin]]
+name = "recovery-data-tests"
+path = "kernel/src/recovery_data.rs"
+
 [dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 limine = "=0.6.5"
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
 x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 
 [features]
 default = []
 smoke-exit = []
+# Isolated QEMU-only Intel VT-d + EDU fault test. Transient test DMA only;
+# production translation, bus mastering, and native driver binding stay off.
+qemu-iommu-smoke = ["smoke-exit"]
+# QEMU-only AMD-Vi IVRS/scope, DTE setup, invalidation and completion proof.
+qemu-amdvi-smoke = ["smoke-exit"]
+# QEMU tpm-tis + swtpm only: read-only TPM locality 0 identity, no TPM writes.
+qemu-tpm-tis-smoke = ["smoke-exit"]
+# QEMU tpm-crb backed by swtpm: the CRB command transport (ADR-0163).
+qemu-tpm-crb-smoke = ["smoke-exit"]
+# QEMU-only ACPI S5: power off through the FADT's PM1 control and the
+# DSDT's \_S5 sleep type, before any other smoke runs. Not smoke-exit:
+# the proof is QEMU reporting a guest shutdown, not a debug-exit code.
+acpi-poweroff-smoke = []
+acpi-reset-smoke = ["acpi-poweroff-smoke"]
+# QEMU-only 65-GiB boot: allocate and release a real frame above 64 GiB.
+pmm-high-memory-smoke = ["smoke-exit"]
 # Feature-isolated QEMU stdvga 1234:1111 Bochs-VBE port observation;
 # only index selector is changed/restored, NEVER video mode/data writes.
 qemu-stdvga-dispi-smoke = ["smoke-exit"]
 # QEMU virtio-vga only: read PCI config capabilities without BAR/MMIO/DMA writes.
 qemu-virtio-gpu-pci-smoke = ["smoke-exit"]
+# QEMU-only QXL ROM BAR sizing (decode-off probe, exact restore); no MMIO read yet.
+qemu-qxl-rom-smoke = ["smoke-exit"]
 # A separate QEMU gate proves only read-only PCI BAR register assignment.
 qemu-virtio-gpu-bars-smoke = ["qemu-virtio-gpu-pci-smoke"]
 # QEMU-only reversible BAR sizing, no physical PCI config writes.
@@ -86,6 +126,19 @@ qemu-stdvga-full-state-smoke = ["qemu-stdvga-enable-tx-smoke"]
 qemu-stdvga-mode-rollback-smoke = ["qemu-stdvga-full-state-smoke"]
 # CPU reference graphics command queue on real QEMU mapped framebuffer; no native GPU DMA.
 qemu-stdvga-software-queue-smoke = ["qemu-stdvga-mode-rollback-smoke"]
+# WolfGFX software reference rasterizer drawn into the QEMU framebuffer and checked
+# against the host-published checksums; CPU only, region restored.
+qemu-stdvga-raster-smoke = ["qemu-stdvga-software-queue-smoke"]
+# WolfDisplay reference compositor writing its fixed desktop straight into the QEMU
+# framebuffer; checked against host-published checksums, region restored. CPU only.
+qemu-stdvga-compositor-smoke = ["qemu-stdvga-raster-smoke"]
+# WolfTerminal session rendered in the kernel and shown in the QEMU framebuffer,
+# checked against the host-published checksum.
+qemu-stdvga-terminal-smoke = ["qemu-stdvga-software-queue-smoke"]
+# The desktop with a terminal window: scripted clicks and Turkish Q typing into an
+# echoing program, repainted by damage only, checked against the host-published
+# checksum in the QEMU framebuffer. CPU only, region restored.
+qemu-stdvga-desktop-terminal-smoke = ["qemu-stdvga-terminal-smoke"]
 # Opt-in BSP polling diagnostics; does not write disks or launch applications.
 serial-shell = []
 # QEMU-only polling of PS/2 set-1 keyboard into bounded framebuffer cells.
@@ -100,14 +153,53 @@ ps2-graphics-edit-smoke = ["ps2-graphics-demo"]
 ps2-graphics-irq-smoke = ["ps2-graphics-help-smoke"]
 # Deliberately tiny queue only in a separate QEMU IRQ overflow proof.
 ps2-graphics-overflow-smoke = ["ps2-graphics-irq-smoke"]
+# ISA IRQ1 through the verified I/O APIC route; PIC fully masked.
+ps2-graphics-ioapic-smoke = ["ps2-graphics-irq-smoke"]
+# QEMU-only: the desktop terminal typed on the emulated PS/2 keyboard (IRQ1).
+ps2-desktop-terminal-smoke = []
 # Isolated two-row QEMU framebuffer scroll and pixel-readback proof.
 framebuffer-console-smoke = ["smoke-exit"]
 address-space-retirement-smoke = ["smoke-exit"]
 smp-address-space-retirement-smoke = ["smoke-exit"]
+# Genuine four-vCPU CPL0 owner-bound retirement: recipient-local CR3 flush on directed xAPIC IPI.
+# Not a multicore Ring3 process; uses the existing bounded SMP owner and held-root test.
+smp-retirement-ipi-hardware-smoke = ["smp-address-space-retirement-smoke"]
 exception-smoke = ["smoke-exit"]
 paging-fault-smoke = ["smoke-exit"]
+# ADR-0199: a write through a stack page's read-only HHDM alias faults.
+hhdm-alias-fault-smoke = ["smoke-exit"]
 timer-smoke = ["smoke-exit"]
 apic-timer-smoke = ["smoke-exit"]
+# QEMU-only: PIT IRQ0 delivered to the BSP through the verified I/O APIC route.
+ioapic-irq-smoke = ["smoke-exit"]
+# QEMU-only: QEMU EDU PCI function delivers MSIs to the BSP local APIC.
+edu-msi-smoke = ["smoke-exit"]
+# QEMU-only: PIT IRQ0 routed by the verified I/O APIC to each AP in turn.
+ioapic-ap-irq-smoke = ["smoke-exit"]
+msix-affinity-smoke = ["smoke-exit"]
+ap-steal-smoke = ["smoke-exit"]
+ap-sched-smoke = ["smoke-exit"]
+hpet-ap-timer-smoke = ["smoke-exit"]
+nvme-driver-smoke = ["smoke-exit"]
+virtio-net-smoke = ["smoke-exit"]
+virtio-net-msix-smoke = ["virtio-net-smoke"]
+nvme-msix-ap-smoke = ["smoke-exit"]
+# QEMU-only: the NVMe driver core reads a GPT boot volume; boot_volume
+# measures both A/B images and, with no provisioned keys, decides Recovery.
+nvme-boot-volume-smoke = ["smoke-exit"]
+# QEMU-only: WolfFS on the NVMe namespace across six boots, with power
+# cuts at chosen writes of chosen changes; the host checks the disk image.
+nvme-wolffs-smoke = ["smoke-exit"]
+nvme-iommu-smoke = ["smoke-exit"]
+vtd-ir-smoke = ["smoke-exit"]
+xhci-smoke = ["smoke-exit"]
+# QEMU-only: the desktop terminal typed on the USB keyboard, served for good
+# from xHCI MSI-X (no teardown of the keyboard service).
+usb-desktop-terminal-smoke = ["xhci-smoke"]
+# The live desktop also on QEMU's USB tablet: its absolute reports, served
+# by the same xHCI MSI-X handler as the keyboard, click the panel and the
+# terminal and move the keys between them.
+usb-desktop-pointer-smoke = ["usb-desktop-terminal-smoke"]
 apic-calibration-smoke = ["smoke-exit"]
 apic-preempt-smoke = ["smoke-exit"]
 ap-ipi-smoke = ["smoke-exit"]
@@ -123,6 +215,23 @@ elf64-preflight-smoke = ["smoke-exit"]
 user-vm-shadow-smoke = ["smoke-exit"]
 user-ring-prep-smoke = ["smoke-exit"]
 user-ring3-smoke = ["smoke-exit"]
+# One genuine non-BSP AP CPL3/INT80/IRETQ roundtrip on its own GDT/TSS.RSP0.
+# Trusted static guest and shared BOOT CR3 only; not a multi-CPU user scheduler.
+ap-ring3-hardware-smoke = ["smoke-exit"]
+# One real AP runs fixed CPL3 payload under its own audited PML4/CR3.
+# BSP retains untouched boot lower half; private 7-frame lease stays pinned.
+ap-ring3-private-cr3-smoke = ["ap-ring3-hardware-smoke"]
+# Independently assembled and linked AP ELF64, derived RX/RW PT_LOAD
+# leaves under private AP CR3; no production AP scheduler or PMM reclaim.
+ap-ring3-elf-smoke = ["ap-ring3-private-cr3-smoke"]
+# Terminal one-owner AP ELF root retirement: actual AP CR3 departure,
+# BSP lease revocation, physical scrub, seven-frame PMM release and audit.
+ap-ring3-elf-reclaim-smoke = ["ap-ring3-elf-smoke"]
+# Same trusted AP Ring3 ELF plus two genuine CPL0 AP users of its PML4;
+# no frame free until all three CPUs physically restore supervisor CR3.
+ap-ring3-elf-multi-owner-smoke = ["ap-ring3-elf-reclaim-smoke"]
+# Deliberate held-CR3 negative: refuse PMM reclamation if one real AP never departs.
+ap-ring3-elf-missing-borrower-smoke = ["ap-ring3-elf-multi-owner-smoke"]
 user-ring3-isolation-smoke = ["smoke-exit"]
 user-syscall-smoke = ["smoke-exit"]
 user-elf-run-smoke = ["smoke-exit"]
@@ -133,6 +242,12 @@ user-surface-exit-smoke = ["user-elf-run-smoke"]
 # retirement; only GPU completion steps are isolated synthetic metadata.
 user-surface-ud-retire-smoke = ["user-invalid-opcode-retire-smoke"]
 user-surface-pf-retire-smoke = ["user-page-fault-retire-smoke"]
+# BSP executes a genuine ELF64 CPL3 process while 3 APs briefly borrow its
+# audited PML4 in CPL0; terminal exit requires owner-bound remote IPI flushing.
+user-elf-smp-ipi-retire-smoke = ["user-elf-run-smoke"]
+# Intentionally never deliver the final AP IPI: prove a LIVE ELF frame lease
+# cannot be reclaimed while its hardware TLB acknowledgment is missing.
+user-elf-smp-ipi-missing-ack-smoke = ["user-elf-smp-ipi-retire-smoke"]
 # Genuine single RX PT_LOAD + isolated RW/NX stack in hardware CPL3, six PMM frames.
 user-elf-one-load-run-smoke = ["user-elf-run-smoke"]
 # Genuine relocated two-PT ELF64 in hardware CPL3, eight PMM frames; isolated QEMU gate.
@@ -173,6 +288,15 @@ kernel-stack-lease-smoke = ["smoke-exit"]
 kernel-stack-guard-smoke = ["smoke-exit"]
 kernel-stack-guard-fault-smoke = ["smoke-exit"]
 kernel-stack-guard-upper-fault-smoke = ["smoke-exit"]
+# One AP deliberately overflows its real boot stack into the guard page
+# (ADR-0139). Four vCPUs; the BSP checks the AP's #DF record.
+ap-stack-guard-overflow-smoke = ["smoke-exit"]
+# QEMU-only: the BSP pushes into the guard page under its WolfOS stack.
+bsp-stack-guard-overflow-smoke = ["smoke-exit"]
+# QEMU-only: the BSP's #DF handler pushes into the guard page under its
+# own IST stack (ADR-0180), after the same BSP stack overflow.
+bsp-ist-guard-overflow-smoke = ["smoke-exit"]
+ap-ist-guard-overflow-smoke = ["ap-stack-guard-overflow-smoke"]
 high-half-stack-arena-smoke = ["smoke-exit"]
 high-half-stack-arena-lower-fault-smoke = ["smoke-exit"]
 high-half-stack-arena-upper-fault-smoke = ["smoke-exit"]

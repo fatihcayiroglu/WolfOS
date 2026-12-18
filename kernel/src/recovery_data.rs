@@ -1,0 +1,578 @@
+//! Recovery's read-only view of the data partition: the WolfFS volume in
+//! the boot volume's optional `DATA_TYPE` partition, offered to the
+//! Recovery console as `UserFiles`.
+//!
+//! `Partition` turns the partition's block range into a WolfFS `Disk`:
+//! block 0 is the partition's first block, reads past its end fail, and
+//! every write or flush is refused and counted, so nothing Recovery does
+//! can change the volume, a system slot or the boot record. `DataFiles`
+//! mounts the volume afresh for each command, so it always answers from
+//! what is on the disk now. `read` reads a file only if it fits
+//! `SHOW_MAX`; `check` reads every file against its checksum through
+//! `Volume::verify` (ADR-0207) and reports each one that fails.
+//!
+//! No allocation, no unsafe.
+#![cfg_attr(not(test), allow(dead_code))]
+
+#[cfg(test)]
+#[path = "boot_image_check.rs"]
+mod boot_image_check;
+#[cfg(test)]
+#[path = "boot_slots.rs"]
+mod boot_slots;
+// Included for its types; this crate does not use all of it.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "boot_volume.rs"]
+mod boot_volume;
+#[cfg(test)]
+#[path = "recovery.rs"]
+mod recovery;
+#[cfg(test)]
+#[path = "wolffs.rs"]
+mod wolffs;
+
+use crate::boot_volume::{BlockDevice, Extent};
+use crate::recovery::{Checked, FilesError, SHOW_MAX, UserFiles};
+use crate::wolffs::{Disk, Volume};
+#[cfg(not(test))]
+use crate::wolffs;
+
+/// The data partition as a WolfFS disk that cannot be written.
+pub struct Partition<'a, D: BlockDevice> {
+    dev: &'a mut D,
+    extent: Extent,
+    /// Blocks read through this partition.
+    pub reads: u64,
+    /// Writes and flushes refused.
+    pub writes_refused: u64,
+}
+
+impl<'a, D: BlockDevice> Partition<'a, D> {
+    pub fn new(dev: &'a mut D, extent: Extent) -> Self {
+        Self {
+            dev,
+            extent,
+            reads: 0,
+            writes_refused: 0,
+        }
+    }
+}
+
+impl<D: BlockDevice> Disk for Partition<'_, D> {
+    fn block_size(&self) -> usize {
+        self.dev.block_size()
+    }
+
+    fn blocks(&self) -> u64 {
+        self.extent.blocks()
+    }
+
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), wolffs::IoError> {
+        if lba >= self.extent.blocks() {
+            return Err(wolffs::IoError);
+        }
+        self.reads += 1;
+        self.dev
+            .read(self.extent.first + lba, block)
+            .map_err(|_| wolffs::IoError)
+    }
+
+    fn write(&mut self, _lba: u64, _block: &[u8]) -> Result<(), wolffs::IoError> {
+        self.writes_refused += 1;
+        Err(wolffs::IoError)
+    }
+
+    fn flush(&mut self) -> Result<(), wolffs::IoError> {
+        self.writes_refused += 1;
+        Err(wolffs::IoError)
+    }
+}
+
+const fn volume_error(error: wolffs::Error) -> FilesError {
+    match error {
+        wolffs::Error::Io => FilesError::Io,
+        // Too small or an unsupported block size: no volume can be there.
+        wolffs::Error::Geometry | wolffs::Error::NotFormatted => FilesError::NotFormatted,
+        _ => FilesError::Damaged,
+    }
+}
+
+/// The files on the data partition, or `NoPartition` if the disk has none.
+pub struct DataFiles<'a, D: BlockDevice> {
+    partition: Option<Partition<'a, D>>,
+    scratch: [u8; 4096],
+    contents: [u8; SHOW_MAX],
+}
+
+impl<'a, D: BlockDevice> DataFiles<'a, D> {
+    pub fn new(dev: &'a mut D, data: Option<Extent>) -> Self {
+        Self {
+            partition: data.map(|extent| Partition::new(dev, extent)),
+            scratch: [0; 4096],
+            contents: [0; SHOW_MAX],
+        }
+    }
+
+    /// (blocks read, writes refused) so far.
+    pub fn counts(&self) -> (u64, u64) {
+        self.partition
+            .as_ref()
+            .map_or((0, 0), |p| (p.reads, p.writes_refused))
+    }
+}
+
+fn mount<'p, 'a, D: BlockDevice>(
+    partition: &'p mut Option<Partition<'a, D>>,
+    scratch: &'p mut [u8; 4096],
+) -> Result<(Volume, &'p mut Partition<'a, D>, &'p mut [u8]), FilesError> {
+    let partition = partition.as_mut().ok_or(FilesError::NoPartition)?;
+    let size = partition.block_size();
+    let scratch = scratch.get_mut(..size).ok_or(FilesError::NotFormatted)?;
+    let volume = Volume::mount(partition, scratch).map_err(volume_error)?;
+    Ok((volume, partition, scratch))
+}
+
+impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
+    fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+        let (volume, _, _) = mount(&mut self.partition, &mut self.scratch)?;
+        let mut path = [0u8; wolffs::PATH_BYTES];
+        for entry in volume.files() {
+            // Each file by its path from the root (ADR-0209), so `show`
+            // takes back exactly what `list` prints.
+            visit(volume.path(&entry, &mut path).unwrap_or(entry.name()), entry.size);
+        }
+        Ok(volume.generation())
+    }
+
+    fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
+        // `show` takes files only: a directory is no file of that name.
+        let size = volume
+            .find(name)
+            .filter(|entry| !entry.is_dir())
+            .ok_or(FilesError::NotFound)?
+            .size;
+        if size > SHOW_MAX as u64 {
+            return Err(FilesError::TooLarge(size));
+        }
+        let len = volume
+            .read(partition, scratch, name, &mut self.contents)
+            .map_err(|error| match error {
+                wolffs::Error::Corrupt => FilesError::FileDamaged,
+                other => volume_error(other),
+            })?;
+        Ok(&self.contents[..len])
+    }
+
+    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
+        let verified = volume
+            .verify(partition, scratch, |entry, error| {
+                let mut path = [0u8; wolffs::PATH_BYTES];
+                bad(
+                    volume.path(entry, &mut path).unwrap_or(entry.name()),
+                    if error == wolffs::Error::Corrupt {
+                        FilesError::FileDamaged
+                    } else {
+                        FilesError::Io
+                    },
+                );
+            })
+            .map_err(volume_error)?;
+        Ok(Checked {
+            files: verified.files,
+            bytes: verified.bytes,
+            bad: verified.bad,
+            generation: volume.generation(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot_slots::Refusal;
+    use crate::boot_volume::IoError;
+    use crate::recovery::{Cause, Console, Reply};
+    use core::fmt::{self, Write};
+
+    struct Mem {
+        bytes: Vec<u8>,
+        size: usize,
+        fail_read: Option<u64>,
+        reads: Vec<u64>,
+    }
+
+    impl Mem {
+        fn new(size: usize, blocks: u64) -> Self {
+            Self {
+                bytes: vec![0xa5; size * blocks as usize],
+                size,
+                fail_read: None,
+                reads: Vec::new(),
+            }
+        }
+    }
+
+    impl BlockDevice for Mem {
+        fn block_size(&self) -> usize {
+            self.size
+        }
+
+        fn blocks(&self) -> u64 {
+            (self.bytes.len() / self.size) as u64
+        }
+
+        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+            if self.fail_read == Some(lba) || lba >= self.blocks() {
+                return Err(IoError);
+            }
+            self.reads.push(lba);
+            let at = lba as usize * self.size;
+            block.copy_from_slice(&self.bytes[at..at + self.size]);
+            Ok(())
+        }
+
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), IoError> {
+            panic!("Recovery must never write");
+        }
+    }
+
+    /// The test's own writable view, used only to lay out a volume.
+    struct Setup<'a>(&'a mut Mem, Extent);
+
+    impl Disk for Setup<'_> {
+        fn block_size(&self) -> usize {
+            self.0.size
+        }
+
+        fn blocks(&self) -> u64 {
+            self.1.blocks()
+        }
+
+        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), wolffs::IoError> {
+            let at = (self.1.first + lba) as usize * self.0.size;
+            block.copy_from_slice(&self.0.bytes[at..at + self.0.size]);
+            Ok(())
+        }
+
+        fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), wolffs::IoError> {
+            assert!(lba < self.1.blocks());
+            let at = (self.1.first + lba) as usize * self.0.size;
+            self.0.bytes[at..at + self.0.size].copy_from_slice(block);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), wolffs::IoError> {
+            Ok(())
+        }
+    }
+
+    const DATA: Extent = Extent {
+        first: 100,
+        last: 179,
+    };
+
+    fn volume(size: usize, files: &[(&str, &[u8])]) -> Mem {
+        let mut mem = Mem::new(size, 200);
+        let mut scratch = vec![0u8; size];
+        let mut setup = Setup(&mut mem, DATA);
+        wolffs::format(&mut setup, &mut scratch).unwrap();
+        let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+        for (name, bytes) in files {
+            volume.write(&mut setup, &mut scratch, name, bytes).unwrap();
+        }
+        mem
+    }
+
+    fn notes() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("notes", b"Wifi: home\nPrinter on floor 2\n".to_vec()),
+            ("big", vec![b'a'; SHOW_MAX + 1]),
+            ("exact", vec![b'b'; SHOW_MAX]),
+        ]
+    }
+
+    fn written(size: usize) -> Mem {
+        let files = notes();
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+        volume(size, &refs)
+    }
+
+    fn listed(files: &mut impl UserFiles) -> Result<(Vec<(String, u64)>, u64), FilesError> {
+        let mut seen = Vec::new();
+        let generation = files.each(&mut |name, size| seen.push((name.to_string(), size)))?;
+        Ok((seen, generation))
+    }
+
+    #[test]
+    fn lists_and_reads_the_volume_inside_the_partition_only() {
+        for size in [512, 4096] {
+            let mut mem = written(size);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (seen, generation) = listed(&mut files).unwrap();
+            assert_eq!(
+                seen,
+                vec![
+                    ("notes".to_string(), 30),
+                    ("big".to_string(), SHOW_MAX as u64 + 1),
+                    ("exact".to_string(), SHOW_MAX as u64)
+                ]
+            );
+            // format is generation 1, then one commit per file.
+            assert_eq!(generation, 4);
+            assert_eq!(files.read("notes").unwrap(), b"Wifi: home\nPrinter on floor 2\n");
+            assert_eq!(files.read("exact").unwrap(), vec![b'b'; SHOW_MAX].as_slice());
+            assert_eq!(files.read("big"), Err(FilesError::TooLarge(SHOW_MAX as u64 + 1)));
+            assert_eq!(files.read("nope"), Err(FilesError::NotFound));
+            let (reads, refused) = files.counts();
+            assert_eq!(refused, 0);
+            drop(files);
+            assert_eq!(mem.reads.len() as u64, reads);
+            assert!(mem.reads.iter().all(|lba| (DATA.first..=DATA.last).contains(lba)));
+            assert_eq!(mem.bytes, before);
+        }
+    }
+
+    #[test]
+    fn the_partition_refuses_every_write_and_reads_past_its_end() {
+        let mut mem = written(512);
+        let before = mem.bytes.clone();
+        let mut partition = Partition::new(&mut mem, DATA);
+        let mut block = [0u8; 512];
+        assert_eq!(Disk::blocks(&partition), 80);
+        assert_eq!(partition.write(0, &block), Err(wolffs::IoError));
+        assert_eq!(partition.flush(), Err(wolffs::IoError));
+        assert_eq!(partition.writes_refused, 2);
+        assert_eq!(Disk::read(&mut partition, 80, &mut block), Err(wolffs::IoError));
+        assert_eq!(Disk::read(&mut partition, 79, &mut block), Ok(()));
+        // A change through the WolfFS API fails before anything reaches the disk.
+        let mut scratch = [0u8; 512];
+        let mut volume = Volume::mount(&mut partition, &mut scratch).unwrap();
+        assert!(volume.write(&mut partition, &mut scratch, "new", b"x").is_err());
+        assert!(volume.remove(&mut partition, &mut scratch, "notes").is_err());
+        assert!(partition.writes_refused > 2);
+        drop(partition);
+        assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn missing_unformatted_damaged_and_unreadable_are_told_apart() {
+        let mut mem = written(512);
+        assert_eq!(
+            listed(&mut DataFiles::new(&mut mem, None)),
+            Err(FilesError::NoPartition)
+        );
+        // A partition too small for any volume, and one never formatted.
+        let tiny = Extent { first: 190, last: 192 };
+        assert_eq!(
+            listed(&mut DataFiles::new(&mut mem, Some(tiny))),
+            Err(FilesError::NotFormatted)
+        );
+        let blank = Extent { first: 20, last: 99 };
+        assert_eq!(
+            listed(&mut DataFiles::new(&mut mem, Some(blank))),
+            Err(FilesError::NotFormatted)
+        );
+        // A read error on the directory.
+        let mut failing = written(512);
+        let mut scratch = [0u8; 512];
+        let mut probe = Partition::new(&mut failing, DATA);
+        let _ = Volume::mount(&mut probe, &mut scratch).unwrap();
+        drop(probe);
+        let directory = *failing.reads.last().unwrap();
+        failing.fail_read = Some(directory);
+        assert_eq!(listed(&mut DataFiles::new(&mut failing, Some(DATA))), Err(FilesError::Io));
+        // A changed directory byte: the volume is damaged.
+        let mut damaged = written(512);
+        damaged.bytes[directory as usize * 512 + 3] ^= 1;
+        assert_eq!(listed(&mut DataFiles::new(&mut damaged, Some(DATA))), Err(FilesError::Damaged));
+        assert_eq!(DataFiles::new(&mut damaged, Some(DATA)).read("notes"), Err(FilesError::Damaged));
+    }
+
+    #[test]
+    fn a_changed_file_byte_is_reported_for_that_file_only() {
+        let mut mem = written(512);
+        let first = {
+            let mut scratch = [0u8; 512];
+            let mut partition = Partition::new(&mut mem, DATA);
+            let volume = Volume::mount(&mut partition, &mut scratch).unwrap();
+            volume.find("notes").unwrap().first
+        };
+        mem.bytes[(DATA.first + first) as usize * 512] ^= 0x20;
+        let mut files = DataFiles::new(&mut mem, Some(DATA));
+        assert_eq!(files.read("notes"), Err(FilesError::FileDamaged));
+        assert_eq!(listed(&mut files).unwrap().0.len(), 3);
+        assert_eq!(files.read("exact").unwrap().len(), SHOW_MAX);
+    }
+
+    fn first_block(mem: &mut Mem, name: &str) -> u64 {
+        let mut scratch = vec![0u8; mem.size];
+        let mut partition = Partition::new(mem, DATA);
+        let volume = Volume::mount(&mut partition, &mut scratch).unwrap();
+        DATA.first + volume.find(name).unwrap().first
+    }
+
+    fn checked(files: &mut impl UserFiles) -> (Result<Checked, FilesError>, Vec<(String, FilesError)>) {
+        let mut bad = Vec::new();
+        let result = files.check(&mut |name, error| bad.push((name.to_string(), error)));
+        (result, bad)
+    }
+
+    #[test]
+    fn check_reads_every_file_whatever_its_size_and_writes_nothing() {
+        for size in [512, 4096] {
+            let mut mem = written(size);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(
+                result,
+                Ok(Checked {
+                    files: 3,
+                    bytes: 30 + SHOW_MAX as u64 + 1 + SHOW_MAX as u64,
+                    bad: 0,
+                    generation: 4,
+                })
+            );
+            assert!(bad.is_empty());
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            // The file too big for show was read too.
+            let big = first_block(&mut mem, "big");
+            assert!(mem.reads.contains(&big));
+            assert!(mem.reads.iter().all(|lba| (DATA.first..=DATA.last).contains(lba)));
+            assert_eq!(mem.bytes, before);
+        }
+        // The generation is the volume's own: format, then one commit.
+        let mut one = volume(512, &[("only", b"x")]);
+        assert_eq!(
+            checked(&mut DataFiles::new(&mut one, Some(DATA))).0,
+            Ok(Checked { files: 1, bytes: 1, bad: 0, generation: 2 })
+        );
+    }
+
+    #[test]
+    fn check_names_each_damaged_or_unreadable_file_and_goes_on() {
+        let mut mem = written(512);
+        let big = first_block(&mut mem, "big");
+        let exact = first_block(&mut mem, "exact");
+        mem.bytes[big as usize * 512 + 7] ^= 1;
+        mem.fail_read = Some(exact);
+        let before = mem.bytes.clone();
+        let mut files = DataFiles::new(&mut mem, Some(DATA));
+        let (result, bad) = checked(&mut files);
+        assert_eq!(result.unwrap().bad, 2);
+        assert_eq!(
+            bad,
+            vec![("big".to_string(), FilesError::FileDamaged), ("exact".to_string(), FilesError::Io)]
+        );
+        assert_eq!(files.counts().1, 0);
+        drop(files);
+        assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn check_tells_a_missing_blank_or_damaged_volume_apart() {
+        let mut mem = written(512);
+        assert_eq!(checked(&mut DataFiles::new(&mut mem, None)).0, Err(FilesError::NoPartition));
+        let blank = Extent { first: 20, last: 99 };
+        assert_eq!(checked(&mut DataFiles::new(&mut mem, Some(blank))).0, Err(FilesError::NotFormatted));
+        let directory = {
+            let mut scratch = [0u8; 512];
+            let mut probe = Partition::new(&mut mem, DATA);
+            let _ = Volume::mount(&mut probe, &mut scratch).unwrap();
+            drop(probe);
+            *mem.reads.last().unwrap()
+        };
+        mem.bytes[directory as usize * 512 + 3] ^= 1;
+        let (result, bad) = checked(&mut DataFiles::new(&mut mem, Some(DATA)));
+        assert_eq!(result, Err(FilesError::Damaged));
+        assert!(bad.is_empty());
+    }
+
+    struct Text(String);
+
+    impl Write for Text {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_console_reads_the_partition_and_never_acts_on_it() {
+        let mut mem = written(512);
+        let before = mem.bytes.clone();
+        let mut files = DataFiles::new(&mut mem, Some(DATA));
+        let mut console = Console::new(
+            Cause::Slots {
+                refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None],
+            },
+            0,
+        );
+        let mut said = Text(String::new());
+        for line in ["files", "show notes", "show big", "show nope", "check"] {
+            let reply = console.handle_with(line, &mut said, Some(&mut files)).unwrap();
+            assert_eq!(reply, Reply::Said);
+        }
+        assert_eq!(
+            said.0,
+            "notes  30 bytes\nbig  4097 bytes\nexact  4096 bytes\n\
+             3 files, 8223 bytes, volume generation 4.\n\
+             Wifi: home\nPrinter on floor 2\n(end of notes, 30 bytes)\n\
+             big has 4097 bytes; Recovery shows files of at most 4096 bytes.\n\
+             There is no file named nope.\n\
+             Checked 3 files, 8223 bytes, volume generation 4: all match their checksums.\n"
+        );
+        assert_eq!(files.counts().1, 0);
+        drop(files);
+        assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn files_in_directories_go_by_their_paths() {
+        for size in [512, 4096] {
+            let mut mem = Mem::new(size, 200);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, DATA);
+            wolffs::format(&mut setup, &mut scratch).unwrap();
+            let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+            volume.write(&mut setup, &mut scratch, "notes", b"top\n").unwrap();
+            volume.mkdir(&mut setup, &mut scratch, "home").unwrap();
+            volume.mkdir(&mut setup, &mut scratch, "home/bedo").unwrap();
+            volume.write(&mut setup, &mut scratch, "home/bedo/notes", b"deep\n").unwrap();
+            volume.write(&mut setup, &mut scratch, "home/todo", b"later\n").unwrap();
+            let deep = volume.find("home/bedo/notes").unwrap().first;
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (mut seen, _) = listed(&mut files).unwrap();
+            seen.sort();
+            assert_eq!(
+                seen,
+                [("home/bedo/notes".to_string(), 5), ("home/todo".into(), 6), ("notes".into(), 4)]
+            );
+            // What list prints is what show takes; a directory is no file.
+            assert_eq!(files.read("home/bedo/notes").unwrap(), b"deep\n");
+            assert_eq!(files.read("notes").unwrap(), b"top\n");
+            assert_eq!(files.read("home").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("home/bedo").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("home/nobody").err(), Some(FilesError::NotFound));
+            assert_eq!(files.read("notes/x").err(), Some(FilesError::NotFound));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(result.unwrap().files, 3);
+            assert!(bad.is_empty());
+            drop(files);
+            assert_eq!(mem.bytes, before);
+            // A damaged file is named by its whole path.
+            mem.bytes[(DATA.first + deep) as usize * size] ^= 1;
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let (result, bad) = checked(&mut files);
+            assert_eq!(result.unwrap().bad, 1);
+            assert_eq!(bad, [("home/bedo/notes".to_string(), FilesError::FileDamaged)]);
+        }
+    }
+}

@@ -27,6 +27,12 @@ class WolfP0ContractTests(unittest.TestCase):
             self.assertIn(marker, main)
         cpu = (ROOT / "kernel/src/cpu.rs").read_text()
         self.assertIn("WOLFOS_CPU_OK", cpu)
+        self.assertIn("max_basic={:x}", cpu)
+        self.assertIn("max_extended={:x}", cpu)
+        self.assertIn("brand={}", cpu)
+        identity = (ROOT / "kernel/src/cpu_identity.rs").read_text()
+        self.assertIn("pub struct Snapshot", identity)
+        self.assertIn("pub x2apic: bool", identity)
         self.assertIn("WOLFOS_CPU_OK", (ROOT / "scripts/smoke.py").read_text())
         self.assertIn("returncode != 33", (ROOT / "scripts/smoke.py").read_text())
 
@@ -72,13 +78,30 @@ class WolfP0ContractTests(unittest.TestCase):
         main = (ROOT / "kernel/src/main.rs").read_text()
         smoke = (ROOT / "scripts/smoke.py").read_text()
         self.assertIn("pci::discover()", main)
-        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
+        for marker in ("WOLFOS_GPU_DETECTED", "WOLFOS_GPU_MODEL",
+                       "WOLFOS_PCI_OK", "WOLFOS_PCI_TEST_OK"):
             self.assertIn(marker, smoke)
         for symbol in ("CONFIG_ADDRESS", "CONFIG_DATA", "0x8000_0000u32",
                        "vendor == 0xffff", "0x03 =>"):
             self.assertIn(symbol, pci)
         self.assertNotIn("CONFIG_DATA, in(", pci)
         self.assertIn('"-vga", "std"', smoke)
+
+    def test_edu_msi_writes_stay_out_of_discovery(self):
+        """The MSI smokes' config writes live in a module compiled only for the QEMU IOMMU smokes."""
+        main = (ROOT / "kernel/src/main.rs").read_text()
+        pci = (ROOT / "kernel/src/pci.rs").read_text()
+        msi = (ROOT / "kernel/src/qemu_edu_msi.rs").read_text()
+        smokes_only = '#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]\n'
+        self.assertIn(smokes_only + "mod qemu_edu_msi;", main)
+        self.assertEqual(main.count("mod qemu_edu_msi;"), 1)
+        # The shared xAPIC harness (ADR-0178) is compiled for the same smokes only.
+        self.assertIn(smokes_only + "mod qemu_lapic_msi;", main)
+        self.assertEqual(main.count("mod qemu_lapic_msi;"), 1)
+        self.assertNotIn("qemu_edu_msi", pci)
+        # Every write path checks EDU's exact identity first.
+        self.assertIn("EDU_IDENTITY: u32 = 0x11e8_1234", msi)
+        self.assertEqual(msi.count("if !is_edu(address)"), 2)
 
     def test_paging_acceptance_contract(self):
         kernel = (ROOT / "kernel/src/main.rs").read_text()
@@ -146,7 +169,7 @@ class WolfP0ContractTests(unittest.TestCase):
         smoke = (ROOT / "scripts/smoke.py").read_text()
         topo = (ROOT / "scripts/topology_smoke.py").read_text()
         self.assertIn("MpRequest::new(0)", main)
-        self.assertIn("smp::boot_aps(mp)", main)
+        self.assertIn("smp::boot_aps(mp, hhdm.offset)", main)
         self.assertIn("WOLFOS_SMP_APS_OK", smp)
         self.assertIn("cpu.bootstrap(secondary_entry", smp)
         self.assertIn("Ordering::Release", smp)
@@ -209,6 +232,19 @@ class WolfP0ContractTests(unittest.TestCase):
         self.assertIn("WOLFOS_SMP_WORK_OK total=1", smoke)
         self.assertIn(r"stack_kib=(\d+)", topo)
         self.assertIn(r"rounds=(\d+)", topo)
+        # ADR-0138: guard pages are removed before any AP is started.
+        self.assertIn("ap_stack::install_guards(", smp)
+        self.assertLess(smp.index("ap_stack::install_guards("), smp.index("cpu.bootstrap(secondary_entry"))
+        self.assertLess(smp.index("ap_stack::prepare(index)"), smp.index("ap_stack::install_guards("))
+        self.assertIn("ParentEntryHugePage => GuardRefusal::HugeLeaf", stacks)
+        self.assertIn("WOLFOS_AP_STACK_GUARD slots=0 guarded=0 refused=0", smoke)
+        self.assertIn("validate_guards(output)", topo)
+        # ADR-0180: the #DF IST stacks get guard pages as well.
+        self.assertIn("WOLFOS_AP_IST_GUARD slots=0 guarded=0 refused=0", smoke)
+        self.assertIn("WOLFOS_BSP_IST_GUARD guarded=1 first_refusal=none", smoke)
+        self.assertIn("validate_ist_guards(output)", topo)
+        self.assertIn("guard_ap_ists(", smp)
+        self.assertLess(smp.index("guard_ap_ists("), smp.index("cpu.bootstrap(secondary_entry"))
 
     def test_cooperative_job_dispatcher_contract(self):
         main = (ROOT / "kernel/src/main.rs").read_text()
@@ -418,7 +454,7 @@ class WolfP0ContractTests(unittest.TestCase):
         make = (ROOT / "Makefile").read_text()
         self.assertIn("mod lapic_mmio;", main)
         self.assertIn("lapic_mmio::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries)", main)
-        self.assertLess(main.index("lapic_mmio::verify_bsp"), main.index("smp::boot_aps(mp)"))
+        self.assertLess(main.index("lapic_mmio::verify_bsp"), main.index("smp::boot_aps(mp, hhdm.offset)"))
         self.assertIn("pub fn bsp_mmio_base(", probe)
         for symbol in ("Cr3::read()", "OffsetPageTable::new", "mapper.map_to",
                        "mapper.unmap", "flush.flush()", "PageTableFlags::NO_CACHE",

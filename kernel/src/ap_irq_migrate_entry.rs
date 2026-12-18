@@ -94,7 +94,7 @@ unsafe extern "C" {
 }
 
 pub fn irq_address() -> VirtAddr {
-    VirtAddr::new(wolfos_ap_migrate_timer_irq_entry as usize as u64)
+    VirtAddr::new(wolfos_ap_migrate_timer_irq_entry as *const () as usize as u64)
 }
 
 /// # Safety

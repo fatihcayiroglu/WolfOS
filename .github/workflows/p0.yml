@@ -30,7 +30,7 @@ jobs:
             --signal=TERM --kill-after=15s 720s apt-get \
             -o Acquire::Retries=3 -o Acquire::http::Timeout=40 \
             -o Acquire::https::Timeout=40 install -y --no-install-recommends \
-            xorriso qemu-system-x86 seabios make git binutils
+            xorriso qemu-system-x86 qemu-system-modules-spice seabios make git binutils swtpm
           # Package mirrors occasionally take 7+ minutes fetching QEMU 11MB.
           # Bounded 12-minute install timeout preserves fail-closed behavior;
           # 30-minute job still has headroom for EVERY mandatory QEMU smoke.
@@ -38,16 +38,33 @@ jobs:
           # Explicitly fail if the headless emulator or ISO builder is absent.
           command -v qemu-system-x86_64
           command -v xorriso
+          command -v swtpm
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
           targets: x86_64-unknown-none
       - name: Offline source contract checks
         run: make test
-      - name: Build and smoke test in QEMU
+      - name: Build and boot standard plus 64-GiB-address PMM smoke in QEMU
         run: make smoke
+      - name: QEMU q35 PCIe root-port ACS report through read-only ECAM
+        run: make pcie-acs-smoke
+      - name: QEMU VT-d root/context invalidation and isolated EDU DMA fault
+        run: make qemu-iommu-smoke
+      - name: QEMU AMD-Vi DMA revocation proof with EDU, restore and PMM reclamation
+        run: make qemu-amdvi-smoke
+      - name: QEMU tpm-tis (swtpm) FIFO owned against ECAM, identity, GetRandom, anti-rollback NV counter across two boots
+        run: make qemu-tpm-tis-smoke
+      - name: QEMU tpm-crb (swtpm) CRB transport, buffers inside the owned page, GetRandom, anti-rollback NV counter across two boots
+        run: make qemu-tpm-crb-smoke
+      - name: QEMU ACPI S5 power-off from FADT PM1 control and DSDT \_S5 (q35 and pc, QMP guest-shutdown)
+        run: make acpi-poweroff-smoke
+      - name: QEMU ACPI reset through the FADT reset register, second boot, then S5 (q35, QMP guest-reset then guest-shutdown)
+        run: make acpi-reset-smoke
       - name: Genuine QEMU virtio-vga PCI capability-chain discovery, read-only, no BAR/MMIO/DMA
         run: make qemu-virtio-gpu-pci-smoke
+      - name: QEMU-only QXL ROM BAR sizing with decode disabled, exact restore, no MMIO read
+        run: make qemu-qxl-rom-smoke
       - name: Genuine QEMU virtio-vga assigned BAR types, read-only, no sizing or MMIO
         run: make qemu-virtio-gpu-bars-smoke
       - name: QEMU-only reversible VirtIO BAR sizing with decode disabled, exact restore, no MMIO
@@ -110,14 +127,28 @@ jobs:
         run: make qemu-stdvga-mode-rollback-smoke
       - name: CPU software GPU command queue and synchronous fences on real QEMU framebuffer
         run: make qemu-stdvga-software-queue-smoke
+      - name: WolfGFX software reference rasterizer image in the real QEMU framebuffer matches host checksums
+        run: make qemu-stdvga-raster-smoke
+      - name: WolfDisplay reference compositor desktop in the real QEMU framebuffer matches host checksums
+        run: make qemu-stdvga-compositor-smoke
+      - name: WolfTerminal session rendered in the kernel matches the host checksum in the real QEMU framebuffer
+        run: make qemu-stdvga-terminal-smoke
+      - name: Desktop terminal typed on Turkish Q, damage-only repaints, matches the host checksum in the real QEMU framebuffer
+        run: make qemu-stdvga-desktop-terminal-smoke
       - name: First interactive COM1 shell commands in QEMU (BSP-only)
         run: make serial-shell-smoke
+      - name: COM1 shell poweroff and reboot through ACPI (q35 and pc, QMP guest-shutdown / guest-reset, no triple fault)
+        run: make serial-shell-power-smoke
       - name: Real PS/2 keyboard input to Rust framebuffer text (QEMU HMP sendkey)
         run: make ps2-graphics-smoke
       - name: Real IRQ1 overflow poisons keyboard input, EOIs PIC and blocks execution
         run: make ps2-graphics-overflow-smoke
       - name: Real PIC IRQ1 keyboard interrupts queued for foreground framebuffer HELP (QEMU)
         run: make ps2-graphics-irq-smoke
+      - name: Real keyboard IRQ1 through the verified I/O APIC route, PIC masked, LAPIC EOI (QEMU)
+        run: make ps2-graphics-ioapic-smoke
+      - name: Desktop terminal typed on QEMU's PS/2 keyboard through IRQ1 on Turkish Q, matches the host checksum in the real framebuffer
+        run: make ps2-desktop-terminal-smoke
       - name: Real keyboard input overflow refusal and next command recovery on same QEMU boot
         run: make ps2-graphics-edit-smoke
       - name: Read-only graphical MEM, CPU and cached PCI, three real keyboard QEMU boots
@@ -130,6 +161,8 @@ jobs:
         run: make exception-smoke
       - name: Paging map/unmap and page-fault smoke test
         run: make paging-fault-smoke
+      - name: Write through a kernel stack's read-only HHDM alias faults (QEMU)
+        run: make hhdm-alias-fault-smoke
       - name: P2 ELF64 strict ET_EXEC preflight (QEMU, no user execution)
         run: make elf64-preflight-smoke
       - name: P2 user shadow PML4, page permissions and PMM ownership (QEMU)
@@ -138,6 +171,20 @@ jobs:
         run: make address-space-retirement-smoke
       - name: Active frame ownership, safe Drop and four real CPU CR3 departures, including withheld last AP
         run: make smp-address-space-retirement-smoke
+      - name: Four-vCPU CPL0 owner-bound retirement with real directed IPIs and recipient CR3 flushes
+        run: make smp-retirement-ipi-hardware-smoke
+      - name: First genuine non-BSP AP Ring3 INT80/IRETQ using private AP TSS.RSP0 and GDT
+        run: make ap-ring3-hardware-smoke
+      - name: Independent AP CPL3 page root, real CR3 switch, and boot CR3 restoration on terminal INT80
+        run: make ap-ring3-private-cr3-smoke
+      - name: Independently assembled and linked AP ELF64 PT_LOAD executes in real CPL3 with private CR3
+        run: make ap-ring3-elf-smoke
+      - name: One-owner secondary AP ELF terminal CR3 departure, full PMM scrub and seven-frame reclaim
+        run: make ap-ring3-elf-reclaim-smoke
+      - name: Real non-BSP CPL3 ELF plus two CPL0 AP borrowers, all CR3 departures before seven-frame reclaim
+        run: make ap-ring3-elf-multi-owner-smoke
+      - name: Withhold one real AP private CR3 departure and prove seven-frame PMM reclaim is refused
+        run: make ap-ring3-elf-missing-borrower-smoke
       - name: P2 user descriptor and TSS.RSP0 / TR preflight (CPL0-only QEMU)
         run: make user-ring-prep-smoke
       - name: P2 REAL CPL3 / INT80 / IRETQ roundtrip (single-vCPU QEMU)
@@ -154,6 +201,10 @@ jobs:
         run: make user-surface-ud-retire-smoke
       - name: Real CPL3 protection-fault PF surface-drain gate, exact SIGSEGV status and PMM cleanup (synthetic GPU acknowledgements)
         run: make user-surface-pf-retire-smoke
+      - name: Real Ring3 ELF owner with 3 genuine CPL0 AP users and owner-bound remote IPI retirement
+        run: make user-elf-smp-ipi-retire-smoke
+      - name: Real Ring3 ELF terminal owner refuses PMM reclaim when last remote IPI never arrives
+        run: make user-elf-smp-ipi-missing-ack-smoke
       - name: P2 real single-LOAD RX ELF executes in CPL3 with NX stack and exact six-frame reap
         run: make user-elf-one-load-run-smoke
       - name: P2 relocated two-PT ELF64 actually executes in CPL3, restores CR3 and reaps eight frames
@@ -200,6 +251,14 @@ jobs:
         run: make kernel-stack-guard-fault-smoke
       - name: P2 x86-64 actual non-present upper stack guard supervisor page fault
         run: make kernel-stack-guard-upper-fault-smoke
+      - name: P1 real AP boot stack overflow into its unmapped guard page takes #DF on the AP IST
+        run: make ap-stack-guard-overflow-smoke
+      - name: P1 real BSP stack overflow into its unmapped guard page takes #DF on the BSP IST
+        run: make bsp-stack-guard-overflow-smoke
+      - name: P1 real BSP #DF handler overflows its IST stack into the unmapped IST guard page
+        run: make bsp-ist-guard-overflow-smoke
+      - name: P1 real AP #DF handler overflows its IST stack into the unmapped IST guard page
+        run: make ap-ist-guard-overflow-smoke
       - name: P2 high-half supervisor arena two PID stacks and guarded PMM cleanup
         run: make high-half-stack-arena-smoke
       - name: P2 real high-half PID1 lower guard supervisor #PF
@@ -252,6 +311,42 @@ jobs:
         run: make timer-smoke
       - name: xAPIC periodic timer hardware IRQ smoke (single BSP only)
         run: make apic-timer-smoke
+      - name: PIT IRQ0 through the verified I/O APIC route to the BSP, PIC masked (1 and 4 vCPUs)
+        run: make ioapic-irq-smoke
+      - name: PIT IRQ0 retargeted by the verified I/O APIC to each AP in turn, never the BSP (2 and 4 vCPUs)
+        run: make ioapic-ap-irq-smoke
+      - name: e1000e MSI-X vectors steered to chosen APs, handled concurrently, migrated while masked and live, rebalanced by measured load (3, 4 and 5 vCPUs)
+        run: make msix-affinity-smoke
+      - name: Idle APs steal queued work from a busy AP, every job exactly once (3, 4 and 5 vCPUs)
+        run: make ap-steal-smoke
+      - name: Timer-preempted kernel tasks scheduled round robin per AP, stolen and resumed on other APs (3, 4 and 5 vCPUs)
+        run: make ap-sched-smoke
+      - name: HPET comparator from the ACPI table sends one-shot, retargeted and periodic FSB interrupts to chosen APs (3 and 4 vCPUs)
+        run: make hpet-ap-timer-smoke
+      - name: Native NVMe driver core reads, writes, flushes and shuts down QEMU's NVMe controller; host checks the disk image
+        run: make nvme-driver-smoke
+      - name: kernel seeds its generator from RDSEED or RDRAND, then the virtio-net path negotiates with QEMU's modern virtio-net device, ARPs, pings and echoes 24 UDP datagrams through the host; host checks the packet capture
+        run: make virtio-net-smoke
+      - name: virtio-net path driven by MSI-X (receive and transmit entries aimed at the BSP), not polling; same exchange and packet-capture checks, every register put back
+        run: make virtio-net-msix-smoke
+      - name: NVMe I/O completions reaped by an MSI-X handler on a chosen AP, vector moved while masked, admin completions signalled (3 and 4 vCPUs)
+        run: make nvme-msix-ap-smoke
+      - name: A/B boot decision on a real disk; the NVMe driver core reads a GPT boot volume, both images are measured and, with no provisioned keys, refused (Recovery, nothing written)
+        run: make nvme-boot-volume-smoke
+      - name: WolfFS on the NVMe namespace across fourteen boots; power cut at chosen writes (garbage, half and whole writes, a rename's superblock, directory and WIDE seals) leaves exactly the old or the new state; boot 8 uses it through the VFS /data/ mount, 9-11 grow a tree, 12-14 a directory past 64 entries; host reads the disk image itself
+        run: make nvme-wolffs-smoke
+      - name: NVMe driver behind an Intel VT-d domain with least-privilege mappings; DMA to unmapped RAM and to a revoked buffer refused with the controller's source-id
+        run: make nvme-iommu-smoke
+      - name: VT-d interrupt remapping steers, retargets and refuses an EDU MSI with source-id, not-present and index faults (1 and 4 vCPUs)
+        run: make vtd-ir-smoke
+      - name: Native xHCI driver core resets QEMU's USB controller, wraps its command and event rings, enables and disables a slot, and resets two USB 2 ports with Port Status Change events
+        run: make xhci-smoke
+      - name: Desktop terminal typed on QEMU's USB keyboard through the xHCI MSI-X handler on Turkish Q, same screen checksum as PS/2, keyboard still served after the line
+        run: make usb-desktop-terminal-smoke
+      - name: Live desktop on QEMU's USB tablet and keyboard through one xHCI MSI-X handler; tablet clicks move the keys to the panel and back, published screen checksum
+        run: make usb-desktop-pointer-smoke
+      - name: QEMU EDU PCI MSI delivered to the BSP local APIC, INTx and PIC off (1 and 4 vCPUs)
+        run: make edu-msi-smoke
       - name: PIT2-referenced xAPIC periodic timer calibration smoke (1 and 4 vCPUs)
         run: make apic-calibration-smoke
       - name: BSP genuine two-stack involuntary xAPIC timer preemption proof (1 and 4 vCPUs)
@@ -261,5 +356,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: wolfos-p0-iso
-          path: out/*.iso
+          path: |
+            out/*.iso
+            out/wolfos-qemu-amdvi.serial.log
           if-no-files-found: ignore

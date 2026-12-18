@@ -4,6 +4,7 @@ from qemu_vbe_enable_tx_smoke import validate
 
 GOOD = (
     "WOLFOS_GPU_DETECTED vendor=1234 device=1111 bus=00 slot=01\n"
+    "WOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga\n"
     "WOLFOS_PCI_TEST_OK\n"
     "WOLFOS_QEMU_DISPI_PROBE_OK pci=1234:1111 id=b0c5 "
     "xres=1280 yres=800 bpp=32 enabled=65 vram64k=256 "
@@ -37,6 +38,10 @@ class TransactionEvidenceTests(unittest.TestCase):
 
     def test_missing_tx_marker(self):
         self.assertFalse(validate(GOOD.replace("WOLFOS_QEMU_VBE_ENABLE_TX_OK", "WOLFOS_TX_UNKNOWN"), 33))
+
+    def test_missing_exact_gpu_model(self):
+        self.assertFalse(validate(GOOD.replace(
+            "WOLFOS_GPU_MODEL vendor=1234 device=1111 model=qemu-standard-vga\n", ""), 33))
 
     def test_duplicate_tx_marker(self):
         self.assertFalse(validate(GOOD + GOOD.splitlines()[4] + "\n", 33))

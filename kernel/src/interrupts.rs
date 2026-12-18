@@ -18,20 +18,113 @@ use x86_64::structures::idt::{
     InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode,
 };
 use x86_64::structures::tss::TaskStateSegment;
-use x86_64::{VirtAddr, registers::control::Cr2};
+use x86_64::VirtAddr;
 
 use crate::serial;
 use crate::smp::MAX_BOOT_CPUS;
 
 const DOUBLE_FAULT_IST_INDEX: u16 = 0;
-const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
+pub const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
 
-#[repr(align(16))]
-struct AlignedStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+pub const IST_GUARD_SIZE: usize = crate::ap_stack::GUARD_SIZE;
+
+/// One #DF IST slot (ADR-0180): a page-aligned guard page, then the
+/// stack. The guard is removed from the live kernel mapping before the
+/// stack can be used, so a #DF handler that overflows faults on the
+/// guard instead of writing into the slot below.
+#[repr(C, align(4096))]
+struct AlignedStack {
+    guard: [u8; IST_GUARD_SIZE],
+    stack: [u8; DOUBLE_FAULT_STACK_SIZE],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<AlignedStack>() == IST_GUARD_SIZE + DOUBLE_FAULT_STACK_SIZE);
+    assert!(core::mem::offset_of!(AlignedStack, stack) == IST_GUARD_SIZE);
+    assert!(DOUBLE_FAULT_STACK_SIZE % IST_GUARD_SIZE == 0);
+};
+
+impl AlignedStack {
+    const fn new() -> Self {
+        Self { guard: [0; IST_GUARD_SIZE], stack: [0; DOUBLE_FAULT_STACK_SIZE] }
+    }
+}
 
 // SAFETY: the stack is referenced only by its raw address. It is exclusively
 // used by the CPU for double-fault handling; never read/written through Rust.
-static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]);
+static mut DOUBLE_FAULT_STACK: AlignedStack = AlignedStack::new();
+
+/// Lowest byte of the BSP's #DF IST stack (just above its guard page).
+fn bsp_ist_bottom() -> usize {
+    // SAFETY: address calculation only; no reference to the live stack.
+    unsafe { core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.stack) }.cast::<u8>() as usize
+}
+
+fn bsp_ist_guard() -> usize {
+    // SAFETY: address calculation only; the guard page is never accessed.
+    unsafe { core::ptr::addr_of_mut!(DOUBLE_FAULT_STACK.guard) }.cast::<u8>() as usize
+}
+
+fn ap_ist_guard(index: usize) -> Option<usize> {
+    if index >= MAX_BOOT_CPUS { return None; }
+    // SAFETY: address calculation only; the guard page is never accessed.
+    Some(unsafe { core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index].guard) }.cast::<u8>() as usize)
+}
+
+fn ap_ist_bottom(index: usize) -> Option<usize> {
+    ap_ist_guard(index)?.checked_add(IST_GUARD_SIZE)
+}
+
+/// The #DF IST stack of the BSP (`None`) or of AP slot `index`: its first
+/// byte and size, for ADR-0198's HHDM alias.
+pub(crate) fn ist_stack_range(index: Option<usize>) -> Option<(usize, usize)> {
+    let bottom = match index {
+        None => bsp_ist_bottom(),
+        Some(index) => ap_ist_bottom(index)?,
+    };
+    Some((bottom, DOUBLE_FAULT_STACK_SIZE))
+}
+
+/// ADR-0180: remove the guard page under the BSP's #DF IST stack from
+/// the active page tables and read back that it is gone and the stack's
+/// first and last pages are still mapped. The HHDM alias of the same
+/// frame stays mapped and is not guarded.
+///
+/// # Safety
+/// BSP only, IF=0, before any AP is started, after `initialize`.
+pub unsafe fn guard_bsp_ist(hhdm_offset: Option<u64>) -> Result<(), crate::ap_stack::GuardRefusal> {
+    let offset = hhdm_offset.ok_or(crate::ap_stack::GuardRefusal::BadSlot)?;
+    // SAFETY: forwarded contract; the guard page is BSS nothing uses.
+    unsafe { crate::ap_stack::guard_below_stack(offset, bsp_ist_guard(), DOUBLE_FAULT_STACK_SIZE) }
+}
+
+/// ADR-0180: the same for each listed AP's #DF IST slot.
+///
+/// # Safety
+/// BSP only, IF=0, before any AP is started.
+pub unsafe fn guard_ap_ists(
+    hhdm_offset: u64,
+    slots: impl Iterator<Item = usize>,
+) -> crate::ap_stack::GuardReport {
+    let mut report = crate::ap_stack::GuardReport { slots: 0, guarded: 0, first_refusal: None };
+    for index in slots {
+        report.slots += 1;
+        let result = match ap_ist_guard(index) {
+            // SAFETY: forwarded contract; each guard page is BSS nothing uses.
+            Some(guard) => unsafe {
+                crate::ap_stack::guard_below_stack(hhdm_offset, guard, DOUBLE_FAULT_STACK_SIZE)
+            },
+            None => Err(crate::ap_stack::GuardRefusal::BadSlot),
+        };
+        match result {
+            Ok(()) => report.guarded += 1,
+            Err(refusal) => {
+                report.first_refusal.get_or_insert(refusal);
+            }
+        }
+    }
+    report
+}
 
 /// One-time boot storage. No other CPU or interrupt handler may initialize it.
 struct BootCell<T>(UnsafeCell<MaybeUninit<T>>);
@@ -92,7 +185,7 @@ struct ApIstBank(UnsafeCell<[AlignedStack; MAX_BOOT_CPUS]>);
 unsafe impl Sync for ApIstBank {}
 
 static AP_IST_BANK: ApIstBank =
-    ApIstBank(UnsafeCell::new([const { AlignedStack([0; DOUBLE_FAULT_STACK_SIZE]) }; MAX_BOOT_CPUS]));
+    ApIstBank(UnsafeCell::new([const { AlignedStack::new() }; MAX_BOOT_CPUS]));
 static AP_TSS: [BootCell<TaskStateSegment>; MAX_BOOT_CPUS] =
     [const { BootCell::new() }; MAX_BOOT_CPUS];
 static AP_GDT: [BootCell<GlobalDescriptorTable>; MAX_BOOT_CPUS] =
@@ -100,6 +193,16 @@ static AP_GDT: [BootCell<GlobalDescriptorTable>; MAX_BOOT_CPUS] =
 static AP_IDT: [BootCell<InterruptDescriptorTable>; MAX_BOOT_CPUS] =
     [const { BootCell::new() }; MAX_BOOT_CPUS];
 static AP_BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+static AP_RING3_RSP0_EXPECTED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+static AP_RING3_CS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+static AP_RING3_DS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+static AP_RING3_TR_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+
 
 /// BSP-only observation of the number of APs that completed #BP handlers.
 pub fn ap_breakpoint_count() -> usize {
@@ -117,13 +220,26 @@ pub fn initialize_secondary(index: usize) -> bool {
 
     // SAFETY: index validated, each AP owns one slot and writes only its
     // private exception stack. Address belongs to permanent kernel BSS.
-    let stack_address = unsafe {
-        core::ptr::addr_of_mut!((*AP_IST_BANK.0.get())[index]) as usize
+    let Some(stack_address) = ap_ist_bottom(index) else {
+        return false;
     };
     let stack_top = stack_address + DOUBLE_FAULT_STACK_SIZE;
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
         VirtAddr::new(stack_top as u64);
+    // The FIRST genuine AP CPL3 proof has a separate, statically pinned
+    // target AP RSP0 stack. Neither BSP nor another AP uses this stack.
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    let ring3_target = crate::ap_ring3_hardware_smoke::target_index() == index;
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    if ring3_target {
+        let (base, top) = crate::ap_ring3_hardware_smoke::rsp0_bounds();
+        if base < 0xffff_8000_0000_0000 || top & 15 != 0
+            || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok()
+        { return false; }
+        tss.privilege_stack_table[0] = VirtAddr::new(top);
+        AP_RING3_RSP0_EXPECTED.store(top, Ordering::Release);
+    }
     // SAFETY: exactly one AP initializes the unique indexed TSS.
     let tss_ref = unsafe { AP_TSS[index].initialize(tss) };
 
@@ -131,6 +247,14 @@ pub fn initialize_secondary(index: usize) -> bool {
     let code = gdt.append(Descriptor::kernel_code_segment());
     let data = gdt.append(Descriptor::kernel_data_segment());
     let tss_selector = gdt.append(Descriptor::tss_segment(tss_ref));
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    if ring3_target {
+        let user_ds = gdt.append(Descriptor::user_data_segment());
+        let user_cs = gdt.append(Descriptor::user_code_segment());
+        AP_RING3_DS_EXPECTED.store(usize::from(user_ds.0 | 3), Ordering::Release);
+        AP_RING3_CS_EXPECTED.store(usize::from(user_cs.0 | 3), Ordering::Release);
+        AP_RING3_TR_EXPECTED.store(usize::from(tss_selector.0), Ordering::Release);
+    }
     // SAFETY: each AP writes its private permanent GDT once.
     let gdt_ref = unsafe { AP_GDT[index].initialize(gdt) };
     gdt_ref.load();
@@ -150,16 +274,46 @@ pub fn initialize_secondary(index: usize) -> bool {
     idt.invalid_opcode.set_handler_fn(ap_invalid_opcode);
     idt.general_protection_fault.set_handler_fn(ap_general_protection_fault);
     idt.page_fault.set_handler_fn(ap_page_fault);
+    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    if ring3_target {
+        idt[0x80]
+            .set_handler_fn(crate::ap_ring3_hardware_smoke::interrupt_80)
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
     // The isolated directed-IPI QEMU flavor installs two external vectors
     // only on secondary CPUs. Its handler EOIs the *receiving* local APIC.
-    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "ap-local-timer-smoke",
+    #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
-               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+               feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
     {
         idt[crate::ap_ipi_smoke::VECTOR].set_handler_fn(crate::ap_ipi_smoke::irq);
         idt[crate::ap_ipi_smoke::SPURIOUS]
             .set_handler_fn(crate::ap_ipi_smoke::spurious);
     }
+    // AP-targeted I/O APIC proof: only the APs ever take this vector.
+    #[cfg(feature = "ioapic-ap-irq-smoke")]
+    idt[crate::ioapic_ap_irq_smoke::VECTOR]
+        .set_handler_fn(crate::ioapic_ap_irq_smoke::irq);
+    // MSI-X affinity proof: one handler per MSI-X entry, on the APs only.
+    #[cfg(feature = "msix-affinity-smoke")]
+    for (vector, handler) in crate::msix_affinity_smoke::VECTORS
+        .iter()
+        .zip(crate::msix_affinity_smoke::HANDLERS)
+    {
+        idt[*vector].set_handler_fn(handler);
+    }
+    // HPET comparator proof: FSB messages aimed at the APs only.
+    // NVMe MSI-X proof: admin and I/O completion vectors, on the APs only.
+    #[cfg(feature = "nvme-msix-ap-smoke")]
+    {
+        idt[crate::nvme_msix_ap_smoke::ADMIN_VECTOR]
+            .set_handler_fn(crate::nvme_msix_ap_smoke::admin_irq);
+        idt[crate::nvme_msix_ap_smoke::IO_VECTOR]
+            .set_handler_fn(crate::nvme_msix_ap_smoke::io_irq);
+    }
+    #[cfg(feature = "hpet-ap-timer-smoke")]
+    idt[crate::hpet_ap_timer_smoke::VECTOR].set_handler_fn(crate::hpet_ap_timer_smoke::irq);
     #[cfg(feature = "ap-local-timer-smoke")]
     idt[crate::ap_local_timer_smoke::VECTOR]
         .set_handler_fn(crate::ap_local_timer_smoke::irq);
@@ -177,6 +331,13 @@ pub fn initialize_secondary(index: usize) -> bool {
         idt[crate::ap_irq_migrate_smoke::TIMER_VECTOR]
             .set_handler_addr(crate::ap_irq_migrate_entry::irq_address());
     }
+    // QEMU-only: the same escape-capable entry preempts the scheduler
+    // proof's tasks on every AP.
+    #[cfg(feature = "ap-sched-smoke")]
+    unsafe {
+        idt[crate::ap_sched_smoke::TIMER_VECTOR]
+            .set_handler_addr(crate::ap_irq_migrate_entry::irq_address());
+    }
     // SAFETY: AP owns a unique, permanently reserved double-fault IST.
     unsafe {
         idt.double_fault.set_handler_fn(ap_double_fault)
@@ -192,11 +353,42 @@ pub fn initialize_secondary(index: usize) -> bool {
 }
 
 
+/// Real target AP's own TR + in-memory loaded TSS.RSP0 and user GDT selectors.
+#[cfg(feature = "ap-ring3-hardware-smoke")]
+pub(crate) fn ap_ring3_cpu_state(index: usize) -> Option<(u16, u16, u64)> {
+    if index >= MAX_BOOT_CPUS
+        || crate::ap_ring3_hardware_smoke::target_index() != index
+    { return None; }
+    let mut actual_tr: u16;
+    // SAFETY: STR only reads this local processor's task register.
+    unsafe {
+        core::arch::asm!("str {0:x}", out(reg) actual_tr,
+                         options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: only this indexed AP initialized this forever-pinned static
+    // TSS before publishing AP_READY; the TSS is now immutable.
+    let tss = unsafe { (*AP_TSS[index].0.get()).assume_init_ref() };
+    let actual_rsp0 = unsafe {
+        core::ptr::addr_of!(tss.privilege_stack_table[0]).read_unaligned()
+    }.as_u64();
+    let expected_rsp0 = AP_RING3_RSP0_EXPECTED.load(Ordering::Acquire);
+    let cs = AP_RING3_CS_EXPECTED.load(Ordering::Acquire) as u16;
+    let ds = AP_RING3_DS_EXPECTED.load(Ordering::Acquire) as u16;
+    let tr = AP_RING3_TR_EXPECTED.load(Ordering::Acquire) as u16;
+    if expected_rsp0 == 0 || actual_rsp0 != expected_rsp0
+        || actual_tr == 0 || actual_tr != tr
+        || cs & 7 != 3 || ds & 7 != 3 || cs == ds
+        || CS::get_reg().0 != 8
+        || !crate::ap_ring3_hardware_smoke::rsp0_guard_ok()
+    { return None; }
+    Some((cs, ds, actual_rsp0))
+}
+
 pub fn initialize() {
     // Interrupts remain off until an APIC/PIC routing/EOI design exists.
     x86_64::instructions::interrupts::disable();
 
-    let stack_base = (&raw mut DOUBLE_FAULT_STACK).cast::<u8>() as usize;
+    let stack_base = bsp_ist_bottom();
     let stack_top = stack_base + DOUBLE_FAULT_STACK_SIZE;
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
@@ -281,8 +473,11 @@ pub fn initialize() {
     #[cfg(feature = "timer-smoke")]
     idt[crate::timer::TIMER_VECTOR].set_handler_fn(crate::timer::irq0);
     // Only the dedicated QEMU BSP PS/2 IRQ experiment owns PIC IRQ1.
-    #[cfg(feature = "ps2-graphics-irq-smoke")]
+    #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
+    // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
+    #[cfg(feature = "ps2-graphics-ioapic-smoke")]
+    idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);
     #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
                feature = "apic-preempt-smoke"))]
     // SAFETY: custom x86-64 long-mode interrupt-gate entry saves all GPRs
@@ -296,6 +491,50 @@ pub fn initialize() {
                feature = "apic-preempt-smoke"))]
     idt[crate::apic_timer_smoke::SPURIOUS_VECTOR]
         .set_handler_fn(crate::apic_timer_smoke::spurious);
+    // The VT-d (ADR-0124) and AMD-Vi (ADR-0178) MSI smokes take EDU
+    // MSIs on this vector and software-enable the xAPIC with this
+    // spurious vector only while that stage runs.
+    #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+    {
+        idt[crate::qemu_lapic_msi::IR_MSI_VECTOR].set_handler_fn(crate::qemu_lapic_msi::ir_msi_irq);
+        idt[crate::qemu_lapic_msi::IR_SPURIOUS_VECTOR].set_handler_fn(crate::qemu_lapic_msi::ir_spurious);
+    }
+    // Only the isolated I/O APIC routing proof owns this vector pair.
+    #[cfg(feature = "ioapic-irq-smoke")]
+    {
+        idt[crate::ioapic_irq_smoke::VECTOR].set_handler_fn(crate::ioapic_irq_smoke::irq);
+        idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::ioapic_irq_smoke::spurious);
+    }
+    // The xHCI proof's MSI-X entry 0, aimed at the BSP while a line is typed.
+    #[cfg(feature = "xhci-smoke")]
+    {
+        idt[crate::xhci_smoke::VECTOR].set_handler_fn(crate::xhci_smoke::msi);
+        idt[crate::xhci_smoke::SPURIOUS_VECTOR].set_handler_fn(crate::xhci_smoke::spurious);
+    }
+    // The virtio-net MSI-X proof's receive and transmit entries (ADR-0215).
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    {
+        idt[crate::virtio_net_smoke::irq::RX_VECTOR].set_handler_fn(crate::virtio_net_smoke::irq::rx);
+        idt[crate::virtio_net_smoke::irq::TX_VECTOR].set_handler_fn(crate::virtio_net_smoke::irq::tx);
+        idt[crate::virtio_net_smoke::irq::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::virtio_net_smoke::irq::spurious);
+    }
+    // Only the isolated PCI MSI delivery proof owns this vector pair.
+    #[cfg(feature = "edu-msi-smoke")]
+    {
+        idt[crate::edu_msi_smoke::VECTOR].set_handler_fn(crate::edu_msi_smoke::msi);
+        idt[crate::edu_msi_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::edu_msi_smoke::spurious);
+    }
+    // Only the isolated VT-d interrupt-remapping proof owns these vectors.
+    #[cfg(feature = "vtd-ir-smoke")]
+    {
+        idt[crate::vtd_ir_smoke::VECTOR_A].set_handler_fn(crate::vtd_ir_smoke::vector_a);
+        idt[crate::vtd_ir_smoke::VECTOR_B].set_handler_fn(crate::vtd_ir_smoke::vector_b);
+        idt[crate::vtd_ir_smoke::SPURIOUS_VECTOR]
+            .set_handler_fn(crate::vtd_ir_smoke::spurious);
+    }
     // SAFETY: TSS IST 0 has a statically allocated, distinct 20 KiB stack.
     unsafe {
         idt.double_fault.set_handler_fn(double_fault)
@@ -433,8 +672,8 @@ fn stack_top_check(base: usize, top: usize) -> bool {
     base != 0 && base % 16 == 0 && top % 16 == 0
         && top > base && top - base == USER_RSP0_STACK_SIZE
         && {
-            let ist = (&raw const DOUBLE_FAULT_STACK).cast::<u8>() as usize;
-            let ist_end = ist + DOUBLE_FAULT_STACK_SIZE;
+            let ist = bsp_ist_guard();
+            let ist_end = bsp_ist_bottom() + DOUBLE_FAULT_STACK_SIZE;
             top <= ist || base >= ist_end
         }
 }
@@ -474,7 +713,7 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
     crate::user_elf_run_smoke::retire_user_page_fault(&frame, code);
     #[cfg(not(feature = "user-page-fault-retire-smoke"))]
     {
-        let address = Cr2::read();
+        let address = x86_64::registers::control::Cr2::read();
         serial::write_fmt(format_args!(
             "WOLFOS_EXCEPTION_PF vector=14 address={:?} flags={:?} rip={:?}\n",
             address, code, frame.instruction_pointer
@@ -506,6 +745,10 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
             ));
             serial::qemu_exit_success();
         }
+        #[cfg(feature = "hhdm-alias-fault-smoke")]
+        if let Ok(fault_address) = address {
+            crate::hhdm_alias_fault_smoke::on_page_fault(fault_address.as_u64(), code);
+        }
         #[cfg(feature = "paging-fault-smoke")]
         if matches!(address, Ok(fault_address) if fault_address.as_u64() == crate::paging::TEST_VIRTUAL_ADDRESS)
             && !code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
@@ -518,11 +761,117 @@ extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFault
 }
 
 extern "x86-interrupt" fn double_fault(frame: InterruptStackFrame, code: u64) -> ! {
+    #[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+    if crate::bsp_stack::overflow::armed() {
+        bsp_stack_overflow_report(&frame, code);
+    }
+    #[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+    if crate::bsp_stack::overflow::armed() {
+        bsp_ist_overflow(&frame, code);
+    }
     serial::write_fmt(format_args!(
         "WOLFOS_EXCEPTION_DF vector=8 error={:#x} rip={:?}\n",
         code, frame.instruction_pointer
     ));
     crate::halt_forever()
+}
+
+/// ADR-0145 smoke: pass only for one #DF with error 0, CR2 inside the BSP
+/// guard page, the saved RSP at the stack bottom, and this handler on the
+/// BSP IST stack. Ends the QEMU run either way.
+#[cfg(feature = "bsp-stack-guard-overflow-smoke")]
+fn bsp_stack_overflow_report(frame: &InterruptStackFrame, code: u64) -> ! {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_BSP_STACK_OVERFLOW_FAIL reason={}\n", reason));
+        crate::halt_forever()
+    };
+    if crate::bsp_stack::overflow::count_fault() != 0 { fail("repeated_double_fault") }
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
+    let handler_rsp: u64;
+    // SAFETY: reading RSP changes no processor or memory state.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+    let (guard, bottom) = crate::bsp_stack::overflow::guard_range();
+    let saved_rsp = frame.stack_pointer.as_u64();
+    let ist_start = bsp_ist_bottom() as u64;
+    let ist_end = ist_start + DOUBLE_FAULT_STACK_SIZE as u64;
+    if code != 0 { fail("error_code") }
+    if !(guard <= cr2 && cr2 < bottom) { fail("cr2_outside_guard") }
+    if !(bottom <= saved_rsp && saved_rsp <= bottom + 16) { fail("saved_rsp_not_at_bottom") }
+    if !(ist_start < handler_rsp && handler_rsp < ist_end) { fail("handler_not_on_ist") }
+    serial::write_fmt(format_args!(
+        "WOLFOS_BSP_STACK_OVERFLOW_OK vector=8 error=0 cr2_guard_offset={:#x} saved_rsp_bottom_offset={:#x} handler_on_ist=1\n",
+        cr2 - guard, saved_rsp - bottom
+    ));
+    serial::qemu_exit_success()
+}
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+static BSP_IST_GUARDED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+pub fn record_bsp_ist_guard(guarded: bool) {
+    BSP_IST_GUARDED.store(guarded, Ordering::Release);
+}
+
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+pub fn bsp_ist_guarded() -> bool {
+    BSP_IST_GUARDED.load(Ordering::Acquire)
+}
+
+/// ADR-0180 smoke. First #DF (the BSP stack overflowed into its guard,
+/// as in ADR-0145): check it, then push from just above the IST stack
+/// bottom into the IST guard page. The #PF for that push cannot be
+/// delivered on the same stack, so the CPU takes #DF again, on a fresh
+/// IST top. Second #DF: pass only for error 0, CR2 inside the IST
+/// guard, the saved RSP at the IST bottom and this handler on the IST
+/// stack. Ends the QEMU run either way.
+#[cfg(feature = "bsp-ist-guard-overflow-smoke")]
+fn bsp_ist_overflow(frame: &InterruptStackFrame, code: u64) -> ! {
+    let fail = |reason: &str| -> ! {
+        serial::write_fmt(format_args!("WOLFOS_BSP_IST_OVERFLOW_FAIL reason={}\n", reason));
+        crate::halt_forever()
+    };
+    let cr2 = x86_64::registers::control::Cr2::read_raw();
+    let handler_rsp: u64;
+    // SAFETY: reading RSP changes no processor or memory state.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+    let ist_guard = bsp_ist_guard() as u64;
+    let ist_bottom = bsp_ist_bottom() as u64;
+    let ist_top = ist_bottom + DOUBLE_FAULT_STACK_SIZE as u64;
+    let saved_rsp = frame.stack_pointer.as_u64();
+    if code != 0 { fail("error_code") }
+    if !(ist_bottom < handler_rsp && handler_rsp < ist_top) { fail("handler_not_on_ist") }
+    match crate::bsp_stack::overflow::count_fault() {
+        0 => {
+            let (guard, bottom) = crate::bsp_stack::overflow::guard_range();
+            if !(guard <= cr2 && cr2 < bottom) { fail("first_cr2_outside_stack_guard") }
+            let start = ist_bottom + 16;
+            // SAFETY: the handler abandons this frame for good; the second
+            // #DF, delivered on the IST top, ends the run. Only the two
+            // words above the IST bottom are written before the third push
+            // hits the non-present IST guard.
+            unsafe {
+                core::arch::asm!(
+                    "mov rsp, {start}",
+                    "2:",
+                    "push rax",
+                    "jmp 2b",
+                    start = in(reg) start,
+                    options(noreturn)
+                );
+            }
+        }
+        1 => {
+            if !(ist_guard <= cr2 && cr2 < ist_bottom) { fail("cr2_outside_ist_guard") }
+            if !(ist_bottom <= saved_rsp && saved_rsp <= ist_bottom + 16) { fail("saved_rsp_not_at_ist_bottom") }
+            serial::write_fmt(format_args!(
+                "WOLFOS_BSP_IST_OVERFLOW_OK vector=8 error=0 cr2_ist_guard_offset={:#x} saved_rsp_ist_bottom_offset={:#x} handler_on_fresh_ist=1 double_faults=2\n",
+                cr2 - ist_guard, saved_rsp - ist_bottom
+            ));
+            serial::qemu_exit_success()
+        }
+        _ => fail("repeated_double_fault"),
+    }
 }
 
 #[cfg(feature = "exception-smoke")]
@@ -562,5 +911,54 @@ extern "x86-interrupt" fn ap_page_fault(
 extern "x86-interrupt" fn ap_double_fault(
     _frame: InterruptStackFrame, _code: u64
 ) -> ! {
+    #[cfg(feature = "ap-stack-guard-overflow-smoke")]
+    {
+        let cr2 = x86_64::registers::control::Cr2::read_raw();
+        let handler_rsp: u64;
+        // SAFETY: reading RSP changes no processor or memory state.
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) handler_rsp, options(nomem, nostack, preserves_flags)); }
+        let before = crate::ap_stack::overflow::record(cr2, _frame.stack_pointer.as_u64(), handler_rsp, _code);
+        // ADR-0183: the first #DF (boot stack into its guard) now overflows
+        // this AP's own IST stack into the IST guard. The second #DF is
+        // delivered on a fresh IST top; the BSP checks what it recorded.
+        #[cfg(feature = "ap-ist-guard-overflow-smoke")]
+        if before == 0 {
+            let start = crate::ap_stack::overflow::target()
+                .and_then(ap_ist_bottom)
+                .map(|bottom| bottom as u64 + 16);
+            if let Some(start) = start {
+                // SAFETY: QEMU-only negative test on this AP's own IST
+                // stack. This handler's frame is abandoned for good; only
+                // the two words above the IST bottom are written before
+                // the third push hits the non-present IST guard.
+                unsafe {
+                    core::arch::asm!(
+                        "mov rsp, {start}",
+                        "2:",
+                        "push rax",
+                        "jmp 2b",
+                        start = in(reg) start,
+                        options(noreturn)
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "ap-ist-guard-overflow-smoke"))]
+        let _ = before;
+    }
     crate::halt_forever()
+}
+
+/// The double-fault IST stack range [start, end) of an AP slot.
+#[cfg(feature = "ap-stack-guard-overflow-smoke")]
+pub fn ap_ist_range(index: usize) -> Option<(u64, u64)> {
+    if index >= MAX_BOOT_CPUS { return None; }
+    let start = ap_ist_bottom(index)? as u64;
+    Some((start, start + DOUBLE_FAULT_STACK_SIZE as u64))
+}
+
+/// The IST guard page range [guard, IST bottom) of an AP slot (ADR-0183).
+#[cfg(feature = "ap-ist-guard-overflow-smoke")]
+pub fn ap_ist_guard_range(index: usize) -> Option<(u64, u64)> {
+    Some((ap_ist_guard(index)? as u64, ap_ist_bottom(index)? as u64))
 }

@@ -2,6 +2,7 @@
 //!
 //! Intentionally BSP-only and polling: no filesystem, allocator, networking,
 //! privileged runtime mutation, desktop or Ring3 process launch is exposed.
+//! `poweroff` and `reboot` use only what the FADT and DSDT said at boot.
 //! This is an experimental kernel diagnostic console, not a user shell.
 const CAP: usize = 64;
 
@@ -59,12 +60,16 @@ impl Input {
 }
 
 #[cfg(not(test))]
-fn execute(command: Command, pci_summary: crate::pci::PciSummary) {
+fn execute(
+    command: Command,
+    pci_summary: crate::pci::PciSummary,
+    power: Option<&crate::acpi_walk::PowerPlan>,
+) {
     use crate::{pmm, serial};
     match command {
         Command::Empty => {}
         Command::Help =>
-            serial::write_line("WOLFOS_SHELL_HELP commands: help about cpu pci mem clear halt"),
+            serial::write_line("WOLFOS_SHELL_HELP commands: help about cpu pci mem clear halt poweroff reboot"),
         Command::About =>
             serial::write_line("WOLFOS_SHELL_ABOUT experimental Rust kernel; QEMU COM1, no userspace shell"),
         Command::Cpu => {
@@ -102,11 +107,34 @@ fn execute(command: Command, pci_summary: crate::pci::PciSummary) {
             serial::write_line("WOLFOS_SHELL_HALT");
             crate::halt_forever();
         }
+        Command::Poweroff => {
+            serial::write_line("WOLFOS_SHELL_POWEROFF");
+            let reason = match power {
+                Some(plan) => crate::acpi_walk::enter_s5(plan),
+                None => "no_fadt",
+            };
+            // Still running: say why and go back to the prompt.
+            serial::write_fmt(format_args!("WOLFOS_SHELL_POWEROFF_FAIL reason={reason}\n"));
+        }
+        Command::Reboot => {
+            serial::write_line("WOLFOS_SHELL_REBOOT");
+            let reason = match power {
+                Some(plan) => crate::acpi_walk::reset_through(&plan.fadt, |space, address, value| {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_ACPI_RESET revision={} space={} address={:#x} value={:#x}\n",
+                        plan.fadt.revision, space, address, value
+                    ));
+                    Ok(())
+                }),
+                None => "no_fadt",
+            };
+            serial::write_fmt(format_args!("WOLFOS_SHELL_REBOOT_FAIL reason={reason}\n"));
+        }
     }
 }
 
 #[cfg(not(test))]
-pub fn run(pci_summary: crate::pci::PciSummary) -> ! {
+pub fn run(pci_summary: crate::pci::PciSummary, power: Option<crate::acpi_walk::PowerPlan>) -> ! {
     use crate::serial;
     let mut input = Input::new();
     serial::write_line("WOLFOS_SHELL_READY serial=COM1 input=ASCII");
@@ -117,7 +145,7 @@ pub fn run(pci_summary: crate::pci::PciSummary) -> ! {
                 b'\r' | b'\n' => {
                     if let Some(command) = input.push(byte) {
                         serial::write_line("");
-                        execute(command, pci_summary);
+                        execute(command, pci_summary, power.as_ref());
                         serial::write_fmt(format_args!("wolfos> "));
                     }
                 }
@@ -165,6 +193,10 @@ mod tests {
             (b"cpu 1", Command::Unknown),
             (b"clear", Command::Clear),
             (b"halt", Command::Halt),
+            (b"poweroff", Command::Poweroff),
+            (b"reboot", Command::Reboot),
+            (b"REBOOT", Command::Unknown),
+            (b"poweroff -f", Command::Unknown),
             (b"HELP", Command::Unknown),
             (b"mem now", Command::Unknown),
             (b"", Command::Empty),

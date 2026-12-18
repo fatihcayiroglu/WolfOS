@@ -121,6 +121,18 @@ pub fn verify(cpus: &[&MpInfo], bsp_index: usize) -> Option<Summary> {
 }
 
 
+/// The current CPU's xAPIC ID and MMIO base, only if it is the BSP
+/// in xAPIC (not x2APIC) mode. Read-only: CPUID and IA32_APIC_BASE.
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+pub fn current_bsp_xapic() -> Option<(u32, u64)> {
+    let (id, raw) = read_snapshot()?;
+    let base = lapic_layout::parse_apic_base(raw).ok()?;
+    if !base.bsp || base.x2apic || id > 0xff {
+        return None;
+    }
+    Some((id, base.physical_address))
+}
+
 /// BSP-only identity snapshot used to map legacy xAPIC MMIO safely.
 /// The x2APIC interface is MSR-only; do not attempt MMIO in that mode.
 pub fn bsp_mmio_base(expected_apic_id: u32) -> Option<u64> {
