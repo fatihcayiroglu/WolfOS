@@ -189,6 +189,8 @@ jobs:
         run: make ap-ring3-timer-migration-smoke
       - name: Cross-AP timer migration preserves each user x87 and all sixteen XMM registers and restores local FX baseline
         run: make ap-ring3-fx-migration-smoke
+      - name: Five successive real Ring3 timer slices per guest, exact remote scheduler claims and retirement
+        run: make ap-ring3-repeated-scheduler-smoke
       - name: Real non-BSP CPL3 ELF plus two CPL0 AP borrowers, all CR3 departures before seven-frame reclaim
         run: make ap-ring3-elf-multi-owner-smoke
       - name: Withhold one real AP private CR3 departure and prove seven-frame PMM reclaim is refused

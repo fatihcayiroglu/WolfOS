@@ -120,3 +120,12 @@ MXCSR; the consumed transfer slot is scrubbed and the AP's prior FX state
 is restored and checked. The host independently computes the expected
 state signature. This is legacy x87/SSE, not AVX/XSAVE or a production user
 scheduler; see [ADR-0233](docs/architecture/ADR-0233-ap-ring3-legacy-fx-migration.md).
+
+`make ap-ring3-repeated-scheduler-smoke` runs five real xAPIC timer
+slices per private user ELF. It uses exact-generation SMP scheduler
+queue claims for ten cross-AP migrations, rejects stale claims, checks
+fresh user progress and preserved integer/legacy FX state, prohibits
+reaping during five inactive-but-queued epochs, and retires both
+processes with an exact 14-frame reap. This is a bounded two-guest
+fixture, not a general production scheduling policy; see
+[ADR-0234](docs/architecture/ADR-0234-ap-ring3-repeated-scheduler.md).

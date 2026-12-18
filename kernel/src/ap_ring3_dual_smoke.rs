@@ -49,10 +49,12 @@ const ELFS: [&[u8]; GUESTS] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-0.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-1.elf")),
 ];
-const TEXT_BYTES: u64 = if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x140 }
+const TEXT_BYTES: u64 = if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { 0x147 }
+    else if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x140 }
     else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 0x79 }
     else if cfg!(feature = "ap-ring3-context-migration-smoke") { 0x6d } else { 20 };
-const DATA_BYTES: u64 = if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x158 }
+const DATA_BYTES: u64 = if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { 0x159 }
+    else if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x158 }
     else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 2 } else { 1 };
 #[cfg(feature = "ap-ring3-context-migration-smoke")]
 #[path = "ap_ring3_context_migration.rs"]
@@ -292,6 +294,8 @@ pub(crate) fn secondary(index: usize) {
         }).is_err() { fail_ap(2); }
     #[cfg(feature = "ap-ring3-fx-migration-smoke")]
     if !migration::prepare_fx_cpu(slot) { fail_ap(70); }
+    #[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+    if !migration::initial_claim(slot) { fail_ap(80); }
     // SAFETY: distinct audited roots and private per-AP TSS.RSP0 stacks;
     // no PCID or user-global mappings. Only this AP installs its root.
     unsafe { asm!("mov cr3, {}", in(reg) g.frames[6], options(nostack, preserves_flags)); }
@@ -459,11 +463,13 @@ pub(crate) fn verify_bsp() -> bool {
     for (slot, g) in p.guests.iter().enumerate() {
         serial::write_fmt(format_args!(
             "{} slot={} index={} lapic={} root={:#x} data={:#x} rsp0={:#x} first={:#x} final={:#x} traps={} restored=1 lease={:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}\n",
-            if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_GUEST" }
+            if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_GUEST" }
+                else if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_GUEST" }
                 else { "WOLFOS_AP_RING3_DUAL_GUEST" },
             slot, g.index, g.lapic, g.frames[6], g.frames[4], bounds(slot).1,
             FIRST_VALUE[slot].load(Ordering::Acquire), FINAL_VALUE[slot].load(Ordering::Acquire),
-            if cfg!(feature = "ap-ring3-timer-migration-smoke") { 3 } else { 2 },
+            if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { 7 }
+            else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 3 } else { 2 },
             g.frames[0], g.frames[1], g.frames[2], g.frames[3], g.frames[4], g.frames[5], g.frames[6]));
     }
     // Revoke entry before freeing. Both APs are permanently parked on
@@ -480,11 +486,14 @@ pub(crate) fn verify_bsp() -> bool {
         || plan().is_some() || cr3() != p.boot { return fail_bsp("final"); }
     serial::write_fmt(format_args!(
         "{} cpus={} bsp={} boot_root={:#x} user_va={:#x} guests=2 overlap=1 held_refused=1 distinct_roots=2 distinct_frames=14 {} terminal_traps=2 restored=2 scrubbed=14 freed=14 pmm_no_leak=1 revoked=1 double_free_denied=1\n",
-        if cfg!(feature = "ap-ring3-fx-migration-smoke") { "WOLFOS_AP_RING3_FX_MIGRATE_OK" }
+        if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_OK" }
+        else if cfg!(feature = "ap-ring3-fx-migration-smoke") { "WOLFOS_AP_RING3_FX_MIGRATE_OK" }
         else if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_OK" }
         else if cfg!(feature = "ap-ring3-context-migration-smoke") { "WOLFOS_AP_RING3_MIGRATE_OK" } else { "WOLFOS_AP_RING3_DUAL_OK" },
         p.count, p.bsp, p.boot, p.base() + DATA,
-        if cfg!(feature = "ap-ring3-timer-migration-smoke") {
+        if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") {
+            "arm_traps=2 arm_iret_returns=2 timer_traps=10 migration_iret_returns=10"
+        } else if cfg!(feature = "ap-ring3-timer-migration-smoke") {
             "arm_traps=2 arm_iret_returns=2 timer_traps=2 migration_iret_returns=2"
         } else { "first_traps=2 iret_returns=2" }));
     true
