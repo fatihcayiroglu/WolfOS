@@ -67,8 +67,9 @@ every other copy returned `None`.
   inline mapper live while `register_readback_stage` reads through
   `bar_window`, which builds a second one. That breaks the rule above.
   Fixing it means reordering that proof's stages or passing its mapper
-  down, which changes a validated serial sequence, so it is a follow-up
-  of its own rather than part of this move.
+  down, so it is a follow-up of its own rather than part of this move.
+  ADR-0226 fixes it by passing the mapper down; the serial sequence stays
+  the same.
 
 ## Consequences
 

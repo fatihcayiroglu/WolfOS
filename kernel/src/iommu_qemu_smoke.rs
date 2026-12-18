@@ -1977,7 +1977,7 @@ pub fn verify(
     // BAR0 through the kernel's read-only BAR window. Memory Space Enable is turned off and on
     // around it on EDU alone (bus mastering stays off) and then restored.
     let readback_ok = edu_mapping_ok
-        && register_readback_stage(hhdm, entries, pci_address, edu)
+        && register_readback_stage(&mut mapper, entries, pci_address, edu)
         && function_presence_stage(pci_address);
     let snapshot = if iommu_mapping_ok && edu_mapping_ok && readback_ok {
         // SAFETY: the live page is exactly one supervisor-only, NX, UC
@@ -2117,14 +2117,16 @@ fn function_presence_stage(address: pci::PciAddress) -> bool {
 /// ADR-0192 stage: `verify_registers` against EDU's identification
 /// register at BAR0 offset 0, with each refusal it must make.
 fn register_readback_stage(
-    hhdm: u64,
+    mapper: &mut OffsetPageTable<'_>,
     entries: &[&Entry],
     address: pci::PciAddress,
     edu: pci::QemuEduConfig,
 ) -> bool {
     const MEMORY_SPACE: u16 = 1 << 1;
     let decode_on_entry = edu.command & MEMORY_SPACE != 0;
-    let mmio = crate::bar_window::KernelMmioRead::new(hhdm, entries);
+    // This stage runs while `verify`'s own mapper is live, so reads go
+    // through it instead of building a second one (ADR-0226).
+    let mmio = crate::bar_window::KernelMmioRead::through(mapper, entries);
     let result = crate::driver_security::qemu_edu_readback(
         address.bus,
         address.device,

@@ -9,11 +9,11 @@
 //! the mapping has no WRITABLE bit, so a stray store faults. The mapping
 //! never outlives the read. Mirrors the ECAM window (ADR-0128).
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ptr::read_volatile;
 use limine::memmap::Entry;
 use x86_64::structures::paging::{
-    Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
+    Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -48,8 +48,37 @@ pub enum BarWindowError {
 /// Boot processor only, with interrupts disabled: it is the sole
 /// page-table writer and the slot is not shared. The caller must hold no
 /// mapper over the live page tables while it calls this (the rules of
-/// `crate::paging::live_mapper`); this is not checked by the compiler.
+/// `crate::paging::live_mapper`); this is not checked by the compiler. A
+/// caller that holds one uses [`read_u32_through`] instead.
 pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, BarWindowError> {
+    check(entries, physical)?;
+    // SAFETY: interrupts are disabled (checked above) and only the BSP
+    // changes the page tables; holding no other mapper is this function's
+    // documented caller obligation.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
+        return Err(BarWindowError::InvalidCr3);
+    };
+    read_mapped(&mut mapper, hhdm, physical)
+}
+
+/// [`read_u32`] through the caller's own mapper over the live page tables,
+/// for a caller that already holds one: building a second would alias it
+/// (ADR-0226). Same checks, same refusals, same order, except that a bad
+/// CR3 or HHDM offset was already refused when `mapper` was built. The
+/// HHDM offset for the alias checks is the mapper's own, so the two cannot
+/// disagree.
+pub fn read_u32_through(
+    mapper: &mut OffsetPageTable<'_>,
+    entries: &[&Entry],
+    physical: u64,
+) -> Result<u32, BarWindowError> {
+    check(entries, physical)?;
+    let hhdm = mapper.phys_offset().as_u64();
+    read_mapped(mapper, hhdm, physical)
+}
+
+/// The refusals that come before any page-table access.
+fn check(entries: &[&Entry], physical: u64) -> Result<(), BarWindowError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(BarWindowError::InterruptsEnabled);
     }
@@ -60,17 +89,16 @@ pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, Bar
         return Err(BarWindowError::Unaligned);
     }
     let page_base = physical & !(PAGE_BYTES - 1);
-    let offset = physical - page_base;
     if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
         return Err(BarWindowError::OverlapsRam);
     }
-    // SAFETY: interrupts are disabled (checked above) and only the BSP
-    // changes the page tables; holding no other mapper is this function's
-    // documented caller obligation.
-    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
-        return Err(BarWindowError::InvalidCr3);
-    };
+    Ok(())
+}
 
+/// Map, read and unmap, after `check` passed.
+fn read_mapped(mapper: &mut OffsetPageTable<'_>, hhdm: u64, physical: u64) -> Result<u32, BarWindowError> {
+    let page_base = physical & !(PAGE_BYTES - 1);
+    let offset = physical - page_base;
     let alias = hhdm
         .checked_add(page_base)
         .and_then(|address| VirtAddr::try_new(address).ok())
@@ -128,19 +156,34 @@ pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, Bar
 /// unmap stops every later read. The supervisor has no production
 /// caller yet (no driver loads), so only the QEMU smoke uses it.
 #[allow(dead_code)]
-pub(crate) struct KernelMmioRead<'a> {
+pub(crate) struct KernelMmioRead<'a, 'm> {
     hhdm: u64,
     entries: &'a [&'a Entry],
+    /// The caller's own mapper, when it holds one; reads go through it
+    /// instead of building a second (ADR-0226).
+    mapper: Option<RefCell<&'a mut OffsetPageTable<'m>>>,
     rollback: Cell<bool>,
     reads: Cell<u32>,
 }
 
 #[allow(dead_code)]
-impl<'a> KernelMmioRead<'a> {
+impl<'a, 'm> KernelMmioRead<'a, 'm> {
     /// Each read goes through `read_u32`, so its caller obligation holds for
     /// as long as this reader is used: no mapper over the live page tables.
     pub(crate) fn new(hhdm: u64, entries: &'a [&'a Entry]) -> Self {
-        Self { hhdm, entries, rollback: Cell::new(false), reads: Cell::new(0) }
+        Self { hhdm, entries, mapper: None, rollback: Cell::new(false), reads: Cell::new(0) }
+    }
+
+    /// A reader for a caller that holds a mapper over the live page tables:
+    /// every read goes through `mapper` (see [`read_u32_through`]).
+    pub(crate) fn through(mapper: &'a mut OffsetPageTable<'m>, entries: &'a [&'a Entry]) -> Self {
+        Self {
+            hhdm: mapper.phys_offset().as_u64(),
+            entries,
+            mapper: Some(RefCell::new(mapper)),
+            rollback: Cell::new(false),
+            reads: Cell::new(0),
+        }
     }
 
     /// Whether a mapping failed to come down. Nothing may run after that.
@@ -154,12 +197,17 @@ impl<'a> KernelMmioRead<'a> {
     }
 }
 
-impl MmioRead32 for KernelMmioRead<'_> {
+impl MmioRead32 for KernelMmioRead<'_, '_> {
     fn read_u32(&self, physical: u64) -> Option<u32> {
         if self.rollback.get() {
             return None;
         }
-        match read_u32(self.hhdm, self.entries, physical) {
+        let result = match &self.mapper {
+            // One read at a time: nothing here re-enters the reader.
+            Some(mapper) => read_u32_through(&mut mapper.borrow_mut(), self.entries, physical),
+            None => read_u32(self.hhdm, self.entries, physical),
+        };
+        match result {
             Ok(value) => {
                 self.reads.set(self.reads.get() + 1);
                 Some(value)
