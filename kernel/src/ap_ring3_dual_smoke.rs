@@ -49,9 +49,11 @@ const ELFS: [&[u8]; GUESTS] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-0.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-ap-migrate-1.elf")),
 ];
-const TEXT_BYTES: u64 = if cfg!(feature = "ap-ring3-timer-migration-smoke") { 0x79 }
+const TEXT_BYTES: u64 = if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x140 }
+    else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 0x79 }
     else if cfg!(feature = "ap-ring3-context-migration-smoke") { 0x6d } else { 20 };
-const DATA_BYTES: u64 = if cfg!(feature = "ap-ring3-timer-migration-smoke") { 2 } else { 1 };
+const DATA_BYTES: u64 = if cfg!(feature = "ap-ring3-fx-migration-smoke") { 0x158 }
+    else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 2 } else { 1 };
 #[cfg(feature = "ap-ring3-context-migration-smoke")]
 #[path = "ap_ring3_context_migration.rs"]
 mod migration;
@@ -189,7 +191,7 @@ unsafe fn stage(hhdm: u64, source: &[u64; 512], user_slot: usize,
             elf, [(&rx, CODE), (&rw, DATA)], [&mut *text, &mut *data]).ok()?;
         if !got[0].executable || got[0].writable || got[0].copied as u64 != TEXT_BYTES
             || got[1].executable || !got[1].writable || got[1].copied as u64 != DATA_BYTES
-            || data[..DATA_BYTES as usize].iter().any(|&v| v != 0)
+            || data[..if cfg!(feature = "ap-ring3-timer-migration-smoke") { 2 } else { 1 }].iter().any(|&v| v != 0)
             || elf64_page_image::audit_materialized_batch(
                 elf, [(&rx, CODE), (&rw, DATA)], [&*text, &*data]) != Ok(got)
         { return None; }
@@ -288,6 +290,8 @@ pub(crate) fn secondary(index: usize) {
         || !guard_ok(slot) || user_ring_entry::validate(Ring3Entry {
             rip, user_rsp: rsp, kernel_rsp0: rsp0, user_cs: cs, user_ss: ss, rflags: 2
         }).is_err() { fail_ap(2); }
+    #[cfg(feature = "ap-ring3-fx-migration-smoke")]
+    if !migration::prepare_fx_cpu(slot) { fail_ap(70); }
     // SAFETY: distinct audited roots and private per-AP TSS.RSP0 stacks;
     // no PCID or user-global mappings. Only this AP installs its root.
     unsafe { asm!("mov cr3, {}", in(reg) g.frames[6], options(nostack, preserves_flags)); }
@@ -476,7 +480,8 @@ pub(crate) fn verify_bsp() -> bool {
         || plan().is_some() || cr3() != p.boot { return fail_bsp("final"); }
     serial::write_fmt(format_args!(
         "{} cpus={} bsp={} boot_root={:#x} user_va={:#x} guests=2 overlap=1 held_refused=1 distinct_roots=2 distinct_frames=14 {} terminal_traps=2 restored=2 scrubbed=14 freed=14 pmm_no_leak=1 revoked=1 double_free_denied=1\n",
-        if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_OK" }
+        if cfg!(feature = "ap-ring3-fx-migration-smoke") { "WOLFOS_AP_RING3_FX_MIGRATE_OK" }
+        else if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_OK" }
         else if cfg!(feature = "ap-ring3-context-migration-smoke") { "WOLFOS_AP_RING3_MIGRATE_OK" } else { "WOLFOS_AP_RING3_DUAL_OK" },
         p.count, p.bsp, p.boot, p.base() + DATA,
         if cfg!(feature = "ap-ring3-timer-migration-smoke") {

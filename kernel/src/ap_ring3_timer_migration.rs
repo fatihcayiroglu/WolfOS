@@ -100,8 +100,8 @@ pub(super) fn capture_valid(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bo
     let clean = flags & !(1 << 16);
     let offset = rip.checked_sub(p.base());
     let flag_ok = match offset {
-        Some(v) if v == FIRST_RIP || v == CODE+0x64 => clean == 0x203 || clean == 0x246,
-        Some(v) if v == CODE+0x6b => clean == 0x246,
+        Some(v) if v == FIRST_RIP || v == FIRST_RIP+2 => clean == 0x203 || clean == 0x246,
+        Some(v) if v == FIRST_RIP+9 => clean == 0x246,
         _ => false,
     };
     flag_ok && release_byte(p, slot) == Some(0)

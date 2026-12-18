@@ -81,10 +81,12 @@ fn main() {
                 let obj = out_dir.join(format!("wolfos-ap-migrate-{slot}.o"));
                 let elf = out_dir.join(format!("wolfos-ap-migrate-{slot}.elf"));
                 let timer = env::var_os("CARGO_FEATURE_AP_RING3_TIMER_MIGRATION_SMOKE").is_some();
+                let fx = env::var_os("CARGO_FEATURE_AP_RING3_FX_MIGRATION_SMOKE").is_some();
                 let first_def = format!("WOLFOS_FIRST_NONCE={first}");
                 let second_def = format!("WOLFOS_SECOND_NONCE={second}");
                 let mut args = vec!["--64", "--defsym", &first_def, "--defsym", &second_def];
                 if timer { args.extend(["--defsym", "WOLFOS_TIMER_MIGRATION=1"]); }
+                if fx { args.extend(["--defsym", "WOLFOS_FX_MIGRATION=1"]); }
                 args.extend(["-o", obj.to_str().unwrap(), "user/ap_ring3_migrate.S"]);
                 checked("as", &args);
                 checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
@@ -94,16 +96,21 @@ fn main() {
                 let map = String::from_utf8(nm.stdout).unwrap();
                 for (name, expected) in [
                     ("_start", 0x401000), ("ap_nonce", 0x402000),
-                    ("_after_first_int80", 0x401062),
-                    ("_after_second_int80", if timer { 0x401077 } else { 0x40106b }),
-                    ("_text_end", if timer { 0x401079 } else { 0x40106d }),
+                    ("_after_first_int80", if fx { 0x401129 } else { 0x401062 }),
+                    ("_after_second_int80", if fx { 0x40113e } else if timer { 0x401077 } else { 0x40106b }),
+                    ("_text_end", if fx { 0x401140 } else if timer { 0x401079 } else { 0x40106d }),
                 ] {
                     assert_eq!(nm_symbol(&map, name), expected, "migration symbol {name}");
                 }
                 if timer {
-                    for (name, expected) in [("_timer_cmp", 0x401064),
-                        ("_timer_branch", 0x40106b), ("ap_release", 0x402001)] {
+                    for (name, expected) in [("_timer_cmp", if fx { 0x40112b } else { 0x401064 }),
+                        ("_timer_branch", if fx { 0x401132 } else { 0x40106b }), ("ap_release", 0x402001)] {
                         assert_eq!(nm_symbol(&map, name), expected, "timer migration symbol {name}");
+                    }
+                }
+                if fx {
+                    for (name, expected) in [("fx_cw", 0x402002), ("fx_mxcsr", 0x402004), ("fx_data_end", 0x402158)] {
+                        assert_eq!(nm_symbol(&map, name), expected, "FX migration symbol {name}");
                     }
                 }
             }

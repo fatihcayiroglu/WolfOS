@@ -112,3 +112,11 @@ roots before peer ownership, and actual terminal traps validate the
 resumed frames. The 14-frame lease is reclaimed only after both
 terminal departures; see [ADR-0232](docs/architecture/ADR-0232-ap-ring3-timer-migration.md)
 for the exact RF policy and remaining scheduler/extended-state limits.
+
+`make ap-ring3-fx-migration-smoke` extends the timer fixture with a
+real FXSAVE64/FXRSTOR64 exchange on the destination-local interrupt stack.
+Both processes preserve all 16 XMM and 8 x87 registers, control/status and
+MXCSR; the consumed transfer slot is scrubbed and the AP's prior FX state
+is restored and checked. The host independently computes the expected
+state signature. This is legacy x87/SSE, not AVX/XSAVE or a production user
+scheduler; see [ADR-0233](docs/architecture/ADR-0233-ap-ring3-legacy-fx-migration.md).
