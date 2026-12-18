@@ -49,6 +49,9 @@
 //! directory is still the whole truth about which blocks are used
 //! (ADR-0210).
 //!
+//! In memory the directory is kept as its bytes on disk, 64 to an entry,
+//! and each entry is decoded when it is read (ADR-0219).
+//!
 //! Not yet: concurrent access. No allocation, no unsafe.
 
 #![cfg_attr(not(test), allow(dead_code))]
@@ -263,35 +266,16 @@ impl Entry {
             if bytes[2..8].iter().chain(&bytes[56..62]).any(|&b| b != 0) {
                 return Err(Error::Corrupt);
             }
-            let mut runs = [(0u64, 0u64); RUNS_PER_RECORD];
-            for (at, run) in runs.iter_mut().enumerate() {
-                *run = (u64_at(bytes, 8 + at * 16), u64_at(bytes, 16 + at * 16));
-            }
+            let record = Self::parse(bytes);
+            let runs = record.runs;
             let ends = runs.iter().position(|r| r.1 == 0).unwrap_or(RUNS_PER_RECORD);
             if ends == 0 || runs[ends..].iter().any(|&r| r != (0, 0)) {
                 return Err(Error::Corrupt);
             }
-            return Ok(Self {
-                record: true,
-                parent: u16::from_le_bytes([bytes[0], bytes[1]]),
-                runs,
-                ..Self::EMPTY
-            });
+            return Ok(record);
         }
-        let mut name = [0u8; NAME_BYTES];
-        name.copy_from_slice(&bytes[..NAME_BYTES]);
+        let name = &bytes[..NAME_BYTES];
         let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
-        let entry = Self {
-            name,
-            name_len: name_len as u8,
-            size: u64_at(bytes, 32),
-            first: u64_at(bytes, 40),
-            count: u64_at(bytes, 48),
-            crc: u32_at(bytes, 56),
-            parent: u16::from_le_bytes([bytes[60], bytes[61]]),
-            dir: bytes[62] == 1,
-            ..Self::EMPTY
-        };
         if name_len == 0 {
             // An empty entry is all zeros.
             return if bytes[..ENTRY_BYTES].iter().all(|&b| b == 0) {
@@ -304,7 +288,88 @@ impl Entry {
         if !valid_name(text) || name[name_len..].iter().any(|&b| b != 0) {
             return Err(Error::Corrupt);
         }
-        Ok(entry)
+        Ok(Self::parse(bytes))
+    }
+
+    /// The fields of entry bytes, read without the checks `decode` makes:
+    /// only for bytes it has already accepted, where it gives the same
+    /// entry (ADR-0219).
+    fn parse(bytes: &[u8]) -> Self {
+        if bytes[62] == 2 {
+            let mut runs = [(0u64, 0u64); RUNS_PER_RECORD];
+            for (at, run) in runs.iter_mut().enumerate() {
+                *run = (u64_at(bytes, 8 + at * 16), u64_at(bytes, 16 + at * 16));
+            }
+            return Self {
+                record: true,
+                parent: u16::from_le_bytes([bytes[0], bytes[1]]),
+                runs,
+                ..Self::EMPTY
+            };
+        }
+        let mut name = [0u8; NAME_BYTES];
+        name.copy_from_slice(&bytes[..NAME_BYTES]);
+        let name_len = name.iter().position(|&b| b == 0).unwrap_or(NAME_BYTES);
+        if name_len == 0 {
+            return Self::EMPTY;
+        }
+        Self {
+            name,
+            name_len: name_len as u8,
+            size: u64_at(bytes, 32),
+            first: u64_at(bytes, 40),
+            count: u64_at(bytes, 48),
+            crc: u32_at(bytes, 56),
+            parent: u16::from_le_bytes([bytes[60], bytes[61]]),
+            dir: bytes[62] == 1,
+            ..Self::EMPTY
+        }
+    }
+}
+
+/// The directory in memory, kept as the bytes it has on disk: `MAX_FILES`
+/// encoded entries, each decoded when it is read (ADR-0219). An entry
+/// takes `ENTRY_BYTES` here, where a decoded `Entry` takes about twice
+/// that, so a mounted volume, and each working copy a change makes, is
+/// half the size it would be as an array of `Entry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Table([[u8; ENTRY_BYTES]; MAX_FILES]);
+
+impl Table {
+    const EMPTY: Self = Self([[0; ENTRY_BYTES]; MAX_FILES]);
+
+    /// Every slot holds bytes that `Entry::decode` accepted at mount or
+    /// that `Entry::encode` wrote from an entry a change made, and those
+    /// decode to that same entry (`table_holds_what_decode_accepts`), so
+    /// each read skips the checks mount already made. A test may store
+    /// bytes no commit writes; it is those bytes that reach the disk.
+    fn get(&self, index: usize) -> Entry {
+        Entry::parse(&self.0[index])
+    }
+
+    fn set(&mut self, index: usize, entry: &Entry) {
+        entry.encode(&mut self.0[index]);
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = Entry> + ExactSizeIterator + Clone + '_ {
+        (0..MAX_FILES).map(|index| self.get(index))
+    }
+
+    /// Every slot decoded, for tests that edit entries by field.
+    #[cfg(test)]
+    fn decoded(&self) -> [Entry; MAX_FILES] {
+        core::array::from_fn(|index| self.get(index))
+    }
+
+    /// `entries` encoded, edits that do not decode included, so a test can
+    /// write a directory a commit never would.
+    #[cfg(test)]
+    fn encoded(entries: &[Entry; MAX_FILES]) -> Self {
+        let mut table = Self::EMPTY;
+        for (index, entry) in entries.iter().enumerate() {
+            table.set(index, entry);
+        }
+        table
     }
 }
 
@@ -324,8 +389,8 @@ const fn max_directory_blocks(block_size: usize) -> u64 {
 }
 
 /// Directory blocks that reach the last used entry; at least one.
-fn directory_blocks(entries: &[Entry; MAX_FILES], block_size: usize) -> u64 {
-    let reach = entries.iter().rposition(Entry::occupied).map_or(1, |last| last + 1);
+fn directory_blocks(entries: &Table, block_size: usize) -> u64 {
+    let reach = entries.0.iter().rposition(|raw| occupied(raw)).map_or(1, |last| last + 1);
     blocks_for((reach * ENTRY_BYTES) as u64, block_size).max(1)
 }
 
@@ -419,7 +484,7 @@ pub struct Volume {
     slot: u64,
     directory: u64,
     directory_blocks: u64,
-    entries: [Entry; MAX_FILES],
+    entries: Table,
     /// The committed superblock carries `TREE`.
     tree: bool,
     stale: bool,
@@ -427,26 +492,34 @@ pub struct Volume {
 
 /// Entries a kernel from before ADR-0209 would misread: a directory or an
 /// extent record. The superblock that names them carries `TREE`.
-fn needs_tree(entries: &[Entry; MAX_FILES]) -> bool {
+fn needs_tree(entries: &Table) -> bool {
     entries.iter().any(|e| (e.used() && e.dir) || e.record)
+}
+
+/// Whether encoded entry bytes take their slot: a file, a directory or an
+/// extent record. For bytes `Entry::decode` accepts this is
+/// `Entry::occupied`; the directory's used count is taken from the bytes
+/// so it describes exactly what is written.
+fn occupied(raw: &[u8; ENTRY_BYTES]) -> bool {
+    raw[0] != 0 || raw[62] == 2
 }
 
 /// The runs of the file at `index`, in order: its own, then those of its
 /// extent records in the order the records stand (ADR-0210).
-fn runs_of(entries: &[Entry; MAX_FILES], index: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
-    let file = &entries[index];
+fn runs_of(entries: &Table, index: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let file = entries.get(index);
     core::iter::once((file.first, file.count))
         .filter(|run| run.1 != 0)
         .chain(
             entries
                 .iter()
                 .filter(move |r| r.record && usize::from(r.parent) == index)
-                .flat_map(|r| r.runs.iter().copied().filter(|run| run.1 != 0)),
+                .flat_map(|r| r.runs.into_iter().filter(|run| run.1 != 0)),
         )
 }
 
 /// Every run of blocks a file holds, records included.
-fn all_runs(entries: &[Entry; MAX_FILES]) -> impl Iterator<Item = (u64, u64)> + '_ {
+fn all_runs(entries: &Table) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
     entries
         .iter()
         .filter(|e| e.file() && e.count != 0)
@@ -455,16 +528,16 @@ fn all_runs(entries: &[Entry; MAX_FILES]) -> impl Iterator<Item = (u64, u64)> + 
             entries
                 .iter()
                 .filter(|e| e.record)
-                .flat_map(|r| r.runs.iter().copied().filter(|run| run.1 != 0)),
+                .flat_map(|r| r.runs.into_iter().filter(|run| run.1 != 0)),
         )
 }
 
 /// Put `file` at `index` with its blocks in `runs`: the first in the entry,
 /// the rest three to an extent record, in the lowest free slots in order
 /// (ADR-0210).
-fn put_file(entries: &mut [Entry; MAX_FILES], index: usize, file: Entry, runs: &[(u64, u64)]) -> Result<(), Error> {
+fn put_file(entries: &mut Table, index: usize, file: Entry, runs: &[(u64, u64)]) -> Result<(), Error> {
     let (first, count) = runs.first().copied().unwrap_or((0, 0));
-    entries[index] = Entry { first, count, ..file };
+    entries.set(index, &Entry { first, count, ..file });
     for more in runs.get(1..).unwrap_or(&[]).chunks(RUNS_PER_RECORD) {
         let slot = entries
             .iter()
@@ -476,16 +549,17 @@ fn put_file(entries: &mut [Entry; MAX_FILES], index: usize, file: Entry, runs: &
             ..Entry::EMPTY
         };
         record.runs[..more.len()].copy_from_slice(more);
-        entries[slot] = record;
+        entries.set(slot, &record);
     }
     Ok(())
 }
 
 /// Free the extent records of the file at `index`.
-fn clear_records(entries: &mut [Entry; MAX_FILES], index: usize) {
-    for entry in entries.iter_mut() {
+fn clear_records(entries: &mut Table, index: usize) {
+    for slot in 0..MAX_FILES {
+        let entry = entries.get(slot);
         if entry.record && usize::from(entry.parent) == index {
-            *entry = Entry::EMPTY;
+            entries.set(slot, &Entry::EMPTY);
         }
     }
 }
@@ -495,14 +569,14 @@ fn overlaps(a: (u64, u64), b: (u64, u64)) -> bool {
 }
 
 /// The index of the entry called `name` in directory `parent`.
-fn lookup(entries: &[Entry; MAX_FILES], parent: u16, name: &str) -> Option<usize> {
+fn lookup(entries: &Table, parent: u16, name: &str) -> Option<usize> {
     entries
         .iter()
         .position(|e| e.used() && e.parent == parent && e.name() == name)
 }
 
 /// The index of directory `id`.
-fn directory_index(entries: &[Entry; MAX_FILES], id: u16) -> Option<usize> {
+fn directory_index(entries: &Table, id: u16) -> Option<usize> {
     entries
         .iter()
         .position(|e| e.used() && e.dir && e.first == u64::from(id))
@@ -510,14 +584,14 @@ fn directory_index(entries: &[Entry; MAX_FILES], id: u16) -> Option<usize> {
 
 /// How many names the path of `entries[index]` holds, or `None` for a
 /// parent that is missing, a cycle, or a path deeper than `MAX_DEPTH`.
-fn depth(entries: &[Entry; MAX_FILES], index: usize) -> Option<usize> {
+fn depth(entries: &Table, index: usize) -> Option<usize> {
     let mut names = 1;
-    let mut parent = entries[index].parent;
+    let mut parent = entries.get(index).parent;
     while parent != 0 {
         if names == MAX_DEPTH {
             return None;
         }
-        parent = entries[directory_index(entries, parent)?].parent;
+        parent = entries.get(directory_index(entries, parent)?).parent;
         names += 1;
     }
     Some(names)
@@ -525,8 +599,8 @@ fn depth(entries: &[Entry; MAX_FILES], index: usize) -> Option<usize> {
 
 /// How many names lie from `entries[index]` down to the deepest entry
 /// below it, both ends included. Only for a tree `consistent` accepts.
-fn levels(entries: &[Entry; MAX_FILES], index: usize) -> usize {
-    let Some(id) = entries[index].id() else {
+fn levels(entries: &Table, index: usize) -> usize {
+    let Some(id) = entries.get(index).id() else {
         return 1;
     };
     1 + entries
@@ -540,7 +614,7 @@ fn levels(entries: &[Entry; MAX_FILES], index: usize) -> usize {
 
 /// Split `path` into its directory's id and its last name. Every name must
 /// be valid; every name but the last must be an existing directory.
-fn resolve<'p>(entries: &[Entry; MAX_FILES], path: &'p str) -> Result<(u16, &'p str), Error> {
+fn resolve<'p>(entries: &Table, path: &'p str) -> Result<(u16, &'p str), Error> {
     // The whole path is checked before any of it is looked up, so a bad
     // name is reported as one wherever it stands.
     if !path.split('/').all(valid_name) {
@@ -553,7 +627,7 @@ fn resolve<'p>(entries: &[Entry; MAX_FILES], path: &'p str) -> Result<(u16, &'p 
     let mut parent = 0u16;
     for name in directories.split('/').filter(|_| !directories.is_empty()) {
         let index = lookup(entries, parent, name).ok_or(Error::NotFound)?;
-        parent = entries[index].id().ok_or(Error::NotADirectory)?;
+        parent = entries.get(index).id().ok_or(Error::NotADirectory)?;
     }
     Ok((parent, last))
 }
@@ -619,20 +693,22 @@ impl Volume {
             }
         }
         let (sb, slot) = newest.ok_or(Error::NotFormatted)?;
-        let mut entries = [Entry::EMPTY; MAX_FILES];
+        let mut entries = Table::EMPTY;
         let mut files = 0u32;
         let mut crc = !0u32;
         let per = per_block(size);
         for (block, chunk) in entries
+            .0
             .chunks_mut(per)
             .take(sb.directory_blocks as usize)
             .enumerate()
         {
             dev.read(sb.directory + block as u64, scratch)?;
             crc = crc32_update(crc, scratch);
-            for (index, entry) in chunk.iter_mut().enumerate() {
-                *entry = Entry::decode(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES])?;
-                files += u32::from(entry.occupied());
+            for (index, raw) in chunk.iter_mut().enumerate() {
+                raw.copy_from_slice(&scratch[index * ENTRY_BYTES..(index + 1) * ENTRY_BYTES]);
+                // Only bytes that decode are kept (see `Table::get`).
+                files += u32::from(Entry::decode(raw)?.occupied());
             }
         }
         // The checksum covers every block before any entry is trusted, and
@@ -667,7 +743,7 @@ impl Volume {
     /// every parent an existing directory, no deeper than `MAX_DEPTH`, and
     /// names unique within each directory.
     fn consistent(&self) -> bool {
-        let used = &self.entries[..];
+        let used = &self.entries;
         let directory = self.directory..self.directory + self.directory_blocks;
         for (i, a) in used.iter().enumerate().filter(|(_, e)| e.used()) {
             if depth(&self.entries, i).is_none() {
@@ -696,7 +772,7 @@ impl Volume {
             if !fits {
                 return false;
             }
-            for b in used[i + 1..].iter().filter(|e| e.used()) {
+            for b in used.iter().skip(i + 1).filter(|e| e.used()) {
                 let same_id = a.dir && b.dir && a.first == b.first;
                 if same_id || (a.parent == b.parent && a.name() == b.name()) {
                     return false;
@@ -706,8 +782,8 @@ impl Volume {
         // A record continues a file with contents: not a directory, an
         // empty file, a free slot or another record.
         if used.iter().filter(|r| r.record).any(|r| {
-            used.get(usize::from(r.parent))
-                .is_none_or(|owner| !owner.file() || owner.count == 0)
+            let owner = usize::from(r.parent);
+            owner >= MAX_FILES || !used.get(owner).file() || used.get(owner).count == 0
         }) {
             return false;
         }
@@ -728,27 +804,27 @@ impl Volume {
     }
 
     /// Every file, in whichever directory it is.
-    pub fn files(&self) -> impl Iterator<Item = &Entry> {
+    pub fn files(&self) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().filter(|e| e.file())
     }
 
     /// Every file and directory, wherever it is.
-    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+    pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().filter(|e| e.used())
     }
 
     /// The files and directories directly in directory `parent`; 0 is the
     /// root.
-    pub fn children(&self, parent: u16) -> impl Iterator<Item = &Entry> {
+    pub fn children(&self, parent: u16) -> impl Iterator<Item = Entry> + '_ {
         self.entries
             .iter()
             .filter(move |e| e.used() && e.parent == parent)
     }
 
     /// The file or directory at `path`, names joined by '/'.
-    pub fn find(&self, path: &str) -> Option<&Entry> {
+    pub fn find(&self, path: &str) -> Option<Entry> {
         let (parent, name) = resolve(&self.entries, path).ok()?;
-        lookup(&self.entries, parent, name).map(|index| &self.entries[index])
+        lookup(&self.entries, parent, name).map(|index| self.entries.get(index))
     }
 
     /// `entry`'s path from the root, written into `out`, which
@@ -766,7 +842,7 @@ impl Volume {
             }
             at = at.checked_sub(1)?;
             out[at] = b'/';
-            current = self.entries[directory_index(&self.entries, current.parent)?];
+            current = self.entries.get(directory_index(&self.entries, current.parent)?);
         }
         let len = out.len() - at;
         out.copy_within(at.., 0);
@@ -794,7 +870,7 @@ impl Volume {
             return Err(Error::Geometry);
         }
         let (parent, last) = resolve(&self.entries, name)?;
-        let entry = self.entries[lookup(&self.entries, parent, last).ok_or(Error::NotFound)?];
+        let entry = self.entries.get(lookup(&self.entries, parent, last).ok_or(Error::NotFound)?);
         if entry.dir {
             return Err(Error::IsADirectory);
         }
@@ -839,11 +915,11 @@ impl Volume {
                 Ok(crc) if crc == entry.crc => {}
                 Ok(_) => {
                     verified.bad += 1;
-                    bad(entry, Error::Corrupt);
+                    bad(&entry, Error::Corrupt);
                 }
                 Err(error) => {
                     verified.bad += 1;
-                    bad(entry, error);
+                    bad(&entry, error);
                 }
             }
         }
@@ -853,7 +929,7 @@ impl Volume {
     /// The CRC-32 of a file's `size` bytes, read a block at a time.
     fn file_crc(&self, dev: &mut impl Disk, scratch: &mut [u8], index: usize) -> Result<u32, Error> {
         let mut crc = !0u32;
-        let mut left = self.entries[index].size;
+        let mut left = self.entries.get(index).size;
         for block in runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count) {
             dev.read(block, scratch)?;
             let take = left.min(self.block_size as u64) as usize;
@@ -947,7 +1023,7 @@ impl Volume {
         &mut self,
         dev: &mut impl Disk,
         scratch: &mut [u8],
-        entries: &[Entry; MAX_FILES],
+        entries: &Table,
         block: u64,
         count: u64,
     ) -> Result<(), Error> {
@@ -971,8 +1047,8 @@ impl Volume {
             if self.generation == u64::MAX - 1 {
                 return Err(Error::GenerationExhausted);
             }
-            let committed = self.entries;
-            let (directory_crc, files) = self.encode_directory(scratch, &committed, self.directory_blocks, &mut |_, _| Ok(()))?;
+            let (directory_crc, files) =
+                self.encode_directory(scratch, &self.entries, self.directory_blocks, &mut |_, _| Ok(()))?;
             Super {
                 generation: self.generation + 1,
                 block_size: self.block_size as u32,
@@ -1030,21 +1106,22 @@ impl Volume {
     fn encode_directory(
         &self,
         scratch: &mut [u8],
-        entries: &[Entry; MAX_FILES],
+        entries: &Table,
         count: u64,
         out: &mut dyn FnMut(u64, &[u8]) -> Result<(), IoError>,
     ) -> Result<(u32, u32), Error> {
         let mut files = 0u32;
         let mut crc = !0u32;
         for (index, chunk) in entries
+            .0
             .chunks(per_block(self.block_size))
             .take(count as usize)
             .enumerate()
         {
             scratch.fill(0);
-            for (slot, entry) in chunk.iter().enumerate() {
-                entry.encode(&mut scratch[slot * ENTRY_BYTES..(slot + 1) * ENTRY_BYTES]);
-                files += u32::from(entry.occupied());
+            for (slot, raw) in chunk.iter().enumerate() {
+                scratch[slot * ENTRY_BYTES..(slot + 1) * ENTRY_BYTES].copy_from_slice(raw);
+                files += u32::from(occupied(raw));
             }
             crc = crc32_update(crc, scratch);
             out(index as u64, scratch)?;
@@ -1070,7 +1147,7 @@ impl Volume {
         &mut self,
         dev: &mut impl Disk,
         scratch: &mut [u8],
-        entries: &[Entry; MAX_FILES],
+        entries: &Table,
         avoid: &[(u64, u64)],
     ) -> Result<(), Error> {
         let count = directory_blocks(entries, self.block_size);
@@ -1094,7 +1171,7 @@ impl Volume {
         }
         let mut entries = self.entries;
         let index = match lookup(&entries, parent, name) {
-            Some(index) if entries[index].dir => return Err(Error::IsADirectory),
+            Some(index) if entries.get(index).dir => return Err(Error::IsADirectory),
             Some(index) => index,
             None => entries
                 .iter()
@@ -1160,11 +1237,14 @@ impl Volume {
         let id = (1..=u16::MAX)
             .find(|&id| directory_index(&entries, id).is_none())
             .ok_or(Error::DirectoryFull)?;
-        entries[index] = Entry {
-            first: u64::from(id),
-            dir: true,
-            ..named(name, parent)
-        };
+        entries.set(
+            index,
+            &Entry {
+                first: u64::from(id),
+                dir: true,
+                ..named(name, parent)
+            },
+        );
         self.commit_entries(dev, scratch, &entries, &[])
     }
 
@@ -1174,12 +1254,12 @@ impl Volume {
         let (parent, name) = resolve(&self.entries, path)?;
         let mut entries = self.entries;
         let index = lookup(&entries, parent, name).ok_or(Error::NotFound)?;
-        if let Some(id) = entries[index].id()
+        if let Some(id) = entries.get(index).id()
             && self.children(id).next().is_some()
         {
             return Err(Error::NotEmpty);
         }
-        entries[index] = Entry::EMPTY;
+        entries.set(index, &Entry::EMPTY);
         clear_records(&mut entries, index);
         self.commit_entries(dev, scratch, &entries, &[])
     }
@@ -1208,25 +1288,25 @@ impl Volume {
         if (parent, name) == (from_parent, from_name) {
             return Ok(());
         }
-        let moving = entries[source].id();
+        let moving = entries.get(source).id();
         if let Some(id) = moving {
             let mut above = parent;
             while above != 0 {
                 if above == id {
                     return Err(Error::IntoItself);
                 }
-                above = entries[directory_index(&entries, above).ok_or(Error::Corrupt)?].parent;
+                above = entries.get(directory_index(&entries, above).ok_or(Error::Corrupt)?).parent;
             }
         }
         if let Some(target) = lookup(&entries, parent, name) {
-            match (moving, entries[target].id()) {
+            match (moving, entries.get(target).id()) {
                 (None, Some(_)) => return Err(Error::IsADirectory),
                 (Some(_), None) => return Err(Error::NotADirectory),
                 (Some(_), Some(id)) if self.children(id).next().is_some() => {
                     return Err(Error::NotEmpty);
                 }
                 _ => {
-                    entries[target] = Entry::EMPTY;
+                    entries.set(target, &Entry::EMPTY);
                     clear_records(&mut entries, target);
                 }
             }
@@ -1240,9 +1320,11 @@ impl Volume {
             return Err(Error::TooDeep);
         }
         let moved = named(name, parent);
-        entries[source].name = moved.name;
-        entries[source].name_len = moved.name_len;
-        entries[source].parent = parent;
+        let mut entry = entries.get(source);
+        entry.name = moved.name;
+        entry.name_len = moved.name_len;
+        entry.parent = parent;
+        entries.set(source, &entry);
         self.commit_entries(dev, scratch, &entries, &[])
     }
 }
@@ -1408,7 +1490,7 @@ mod tests {
             .entries
             .iter()
             .filter(|e| e.used())
-            .map(|e| (volume.path(e, &mut buf).expect("path").to_string(), e.dir))
+            .map(|e| (volume.path(&e, &mut buf).expect("path").to_string(), e.dir))
             .collect::<Vec<_>>()
             .into_iter()
             .map(|(path, dir)| {
@@ -1473,7 +1555,7 @@ mod tests {
         let (mut dev, mut volume, mut scratch) = fresh(64);
         volume.write(&mut dev, &mut scratch, "a", &pattern(1000, 1)).unwrap();
         let committed: Vec<u64> = {
-            let a = *volume.find("a").unwrap();
+            let a = volume.find("a").unwrap();
             let mut blocks: Vec<u64> = (a.first..a.first + a.count).collect();
             blocks.push(volume.directory);
             blocks.push(volume.slot);
@@ -1608,7 +1690,7 @@ mod tests {
     fn corruption_is_reported_not_repaired() {
         let (mut dev, mut volume, mut scratch) = fresh(32);
         volume.write(&mut dev, &mut scratch, "f", &pattern(800, 1)).unwrap();
-        let f = *volume.find("f").unwrap();
+        let f = volume.find("f").unwrap();
         // A flipped data byte: the file read fails, the rest mounts.
         let mut bad = dev.clone();
         bad.block(f.first + 1)[5] ^= 1;
@@ -1646,13 +1728,14 @@ mod tests {
         let tamper = |dev: &mut Mem, edit: &dyn Fn(&mut [Entry; MAX_FILES])| {
             let mut scratch = vec![0u8; BS];
             let mut volume = Volume::mount(dev, &mut scratch).unwrap();
-            let mut entries = volume.entries;
+            let mut entries = volume.entries.decoded();
             edit(&mut entries);
+            let entries = Table::encoded(&entries);
             let block = volume.allocate(1, &[]).unwrap();
             volume.commit(dev, &mut scratch, &entries, block, 1).unwrap();
             Volume::mount(dev, &mut scratch).err()
         };
-        let a = *volume.find("a").unwrap();
+        let a = volume.find("a").unwrap();
         let mut bad = dev.clone();
         assert_eq!(
             tamper(&mut bad, &|e| e[1].first = a.first + 1),
@@ -1755,7 +1838,7 @@ mod tests {
         // A new name fills the hole and the directory does not grow.
         volume.write(&mut dev, &mut scratch, "new", &[]).unwrap();
         assert_eq!(volume.directory_blocks, 2);
-        assert_eq!(volume.entries[2].name(), "new");
+        assert_eq!(volume.entries.get(2).name(), "new");
         let sb = committed_super(&mut dev, &volume);
         assert_eq!(u32_at(&sb, 20), 1);
         assert_eq!(snapshot(&mut dev).len(), 10);
@@ -1812,7 +1895,7 @@ mod tests {
         bad.block(volume.directory + 1)[40] ^= 1;
         assert_eq!(Volume::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
         // A data extent that overlaps the directory's second block.
-        let mut entries = volume.entries;
+        let mut entries = volume.entries.decoded();
         entries[0].first = volume.directory + 1;
         entries[0].count = 1;
         entries[0].size = 1;
@@ -2015,13 +2098,13 @@ mod tests {
         let free = volume.free_blocks();
         // To a new name: only the directory and the superblock are written,
         // the extent and CRC stay the same.
-        let extent = *volume.find("a").unwrap();
+        let extent = volume.find("a").unwrap();
         dev.writes.clear();
         volume.rename(&mut dev, &mut scratch, "a", "renamed.txt").unwrap();
         assert_eq!(dev.writes.len(), 2);
         assert_eq!(volume.generation(), generation + 1);
         assert!(volume.find("a").is_none());
-        let moved = *volume.find("renamed.txt").unwrap();
+        let moved = volume.find("renamed.txt").unwrap();
         assert_eq!((moved.first, moved.count, moved.size, moved.crc), (extent.first, extent.count, extent.size, extent.crc));
         assert_eq!(volume.free_blocks(), free);
         assert_eq!(
@@ -2249,10 +2332,10 @@ mod tests {
         volume.write(&mut dev, &mut scratch, "c", &pattern(40, 5)).unwrap();
         volume.write(&mut dev, &mut scratch, "d", &pattern(BS + 1, 6)).unwrap();
         let (a, b, c, d) = (
-            *volume.find("a").unwrap(),
-            *volume.find("b").unwrap(),
-            *volume.find("c").unwrap(),
-            *volume.find("d").unwrap(),
+            volume.find("a").unwrap(),
+            volume.find("b").unwrap(),
+            volume.find("c").unwrap(),
+            volume.find("d").unwrap(),
         );
         // A flipped byte in a's last block, a read error in c, and a byte
         // flipped in d's last block past its size, which no checksum covers.
@@ -2368,11 +2451,11 @@ mod tests {
         let (_, volume, _) = tree(48);
         let mut buf = [0u8; PATH_BYTES];
         for path in ["top", "docs", "docs/old", "docs/plan", "docs/old/plan"] {
-            let entry = *volume.find(path).unwrap();
+            let entry = volume.find(path).unwrap();
             assert_eq!(volume.path(&entry, &mut buf), Some(path));
         }
         // Too short a buffer is refused, not cut.
-        let entry = *volume.find("docs/old/plan").unwrap();
+        let entry = volume.find("docs/old/plan").unwrap();
         assert_eq!(volume.path(&entry, &mut [0u8; 12]), None);
         assert_eq!(volume.path(&entry, &mut [0u8; 13]), Some("docs/old/plan"));
     }
@@ -2438,7 +2521,7 @@ mod tests {
             Err(Error::TooDeep)
         );
         let mut buf = [0u8; PATH_BYTES];
-        let entry = *volume.find(&deepest).unwrap();
+        let entry = volume.find(&deepest).unwrap();
         assert_eq!(volume.path(&entry, &mut buf), Some(deepest.as_str()));
         // A directory with three levels below it cannot go where they
         // would end deeper than the limit, but can go nearer the root.
@@ -2621,8 +2704,9 @@ mod tests {
         let tamper = |dev: &mut Mem, edit: &dyn Fn(&mut [Entry; MAX_FILES])| {
             let mut scratch = vec![0u8; BS];
             let mut volume = Volume::mount(dev, &mut scratch).unwrap();
-            let mut entries = volume.entries;
+            let mut entries = volume.entries.decoded();
             edit(&mut entries);
+            let entries = Table::encoded(&entries);
             let count = directory_blocks(&entries, BS);
             let block = volume.allocate(count, &[]).unwrap();
             volume.commit(dev, &mut scratch, &entries, block, count).unwrap();
@@ -2981,8 +3065,9 @@ mod tests {
         let tamper = |dev: &mut Mem, edit: &dyn Fn(&mut [Entry; MAX_FILES])| {
             let mut scratch = vec![0u8; BS];
             let mut volume = Volume::mount(dev, &mut scratch).unwrap();
-            let mut entries = volume.entries;
+            let mut entries = volume.entries.decoded();
             edit(&mut entries);
+            let entries = Table::encoded(&entries);
             let count = directory_blocks(&entries, BS);
             let mut avoid: Vec<(u64, u64)> = all_runs(&entries).collect();
             avoid.push(free);
@@ -3100,6 +3185,7 @@ mod tests {
             }
             entries[1 + at] = record;
         }
+        let entries = Table::encoded(&entries);
         let count = directory_blocks(&entries, BS);
         volume.commit(&mut dev, &mut scratch, &entries, 60, count).unwrap();
         Volume::mount(&mut dev, &mut scratch).err()
@@ -3127,9 +3213,9 @@ mod tests {
         // split file and its records go past all of them.
         let (mut dev, mut volume, mut scratch) = fresh(64);
         holes(&mut dev, &mut volume, &mut scratch, 2);
-        let last = volume.entries.iter().rposition(Entry::used).unwrap();
+        let last = volume.entries.iter().rposition(|e| e.used()).unwrap();
         for at in 0..last {
-            if !volume.entries[at].occupied() {
+            if !volume.entries.get(at).occupied() {
                 volume.write(&mut dev, &mut scratch, &format!("z{at:02}"), &[]).unwrap();
             }
         }
@@ -3145,7 +3231,7 @@ mod tests {
         let data = pattern(longest as usize * BS * 2, 5);
         volume.write(&mut dev, &mut scratch, "big", &data).unwrap();
         let record = volume.entries.iter().rposition(|e| e.record).unwrap();
-        assert_eq!(volume.entries.iter().rposition(Entry::used), Some(last + 1));
+        assert_eq!(volume.entries.iter().rposition(|e| e.used()), Some(last + 1));
         assert!(record / per_block(BS) > (last + 1) / per_block(BS), "{record} {last}");
         assert_eq!(volume.directory_blocks, blocks_for(((record + 1) * ENTRY_BYTES) as u64, BS));
         let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
@@ -3207,7 +3293,7 @@ mod tests {
     fn verify_reads_files_in_every_directory() {
         let (mut dev, volume, mut scratch) = tree(48);
         let mut seen = Vec::new();
-        let damaged = *volume.find("docs/old/plan").unwrap();
+        let damaged = volume.find("docs/old/plan").unwrap();
         dev.block(damaged.first)[0] ^= 1;
         let verified = volume
             .verify(&mut dev, &mut scratch, |entry, error| {
@@ -3218,5 +3304,73 @@ mod tests {
         assert_eq!((verified.files, verified.bad), (3, 1));
         assert_eq!(verified.bytes, 300 + 700 + 900);
         assert_eq!(seen, [("docs/old/plan".to_string(), Error::Corrupt)]);
+    }
+
+    /// A mounted volume and every change keep, in each slot, bytes that
+    /// `Entry::decode` accepts and that `get` reads as decode would: the
+    /// fast read is only ever given what the checked one took (ADR-0219).
+    #[test]
+    fn table_holds_what_decode_accepts() {
+        let agrees = |volume: &Volume| {
+            for (index, raw) in volume.entries.0.iter().enumerate() {
+                let decoded = Entry::decode(raw).expect("every slot decodes");
+                assert_eq!(volume.entries.get(index), decoded);
+                assert_eq!(occupied(raw), decoded.occupied());
+                let mut again = [0u8; ENTRY_BYTES];
+                decoded.encode(&mut again);
+                assert_eq!(&again, raw);
+            }
+        };
+        let (mut dev, mut volume, mut scratch, _) = split(64);
+        assert!(records(&volume) > 0);
+        agrees(&volume);
+        volume.mkdir(&mut dev, &mut scratch, "docs").unwrap();
+        volume.write(&mut dev, &mut scratch, "docs/plan", b"plan").unwrap();
+        volume.rename(&mut dev, &mut scratch, "docs/plan", "docs/done").unwrap();
+        agrees(&volume);
+        volume.remove(&mut dev, &mut scratch, "big").unwrap();
+        agrees(&volume);
+        let mounted = Volume::mount(&mut dev, &mut scratch).unwrap();
+        assert_eq!(mounted.entries, volume.entries);
+        agrees(&mounted);
+    }
+
+    /// Wherever `decode` accepts bytes, `parse` reads the same entry, and
+    /// `occupied` says what the entry does; checked over valid entries of
+    /// each kind with every byte changed to many values.
+    #[test]
+    fn parse_matches_decode_wherever_decode_accepts() {
+        let mut file = [0u8; ENTRY_BYTES];
+        Entry { size: 5, first: 9, count: 1, crc: 7, ..named("a.txt", 3) }.encode(&mut file);
+        let mut dir = [0u8; ENTRY_BYTES];
+        Entry { first: 4, dir: true, ..named("docs", 0) }.encode(&mut dir);
+        let mut record = [0u8; ENTRY_BYTES];
+        Entry { record: true, parent: 2, runs: [(9, 1), (12, 3), (0, 0)], ..Entry::EMPTY }.encode(&mut record);
+        let (mut accepted, mut refused) = (0, 0);
+        for base in [file, dir, record, [0u8; ENTRY_BYTES]] {
+            for at in 0..ENTRY_BYTES {
+                for value in [0u8, 1, 2, 3, b'/', b'a', 0x7f, 0x80, 0xff] {
+                    let mut raw = base;
+                    raw[at] = value;
+                    match Entry::decode(&raw) {
+                        Ok(entry) => {
+                            accepted += 1;
+                            assert_eq!(Entry::parse(&raw), entry, "byte {at} = {value}");
+                            assert_eq!(occupied(&raw), entry.occupied(), "byte {at} = {value}");
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+        }
+        assert!(accepted > 1000 && refused > 100, "{accepted} {refused}");
+    }
+
+    /// The directory a volume holds, and each working copy a change makes,
+    /// is the directory's bytes on disk and little more (ADR-0219).
+    #[test]
+    fn the_directory_in_memory_is_its_bytes_on_disk() {
+        assert_eq!(core::mem::size_of::<Table>(), MAX_FILES * ENTRY_BYTES);
+        assert!(core::mem::size_of::<Volume>() <= MAX_FILES * ENTRY_BYTES + 64);
     }
 }

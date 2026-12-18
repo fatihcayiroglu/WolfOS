@@ -140,7 +140,7 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
         for entry in volume.files() {
             // Each file by its path from the root (ADR-0209), so `show`
             // takes back exactly what `list` prints.
-            visit(volume.path(entry, &mut path).unwrap_or(entry.name()), entry.size);
+            visit(volume.path(&entry, &mut path).unwrap_or(entry.name()), entry.size);
         }
         Ok(volume.generation())
     }

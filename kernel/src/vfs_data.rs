@@ -233,7 +233,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         let size = dev.block_size().min(SCRATCH);
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let scratch = &mut self.scratch[..size];
-        let entry = volume.find(name).copied();
+        let entry = volume.find(name);
         let len = match entry {
             None if mode == Mode::Create => 0,
             None => return Err(DataError::Fs(wolffs::Error::NotFound)),
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(mount.each(|path, size| listed.push((path.to_string(), size))), Ok(1));
         assert_eq!(listed, [("/data/b".to_string(), 4)]);
         // Change one byte of b's contents on the disk.
-        let entry = mount.volume.as_ref().unwrap().find("b").copied().unwrap();
+        let entry = mount.volume.as_ref().unwrap().find("b").unwrap();
         dev.disk[entry.first as usize * 512] ^= 1;
         assert_eq!(mount.open(&mut dev, 2, "/data/b", Mode::Read), Err(DataError::Fs(wolffs::Error::Corrupt)));
         assert_eq!(mount.open_count(), 0);
