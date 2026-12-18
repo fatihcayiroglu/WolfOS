@@ -5,6 +5,7 @@ order, the plan and the cut) produces the disk image and the serial lines
 each boot would, so the validator's predictions and checks can be tested
 without QEMU, including that it refuses a kernel that gets them wrong.
 """
+import re
 import struct
 import unittest
 import zlib
@@ -25,7 +26,7 @@ class Kernel:
                  keep_journal=False, writer_not_refused=False, stamp=b"WOLF",
                  extra_commit=False, rename_keeps_target=False, rename_copies=False,
                  skip_verify=False, verify_bad=0, no_seal=False, seal_after=False,
-                 flat_tree=False):
+                 flat_tree=False, no_wide_seal=False, wide_seal_again=False):
         self.disk = disk
         self.reads = self.writes = self.flushes = 0
         self.armed = None
@@ -45,6 +46,8 @@ class Kernel:
         self.no_seal = no_seal
         self.seal_after = seal_after
         self.flat_tree = flat_tree
+        self.no_wide_seal = no_wide_seal
+        self.wide_seal_again = wide_seal_again
         self.lines = []
 
     def rd(self, lba):
@@ -91,13 +94,15 @@ class Kernel:
             if raw[:8] == v.MAGIC and struct.unpack_from("<I", raw, 48)[0] == zlib.crc32(raw[:48]):
                 gen, _, word, _, directory, _, _ = struct.unpack_from("<QIIQQII", raw, 8)
                 if best is None or gen > best[0]:
-                    best = (gen, slot, directory, bool(word & v.TREE))
+                    best = (gen, slot, directory, word)
         if best is None:
             return None
-        gen, slot, directory, tree = best
-        raw = self.rd(directory)
+        gen, slot, directory, word = best
+        tree, wide = bool(word & v.TREE), bool(word & v.WIDE)
+        span = (word & ~(v.TREE | v.WIDE)) + 1
+        raw = b"".join(self.rd(directory + i) for i in range(span))
         entries = []
-        for at in range(0, BLOCK, 64):
+        for at in range(0, len(raw), 64):
             e = raw[at:at + 64]
             if not any(e):
                 entries.append(None)
@@ -105,7 +110,9 @@ class Kernel:
             size, first, n, crc = struct.unpack_from("<QQQI", e, 32)
             parent, kind = struct.unpack_from("<HB", e, 60)
             entries.append((e[:32].rstrip(b"\0").decode(), size, first, n, crc, parent, kind))
-        self.vol = {"gen": gen, "slot": slot, "dir": directory, "entries": entries, "tree": tree}
+        entries += [None] * (v.MAX_FILES - len(entries))
+        self.vol = {"gen": gen, "slot": slot, "dir": directory, "entries": entries, "tree": tree,
+                    "span": span, "wide": wide}
         return self.vol
 
     def format(self):
@@ -116,14 +123,22 @@ class Kernel:
         self.fl()
 
     @staticmethod
-    def superblock(gen, directory, dir_crc, files, tree=False):
-        word = v.TREE if tree else 0
+    def span(entries):
+        """Directory blocks up to the last used entry."""
+        last = max((i for i, e in enumerate(entries) if e is not None), default=0)
+        return last // (BLOCK // 64) + 1
+
+    @staticmethod
+    def superblock(gen, directory, dir_crc, files, tree=False, span=1, wide=False):
+        word = (span - 1) | (v.TREE if tree else 0) | (v.WIDE if wide else 0)
         head = v.MAGIC + struct.pack("<QIIQQII", gen, BLOCK, word, v.VOLUME_BLOCKS, directory, dir_crc, files)
         return head + struct.pack("<I", zlib.crc32(head)) + bytes(BLOCK - 52)
 
     def free(self, first, count):
         vol = self.vol
-        if first < 2 or first + count > v.VOLUME_BLOCKS or first <= vol["dir"] < first + count:
+        span = vol.get("span", 1)
+        if first < 2 or first + count > v.VOLUME_BLOCKS or (
+                first < vol["dir"] + span and vol["dir"] < first + count):
             return False
         return all(e is None or e[3] == 0 or first + count <= e[2] or e[2] + e[3] <= first
                    for e in vol["entries"])
@@ -145,37 +160,47 @@ class Kernel:
             + struct.pack("<HBB", *(e[5:7] if len(e) > 5 else (0, 0)), 0)
             for e in entries)
 
-    def seal(self):
-        """Write the committed state again, one generation on, with TREE,
-        into the other slot (ADR-0209)."""
-        raw = self.encode(self.vol["entries"])
+    def seal(self, wide=False):
+        """Write the committed state again, one generation on, with TREE
+        (and WIDE, ADR-0220), into the other slot (ADR-0209)."""
+        span = self.vol["span"]
+        raw = self.encode(self.vol["entries"][:span * (BLOCK // 64)])
         other = 1 - self.vol["slot"]
         try:
             self.wr(other, self.superblock(self.vol["gen"] + 1, self.vol["dir"], zlib.crc32(raw),
-                                           sum(e is not None for e in self.vol["entries"]), True))
+                                           sum(e is not None for e in self.vol["entries"]), True,
+                                           span, wide))
             self.fl()
         except PowerCut:
             return "remount"
-        self.vol = dict(self.vol, gen=self.vol["gen"] + 1, slot=other, tree=True)
+        self.vol = dict(self.vol, gen=self.vol["gen"] + 1, slot=other, tree=True, wide=wide)
         return None
 
     def commit(self, entries, block):
-        raw = self.encode(entries)
+        span = self.span(entries)
+        raw = self.encode(entries[:span * (BLOCK // 64)])
         tree = any(e is not None and len(e) > 5 and e[6] for e in entries) and not self.flat_tree
+        narrow = v.NARROW_DIRECTORY_BLOCKS
+        narrow_reads = not self.vol.get("wide") and self.vol.get("span", 1) <= narrow
+        if span > narrow and (narrow_reads or self.wide_seal_again) and not self.no_wide_seal:
+            result = self.seal(wide=True)
+            if result:
+                return result
         try:
-            self.wr(block, raw)
+            for i in range(span):
+                self.wr(block + i, raw[i * BLOCK:(i + 1) * BLOCK])
             self.fl()
         except PowerCut:
             return "io"
         slot = self.vol["slot"] if self.same_slot else 1 - self.vol["slot"]
         try:
             self.wr(slot, self.superblock(self.vol["gen"] + 1, block, zlib.crc32(raw),
-                                          sum(e is not None for e in entries), tree))
+                                          sum(e is not None for e in entries), tree, span))
             self.fl()
         except PowerCut:
             return "remount"
         self.vol = {"gen": self.vol["gen"] + 1, "slot": slot, "dir": block, "entries": entries,
-                    "tree": tree}
+                    "tree": tree, "span": span, "wide": False}
         return None
 
     # The tree session (ADR-0209)
@@ -281,6 +306,56 @@ class Kernel:
             self.lines.append(f"WOLFOS_WOLFFS_TREE_OK boot={number} mounted_generation={mounted} generation={self.vol['gen']} done={final} files={files} dirs={dirs}")
         return "\n".join(self.lines) + "\nWOLFOS_BOOT_OK\n"
 
+    # The wide session (ADR-0222)
+    def wide_done(self):
+        paths = self.paths()
+        made = sorted(p for p in paths if p.startswith("wide/"))
+        if "wide" not in paths:
+            return 0
+        assert made == [f"wide/f{i:02d}" for i in range(len(made))], made
+        return 1 + len(made)
+
+    def wide_change(self, number):
+        self.change_writes = 0
+        entries = list(self.vol["entries"])
+        if number == 1:
+            ids = {e[2] for e in entries if e and e[6]}
+            entries[entries.index(None)] = ("wide", 0, min(set(range(1, 200)) - ids), 0, 0, 0, 1)
+        else:
+            parent = self.vol["entries"][self.paths()["wide"]][2]
+            entries[entries.index(None)] = (f"f{number - 2:02d}", 0, 0, 0, 0, parent, 0)
+        return self.commit(entries, self.allocate(self.span(entries)))
+
+    def wide_boot(self, number, plan):
+        cut_change, cut_write, tear = plan
+        self.rd(v.VOLUME_BLOCKS)
+        self.lines.append(f"WOLFOS_WOLFFS_PLAN boot={number} cut_change={cut_change} cut_write={cut_write} tear={tear}")
+        self.mount()
+        mounted = self.vol["gen"]
+        done = self.wide_done()
+        files = [e for e in self.vol["entries"] if e and not e[6]]
+        dirs = sum(1 for e in self.vol["entries"] if e and e[6])
+        for e in files:
+            self.read_entry(e)
+        self.lines.append(f"WOLFOS_WOLFFS_WIDE_MOUNT boot={number} generation={mounted} done={done} files={len(files)} dirs={dirs} verified={len(files)} verify_bad=0")
+        cut = None
+        for change in range(done + 1, v.WIDE_CHANGES + 1):
+            if change == cut_change:
+                self.armed = (cut_write, tear)
+            result = self.wide_change(change)
+            if result is not None:
+                cut = (change, self.change_writes, result, self.torn, self.vol["gen"])
+                break
+        self.lines.append(f"WOLFOS_WOLFFS_DISK block_bytes={BLOCK} volume_blocks={v.VOLUME_BLOCKS} reads={self.reads} writes={self.writes} flushes={self.flushes}")
+        if cut:
+            c, w, result, lba, held = cut
+            self.lines.append(f"WOLFOS_WOLFFS_WIDE_CUT boot={number} change={c} write={w} lba={lba} tear={tear} result={result} held_generation={held} mounted_generation={mounted}")
+        else:
+            files = sum(1 for e in self.vol["entries"] if e and not e[6])
+            dirs = sum(1 for e in self.vol["entries"] if e and e[6])
+            self.lines.append(f"WOLFOS_WOLFFS_WIDE_OK boot={number} mounted_generation={mounted} generation={self.vol['gen']} done={self.wide_done()} files={files} dirs={dirs}")
+        return "\n".join(self.lines) + "\nWOLFOS_BOOT_OK\n"
+
     def change(self, number):
         name, length, seed = v.CHANGES[number - 1]
         if length is None and seed is None:
@@ -370,6 +445,8 @@ class Kernel:
     def boot(self, number, plan):
         if number in v.TREE_BOOTS:
             return self.tree_boot(number, plan)
+        if number in v.WIDE_BOOTS:
+            return self.wide_boot(number, plan)
         cut_change, cut_write, tear = plan
         self.rd(v.VOLUME_BLOCKS)
         self.lines.append(f"WOLFOS_WOLFFS_PLAN boot={number} cut_change={cut_change} cut_write={cut_write} tear={tear}")
@@ -421,8 +498,15 @@ def run_all(**bugs):
 class Validator(unittest.TestCase):
     def test_the_model_kernel_passes_every_boot(self):
         generation, summaries = run_all()
-        # The first directory takes two generations: the seal, then itself.
-        self.assertEqual(generation, 19)
+        # The first directory takes two generations: the seal, then itself;
+        # so does the 65th entry (ADR-0222), once.
+        self.assertEqual(generation, 85)
+        self.assertEqual(summaries[11], "boot 12: wide, generation 19 -> 79, 59 of 65 wide changes, "
+                                        "61 files, 1 seal(s) written; a narrow kernel mounts the newest state")
+        self.assertEqual(summaries[12], "boot 13: wide, generation 79 -> 81, 61 of 65 wide changes, "
+                                        "63 files, 0 seal(s) written; a narrow kernel mounts nothing")
+        self.assertEqual(summaries[13], "boot 14: wide, generation 81 -> 85, 65 of 65 wide changes, "
+                                        "67 files, 0 seal(s) written; a narrow kernel mounts nothing")
         self.assertEqual(summaries[8], "boot 9: tree, generation 13 -> 14, 0 of 5 tree changes, "
                                        "0 directories; an older kernel mounts the newest state")
         self.assertEqual(summaries[9], "boot 10: tree, generation 14 -> 18, 4 of 5 tree changes, "
@@ -715,6 +799,112 @@ class Validator(unittest.TestCase):
                 sealed[at * BLOCK:at * BLOCK + 52] = bytes(head) + struct.pack("<I", zlib.crc32(bytes(head)))
             with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
                 v.read_tree(bytes(sealed), older=True)
+
+    def test_a_missing_or_second_wide_seal_is_caught(self):
+        # The 65th entry committed with no WIDE seal before it, or a seal
+        # again on the boot after the cut, where the volume already has one.
+        for bug in ("no_wide_seal", "wide_seal_again"):
+            with self.subTest(bug), self.assertRaises(v.Corrupt):
+                run_all(**{bug: True})
+
+    def test_wrong_wide_lines_and_disks_are_caught(self):
+        for number in v.WIDE_BOOTS:
+            plan, output, generation, before, after = self.tree_boot(number)
+            v.check_boot(number, plan, output, generation, before, after)
+            for old, new in [("done=", "done=9"), ("dirs=", "dirs=9"), (" reads=", " reads=1"),
+                             ("writes=", "writes=1"), ("flushes=", "flushes=1"), ("files=", "files=1"),
+                             ("verify_bad=0", "verify_bad=1"), ("held_generation=", "held_generation=1"),
+                             ("result=", "result=x"), ("generation=", "generation=1"),
+                             ("WIDE_MOUNT", "TREE_MOUNT"), ("change=", "change=1"),
+                             ("write=", "write=7"), ("tear=", "tear=x")]:
+                if old not in output:
+                    continue
+                with self.subTest(number=number, old=old), self.assertRaises(v.Corrupt):
+                    v.check_boot(number, plan, output.replace(old, new, 1), generation, before, after)
+            if "lba=" in output:
+                # A directory cut named at a slot, a superblock cut at a block.
+                lba = "1" if plan[1] < 9 else "5"
+                with self.subTest(number=number, old="lba"), self.assertRaises(v.Corrupt):
+                    v.check_boot(number, plan, re.sub(r"lba=\d+", "lba=" + lba, output), generation, before, after)
+            with self.subTest(number=number), self.assertRaises(v.Corrupt):
+                v.check_boot(number, plan, output + "WOLFOS_WOLFFS_TREE_OK boot=1\n", generation, before, after)
+            with self.subTest(number=number), self.assertRaises(v.Corrupt):
+                v.check_boot(number, plan, output, generation, before, before)
+
+    def test_a_narrow_kernel_that_would_mount_an_old_state_is_caught(self):
+        # After boot 12 the slot without WIDE holds the newest state. Make it
+        # name the tree's directory instead: the newest state is unchanged,
+        # but a narrow kernel would find another.
+        _, _, _, tree_before, _ = self.tree_boot(12)
+        _, tree_slot, _, _, _, _ = v.read_tree(tree_before)
+        old_super = tree_before[tree_slot * BLOCK:(tree_slot + 1) * BLOCK]
+        directory = struct.unpack_from("<Q", old_super, 32)[0]
+        old_directory = tree_before[directory * BLOCK:(directory + 1) * BLOCK]
+
+        def plant(image, at):
+            broken = bytearray(image)
+            block = 1900
+            broken[block * BLOCK:(block + 1) * BLOCK] = old_directory
+            head = bytearray(old_super[:48])
+            struct.pack_into("<Q", head, 8, 1)  # an old generation
+            struct.pack_into("<Q", head, 32, block)
+            broken[at * BLOCK:(at + 1) * BLOCK] = bytes(head) + struct.pack("<I", zlib.crc32(bytes(head))) + bytes(BLOCK - 52)
+            return bytes(broken)
+
+        plan, output, generation, before, after = self.tree_boot(12)
+        newest_slot = v.read_tree(after)[1]
+        with self.assertRaisesRegex(v.Corrupt, "narrow kernel would mount an older state"):
+            v.check_boot(12, plan, output, generation, before, plant(after, 1 - newest_slot))
+        # After boot 14 neither slot fits a narrow kernel; one that did
+        # would give it an older state.
+        plan, output, generation, before, after = self.tree_boot(14)
+        newest_slot = v.read_tree(after)[1]
+        with self.assertRaisesRegex(v.Corrupt, "narrow kernel would mount an older state"):
+            v.check_boot(14, plan, output, generation, before, plant(after, 1 - newest_slot))
+
+    def test_every_cut_through_the_sealing_change_checks(self):
+        # Boot 12 cut at each write of change 60 (the seal, 9 directory
+        # blocks, the superblock) with each tear, and at the changes either
+        # side of it; the validator's prediction must hold for all.
+        seal = v.NARROW_FILES + 1 - (len(v.DATA_FINAL) + 3)
+        writes = {seal - 1: 9, seal: 11, seal + 1: 10}
+        for change, count in writes.items():
+            for write in range(count):
+                for tear in v.TEARS:
+                    plans = list(v.PLANS[:11]) + [(change, write, tear)]
+                    disk = bytearray(BLOCK * v.BLOCKS)
+                    generation = 0
+                    with self.subTest(change=change, write=write, tear=tear):
+                        for n, plan in enumerate(plans, start=1):
+                            disk[v.VOLUME_BLOCKS * BLOCK:] = v.plan_block(n, *plan)
+                            before = bytes(disk)
+                            output = Kernel(disk).boot(n, plan)
+                            generation, _ = v.check_boot(n, plan, output, generation, before, bytes(disk))
+
+    def test_the_narrow_reader_and_the_wide_state(self):
+        _, _, _, _, after = self.tree_boot(14)
+        generation, slot, files, _, dirs, _ = v.read_tree(after)
+        self.assertEqual(v.wide_state(files, dirs), v.WIDE_CHANGES)
+        self.assertEqual(dirs, {"archive", "archive/old", "wide"})
+        self.assertEqual(files["wide/f63"], b"")
+        occupied, span, wide = v.directory_slots(after, slot)
+        self.assertEqual((len(occupied), span, wide), (70, 9, False))
+        with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
+            v.read_tree(after, narrow=True)
+        # The tree volume: the narrow reader masks TREE and reads it.
+        _, _, _, _, tree = self.tree_boot(11)
+        self.assertEqual(v.read_tree(tree, narrow=True)[2:5:2], v.read_tree(tree)[2:5:2])
+        self.assertEqual(v.wide_state(*v.read_tree(tree)[2:5:2]), 0)
+        # After boot 12: the newest slot is the WIDE seal, and the narrow
+        # reader takes the other one, one generation older, same state.
+        _, _, _, sealed, _ = self.tree_boot(13)
+        generation, slot, files, _, dirs, _ = v.read_tree(sealed)
+        self.assertTrue(v.directory_slots(sealed, slot)[2])
+        narrow = v.read_tree(sealed, narrow=True)
+        self.assertEqual((narrow[0], narrow[1], narrow[2], narrow[4]), (generation - 1, 1 - slot, files, dirs))
+        with self.assertRaises(v.Corrupt):
+            v.wide_state(dict(files, **{"wide/f99": b""}), dirs)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(12, 0, 0, "nothing"), 24)[0], 3)
 
     def test_the_reader_refuses_bad_volumes(self):
         with self.assertRaisesRegex(v.Corrupt, "no valid superblock"):
