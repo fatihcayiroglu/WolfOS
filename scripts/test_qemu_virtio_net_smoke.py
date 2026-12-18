@@ -3,16 +3,16 @@ import struct
 import unittest
 
 from qemu_virtio_net_smoke import (
-    BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DHCP_XID, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
-    PING_DATA, PING_ID, PINGS, check_capture, check_evidence, frames_from_pcap, ones_complement,
-    reply, request,
+    BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DHCP_XID, DNS_LOCAL_PORT, DNS_PORT, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
+    PING_DATA, PING_ID, PINGS, check_capture, check_evidence, dns_query, dns_response, frames_from_pcap,
+    ones_complement, reply, request,
 )
 
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
-        pings=4, datagrams=24, replies=24, batch=4, rx=31, tx=31, answered=0, dropped=0,
-        in_flight=2, boot=True, extra="", msix=None, dhcp=None):
+        pings=4, datagrams=24, replies=24, batch=4, rx=32, tx=32, answered=0, dropped=0,
+        in_flight=2, boot=True, extra="", msix=None, dhcp=None, dns=None):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
         f"WOLFOS_VIRTIO_NET_BEGIN bdf=00:02.0 vendor=0x1af4 device={device} bar=4 "
@@ -22,6 +22,7 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         f"features_accepted={accepted} num_queues={queues} rx_max=256 tx_max=256 "
         f"queue_size={size}",
         dhcp if dhcp is not None else dhcp_line(),
+        dns if dns is not None else dns_line(),
         f"WOLFOS_VIRTIO_NET_OK gateway={gateway} pings={pings} datagrams={datagrams} "
         f"replies={replies} batch={batch} rx_frames={rx} tx_frames={tx} answered={answered} "
         f"ignored=0 dropped={dropped} max_tx_in_flight={in_flight} reset=1 bus_master_left=0 "
@@ -40,6 +41,12 @@ def dhcp_line(xid=DHCP_XID, address="10.0.2.15", server="10.0.2.2", netmask="255
               router="10.0.2.2", dns="10.0.2.3", lease=86400, sent=2):
     return (f"WOLFOS_VIRTIO_NET_DHCP xid={xid:#010x} address={address} server={server} "
             f"netmask={netmask} router={router} dns={dns} lease={lease} sent={sent}")
+
+
+def dns_line(id=0x5744, name="wolfos.test", server="10.0.2.2:47053", address="192.0.2.10",
+             addresses=1, aliases=1, ttl=60):
+    return (f"WOLFOS_VIRTIO_NET_DNS id={id:#06x} name={name} server={server} address={address} "
+            f"addresses={addresses} aliases={aliases} ttl={ttl}")
 
 
 def checksum(data):
@@ -117,7 +124,19 @@ def exchange():
                                ipv4(GUEST_IP, GATEWAY_IP, 17, udp(GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)))))
         frames.append(ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
                                ipv4(GATEWAY_IP, GUEST_IP, 17, udp(GATEWAY_IP, GUEST_IP, ECHO_PORT, LOCAL_PORT, reply(n)))))
+    frames += dns_frames()
     return frames
+
+
+def dns_frames(query=None, answer=None):
+    query = dns_query() if query is None else query
+    answer = dns_response(dns_query()) if answer is None else answer
+    return [
+        ethernet(GATEWAY_MAC, GUEST_MAC, b"\x08\x00",
+                 ipv4(GUEST_IP, GATEWAY_IP, 17, udp(GUEST_IP, GATEWAY_IP, DNS_LOCAL_PORT, DNS_PORT, query))),
+        ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
+                 ipv4(GATEWAY_IP, GUEST_IP, 17, udp(GATEWAY_IP, GUEST_IP, DNS_PORT, DNS_LOCAL_PORT, answer))),
+    ]
 
 
 def pcap(frames):
@@ -127,8 +146,9 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 31, "tx": 31, "answered": 0}
+COUNTS = {"rx": 32, "tx": 32, "answered": 0}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
+QUERIES = [dns_query()]
 
 
 class EvidenceTests(unittest.TestCase):
@@ -139,7 +159,7 @@ class EvidenceTests(unittest.TestCase):
         problem, counts = check_evidence(log())
         self.assertIsNone(problem)
         self.assertEqual(counts, COUNTS)
-        self.assertIsNone(check_evidence(log(rx=32, tx=32, answered=1))[0])
+        self.assertIsNone(check_evidence(log(rx=33, tx=33, answered=1))[0])
 
     def test_device_and_features(self):
         self.rejected(log(device="0x1000"))
@@ -156,8 +176,9 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(replies=23))
         self.rejected(log(datagrams=23))
         self.rejected(log(batch=1))
-        self.rejected(log(tx=32))
-        self.rejected(log(rx=25, tx=31))
+        self.rejected(log(tx=33))
+        self.rejected(log(tx=31))
+        self.rejected(log(rx=31))
         self.rejected(log(dropped=1))
         self.rejected(log(in_flight=0))
         self.rejected(log(in_flight=5))
@@ -172,10 +193,25 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(dhcp=dhcp_line(router="none")))
         self.rejected(log(dhcp=dhcp_line(dns="10.0.2.2")))
         self.rejected(log(dhcp=dhcp_line(lease=3600)))
-        self.rejected(log(dhcp=dhcp_line(sent=3), tx=32))
+        self.rejected(log(dhcp=dhcp_line(sent=3), tx=33))
         # Out of order: the lease line after the OK line.
         lines = log().splitlines()
         lines[3], lines[4] = lines[4], lines[3]
+        self.rejected("\n".join(lines) + "\n")
+
+    def test_dns_line(self):
+        self.rejected(log(dns=""))
+        self.rejected(log(dns=dns_line() + "\n" + dns_line()))
+        self.rejected(log(dns=dns_line(id=0x5745)))
+        self.rejected(log(dns=dns_line(name="wolfos.example")))
+        self.rejected(log(dns=dns_line(server="10.0.2.3:53")))
+        self.rejected(log(dns=dns_line(address="192.0.2.11")))
+        self.rejected(log(dns=dns_line(addresses=2)))
+        self.rejected(log(dns=dns_line(aliases=0)))
+        self.rejected(log(dns=dns_line(ttl=300)))
+        # The answer line after the OK line.
+        lines = log().splitlines()
+        lines[4], lines[5] = lines[5], lines[4]
         self.rejected("\n".join(lines) + "\n")
 
     def test_markers_and_order(self):
@@ -225,15 +261,15 @@ class MsixTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
-    def check(self, frames, counts=COUNTS, received=RECEIVED):
-        return check_capture(frames_from_pcap(pcap(frames)), counts, received)
+    def check(self, frames, counts=COUNTS, received=RECEIVED, queries=QUERIES):
+        return check_capture(frames_from_pcap(pcap(frames)), counts, received, queries)
 
     def test_good_capture(self):
         self.assertIsNone(self.check(exchange()))
 
     def test_counts_must_match(self):
         self.assertIsNotNone(self.check(exchange()[:-1]))
-        self.assertIsNotNone(self.check(exchange(), {"rx": 31, "tx": 32, "answered": 0}))
+        self.assertIsNotNone(self.check(exchange(), {"rx": 32, "tx": 33, "answered": 0}))
         frames = exchange()
         del frames[6]
         self.assertIsNotNone(self.check(frames))
@@ -259,7 +295,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_dhcp_capture(self):
         frames = exchange()
-        self.assertIsNotNone(self.check(frames[1:], {"rx": 31, "tx": 30, "answered": 0}))
+        self.assertIsNotNone(self.check(frames[1:], {"rx": 32, "tx": 31, "answered": 0}))
         # The ACK before the OFFER, or a second OFFER.
         swapped = list(frames)
         swapped[1], swapped[3] = swapped[3], swapped[1]
@@ -282,7 +318,33 @@ class CaptureTests(unittest.TestCase):
 
     def test_missing_answers(self):
         frames = [f for f in exchange() if not (f[6:12] == GATEWAY_MAC and f[12:14] == b"\x08\x06")]
-        self.assertIsNotNone(self.check(frames, {"rx": 30, "tx": 31, "answered": 0}))
+        self.assertIsNotNone(self.check(frames, {"rx": 31, "tx": 32, "answered": 0}))
+
+    def test_dns_capture(self):
+        good = exchange()
+        # The responder saw nothing, or two queries.
+        self.assertIsNotNone(self.check(good, queries=[]))
+        self.assertIsNotNone(self.check(good, queries=QUERIES * 2))
+        # Another id, or the answer missing.
+        other = dns_query()[:1] + b"\x45" + dns_query()[2:]
+        self.assertIsNotNone(self.check(good[:-2] + dns_frames(query=other)))
+        self.assertIsNotNone(self.check(good[:-1], {"rx": 31, "tx": 32, "answered": 0}))
+        # An answer that is not the responder's.
+        wrong = dns_response(dns_query())[:-1] + b"\x0b"
+        self.assertIsNotNone(self.check(good[:-2] + dns_frames(answer=wrong)))
+        # The query before the datagrams.
+        moved = good[:-2]
+        moved.insert(14, good[-2])
+        moved.append(good[-1])
+        self.assertIsNotNone(self.check(moved))
+
+    def test_responder_answers_only_the_query(self):
+        answer = dns_response(dns_query())
+        self.assertEqual(answer[:2], dns_query()[:2])
+        self.assertEqual(answer[-4:], bytes([192, 0, 2, 10]))
+        self.assertIsNone(dns_response(dns_query()[:-1]))
+        self.assertIsNone(dns_response(dns_query()[:-4] + b"\x00\x1c\x00\x01"))
+        self.assertIsNone(dns_response(dns_query()[:2] + b"\x81\x00" + dns_query()[4:]))
 
     def test_bad_pcap(self):
         with self.assertRaises(ValueError):

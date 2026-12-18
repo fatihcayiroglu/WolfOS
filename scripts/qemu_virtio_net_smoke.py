@@ -54,6 +54,16 @@ NETMASK = bytes([255, 255, 255, 0])
 LEASE_SECONDS = 24 * 3600
 DHCP_SENT = 2
 COOKIE = bytes([99, 130, 83, 99])
+# The validator's DNS responder, reached through the gateway like the echo
+# server, so the answer does not depend on the CI machine's resolver.
+DNS_PORT = 47053
+DNS_LOCAL_PORT = 40053
+DNS_ID = 0x5744
+DNS_NAME = "wolfos.test"
+DNS_TARGET = "host.wolfos.test"
+DNS_ADDRESS = bytes([192, 0, 2, 10])
+DNS_CNAME_TTL = 300
+DNS_A_TTL = 60
 
 FORBIDDEN = (
     "WOLFOS_VIRTIO_NET_ERROR",
@@ -96,6 +106,54 @@ DHCP = re.compile(
     r"netmask=([0-9.]+|none) router=([0-9.]+|none) dns=([0-9.]+|none) lease=([0-9]+) "
     r"sent=([0-9]+)\r?$"
 )
+
+
+DNS = re.compile(
+    r"(?m)^WOLFOS_VIRTIO_NET_DNS id=(0x[0-9a-f]{4}) name=(\S+) server=([0-9.]+):([0-9]+) "
+    r"address=([0-9.]+) addresses=([0-9]+) aliases=([0-9]+) ttl=([0-9]+)\r?$"
+)
+
+
+def dns_name(name: str) -> bytes:
+    return b"".join(bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\0"
+
+
+def dns_query() -> bytes:
+    """The one query the guest must send: recursion desired, one question,
+    the A records of DNS_NAME."""
+    return struct.pack("!HHHHHH", DNS_ID, 0x0100, 1, 0, 0, 0) + dns_name(DNS_NAME) + struct.pack("!HH", 1, 1)
+
+
+def dns_response(query: bytes) -> bytes | None:
+    """The responder's answer to `query`, or None for anything but the A
+    question for DNS_NAME. The answer uses compression the way servers do:
+    the CNAME's owner points at the question, its data is a label and a
+    pointer to the question, and the A record's owner points at that data."""
+    question = dns_name(DNS_NAME) + struct.pack("!HH", 1, 1)
+    if len(query) != 12 + len(question) or query[12:] != question:
+        return None
+    if struct.unpack("!HH", query[4:8]) != (1, 0) or query[2] & 0xF8:
+        return None
+    header = query[:2] + struct.pack("!HHHHH", 0x8180, 1, 2, 0, 0)
+    target = 12 + len(question) + 12
+    alias = b"\x04host\xc0\x0c"
+    cname = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, DNS_CNAME_TTL, len(alias)) + alias
+    a = struct.pack("!BBHHIH", 0xC0, target, 1, 1, DNS_A_TTL, 4) + DNS_ADDRESS
+    return header + question + cname + a
+
+
+def check_dns(line) -> str | None:
+    if int(line.group(1), 16) != DNS_ID or line.group(2) != DNS_NAME:
+        return f"DNS query id {line.group(1)} for {line.group(2)}, want {DNS_ID:#06x} for {DNS_NAME}"
+    if (line.group(3), int(line.group(4))) != (dotted(GATEWAY_IP), DNS_PORT):
+        return f"DNS server {line.group(3)}:{line.group(4)}, want the gateway's port {DNS_PORT}"
+    if line.group(5) != dotted(DNS_ADDRESS) or int(line.group(6)) != 1:
+        return f"DNS answer {line.group(5)} ({line.group(6)} addresses), want {dotted(DNS_ADDRESS)} alone"
+    if int(line.group(7)) != 1:
+        return f"{line.group(7)} aliases followed, want the one CNAME"
+    if int(line.group(8)) != min(DNS_CNAME_TTL, DNS_A_TTL):
+        return f"TTL {line.group(8)}, want the smallest of the records used"
+    return None
 
 
 def dotted(address: bytes) -> str:
@@ -169,7 +227,13 @@ def check_evidence(output: str, msix: bool = False):
     problem = check_dhcp(dhcp)
     if problem:
         return problem, None
-    lines = [begin, device, dhcp, ok]
+    dns, problem = one(DNS, output, "DNS")
+    if problem:
+        return problem, None
+    problem = check_dns(dns)
+    if problem:
+        return problem, None
+    lines = [begin, device, dhcp, dns, ok]
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -214,9 +278,9 @@ def check_evidence(output: str, msix: bool = False):
     rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
     if int(ok.group(10)) != 0:
         return f"{ok.group(10)} received frames dropped as malformed", None
-    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + answered:
-        return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams and answers", None
-    if rx < 2 + 1 + PINGS + DATAGRAMS:
+    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 1 + answered:
+        return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, the DNS query and answers", None
+    if rx < 2 + 1 + PINGS + DATAGRAMS + 1:
         return f"rx_frames={rx}, fewer than the replies needed", None
     if rx < 3 * QUEUE_SIZE:
         return "the receive ring did not wrap", None
@@ -359,7 +423,7 @@ def check_dhcp_capture(sent, out, back):
     return None
 
 
-def check_capture(frames, counts, received):
+def check_capture(frames, counts, received, queries):
     sent = [f for f in frames if f[6:12] == GUEST_MAC]
     # QEMU starts virtio-net promiscuous, so every frame the network
     # sends reaches the guest.
@@ -382,14 +446,19 @@ def check_capture(frames, counts, received):
     want_pings = [("icmp", 8, GUEST_IP, GATEWAY_IP, PING_ID, n, PING_DATA) for n in range(1, PINGS + 1)]
     if pings != want_pings:
         return "the guest's echo requests are not the four expected"
-    datagrams = [o for o in out[DHCP_SENT:] if o[0] == "udp"]
+    datagrams = [o for o in out[DHCP_SENT:] if o[0] == "udp" and o[4] == ECHO_PORT]
     want = [("udp", GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)) for n in range(DATAGRAMS)]
     if datagrams != want:
         return "the guest's datagrams are not the 24 expected, in order"
     for frame, item in zip(sent[DHCP_SENT:], out[DHCP_SENT:]):
         if item[0] in ("icmp", "udp") and frame[0:6] != GATEWAY_MAC:
             return "an IPv4 frame from the guest is not addressed to the gateway's MAC"
-    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS
+    asked = [o for o in out[DHCP_SENT:] if o[0] == "udp" and o[4] != ECHO_PORT]
+    if asked != [("udp", GUEST_IP, GATEWAY_IP, DNS_LOCAL_PORT, DNS_PORT, dns_query())]:
+        return "the guest's DNS traffic is not the one expected query"
+    if out.index(asked[0]) < len(out) - 1 - counts["answered"]:
+        return "the guest's DNS query is not its last frame but answers"
+    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS - 1
     if answers != counts["answered"]:
         return f"{answers} answers from the guest in the capture, the kernel says {counts['answered']}"
     if not any(b == ("arp", 2, GATEWAY_MAC, GATEWAY_IP, GUEST_IP) for b in back):
@@ -402,13 +471,22 @@ def check_capture(frames, counts, received):
         return "the 24 echo answers did not reach the guest"
     if received != [request(n) for n in range(DATAGRAMS)]:
         return f"the echo server received {len(received)} datagrams, not the 24 expected in order"
+    resolved = [b for b in back if b and b[0] == "udp" and b[3:5] == (DNS_PORT, DNS_LOCAL_PORT)]
+    if resolved != [("udp", GATEWAY_IP, GUEST_IP, DNS_PORT, DNS_LOCAL_PORT, dns_response(dns_query()))]:
+        return "the DNS responder's one answer did not reach the guest"
+    if queries != [dns_query()]:
+        return f"the DNS responder received {len(queries)} queries, not the one expected"
     return None
 
 
 class EchoServer:
-    def __init__(self):
+    """Echoes each datagram on `port` with `ECHO:` in front; with `answer`,
+    replies with what it returns instead, if anything."""
+
+    def __init__(self, port=ECHO_PORT, answer=None):
+        self.answer = answer
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", ECHO_PORT))
+        self.sock.bind(("127.0.0.1", port))
         self.sock.settimeout(0.2)
         self.received = []
         self.stopping = threading.Event()
@@ -421,7 +499,9 @@ class EchoServer:
             except socket.timeout:
                 continue
             self.received.append(data)
-            self.sock.sendto(b"ECHO:" + data, peer)
+            response = b"ECHO:" + data if self.answer is None else self.answer(data)
+            if response is not None:
+                self.sock.sendto(response, peer)
 
     def __enter__(self):
         self.thread.start()
@@ -448,11 +528,12 @@ def run(iso: Path, msix: bool = False) -> bool:
             "-object", f"filter-dump,id=d0,netdev=n0,file={capture}",
         ]
         try:
-            with EchoServer() as server:
+            with EchoServer() as server, EchoServer(DNS_PORT, dns_response) as resolver:
                 result = subprocess.run(cmd, capture_output=True, timeout=90, check=False)
                 received = list(server.received)
+                queries = list(resolver.received)
         except OSError as error:
-            print(f"FAIL: could not start the echo server or QEMU: {error}")
+            print(f"FAIL: could not start the echo server, the DNS responder or QEMU: {error}")
             return False
         except subprocess.TimeoutExpired:
             print("FAIL: virtio-net smoke timed out")
@@ -470,7 +551,7 @@ def run(iso: Path, msix: bool = False) -> bool:
             except (OSError, ValueError) as error:
                 problem = f"capture unreadable: {error}"
             else:
-                problem = check_capture(frames, counts, received)
+                problem = check_capture(frames, counts, received, queries)
         if problem is not None:
             print(f"FAIL: {problem}")
             print(result.stderr.decode(errors="replace"))
@@ -479,7 +560,7 @@ def run(iso: Path, msix: bool = False) -> bool:
         print(
             f"PASS: WolfOS's virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, learned the gateway by ARP, had 4 pings answered and 24 UDP "
-            "datagrams echoed by the host, all confirmed in QEMU's packet capture, then reset "
+            "datagrams echoed by the host, resolved wolfos.test through a CNAME to 192.0.2.10, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )
         return True

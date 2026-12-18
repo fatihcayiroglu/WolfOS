@@ -42,6 +42,7 @@ use limine::memmap::Entry;
 use x86_64::structures::paging::OffsetPageTable;
 
 use crate::dhcp;
+use crate::dns;
 use crate::ioapic_probe::{live_mapper, map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
@@ -94,6 +95,16 @@ const BATCH: usize = TX_BUFFERS;
 const DATAGRAMS: usize = ROUND_TRIPS + BATCH;
 const REQUEST_TAG: &[u8] = b"WOLFOS-NET-";
 const REPLY_TAG: &[u8] = b"ECHO:";
+/// The validator answers DNS queries on this port of the host's loopback,
+/// so the answer does not depend on the CI machine's own resolver.
+const DNS_PORT: u16 = 47053;
+const DNS_LOCAL_PORT: u16 = 40053;
+const DNS_ID: u16 = 0x5744;
+const DNS_NAME: &str = "wolfos.test";
+/// What the validator's responder gives for `DNS_NAME`: a CNAME to
+/// `host.wolfos.test`, and one A record for it.
+const DNS_ADDRESS: Ipv4Addr = Ipv4Addr([192, 0, 2, 10]);
+const DNS_ALIASES: usize = 1;
 
 /// Polls per wait. QEMU answers from its main loop, so the polling CPU
 /// only waits for another host thread.
@@ -358,6 +369,8 @@ struct Evidence {
     dhcp_xid: u32,
     dhcp_sent: u64,
     lease: Option<dhcp::Lease>,
+    /// The resolver's answer for `DNS_NAME`.
+    dns: Option<dns::Answer>,
     /// Waits that ended because an MSI-X message arrived.
     #[cfg(feature = "virtio-net-msix-smoke")]
     wakeups: u64,
@@ -499,6 +512,15 @@ impl Driver<'_> {
                     Ok(length)
                 })?;
             }
+            Handled::Datagram { from, udp }
+                if from == GATEWAY_IP && udp.source_port == DNS_PORT && udp.destination_port == DNS_LOCAL_PORT =>
+            {
+                if self.evidence.dns.is_some() {
+                    return Err("dns_answered_twice");
+                }
+                let answer = dns::Answer::parse(DNS_ID, DNS_NAME, udp.data).map_err(|_| "dns_answer_refused")?;
+                self.evidence.dns = Some(answer);
+            }
             Handled::Datagram { from, udp } => {
                 if from != GATEWAY_IP || udp.source_port != ECHO_PORT || udp.destination_port != LOCAL_PORT {
                     return Err("datagram_from_elsewhere");
@@ -577,6 +599,23 @@ impl Driver<'_> {
             let echo = net::Echo { reply: false, identifier: PING_ID, sequence, data: PING_DATA };
             let length = echo.write(&mut out[icmp..])?;
             let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_ICMP, sequence, length)?;
+            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
+        })
+    }
+
+    fn send_dns_query(&mut self, gateway: Mac) -> Result<(), &'static str> {
+        let mut buffer = [0u8; dns::HEADER + dns::MAX_NAME + 4];
+        let length = dns::query(DNS_ID, DNS_NAME, &mut buffer).map_err(|_| "dns_query")?;
+        let query = &buffer[..length];
+        let mac = self.host.mac;
+        let ip = self.host.ip;
+        self.send(|out| {
+            let data = net::ETH_HEADER + net::IPV4_HEADER + net::UDP_HEADER;
+            let length = query.len();
+            out.get_mut(data..data + length).ok_or(net::Error::NoRoom)?.copy_from_slice(query);
+            let length =
+                net::write_udp(&mut out[net::ETH_HEADER + net::IPV4_HEADER..], ip, GATEWAY_IP, DNS_LOCAL_PORT, DNS_PORT, length)?;
+            let length = net::write_ipv4(&mut out[net::ETH_HEADER..], ip, GATEWAY_IP, net::PROTO_UDP, 0x200, length)?;
             net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
         })
     }
@@ -682,6 +721,13 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
         driver.send_datagram(gateway, number)?;
     }
     driver.wait(|d| d.answered.iter().all(|seen| *seen), "no_udp_batch_answer")?;
+
+    driver.send_dns_query(gateway)?;
+    driver.wait(|d| d.evidence.dns.is_some(), "no_dns_answer")?;
+    let answer = driver.evidence.dns.ok_or("no_dns_answer")?;
+    if answer.count != 1 || answer.more || answer.addresses[0] != DNS_ADDRESS || answer.aliases != DNS_ALIASES {
+        return Err("dns_answer_unexpected");
+    }
     // Let the device finish with every transmit buffer.
     driver.wait(|d| d.tx_free.iter().all(|free| *free), "tx_not_returned")?;
     Ok(())
@@ -1007,6 +1053,20 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         Dotted(lease.dns),
         lease.seconds,
         evidence.dhcp_sent,
+    ));
+    let Some(answer) = evidence.dns else {
+        return fail("no_dns_answer");
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_VIRTIO_NET_DNS id={:#06x} name={} server={}:{} address={} addresses={} aliases={} ttl={}\n",
+        DNS_ID,
+        DNS_NAME,
+        Dotted(Some(GATEWAY_IP)),
+        DNS_PORT,
+        Dotted(Some(answer.addresses[0])),
+        answer.count,
+        answer.aliases,
+        answer.ttl,
     ));
     serial::write_fmt(format_args!(
         "WOLFOS_VIRTIO_NET_OK gateway={} pings={} datagrams={} replies={} batch={} rx_frames={} tx_frames={} answered={} ignored={} dropped={} max_tx_in_flight={} reset=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
