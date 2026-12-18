@@ -6,11 +6,13 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use limine::{memmap::Entry, mp::MpInfo};
+#[cfg(feature = "tlb-shootdown-hardware-smoke")]
 use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::InterruptStackFrame;
+#[cfg(feature = "tlb-shootdown-hardware-smoke")]
+use x86_64::structures::paging::OffsetPageTable;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
-    PhysFrame, Size4KiB, Translate,
+    FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 use crate::{ipi_layout, lapic_irq_layout, lapic_mmio, lapic_probe, pmm, serial,
@@ -115,15 +117,15 @@ fn remap_probe_page(hhdm: u64, target: u64) -> bool {
         return false;
     }
     let expected_old = if target == b { a } else { b };
-    let (cr3, _) = Cr3::read();
-    let Some(pml4_virtual) = hhdm.checked_add(cr3.start_address().as_u64())
-        .and_then(|v| VirtAddr::try_new(v).ok()) else { return false; };
-    let Ok(hhdm_virtual) = VirtAddr::try_new(hhdm) else { return false; };
-    // SAFETY: only the BSP modifies this single test PTE, with IF=0.
-    // APs are alive but do not access the probe except inside directed IPI
-    // handlers; no IPI is sent until this remap is fully published.
-    let table = unsafe { &mut *pml4_virtual.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(table, hhdm_virtual) };
+    // SAFETY: `hhdm` is Limine's offset. Only the BSP changes the tables,
+    // with IF=0, and builds no other mapper while this one lives. The APs
+    // are alive but touch the probe page only inside the directed IPI
+    // handler, which runs INVLPG on it first. The BSP remaps only after every
+    // AP acknowledged the previous round, and sends no IPI until this remap
+    // is published, so no handler is mid-read; CR3 does not change.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
+        return false;
+    };
     let va = VirtAddr::new(PROBE_VA);
     let page = Page::<Size4KiB>::containing_address(va);
     let Ok((old, flush)) = mapper.unmap(page) else { return false; };
@@ -249,13 +251,12 @@ pub fn prepare_bsp(bsp_id: u32, hhdm: u64, entries: &[&Entry], cpus: &[&MpInfo])
     }
     let Some(base) = lapic_probe::bsp_mmio_base(bsp_id) else { return false; };
     if !lapic_mmio::safe_mmio_region(base, entries) { return false; }
-    let (cr3, _) = Cr3::read();
-    let Some(pml4) = hhdm.checked_add(cr3.start_address().as_u64())
-        .and_then(|a| VirtAddr::try_new(a).ok()) else { return false; };
-    let Ok(hhdm_va) = VirtAddr::try_new(hhdm) else { return false; };
-    // SAFETY: exclusive page-table access on BSP with APs not yet started.
-    let table = unsafe { &mut *pml4.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(table, hhdm_va) };
+    // SAFETY: `hhdm` is Limine's offset. The APs are not started yet, so the
+    // BSP has the tables to itself; this function builds no other mapper
+    // while this one lives.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
+        return false;
+    };
     let address = VirtAddr::new(VA);
     if mapper.translate_addr(address).is_some() { return false; }
     let page = Page::<Size4KiB>::containing_address(address);

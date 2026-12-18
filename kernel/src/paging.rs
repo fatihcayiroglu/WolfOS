@@ -40,6 +40,15 @@ fn hhdm_virtual(hhdm_offset: u64, physical: u64) -> Option<VirtAddr> {
     VirtAddr::try_new(address).ok()
 }
 
+/// Why [`live_mapper_checked`] built no mapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveMapperError {
+    /// `hhdm` plus the PML4 address in CR3 overflows or is not canonical.
+    Root,
+    /// `hhdm` itself is not a canonical address.
+    Offset,
+}
+
 /// The live kernel page tables: the PML4 that CR3 names, reached through
 /// Limine's HHDM at `hhdm`. None if either address is not canonical. This is
 /// the shared builder for a mapper over the live tables (ADR-0225).
@@ -60,14 +69,27 @@ fn hhdm_virtual(hhdm_offset: u64, physical: u64) -> Option<VirtAddr> {
 /// lifetime is `'static`, and the rules above are what keep the borrow
 /// unique.
 pub(crate) unsafe fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    // SAFETY: the caller upholds the contract above, which is the same one.
+    unsafe { live_mapper_checked(hhdm) }.ok()
+}
+
+/// [`live_mapper`], for callers that report a bad root address and a bad
+/// HHDM offset separately (ADR-0228). The root is checked first.
+///
+/// # Safety
+/// The same contract as [`live_mapper`].
+pub(crate) unsafe fn live_mapper_checked(
+    hhdm: u64,
+) -> Result<OffsetPageTable<'static>, LiveMapperError> {
     let (root, _) = Cr3::read();
-    let root_virtual = hhdm_virtual(hhdm, root.start_address().as_u64())?;
-    let offset = VirtAddr::try_new(hhdm).ok()?;
+    let root_virtual = hhdm_virtual(hhdm, root.start_address().as_u64())
+        .ok_or(LiveMapperError::Root)?;
+    let offset = VirtAddr::try_new(hhdm).map_err(|_| LiveMapperError::Offset)?;
     // SAFETY: the HHDM maps the live PML4 and the tables below it, and the
     // caller guarantees no one else reads or writes them meanwhile.
     let pml4 = unsafe { &mut *root_virtual.as_mut_ptr::<PageTable>() };
     // SAFETY: as above; every physical frame is at `hhdm + physical`.
-    Some(unsafe { OffsetPageTable::new(pml4, offset) })
+    Ok(unsafe { OffsetPageTable::new(pml4, offset) })
 }
 
 pub fn mapping_roundtrip(hhdm_offset: u64) -> bool {

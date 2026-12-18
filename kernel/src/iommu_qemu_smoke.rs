@@ -12,9 +12,8 @@ use limine::memmap::{
     Entry, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
     MEMMAP_EXECUTABLE_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_USABLE,
 };
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame,
     Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
@@ -1896,17 +1895,22 @@ pub fn verify(
         return false;
     }
 
-    let (cr3_frame, _) = Cr3::read();
-    let Some(pml4_va) = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())
-    else {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_cr3");
-        return false;
-    };
-    let Some(hhdm_va) = VirtAddr::try_new(hhdm).ok() else {
-        serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_hhdm");
-        return false;
+    // SAFETY: `hhdm` is Limine's offset. Boot is still BSP-only and the
+    // tables are changed only by this CPU; interrupts stay disabled except
+    // for short interrupt windows, whose handlers count and EOI and touch no
+    // page table. Nothing this
+    // function calls while the mapper lives builds another one: helpers that
+    // map take this mapper, and PCI configuration uses port I/O.
+    let mut mapper = match unsafe { crate::paging::live_mapper_checked(hhdm) } {
+        Ok(mapper) => mapper,
+        Err(crate::paging::LiveMapperError::Root) => {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_cr3");
+            return false;
+        }
+        Err(crate::paging::LiveMapperError::Offset) => {
+            serial::write_line("WOLFOS_QEMU_IOMMU_FAIL invalid_hhdm");
+            return false;
+        }
     };
     let Some(hhdm_register_va) = hhdm
         .checked_add(register_base)
@@ -1923,10 +1927,6 @@ pub fn verify(
         return false;
     };
 
-    // SAFETY: boot remains BSP-only with interrupts disabled. CR3 and the
-    // HHDM provide the active page-table root and its RAM-only offset.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
     if mapper.translate_addr(VirtAddr::new(TEST_SLOT)).is_some()
         || mapper.translate_addr(VirtAddr::new(EDU_TEST_SLOT)).is_some()
         || mapper.translate_addr(VirtAddr::new(LAPIC_SLOT)).is_some()
