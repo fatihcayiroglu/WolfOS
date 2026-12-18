@@ -15,8 +15,7 @@
 use core::arch::{asm, global_asm};
 use core::cell::UnsafeCell;
 use limine::mp::MpInfo;
-use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::{Mapper, OffsetPageTable, Page, PageTable, Size4KiB, Translate};
+use x86_64::structures::paging::{Mapper, OffsetPageTable, Page, Size4KiB, Translate};
 use x86_64::VirtAddr;
 use crate::smp::MAX_BOOT_CPUS;
 
@@ -90,15 +89,15 @@ pub struct GuardReport {
     pub first_refusal: Option<GuardRefusal>,
 }
 
-/// BSP only, IF=0, before any AP is started and after every slot it will
-/// use has been prepared. Removes each listed slot's guard page from the
+/// BSP only, IF=0, before any AP is started, holding no mapper over the
+/// live page tables, and after every slot it will use has been prepared. Removes each listed slot's guard page from the
 /// active page tables and reads back that the guard is gone and the stack's
 /// first and last pages are still mapped. A slot that cannot be guarded keeps
 /// only its canary; the report says so.
 pub fn install_guards(hhdm_offset: u64, slots: impl Iterator<Item = usize>) -> GuardReport {
     let mut report = GuardReport { slots: 0, guarded: 0, first_refusal: None };
-    // SAFETY: only the BSP runs; no AP has been started (see `active_mapper`).
-    let Some(mut mapper) = (unsafe { active_mapper(hhdm_offset) }) else {
+    // SAFETY: only the BSP runs; no AP has been started (see `live_mapper`).
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm_offset) }) else {
         report.first_refusal = Some(GuardRefusal::BadSlot);
         return report;
     };
@@ -114,36 +113,19 @@ pub fn install_guards(hhdm_offset: u64, slots: impl Iterator<Item = usize>) -> G
     report
 }
 
-/// The active kernel page tables, reached through Limine's HHDM.
-///
-/// # Safety
-/// The caller is the only CPU that can walk or cache the entries it will
-/// change (BSP, IF=0, no AP started), and holds no other live mapper.
-unsafe fn active_mapper(hhdm_offset: u64) -> Option<OffsetPageTable<'static>> {
-    let (root, _) = Cr3::read();
-    let root_virtual = hhdm_offset
-        .checked_add(root.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    // SAFETY: Limine's HHDM maps the active PML4 and every page-table page
-    // below it; exclusivity is the caller's contract.
-    Some(unsafe {
-        OffsetPageTable::new(&mut *root_virtual.as_mut_ptr::<PageTable>(), VirtAddr::new(hhdm_offset))
-    })
-}
-
 /// Remove the 4 KiB guard page directly below one stack of `stack_size`
 /// bytes and read back that the guard is gone and the stack's first and
 /// last bytes still translate (ADR-0138, ADR-0145).
 ///
 /// # Safety
-/// As for `active_mapper`, and the guard page holds no live data.
+/// As for `crate::paging::live_mapper`, and the guard page holds no live data.
 pub(crate) unsafe fn guard_below_stack(
     hhdm_offset: u64,
     guard: usize,
     stack_size: usize,
 ) -> Result<(), GuardRefusal> {
     // SAFETY: forwarded caller contract.
-    let mut mapper = unsafe { active_mapper(hhdm_offset) }.ok_or(GuardRefusal::BadSlot)?;
+    let mut mapper = unsafe { crate::paging::live_mapper(hhdm_offset) }.ok_or(GuardRefusal::BadSlot)?;
     guard_region(&mut mapper, guard, stack_size)
 }
 

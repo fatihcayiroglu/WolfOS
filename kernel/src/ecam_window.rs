@@ -10,9 +10,8 @@
 
 use core::ptr::read_volatile;
 use limine::memmap::Entry;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
+    Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -66,7 +65,9 @@ impl ExtConfigRead for MappedFunction {
 /// Map one function's ECAM page, run `read` on it, and unmap it.
 ///
 /// Boot processor only, with interrupts disabled: it is the sole
-/// page-table writer and the slot is not shared.
+/// page-table writer and the slot is not shared. The caller must hold no
+/// mapper over the live page tables while it calls this (the rules of
+/// `crate::paging::live_mapper`); this is not checked by the compiler.
 pub fn with_function<R>(
     hhdm: u64,
     entries: &[&Entry],
@@ -90,18 +91,12 @@ pub fn with_function<R>(
     if !aperture_is_not_ram(physical, PAGE_BYTES, entries) {
         return Err(EcamError::OverlapsRam);
     }
-    let (cr3_frame, _) = Cr3::read();
-    let (Some(pml4_va), Ok(hhdm_va)) = (
-        hhdm.checked_add(cr3_frame.start_address().as_u64())
-            .and_then(|address| VirtAddr::try_new(address).ok()),
-        VirtAddr::try_new(hhdm),
-    ) else {
+    // SAFETY: interrupts are disabled (checked above) and only the BSP
+    // changes the page tables; holding no other mapper is this function's
+    // documented caller obligation.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return Err(EcamError::InvalidCr3);
     };
-    // SAFETY: CR3 is the live root, reachable through Limine's HHDM; only
-    // the BSP runs and it is the sole page-table writer at this point.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
 
     let alias = hhdm
         .checked_add(physical)

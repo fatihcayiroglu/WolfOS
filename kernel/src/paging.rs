@@ -40,20 +40,43 @@ fn hhdm_virtual(hhdm_offset: u64, physical: u64) -> Option<VirtAddr> {
     VirtAddr::try_new(address).ok()
 }
 
+/// The live kernel page tables: the PML4 that CR3 names, reached through
+/// Limine's HHDM at `hhdm`. None if either address is not canonical. This is
+/// the shared builder for a mapper over the live tables (ADR-0225).
+///
+/// # Safety
+/// While the returned mapper lives:
+/// - no other reference to the PML4 or any page-table page below it may be
+///   live: not a second mapper from here, not one built inline, not a raw
+///   `&mut PageTable`;
+/// - this CPU is the only one that changes the tables, and neither its own
+///   interrupt or exception handlers nor another CPU change them;
+/// - no other CPU uses an entry while this CPU changes it, or after this
+///   CPU removes it without a TLB shootdown;
+/// - CR3 does not change.
+///
+/// `hhdm` must be Limine's HHDM offset, which maps the PML4 and every
+/// page-table page below it for the life of the kernel; that is why the
+/// lifetime is `'static`, and the rules above are what keep the borrow
+/// unique.
+pub(crate) unsafe fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+    let (root, _) = Cr3::read();
+    let root_virtual = hhdm_virtual(hhdm, root.start_address().as_u64())?;
+    let offset = VirtAddr::try_new(hhdm).ok()?;
+    // SAFETY: the HHDM maps the live PML4 and the tables below it, and the
+    // caller guarantees no one else reads or writes them meanwhile.
+    let pml4 = unsafe { &mut *root_virtual.as_mut_ptr::<PageTable>() };
+    // SAFETY: as above; every physical frame is at `hhdm + physical`.
+    Some(unsafe { OffsetPageTable::new(pml4, offset) })
+}
+
 pub fn mapping_roundtrip(hhdm_offset: u64) -> bool {
-    let (pml4_frame, _) = Cr3::read();
-    let Some(pml4_virt) = hhdm_virtual(hhdm_offset, pml4_frame.start_address().as_u64()) else {
+    // SAFETY: early, single-core serialized initialization with external
+    // IRQs masked; the mapper is dropped before boot continues.
+    let Some(mut mapper) = (unsafe { live_mapper(hhdm_offset) }) else {
         serial::write_line("WOLFOS_PAGING_ERROR invalid HHDM pointer");
         return false;
     };
-
-    // SAFETY: Limine's HHDM maps the active CR3 PML4; this is early,
-    // single-core serialized initialization with external IRQs masked.
-    // The offset mapper is dropped before boot continues.
-    let pml4 = unsafe { &mut *(pml4_virt.as_mut_ptr::<PageTable>()) };
-    // SAFETY: HHDM maps all physical frames supplied by Limine and PMM,
-    // and all required page-table pages for this mapping.
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, VirtAddr::new(hhdm_offset)) };
 
     let target = VirtAddr::new(TEST_VIRTUAL_ADDRESS);
     let page = Page::<Size4KiB>::containing_address(target);

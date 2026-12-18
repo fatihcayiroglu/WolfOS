@@ -1111,7 +1111,9 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     if bar0 == 0 || bar0 % PAGE != 0 {
         return fail("bar0_not_assigned");
     }
-    let Some(mut mapper) = driver::mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return fail("invalid_cr3_or_hhdm");
     };
     let pages = [

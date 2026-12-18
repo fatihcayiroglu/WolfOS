@@ -33,9 +33,6 @@
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
@@ -88,18 +85,6 @@ fn fail(reason: &str) -> bool {
 fn none<T>(reason: &str) -> Option<T> {
     fail(reason);
     None
-}
-
-pub(crate) fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: CR3 is the live root reachable through the HHDM; the BSP runs
-    // alone with interrupts disabled and is the only page-table writer.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
 }
 
 /// The controller's register page and doorbell page.
@@ -786,7 +771,9 @@ pub(crate) fn session<T>(
     if bar0 == 0 || bar0 % PAGE_BYTES as u64 != 0 {
         return none("bar0_not_assigned");
     }
-    let Some(mut mapper) = mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return none("invalid_cr3_or_hhdm");
     };
     if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, REGISTER_SLOT, bar0) {

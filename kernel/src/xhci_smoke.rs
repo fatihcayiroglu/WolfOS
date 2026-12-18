@@ -65,10 +65,8 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
 use limine::memmap::Entry;
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::InterruptStackFrame;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
+use x86_64::structures::paging::OffsetPageTable;
 
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::graphical_line_editor::LineEditor;
@@ -175,18 +173,6 @@ fn device_role(device: usize, frame: usize) -> usize {
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_XHCI_ERROR reason={}\n", reason));
     false
-}
-
-fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: CR3 is the live root reachable through the HHDM; the BSP runs
-    // alone with interrupts disabled and is the only page-table writer.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
 }
 
 fn page_of(offset: usize) -> u64 {
@@ -2864,7 +2850,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     if msix_cap.enabled() || find_msi(&config).is_ok_and(|msi| msi.enabled()) {
         return fail("message_interrupts_already_enabled");
     }
-    let Some(mut mapper) = mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return fail("invalid_cr3_or_hhdm");
     };
     // Memory decoding on (firmware normally leaves it on) before the first

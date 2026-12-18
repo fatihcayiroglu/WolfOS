@@ -46,7 +46,7 @@ use x86_64::structures::paging::OffsetPageTable;
 use crate::dhcp;
 use crate::dns;
 use crate::entropy;
-use crate::ioapic_probe::{live_mapper, map_device_page, unmap_device_page};
+use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
 use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
@@ -1010,7 +1010,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         Err(reason) => return fail(reason),
     };
     let original_command = u16::from_le_bytes([config[4], config[5]]);
-    let Some(mut mapper) = live_mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return fail("invalid_cr3_or_hhdm");
     };
     let mut mapped = [false; BAR_PAGES];

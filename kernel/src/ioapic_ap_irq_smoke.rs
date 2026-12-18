@@ -29,10 +29,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use limine::{memmap::Entry, mp::MpInfo};
-use x86_64::VirtAddr;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::InterruptStackFrame;
-use x86_64::structures::paging::{OffsetPageTable, PageTable};
 
 use crate::ioapic_layout::{
     IOAPIC_REDIRECTION_MASKED, IOAPIC_REDIRECTION_PENDING, IOAPIC_REDIRECTION_REMOTE_IRR, IsaRoute,
@@ -153,20 +150,6 @@ fn fail(reason: &str) -> bool {
         reason
     ));
     false
-}
-
-/// The live page tables. The BSP is the only page-table writer; the APs
-/// are spinning in `secondary_run` and never touch the I/O APIC slot.
-fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
-    let (cr3_frame, _) = Cr3::read();
-    let pml4_va = hhdm
-        .checked_add(cr3_frame.start_address().as_u64())
-        .and_then(|address| VirtAddr::try_new(address).ok())?;
-    let hhdm_va = VirtAddr::try_new(hhdm).ok()?;
-    // SAFETY: CR3 is the live root reachable through the HHDM, and only the
-    // BSP edits page tables while this proof runs.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    Some(unsafe { OffsetPageTable::new(pml4, hhdm_va) })
 }
 
 fn ap_indices<'a>(cpus: &'a [&'a MpInfo], bsp_id: u32) -> impl Iterator<Item = (usize, u32)> + 'a {
@@ -327,7 +310,10 @@ fn map_and_run(bsp_id: u32, hhdm: u64, entries: &[&Entry], cpus: &[&MpInfo]) -> 
     }
     let ioapic_address = u64::from(unit.declaration.address);
     let ioapic_page = ioapic_address & !(PAGE_BYTES - 1);
-    let Some(mut mapper) = mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs spin in
+    // `secondary_run` and never touch the I/O APIC slot; no other mapper
+    // is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         fail("invalid_cr3_or_hhdm");
         return None;
     };

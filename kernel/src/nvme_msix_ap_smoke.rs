@@ -975,7 +975,11 @@ fn map_and_run(hhdm: u64, entries: &[&Entry], homes: Homes) -> Option<Outcome> {
         return None;
     }
     let original_command = u16::from_le_bytes([config[4], config[5]]);
-    let Some(mut mapper) = core_driver::mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables, and no other mapper is
+    // live. The APs use the doorbell slot only after the BSP mapped it and
+    // stop before `IO_LIVE` is cleared; the BSP unmaps it only after that
+    // (see the module doc).
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         fail("invalid_cr3_or_hhdm");
         return None;
     };

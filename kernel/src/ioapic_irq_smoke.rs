@@ -94,7 +94,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     let ioapic_address = u64::from(unit.declaration.address);
     let ioapic_page = ioapic_address & !(PAGE_BYTES - 1);
 
-    let Some(mut mapper) = lapic::mapper(hhdm) else {
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return fail("invalid_cr3_or_hhdm");
     };
     let lapic_base = match lapic::map(&mut mapper, hhdm, entries, bsp_lapic_id) {

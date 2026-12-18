@@ -12,9 +12,8 @@
 use core::cell::Cell;
 use core::ptr::read_volatile;
 use limine::memmap::Entry;
-use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{
-    Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
+    Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -47,7 +46,9 @@ pub enum BarWindowError {
 /// Read the dword at `physical` through a transient read-only UC mapping.
 ///
 /// Boot processor only, with interrupts disabled: it is the sole
-/// page-table writer and the slot is not shared.
+/// page-table writer and the slot is not shared. The caller must hold no
+/// mapper over the live page tables while it calls this (the rules of
+/// `crate::paging::live_mapper`); this is not checked by the compiler.
 pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, BarWindowError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(BarWindowError::InterruptsEnabled);
@@ -63,18 +64,12 @@ pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, Bar
     if !aperture_is_not_ram(page_base, PAGE_BYTES, entries) {
         return Err(BarWindowError::OverlapsRam);
     }
-    let (cr3_frame, _) = Cr3::read();
-    let (Some(pml4_va), Ok(hhdm_va)) = (
-        hhdm.checked_add(cr3_frame.start_address().as_u64())
-            .and_then(|address| VirtAddr::try_new(address).ok()),
-        VirtAddr::try_new(hhdm),
-    ) else {
+    // SAFETY: interrupts are disabled (checked above) and only the BSP
+    // changes the page tables; holding no other mapper is this function's
+    // documented caller obligation.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
         return Err(BarWindowError::InvalidCr3);
     };
-    // SAFETY: CR3 is the live root, reachable through Limine's HHDM; only
-    // the BSP runs and it is the sole page-table writer at this point.
-    let pml4 = unsafe { &mut *pml4_va.as_mut_ptr::<PageTable>() };
-    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_va) };
 
     let alias = hhdm
         .checked_add(page_base)
@@ -142,6 +137,8 @@ pub(crate) struct KernelMmioRead<'a> {
 
 #[allow(dead_code)]
 impl<'a> KernelMmioRead<'a> {
+    /// Each read goes through `read_u32`, so its caller obligation holds for
+    /// as long as this reader is used: no mapper over the live page tables.
     pub(crate) fn new(hhdm: u64, entries: &'a [&'a Entry]) -> Self {
         Self { hhdm, entries, rollback: Cell::new(false), reads: Cell::new(0) }
     }
