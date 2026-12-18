@@ -290,6 +290,14 @@ pub fn initialize_secondary(index: usize) -> bool {
         unsafe { idt[0x80].set_handler_addr(crate::ap_ring3_hardware_smoke::migration_address())
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3); }
     }
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    if ring3_target {
+        // SAFETY: this separate vector saves the same architectural
+        // frame as INT80, but tags entry as a local hardware IRQ.
+        unsafe { idt[crate::ap_ring3_hardware_smoke::TIMER_VECTOR]
+            .set_handler_addr(crate::ap_ring3_hardware_smoke::timer_address()); }
+        idt[0xff].set_handler_fn(crate::ap_ring3_hardware_smoke::timer_spurious);
+    }
     // The isolated directed-IPI QEMU flavor installs two external vectors
     // only on secondary CPUs. Its handler EOIs the *receiving* local APIC.
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
