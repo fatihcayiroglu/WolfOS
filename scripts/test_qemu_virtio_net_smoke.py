@@ -11,7 +11,7 @@ from qemu_virtio_net_smoke import (
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
-        pings=4, datagrams=24, replies=24, batch=4, rx=32, tx=32, answered=0, dropped=0,
+        pings=4, datagrams=24, replies=24, batch=4, rx=34, tx=34, answered=0, dropped=0,
         in_flight=2, boot=True, extra="", msix=None, dhcp=None, dns=None):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
@@ -38,9 +38,11 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
 
 
 def dhcp_line(xid=DHCP_XID, address="10.0.2.15", server="10.0.2.2", netmask="255.255.255.0",
-              router="10.0.2.2", dns="10.0.2.3", lease=86400, sent=2):
+              router="10.0.2.2", dns="10.0.2.3", lease=86400, t1=43200, t2=75600, renewed_at=43200,
+              rebound_at=118801, extended=2, sent=4):
     return (f"WOLFOS_VIRTIO_NET_DHCP xid={xid:#010x} address={address} server={server} "
-            f"netmask={netmask} router={router} dns={dns} lease={lease} sent={sent}")
+            f"netmask={netmask} router={router} dns={dns} lease={lease} t1={t1} t2={t2} "
+            f"renewed_at={renewed_at} rebound_at={rebound_at} extended={extended} sent={sent}")
 
 
 def dns_line(id=0x5744, name="wolfos.test", server="10.0.2.2:47053", address="192.0.2.10",
@@ -82,10 +84,11 @@ def udp(src, dst, sport, dport, data):
     return bytes(body)
 
 
-def bootp(op, kind, your=b"\0" * 4, options=b"", xid=DHCP_XID, mac=GUEST_MAC):
+def bootp(op, kind, your=b"\0" * 4, options=b"", xid=DHCP_XID, mac=GUEST_MAC, ciaddr=b"\0" * 4):
     fixed = bytearray(236)
     fixed[0:3] = bytes([op, 1, 6])
     fixed[4:8] = xid.to_bytes(4, "big")
+    fixed[12:16] = ciaddr
     fixed[16:20] = your
     fixed[28:34] = mac
     message = bytes(fixed) + COOKIE + bytes([53, 1, kind]) + options + b"\xff"
@@ -98,16 +101,33 @@ SERVER_OPTIONS = (bytes([54, 4]) + GATEWAY_IP + bytes([1, 4]) + NETMASK + bytes(
                   + bytes([6, 4]) + DHCP_DNS + bytes([51, 4, 0, 1, 0x51, 0x80]))
 
 
-def dhcp_frames():
+def renewal(mac=GATEWAY_MAC, destination=GATEWAY_IP, options=PARAMS, ciaddr=GUEST_IP, source=GUEST_IP):
+    """The guest's DHCPREQUEST extending its lease."""
+    message = bootp(1, 3, options=options, ciaddr=ciaddr)
+    return ethernet(mac, GUEST_MAC, b"\x08\x00", ipv4(source, destination, 17, udp(source, destination, 68, 67, message)))
+
+
+def ack():
+    return ethernet(BROADCAST, GATEWAY_MAC, b"\x08\x00",
+                    ipv4(GATEWAY_IP, ALL, 17, udp(GATEWAY_IP, ALL, 67, 68, bootp(2, 5, GUEST_IP, SERVER_OPTIONS))))
+
+
+def dhcp_frames(renew=None, rebind=None):
     request = bytes([50, 4]) + GUEST_IP + bytes([54, 4]) + GATEWAY_IP + PARAMS
     return [
         ethernet(BROADCAST, GUEST_MAC, b"\x08\x00", ipv4(ANY, ALL, 17, udp(ANY, ALL, 68, 67, bootp(1, 1, options=PARAMS)))),
         ethernet(BROADCAST, GATEWAY_MAC, b"\x08\x00",
                  ipv4(GATEWAY_IP, ALL, 17, udp(GATEWAY_IP, ALL, 67, 68, bootp(2, 2, GUEST_IP, SERVER_OPTIONS)))),
         ethernet(BROADCAST, GUEST_MAC, b"\x08\x00", ipv4(ANY, ALL, 17, udp(ANY, ALL, 68, 67, bootp(1, 3, options=request)))),
-        ethernet(BROADCAST, GATEWAY_MAC, b"\x08\x00",
-                 ipv4(GATEWAY_IP, ALL, 17, udp(GATEWAY_IP, ALL, 67, 68, bootp(2, 5, GUEST_IP, SERVER_OPTIONS)))),
+        ack(),
+        renewal() if renew is None else renew,
+        ack(),
+        renewal(mac=BROADCAST, destination=ALL) if rebind is None else rebind,
+        ack(),
     ]
+
+
+D = len(dhcp_frames())
 
 
 def exchange():
@@ -146,7 +166,7 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 32, "tx": 32, "answered": 0}
+COUNTS = {"rx": 34, "tx": 34, "answered": 0}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
 QUERIES = [dns_query()]
 
@@ -159,7 +179,7 @@ class EvidenceTests(unittest.TestCase):
         problem, counts = check_evidence(log())
         self.assertIsNone(problem)
         self.assertEqual(counts, COUNTS)
-        self.assertIsNone(check_evidence(log(rx=33, tx=33, answered=1))[0])
+        self.assertIsNone(check_evidence(log(rx=35, tx=35, answered=1))[0])
 
     def test_device_and_features(self):
         self.rejected(log(device="0x1000"))
@@ -176,9 +196,9 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(replies=23))
         self.rejected(log(datagrams=23))
         self.rejected(log(batch=1))
+        self.rejected(log(tx=35))
         self.rejected(log(tx=33))
-        self.rejected(log(tx=31))
-        self.rejected(log(rx=31))
+        self.rejected(log(rx=33))
         self.rejected(log(dropped=1))
         self.rejected(log(in_flight=0))
         self.rejected(log(in_flight=5))
@@ -194,6 +214,13 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(dhcp=dhcp_line(dns="10.0.2.2")))
         self.rejected(log(dhcp=dhcp_line(lease=3600)))
         self.rejected(log(dhcp=dhcp_line(sent=3), tx=33))
+        self.rejected(log(dhcp=dhcp_line(sent=5), tx=35))
+        self.rejected(log(dhcp=dhcp_line(t1=86400)))
+        self.rejected(log(dhcp=dhcp_line(t2=75601)))
+        self.rejected(log(dhcp=dhcp_line(renewed_at=0)))
+        self.rejected(log(dhcp=dhcp_line(rebound_at=118800)))
+        self.rejected(log(dhcp=dhcp_line(extended=1)))
+        self.rejected(log(dhcp=dhcp_line().replace(" t1=43200", "")))
         # Out of order: the lease line after the OK line.
         lines = log().splitlines()
         lines[3], lines[4] = lines[4], lines[3]
@@ -269,9 +296,9 @@ class CaptureTests(unittest.TestCase):
 
     def test_counts_must_match(self):
         self.assertIsNotNone(self.check(exchange()[:-1]))
-        self.assertIsNotNone(self.check(exchange(), {"rx": 32, "tx": 33, "answered": 0}))
+        self.assertIsNotNone(self.check(exchange(), {"rx": 34, "tx": 35, "answered": 0}))
         frames = exchange()
-        del frames[6]
+        del frames[D + 2]
         self.assertIsNotNone(self.check(frames))
 
     def test_bad_checksums_are_caught(self):
@@ -281,21 +308,21 @@ class CaptureTests(unittest.TestCase):
         frames[-2] = bytes(bad)
         self.assertIsNotNone(self.check(frames))
         frames = exchange()
-        bad = bytearray(frames[6])
+        bad = bytearray(frames[D + 2])
         bad[14 + 8] = 63  # TTL changed without fixing the header checksum
-        frames[6] = bytes(bad)
+        frames[D + 2] = bytes(bad)
         self.assertIsNotNone(self.check(frames))
 
     def test_order_and_content(self):
         frames = exchange()
-        frames[4], frames[6] = frames[6], frames[4]
+        frames[D], frames[D + 2] = frames[D + 2], frames[D]
         self.assertIsNotNone(self.check(frames))
         self.assertIsNotNone(self.check(exchange(), received=RECEIVED[1:]))
         self.assertIsNotNone(self.check(exchange(), received=RECEIVED[::-1]))
 
     def test_dhcp_capture(self):
         frames = exchange()
-        self.assertIsNotNone(self.check(frames[1:], {"rx": 32, "tx": 31, "answered": 0}))
+        self.assertIsNotNone(self.check(frames[1:], {"rx": 34, "tx": 33, "answered": 0}))
         # The ACK before the OFFER, or a second OFFER.
         swapped = list(frames)
         swapped[1], swapped[3] = swapped[3], swapped[1]
@@ -316,9 +343,45 @@ class CaptureTests(unittest.TestCase):
         bad[0] = GATEWAY_MAC + frames[0][6:]
         self.assertIsNotNone(self.check(bad))
 
+    def test_renewal_and_rebinding_capture(self):
+        self.assertIsNone(self.check(exchange()))
+        rebind = renewal(mac=BROADCAST, destination=ALL)
+        bad_renewals = [
+            # Broadcast, as only the rebinding may be.
+            renewal(mac=BROADCAST, destination=ALL),
+            # To the gateway's address but not its MAC, or the other way.
+            renewal(mac=BROADCAST),
+            renewal(destination=ALL),
+            # From 0.0.0.0, without ciaddr, or naming the address and server
+            # as only a request for an offer does.
+            renewal(source=ANY),
+            renewal(ciaddr=ANY),
+            renewal(options=bytes([50, 4]) + GUEST_IP + PARAMS),
+            renewal(options=bytes([54, 4]) + GATEWAY_IP + PARAMS),
+        ]
+        for renew in bad_renewals:
+            self.assertIsNotNone(self.check(dhcp_frames(renew=renew) + exchange()[D:]))
+        for rebind in (renewal(), renewal(mac=BROADCAST), renewal(mac=BROADCAST, destination=ALL, ciaddr=ANY)):
+            self.assertIsNotNone(self.check(dhcp_frames(rebind=rebind) + exchange()[D:]))
+        # A renewal or rebinding QEMU did not answer.
+        frames = exchange()
+        del frames[D - 1]
+        self.assertIsNotNone(self.check(frames, {"rx": 33, "tx": 34, "answered": 0}))
+        frames = exchange()
+        del frames[5]
+        self.assertIsNotNone(self.check(frames, {"rx": 33, "tx": 34, "answered": 0}))
+        # The rebinding sent before the renewal was answered.
+        frames = exchange()
+        frames[5], frames[6] = frames[6], frames[5]
+        self.assertIsNotNone(self.check(frames))
+        # Only three DHCP messages from the guest.
+        frames = exchange()
+        del frames[D - 2:D]
+        self.assertIsNotNone(self.check(frames, {"rx": 33, "tx": 33, "answered": 0}))
+
     def test_missing_answers(self):
         frames = [f for f in exchange() if not (f[6:12] == GATEWAY_MAC and f[12:14] == b"\x08\x06")]
-        self.assertIsNotNone(self.check(frames, {"rx": 31, "tx": 32, "answered": 0}))
+        self.assertIsNotNone(self.check(frames, {"rx": 33, "tx": 34, "answered": 0}))
 
     def test_dns_capture(self):
         good = exchange()
@@ -328,13 +391,13 @@ class CaptureTests(unittest.TestCase):
         # Another id, or the answer missing.
         other = dns_query()[:1] + b"\x45" + dns_query()[2:]
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(query=other)))
-        self.assertIsNotNone(self.check(good[:-1], {"rx": 31, "tx": 32, "answered": 0}))
+        self.assertIsNotNone(self.check(good[:-1], {"rx": 33, "tx": 34, "answered": 0}))
         # An answer that is not the responder's.
         wrong = dns_response(dns_query())[:-1] + b"\x0b"
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(answer=wrong)))
         # The query before the datagrams.
         moved = good[:-2]
-        moved.insert(14, good[-2])
+        moved.insert(D + 10, good[-2])
         moved.append(good[-1])
         self.assertIsNotNone(self.check(moved))
 

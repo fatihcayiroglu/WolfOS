@@ -5,7 +5,9 @@ The validator starts a UDP echo server on 127.0.0.1:47011, then boots the
 virtio-net-smoke kernel with one modern (non-transitional) virtio-net-pci
 device on QEMU's user-mode network and a packet capture of that network.
 The kernel must find the device, negotiate VERSION_1 and MAC only, build
-one receive and one transmit queue, ask the gateway's Ethernet address
+one receive and one transmit queue, lease its address from QEMU's DHCP
+server and renew and rebind that lease on its own clock, ask the gateway's
+Ethernet address
 with ARP, ping the gateway four times, and send 24 UDP datagrams to the
 gateway's port 47011, which QEMU forwards to the echo server; the last
 four go out before any answer is read. Every answer must come back. The
@@ -52,7 +54,16 @@ DHCP_XID = int.from_bytes(b"WO" + GUEST_MAC[4:], "big")
 DHCP_DNS = bytes([10, 0, 2, 3])
 NETMASK = bytes([255, 255, 255, 0])
 LEASE_SECONDS = 24 * 3600
-DHCP_SENT = 2
+# QEMU names no T1 or T2, so the client takes FreeBSD dhclient's defaults
+# (refs/freebsd-14.1/sbin-dhclient-dhclient.c, dhcpack): half the lease,
+# and seven quarters of that. Its own clock reads 0 at the first lease; the
+# kernel hands it T1, then the renewed lease's T2 plus one second.
+RENEW_SECONDS = LEASE_SECONDS // 2
+REBIND_SECONDS = RENEW_SECONDS // 4 * 7
+RENEWED_AT = RENEW_SECONDS
+REBOUND_AT = RENEWED_AT + REBIND_SECONDS + 1
+# DISCOVER, REQUEST, the renewal and the rebinding; each answered once.
+DHCP_SENT = 4
 COOKIE = bytes([99, 130, 83, 99])
 # The validator's DNS responder, reached through the gateway like the echo
 # server, so the answer does not depend on the CI machine's resolver.
@@ -104,6 +115,7 @@ OK = re.compile(
 DHCP = re.compile(
     r"(?m)^WOLFOS_VIRTIO_NET_DHCP xid=(0x[0-9a-f]{8}) address=([0-9.]+) server=([0-9.]+) "
     r"netmask=([0-9.]+|none) router=([0-9.]+|none) dns=([0-9.]+|none) lease=([0-9]+) "
+    r"t1=([0-9]+) t2=([0-9]+) renewed_at=([0-9]+) rebound_at=([0-9]+) extended=([0-9]+) "
     r"sent=([0-9]+)\r?$"
 )
 
@@ -169,8 +181,14 @@ def check_dhcp(line) -> str | None:
             line.group(i) for i in range(2, 7))
     if int(line.group(7)) != LEASE_SECONDS:
         return f"lease of {line.group(7)} s, want QEMU's {LEASE_SECONDS}"
-    if int(line.group(8)) != DHCP_SENT:
-        return f"{line.group(8)} DHCP messages sent, want a discover and a request"
+    times = [int(line.group(i)) for i in range(8, 12)]
+    if times != [RENEW_SECONDS, REBIND_SECONDS, RENEWED_AT, REBOUND_AT]:
+        return f"lease times t1, t2, renewed_at, rebound_at are {times}, want " + str(
+            [RENEW_SECONDS, REBIND_SECONDS, RENEWED_AT, REBOUND_AT])
+    if int(line.group(12)) != 2:
+        return f"the lease was extended {line.group(12)} times, want a renewal and a rebinding"
+    if int(line.group(13)) != DHCP_SENT:
+        return f"{line.group(13)} DHCP messages sent, want a discover, a request, a renewal and a rebinding"
     return None
 
 
@@ -280,7 +298,7 @@ def check_evidence(output: str, msix: bool = False):
         return f"{ok.group(10)} received frames dropped as malformed", None
     if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 1 + answered:
         return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, the DNS query and answers", None
-    if rx < 2 + 1 + PINGS + DATAGRAMS + 1:
+    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 1:
         return f"rx_frames={rx}, fewer than the replies needed", None
     if rx < 3 * QUEUE_SIZE:
         return "the receive ring did not wrap", None
@@ -374,8 +392,8 @@ def classify(frame: bytes):
 
 
 def dhcp_message(item):
-    """(op, xid, chaddr, yiaddr, {option: value}) of a classified UDP item on
-    the DHCP ports, else None."""
+    """(op, xid, chaddr, yiaddr, {option: value}, ciaddr) of a classified UDP
+    item on the DHCP ports, else None."""
     if item is None or item[0] != "udp" or {item[3], item[4]} != {67, 68}:
         return None
     data = item[5]
@@ -392,22 +410,33 @@ def dhcp_message(item):
         at += 2 + data[at + 1]
     if at >= len(data):
         return None
-    return data[0], int.from_bytes(data[4:8], "big"), data[28:34], data[16:20], options
+    return data[0], int.from_bytes(data[4:8], "big"), data[28:34], data[16:20], options, data[12:16]
 
 
-def check_dhcp_capture(sent, out, back):
-    """The guest's first two frames are its broadcast DISCOVER and REQUEST;
-    QEMU's OFFER and ACK for the same address reach it in that order."""
-    want = [(1, {}), (3, {50: GUEST_IP, 54: GATEWAY_IP})]
-    for frame, item, (kind, extra) in zip(sent, out, want):
+def check_dhcp_capture(sent, out, back, ordered):
+    """The guest's first four frames are its DHCP messages: DISCOVER and
+    REQUEST broadcast from 0.0.0.0; the renewal sent to the gateway alone,
+    from the leased address, which it names only in ciaddr; the rebinding
+    broadcast from that address. QEMU's OFFER and three ACKs for the same
+    address reach it in that order, each before the guest's next message."""
+    selecting = (BROADCAST, bytes(4), b"\xff" * 4, bytes(4))
+    want = [
+        (1, {}, selecting),
+        (3, {50: GUEST_IP, 54: GATEWAY_IP}, selecting),
+        (3, {50: None, 54: None}, (GATEWAY_MAC, GUEST_IP, GATEWAY_IP, GUEST_IP)),
+        (3, {50: None, 54: None}, (BROADCAST, GUEST_IP, b"\xff" * 4, GUEST_IP)),
+    ]
+    if len(out) < len(want):
+        return "the guest sent fewer frames than its DHCP messages"
+    for frame, item, (kind, extra, (mac, source, destination, ciaddr)) in zip(sent, out, want):
         message = dhcp_message(item)
-        if frame[0:6] != BROADCAST or message is None:
-            return "the guest's first two frames are not its broadcast DHCP messages"
-        if item[1:5] != (bytes(4), b"\xff" * 4, 68, 67):
-            return "a DHCP message from the guest is not from 0.0.0.0:68 to 255.255.255.255:67"
-        op, xid, chaddr, yiaddr, options = message
-        if (op, xid, chaddr, yiaddr) != (1, DHCP_XID, GUEST_MAC, bytes(4)):
-            return "a DHCP message from the guest has the wrong op, xid or hardware address"
+        if message is None:
+            return "the guest's first four frames are not its DHCP messages"
+        if (frame[0:6], item[1], item[2], item[3], item[4]) != (mac, source, destination, 68, 67):
+            return f"the guest's DHCP message type {kind} is not addressed as it must be"
+        op, xid, chaddr, yiaddr, options, sent_ciaddr = message
+        if (op, xid, chaddr, yiaddr, sent_ciaddr) != (1, DHCP_XID, GUEST_MAC, bytes(4), ciaddr):
+            return "a DHCP message from the guest has the wrong op, xid, hardware address or ciaddr"
         if options.get(53) != bytes([kind]) or any(options.get(k) != v for k, v in extra.items()):
             return f"the guest's DHCP message type {kind} does not carry what it must"
     answers = []
@@ -415,11 +444,20 @@ def check_dhcp_capture(sent, out, back):
         message = dhcp_message(item)
         if message is None or item[3:5] != (67, 68):
             continue
-        op, xid, chaddr, yiaddr, options = message
+        op, xid, chaddr, yiaddr, options, _ = message
         if (op, xid, chaddr) == (2, DHCP_XID, GUEST_MAC) and item[1] == GATEWAY_IP:
             answers.append((options.get(53), yiaddr, options.get(54)))
-    if answers != [(b"\x02", GUEST_IP, GATEWAY_IP), (b"\x05", GUEST_IP, GATEWAY_IP)]:
-        return f"QEMU's DHCP answers to the guest are not one OFFER then one ACK: {answers}"
+    ack = (b"\x05", GUEST_IP, GATEWAY_IP)
+    if answers != [(b"\x02", GUEST_IP, GATEWAY_IP), ack, ack, ack]:
+        return f"QEMU's DHCP answers to the guest are not one OFFER then three ACKs: {answers}"
+    exchange = []
+    for item in ordered:
+        message = dhcp_message(item)
+        if message is not None and message[1:3] == (DHCP_XID, GUEST_MAC):
+            exchange.append((message[0], message[4].get(53)))
+    request = [(1, b"\x03"), (2, b"\x05")]
+    if exchange != [(1, b"\x01"), (2, b"\x02")] + request * 3:
+        return "the guest's DHCP messages and QEMU's answers do not alternate, each message answered before the next"
     return None
 
 
@@ -436,7 +474,7 @@ def check_capture(frames, counts, received, queries):
     if any(item is None for item in out):
         return "a frame from the guest is malformed or has a bad checksum"
     back = [classify(f) for f in delivered]
-    problem = check_dhcp_capture(sent, out, back)
+    problem = check_dhcp_capture(sent, out, back, [classify(f) for f in frames])
     if problem:
         return problem
     if len(out) <= DHCP_SENT or sent[DHCP_SENT][0:6] != BROADCAST or out[DHCP_SENT] != (
@@ -559,7 +597,7 @@ def run(iso: Path, msix: bool = False) -> bool:
         how = "driven by MSI-X messages, " if msix else ""
         print(
             f"PASS: WolfOS's virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
-            "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, learned the gateway by ARP, had 4 pings answered and 24 UDP "
+            "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, renewed and rebound the lease, learned the gateway by ARP, had 4 pings answered and 24 UDP "
             "datagrams echoed by the host, resolved wolfos.test through a CNAME to 192.0.2.10, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )

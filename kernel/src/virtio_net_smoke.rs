@@ -13,7 +13,9 @@
 //!   generation and sets DRIVER_OK,
 //! - leases its address from QEMU's DHCP server with `dhcp::Client`
 //!   (ADR-0216); until the lease is bound the host owns no address and
-//!   answers nothing,
+//!   answers nothing. It then renews the lease by unicast at T1 and
+//!   rebinds it by broadcast after T2 (ADR-0218), handing the client those
+//!   times instead of waiting hours for them,
 //! - asks QEMU's user-mode network for its gateway's address with ARP,
 //!   pings the gateway, and sends UDP datagrams to the gateway's port that
 //!   QEMU forwards to the host, each answered by the validator's echo
@@ -369,6 +371,11 @@ struct Evidence {
     dhcp_xid: u32,
     dhcp_sent: u64,
     lease: Option<dhcp::Lease>,
+    /// Acknowledgements that extended the lease, and the client times at
+    /// which the renewal and the rebinding were sent.
+    dhcp_extended: u64,
+    renewed_at: u64,
+    rebound_at: u64,
     /// The resolver's answer for `DNS_NAME`.
     dns: Option<dns::Answer>,
     /// Waits that ended because an MSI-X message arrived.
@@ -384,6 +391,9 @@ struct Driver<'a> {
     tx_free: [bool; TX_BUFFERS],
     host: Host,
     dhcp: dhcp::Client,
+    /// The DHCP client's clock: 0 for the first lease, then the times the
+    /// proof hands it for the renewal and the rebinding.
+    dhcp_now: u64,
     evidence: Evidence,
     /// Echo replies seen, by sequence number.
     pinged: [bool; PINGS as usize + 1],
@@ -477,21 +487,25 @@ impl Driver<'_> {
     }
 
     fn handle(&mut self, frame: &[u8]) -> Result<(), &'static str> {
-        if self.evidence.lease.is_none() {
-            let mut out = [0u8; dhcp::FRAME_BYTES];
-            match self.dhcp.handle(frame, &mut out) {
-                dhcp::Step::Ignored => {}
-                dhcp::Step::Dropped(_) => {
-                    self.evidence.dropped += 1;
-                    return Ok(());
-                }
-                dhcp::Step::Send(length) => return self.send_dhcp(&out[..length]),
-                dhcp::Step::Bound(lease) => {
-                    self.evidence.lease = Some(lease);
-                    return Ok(());
-                }
-                dhcp::Step::Refused => return Err("dhcp_refused"),
+        // While bound the client ignores every frame; it reads only the
+        // answers it waits for.
+        let mut out = [0u8; dhcp::FRAME_BYTES];
+        match self.dhcp.handle(self.dhcp_now, frame, &mut out) {
+            dhcp::Step::Ignored => {}
+            dhcp::Step::Dropped(_) => {
+                self.evidence.dropped += 1;
+                return Ok(());
             }
+            dhcp::Step::Send(length) => return self.send_dhcp(&out[..length]),
+            dhcp::Step::Bound(lease) => {
+                if self.evidence.lease.is_some() {
+                    self.evidence.dhcp_extended += 1;
+                }
+                self.evidence.lease = Some(lease);
+                return Ok(());
+            }
+            dhcp::Step::Refused => return Err("dhcp_refused"),
+            dhcp::Step::Expired => return Err("dhcp_expired"),
         }
         if let Some(sequence) = echo_reply(frame, self.host.mac) {
             if sequence == 0 || sequence > PINGS || self.pinged[usize::from(sequence)] {
@@ -690,7 +704,7 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
     // The address comes from QEMU's DHCP server, not from this file: the
     // host owns no address, and answers nothing, until the lease is bound.
     let mut discover = [0u8; dhcp::FRAME_BYTES];
-    let length = driver.dhcp.discover(&mut discover).map_err(|_| "dhcp_discover")?;
+    let length = driver.dhcp.discover(driver.dhcp_now, &mut discover).map_err(|_| "dhcp_discover")?;
     driver.send_dhcp(&discover[..length])?;
     driver.wait(|d| d.evidence.lease.is_some(), "no_dhcp_lease")?;
     let lease = driver.evidence.lease.ok_or("no_dhcp_lease")?;
@@ -698,6 +712,39 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
         return Err("dhcp_lease_unexpected");
     }
     driver.host.ip = lease.address;
+
+    // The lease's later life, on the client's own clock: bound at 0, it
+    // renews with the granting server at T1 and, that answered, rebinds
+    // with any server just after the new T2. QEMU answers both, so each
+    // is sent once.
+    let mut out = [0u8; dhcp::FRAME_BYTES];
+    driver.evidence.renewed_at = u64::from(lease.renew_seconds);
+    driver.dhcp_now = driver.evidence.renewed_at;
+    let dhcp::Step::Send(length) = driver.dhcp.poll(driver.dhcp_now, 0, &mut out) else {
+        return Err("dhcp_no_renewal");
+    };
+    if driver.dhcp.state() != dhcp::State::Renewing(lease) {
+        return Err("dhcp_not_renewing");
+    }
+    driver.send_dhcp(&out[..length])?;
+    driver.wait(|d| d.evidence.dhcp_extended == 1, "no_dhcp_renewal")?;
+    let renewed = driver.evidence.lease.ok_or("no_dhcp_lease")?;
+    if driver.dhcp.bound_at() != driver.evidence.renewed_at || renewed != lease {
+        return Err("dhcp_renewal_unexpected");
+    }
+    driver.evidence.rebound_at = driver.dhcp.bound_at() + u64::from(renewed.rebind_seconds) + 1;
+    driver.dhcp_now = driver.evidence.rebound_at;
+    let dhcp::Step::Send(length) = driver.dhcp.poll(driver.dhcp_now, 0, &mut out) else {
+        return Err("dhcp_no_rebinding");
+    };
+    if driver.dhcp.state() != dhcp::State::Rebinding(renewed) {
+        return Err("dhcp_not_rebinding");
+    }
+    driver.send_dhcp(&out[..length])?;
+    driver.wait(|d| d.evidence.dhcp_extended == 2, "no_dhcp_rebinding")?;
+    if driver.evidence.lease != Some(lease) || driver.dhcp.bound_at() != driver.evidence.rebound_at {
+        return Err("dhcp_rebinding_unexpected");
+    }
 
     driver.send_arp_request()?;
     driver.wait(|d| d.host.neighbours.lookup(GATEWAY_IP).is_some(), "no_arp_reply")?;
@@ -797,6 +844,7 @@ fn run(
         tx_free: [true; TX_BUFFERS],
         host: Host::new(mac, Ipv4Addr::UNSPECIFIED),
         dhcp: dhcp::Client::new(mac, evidence.dhcp_xid),
+        dhcp_now: 0,
         evidence: core::mem::take(evidence),
         pinged: [false; PINGS as usize + 1],
         answered: [false; DATAGRAMS],
@@ -1044,7 +1092,7 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         return fail("no_dhcp_lease");
     };
     serial::write_fmt(format_args!(
-        "WOLFOS_VIRTIO_NET_DHCP xid={:#010x} address={} server={} netmask={} router={} dns={} lease={} sent={}\n",
+        "WOLFOS_VIRTIO_NET_DHCP xid={:#010x} address={} server={} netmask={} router={} dns={} lease={} t1={} t2={} renewed_at={} rebound_at={} extended={} sent={}\n",
         evidence.dhcp_xid,
         Dotted(Some(lease.address)),
         Dotted(Some(lease.server)),
@@ -1052,6 +1100,11 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         Dotted(lease.router),
         Dotted(lease.dns),
         lease.seconds,
+        lease.renew_seconds,
+        lease.rebind_seconds,
+        evidence.renewed_at,
+        evidence.rebound_at,
+        evidence.dhcp_extended,
         evidence.dhcp_sent,
     ));
     let Some(answer) = evidence.dns else {
