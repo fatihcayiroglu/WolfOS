@@ -33,7 +33,6 @@ use crate::{
     user_elf_page_tables::TableBuffers,
     interrupts, kernel_half_shadow, pmm, serial,
     process_lifecycle::ProcessState,
-    tlb_shootdown::ShootdownBarrier,
     process_table::{ProcessTableCell, TableError},
     user_ring_entry::{self, Ring3Entry},
     user_syscall_abi::{self, Outcome, UserSyscallFrame},
@@ -528,14 +527,13 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
     else { fail("no_unused_user_pml4") };
     let base = (slot as u64) << 39;
     let code = base + plan.entry;
-    let text_va = base + text.page_start;
     let stack_va = base + launch.stack_page;
     let user_top = stack_va + PAGE;
     if user_ring_entry::validate(Ring3Entry {
         rip: code, user_rsp: user_top, kernel_rsp0: rsp0,
         user_cs, user_ss, rflags: 2,
     }).is_err() { fail("entry_contract") }
-    let kernel_idx = ((crate::kmain as usize as u64 >> 39) & 511) as usize;
+    let kernel_idx = ((crate::kmain as *const () as usize as u64 >> 39) & 511) as usize;
     let hhdm_idx = ((hhdm >> 39) & 511) as usize;
     if kernel_idx < 256 || hhdm_idx < 256
         || source[kernel_idx] & PRESENT == 0
@@ -1189,7 +1187,7 @@ fn finish_exited(pid: u64, exit_status: u32, active: u64) -> ! {
     // TLB acknowledgment.
     #[cfg(not(feature = "user-elf-smp-ipi-retire-smoke"))]
     {
-        let mut barrier = ShootdownBarrier::<1>::new(pid)
+        let mut barrier = crate::tlb_shootdown::ShootdownBarrier::<1>::new(pid)
             .unwrap_or_else(|_| fail("retire_tlb_barrier_identity"));
         let round = live.owner.begin_retirement_shootdown(&mut barrier, 1)
             .unwrap_or_else(|_| fail("retire_tlb_owner_publication"));
@@ -1703,7 +1701,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(
         // or write RX text; validate actual live four-level PTEs.
         let mut rejected = [0xa5u8; 1];
         if crate::user_copy::copy_from(
-            active, crate::kmain as usize as u64, &mut rejected,
+            active, crate::kmain as *const () as usize as u64, &mut rejected,
             private_pte, private_byte
         ) != Err(crate::user_copy::CopyError::InvalidRange)
             || rejected != [0xa5]

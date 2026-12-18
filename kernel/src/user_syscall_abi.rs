@@ -13,6 +13,7 @@
 //! kernel SYSCALL/SYSRET instruction, syscall MSRs, scheduling or real
 //! processes are implemented. This is an intentionally tiny teaching ABI.
 
+#[cfg(test)]
 use core::mem::{align_of, offset_of, size_of};
 
 pub const SYS_WOLFOS_ID: u64 = 1;

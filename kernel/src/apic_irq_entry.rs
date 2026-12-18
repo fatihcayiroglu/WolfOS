@@ -72,18 +72,18 @@ unsafe extern "C" {
 }
 
 pub fn address() -> VirtAddr {
-    VirtAddr::new(wolfos_apic_irq_entry as usize as u64)
+    VirtAddr::new(wolfos_apic_irq_entry as *const () as usize as u64)
 }
 
 
-/// Isolated QEMU-only ABI stress function. It sets ALL 15 GPRs to distinct
-/// sentinel values, performs no function calls and never voluntarily yields.
-/// Real APIC IRQs must save and restore every register before returning via
-/// IRETQ. Only stack-persistent callee-saved registers are changed around
-/// the call; their original values are restored before returning to Rust.
-///
-/// The Rust IRQ callback validates all fifteen register words against the
-/// constants below; an IRQ sees PROBE_ACTIVE only after initialization.
+// Isolated QEMU-only ABI stress function. It sets ALL 15 GPRs to distinct
+// sentinel values, performs no function calls and never voluntarily yields.
+// Real APIC IRQs must save and restore every register before returning via
+// IRETQ. Only stack-persistent callee-saved registers are changed around
+// the call; their original values are restored before returning to Rust.
+//
+// The Rust IRQ callback validates all fifteen register words against the
+// constants below; an IRQ sees PROBE_ACTIVE only after initialization.
 global_asm!(
     ".section .text",
     ".global wolfos_apic_gpr_probe",
@@ -145,15 +145,15 @@ pub unsafe fn run_gpr_probe() -> bool {
 }
 
 
-/// Separate from the timer IRQ entry. BSP IF=0, runs only once after
-/// generation-safe retirement and initialization of the recycled slot.
-/// Saves the *ordinary* BSP SysV callee-saved context so a finished worker
-/// can switch back from its own stack using context_switch::switch_raw.
-/// Then restores all 15 GPRs from the validated, synthesized x86-64 frame,
-/// and IRETQs directly into the NEW task generation with IF=1.
-///
-/// No task-to-task scheduling occurs here. The APIC IRQ timer will interrupt
-/// this single recycled worker and return to its SAME frame (ACTIVE=false).
+// Separate from the timer IRQ entry. BSP IF=0, runs only once after
+// generation-safe retirement and initialization of the recycled slot.
+// Saves the *ordinary* BSP SysV callee-saved context so a finished worker
+// can switch back from its own stack using context_switch::switch_raw.
+// Then restores all 15 GPRs from the validated, synthesized x86-64 frame,
+// and IRETQs directly into the NEW task generation with IF=1.
+//
+// No task-to-task scheduling occurs here. The APIC IRQ timer will interrupt
+// this single recycled worker and return to its SAME frame (ACTIVE=false).
 #[cfg(feature = "apic-preempt-smoke")]
 global_asm!(
     ".section .text",
@@ -211,7 +211,7 @@ unsafe extern "C" {
 
 #[cfg(feature = "apic-preempt-smoke")]
 pub fn recycled_entry_address() -> u64 {
-    wolfos_recycled_frame_entry_probe as usize as u64
+    wolfos_recycled_frame_entry_probe as *const () as usize as u64
 }
 
 /// # Safety

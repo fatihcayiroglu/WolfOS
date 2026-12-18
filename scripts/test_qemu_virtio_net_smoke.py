@@ -3,7 +3,7 @@ import struct
 import unittest
 
 from qemu_virtio_net_smoke import (
-    BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DNS_PORT, DNS_PORT_HIGH, DNS_PORT_LOW, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
+    timed_packets, BROADCAST, COOKIE, DATAGRAMS, DHCP_DNS, DNS_PORT, DNS_PORT_HIGH, DNS_PORT_LOW, NETMASK, ECHO_PORT, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, GUEST_MAC, LOCAL_PORT,
     PING_DATA, PING_ID, PINGS, check_capture, check_evidence, dns_query, dns_response, frames_from_pcap,
     ones_complement, reply, request,
 )
@@ -17,7 +17,7 @@ ENTROPY = "WOLFOS_ENTROPY source=rdseed fallback=rdrand self_test=8 seeded_bits=
 
 def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         accepted="0x0000000100000020", queues=3, size=8, gateway="52:55:0a:00:02:02",
-        pings=4, datagrams=24, replies=24, batch=4, rx=34, tx=34, answered=0, dropped=0,
+        pings=4, datagrams=24, replies=24, batch=4, rx=36, tx=39, answered=0, dropped=0,
         in_flight=2, boot=True, extra="", msix=None, dhcp=None, dns=None, entropy=ENTROPY):
     lines = [
         "WOLFOS_SMP_OK cpus=2",
@@ -29,6 +29,7 @@ def log(device="0x1041", mac="52:54:00:12:34:56", offered="0x0000000179bf8064",
         f"features_accepted={accepted} num_queues={queues} rx_max=256 tx_max=256 "
         f"queue_size={size}",
         dhcp if dhcp is not None else dhcp_line(),
+        "WOLFOS_DNS_TIMED clock=hpet retry=2 timeout=2 cancelled=1 late_rejected=1",
         dns if dns is not None else dns_line(),
         f"WOLFOS_VIRTIO_NET_OK gateway={gateway} pings={pings} datagrams={datagrams} "
         f"replies={replies} batch={batch} rx_frames={rx} tx_frames={tx} answered={answered} "
@@ -151,6 +152,9 @@ def exchange():
                                ipv4(GUEST_IP, GATEWAY_IP, 17, udp(GUEST_IP, GATEWAY_IP, LOCAL_PORT, ECHO_PORT, request(n)))))
         frames.append(ethernet(GUEST_MAC, GATEWAY_MAC, b"\x08\x00",
                                ipv4(GATEWAY_IP, GUEST_IP, 17, udp(GATEWAY_IP, GUEST_IP, ECHO_PORT, LOCAL_PORT, reply(n)))))
+    for _, src, dst, sport, dport, data in timed_packets(DNS_ID, DNS_LOCAL_PORT):
+        macs = (GATEWAY_MAC, GUEST_MAC) if src == GUEST_IP else (GUEST_MAC, GATEWAY_MAC)
+        frames.append(ethernet(*macs, b"\x08\x00", ipv4(src, dst, 17, udp(src, dst, sport, dport, data))))
     frames += dns_frames()
     return frames
 
@@ -173,7 +177,7 @@ def pcap(frames):
     return out
 
 
-COUNTS = {"rx": 34, "tx": 34, "answered": 0, "entropy": "rdseed", "fallback": "rdrand", "fallbacks": 0,
+COUNTS = {"rx": 36, "tx": 39, "answered": 0, "entropy": "rdseed", "fallback": "rdrand", "fallbacks": 0,
           "xid": DHCP_XID, "dns_id": DNS_ID, "dns_port": DNS_LOCAL_PORT}
 RECEIVED = [request(n) for n in range(DATAGRAMS)]
 QUERIES = [dns_query(DNS_ID)]
@@ -187,7 +191,7 @@ class EvidenceTests(unittest.TestCase):
         problem, counts = check_evidence(log())
         self.assertIsNone(problem)
         self.assertEqual(counts, COUNTS)
-        self.assertIsNone(check_evidence(log(rx=35, tx=35, answered=1))[0])
+        self.assertIsNone(check_evidence(log(rx=37, tx=40, answered=1))[0])
 
     def test_device_and_features(self):
         self.rejected(log(device="0x1000"))
@@ -204,9 +208,9 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(replies=23))
         self.rejected(log(datagrams=23))
         self.rejected(log(batch=1))
-        self.rejected(log(tx=35))
-        self.rejected(log(tx=33))
-        self.rejected(log(rx=33))
+        self.rejected(log(tx=40))
+        self.rejected(log(tx=38))
+        self.rejected(log(rx=35))
         self.rejected(log(dropped=1))
         self.rejected(log(in_flight=0))
         self.rejected(log(in_flight=5))
@@ -220,8 +224,8 @@ class EvidenceTests(unittest.TestCase):
         self.rejected(log(dhcp=dhcp_line(router="none")))
         self.rejected(log(dhcp=dhcp_line(dns="10.0.2.2")))
         self.rejected(log(dhcp=dhcp_line(lease=3600)))
-        self.rejected(log(dhcp=dhcp_line(sent=3), tx=33))
-        self.rejected(log(dhcp=dhcp_line(sent=5), tx=35))
+        self.rejected(log(dhcp=dhcp_line(sent=3), tx=38))
+        self.rejected(log(dhcp=dhcp_line(sent=5), tx=40))
         self.rejected(log(dhcp=dhcp_line(t1=86400)))
         self.rejected(log(dhcp=dhcp_line(t2=75601)))
         self.rejected(log(dhcp=dhcp_line(renewed_at=0)))
@@ -232,6 +236,14 @@ class EvidenceTests(unittest.TestCase):
         lines = log().splitlines()
         lines[4], lines[5] = lines[5], lines[4]
         self.rejected("\n".join(lines) + "\n")
+
+    def test_timed_proof_is_required_once(self):
+        good = log()
+        marker = next(line for line in good.splitlines() if line.startswith("WOLFOS_DNS_TIMED"))
+        self.rejected(good.replace(marker, ""))
+        self.rejected(good + marker + "\n")
+        for field in ("retry=2", "timeout=2", "cancelled=1", "late_rejected=1", "clock=hpet"):
+            self.rejected(good.replace(field, "invalid"))
 
     def test_dns_line(self):
         self.rejected(log(dns=""))
@@ -342,7 +354,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_counts_must_match(self):
         self.assertIsNotNone(self.check(exchange()[:-1]))
-        self.assertIsNotNone(self.check(exchange(), dict(COUNTS, rx=34, tx=35)))
+        self.assertIsNotNone(self.check(exchange(), dict(COUNTS, rx=36, tx=40)))
         frames = exchange()
         del frames[D + 2]
         self.assertIsNotNone(self.check(frames))
@@ -368,7 +380,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_dhcp_capture(self):
         frames = exchange()
-        self.assertIsNotNone(self.check(frames[1:], dict(COUNTS, rx=34, tx=33)))
+        self.assertIsNotNone(self.check(frames[1:], dict(COUNTS, rx=36, tx=38)))
         # The ACK before the OFFER, or a second OFFER.
         swapped = list(frames)
         swapped[1], swapped[3] = swapped[3], swapped[1]
@@ -412,10 +424,10 @@ class CaptureTests(unittest.TestCase):
         # A renewal or rebinding QEMU did not answer.
         frames = exchange()
         del frames[D - 1]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=33, tx=34)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
         frames = exchange()
         del frames[5]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=33, tx=34)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
         # The rebinding sent before the renewal was answered.
         frames = exchange()
         frames[5], frames[6] = frames[6], frames[5]
@@ -423,7 +435,7 @@ class CaptureTests(unittest.TestCase):
         # Only three DHCP messages from the guest.
         frames = exchange()
         del frames[D - 2:D]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=33, tx=33)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=38)))
 
     def test_capture_must_use_the_drawn_values(self):
         # A capture is checked against the values the kernel's lines name: the
@@ -450,7 +462,24 @@ class CaptureTests(unittest.TestCase):
 
     def test_missing_answers(self):
         frames = [f for f in exchange() if not (f[6:12] == GATEWAY_MAC and f[12:14] == b"\x08\x06")]
-        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=33, tx=34)))
+        self.assertIsNotNone(self.check(frames, dict(COUNTS, rx=35, tx=39)))
+
+    def test_timed_wire_counts_and_port_wrap(self):
+        packets = list(timed_packets(65535, 65535))
+        self.assertEqual([p[3:5] for p in packets], [
+            (49152, 47054), (49152, 47054), (47054, 49152),
+            (49153, 47054), (49153, 47054), (49154, 47054), (47054, 49154)])
+        self.assertEqual([int.from_bytes(p[5][:2], "big") for p in packets], [0, 0, 0, 1, 1, 2, 2])
+        self.assertEqual(packets[2][5][-4:], bytes([192, 0, 2, 42]))
+
+    def test_cannot_reverse_or_substitute_dns_packets(self):
+        for left, right in [(-2, -1), (-4, -3), (-8, -7), (-6, -4)]:
+            frames = exchange()
+            frames[left], frames[right] = frames[right], frames[left]
+            self.assertIsNotNone(self.check(frames))
+        frames = exchange()
+        frames[-8] = frames[-6]
+        self.assertIsNotNone(self.check(frames))
 
     def test_dns_capture(self):
         good = exchange()
@@ -460,7 +489,7 @@ class CaptureTests(unittest.TestCase):
         # Another id, or the answer missing.
         other = dns_query(DNS_ID)[:1] + b"\x45" + dns_query(DNS_ID)[2:]
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(query=other)))
-        self.assertIsNotNone(self.check(good[:-1], dict(COUNTS, rx=33, tx=34)))
+        self.assertIsNotNone(self.check(good[:-1], dict(COUNTS, rx=35, tx=39)))
         # An answer that is not the responder's.
         wrong = dns_response(dns_query(DNS_ID))[:-1] + b"\x0b"
         self.assertIsNotNone(self.check(good[:-2] + dns_frames(answer=wrong)))

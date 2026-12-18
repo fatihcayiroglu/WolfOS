@@ -70,6 +70,8 @@ DHCP_SENT = 4
 COOKIE = bytes([99, 130, 83, 99])
 # The validator's DNS responder, reached through the gateway like the echo
 # server, so the answer does not depend on the CI machine's resolver.
+DIRECT_PORT = 47054
+TIMED = re.compile(r"(?m)^WOLFOS_DNS_TIMED clock=hpet retry=2 timeout=2 cancelled=1 late_rejected=1\r?$")
 DNS_PORT = 47053
 # The query's id and source port come from the kernel's generator and are
 # named on the DNS line; the port from the dynamic range (RFC 6335).
@@ -164,6 +166,23 @@ def dns_response(query: bytes) -> bytes | None:
     cname = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, DNS_CNAME_TTL, len(alias)) + alias
     a = struct.pack("!BBHHIH", 0xC0, target, 1, 1, DNS_A_TTL, 4) + DNS_ADDRESS
     return header + question + cname + a
+
+
+def direct_answer(query):
+    return (query[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + query[12:]
+            + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([192, 0, 2, 42]))
+
+
+def timed_packets(identifier, port):
+    for case in (1, 2, 3):
+        local = DNS_PORT_LOW + (port - DNS_PORT_LOW + case) % 16384
+        query = dns_query((identifier + case) & 65535)
+        request_packet = ("udp", GUEST_IP, GATEWAY_IP, local, DIRECT_PORT, query)
+        yield request_packet
+        if case != 3:
+            yield request_packet
+        if case != 2:
+            yield ("udp", GATEWAY_IP, GUEST_IP, DIRECT_PORT, local, direct_answer(query))
 
 
 def check_dns(line) -> str | None:
@@ -273,7 +292,10 @@ def check_evidence(output: str, msix: bool = False):
     problem = check_dns(dns)
     if problem:
         return problem, None
-    lines = [entropy, begin, device, dhcp, dns, ok]
+    timed, problem = one(TIMED, output, "timed DNS")
+    if problem or output.count("WOLFOS_DNS_TIMED") != 1:
+        return "missing or duplicate timed DNS proof", None
+    lines = [entropy, begin, device, dhcp, timed, dns, ok]
     if msix:
         interrupts, problem = one(MSIX, output, "MSIX")
         if problem:
@@ -318,9 +340,9 @@ def check_evidence(output: str, msix: bool = False):
     rx, tx, answered = (int(ok.group(i)) for i in (6, 7, 8))
     if int(ok.group(10)) != 0:
         return f"{ok.group(10)} received frames dropped as malformed", None
-    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 1 + answered:
-        return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, the DNS query and answers", None
-    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 1:
+    if tx != DHCP_SENT + 1 + PINGS + DATAGRAMS + 6 + answered:
+        return f"tx_frames={tx} does not match DHCP, the ARP request, pings, datagrams, six DNS queries and answers", None
+    if rx < DHCP_SENT + 1 + PINGS + DATAGRAMS + 3:
         return f"rx_frames={rx}, fewer than the replies needed", None
     if rx < 3 * QUEUE_SIZE:
         return "the receive ring did not wrap", None
@@ -519,11 +541,18 @@ def check_capture(frames, counts, received, queries):
             return "an IPv4 frame from the guest is not addressed to the gateway's MAC"
     query, port = dns_query(counts["dns_id"]), counts["dns_port"]
     asked = [o for o in out[DHCP_SENT:] if o[0] == "udp" and o[4] != ECHO_PORT]
-    if asked != [("udp", GUEST_IP, GATEWAY_IP, port, DNS_PORT, query)]:
-        return "the guest's DNS traffic is not the one expected query"
-    if out.index(asked[0]) < len(out) - 1 - counts["answered"]:
+    timed = list(timed_packets(counts["dns_id"], port))
+    cname = ("udp", GUEST_IP, GATEWAY_IP, port, DNS_PORT, query)
+    expected = timed + [cname, ("udp", GATEWAY_IP, GUEST_IP, DNS_PORT, port, dns_response(query))]
+    actual = [item for item in map(classify, frames) if item and item[0] == "udp"
+              and any(p in (DIRECT_PORT, DNS_PORT) for p in item[3:5])]
+    if actual != expected:
+        return "DNS traffic violates retry, timeout, cancellation or query-before-reply order"
+    if asked != [item for item in expected if item[1] == GUEST_IP]:
+        return "the guest's DNS traffic does not match the six expected queries"
+    if out.index(cname) < len(out) - 1 - counts["answered"]:
         return "the guest's DNS query is not its last frame but answers"
-    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS - 1
+    answers = len(out) - DHCP_SENT - 1 - PINGS - DATAGRAMS - 6
     if answers != counts["answered"]:
         return f"{answers} answers from the guest in the capture, the kernel says {counts['answered']}"
     if not any(b == ("arp", 2, GATEWAY_MAC, GATEWAY_IP, GUEST_IP) for b in back):
@@ -598,7 +627,16 @@ def run(iso: Path, msix: bool = False) -> bool:
             "-object", f"filter-dump,id=d0,netdev=n0,file={capture}",
         ]
         try:
-            with EchoServer() as server, EchoServer(DNS_PORT, dns_response) as resolver:
+            # Drop the first request, answer its retry, ignore both timeout
+            # attempts and return a late response for the cancelled exchange.
+            def respond(data):
+                if len(direct.received) == 5:
+                    import time
+                    time.sleep(0.02)
+                return direct_answer(data) if len(direct.received) in (2, 5) else None
+
+            with (EchoServer() as server, EchoServer(DNS_PORT, dns_response) as resolver,
+                  EchoServer(DIRECT_PORT, respond) as direct):
                 result = subprocess.run(cmd, capture_output=True, timeout=90, check=False)
                 received = list(server.received)
                 queries = list(resolver.received)
@@ -629,6 +667,10 @@ def run(iso: Path, msix: bool = False) -> bool:
                 problem = f"capture unreadable: {error}"
             else:
                 problem = check_capture(frames, counts, received, queries)
+                expected_queries = [item[5] for item in timed_packets(counts["dns_id"], counts["dns_port"])
+                                    if item[1] == GUEST_IP]
+                if direct.received != expected_queries:
+                    problem = "direct DNS listener did not receive exactly five expected requests"
         if problem is not None:
             print(f"FAIL: {problem}")
             print(result.stderr.decode(errors="replace"))
@@ -637,7 +679,7 @@ def run(iso: Path, msix: bool = False) -> bool:
         print(
             f"PASS: WolfOS seeded its generator from {counts['entropy']}; its virtio-net path, {how}negotiated VERSION_1 and MAC with QEMU's modern "
             "virtio-net device, leased 10.0.2.15 from QEMU's DHCP server, renewed and rebound the lease, learned the gateway by ARP, had 4 pings answered and 24 UDP "
-            "datagrams echoed by the host, resolved wolfos.test through a CNAME to 192.0.2.10, with the DHCP "
+            "datagrams echoed by the host, checked HPET retry, timeout and cancellation, resolved wolfos.test through a CNAME to 192.0.2.10, with the DHCP "
             "transaction id and the DNS id and source port it drew, all confirmed in QEMU's packet capture, then reset "
             "the device and returned its frames"
         )

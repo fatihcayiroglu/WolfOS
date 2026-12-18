@@ -489,26 +489,43 @@ pub const NEIGHBOURS: usize = 8;
 /// IPv4-to-Ethernet bindings learned from ARP, at most `NEIGHBOURS`, the
 /// least recently learned replaced first.
 pub struct Neighbours {
-    slots: [Option<(Ipv4Addr, Mac, u64)>; NEIGHBOURS],
+    slots: [Option<(Ipv4Addr, Mac, u64, u64)>; NEIGHBOURS],
     clock: u64,
+    now_ms: u64,
 }
 
 impl Neighbours {
     pub const fn new() -> Self {
-        Self { slots: [None; NEIGHBOURS], clock: 0 }
+        Self { slots: [None; NEIGHBOURS], clock: 0, now_ms: 0 }
+    }
+
+    /// Advance before processing a frame or consulting the cache. A clock
+    /// regression invalidates all bindings. Lookups never renew a lifetime.
+    pub fn advance(&mut self, now_ms: u64) -> bool {
+        if now_ms < self.now_ms {
+            self.slots.fill(None);
+            return false;
+        }
+        self.now_ms = now_ms;
+        for slot in &mut self.slots {
+            if slot.is_some_and(|(_, _, _, learned)| now_ms - learned >= 60_000) {
+                *slot = None;
+            }
+        }
+        true
     }
 
     pub fn lookup(&self, ip: Ipv4Addr) -> Option<Mac> {
-        self.slots.iter().flatten().find(|(at, _, _)| *at == ip).map(|&(_, mac, _)| mac)
+        self.slots.iter().flatten().find(|(at, _, _, _)| *at == ip).map(|&(_, mac, _, _)| mac)
     }
 
     /// Updates the binding for `ip` if one is held. Returns whether it was.
     fn refresh(&mut self, ip: Ipv4Addr, mac: Mac) -> bool {
         self.clock += 1;
         let clock = self.clock;
-        match self.slots.iter_mut().flatten().find(|(at, _, _)| *at == ip) {
+        match self.slots.iter_mut().flatten().find(|(at, _, _, _)| *at == ip) {
             Some(slot) => {
-                *slot = (ip, mac, clock);
+                *slot = (ip, mac, clock, self.now_ms);
                 true
             }
             None => false,
@@ -525,7 +542,7 @@ impl Neighbours {
             None => {
                 let mut oldest = 0;
                 for (index, slot) in self.slots.iter().enumerate() {
-                    if let (Some((_, _, age)), Some((_, _, best))) = (slot, self.slots[oldest]) {
+                    if let (Some((_, _, age, _)), Some((_, _, best, _))) = (slot, self.slots[oldest]) {
                         if *age < best {
                             oldest = index;
                         }
@@ -534,7 +551,7 @@ impl Neighbours {
                 oldest
             }
         };
-        self.slots[slot] = Some((ip, mac, self.clock));
+        self.slots[slot] = Some((ip, mac, self.clock, self.now_ms));
     }
 }
 
@@ -570,6 +587,7 @@ impl Host {
     /// from any ARP packet; a sender not known is learned only from a
     /// packet whose target is this host. A request for this host's address
     /// is answered. A sender claiming this host's own address is ignored.
+    /// An ARP sender must match its Ethernet source and be nonzero.
     /// ICMP echo requests to this host's address are answered
     /// to the sender's Ethernet address. Nothing is answered whose source
     /// is a group Ethernet address or a broadcast, multicast or unspecified
@@ -582,7 +600,7 @@ impl Host {
         if ethernet.destination != self.mac && ethernet.destination != Mac::BROADCAST {
             return Handled::Ignored;
         }
-        if ethernet.source.is_group() {
+        if ethernet.source.is_group() || ethernet.source == Mac::ZERO {
             return Handled::Ignored;
         }
         match ethernet.ethertype {
@@ -599,7 +617,7 @@ impl Host {
         };
         // A sender claiming this host's own address is a conflict or a
         // spoof, never a binding to learn.
-        if arp.sender_mac.is_group() || !unicast_source(arp.sender_ip) || arp.sender_ip == self.ip {
+        if arp.sender_mac != ethernet.source || !unicast_source(arp.sender_ip) || arp.sender_ip == self.ip {
             return Handled::Ignored;
         }
         let known = self.neighbours.refresh(arp.sender_ip, arp.sender_mac);
@@ -1087,6 +1105,54 @@ mod tests {
         assert!(Ipv4Addr([239, 255, 255, 255]).is_multicast());
     }
 
+    #[test]
+    fn arp_sender_mismatch_cannot_create_or_refresh_a_binding() {
+        let mut host = Host::new(ME, MY_IP);
+        let mut out = [0xa5; ETH_MAX_FRAME];
+        let moved = Mac([0x52, 0x55, 0, 0, 0, 9]);
+        for op in [ArpOp::Request, ArpOp::Reply] {
+            let mut mismatch = arp_frame(op, (PEER, PEER_IP), MY_IP, ME);
+            mismatch[6..12].copy_from_slice(&moved.0);
+            assert_eq!(host.handle(&mismatch, &mut out), Handled::Ignored);
+            assert_eq!(host.neighbours.lookup(PEER_IP), None);
+            assert!(out.iter().all(|&byte| byte == 0xa5));
+        }
+        let valid = arp_frame(ArpOp::Reply, (PEER, PEER_IP), MY_IP, ME);
+        assert_eq!(host.handle(&valid, &mut out), Handled::Ignored);
+        assert_eq!(host.neighbours.lookup(PEER_IP), Some(PEER));
+
+        // Known neighbours must not be refreshed by inconsistent senders,
+        // including packets aimed at someone else under the ARP merge rule.
+        for target in [MY_IP, Ipv4Addr([10, 0, 2, 3])] {
+            for op in [ArpOp::Request, ArpOp::Reply] {
+                let mut mismatch = arp_frame(op, (moved, PEER_IP), target, Mac::BROADCAST);
+                mismatch[6..12].copy_from_slice(&PEER.0);
+                assert_eq!(host.handle(&mismatch, &mut out), Handled::Ignored);
+                assert_eq!(host.neighbours.lookup(PEER_IP), Some(PEER));
+                assert!(out.iter().all(|&byte| byte == 0xa5));
+            }
+        }
+        // A consistent address change remains allowed by the merge rule.
+        let valid_move = arp_frame(ArpOp::Reply, (moved, PEER_IP), MY_IP, ME);
+        assert_eq!(host.handle(&valid_move, &mut out), Handled::Ignored);
+        assert_eq!(host.neighbours.lookup(PEER_IP), Some(moved));
+    }
+
+    #[test]
+    fn zero_ethernet_source_is_not_learned_or_answered() {
+        let mut host = Host::new(ME, MY_IP);
+        let mut out = [0xa5; ETH_MAX_FRAME];
+        for op in [ArpOp::Request, ArpOp::Reply] {
+            let request = arp_frame(op, (Mac::ZERO, PEER_IP), MY_IP, Mac::BROADCAST);
+            assert_eq!(host.handle(&request, &mut out), Handled::Ignored);
+            assert_eq!(host.neighbours.lookup(PEER_IP), None);
+        }
+        let mut echo = ping(MY_IP, PEER_IP, b"zero source");
+        echo[6..12].fill(0);
+        assert_eq!(host.handle(&echo, &mut out), Handled::Ignored);
+        assert!(out.iter().all(|&byte| byte == 0xa5));
+    }
+
     fn ping(destination_ip: Ipv4Addr, source_ip: Ipv4Addr, data: &[u8]) -> Vec<u8> {
         let echo = Echo { reply: false, identifier: 0x0102, sequence: 0x0304, data };
         let mut icmp = vec![0u8; ICMP_HEADER + data.len()];
@@ -1187,6 +1253,35 @@ mod tests {
     }
 
     #[test]
+    fn arp_refresh_resets_age_but_lookup_does_not() {
+        let mut table = Neighbours::new();
+        assert!(table.advance(10));
+        table.learn(PEER_IP, PEER);
+        assert!(table.advance(60_009));
+        assert_eq!(table.lookup(PEER_IP), Some(PEER));
+        assert!(table.advance(60_010));
+        assert_eq!(table.lookup(PEER_IP), None);
+        table.learn(PEER_IP, PEER);
+        assert!(table.advance(60_011));
+        assert!(table.refresh(PEER_IP, PEER));
+        assert!(table.advance(120_010));
+        assert_eq!(table.lookup(PEER_IP), Some(PEER));
+        assert!(table.advance(120_011));
+        assert_eq!(table.lookup(PEER_IP), None);
+    }
+
+    #[test]
+    fn arp_clock_regression_flushes_bindings_near_wrap() {
+        let mut table = Neighbours::new();
+        assert!(table.advance(u64::MAX - 1));
+        table.learn(PEER_IP, PEER);
+        assert!(table.advance(u64::MAX));
+        assert_eq!(table.lookup(PEER_IP), Some(PEER));
+        assert!(!table.advance(0));
+        assert_eq!(table.lookup(PEER_IP), None);
+    }
+
+    #[test]
     fn neighbours_keep_the_most_recent_bindings() {
         let mut table = Neighbours::new();
         let ip = |n: u8| Ipv4Addr([10, 0, 0, n]);
@@ -1212,7 +1307,7 @@ mod tests {
         // Learning a known address updates it in place.
         table.learn(ip(3), mac(33));
         assert_eq!(table.lookup(ip(3)), Some(mac(33)));
-        assert_eq!(table.slots.iter().flatten().filter(|(at, _, _)| *at == ip(3)).count(), 1);
+        assert_eq!(table.slots.iter().flatten().filter(|(at, _, _, _)| *at == ip(3)).count(), 1);
         // Then 2 is the oldest.
         table.learn(ip(51), mac(51));
         assert_eq!(table.lookup(ip(2)), None);

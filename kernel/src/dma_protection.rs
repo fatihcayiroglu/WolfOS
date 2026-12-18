@@ -593,7 +593,7 @@ impl<const N: usize> DmaDomain<N> {
         // Instances only identify objects. They do not publish mappings or
         // replace the caller's serialization and hardware invalidation.
         let instance = NEXT_DOMAIN_INSTANCE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| DmaError::GenerationExhausted)?;
         Ok(Self {
             device,

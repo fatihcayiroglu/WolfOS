@@ -330,6 +330,10 @@ mod dns;
 #[cfg(feature = "virtio-net-smoke")]
 mod entropy;
 #[cfg(feature = "virtio-net-smoke")]
+mod dns_wire;
+#[cfg(feature = "virtio-net-smoke")]
+mod dns_udp;
+#[cfg(feature = "virtio-net-smoke")]
 mod virtio_pci;
 #[cfg(feature = "virtio-net-smoke")]
 mod virtqueue;

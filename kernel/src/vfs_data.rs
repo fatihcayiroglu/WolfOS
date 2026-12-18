@@ -162,25 +162,21 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         if self.open.iter().any(|o| o.used) {
             return Err(DataError::Busy);
         }
-        self.volume = None;
         self.stale = false;
         let size = dev.block_size().min(SCRATCH);
-        let volume = Volume::mount(dev, &mut self.scratch[..size])?;
-        let generation = volume.generation();
-        self.volume = Some(volume);
-        Ok(generation)
+        // Read straight into the mount table: no copy of the directory on
+        // the stack (ADR-0221).
+        Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
+        Ok(self.volume.as_ref().map_or(0, Volume::generation))
     }
 
     /// Read the disk again after `Fs(Remount)`. Open descriptors keep their
     /// copies; the next `sync` of a dirty one stores it again.
     pub fn remount(&mut self, dev: &mut impl Disk) -> Result<u64, DataError> {
-        self.volume = None;
         let size = dev.block_size().min(SCRATCH);
-        let volume = Volume::mount(dev, &mut self.scratch[..size])?;
-        let generation = volume.generation();
-        self.volume = Some(volume);
+        Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
         self.stale = false;
-        Ok(generation)
+        Ok(self.volume.as_ref().map_or(0, Volume::generation))
     }
 
     pub fn generation(&self) -> Option<u64> {
@@ -233,7 +229,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         let size = dev.block_size().min(SCRATCH);
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let scratch = &mut self.scratch[..size];
-        let entry = volume.find(name).copied();
+        let entry = volume.find(name);
         let len = match entry {
             None if mode == Mode::Create => 0,
             None => return Err(DataError::Fs(wolffs::Error::NotFound)),
@@ -412,13 +408,15 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         self.note(result)
     }
 
-    /// Visit each committed file's path and size.
+    /// Visit each committed file's path and size. `/data` names only the
+    /// files at the volume's root; the volume's directories (ADR-0209) are
+    /// not part of it yet.
     pub fn each(&self, mut visit: impl FnMut(&str, u64)) -> Result<usize, DataError> {
         let volume = self.volume.as_ref().ok_or(DataError::NotMounted)?;
         let mut path = [0u8; PATH_BYTES];
         path[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
         let mut count = 0;
-        for entry in volume.files() {
+        for entry in volume.children(0).filter(|e| !e.is_dir()) {
             let name = entry.name().as_bytes();
             path[PREFIX.len()..PREFIX.len() + name.len()].copy_from_slice(name);
             visit(
@@ -745,7 +743,7 @@ mod tests {
         assert_eq!(mount.each(|path, size| listed.push((path.to_string(), size))), Ok(1));
         assert_eq!(listed, [("/data/b".to_string(), 4)]);
         // Change one byte of b's contents on the disk.
-        let entry = mount.volume.as_ref().unwrap().find("b").copied().unwrap();
+        let entry = mount.volume.as_ref().unwrap().find("b").unwrap();
         dev.disk[entry.first as usize * 512] ^= 1;
         assert_eq!(mount.open(&mut dev, 2, "/data/b", Mode::Read), Err(DataError::Fs(wolffs::Error::Corrupt)));
         assert_eq!(mount.open_count(), 0);

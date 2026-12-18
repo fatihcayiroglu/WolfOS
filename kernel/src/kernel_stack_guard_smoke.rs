@@ -2,11 +2,14 @@
 //! guard pages bracketing four independently PMM-owned stack leaf frames.
 //! The boot HHDM remains; the address is a reserved *lower-half* test slot,
 //! not a production upper-half kernel stack or a multi-user task switch.
-use core::{arch::asm, sync::atomic::{AtomicBool, Ordering}};
+#[cfg(any(feature = "kernel-stack-guard-fault-smoke",
+          feature = "kernel-stack-guard-upper-fault-smoke"))]
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::{instructions::{interrupts, tlb}, registers::control::Cr3, VirtAddr};
 use crate::{kernel_stack_guard::{
     GuardPlan, OWNED, ENTRIES, PAGE, BASE, LOWER_GUARD, UPPER_GUARD,
-    STACK_BOTTOM, STACK_TOP, STACK_PAGES, ROOT_INDEX,
+    STACK_BOTTOM, STACK_TOP, ROOT_INDEX,
 }, pmm, serial};
 
 const LOW_CANARY: u64 = 0x574f_4c46_4752_4431;

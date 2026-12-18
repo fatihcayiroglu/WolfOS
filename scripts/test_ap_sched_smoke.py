@@ -54,6 +54,10 @@ def log(cpus=4, cpu_rows=None, task_rows=None, ok_overrides=None, extra_before_o
             f"role={c['role']} slices={c['slices']} timer_irqs={c['irqs']} "
             f"steals={c['steals']} migrations={c['migrations']} empty={c['empty']}"
         )
+    lines.append(
+        "WOLFOS_AP_SCHED_WAKE task=0 blocked_after=1 blocked_cpu=1 wake_cpu=2 "
+        f"resume_cpu=2 parked_timer_irqs=5 frozen_steps=10 final_steps={task_rows[0]['steps']}"
+    )
     if extra_before_ok:
         lines.append(extra_before_ok)
     ok = dict(
@@ -108,6 +112,30 @@ class ApSchedEvidenceTests(unittest.TestCase):
             cpu_rows, task_rows = plan(4)
             task_rows[2][key] = value
             self.assertIsNotNone(check_evidence(log(4, cpu_rows, task_rows), 4), key)
+
+    def test_wake_line_is_required_and_unique(self):
+        good = log(4)
+        wake = next(line for line in good.splitlines() if line.startswith("WOLFOS_AP_SCHED_WAKE"))
+        self.assertIsNotNone(check_evidence(good.replace(wake + "\n", ""), 4))
+        self.assertIsNotNone(check_evidence(good.replace(wake, wake + "\n" + wake), 4))
+        self.assertIsNotNone(check_evidence(good.replace(wake, wake + "\nWOLFOS_AP_SCHED_WAKE malformed"), 4))
+        self.assertIsNotNone(check_evidence(good.replace(wake + "\n", "") + wake + "\n", 4))
+
+    def test_wake_proves_the_park_interval_and_cross_cpu_resume(self):
+        good = log(4)
+        for field, before, after in (
+            ("blocked_after", 1, 2),
+            ("blocked_cpu", 1, 2),
+            ("wake_cpu", 2, 1),
+            ("resume_cpu", 2, 1),
+            ("resume_cpu", 2, 3),  # Valid AP absent from task 0's CPU mask.
+            ("parked_timer_irqs", 5, 4),
+            ("frozen_steps", 10, 1000),
+            ("final_steps", 1000, 1001),
+        ):
+            with self.subTest(field=field, after=after):
+                changed = good.replace(f"{field}={before}", f"{field}={after}")
+                self.assertIsNotNone(check_evidence(changed, 4))
 
     def test_task_on_the_bsp_or_an_absent_cpu_fails(self):
         for mask in (0b11, 1 << 4, 0):

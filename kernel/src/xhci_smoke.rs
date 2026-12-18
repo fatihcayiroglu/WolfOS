@@ -1747,6 +1747,12 @@ struct KeyboardService<'c, 'f> {
     length: u16,
     /// The outstanding Normal TRB, if any.
     pending: Option<u64>,
+    /// A transfer taken in this message wants a replacement, queued once
+    /// the message's events are all taken (see `serve`).
+    requeue: bool,
+    /// The same for the tablet, in the pointer proof.
+    #[cfg(feature = "usb-desktop-pointer-smoke")]
+    tablet_requeue: bool,
     decoder: BootKeyboardDecoder,
     reports: u32,
     rollovers: u32,
@@ -1765,6 +1771,15 @@ struct KeyboardService<'c, 'f> {
 
 impl KeyboardService<'_, '_> {
     /// One message: take every new event, then queue the next transfer.
+    ///
+    /// The replacement transfer is queued only after the last event of the
+    /// message is taken. Queued earlier, a device with a report already
+    /// waiting completes it at the doorbell and writes its event at once,
+    /// with its own message on the way (QEMU 8.2.2 `xhci_event` writes the
+    /// event and raises a new message when ERDP.EHB is clear, as the
+    /// previous ERDP write left it). The loop below would then take that
+    /// event inside this message, and its own message would find none: one
+    /// message with two events and one with none, as in CI run 49742683906.
     fn serve(&mut self) {
         self.messages += 1;
         if self.controller.regs.ir(layout::IR_IMAN) & layout::IMAN_IP != 0 {
@@ -1793,6 +1808,19 @@ impl KeyboardService<'_, '_> {
         if events == 1 {
             self.exact += 1;
         }
+        if core::mem::take(&mut self.requeue) && self.error.is_none() {
+            if let Err(reason) = self.queue() {
+                self.fail(reason);
+            }
+        }
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        if core::mem::take(&mut self.tablet_requeue) && self.error.is_none() {
+            if let Some(tablet) = self.tablet.as_mut() {
+                if let Err(reason) = tablet.queue(self.controller) {
+                    self.fail(reason);
+                }
+            }
+        }
     }
 
     fn fail(&mut self, reason: &'static str) {
@@ -1809,7 +1837,8 @@ impl KeyboardService<'_, '_> {
         #[cfg(feature = "usb-desktop-pointer-smoke")]
         if let Some(tablet) = self.tablet.as_mut() {
             if transfer.slot == tablet.slot && transfer.endpoint == tablet.dci {
-                return tablet.take(self.controller, transfer);
+                self.tablet_requeue |= tablet.take(self.controller, transfer)?;
+                return Ok(());
             }
         }
         let pending = self.pending.take().ok_or("event_without_transfer")?;
@@ -1832,9 +1861,7 @@ impl KeyboardService<'_, '_> {
             if !desktop::REPORTS.push(desktop::pack(&report)) {
                 return Err("report_queue_full");
             }
-            if self.reports < desktop::MAX_REPORTS {
-                self.queue()?;
-            }
+            self.requeue |= self.reports < desktop::MAX_REPORTS;
             return Ok(());
         }
         #[allow(unreachable_code)]
@@ -1850,9 +1877,7 @@ impl KeyboardService<'_, '_> {
                 }
             }
         }
-        if !enter && self.reports < TYPED_MAX_REPORTS {
-            self.queue()?;
-        }
+        self.requeue |= !enter && self.reports < TYPED_MAX_REPORTS;
         Ok(())
     }
 
@@ -1891,6 +1916,9 @@ fn type_line(
         dci,
         length,
         pending: None,
+        requeue: false,
+        #[cfg(feature = "usb-desktop-pointer-smoke")]
+        tablet_requeue: false,
         decoder: BootKeyboardDecoder::new(),
         reports: 0,
         rollovers: 0,
@@ -2149,6 +2177,9 @@ pub mod desktop {
             dci,
             length,
             pending: None,
+            requeue: false,
+            #[cfg(feature = "usb-desktop-pointer-smoke")]
+            tablet_requeue: false,
             decoder: BootKeyboardDecoder::new(),
             reports: 0,
             rollovers: 0,
@@ -2327,13 +2358,14 @@ pub mod desktop {
                 Ok(())
             }
 
-            /// One completed transfer: decode the report, hand it to the
-            /// desktop, queue the next one.
+            /// One completed transfer: decode the report and hand it to the
+            /// desktop. Whether the next one is wanted is returned; the
+            /// handler queues it once the message's events are all taken.
             pub(in super::super) fn take(
                 &mut self,
                 controller: &mut Controller<'_>,
                 transfer: device::TransferEvent,
-            ) -> Result<(), &'static str> {
+            ) -> Result<bool, &'static str> {
                 let pending = self.pending.take().ok_or("pointer_event_without_transfer")?;
                 if transfer.trb != pending || transfer.event_data {
                     return Err("pointer_transfer_mismatch");
@@ -2349,10 +2381,7 @@ pub mod desktop {
                 if !POINTERS.push(packed) {
                     return Err("pointer_queue_full");
                 }
-                if self.reports < MAX_REPORTS {
-                    self.queue(controller)?;
-                }
-                Ok(())
+                Ok(self.reports < MAX_REPORTS)
             }
         }
 

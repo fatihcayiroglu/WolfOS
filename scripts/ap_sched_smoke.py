@@ -7,7 +7,9 @@ x87/SSE image and hands the task back to the scheduler, which queues it on
 that AP. An AP with an empty queue steals the oldest task queued on another
 AP and resumes the captured frame there. AP 1 admits the tasks and runs one
 slice of each first, so every steal moves a preempted context. The BSP runs
-no task. Runs at 3, 4 and 5 vCPUs (one, two and three thieves).
+no task. Task 0 blocks across five timer interrupts on the seeder, wakes on
+AP 2 and resumes on a different AP from the one that blocked it. Runs at 3,
+4 and 5 vCPUs (one, two and three thieves).
 """
 from pathlib import Path
 import re
@@ -16,6 +18,8 @@ import sys
 import tempfile
 
 SEEDER = 1
+WAKER = 2
+PARK_TASK = 0
 TASKS = 6
 SLICES = 6
 TOTAL = TASKS * SLICES
@@ -32,6 +36,11 @@ CPU = re.compile(
     r"(?m)^WOLFOS_AP_SCHED_CPU index=([0-9]+) apic=([0-9]+) role=(seeder|thief) "
     r"slices=([0-9]+) timer_irqs=([0-9]+) steals=([0-9]+) migrations=([0-9]+) "
     r"empty=([0-9]+)\r?$"
+)
+WAKE = re.compile(
+    r"(?m)^WOLFOS_AP_SCHED_WAKE task=([0-9]+) blocked_after=([0-9]+) blocked_cpu=([0-9]+) "
+    r"wake_cpu=([0-9]+) resume_cpu=([0-9]+) parked_timer_irqs=([0-9]+) "
+    r"frozen_steps=([0-9]+) final_steps=([0-9]+)\r?$"
 )
 OK = re.compile(
     r"(?m)^WOLFOS_AP_SCHED_OK cpus=([0-9]+) aps=([0-9]+) thieves=([0-9]+) tasks=6 "
@@ -66,6 +75,7 @@ def check_evidence(output: str, cpus: int) -> str | None:
             return f"forbidden marker {marker}"
     for name, pattern, marker in (
         ("begin", BEGIN, "WOLFOS_AP_SCHED_BEGIN"),
+        ("wake", WAKE, "WOLFOS_AP_SCHED_WAKE"),
         ("ok", OK, "WOLFOS_AP_SCHED_OK"),
     ):
         # Count bare markers too, so an extra malformed copy cannot hide.
@@ -81,11 +91,12 @@ def check_evidence(output: str, cpus: int) -> str | None:
     if output.count("WOLFOS_SMP_APS_OK") != 1 or output.count(smp_marker) != 1:
         return f"expected exactly one AP boot line for {cpus} CPUs with BSP {BSP}"
     begin = BEGIN.search(output)
+    wake = WAKE.search(output)
     ok = OK.search(output)
     boot = output.find("WOLFOS_BOOT_OK")
     order = [output.find(smp_marker), begin.start()]
     order += [line.start() for line in tasks] + [line.start() for line in lines]
-    order += [ok.start(), boot]
+    order += [wake.start(), ok.start(), boot]
     if boot < 0 or order != sorted(order):
         return "evidence lines are missing or out of order"
     if tuple(map(int, begin.groups())) != (cpus, aps, thieves):
@@ -110,6 +121,17 @@ def check_evidence(output: str, cpus: int) -> str | None:
             return f"task {index} ran on {bin(mask).count('1')} CPUs with only {hops} moves"
         hops_total += hops
         moved += int(bin(mask).count("1") > 1)
+
+    (task, blocked_after, blocked_cpu, wake_cpu, resume_cpu,
+     parked_irqs, frozen_steps, final_steps) = map(int, wake.groups())
+    if (task, blocked_after, blocked_cpu, wake_cpu) != (PARK_TASK, 1, SEEDER, WAKER):
+        return "wake does not identify task 0's first seeder slice and the waking AP"
+    paused = tasks[task].groups()
+    task_mask = int(paused[3], 16)
+    if not WAKER <= resume_cpu < cpus or task_mask & (1 << resume_cpu) == 0:
+        return "the parked task did not resume on another AP recorded in its task line"
+    if parked_irqs != TASKS - 1 or final_steps != int(paused[5]) or final_steps <= frozen_steps:
+        return "the parked task lacks the required elapsed timer IRQs or post-wake progress"
 
     slices_total = 0
     irqs_total = 0
@@ -189,7 +211,7 @@ def run_once(iso: Path, cpus: int) -> bool:
             return False
         print(
             f"PASS ({cpus} vCPUs): {TASKS} timer-preempted tasks ran {SLICES} slices each; "
-            f"{cpus - 2} idle AP(s) stole preempted tasks and resumed them"
+            f"{cpus - 2} idle AP(s) stole preempted tasks; task {PARK_TASK} blocked and resumed"
         )
         return True
 

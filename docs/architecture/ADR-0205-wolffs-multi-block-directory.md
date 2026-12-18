@@ -2,6 +2,10 @@
 
 Status: proposed (2026-12-16)
 
+Amended by ADR-0209: the seal is now written before the commit, not after
+it, so a power cut between the two can no longer leave a pre-ADR-0205
+kernel the previous state.
+
 ## Context
 
 WolfFS v0 (`kernel/src/wolffs.rs`) kept its whole directory in one block of

@@ -45,6 +45,8 @@ use x86_64::structures::paging::OffsetPageTable;
 
 use crate::dhcp;
 use crate::dns;
+use crate::dns_udp::{Exchange, Progress, TimedError, TimedExchange};
+use crate::hpet_clock;
 use crate::entropy;
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::net::{self, ArpOp, Ethernet, Handled, Host, Ipv4, Ipv4Addr, Mac};
@@ -100,6 +102,7 @@ const REQUEST_TAG: &[u8] = b"WOLFOS-NET-";
 const REPLY_TAG: &[u8] = b"ECHO:";
 /// The validator answers DNS queries on this port of the host's loopback,
 /// so the answer does not depend on the CI machine's own resolver.
+const DIRECT_PORT: u16 = 47054;
 const DNS_PORT: u16 = 47053;
 /// The resolver's source port is drawn from the dynamic range (RFC 6335,
 /// section 6), so an off-path sender has to guess it as well as the id.
@@ -413,7 +416,14 @@ struct Evidence {
     wakeups: u64,
 }
 
+fn guest_ms() -> Result<u64, &'static str> {
+    hpet_clock::now_ms().ok_or("missing_hpet")
+}
+
 struct Driver<'a> {
+    direct: Option<TimedExchange>,
+    direct_port: u16,
+    direct_reply: bool,
     device: Device,
     frames: &'a Frames,
     rx: Live,
@@ -517,6 +527,31 @@ impl Driver<'_> {
     }
 
     fn handle(&mut self, frame: &[u8]) -> Result<(), &'static str> {
+        let now = guest_ms()?;
+        if !self.host.neighbours.advance(now) {
+            return Err("arp_clock_regressed");
+        }
+        if let Some(timed) = self.direct.as_mut()
+            && let Ok(eth) = Ethernet::parse(frame)
+            && eth.ethertype == net::ETHERTYPE_IPV4
+            && let Ok(ip) = Ipv4::parse(eth.payload)
+            && ip.protocol == net::PROTO_UDP
+            && let Ok(udp) = net::Udp::parse(ip.payload, ip.source, ip.destination)
+            && udp.destination_port == self.direct_port
+        {
+            if eth.source != GATEWAY_MAC || eth.destination != self.host.mac
+                || ip.source != GATEWAY_IP || ip.destination != self.host.ip
+                || udp.source_port != DIRECT_PORT || self.direct_reply {
+                return Err("direct_endpoint");
+            }
+            match timed.receive_at(now, eth.payload) {
+                Ok(answer) if answer.address == [192, 0, 2, 42] && answer.ttl == 60 => {}
+                Err(TimedError::Cancelled) => {}
+                _ => return Err("direct_answer"),
+            }
+            self.direct_reply = true;
+            return Ok(());
+        }
         // While bound the client ignores every frame; it reads only the
         // answers it waits for.
         let mut out = [0u8; dhcp::FRAME_BYTES];
@@ -645,6 +680,75 @@ impl Driver<'_> {
             let length = net::write_ipv4(&mut out[net::ETH_HEADER..], GUEST_IP, GATEWAY_IP, net::PROTO_ICMP, sequence, length)?;
             net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, length)
         })
+    }
+
+    fn direct_send(&mut self, gateway: Mac) -> Result<(), &'static str> {
+        let mut packet = [0u8; 600];
+        let exchange = self.direct.as_mut().ok_or("no_direct_exchange")?;
+        let n = exchange.write_at(guest_ms()?, 0x5744, &mut packet).map_err(|_| "direct_write")?;
+        let mac = self.host.mac;
+        self.send(|out| {
+            out.get_mut(net::ETH_HEADER..net::ETH_HEADER + n)
+                .ok_or(net::Error::NoRoom)?.copy_from_slice(&packet[..n]);
+            net::write_ethernet(out, gateway, mac, net::ETHERTYPE_IPV4, n)
+        })
+    }
+
+    // Only HPET advances a DNS deadline. No ring polling during a silent
+    // interval in the MSI-X proof. Bound the wait even if HPET stalls.
+    fn await_timer(&mut self, expected: Progress) -> Result<(), &'static str> {
+        let timed = self.direct.as_mut().ok_or("no_direct_exchange")?;
+        for _ in 0..WAIT_SPINS {
+            match timed.poll(guest_ms()?).map_err(|_| "direct_clock")? {
+                state if state == expected => return Ok(()),
+                Progress::Waiting => core::hint::spin_loop(),
+                _ => return Err("direct_timer_state"),
+            }
+        }
+        Err("direct_timer_stalled")
+    }
+
+    fn check_direct_dns(&mut self, gateway: Mac) -> Result<(), &'static str> {
+        // Separate dynamic ports keep each late reply away from later waits.
+        for case in 1..=3u16 {
+            let port = DNS_PORT_LOW + ((self.evidence.dns_port - DNS_PORT_LOW + case) % 16384);
+            let id = self.evidence.dns_id.wrapping_add(case);
+            let exchange = Exchange::for_smoke(self.host.ip, GATEWAY_IP, port, DIRECT_PORT, id, DNS_NAME)
+                .map_err(|_| "direct_create")?;
+            self.direct_port = port;
+            self.direct_reply = false;
+            self.direct = Some(TimedExchange::new(exchange, guest_ms()?, 200, 2)
+                .map_err(|_| "direct_policy")?);
+            self.direct_send(gateway)?;
+            let expected = match case {
+                1 => {
+                    self.await_timer(Progress::RetryDue)?;
+                    self.direct_send(gateway)?;
+                    self.wait(|d| d.direct_reply, "direct_retry_reply")?;
+                    Progress::Completed
+                }
+                2 => {
+                    self.await_timer(Progress::RetryDue)?;
+                    self.direct_send(gateway)?;
+                    self.await_timer(Progress::TimedOut)?;
+                    Progress::TimedOut
+                }
+                _ => {
+                    let timed = self.direct.as_mut().ok_or("no_direct_exchange")?;
+                    if timed.cancel(guest_ms()?) != Ok(Progress::Cancelled) {
+                        return Err("direct_cancel");
+                    }
+                    self.wait(|d| d.direct_reply, "direct_late_reply")?;
+                    Progress::Cancelled
+                }
+            };
+            let mut timed = self.direct.take().ok_or("no_direct_exchange")?;
+            if timed.poll(guest_ms()?) != Ok(expected)
+                || timed.attempts() != if case == 3 { 1 } else { 2 } {
+                return Err("direct_outcome");
+            }
+        }
+        Ok(())
     }
 
     fn send_dns_query(&mut self, gateway: Mac) -> Result<(), &'static str> {
@@ -800,6 +904,11 @@ fn exchange(driver: &mut Driver<'_>) -> Result<(), &'static str> {
     }
     driver.wait(|d| d.answered.iter().all(|seen| *seen), "no_udp_batch_answer")?;
 
+    driver.check_direct_dns(gateway)?;
+    if !driver.host.neighbours.advance(guest_ms()?)
+        || driver.host.neighbours.lookup(GATEWAY_IP) != Some(gateway) {
+        return Err("gateway_expired");
+    }
     driver.send_dns_query(gateway)?;
     driver.wait(|d| d.evidence.dns.is_some(), "no_dns_answer")?;
     let answer = driver.evidence.dns.ok_or("no_dns_answer")?;
@@ -872,6 +981,9 @@ fn run(
     }
 
     let mut driver = Driver {
+        direct: None,
+        direct_port: 0,
+        direct_reply: false,
         device,
         frames,
         rx,
@@ -986,6 +1098,9 @@ fn hex(bytes: [u8; 6]) -> [u8; 17] {
 #[cfg_attr(not(feature = "virtio-net-msix-smoke"), allow(unused_variables))]
 pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     x86_64::instructions::interrupts::disable();
+    if !hpet_clock::init(hhdm, entries) {
+        return fail("network_hpet");
+    }
     // Seeded before the device is touched: without a working CPU source
     // the proof stops here, with nothing to undo.
     let mut random = match seed() {
@@ -1150,6 +1265,7 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         evidence.dhcp_extended,
         evidence.dhcp_sent,
     ));
+    serial::write_line("WOLFOS_DNS_TIMED clock=hpet retry=2 timeout=2 cancelled=1 late_rejected=1");
     let Some(answer) = evidence.dns else {
         return fail("no_dns_answer");
     };

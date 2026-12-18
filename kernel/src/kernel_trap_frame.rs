@@ -11,6 +11,7 @@
 //! switches: FPU/SIMD, FS/GS, CR3, debug state, per-task stacks and robust
 //! IRQ-safe scheduler locking need separate design and validation.
 
+#[cfg(test)]
 use core::mem::{align_of, offset_of, size_of};
 
 pub const GPR_COUNT: usize = 15;

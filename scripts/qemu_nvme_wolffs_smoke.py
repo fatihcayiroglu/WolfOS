@@ -2,7 +2,7 @@
 """Require WolfFS to survive power cuts on a disk QEMU emulates.
 
 The validator attaches a blank 1 MiB disk (2048 blocks of 512 bytes) as an
-NVMe namespace and boots the nvme-wolffs-smoke kernel seven times. Before each
+NVMe namespace and boots the nvme-wolffs-smoke kernel fourteen times. Before each
 boot it writes a plan into the last block: the boot number, the change at
 which the power goes, the write of that change it interrupts, and what that
 write leaves on the disk (nothing, its first half, its second half,
@@ -31,6 +31,26 @@ leaves no journal behind; photo.raw is stamped and log removed. The
 validator predicts every block read, written and flushed, and reads the
 resulting files from the image itself.
 
+Three more boots run a tree session on the volume the /data/ session left
+(ADR-0209): make docs, write docs/plan, make docs/old, move the file into
+it, then rename docs to archive. The ninth boot cuts the first directory's
+commit after its seal landed, the tenth commits a move with a torn but
+whole superblock, and the eleventh finishes. After each, the validator
+reads the image with a reader that knows directories, and also as a kernel
+from before directories would: such a kernel must find the newest state or
+nothing, never an older one.
+
+The last three boots run a wide session on the tree the eleventh left
+(ADR-0222): make wide, then write 64 empty files into it, one change each,
+so the directory grows past the 64 entries a kernel from ADR-0209 to
+ADR-0219 reads. The change that first does so must seal the volume with
+WIDE before it commits (ADR-0220): the twelfth boot cuts that commit after
+the seal landed, the thirteenth makes the change again with no second seal
+and loses a later superblock, and the fourteenth finishes. After each, a
+reader that skips what such a kernel skips must find the newest state while
+the directory fits and nothing after, and a kernel from before directories
+nothing at all.
+
 It checks every printed count against what it predicts: blocks read,
 written and flushed, the writes made before each cut, and the change's
 result (io before the superblock, remount at it). This is emulator evidence
@@ -54,8 +74,17 @@ SERIAL = "wolfos-fs0"
 MAGIC = b"WOLFFS01"
 PLAN_MAGIC = b"WOLFCTL1"
 ENTRY = 64
-MAX_FILES = 64
+MAX_FILES = 128
 MAX_DIRECTORY_BLOCKS = MAX_FILES * ENTRY // BLOCK
+# What kernels from before ADR-0220 read.
+NARROW_FILES = 64
+NARROW_DIRECTORY_BLOCKS = NARROW_FILES * ENTRY // BLOCK
+# Bit 31 of the directory-length word: the slot holds directories, or seals
+# the volume against kernels from before them (ADR-0209).
+TREE = 1 << 31
+# Bit 30: the slot seals the volume against kernels that read at most
+# NARROW_FILES entries (ADR-0220).
+WIDE = 1 << 30
 
 TEARS = ["nothing", "first_half", "second_half", "garbage", "whole"]
 
@@ -86,9 +115,42 @@ PLANS = [
     (9, 1, "second_half"),  # changes 6-8, the rename's superblock: never lands
     (0, 0, "nothing"),      # finish the list
     (0, 0, "nothing"),      # the /data/ session (DATA_BOOT)
+    # Tree changes from here on (TREE_BOOTS); writes as in TREE_WRITES.
+    (1, 2, "second_half"),  # the first directory: sealed, its commit lost
+    (4, 1, "whole"),        # changes 1-3, then the move commits whole
+    (0, 0, "nothing"),      # finish the tree
+    # Wide changes from here on (WIDE_BOOTS, ADR-0222).
+    (60, 1, "second_half"),  # changes 1-59, the 65th entry: sealed, commit lost
+    (62, 9, "garbage"),      # 60 again, unsealed; 61; 62's superblock never lands
+    (0, 0, "nothing"),       # finish: 64 files in wide
 ]
 
 DATA_BOOT = 8
+TREE_BOOTS = (9, 10, 11)
+WIDE_BOOTS = (12, 13, 14)
+
+# The tree session's changes and, after the first n of them, the
+# directories and where its one file is.
+PLAN_FILE = (900, 8)  # length, seed
+TREE_CHANGES = [
+    ("mkdir", "docs"),
+    ("write", "docs/plan"),
+    ("mkdir", "docs/old"),
+    ("rename", "docs/plan", "docs/old/plan"),
+    ("rename", "docs", "archive"),
+]
+# The wide session (ADR-0222): make wide, then write wide/f00 to wide/f63
+# empty, one change each, on the volume the tree session left.
+WIDE_FILES = 64
+WIDE_CHANGES = 1 + WIDE_FILES
+TREE_STATES = [
+    (set(), None),
+    ({"docs"}, None),
+    ({"docs"}, "docs/plan"),
+    ({"docs", "docs/old"}, "docs/plan"),
+    ({"docs", "docs/old"}, "docs/old/plan"),
+    ({"archive", "archive/old"}, "archive/old/plan"),
+]
 
 
 def blocks(length: int) -> int:
@@ -139,7 +201,7 @@ def superblock_write(change: int) -> int:
 
 
 def plan_block(boot: int, cut_change: int, cut_write: int, tear: str) -> bytes:
-    data = int(boot == DATA_BOOT)
+    data = 1 if boot == DATA_BOOT else 2 if boot in TREE_BOOTS else 3 if boot in WIDE_BOOTS else 0
     head = PLAN_MAGIC + struct.pack("<5I", boot, cut_change, cut_write, TEARS.index(tear), data)
     head += struct.pack("<I", zlib.crc32(head))
     return head + bytes(BLOCK - len(head))
@@ -151,6 +213,18 @@ class Corrupt(Exception):
 
 def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
     """(generation, slot, files, blocks in use) of the committed state."""
+    generation, slot, files, used, _, _ = read_tree(disk)
+    return generation, slot, files, used
+
+
+def read_tree(disk: bytes, older: bool = False, narrow: bool = False):
+    """(generation, slot, files by path, blocks in use, directories, TREE)
+    of the committed state. With `older`, as a kernel from before
+    directories reads it: slots with TREE or WIDE, or past 64 entries
+    (ADR-0220), are skipped and entries must be plain root files. With
+    `narrow`, as a kernel from ADR-0209 to ADR-0219 reads it: the length
+    word without its TREE bit, so a slot with WIDE or past 64 entries is
+    skipped. Raises Corrupt if nothing can be mounted."""
     best = None
     for slot in (0, 1):
         raw = disk[slot * BLOCK:(slot + 1) * BLOCK]
@@ -158,10 +232,17 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
             continue
         if any(raw[52:]):
             continue
-        # Bytes 20..24: directory blocks beyond the first (ADR-0205).
-        generation, size, extra, blocks, directory, dir_crc, files = struct.unpack_from(
+        # Bytes 20..24: directory blocks beyond the first (ADR-0205), and
+        # the TREE bit (ADR-0209).
+        generation, size, word, blocks, directory, dir_crc, files = struct.unpack_from(
             "<QIIQQII", raw, 8)
-        span = extra + 1
+        tree = bool(word & TREE)
+        if older and (word & (TREE | WIDE) or word + 1 > NARROW_DIRECTORY_BLOCKS
+                      or files > NARROW_FILES):
+            continue
+        if narrow and ((word & ~TREE) + 1 > NARROW_DIRECTORY_BLOCKS or files > NARROW_FILES):
+            continue
+        span = (word & ~(TREE | WIDE)) + 1
         if size != BLOCK or not 3 <= blocks <= VOLUME_BLOCKS or span > MAX_DIRECTORY_BLOCKS:
             continue
         if not 2 <= directory or directory + span > blocks or files > MAX_FILES:
@@ -169,18 +250,19 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
         if generation == 0:
             continue
         if best is None or generation > best[0]:
-            best = (generation, slot, blocks, directory, span, dir_crc, files)
+            best = (generation, slot, blocks, directory, span, dir_crc, files, tree)
     if best is None:
         raise Corrupt("no valid superblock")
-    generation, slot, blocks, directory, span, dir_crc, count = best
+    generation, slot, blocks, directory, span, dir_crc, count, tree = best
     raw = disk[directory * BLOCK:(directory + span) * BLOCK]
     if zlib.crc32(raw) != dir_crc:
         raise Corrupt("directory checksum")
     last = max((at for at in range(0, len(raw), ENTRY) if any(raw[at:at + ENTRY])), default=0)
     if max(1, -(-(last + ENTRY) // BLOCK)) != span:
         raise Corrupt("directory length")
-    files: dict[str, bytes] = {}
     used = {slot, *range(directory, directory + span)}
+    # (name, parent, data) for a file, (name, parent, id) for a directory.
+    found_files, found_dirs = [], []
     for at in range(0, len(raw), ENTRY):
         entry = raw[at:at + ENTRY]
         if not any(entry):
@@ -189,8 +271,14 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
         if not name or b"\0" in name or b"/" in name or any(b < 0x20 or b > 0x7E for b in name):
             raise Corrupt("entry name")
         size, first, n, crc = struct.unpack_from("<QQQI", entry, 32)
-        if entry[60:] != bytes(4):
+        parent, kind, reserved = struct.unpack_from("<HBB", entry, 60)
+        if reserved or kind > 1 or (older and (parent or kind)):
             raise Corrupt("entry padding")
+        if kind == 1:
+            if size or n or crc or not 1 <= first <= 0xFFFF:
+                raise Corrupt("directory entry")
+            found_dirs.append((name.decode(), parent, first))
+            continue
         if n != -(-size // BLOCK) or (n and not (2 <= first and first + n <= blocks)):
             raise Corrupt("extent")
         extent = set(range(first, first + n))
@@ -200,13 +288,348 @@ def read_volume(disk: bytes) -> tuple[int, int, dict[str, bytes], set[int]]:
         data = b"".join(disk[b * BLOCK:(b + 1) * BLOCK] for b in range(first, first + n))[:size]
         if zlib.crc32(data) != crc:
             raise Corrupt("contents checksum")
-        key = name.decode()
+        found_files.append((name.decode(), parent, data))
+    if len(found_files) + len(found_dirs) != count:
+        raise Corrupt("file count")
+    if found_dirs and not tree:
+        raise Corrupt("directories without the TREE bit")
+    ids = {}
+    for name, parent, ident in found_dirs:
+        if ident in ids:
+            raise Corrupt("directory id used twice")
+        ids[ident] = (name, parent)
+
+    def path(name: str, parent: int) -> str:
+        names = [name]
+        while parent:
+            if parent not in ids or len(names) == 8:
+                raise Corrupt("parent")
+            name, parent = ids[parent]
+            names.append(name)
+        return "/".join(reversed(names))
+
+    files: dict[str, bytes] = {}
+    dirs: set[str] = set()
+    for name, parent, data in found_files:
+        key = path(name, parent)
         if key in files:
             raise Corrupt("duplicate name")
         files[key] = data
-    if len(files) != count:
-        raise Corrupt("file count")
-    return generation, slot, files, used
+    for name, parent, _ in found_dirs:
+        key = path(name, parent)
+        if key in files or key in dirs:
+            raise Corrupt("duplicate name")
+        dirs.add(key)
+    return generation, slot, files, used, dirs, tree
+
+
+def tree_state(files: dict[str, bytes], dirs: set[str]) -> int:
+    """How many tree changes the state holds, or raise."""
+    plan = pattern(*PLAN_FILE)
+    for done, (want_dirs, where) in enumerate(TREE_STATES):
+        want = dict(DATA_FINAL)
+        if where:
+            want[where] = plan
+        if dirs == want_dirs and files == want:
+            return done
+    raise Corrupt(f"tree state {sorted(dirs)} {sorted(files)} is none the session makes")
+
+
+def tree_writes(change: int, sealed: bool) -> list[str]:
+    """What each write of a tree change is, in order. Flushes follow the
+    seal, the last directory block and the superblock."""
+    kind = TREE_CHANGES[change - 1][0]
+    seal = ["seal"] if kind == "mkdir" and not sealed else []
+    data = ["data"] * blocks(PLAN_FILE[0]) if kind == "write" else []
+    return seal + data + ["directory", "super"]
+
+
+def flushes_before(kinds: list[str], at: int) -> int:
+    return sum(k in ("seal", "super") or (k == "directory" and (i + 1 == len(kinds) or kinds[i + 1] != "directory"))
+               for i, k in enumerate(kinds[:at]))
+
+
+def check_tree_boot(boot: int, plan, output: str, generation_before: int,
+                    before: bytes, after: bytes) -> tuple[int, str]:
+    """A tree boot: the generation the disk must hold after it, or raise."""
+    cut_change, cut_write, tear = plan
+    got = one(r"^WOLFOS_WOLFFS_PLAN (.*)$", output, "PLAN")
+    want = {"boot": str(boot), "cut_change": str(cut_change),
+            "cut_write": str(cut_write), "tear": tear}
+    if got != want:
+        raise Corrupt(f"plan echoed {got}, wrote {want}")
+    mounted, mounted_slot, files, committed_blocks, dirs, sealed = read_tree(before)
+    if mounted != generation_before:
+        raise Corrupt(f"the disk held generation {mounted}, the last boot left {generation_before}")
+    done = tree_state(files, dirs)
+    got = one(r"^WOLFOS_WOLFFS_TREE_MOUNT (.*)$", output, "TREE_MOUNT")
+    want = {"boot": str(boot), "generation": str(mounted), "done": str(done),
+            "files": str(len(files)), "dirs": str(len(dirs)), "verified": str(len(files)),
+            "verify_bad": "0"}
+    if got != want:
+        raise Corrupt(f"tree mount {got}, expected {want}")
+    # The plan, both slots and the one directory block, the session's file
+    # if it is there yet, then every file again by verify.
+    reads = 1 + 3 + (blocks(PLAN_FILE[0]) if TREE_STATES[done][1] else 0)
+    reads += sum(blocks(len(d)) for d in files.values())
+    writes = flushes = 0
+    generation = mounted
+    last = cut_change if cut_change else len(TREE_CHANGES) + 1
+    for change in range(done + 1, last):
+        kinds = tree_writes(change, sealed)
+        writes += len(kinds)
+        flushes += flushes_before(kinds, len(kinds))
+        generation += 1 + ("seal" in kinds)
+        sealed = True
+    if cut_change:
+        if not done < cut_change <= len(TREE_CHANGES):
+            raise Corrupt("the plan cuts outside the changes this boot makes")
+        kinds = tree_writes(cut_change, sealed)
+        if cut_write >= len(kinds):
+            raise Corrupt("the plan cuts after the change's last write")
+        kind = kinds[cut_write]
+        writes += cut_write + (tear != "nothing")
+        flushes += flushes_before(kinds, cut_write) + (tear != "nothing")
+        reads += tear != "nothing"
+        held = generation + ("seal" in kinds and cut_write > 0)
+        got = one(r"^WOLFOS_WOLFFS_TREE_CUT (.*)$", output, "TREE_CUT")
+        lba = int(got.pop("lba"))
+        want = {"boot": str(boot), "change": str(cut_change), "write": str(cut_write),
+                "tear": tear, "result": "remount" if kind in ("seal", "super") else "io",
+                "held_generation": str(held), "mounted_generation": str(mounted)}
+        if got != want:
+            raise Corrupt(f"tree cut {got}, expected {want}")
+        if kind in ("seal", "super"):
+            if lba not in (0, 1):
+                raise Corrupt(f"superblock cut at lba {lba}")
+        elif not 2 <= lba < VOLUME_BLOCKS:
+            raise Corrupt(f"cut at lba {lba}")
+        lands = tear in ("first_half", "whole")
+        if kind == "super" and lands:
+            expected_generation, expected_done = held + 1, cut_change
+        elif kind == "seal" and lands:
+            expected_generation, expected_done = held + 1, cut_change - 1
+        else:
+            expected_generation, expected_done = held, cut_change - 1
+        if cut_change == done + 1:
+            # Once the seal is down, the committed state lives in the other
+            # slot, and the commit may write over the slot it came from.
+            held_blocks = set(committed_blocks)
+            if "seal" in kinds and cut_write > 0:
+                held_blocks = (held_blocks - {mounted_slot}) | {1 - mounted_slot}
+            if lba in held_blocks:
+                raise Corrupt(f"the cut write hit committed block {lba}")
+            changed = [b for b in sorted(committed_blocks - {0, 1})
+                       if before[b * BLOCK:(b + 1) * BLOCK] != after[b * BLOCK:(b + 1) * BLOCK]]
+            if changed:
+                raise Corrupt(f"committed blocks changed: {changed}")
+    else:
+        if re.search(r"^WOLFOS_WOLFFS_TREE_CUT ", output, re.M):
+            raise Corrupt("a cut without a plan")
+        expected_generation, expected_done = generation, len(TREE_CHANGES)
+        reads += blocks(PLAN_FILE[0])
+        final_dirs, where = TREE_STATES[-1]
+        got = one(r"^WOLFOS_WOLFFS_TREE_OK (.*)$", output, "TREE_OK")
+        want = {"boot": str(boot), "mounted_generation": str(mounted),
+                "generation": str(expected_generation), "done": str(expected_done),
+                "files": str(len(DATA_FINAL) + 1), "dirs": str(len(final_dirs))}
+        if got != want:
+            raise Corrupt(f"tree ok {got}, expected {want}")
+    got = one(r"^WOLFOS_WOLFFS_DISK (.*)$", output, "DISK")
+    want = {"block_bytes": str(BLOCK), "volume_blocks": str(VOLUME_BLOCKS),
+            "reads": str(reads), "writes": str(writes), "flushes": str(flushes)}
+    if got != want:
+        raise Corrupt(f"disk {got}, expected {want}")
+    for bad in ("WOLFOS_WOLFFS_TEST_FAILED", "WOLFOS_NVME_FAIL", "panicked",
+                "WOLFOS_WOLFFS_OK ", "WOLFOS_WOLFFS_CUT ", "WOLFOS_VFS_DATA", "WOLFOS_WOLFFS_WIDE_"):
+        if bad in output:
+            raise Corrupt(f"{bad.strip()} in the output of a tree boot")
+    generation, _, files_now, _, dirs_now, _ = read_tree(after)
+    if generation != expected_generation:
+        raise Corrupt(f"the disk holds generation {generation}, expected {expected_generation}")
+    if tree_state(files_now, dirs_now) != expected_done:
+        raise Corrupt("the disk's tree is not the predicted state")
+    # A kernel from before directories finds the newest state or nothing.
+    try:
+        _, _, old_files, _, old_dirs, _ = read_tree(after, older=True)
+    except Corrupt:
+        old_files = None
+    if old_files is not None and (old_files, old_dirs) != (files_now, dirs_now):
+        raise Corrupt("a kernel from before directories would mount an older state")
+    if after[VOLUME_BLOCKS * BLOCK:] != before[VOLUME_BLOCKS * BLOCK:]:
+        raise Corrupt("the plan block changed")
+    older = "the newest state" if old_files is not None else "nothing"
+    return expected_generation, (
+        f"boot {boot}: tree, generation {mounted} -> {expected_generation}, "
+        f"{expected_done} of {len(TREE_CHANGES)} tree changes, {len(dirs_now)} directories; "
+        f"an older kernel mounts {older}")
+
+
+def directory_slots(disk: bytes, slot: int) -> tuple[set[int], int, bool]:
+    """(occupied entry indices, directory blocks, WIDE) of the superblock
+    in `slot`, which read_tree has accepted."""
+    raw = disk[slot * BLOCK:(slot + 1) * BLOCK]
+    _, _, word, _, directory, _, _ = struct.unpack_from("<QIIQQII", raw, 8)
+    span = (word & ~(TREE | WIDE)) + 1
+    table = disk[directory * BLOCK:(directory + span) * BLOCK]
+    occupied = {at // ENTRY for at in range(0, len(table), ENTRY) if any(table[at:at + ENTRY])}
+    return occupied, span, bool(word & WIDE)
+
+
+def wide_base() -> dict[str, bytes]:
+    """The files the tree session leaves."""
+    files = dict(DATA_FINAL)
+    files[TREE_STATES[-1][1]] = pattern(*PLAN_FILE)
+    return files
+
+
+def wide_state(files: dict[str, bytes], dirs: set[str]) -> int:
+    """How many wide changes the state holds, or raise."""
+    base_dirs = TREE_STATES[-1][0]
+    if dirs == base_dirs and files == wide_base():
+        return 0
+    made = {k: v for k, v in files.items() if k.startswith("wide/")}
+    want = {f"wide/f{i:02d}": b"" for i in range(len(made))}
+    if (dirs == base_dirs | {"wide"} and len(made) <= WIDE_FILES and made == want
+            and files == {**wide_base(), **want}):
+        return 1 + len(made)
+    raise Corrupt(f"wide state {sorted(dirs)} with {len(files)} files is none the session makes")
+
+
+def check_wide_boot(boot: int, plan, output: str, generation_before: int,
+                    before: bytes, after: bytes) -> tuple[int, str]:
+    """A wide boot (ADR-0222): the generation the disk must hold after it,
+    or raise. Each change takes the lowest free entry; the first whose
+    directory is longer than NARROW_DIRECTORY_BLOCKS seals the volume with
+    WIDE first, unless the committed state already carries WIDE or is
+    longer itself."""
+    cut_change, cut_write, tear = plan
+    got = one(r"^WOLFOS_WOLFFS_PLAN (.*)$", output, "PLAN")
+    want = {"boot": str(boot), "cut_change": str(cut_change),
+            "cut_write": str(cut_write), "tear": tear}
+    if got != want:
+        raise Corrupt(f"plan echoed {got}, wrote {want}")
+    mounted, mounted_slot, files, committed_blocks, dirs, _ = read_tree(before)
+    if mounted != generation_before:
+        raise Corrupt(f"the disk held generation {mounted}, the last boot left {generation_before}")
+    done = wide_state(files, dirs)
+    occupied, span, wide = directory_slots(before, mounted_slot)
+    got = one(r"^WOLFOS_WOLFFS_WIDE_MOUNT (.*)$", output, "WIDE_MOUNT")
+    want = {"boot": str(boot), "generation": str(mounted), "done": str(done),
+            "files": str(len(files)), "dirs": str(len(dirs)), "verified": str(len(files)),
+            "verify_bad": "0"}
+    if got != want:
+        raise Corrupt(f"wide mount {got}, expected {want}")
+    # The plan, both slots and the directory, then every file by verify.
+    reads = 1 + 2 + span + sum(blocks(len(d)) for d in files.values())
+    narrow_reads = not wide and span <= NARROW_DIRECTORY_BLOCKS
+    per_block = BLOCK // ENTRY
+
+    def next_change() -> list[str]:
+        nonlocal narrow_reads
+        occupied.add(min(set(range(MAX_FILES)) - occupied))
+        grown = max(occupied) // per_block + 1
+        seal = narrow_reads and grown > NARROW_DIRECTORY_BLOCKS
+        narrow_reads = grown <= NARROW_DIRECTORY_BLOCKS
+        return ["seal"] * seal + ["directory"] * grown + ["super"]
+
+    writes = flushes = seals = 0
+    generation = mounted
+    last = cut_change if cut_change else WIDE_CHANGES + 1
+    for _ in range(done + 1, last):
+        kinds = next_change()
+        writes += len(kinds)
+        flushes += flushes_before(kinds, len(kinds))
+        generation += 1 + ("seal" in kinds)
+        seals += "seal" in kinds
+    if cut_change:
+        if not done < cut_change <= WIDE_CHANGES:
+            raise Corrupt("the plan cuts outside the changes this boot makes")
+        kinds = next_change()
+        if cut_write >= len(kinds):
+            raise Corrupt("the plan cuts after the change's last write")
+        kind = kinds[cut_write]
+        seals += "seal" in kinds[:cut_write + (tear != "nothing")]
+        writes += cut_write + (tear != "nothing")
+        flushes += flushes_before(kinds, cut_write) + (tear != "nothing")
+        reads += tear != "nothing"
+        held = generation + ("seal" in kinds and cut_write > 0)
+        got = one(r"^WOLFOS_WOLFFS_WIDE_CUT (.*)$", output, "WIDE_CUT")
+        lba = int(got.pop("lba"))
+        want = {"boot": str(boot), "change": str(cut_change), "write": str(cut_write),
+                "tear": tear, "result": "remount" if kind in ("seal", "super") else "io",
+                "held_generation": str(held), "mounted_generation": str(mounted)}
+        if got != want:
+            raise Corrupt(f"wide cut {got}, expected {want}")
+        if kind in ("seal", "super"):
+            if lba not in (0, 1):
+                raise Corrupt(f"superblock cut at lba {lba}")
+        elif not 2 <= lba < VOLUME_BLOCKS:
+            raise Corrupt(f"cut at lba {lba}")
+        lands = tear in ("first_half", "whole")
+        if kind == "super" and lands:
+            expected_generation, expected_done = held + 1, cut_change
+        elif kind == "seal" and lands:
+            expected_generation, expected_done = held + 1, cut_change - 1
+        else:
+            expected_generation, expected_done = held, cut_change - 1
+        if cut_change == done + 1:
+            held_blocks = set(committed_blocks)
+            if "seal" in kinds and cut_write > 0:
+                held_blocks = (held_blocks - {mounted_slot}) | {1 - mounted_slot}
+            if lba in held_blocks:
+                raise Corrupt(f"the cut write hit committed block {lba}")
+            changed = [b for b in sorted(committed_blocks - {0, 1})
+                       if before[b * BLOCK:(b + 1) * BLOCK] != after[b * BLOCK:(b + 1) * BLOCK]]
+            if changed:
+                raise Corrupt(f"committed blocks changed: {changed}")
+    else:
+        if re.search(r"^WOLFOS_WOLFFS_WIDE_CUT ", output, re.M):
+            raise Corrupt("a cut without a plan")
+        expected_generation, expected_done = generation, WIDE_CHANGES
+        got = one(r"^WOLFOS_WOLFFS_WIDE_OK (.*)$", output, "WIDE_OK")
+        want = {"boot": str(boot), "mounted_generation": str(mounted),
+                "generation": str(expected_generation), "done": str(expected_done),
+                "files": str(len(wide_base()) + WIDE_FILES),
+                "dirs": str(len(TREE_STATES[-1][0]) + 1)}
+        if got != want:
+            raise Corrupt(f"wide ok {got}, expected {want}")
+    got = one(r"^WOLFOS_WOLFFS_DISK (.*)$", output, "DISK")
+    want = {"block_bytes": str(BLOCK), "volume_blocks": str(VOLUME_BLOCKS),
+            "reads": str(reads), "writes": str(writes), "flushes": str(flushes)}
+    if got != want:
+        raise Corrupt(f"disk {got}, expected {want}")
+    for bad in ("WOLFOS_WOLFFS_TEST_FAILED", "WOLFOS_NVME_FAIL", "panicked",
+                "WOLFOS_WOLFFS_OK ", "WOLFOS_WOLFFS_CUT ", "WOLFOS_VFS_DATA", "WOLFOS_WOLFFS_TREE_"):
+        if bad in output:
+            raise Corrupt(f"{bad.strip()} in the output of a wide boot")
+    generation, _, files_now, _, dirs_now, _ = read_tree(after)
+    if generation != expected_generation:
+        raise Corrupt(f"the disk holds generation {generation}, expected {expected_generation}")
+    if wide_state(files_now, dirs_now) != expected_done:
+        raise Corrupt("the disk's wide state is not the predicted one")
+    # A kernel from ADR-0209 to ADR-0219 mounts the newest state or
+    # nothing, never an older one. One from before directories mounts
+    # nothing.
+    try:
+        _, _, narrow_files, _, narrow_dirs, _ = read_tree(after, narrow=True)
+    except Corrupt:
+        narrow_files = narrow_dirs = None
+    if narrow_files is not None and (narrow_files, narrow_dirs) != (files_now, dirs_now):
+        raise Corrupt("a narrow kernel would mount an older state")
+    try:
+        read_tree(after, older=True)
+    except Corrupt:
+        pass
+    else:
+        raise Corrupt("a kernel from before directories would mount a tree volume")
+    if after[VOLUME_BLOCKS * BLOCK:] != before[VOLUME_BLOCKS * BLOCK:]:
+        raise Corrupt("the plan block changed")
+    narrow_mounts = "the newest state" if narrow_files is not None else "nothing"
+    return expected_generation, (
+        f"boot {boot}: wide, generation {mounted} -> {expected_generation}, "
+        f"{expected_done} of {WIDE_CHANGES} wide changes, {len(files_now)} files, "
+        f"{seals} seal(s) written; a narrow kernel mounts {narrow_mounts}")
 
 
 def one(pattern_: str, output: str, what: str) -> dict[str, str]:
@@ -234,6 +657,10 @@ def predicted_reads(boot: int, mounted: int, plan, end: int) -> int:
 def check_boot(boot: int, plan, output: str, generation_before: int,
                before: bytes, after: bytes) -> tuple[int, str]:
     """The generation the disk must hold after this boot, or raise."""
+    if boot in TREE_BOOTS:
+        return check_tree_boot(boot, plan, output, generation_before, before, after)
+    if boot in WIDE_BOOTS:
+        return check_wide_boot(boot, plan, output, generation_before, before, after)
     cut_change, cut_write, tear = plan
     got = one(r"^WOLFOS_WOLFFS_PLAN (.*)$", output, "PLAN")
     want = {"boot": str(boot), "cut_change": str(cut_change),
@@ -338,6 +765,8 @@ def check_boot(boot: int, plan, output: str, generation_before: int,
             f"{DATA_GENERATION}, {len(files_now)} files on disk")
     if "WOLFOS_VFS_DATA" in output:
         raise Corrupt("a /data/ session the plan did not ask for")
+    if "WOLFOS_WOLFFS_TREE" in output:
+        raise Corrupt("a tree session the plan did not ask for")
 
     generation, _, files_now, _ = read_volume(after)
     if generation != expected_generation:
@@ -402,7 +831,13 @@ def run(iso: Path) -> bool:
             "mount (snapshot reader, one writer, no removal while open, nothing left by a "
             "process that exited without closing) and the host read generation "
             f"{DATA_GENERATION} with the "
-            "predicted files from the disk image"
+            "predicted files from the disk image; then directories (ADR-0209) were made, "
+            "filled, moved and renamed through a cut after the seal and a committed torn "
+            "superblock, and a kernel from before directories would have mounted the newest "
+            "state or nothing; then a directory grew past 64 entries (ADR-0222) through a cut "
+            "after its WIDE seal and a lost superblock, sealed once, ending at generation "
+            f"{generation} with the predicted files, and a kernel from ADR-0209 to ADR-0219 "
+            "would have mounted the newest state while it fit and nothing after"
         )
         return True
 
