@@ -93,3 +93,13 @@ WolfOS has an opt-in interactive **kernel diagnostic console over QEMU COM1**, n
 See [the roadmap](docs/ROADMAP.md), [security guidance](docs/SECURITY.md) and [Turkish getting-started guide](docs/BASLANGIC_TR.md).
 
 Copyright 2026 WolfOS Contributors. WolfOS project code is MIT-licensed. Limine and the external Rust crates have their own licenses.
+
+`make ap-ring3-context-migration-smoke` additionally proves a single
+syscall-triggered cross-AP exchange of two trusted CPL3 ELF contexts with
+private CR3s. Both sources depart to the boot root before either destination
+claims the other process. The BSP refuses retirement even with zero active
+roots while contexts are suspended. Each destination IRETQs using its own
+RSP0 stack; the next CPL3 trap validates all 15 GPRs, RSP, flags and stack
+marker. All 14 pages are released only after terminal CR3 departures.
+This is not a timer-driven user scheduler or extended-state migration;
+see [ADR-0231](docs/architecture/ADR-0231-ap-ring3-context-migration.md).

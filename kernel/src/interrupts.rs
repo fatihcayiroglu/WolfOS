@@ -277,11 +277,18 @@ pub fn initialize_secondary(index: usize) -> bool {
     idt.invalid_opcode.set_handler_fn(ap_invalid_opcode);
     idt.general_protection_fault.set_handler_fn(ap_general_protection_fault);
     idt.page_fault.set_handler_fn(ap_page_fault);
-    #[cfg(feature = "ap-ring3-hardware-smoke")]
+    #[cfg(all(feature = "ap-ring3-hardware-smoke", not(feature = "ap-ring3-context-migration-smoke")))]
     if ring3_target {
         idt[0x80]
             .set_handler_fn(crate::ap_ring3_hardware_smoke::interrupt_80)
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
+    #[cfg(feature = "ap-ring3-context-migration-smoke")]
+    if ring3_target {
+        // SAFETY: entry saves all 15 GPRs before dispatch and IRETQs
+        // from the validated local TSS.RSP0 frame.
+        unsafe { idt[0x80].set_handler_addr(crate::ap_ring3_hardware_smoke::migration_address())
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3); }
     }
     // The isolated directed-IPI QEMU flavor installs two external vectors
     // only on secondary CPUs. Its handler EOIs the *receiving* local APIC.
