@@ -463,12 +463,14 @@ pub(crate) fn verify_bsp() -> bool {
     for (slot, g) in p.guests.iter().enumerate() {
         serial::write_fmt(format_args!(
             "{} slot={} index={} lapic={} root={:#x} data={:#x} rsp0={:#x} first={:#x} final={:#x} traps={} restored=1 lease={:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}\n",
-            if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_GUEST" }
+            if cfg!(feature = "ap-ring3-blocking-scheduler-smoke") { "WOLFOS_AP_RING3_BLOCK_GUEST" }
+                else if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_GUEST" }
                 else if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_GUEST" }
                 else { "WOLFOS_AP_RING3_DUAL_GUEST" },
             slot, g.index, g.lapic, g.frames[6], g.frames[4], bounds(slot).1,
             FIRST_VALUE[slot].load(Ordering::Acquire), FINAL_VALUE[slot].load(Ordering::Acquire),
-            if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { 7 }
+            if cfg!(feature = "ap-ring3-blocking-scheduler-smoke") { if slot == 0 { 2 } else { 5 } }
+            else if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { 7 }
             else if cfg!(feature = "ap-ring3-timer-migration-smoke") { 3 } else { 2 },
             g.frames[0], g.frames[1], g.frames[2], g.frames[3], g.frames[4], g.frames[5], g.frames[6]));
     }
@@ -486,12 +488,15 @@ pub(crate) fn verify_bsp() -> bool {
         || plan().is_some() || cr3() != p.boot { return fail_bsp("final"); }
     serial::write_fmt(format_args!(
         "{} cpus={} bsp={} boot_root={:#x} user_va={:#x} guests=2 overlap=1 held_refused=1 distinct_roots=2 distinct_frames=14 {} terminal_traps=2 restored=2 scrubbed=14 freed=14 pmm_no_leak=1 revoked=1 double_free_denied=1\n",
-        if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_OK" }
+        if cfg!(feature = "ap-ring3-blocking-scheduler-smoke") { "WOLFOS_AP_RING3_BLOCK_OK" }
+        else if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { "WOLFOS_AP_RING3_REPEAT_OK" }
         else if cfg!(feature = "ap-ring3-fx-migration-smoke") { "WOLFOS_AP_RING3_FX_MIGRATE_OK" }
         else if cfg!(feature = "ap-ring3-timer-migration-smoke") { "WOLFOS_AP_RING3_TIMER_MIGRATE_OK" }
         else if cfg!(feature = "ap-ring3-context-migration-smoke") { "WOLFOS_AP_RING3_MIGRATE_OK" } else { "WOLFOS_AP_RING3_DUAL_OK" },
         p.count, p.bsp, p.boot, p.base() + DATA,
-        if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") {
+        if cfg!(feature = "ap-ring3-blocking-scheduler-smoke") {
+            "block_traps=1 arm_traps=1 arm_iret_returns=1 timer_traps=3 dispatch_iret_returns=4"
+        } else if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") {
             "arm_traps=2 arm_iret_returns=2 timer_traps=10 migration_iret_returns=10"
         } else if cfg!(feature = "ap-ring3-timer-migration-smoke") {
             "arm_traps=2 arm_iret_returns=2 timer_traps=2 migration_iret_returns=2"

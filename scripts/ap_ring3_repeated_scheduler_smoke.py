@@ -27,7 +27,7 @@ def terminal(slot, cpu):
 def validate(output, exit_code, cpus):
     if any("WOLFOS_AP_RING3_" + k in output for k in (
         "DUAL_OK", "DUAL_GUEST", "FX_MIGRATE_", "TIMER_MIGRATE_", "MIGRATE_", "CONTEXT_MIGRATE_",
-        "REPEAT_ERROR",
+        "REPEAT_ERROR", "BLOCK_",
     )):
         return False
     lines = output.splitlines()
