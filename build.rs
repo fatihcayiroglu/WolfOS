@@ -80,9 +80,13 @@ fn main() {
             for (slot, first, second) in [(0, 0x11, 0x22), (1, 0x33, 0x44)] {
                 let obj = out_dir.join(format!("wolfos-ap-migrate-{slot}.o"));
                 let elf = out_dir.join(format!("wolfos-ap-migrate-{slot}.elf"));
-                checked("as", &["--64", "--defsym", &format!("WOLFOS_FIRST_NONCE={first}"),
-                    "--defsym", &format!("WOLFOS_SECOND_NONCE={second}"), "-o",
-                    obj.to_str().unwrap(), "user/ap_ring3_migrate.S"]);
+                let timer = env::var_os("CARGO_FEATURE_AP_RING3_TIMER_MIGRATION_SMOKE").is_some();
+                let first_def = format!("WOLFOS_FIRST_NONCE={first}");
+                let second_def = format!("WOLFOS_SECOND_NONCE={second}");
+                let mut args = vec!["--64", "--defsym", &first_def, "--defsym", &second_def];
+                if timer { args.extend(["--defsym", "WOLFOS_TIMER_MIGRATION=1"]); }
+                args.extend(["-o", obj.to_str().unwrap(), "user/ap_ring3_migrate.S"]);
+                checked("as", &args);
                 checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
                     "-T", "user/ap_ring3.ld", "-o", elf.to_str().unwrap(), obj.to_str().unwrap()]);
                 let nm = Command::new("nm").arg("-n").arg(&elf).output().expect("migration ELF nm");
@@ -90,10 +94,17 @@ fn main() {
                 let map = String::from_utf8(nm.stdout).unwrap();
                 for (name, expected) in [
                     ("_start", 0x401000), ("ap_nonce", 0x402000),
-                    ("_after_first_int80", 0x401062), ("_after_second_int80", 0x40106b),
-                    ("_text_end", 0x40106d),
+                    ("_after_first_int80", 0x401062),
+                    ("_after_second_int80", if timer { 0x401077 } else { 0x40106b }),
+                    ("_text_end", if timer { 0x401079 } else { 0x40106d }),
                 ] {
                     assert_eq!(nm_symbol(&map, name), expected, "migration symbol {name}");
+                }
+                if timer {
+                    for (name, expected) in [("_timer_cmp", 0x401064),
+                        ("_timer_branch", 0x40106b), ("ap_release", 0x402001)] {
+                        assert_eq!(nm_symbol(&map, name), expected, "timer migration symbol {name}");
+                    }
                 }
             }
         }

@@ -181,6 +181,8 @@ else ifeq ($(FLAVOR),ap-ring3-dual-elf)
 FEATURES := --features ap-ring3-dual-elf-smoke
 else ifeq ($(FLAVOR),ap-ring3-context-migration)
 FEATURES := --features ap-ring3-context-migration-smoke
+else ifeq ($(FLAVOR),ap-ring3-timer-migration)
+FEATURES := --features ap-ring3-timer-migration-smoke
 else ifeq ($(FLAVOR),ap-ring3-elf-reclaim)
 FEATURES := --features ap-ring3-elf-reclaim-smoke
 else ifeq ($(FLAVOR),ap-ring3-elf-multi-owner)
@@ -867,6 +869,11 @@ ap-ring3-context-migration-smoke:
 	$(MAKE) iso FLAVOR=ap-ring3-context-migration
 	python3 scripts/ap_ring3_context_migration_smoke.py $(OUT)/wolfos-ap-ring3-context-migration.iso
 
+.PHONY: ap-ring3-timer-migration-smoke
+ap-ring3-timer-migration-smoke:
+	$(MAKE) iso FLAVOR=ap-ring3-timer-migration
+	python3 scripts/ap_ring3_timer_migration_smoke.py $(OUT)/wolfos-ap-ring3-timer-migration.iso
+
 .PHONY: ap-ring3-elf-reclaim-smoke
 ap-ring3-elf-reclaim-smoke:
 	$(MAKE) iso FLAVOR=ap-ring3-elf-reclaim
@@ -1314,6 +1321,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_reclaim_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_dual_elf_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_context_migration_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_timer_migration_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_multi_owner_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ap_ring3_elf_missing_borrower_smoke.py' -v
 	mkdir -p $(OUT)

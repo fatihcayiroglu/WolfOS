@@ -881,13 +881,13 @@ mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
-           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
+           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-timer-migration-smoke"))]
 mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke", feature = "ap-ring3-timer-migration-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -1793,6 +1793,13 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_SMP_ERROR no Limine MP response");
         halt_forever();
     };
+    // Install the supervisor-only UC timer alias before the private
+    // roots graft the boot kernel half or take their PMM baseline.
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    if !ap_ring3_hardware_smoke::prepare_timer_bsp(hhdm.offset, mp.bsp_lapic_id, entries) {
+        serial::write_line("WOLFOS_AP_RING3_TIMER_MIGRATE_ERROR prepare_mmio");
+        halt_forever();
+    }
     #[cfg(feature = "ap-ring3-hardware-smoke")]
     if !ap_ring3_hardware_smoke::prepare_bsp(hhdm.offset, mp.bsp_lapic_id, mp.cpus()) {
         serial::write_line("WOLFOS_AP_RING3_ERROR prepare_failed");

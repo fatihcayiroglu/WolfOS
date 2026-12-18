@@ -103,3 +103,12 @@ RSP0 stack; the next CPL3 trap validates all 15 GPRs, RSP, flags and stack
 marker. All 14 pages are released only after terminal CR3 departures.
 This is not a timer-driven user scheduler or extended-state migration;
 see [ADR-0231](docs/architecture/ADR-0231-ap-ring3-context-migration.md).
+
+`make ap-ring3-timer-migration-smoke` adds real local one-shot xAPIC
+preemption of two trusted IF=1 CPL3 spin loops. Their setup syscalls
+only arm the timers; hardware IRQs, with verified ISR/EOI and stopped
+timers, trigger the cross-AP transfer. Both sources leave their private
+roots before peer ownership, and actual terminal traps validate the
+resumed frames. The 14-frame lease is reclaimed only after both
+terminal departures; see [ADR-0232](docs/architecture/ADR-0232-ap-ring3-timer-migration.md)
+for the exact RF policy and remaining scheduler/extended-state limits.

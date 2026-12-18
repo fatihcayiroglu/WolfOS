@@ -8,7 +8,13 @@ use core::arch::global_asm;
 use crate::kernel_trap_frame::{KernelTrapFrame, SavedGprs, TOTAL_FRAME_BYTES};
 
 const FIRST_RIP: u64 = CODE + 0x62;
-const LAST_RIP: u64 = CODE + 0x6b;
+const LAST_RIP: u64 = CODE + if cfg!(feature = "ap-ring3-timer-migration-smoke") { 0x77 } else { 0x6b };
+#[cfg(feature = "ap-ring3-timer-migration-smoke")]
+#[path = "ap_ring3_timer_migration.rs"]
+mod timer;
+#[cfg(feature = "ap-ring3-timer-migration-smoke")]
+pub(crate) use timer::{prepare_timer_bsp, timer_spurious, TIMER_VECTOR};
+#[cfg(not(feature = "ap-ring3-timer-migration-smoke"))]
 const FLAGS: u64 = 3; // reserved bit + CF; IF stays clear
 const SIZE: usize = core::mem::size_of::<KernelTrapFrame>();
 const _: () = assert!(SIZE == TOTAL_FRAME_BYTES && SIZE == 160);
@@ -21,15 +27,34 @@ global_asm!(
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi",
     "push rdi", "push rbp", "push r8", "push r9", "push r10",
     "push r11", "push r12", "push r13", "push r14", "push r15",
-    "mov rdi, rsp", "and rsp, -16", "cld",
+    "mov rdi, rsp", "xor esi, esi",
+    "jmp .Lwolfos_user_migration_common",
+    ".size wolfos_ap_user_migration_int80, .-wolfos_ap_user_migration_int80",
+    ".global wolfos_ap_user_migration_timer",
+    ".type wolfos_ap_user_migration_timer,@function",
+    "wolfos_ap_user_migration_timer:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi",
+    "push rdi", "push rbp", "push r8", "push r9", "push r10",
+    "push r11", "push r12", "push r13", "push r14", "push r15",
+    "mov rdi, rsp", "mov esi, 1",
+    ".Lwolfos_user_migration_common:",
+    "and rsp, -16", "cld",
     "call wolfos_ap_user_migration_dispatch",
     "mov rsp, rax",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10",
     "pop r9", "pop r8", "pop rbp", "pop rdi", "pop rsi", "pop rdx",
     "pop rcx", "pop rbx", "pop rax", "iretq",
-    ".size wolfos_ap_user_migration_int80, .-wolfos_ap_user_migration_int80",
+    ".size wolfos_ap_user_migration_timer, .-wolfos_ap_user_migration_timer",
 );
-unsafe extern "C" { fn wolfos_ap_user_migration_int80(); }
+unsafe extern "C" {
+    fn wolfos_ap_user_migration_int80();
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    fn wolfos_ap_user_migration_timer();
+}
+#[cfg(feature = "ap-ring3-timer-migration-smoke")]
+pub(crate) fn timer_address() -> VirtAddr {
+    VirtAddr::new(wolfos_ap_user_migration_timer as *const () as usize as u64)
+}
 pub(crate) fn migration_address() -> VirtAddr {
     VirtAddr::new(wolfos_ap_user_migration_int80 as *const () as usize as u64)
 }
@@ -55,13 +80,22 @@ pub(super) fn stack_ok(p: Plan, slot: usize) -> bool {
         page.add(PAGE as usize - 8).cast::<u64>().read_volatile() == tag(slot) + 16
     })
 }
-fn valid_frame(p: Plan, slot: usize, raw: &KernelTrapFrame, cs: u16, ss: u16, terminal: bool) -> bool {
+fn common_frame(p: Plan, slot: usize, raw: &KernelTrapFrame, cs: u16, ss: u16, terminal: bool) -> bool {
     raw.hardware.cs == u64::from(cs) && raw.hardware.ss == u64::from(ss)
-        && raw.hardware.rip == p.base() + if terminal { LAST_RIP } else { FIRST_RIP }
         && raw.hardware.rsp == p.base() + STACK + PAGE - 8
-        && raw.hardware.rflags == FLAGS && raw.registers == expected(slot)
-        && stack_ok(p, slot)
+        && raw.registers == expected(slot) && stack_ok(p, slot)
         && nonce(p, slot) == Some(if terminal { SECOND_NONCE[slot] } else { FIRST_NONCE[slot] })
+}
+fn valid_frame(p: Plan, slot: usize, raw: &KernelTrapFrame, cs: u16, ss: u16, terminal: bool) -> bool {
+    if !common_frame(p, slot, raw, cs, ss, terminal) { return false; }
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    { if terminal {
+        raw.hardware.rip == p.base() + LAST_RIP && raw.hardware.rflags == 0x203
+            && timer::terminal_ok(p, slot)
+    } else { timer::capture_valid(p, slot, raw) } }
+    #[cfg(not(feature = "ap-ring3-timer-migration-smoke"))]
+    { raw.hardware.rip == p.base() + if terminal { LAST_RIP } else { FIRST_RIP }
+        && raw.hardware.rflags == FLAGS }
 }
 fn wait(pred: impl Fn() -> bool, stage: usize) {
     for _ in 0..SPINS {
@@ -79,7 +113,7 @@ fn install(root: u64) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame) -> *mut KernelTrapFrame {
+extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reason: u64) -> *mut KernelTrapFrame {
     let Some(p) = plan() else { fail_ap(31); };
     let Some(cpu) = p.guests.iter().position(|g| g.lapic == lapic()) else { fail_ap(32); };
     let Some((cs, ss, rsp0)) = interrupts::ap_ring3_cpu_state(p.guests[cpu].index) else { fail_ap(33); };
@@ -95,8 +129,25 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame) -> *m
     let bit = 1 << slot;
     if cr3() != p.guests[slot].frames[6] || ACTIVE.load(Ordering::Acquire) & bit == 0
         || PHASE[slot].load(Ordering::Acquire) != usize::from(terminal)
-        || !valid_frame(p, slot, &frame, cs, ss, terminal)
     { fail_ap(35); }
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    {
+        if !terminal && reason == 0 {
+            // Setup syscall only authorizes the timer and changes IF.
+            // It does not publish, detach, claim or resume a peer.
+            if !common_frame(p, slot, &frame, cs, ss, false) || FIRST.load(Ordering::Acquire) & bit != 0
+                || !timer::arm(p, slot, &frame) { fail_ap(61); }
+            let mut armed = frame;
+            armed.hardware.rflags = 0x203;
+            unsafe { raw.write(armed); }
+            return raw;
+        }
+        if reason != u64::from(!terminal) { fail_ap(62); }
+        if !terminal && !timer::capture(p, slot, &frame) { fail_ap(63); }
+    }
+    #[cfg(not(feature = "ap-ring3-timer-migration-smoke"))]
+    if reason != 0 { fail_ap(62); }
+    if !valid_frame(p, slot, &frame, cs, ss, terminal) { fail_ap(35); }
     if !terminal {
         FIRST_VALUE[slot].store(usize::from(FIRST_NONCE[slot]), Ordering::Release);
         if PHASE[slot].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() { fail_ap(36); }
@@ -119,12 +170,15 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame) -> *m
         let peer_bit = 1 << peer;
         if CLAIMED.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(43); }
         // Acquire of DETACHED establishes the peer's immutable frame.
-        let saved = unsafe { (*SAVED.0.get())[peer].assume_init_read() };
+        #[allow(unused_mut)]
+        let mut saved = unsafe { (*SAVED.0.get())[peer].assume_init_read() };
         if !valid_frame(p, peer, &saved, cs, ss, false)
             || PHASE[peer].load(Ordering::Acquire) != 1
         { fail_ap(44); }
         install(p.guests[peer].frames[6]);
         if ACTIVE.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(45); }
+        #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+        if !timer::release_peer(p, peer, &mut saved) { fail_ap(64); }
         // The destination has its own stack and loaded TSS. Only the
         // architectural user frame is restored; the local Rust call
         // chain returns normally to the assembly entry on this CPU.
@@ -162,6 +216,11 @@ pub(super) fn release_gap(p: Plan) -> bool {
         || PHASE.iter().any(|x| x.load(Ordering::Acquire) != 1)
         || reap_allowed(p) || pmm::statistics().allocated_frames != p.before + TOTAL
     { return false; }
+    #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+    {
+        if !timer::gap_ok() { return false; }
+        serial::write_line("WOLFOS_AP_RING3_TIMER_MIGRATE_IRQS armed=2 irq=2 eoi=2 stopped=2 voluntary_migrations=0");
+    }
     serial::write_line("WOLFOS_AP_RING3_MIGRATE_GAP detached=2 active=0 claimed=0 done=0 pinned=14 reap_refused=1");
     GAP_RELEASE.store(true, Ordering::Release);
     true
@@ -173,6 +232,15 @@ pub(super) fn verify_and_log(p: Plan) -> bool {
     { return false; }
     for s in 0..GUESTS {
         let dst = FINAL_CPU[s].load(Ordering::Acquire);
+        #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+        {
+            let (rip, flags) = timer::evidence(s);
+            serial::write_fmt(format_args!(
+                "WOLFOS_AP_RING3_TIMER_MIGRATE_CONTEXT slot={} src={} dst={} root={:#x} src_rsp0={:#x} dst_rsp0={:#x} gprs=15 irq_flags={:#x} resume_flags={:#x} final_flags=0x203 stack_word={:#x} saved_rip={:#x} final_rip={:#x} user_rsp={:#x} claims=1 resumed=1\n",
+                s,p.guests[s].lapic,p.guests[dst].lapic,p.guests[s].frames[6],bounds(s).1,bounds(dst).1,
+                flags,flags & !(1 << 16),tag(s)+16,rip,p.base()+LAST_RIP,p.base()+STACK+PAGE-8));
+        }
+        #[cfg(not(feature = "ap-ring3-timer-migration-smoke"))]
         serial::write_fmt(format_args!(
             "WOLFOS_AP_RING3_MIGRATE_CONTEXT slot={} src={} dst={} root={:#x} src_rsp0={:#x} dst_rsp0={:#x} gprs=15 flags=0x3 stack_word={:#x} saved_rip={:#x} final_rip={:#x} user_rsp={:#x} claims=1 resumed=1\n",
             s,p.guests[s].lapic,p.guests[dst].lapic,p.guests[s].frames[6],bounds(s).1,bounds(dst).1,

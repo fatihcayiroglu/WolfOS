@@ -25,6 +25,18 @@ _start:
     stc
     int 0x80
 _after_first_int80:
+.ifdef WOLFOS_TIMER_MIGRATION
+/* The first syscall only arms a one-shot local timer and enables user
+ * IF in the return frame. There is no yield or syscall in this spin.
+ * The peer may release the private byte only after accepting the context. */
+.global _timer_cmp, _timer_branch
+    pause
+_timer_cmp:
+    cmp BYTE PTR [rip + ap_release], 0
+_timer_branch:
+    je _after_first_int80
+    stc
+.endif
     mov BYTE PTR [rip + ap_nonce], WOLFOS_SECOND_NONCE
     int 0x80
 _after_second_int80:
@@ -34,3 +46,8 @@ _text_end:
 .global ap_nonce
 ap_nonce:
     .byte 0
+.ifdef WOLFOS_TIMER_MIGRATION
+.global ap_release
+ap_release:
+    .byte 0
+.endif
