@@ -919,5 +919,208 @@ class Validator(unittest.TestCase):
         self.assertFalse(any(block[32:]))
 
 
+class ExtentRecords(unittest.TestCase):
+    """The reader follows a file split into runs by extent records
+    (ADR-0210), and refuses what the kernel's own checks refuse. The
+    byte layout is the kernel's `Entry::encode`: a record is kind 2, the
+    owner's entry index at byte 0 and three (first, count) runs from
+    byte 8. Each bad volume below is otherwise whole, its file's size and
+    checksum matching the blocks its runs name, so only the check named
+    in the test can refuse it."""
+
+    DIRECTORY = 2
+    # Runs with gaps between them, as an allocator leaves them.
+    RUNS = [(10, 2), (14, 1), (17, 3), (22, 1), (25, 2), (30, 1)]
+
+    @staticmethod
+    def file(name, size, first, n, crc, parent=0):
+        entry = bytearray(v.ENTRY)
+        entry[:len(name)] = name.encode()
+        struct.pack_into("<QQQIH", entry, 32, size, first, n, crc, parent)
+        return bytes(entry)
+
+    @staticmethod
+    def record(owner, runs):
+        entry = bytearray(v.ENTRY)
+        struct.pack_into("<H", entry, 0, owner)
+        for k, (first, count) in enumerate(runs):
+            struct.pack_into("<QQ", entry, 8 + 16 * k, first, count)
+        entry[62] = 2
+        return bytes(entry)
+
+    @staticmethod
+    def records(owner, runs):
+        """Records for `runs`, full but the last, as the kernel writes them."""
+        return [ExtentRecords.record(owner, runs[k:k + 3]) for k in range(0, len(runs), 3)]
+
+    def volume(self, runs, records=None, extra=(), tree=True, files=None, flip=None, size=None,
+               before=(), first=None):
+        """A volume holding `before` entries, then the file "split" in
+        `runs` (its contents whatever those blocks hold after a pattern
+        that differs in every block is written to blocks 10 to 199), then
+        `records` (by default the kernel's own for the runs after the
+        first) and `extra` entries. `size` and `first` override the file's
+        size and first block. Returns (disk, contents)."""
+        disk = bytearray(BLOCK * v.BLOCKS)
+        disk[10 * BLOCK:200 * BLOCK] = bytes((i * 13 + 5 + i // BLOCK * 101) & 0xFF
+                                             for i in range(190 * BLOCK))
+        if flip is not None:
+            disk[flip] ^= 1
+        blocks = sum(n for _, n in runs)
+        size = max(0, blocks * BLOCK - 7) if size is None else size
+        contents = b"".join(disk[b * BLOCK:(b + 1) * BLOCK]
+                            for first, n in runs for b in range(first, first + n))[:size]
+        if flip is not None:
+            disk[flip] ^= 1  # the checksum is of the contents before the flip
+        start, n = runs[0] if runs else (0, 0)
+        start = start if first is None else first
+        owner = len(before)
+        entries = list(before) + [self.file("split", size, start, n, zlib.crc32(contents))]
+        entries += self.records(owner, runs[1:]) if records is None else records
+        entries += list(extra)
+        raw = b"".join(entries)
+        span = max(1, -(-len(raw.rstrip(b"\0")) // BLOCK))
+        raw = raw.ljust(span * BLOCK, b"\0")
+        disk[self.DIRECTORY * BLOCK:(self.DIRECTORY + span) * BLOCK] = raw
+        word = (span - 1) | (v.TREE if tree else 0)
+        count = sum(1 for e in entries if any(e)) if files is None else files
+        head = v.MAGIC + struct.pack("<QIIQQII", 5, BLOCK, word, v.VOLUME_BLOCKS,
+                                     self.DIRECTORY, zlib.crc32(raw), count)
+        disk[:BLOCK] = head + struct.pack("<I", zlib.crc32(head)) + bytes(BLOCK - 52)
+        return bytes(disk), contents
+
+    def refuses(self, disk, reason):
+        with self.assertRaises(v.Corrupt) as caught:
+            v.read_tree(disk)
+        self.assertEqual(str(caught.exception), reason)
+
+    def test_a_split_file_reads_back_in_run_order(self):
+        disk, want = self.volume(self.RUNS)
+        _, _, files, used, _, tree = v.read_tree(disk)
+        self.assertTrue(tree)
+        self.assertEqual(files, {"split": want})
+        self.assertEqual(len(want), 10 * BLOCK - 7)
+        for first, n in self.RUNS:
+            self.assertTrue(set(range(first, first + n)) <= used)
+
+    def test_an_older_kernel_does_not_read_a_record(self):
+        disk, _ = self.volume(self.RUNS)
+        with self.assertRaises(v.Corrupt):
+            v.read_tree(disk, older=True)
+
+    def test_records_need_the_tree_bit_and_count_as_entries(self):
+        self.refuses(self.volume(self.RUNS, tree=False)[0],
+                     "directories or extent records without the TREE bit")
+        self.refuses(self.volume(self.RUNS, files=1)[0], "file count")
+
+    def test_a_malformed_record_is_refused(self):
+        runs = self.RUNS[:4]  # the first run and one full record
+        good = self.records(0, runs[1:])[0]
+        for at, what in ((3, "owner padding"), (60, "tail padding")):
+            bad = bytearray(good)
+            bad[at] = 1
+            with self.subTest(what):
+                self.refuses(self.volume(runs, records=[bytes(bad)])[0], "extent record padding")
+        bad = bytearray(good)
+        bad[63] = 1
+        with self.subTest("reserved byte"), self.assertRaises(v.Corrupt):
+            v.read_tree(self.volume(runs, records=[bytes(bad)])[0])
+        # A record with no run after a full one, and a zero-length run that
+        # is not all zero: both leave the file's blocks as they are.
+        with self.subTest("no runs"):
+            self.refuses(self.volume(runs, extra=[self.record(0, [])])[0], "extent record")
+        with self.subTest("a zero run that is not all zero"):
+            self.refuses(self.volume(runs[:2], records=[self.record(0, [(14, 1), (40, 0)])])[0],
+                         "extent record")
+
+    def test_a_record_must_continue_a_file(self):
+        directory = bytearray(v.ENTRY)
+        directory[:1] = b"d"
+        struct.pack_into("<Q", directory, 40, 1)
+        directory[62] = 1
+        cases = {
+            "owner out of range": [self.record(200, [(40, 1)])],
+            "owner is a record": [self.record(1, [(40, 1)])],
+            "owner is a directory": [bytes(directory), self.record(3, [(40, 1)])],
+        }
+        for what, extra in cases.items():
+            with self.subTest(what):
+                self.refuses(self.volume(self.RUNS, extra=extra)[0], "extent record owner")
+        with self.subTest("owner is a free slot"):
+            self.refuses(self.volume(self.RUNS, extra=[bytes(v.ENTRY), self.record(3, [(40, 1)]),
+                                                       self.file("x", 0, 0, 0, zlib.crc32(b""))])[0],
+                         "extent record owner")
+        # A file whose entry holds no run has no blocks, whatever its size
+        # says, and no records: the kernel refuses both.
+        for size in (0, BLOCK):
+            with self.subTest("owner has no run", size=size):
+                self.refuses(self.volume([], size=size, records=[self.record(0, [(40, 1)])])[0],
+                             "extent record owner")
+        self.refuses(self.volume([], size=BLOCK)[0], "extent")
+        self.refuses(self.volume([], first=7)[0], "extent")
+
+    def test_a_record_may_stand_before_its_file(self):
+        # The kernel finds a file's records by owner index, wherever they
+        # are in the directory; their order among themselves is the order
+        # of the runs.
+        runs = self.RUNS
+        records = self.records(1, runs[1:])
+        disk, want = self.volume(runs, before=records[:1], records=records[1:])
+        self.assertEqual(v.read_tree(disk)[2], {"split": want})
+        swapped, _ = self.volume(runs, before=records[1:], records=records[:1])
+        self.refuses(swapped, "extent records")
+
+    def test_the_older_and_narrow_readers(self):
+        disk, want = self.volume(self.RUNS)
+        self.assertEqual(v.read_tree(disk, narrow=True)[2], {"split": want})
+        with self.assertRaises(v.Corrupt):
+            v.read_tree(disk, older=True)
+        self.refuses(self.volume(self.RUNS, tree=False)[0],
+                     "directories or extent records without the TREE bit")
+        with self.assertRaises(v.Corrupt):
+            v.read_tree(self.volume(self.RUNS, tree=False)[0], older=True)
+
+    def test_records_are_full_but_the_last_and_at_most_five(self):
+        runs = self.RUNS
+        short_first = [self.record(0, runs[1:3]), self.record(0, runs[3:])]
+        self.refuses(self.volume(runs, records=short_first)[0], "extent records")
+        # Sixteen runs is the most (one in the entry, five records of
+        # three); a seventeenth needs a sixth record.
+        runs = [(10 + 2 * k, 1) for k in range(1 + v.MAX_RECORDS * v.RUNS_PER_RECORD)]
+        disk, want = self.volume(runs)
+        self.assertEqual(v.read_tree(disk)[2], {"split": want})
+        runs.append((10 + 2 * len(runs), 1))
+        self.refuses(self.volume(runs)[0], "extent records")
+
+    def test_runs_must_add_up_stay_inside_and_not_overlap(self):
+        # A size one block short of the runs, the checksum still of what
+        # that size covers.
+        self.refuses(self.volume(self.RUNS, size=9 * BLOCK)[0], "extent")
+        cases = {
+            "overlaps the file's first run": self.RUNS[:-1] + [(11, 1)],
+            "overlaps the directory": self.RUNS[:-1] + [(2, 1)],
+        }
+        for what, runs in cases.items():
+            with self.subTest(what):
+                self.refuses(self.volume(runs)[0], "overlap")
+        # Another file holding block 30, the last run of the split file.
+        other = bytearray(BLOCK * v.BLOCKS)
+        other[10 * BLOCK:200 * BLOCK] = self.volume(self.RUNS)[0][10 * BLOCK:200 * BLOCK]
+        piece = bytes(other[30 * BLOCK:31 * BLOCK])
+        neighbour = self.file("other", BLOCK, 30, 1, zlib.crc32(piece))
+        with self.subTest("overlaps another file's run"):
+            self.refuses(self.volume(self.RUNS, extra=[neighbour])[0], "overlap")
+        cases = {
+            "in the other superblock slot": self.RUNS[:-1] + [(1, 1)],
+            "past the volume": self.RUNS[:-1] + [(v.VOLUME_BLOCKS, 1)],
+        }
+        for what, runs in cases.items():
+            with self.subTest(what):
+                self.refuses(self.volume(runs)[0], "extent")
+
+    def test_the_contents_checksum_covers_every_run(self):
+        self.refuses(self.volume(self.RUNS, flip=30 * BLOCK)[0], "contents checksum")
+
+
 if __name__ == "__main__":
     unittest.main()
