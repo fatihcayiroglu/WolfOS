@@ -257,8 +257,9 @@ def main() -> int:
         print("PASS: ECAM port report matches QEMU's root-port ACS emulation (no ACS written);"
               " the kernel path check refuses every bridged endpoint for its port's reason,"
               " and reads phantom functions disabled on the PCI Express endpoint;"
-              " every occupied slot reads Occupied with its device answering, and on a second"
-              " machine the empty slot reads Empty and its bus's function is proven removed"
+              " under q35's ACPI bridge hotplug every slot reads Empty while its device answers,"
+              " and on a second machine with native slots the EDU slot reads Occupied and the"
+              " empty slot reads Empty with its bus's function proven removed"
               " (no slot register written)")
         return 0
 
