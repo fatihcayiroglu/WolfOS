@@ -1,6 +1,6 @@
 # ADR-0301: Commit the `_OSC` request and mint the native hot-plug grant
 
-Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence)
+Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence). Slot servicing: ADR-0302.
 
 ## Context
 

@@ -394,3 +394,21 @@ fn slot_evidence_reads_hot_plug_and_link_beside_presence() {
     high.dwords[0xec / 4] = high.dwords[0xe4 / 4];
     assert_eq!(slot_evidence(&high), Err(AcsRefusal::MalformedCapabilityList));
 }
+
+#[test]
+fn slot_capability_names_the_slot_registers_of_a_port_with_a_slot_only() {
+    let mut port = Fake::port(0x4, None);
+    port.dwords[0x50 / 4] |= EXP_FLAGS_SLOT;
+    port.dwords[0x64 / 4] = 0x0000_005b;
+    assert_eq!(slot_capability(&port), Ok(Some((0x50, 0x0000_005b))));
+    // No slot: nothing to service, and Slot Capabilities is not read.
+    let mut bare = Fake::port(0x4, None);
+    bare.dwords[0x64 / 4] = u32::MAX;
+    assert_eq!(slot_capability(&bare), Ok(None));
+    let mut upstream = Fake::port(0x5, None);
+    upstream.dwords[0x50 / 4] |= EXP_FLAGS_SLOT;
+    assert_eq!(slot_capability(&upstream), Ok(None));
+    // An unreadable Slot Capabilities is absent, not a slot.
+    port.dwords[0x64 / 4] = u32::MAX;
+    assert_eq!(slot_capability(&port), Err(AcsRefusal::Absent));
+}

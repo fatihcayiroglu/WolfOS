@@ -1,7 +1,9 @@
 //! The kernel's read-only [`PciConfigRead`] (ADR-0132): legacy
 //! mechanism #1 for the first 256 bytes of segment 0, and the
 //! read-only ECAM window (ADR-0128) for a port's extended space.
-//! Nothing here writes a device register.
+//! Nothing here writes a device register, except the native slot
+//! service's QEMU proof (ADR-0302, feature `pcie-hotplug-smoke`), which
+//! writes Slot Control and Slot Status of granted hot-plug ports.
 //!
 //! [`report_endpoint_paths`] runs the group audit's path check over
 //! every endpoint behind a bridge and prints the answer. It is boot
@@ -214,7 +216,8 @@ fn removal_label(removal: FunctionRemoval) -> &'static str {
 /// granted (ADR-0301); otherwise it cannot answer `Removed`. Boot
 /// diagnostics only:
 /// no driver instance is touched, nothing is torn down, and no Slot
-/// Control or Slot Status bit is written. Returns `false` only when an
+/// Control or Slot Status bit is written (the `pcie-hotplug-smoke`
+/// proof then runs the slot service, ADR-0302). Returns `false` only when an
 /// ECAM mapping could not be removed, which must stop the boot.
 pub(crate) fn report_slot_removals(
     hhdm: u64,
@@ -282,5 +285,214 @@ pub(crate) fn report_slot_removals(
     serial::write_fmt(format_args!(
         "WOLFOS_PCIE_SLOTS bridges={bridges} reported={reported} removed={removed} slot_written=0\n"
     ));
+    #[cfg(feature = "pcie-hotplug-smoke")]
+    if !hotplug::service_slots(&config, &grant_for) {
+        return false;
+    }
     true
+}
+
+/// The native slot service's QEMU proof (ADR-0302): every hot-plug
+/// port under a committed `_OSC` grant is serviced by polling for a
+/// bounded time, with slot writes through legacy mechanism #1.
+#[cfg(feature = "pcie-hotplug-smoke")]
+mod hotplug {
+    use super::super::group_audit::{
+        function_removal, port_slot_capability, port_slot_evidence, slot_functions_quiet, FunctionRemoval,
+        NativeHotplugGrant, PciConfigRead,
+    };
+    use super::super::pcie_acs::{LinkActivity, SlotEvidence};
+    use super::super::pcie_hotplug::{Fault, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
+    use super::super::PciLocation;
+    use super::KernelPciConfig;
+    use crate::legacy_pit;
+    use crate::pci::{self, PciAddress};
+    use crate::serial;
+
+    /// Most slots serviced.
+    const MAX_SLOTS: usize = 8;
+    /// Polling period, in PIT periods of one millisecond.
+    const STEP_MS: u32 = 10;
+    /// How long the proof services its slots.
+    const BUDGET_MS: u64 = 40_000;
+    /// How long it keeps servicing them once a device has been added
+    /// and removed, so that a late event on any slot is still seen.
+    const SETTLE_MS: u64 = 1000;
+
+    struct LegacySlot {
+        port: PciAddress,
+        control: u8,
+        written: u32,
+    }
+
+    impl SlotPort for LegacySlot {
+        fn read(&mut self) -> u32 {
+            pci::legacy_read_u32(self.port, self.control)
+        }
+        fn write_control(&mut self, value: u16) {
+            self.written += 1;
+            pci::legacy_write_u16(self.port, self.control, value);
+        }
+        fn clear_status(&mut self, bits: u16) {
+            self.written += 1;
+            pci::legacy_write_u16(self.port, self.control + 2, bits);
+        }
+    }
+
+    struct Below<'c, 'a> {
+        config: &'c KernelPciConfig<'a>,
+        port: PciAddress,
+        secondary: u8,
+        grant: Option<NativeHotplugGrant>,
+    }
+
+    impl SlotProbe for Below<'_, '_> {
+        fn quiet(&mut self) -> bool {
+            slot_functions_quiet(self.config, 0, self.secondary)
+        }
+        fn link_active(&mut self) -> bool {
+            matches!(
+                port_slot_evidence(self.config, 0, self.port.bus, self.port.device, self.port.function),
+                Some(Ok(SlotEvidence { link: LinkActivity::Active, .. }))
+            )
+        }
+        fn function_id(&mut self) -> Option<u32> {
+            let id = self.config.read_u32(0, self.secondary, 0, 0, 0x00);
+            let vendor = id & 0xffff;
+            // All ones is nothing there; 0x0001 is a Configuration
+            // Request Retry Status still being returned.
+            (id != u32::MAX && !matches!(vendor, 0x0000 | 0x0001 | 0xffff)).then_some(id)
+        }
+        fn removed(&mut self) -> bool {
+            let location = PciLocation { segment: 0, bus: self.secondary, device: 0, function: 0 };
+            function_removal(self.config, location, self.grant.as_ref()) == FunctionRemoval::Removed
+        }
+    }
+
+    fn label(report: SlotReport) -> &'static str {
+        match report {
+            SlotReport::InsertRequested => "InsertRequested",
+            SlotReport::RemoveRequested => "RemoveRequested",
+            SlotReport::Cancelled => "Cancelled",
+            SlotReport::InsertAbandoned => "InsertAbandoned",
+            SlotReport::Added(_) => "Added",
+            SlotReport::AddFailed => "AddFailed",
+            SlotReport::RemoveRefused => "RemoveRefused",
+            SlotReport::Removed => "Removed",
+            SlotReport::PoweredOff => "PoweredOff",
+            SlotReport::Surprise => "Surprise",
+            SlotReport::Stopped(Fault::NoResponse) => "Stopped:NoResponse",
+            SlotReport::Stopped(Fault::CommandTimeout) => "Stopped:CommandTimeout",
+            SlotReport::Stopped(Fault::PowerFault) => "Stopped:PowerFault",
+        }
+    }
+
+    /// Service every granted hot-plug slot on segment 0 for
+    /// [`BUDGET_MS`], or until one slot has had a device added and then
+    /// removed and every slot has stayed settled for [`SETTLE_MS`]. False only when an ECAM
+    /// mapping could not be removed.
+    pub(super) fn service_slots(
+        config: &KernelPciConfig<'_>,
+        grant_for: &impl Fn(u8) -> Option<NativeHotplugGrant>,
+    ) -> bool {
+        if x86_64::instructions::interrupts::are_enabled() {
+            serial::write_line("WOLFOS_PCIE_HOTPLUG refused=InterruptsEnabled slot_written=0");
+            return true;
+        }
+        let mut slots: [Option<(LegacySlot, u8, Slot)>; MAX_SLOTS] = Default::default();
+        let mut count = 0usize;
+        for bus in 0..=u8::MAX {
+            for device in 0..32u8 {
+                if config.read_u32(0, bus, device, 0, 0x00) == u32::MAX {
+                    continue;
+                }
+                if (config.read_u32(0, bus, device, 0, 0x0c) >> 16) & 0x7f != 1 {
+                    continue;
+                }
+                let secondary = ((config.read_u32(0, bus, device, 0, 0x18) >> 8) & 0xff) as u8;
+                if secondary <= bus || grant_for(bus).is_none() || count == MAX_SLOTS {
+                    continue;
+                }
+                let Ok(Some((pointer, sltcap))) = port_slot_capability(config, 0, bus, device, 0) else {
+                    continue;
+                };
+                let (Ok(caps), Ok(control)) = (SlotCaps::from_sltcap(sltcap), u8::try_from(pointer + 0x18)) else {
+                    continue;
+                };
+                if control > 0xfc {
+                    continue;
+                }
+                let mut port = LegacySlot { port: PciAddress { bus, device, function: 0 }, control, written: 0 };
+                let slot = Slot::new(caps, port.read());
+                serial::write_fmt(format_args!(
+                    "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} state={}\n",
+                    if slot.is_on() { "On" } else { "Off" },
+                ));
+                slots[count] = Some((port, secondary, slot));
+                count += 1;
+            }
+        }
+        serial::write_fmt(format_args!("WOLFOS_PCIE_HOTPLUG ready slots={count}\n"));
+        if count == 0 {
+            return true;
+        }
+        legacy_pit::set(legacy_pit::MODE2_RATE, legacy_pit::divisor(1000));
+        let (mut added, mut removed, mut cycled) = (0u32, 0u32, false);
+        let mut seen_added = [false; MAX_SLOTS];
+        let mut now = 0u64;
+        let mut clock = true;
+        let mut settle_until = None;
+        while now < BUDGET_MS {
+            if !legacy_pit::wait_periods(STEP_MS) {
+                clock = false;
+                break;
+            }
+            now += u64::from(STEP_MS);
+            for (index, entry) in slots.iter_mut().enumerate() {
+                let Some((port, secondary, slot)) = entry else { continue };
+                let mut below = Below { config, port: port.port, secondary: *secondary, grant: grant_for(port.port.bus) };
+                let report = slot.poll(port, &mut below, now);
+                if config.rolled_back() {
+                    serial::write_line("WOLFOS_PCIE_HOTPLUG_ERROR mapping_rollback");
+                    return false;
+                }
+                let Some(report) = report else { continue };
+                match report {
+                    SlotReport::Added(id) => {
+                        added += 1;
+                        seen_added[index] = true;
+                        serial::write_fmt(format_args!(
+                            "WOLFOS_PCIE_HOTPLUG bdf={:02x}:{:02x}.0 event=Added id={id:#010x} t_ms={now}\n",
+                            port.port.bus, port.port.device,
+                        ));
+                        continue;
+                    }
+                    SlotReport::Removed => {
+                        removed += 1;
+                        cycled |= seen_added[index];
+                    }
+                    _ => {}
+                }
+                serial::write_fmt(format_args!(
+                    "WOLFOS_PCIE_HOTPLUG bdf={:02x}:{:02x}.0 event={} t_ms={now}\n",
+                    port.port.bus, port.port.device, label(report),
+                ));
+            }
+            if cycled && slots.iter().flatten().all(|(_, _, slot)| slot.is_settled()) {
+                let until = *settle_until.get_or_insert(now + SETTLE_MS);
+                if now >= until {
+                    break;
+                }
+            } else {
+                settle_until = None;
+            }
+        }
+        legacy_pit::set(legacy_pit::MODE3_SQUARE, 0);
+        let written: u32 = slots.iter().flatten().map(|(port, _, _)| port.written).sum();
+        serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} clock={} t_ms={now} slot_written={written}\n",
+            u8::from(cycled), u8::from(clock),
+        ));
+        true
+    }
 }

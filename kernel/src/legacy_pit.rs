@@ -3,7 +3,9 @@
 
 use core::arch::asm;
 
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 const PIC_MASTER_DATA: u16 = 0x21;
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 const PIC_SLAVE_DATA: u16 = 0xa1;
 const PIT_CHANNEL0: u16 = 0x40;
 const PIT_COMMAND: u16 = 0x43;
@@ -96,10 +98,12 @@ pub fn wait_until(periods: u32, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// Both 8259 mask registers, master in the low byte.
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 pub fn pic_masks() -> u16 {
     u16::from(inb(PIC_MASTER_DATA)) | (u16::from(inb(PIC_SLAVE_DATA)) << 8)
 }
 
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke"))]
 pub fn set_pic_masks(masks: u16) {
     outb(PIC_MASTER_DATA, masks as u8);
     outb(PIC_SLAVE_DATA, (masks >> 8) as u8);
