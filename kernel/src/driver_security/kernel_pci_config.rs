@@ -14,9 +14,10 @@ use core::cell::Cell;
 use limine::memmap::Entry;
 
 use super::group_audit::{
-    audit_function_path, function_removal, phantom_state, FunctionRemoval, PathRefusal, PciConfigRead,
+    audit_function_path, function_removal, phantom_state, port_slot_evidence, FunctionRemoval, PathRefusal,
+    PciConfigRead,
 };
-use super::pcie_acs::{slot_presence, AcsRefusal, PhantomFunctions, SlotPresence};
+use super::pcie_acs::{AcsRefusal, LinkActivity, PhantomFunctions, SlotEvidence, SlotPresence};
 use super::PciLocation;
 use crate::acpi_tables::McfgSummary;
 use crate::ecam_window::{self, EcamError, MappedFunction};
@@ -174,15 +175,24 @@ pub(crate) fn report_endpoint_paths(hhdm: u64, entries: &[&Entry], mcfg: &McfgSu
 /// Most bridges whose slot one boot reports.
 const MAX_REPORTED_SLOTS: usize = 16;
 
-fn presence_label(presence: Option<Result<SlotPresence, AcsRefusal>>) -> &'static str {
-    match presence {
-        Some(Ok(SlotPresence::NoSlot)) => "NoSlot",
-        Some(Ok(SlotPresence::Empty)) => "Empty",
-        Some(Ok(SlotPresence::Occupied)) => "Occupied",
+fn presence_label(evidence: Option<Result<SlotEvidence, AcsRefusal>>) -> &'static str {
+    match evidence {
+        Some(Ok(SlotEvidence { presence: SlotPresence::NoSlot, .. })) => "NoSlot",
+        Some(Ok(SlotEvidence { presence: SlotPresence::Empty, .. })) => "Empty",
+        Some(Ok(SlotEvidence { presence: SlotPresence::Occupied, .. })) => "Occupied",
         Some(Err(AcsRefusal::Absent)) => "Absent",
         Some(Err(AcsRefusal::NotPcie)) => "NotPcie",
         Some(Err(_)) => "Malformed",
         None => "Unreadable",
+    }
+}
+
+fn link_label(evidence: Option<Result<SlotEvidence, AcsRefusal>>) -> &'static str {
+    match evidence {
+        Some(Ok(SlotEvidence { link: LinkActivity::Active, .. })) => "Active",
+        Some(Ok(SlotEvidence { link: LinkActivity::Inactive, .. })) => "Inactive",
+        Some(Ok(SlotEvidence { link: LinkActivity::NotReported, .. })) => "NotReported",
+        _ => "Unread",
     }
 }
 
@@ -196,9 +206,12 @@ fn removal_label(removal: FunctionRemoval) -> &'static str {
     }
 }
 
-/// For every bridge in segment 0, print its slot's Presence Detect
-/// State and what the removal check (ADR-0196) decides for function 0
-/// of device 0 on its secondary bus (ADR-0239). Boot diagnostics only:
+/// For every bridge in segment 0, print its slot's evidence (Presence
+/// Detect State, Hot-Plug Capable, link) and what the removal check
+/// (ADR-0196) decides for function 0 of device 0 on its secondary bus
+/// (ADR-0239). The check runs without a native hot-plug grant, as every
+/// caller in the kernel must today, so it cannot answer `Removed`: an
+/// empty-looking slot is reported, never taken as proof. Boot diagnostics only:
 /// no driver instance is touched, nothing is torn down, and no Slot
 /// Control or Slot Status bit is written. Returns `false` only when an
 /// ECAM mapping could not be removed, which must stop the boot.
@@ -226,12 +239,12 @@ pub(crate) fn report_slot_removals(hhdm: u64, entries: &[&Entry], mcfg: &McfgSum
                 }
                 reported += 1;
                 let secondary = ((config.read_u32(0, bus, device, function, 0x18) >> 8) & 0xff) as u8;
-                let presence = config.with_port(0, bus, device, function, |port| slot_presence(port));
+                let evidence = port_slot_evidence(&config, 0, bus, device, function);
                 // A bridge firmware left unnumbered forwards no bus of
                 // its own; asking about bus 0 would ask about the root.
                 let removal = if secondary > bus {
                     let location = PciLocation { segment: 0, bus: secondary, device: 0, function: 0 };
-                    Some(function_removal(&config, location))
+                    Some(function_removal(&config, location, None))
                 } else {
                     None
                 };
@@ -241,8 +254,10 @@ pub(crate) fn report_slot_removals(hhdm: u64, entries: &[&Entry], mcfg: &McfgSum
                 }
                 removed += usize::from(removal == Some(FunctionRemoval::Removed));
                 serial::write_fmt(format_args!(
-                    "WOLFOS_PCIE_SLOT bdf={bus:02x}:{device:02x}.{function} secondary={secondary} presence={} removal={} slot_written=0\n",
-                    presence_label(presence),
+                    "WOLFOS_PCIE_SLOT bdf={bus:02x}:{device:02x}.{function} secondary={secondary} presence={} hot_plug={} link={} hotplug_grant=0 removal={} slot_written=0\n",
+                    presence_label(evidence),
+                    u8::from(matches!(evidence, Some(Ok(SlotEvidence { hot_plug_capable: true, .. })))),
+                    link_label(evidence),
                     removal.map_or("Unnumbered", removal_label),
                 ));
             }

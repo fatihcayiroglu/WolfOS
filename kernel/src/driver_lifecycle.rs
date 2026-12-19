@@ -16,7 +16,7 @@ use super::register_readback::{verify_registers, MmioRead32, RegisterCheck, Regi
 use super::function_presence::{function_presence, FunctionPresence};
 use super::group_audit::{
     bus_master_state, function_removal, interrupt_mask_state, quiesce_state, BusMasterState,
-    FunctionRemoval, InterruptMaskState, PciConfigRead, QuiesceState,
+    FunctionRemoval, InterruptMaskState, NativeHotplugGrant, PciConfigRead, QuiesceState,
 };
 use super::{
     DriverAdmission, DriverError, DriverInitTransaction, InitStep, PciIdentity, PciLocation,
@@ -399,9 +399,14 @@ impl DriverInstance {
     /// condition holds without its registers. The handler step still
     /// needs the vector lease released first, and the DMA step still
     /// needs its sealed receipt. Returns the step completed.
+    ///
+    /// Without a [`NativeHotplugGrant`] the removal check fails closed
+    /// (ADR-0239): an empty-looking slot is not proof, and nothing is
+    /// released. No production caller holds one yet.
     pub(super) fn confirm_removed<const N: usize>(
         &mut self,
         config: &impl PciConfigRead,
+        grant: Option<&NativeHotplugGrant>,
         ledger: &ResourceLedger<N>,
     ) -> Result<InitStep, LifecycleError> {
         if self.phase != Phase::Stopping {
@@ -421,7 +426,7 @@ impl DriverInstance {
                 return Err(LifecycleError::VectorStillClaimed);
             }
         }
-        match function_removal(config, self.device) {
+        match function_removal(config, self.device, grant) {
             FunctionRemoval::Removed => {}
             other => return Err(LifecycleError::FunctionNotRemoved(other)),
         }
@@ -2774,6 +2779,8 @@ mod tests {
 
     /// The root port at 0:1c.0 above `DEVICE`'s bus, its slot empty or
     /// occupied, and `DEVICE` itself gone.
+    const GRANT: NativeHotplugGrant = NativeHotplugGrant::host_test_fixture();
+
     fn unplugged(occupied: bool) -> FakeConfig {
         FakeConfig::new(&[FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, DEVICE.bus, occupied)])
     }
@@ -2792,31 +2799,38 @@ mod tests {
             let mut completed = 0;
             while let Some(step) = instance.next_teardown() {
                 if step == InitStep::DmaDomainAttached {
-                    assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::DmaStepNeedsEvidence));
+                    assert_eq!(instance.confirm_removed(&empty, Some(&GRANT), &*ledger), Err(LifecycleError::DmaStepNeedsEvidence));
                     let domain = instance.attached_domain().unwrap();
                     instance.record_dma_released(DomainIdReleased::host_test_fixture(domain)).unwrap();
                     continue;
                 }
                 if step == InitStep::InterruptHandlerInstalled {
                     // The vector stays claimed until it is released.
-                    assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::VectorStillClaimed));
+                    assert_eq!(instance.confirm_removed(&empty, Some(&GRANT), &*ledger), Err(LifecycleError::VectorStillClaimed));
                     let (lease, _) = instance.vector.unwrap();
                     ledger.release(lease).unwrap();
                 }
+                // Without native hot-plug control an empty slot proves
+                // nothing, and the step stays open (ADR-0239).
+                assert_eq!(
+                    instance.confirm_removed(&empty, None, &*ledger),
+                    Err(LifecycleError::FunctionNotRemoved(FunctionRemoval::Unprovable)),
+                );
+                assert_eq!(instance.next_teardown(), Some(step));
                 // A card in the slot, or no slot above, proves nothing.
                 for (config, why) in [
                     (unplugged(true), FunctionRemoval::SlotOccupied),
                     (FakeConfig::new(&[]), FunctionRemoval::NoSlotAbove),
                 ] {
-                    assert_eq!(instance.confirm_removed(&config, &*ledger), Err(LifecycleError::FunctionNotRemoved(why)));
+                    assert_eq!(instance.confirm_removed(&config, Some(&GRANT), &*ledger), Err(LifecycleError::FunctionNotRemoved(why)));
                     assert_eq!(instance.next_teardown(), Some(step));
                 }
-                assert_eq!(instance.confirm_removed(&empty, &*ledger), Ok(step));
+                assert_eq!(instance.confirm_removed(&empty, Some(&GRANT), &*ledger), Ok(step));
                 completed += 1;
             }
             assert_eq!(completed, INIT_SEQUENCE.len() - 1);
             assert_eq!(instance.vector(), None);
-            assert_eq!(instance.confirm_removed(&empty, &*ledger), Err(LifecycleError::Journal(DriverError::InvalidInitialization)));
+            assert_eq!(instance.confirm_removed(&empty, Some(&GRANT), &*ledger), Err(LifecycleError::Journal(DriverError::InvalidInitialization)));
         });
         assert_eq!(instance.finish_stop(&ResourceLedger::<1>::new(), 2), Ok(Phase::Stopped));
     }
@@ -2832,7 +2846,7 @@ mod tests {
         VECTORS.with(|ledger| {
             let step = instance.next_teardown();
             assert_eq!(
-                instance.confirm_removed(&answering, &*ledger.borrow()),
+                instance.confirm_removed(&answering, Some(&GRANT), &*ledger.borrow()),
                 Err(LifecycleError::FunctionNotRemoved(FunctionRemoval::FunctionAnswers)),
             );
             assert_eq!(instance.next_teardown(), step);
@@ -2841,7 +2855,7 @@ mod tests {
         let mut running = running(0);
         VECTORS.with(|ledger| {
             assert_eq!(
-                running.confirm_removed(&unplugged(false), &*ledger.borrow()),
+                running.confirm_removed(&unplugged(false), Some(&GRANT), &*ledger.borrow()),
                 Err(LifecycleError::WrongPhase(Phase::Running)),
             );
         });

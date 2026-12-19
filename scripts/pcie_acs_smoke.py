@@ -24,20 +24,26 @@ and QEMU never sets Phantom Functions, so the kernel must read its
 Device Control as `phantom=disabled`. The EDUs are conventional PCI
 and must read as `phantom=conventional` (ADR-0137).
 
-Each boot also reports every bridge's slot and what the removal check
-(ADR-0196) decides for device 0 on its secondary bus (ADR-0239). QEMU
-8.2.2 gives its root port a slot (`rp_realize` calls `pcie_cap_slot_init`,
-which sets "Slot implemented"). Presence Detect State is set for a device
-present at machine creation only in `pcie_cap_slot_plug_cb`, and q35's
-default ACPI PCI hotplug (ich9.c `use_acpi_hotplug_bridge`) makes the
-ICH9 LPC the handler of every cold-plugged root port's bus, so
-`acpi_pcihp_device_plug_cb` takes the plug and the bit stays clear. On
-the first, default machine every slot therefore reads `Empty` while its
-device answers: the removal check must still say `FunctionAnswers`.
-A second machine turns ACPI bridge hotplug off, so the root port's own
-handler sets the bit: its EDU port must read `Occupied`, and its empty
-port `Empty` with the bus's function proven removed. Nothing writes Slot
-Control or Slot Status.
+Each boot also reports every bridge's slot evidence and what the
+removal check (ADR-0196) decides for device 0 on its secondary bus
+(ADR-0239). The check is fail-closed: without proof that the kernel owns
+native hot-plug (which nothing in WolfOS can give yet) it never answers
+`Removed`, and every line says `hotplug_grant=0`.
+
+QEMU 8.2.2 gives its root port a hot-plug capable slot (`rp_realize`
+calls `pcie_cap_slot_init`) and, at its default 16 GT/s, a port that
+reports Data Link Layer Link Active (`pcie_cap_fill_slot_lnk`). Presence
+Detect State and Link Active are set for a device present at machine
+creation only in `pcie_cap_slot_plug_cb`. q35's default ACPI PCI hotplug
+(ich9.c `use_acpi_hotplug_bridge`) makes the ICH9 LPC the handler of
+every cold-plugged root port's bus, so `acpi_pcihp_device_plug_cb` takes
+the plug and both bits stay clear. On the first, default machine every
+slot therefore looks empty with its link down while its device answers:
+the case that makes an empty-looking slot no proof of removal. A second
+machine turns ACPI bridge hotplug off, so the root port's own handler
+sets both bits: its EDU port must read `Occupied` with the link up, and
+its empty port `Empty` with the link down, which the check must still
+call `Unprovable`. Nothing writes Slot Control or Slot Status.
 """
 from __future__ import annotations
 import pathlib
@@ -130,11 +136,12 @@ def validate_paths(output: str) -> bool:
 
 
 SLOT = re.compile(
-    r"WOLFOS_PCIE_SLOT bdf=00:(1[0-2])\.0 secondary=(\d+) presence=(\w+) removal=(\w+) slot_written=0"
+    r"WOLFOS_PCIE_SLOT bdf=00:(1[0-2])\.0 secondary=(\d+) presence=(\w+) hot_plug=([01])"
+    r" link=(\w+) hotplug_grant=0 removal=(\w+) slot_written=0"
 )
 
 
-def validate_slots(output: str, expected: dict[str, tuple[str, str]]) -> bool:
+def validate_slots(output: str, expected: dict[str, tuple[str, str, str, str]]) -> bool:
     """One slot line per bridge, by device number: its presence and the
     removal check's answer as expected, on the secondary bus its port
     line reports, and a summary that counts the removed functions."""
@@ -151,27 +158,28 @@ def validate_slots(output: str, expected: dict[str, tuple[str, str]]) -> bool:
     for match in map(SLOT.fullmatch, slots):
         if not match or match.group(1) in found:
             return False
-        found[match.group(1)] = (int(match.group(2)), match.group(3), match.group(4))
+        found[match.group(1)] = (int(match.group(2)), match.groups()[2:])
     if set(found) != set(expected) or set(ports) != set(expected):
         return False
-    for device, (presence, removal) in expected.items():
-        secondary, got_presence, got_removal = found[device]
-        if not 1 <= secondary == ports[device] or (got_presence, got_removal) != (presence, removal):
+    for device, fields in expected.items():
+        secondary, got = found[device]
+        if not 1 <= secondary == ports[device] or got != fields:
             return False
-    if len({secondary for secondary, _, _ in found.values()}) != len(found):
+    if len({secondary for secondary, _ in found.values()}) != len(found):
         return False
-    removed = sum(removal == "Removed" for _, removal in expected.values())
+    removed = sum(fields[3] == "Removed" for fields in expected.values())
     summary = (f"WOLFOS_PCIE_SLOTS bridges={len(expected)} reported={len(expected)}"
                f" removed={removed} slot_written=0")
     return ([line for line in lines if line.startswith("WOLFOS_PCIE_SLOTS ")] == [summary]
             and not any(line.startswith("WOLFOS_PCIE_SLOT_ERROR") for line in lines))
 
 
+# (presence, hot_plug, link, removal) per root port.
 # The first machine: every port holds a device, but q35's ACPI bridge
-# hotplug leaves each slot's Presence Detect State clear.
-FULL_SLOTS = {"10": ("Empty", "FunctionAnswers"),
-              "11": ("Empty", "FunctionAnswers"),
-              "12": ("Empty", "FunctionAnswers")}
+# hotplug leaves each slot looking empty with its link down.
+FULL_SLOTS = {"10": ("Empty", "1", "Inactive", "FunctionAnswers"),
+              "11": ("Empty", "1", "Inactive", "FunctionAnswers"),
+              "12": ("Empty", "1", "Inactive", "FunctionAnswers")}
 # The second machine: native slot handling, an EDU behind 00:10.0 and
 # nothing behind 00:11.0.
 EMPTY_SLOT_DEVICES = [
@@ -180,7 +188,10 @@ EMPTY_SLOT_DEVICES = [
     "-device", "edu,bus=rp0,addr=0",
     "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11",
 ]
-EMPTY_SLOTS = {"10": ("Occupied", "FunctionAnswers"), "11": ("Empty", "Removed")}
+# Every register agrees that 00:11.0 is empty, and without the grant the
+# check still refuses to call its function removed.
+EMPTY_SLOTS = {"10": ("Occupied", "1", "Active", "FunctionAnswers"),
+               "11": ("Empty", "1", "Inactive", "Unprovable")}
 
 
 def boot(iso: pathlib.Path, devices: list[str], tmp: str, name: str) -> tuple[str, int] | None:
@@ -257,10 +268,10 @@ def main() -> int:
         print("PASS: ECAM port report matches QEMU's root-port ACS emulation (no ACS written);"
               " the kernel path check refuses every bridged endpoint for its port's reason,"
               " and reads phantom functions disabled on the PCI Express endpoint;"
-              " under q35's ACPI bridge hotplug every slot reads Empty while its device answers,"
-              " and on a second machine with native slots the EDU slot reads Occupied and the"
-              " empty slot reads Empty with its bus's function proven removed"
-              " (no slot register written)")
+              " under q35's ACPI bridge hotplug every slot looks empty with its link down while"
+              " its device answers; on a second machine with native slots the EDU slot reads"
+              " Occupied with its link up, and the empty slot, link down, is still not taken as"
+              " proof of removal without a native hot-plug grant (no slot register written)")
         return 0
 
 

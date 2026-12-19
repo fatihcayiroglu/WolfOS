@@ -1,86 +1,112 @@
-# ADR-0239: QEMU evidence for slot presence and the removal check
+# ADR-0239: Removal proof fails closed; slot evidence in QEMU
 
-Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence)
+Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence). Amends ADR-0196.
 
 ## Context
 
-ADR-0196 lets a removed function's teardown finish only when the
-supervisor's own reads prove it gone: the function reads all ones, the one
-port whose secondary bus is the function's bus has a slot whose Presence
-Detect State is clear, and the function still reads all ones after that.
-Its evidence was host tests only. The ADR noted that the smoke machine had
-no root port with a slot. That is no longer true: the PCIe ACS smoke
-(ADR-0130) boots three `pcie-root-port` devices, and QEMU gives each of
-them a slot. Adding an empty port to that machine would change the exact
-port and path counts its existing checks read.
+ADR-0196 let a removed function's teardown finish when the supervisor's
+own reads showed the function reading all ones and the slot of the port
+above it reporting no card. The first QEMU run of this change showed why
+that is not enough. On q35's default machine, ACPI PCI hot-plug handles
+every cold-plugged root port, and each slot reads empty with its link
+down while a device behind it answers. A hot-plug model, in firmware or a
+hypervisor, can report a slot empty that is not. If such a function stops
+answering (a link fault, a reset), ADR-0196 would have called it removed
+and let its teardown steps complete without their registers.
+
+The project owner's decision: an empty-looking slot on a platform whose
+reporting is not verified is not proof of physical removal. In doubt the
+answer is `Unprovable`, and no DMA or driver resource is released until
+the proof is complete. The rule is aimed at hardware in general, not at
+QEMU.
 
 ## Decision
 
-- `kernel_pci_config::report_slot_removals` runs after the endpoint path
-  report on every boot with a usable MCFG. For each bridge in segment 0 it
-  prints one line:
-  `WOLFOS_PCIE_SLOT bdf=… secondary=… presence=… removal=… slot_written=0`,
-  then `WOLFOS_PCIE_SLOTS bridges=… reported=… removed=… slot_written=0`.
-  - `presence` is `pcie_acs::slot_presence` through the kernel's own
-    read-only configuration reader (`NotPcie` for a bridge with no PCI
-    Express capability).
-  - `removal` is `group_audit::function_removal` for device 0, function 0
-    on the bridge's secondary bus, the same check
-    `DriverInstance::confirm_removed` uses. A bridge whose secondary bus is
-    not above its own bus is reported `Unnumbered` and not asked about.
-  - Boot diagnostics only: no driver instance is touched and nothing is
-    torn down. `slot_written=0` is a fixed text, not a measurement: that
-    nothing is written rests on the code, which reads through legacy
-    mechanism #1 and the read-only ECAM window only, and on
-    `slot_presence`, which reads the flags and the Slot Control/Status
-    dword and writes nothing.
-- `scripts/pcie_acs_smoke.py` checks those lines on its existing machine
-  and boots a second machine with one EDU port and one empty port. The
-  first machine and its existing checks are unchanged.
+`group_audit::function_removal` answers `Removed` only when every one of
+these holds; anything short of it that does not show the function
+answering or the slot occupied is `Unprovable`:
+
+1. The function's whole ID dword reads all ones (ADR-0196).
+2. Exactly one bridge has the function's bus as its secondary bus, and
+   it is a downstream-facing PCI Express port with a slot (ADR-0196).
+3. The slot's Presence Detect State is clear (set is `SlotOccupied`).
+4. The slot is Hot-Plug Capable (Slot Capabilities, `PCI_EXP_SLTCAP_HPC`
+   0x40 at 0x14). A fixed slot's card does not leave a running system.
+5. The port reports Data Link Layer Link Active (Link Capabilities,
+   `PCI_EXP_LNKCAP_DLLLARC` 0x00100000 at 0x0c), and the link is down
+   (Link Status, `PCI_EXP_LNKSTA_DLLLA` 0x2000 at 0x12). A second,
+   independent register must agree that nothing is attached.
+6. The caller holds a `NativeHotplugGrant`: proof that this kernel, not
+   platform firmware, controls native PCI Express hot-plug, so the
+   presence and link bits are the slot's own. That proof is the
+   platform's grant of native hot-plug control (ACPI `_OSC`), which
+   WolfOS cannot evaluate yet, so nothing in the kernel can create a
+   grant. Host tests build one to test the rest of the check.
+7. After all that, the function still reads all ones, and a second read
+   of the port gives exactly the same evidence.
+
+Encodings are from `refs/pci_regs.h` and `refs/linux-v6.12/pci_regs.h`,
+which agree.
+
+`DriverInstance::confirm_removed` takes the grant as an argument. With
+none, every call is `FunctionNotRemoved(Unprovable)` and the teardown
+step stays open. The DMA step still needs ADR-0156's sealed receipt, and
+the handler step still needs its vector released first, as before.
+Nothing reads or writes Slot Control, and nothing clears a status bit.
+
+`kernel_pci_config::report_slot_removals` runs after the endpoint path
+report on every boot with a usable MCFG. For each bridge in segment 0 it
+prints one line:
+`WOLFOS_PCIE_SLOT bdf=… secondary=… presence=… hot_plug=0|1 link=Active|Inactive|NotReported hotplug_grant=0 removal=… slot_written=0`,
+then `WOLFOS_PCIE_SLOTS bridges=… reported=… removed=… slot_written=0`.
+It runs the check without a grant, as every caller must today, so it can
+never print `Removed`. `slot_written=0` is fixed text. That nothing is
+written rests on the code, which reads only, through legacy mechanism #1
+and the read-only ECAM window.
 
 ## QEMU's slots (8.2.2, sources under `refs/qemu-v8.2.2/`)
 
-- `rp_realize` (`pcie_root_port.c`) calls `pcie_cap_slot_init`, which sets
-  "Slot implemented".
-- Presence Detect State is set for a device present at machine creation
-  only in `pcie_cap_slot_plug_cb`; `pcie_cap_slot_reset` leaves it alone.
-- q35 turns ACPI PCI hotplug for bridges on by default (`ich9.c`,
-  `use_acpi_hotplug_bridge = true`). The ICH9 LPC then handles every
-  cold-plugged root port's secondary bus, and its
-  `acpi_pcihp_device_plug_cb` (`hw/acpi/pcihp.c`, v8.2.2) returns for a
-  cold plug without touching the slot. So on a default q35 machine every
-  root port's Presence Detect State is clear, with or without a device.
-- The first machine therefore expects every slot `Empty` with its device
-  `FunctionAnswers`. The second machine passes
-  `-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so the root
-  port's own handler takes the plug: its EDU port must read `Occupied`
-  and `FunctionAnswers`, and its empty port `Empty` and `Removed`, each on
-  the secondary bus its port line reports.
+- `rp_realize` (`pcie_root_port.c`) calls `pcie_cap_slot_init`, which
+  sets "Slot implemented" and, with hot-plug on, Hot-Plug Capable.
+- The generic root port's default speed is 16 GT/s, so
+  `pcie_cap_fill_slot_lnk` sets Link Active Reporting Capable.
+- Presence Detect State and Link Active are set for a device present at
+  machine creation only in `pcie_cap_slot_plug_cb`.
+- q35 turns ACPI PCI hot-plug for bridges on by default (`ich9.c`,
+  `use_acpi_hotplug_bridge`). The ICH9 LPC then handles every cold plug
+  behind a root port, and `acpi_pcihp_device_plug_cb` returns without
+  touching the slot or the link.
+
+So `scripts/pcie_acs_smoke.py` expects, on its existing machine, every
+slot `presence=Empty hot_plug=1 link=Inactive` with its device answering
+(`FunctionAnswers`). That is the case this ADR exists for: every register
+of the port says the slot is empty, and it is not. A second machine
+passes `-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so the
+root port's own handler sets both bits. Its EDU port must read `Occupied`
+with the link `Active`. Its empty port reads `Empty` with the link
+`Inactive`, every hardware condition holds, and the check must still say
+`Unprovable` because no grant exists. The first machine's existing checks
+are unchanged.
 
 ## What this proves, and what it does not
 
-- Proves, in QEMU: the kernel reads a root port's slot as QEMU reports it,
-  and the removal check, through the same reader a driver's teardown uses,
-  proves a function gone behind the empty slot and does not call an
-  answering function gone, whether its slot reads empty or occupied.
-- Does not prove the `SlotOccupied` refusal in QEMU: a function behind an
-  occupied slot answers there, so the check returns before it reads the
-  slot. That branch is covered by host tests only.
-- Records a limit of ADR-0196: Presence Detect is only as trustworthy as
-  the platform's hotplug model. Under q35's default ACPI hotplug an
-  occupied slot reads empty, so a function behind it that stopped
-  answering (a link down, a reset) would be judged `Removed`. Whether
-  `function_removal` should refuse such platforms is a reviewer's
-  decision; this change does not alter it.
-- Does not prove hot removal: nothing is unplugged while the kernel runs.
-  A real board's Presence Detect wiring is not covered. No physical
-  hardware evidence. No production caller is added.
+- Proves, in QEMU: the kernel reads a root port's slot and link as the
+  emulation reports them, and the removal check refuses to call a
+  function gone on an empty-looking slot without a native hot-plug grant,
+  even when every register agrees.
+- Proves on the host: with a grant, each missing hardware condition
+  (no Hot-Plug Capable, no link reporting, link up, an unreadable
+  register, a port that changes between reads) is `Unprovable`, and only
+  the full set is `Removed`.
+- Does not provide a way to obtain the grant. A removed function's
+  teardown stays open, as it did before ADR-0196, until WolfOS can
+  evaluate the platform's `_OSC` grant or another verified source.
+- Does not prove hot removal or a real board's Presence Detect wiring.
+  No physical hardware evidence. No production caller is added.
 
 ## Evidence
 
-- Host: the smoke's validator tests cover both machines, each wrong
-  presence or removal answer, lost, repeated, extra or malformed lines,
-  wrong counts, a secondary bus that is not the port's, two slots on one
-  bus, and `main` failing unless both machines boot, exit and report
-  their slots.
+- Host: `driver-security-tests`, including the new negative tests in
+  `group_audit` and `driver_lifecycle`, and the smoke's validator tests
+  for both machines.
 - QEMU: the PR's CI run (`make pcie-acs-smoke`), once it passes.

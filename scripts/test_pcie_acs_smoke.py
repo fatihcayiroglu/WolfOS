@@ -90,17 +90,17 @@ class PathReportTests(unittest.TestCase):
 
 
 SLOT_LINES = [
-    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Empty removal=FunctionAnswers slot_written=0",
-    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=FunctionAnswers slot_written=0",
-    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Empty removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
     "WOLFOS_PCIE_SLOTS bridges=3 reported=3 removed=0 slot_written=0",
 ]
 FULL = GOOD + "\n".join(SLOT_LINES + [""])
 EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-5")]
 EMPTY = "\n".join(["WOLFOS_BOOT_START", *EMPTY_PORTS,
-                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied removal=FunctionAnswers slot_written=0",
-                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=Removed slot_written=0",
-                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0", ""])
+                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied hot_plug=1 link=Active hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0",
+                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0", ""])
 
 
 class SlotReportTests(unittest.TestCase):
@@ -113,24 +113,34 @@ class SlotReportTests(unittest.TestCase):
         self.assertFalse(smoke.validate_slots(EMPTY, smoke.FULL_SLOTS))
 
     def test_any_slot_mismatch_fails(self):
-        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=Removed slot_written=0"
-        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0"
+        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0"
+        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0"
         for output in (
-            # The empty slot read as occupied, or its function not proven gone.
+            # The empty slot taken as proof of removal: the fail-closed
+            # check must never say Removed without a native hot-plug grant.
+            EMPTY.replace("removal=Unprovable", "removal=Removed"),
+            EMPTY.replace(empty_summary, empty_summary.replace("removed=0", "removed=1")),
+            EMPTY.replace("hotplug_grant=0 removal=Unprovable", "hotplug_grant=1 removal=Unprovable"),
+            # The empty slot read differently.
             EMPTY.replace("presence=Empty", "presence=Occupied"),
-            EMPTY.replace("removal=Removed", "removal=SlotOccupied"),
-            EMPTY.replace("removal=Removed", "removal=Unprovable"),
-            EMPTY.replace("removal=Removed", "removal=Unnumbered"),
+            EMPTY.replace("removal=Unprovable", "removal=SlotOccupied"),
+            EMPTY.replace("removal=Unprovable", "removal=Unnumbered"),
             EMPTY.replace("presence=Empty", "presence=NoSlot"),
+            EMPTY.replace("link=Inactive", "link=Active"),
+            EMPTY.replace("link=Inactive", "link=NotReported"),
+            EMPTY.replace("presence=Empty hot_plug=1", "presence=Empty hot_plug=0"),
+            # The occupied slot's link read down, or not hot-plug capable.
+            EMPTY.replace("link=Active", "link=Inactive"),
+            EMPTY.replace("presence=Occupied hot_plug=1", "presence=Occupied hot_plug=0"),
             # The occupied slot read as empty or its device not answering.
             EMPTY.replace("presence=Occupied", "presence=Empty"),
             EMPTY.replace("removal=FunctionAnswers", "removal=Removed"),
+            EMPTY.replace("removal=FunctionAnswers", "removal=Unprovable"),
             # A register written, a line lost or repeated, a wrong count.
             EMPTY.replace(empty_line, empty_line.replace("slot_written=0", "slot_written=1")),
             EMPTY.replace(empty_summary, empty_summary.replace("slot_written=0", "slot_written=1")),
             EMPTY.replace(empty_line + "\n", ""),
             EMPTY + empty_line + "\n",
-            EMPTY.replace(empty_summary, empty_summary.replace("removed=1", "removed=0")),
             EMPTY.replace(empty_summary, empty_summary.replace("bridges=2", "bridges=3")),
             EMPTY + empty_summary + "\n",
             EMPTY.replace(empty_summary + "\n", ""),
