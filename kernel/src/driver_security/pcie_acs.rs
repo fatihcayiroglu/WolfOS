@@ -190,6 +190,14 @@ pub(crate) enum SlotPresence {
 /// or clears a Slot Status bit.
 pub(crate) fn slot_presence<C: ExtConfigRead>(cfg: &C) -> Result<SlotPresence, AcsRefusal> {
     let (pointer, role) = express_capability(cfg)?;
+    slot_presence_at(cfg, pointer, role)
+}
+
+/// [`slot_presence`] for the PCI Express capability already found at
+/// `pointer` with `role`, so a caller that reads more of the capability
+/// walks the list once. Checks that the capability through Slot Status
+/// lies in the first 256 bytes.
+fn slot_presence_at<C: ExtConfigRead>(cfg: &C, pointer: u16, role: PcieRole) -> Result<SlotPresence, AcsRefusal> {
     if !matches!(role, PcieRole::RootPort | PcieRole::DownstreamPort | PcieRole::PciToPcieBridge) {
         return Ok(SlotPresence::NoSlot);
     }
@@ -204,6 +212,75 @@ pub(crate) fn slot_presence<C: ExtConfigRead>(cfg: &C) -> Result<SlotPresence, A
         return Err(AcsRefusal::Absent);
     }
     Ok(if slot & EXP_SLTSTA_PDS != 0 { SlotPresence::Occupied } else { SlotPresence::Empty })
+}
+
+/// Link Capabilities (`PCI_EXP_LNKCAP` 0x0c): Data Link Layer Link
+/// Active Reporting Capable (`PCI_EXP_LNKCAP_DLLLARC` 0x00100000).
+const EXP_LNKCAP: u16 = 0x0c;
+const EXP_LNKCAP_DLLLARC: u32 = 0x0010_0000;
+/// Link Control (`PCI_EXP_LNKCTL` 0x10, low half) and Link Status
+/// (`PCI_EXP_LNKSTA` 0x12, high half) share one dword; Data Link Layer
+/// Link Active is `PCI_EXP_LNKSTA_DLLLA` 0x2000.
+const EXP_LNKCTL: u16 = 0x10;
+const EXP_LNKSTA_DLLLA: u32 = 0x2000 << 16;
+/// Slot Capabilities (`PCI_EXP_SLTCAP` 0x14): Hot-Plug Capable
+/// (`PCI_EXP_SLTCAP_HPC` 0x00000040).
+const EXP_SLTCAP: u16 = 0x14;
+const EXP_SLTCAP_HPC: u32 = 0x0000_0040;
+
+/// Whether a downstream port reports its link as trained, from Link
+/// Status' Data Link Layer Link Active bit (ADR-0239).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LinkActivity {
+    /// The port does not report Data Link Layer Link Active (DLLLARC
+    /// clear), so the bit says nothing.
+    NotReported,
+    /// The link is up: something below the port is trained.
+    Active,
+    /// The link is down.
+    Inactive,
+}
+
+/// Everything a downstream port's own registers say about the card
+/// below it: presence, whether the slot is hot-plug capable, and the
+/// link state (ADR-0239). Read in one pass, never written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SlotEvidence {
+    pub(crate) presence: SlotPresence,
+    pub(crate) hot_plug_capable: bool,
+    pub(crate) link: LinkActivity,
+}
+
+/// Read a downstream-facing port's slot evidence: Presence Detect State
+/// as [`slot_presence`] does, plus Slot Capabilities' Hot-Plug Capable
+/// and Link Status' Data Link Layer Link Active where Link Capabilities
+/// says it is reported. A port with no slot reports `NoSlot`, no hot-plug
+/// and an unread link. Any all-ones register dword is `Absent`. Uses only
+/// the first 256 bytes; reads only.
+pub(crate) fn slot_evidence<C: ExtConfigRead>(cfg: &C) -> Result<SlotEvidence, AcsRefusal> {
+    let no_slot =
+        SlotEvidence { presence: SlotPresence::NoSlot, hot_plug_capable: false, link: LinkActivity::NotReported };
+    // One walk of the capability list: the bounds that slot_presence_at
+    // checks (through Slot Status at 0x1a) cover every register read here.
+    let (pointer, role) = express_capability(cfg)?;
+    let presence = slot_presence_at(cfg, pointer, role)?;
+    if presence == SlotPresence::NoSlot {
+        return Ok(no_slot);
+    }
+    let link_capabilities = cfg.read_u32(pointer + EXP_LNKCAP);
+    let link_status = cfg.read_u32(pointer + EXP_LNKCTL);
+    let slot_capabilities = cfg.read_u32(pointer + EXP_SLTCAP);
+    if [link_capabilities, link_status, slot_capabilities].contains(&u32::MAX) {
+        return Err(AcsRefusal::Absent);
+    }
+    let link = if link_capabilities & EXP_LNKCAP_DLLLARC == 0 {
+        LinkActivity::NotReported
+    } else if link_status & EXP_LNKSTA_DLLLA != 0 {
+        LinkActivity::Active
+    } else {
+        LinkActivity::Inactive
+    };
+    Ok(SlotEvidence { presence, hot_plug_capable: slot_capabilities & EXP_SLTCAP_HPC != 0, link })
 }
 
 /// Whether a function can issue requests under requester IDs other

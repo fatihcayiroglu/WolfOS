@@ -327,3 +327,70 @@ fn slot_presence_is_read_only_from_a_downstream_port_with_a_slot() {
     edge.dwords[(0xe4 + 0x18) / 4] = 0x0040 << 16;
     assert_eq!(slot_presence(&edge), Ok(SlotPresence::Occupied));
 }
+
+#[test]
+fn slot_evidence_reads_hot_plug_and_link_beside_presence() {
+    // A downstream-facing port with a slot at 0x50: Link Capabilities at
+    // 0x5c, Link Status the high half of 0x60, Slot Capabilities at 0x64.
+    let port = |kind: u8, lnkcap: u32, lnksta: u16, sltcap: u32, status: u16| {
+        let mut port = Fake::port(kind, None);
+        port.dwords[0x50 / 4] |= EXP_FLAGS_SLOT;
+        port.dwords[0x5c / 4] = lnkcap;
+        port.dwords[0x60 / 4] = u32::from(lnksta) << 16 | 0x0040;
+        port.dwords[0x64 / 4] = sltcap;
+        port.dwords[0x68 / 4] = u32::from(status) << 16;
+        port
+    };
+    let evidence = |presence, hot_plug_capable, link| SlotEvidence { presence, hot_plug_capable, link };
+    for kind in [0x4, 0x6, 0x8] {
+        assert_eq!(
+            slot_evidence(&port(kind, 0x0010_0000, 0x0000, 0x40, 0x0000)),
+            Ok(evidence(SlotPresence::Empty, true, LinkActivity::Inactive)),
+            "{kind}",
+        );
+        assert_eq!(
+            slot_evidence(&port(kind, 0x0010_0000, 0x2000, 0x40, 0x0040)),
+            Ok(evidence(SlotPresence::Occupied, true, LinkActivity::Active)),
+            "{kind}",
+        );
+        // Without DLLLARC the link bit says nothing, whatever it holds.
+        assert_eq!(
+            slot_evidence(&port(kind, 0, 0x2000, 0, 0x0000)),
+            Ok(evidence(SlotPresence::Empty, false, LinkActivity::NotReported)),
+            "{kind}",
+        );
+        // Bits beside the ones read do not count: other link
+        // capabilities and status, Link Control, other slot capabilities.
+        assert_eq!(
+            slot_evidence(&port(kind, !0x0010_0000 & 0x7fff_ffff, 0xdfff, !0x40 & 0x7fff_ffff, 0x0000)),
+            Ok(evidence(SlotPresence::Empty, false, LinkActivity::NotReported)),
+            "{kind}",
+        );
+        // Any of the three dwords reading all ones is absent, not evidence.
+        for at in [0x5c, 0x60, 0x64] {
+            let mut gone = port(kind, 0x0010_0000, 0x0000, 0x40, 0x0000);
+            gone.dwords[at / 4] = u32::MAX;
+            assert_eq!(slot_evidence(&gone), Err(AcsRefusal::Absent), "{kind} {at:#x}");
+        }
+    }
+    // A port with no slot reads nothing more.
+    let no_slot = SlotEvidence {
+        presence: SlotPresence::NoSlot,
+        hot_plug_capable: false,
+        link: LinkActivity::NotReported,
+    };
+    let mut upstream = port(0x5, 0x0010_0000, 0x2000, 0x40, 0x0040);
+    upstream.dwords[0x5c / 4] = u32::MAX;
+    assert_eq!(slot_evidence(&upstream), Ok(no_slot));
+    // The capability as high as it can sit: every dword read is below 256.
+    let mut edge = Fake::port(0x4, None);
+    edge.dwords[0x40 / 4] = 0x05 | (0xe4 << 8);
+    edge.dwords[0xe4 / 4] = u32::from(CAP_ID_EXP) | (0x4 << 20) | (0x2 << 16) | EXP_FLAGS_SLOT;
+    edge.dwords[(0xe4 + 0x0c) / 4] = 0x0010_0000;
+    edge.dwords[(0xe4 + 0x14) / 4] = 0x40;
+    assert_eq!(slot_evidence(&edge), Ok(evidence(SlotPresence::Empty, true, LinkActivity::Inactive)));
+    let mut high = edge;
+    high.dwords[0x40 / 4] = 0x05 | (0xec << 8);
+    high.dwords[0xec / 4] = high.dwords[0xe4 / 4];
+    assert_eq!(slot_evidence(&high), Err(AcsRefusal::MalformedCapabilityList));
+}

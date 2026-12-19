@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import pcie_acs_smoke as smoke
 
@@ -87,6 +88,124 @@ class PathReportTests(unittest.TestCase):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_paths(output))
 
+
+SLOT_LINES = [
+    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOTS bridges=3 reported=3 removed=0 slot_written=0",
+]
+FULL = GOOD + "\n".join(SLOT_LINES + [""])
+EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-5")]
+EMPTY = "\n".join(["WOLFOS_BOOT_START", *EMPTY_PORTS,
+                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied hot_plug=1 link=Active hotplug_grant=0 removal=FunctionAnswers slot_written=0",
+                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0",
+                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0", ""])
+
+
+class SlotReportTests(unittest.TestCase):
+    def test_the_qemu_slot_reports_pass(self):
+        self.assertTrue(smoke.validate_slots(FULL, smoke.FULL_SLOTS))
+        self.assertTrue(smoke.validate_slots(EMPTY, smoke.EMPTY_SLOTS))
+
+    def test_the_machines_are_not_interchangeable(self):
+        self.assertFalse(smoke.validate_slots(FULL, smoke.EMPTY_SLOTS))
+        self.assertFalse(smoke.validate_slots(EMPTY, smoke.FULL_SLOTS))
+
+    def test_any_slot_mismatch_fails(self):
+        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0"
+        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0"
+        for output in (
+            # The empty slot taken as proof of removal: the fail-closed
+            # check must never say Removed without a native hot-plug grant.
+            EMPTY.replace("removal=Unprovable", "removal=Removed"),
+            EMPTY.replace(empty_summary, empty_summary.replace("removed=0", "removed=1")),
+            EMPTY.replace("hotplug_grant=0 removal=Unprovable", "hotplug_grant=1 removal=Unprovable"),
+            # The empty slot read differently.
+            EMPTY.replace("presence=Empty", "presence=Occupied"),
+            EMPTY.replace("removal=Unprovable", "removal=SlotOccupied"),
+            EMPTY.replace("removal=Unprovable", "removal=Unnumbered"),
+            EMPTY.replace("presence=Empty", "presence=NoSlot"),
+            EMPTY.replace("link=Inactive", "link=Active"),
+            EMPTY.replace("link=Inactive", "link=NotReported"),
+            EMPTY.replace("presence=Empty hot_plug=1", "presence=Empty hot_plug=0"),
+            # The occupied slot's link read down, or not hot-plug capable.
+            EMPTY.replace("link=Active", "link=Inactive"),
+            EMPTY.replace("presence=Occupied hot_plug=1", "presence=Occupied hot_plug=0"),
+            # The occupied slot read as empty or its device not answering.
+            EMPTY.replace("presence=Occupied", "presence=Empty"),
+            EMPTY.replace("removal=FunctionAnswers", "removal=Removed"),
+            EMPTY.replace("removal=FunctionAnswers", "removal=Unprovable"),
+            # A register written, a line lost or repeated, a wrong count.
+            EMPTY.replace(empty_line, empty_line.replace("slot_written=0", "slot_written=1")),
+            EMPTY.replace(empty_summary, empty_summary.replace("slot_written=0", "slot_written=1")),
+            EMPTY.replace(empty_line + "\n", ""),
+            EMPTY + empty_line + "\n",
+            EMPTY.replace(empty_summary, empty_summary.replace("bridges=2", "bridges=3")),
+            EMPTY + empty_summary + "\n",
+            EMPTY.replace(empty_summary + "\n", ""),
+            EMPTY + "WOLFOS_PCIE_SLOT_ERROR mapping_rollback\n",
+            # The slot's secondary bus is not the one its port forwards.
+            EMPTY.replace("secondary=2", "secondary=1"),
+            EMPTY.replace("secondary=2", "secondary=3"),
+            EMPTY.replace("secondary=1", "secondary=0").replace("buses=1-1", "buses=0-0"),
+            # A port line missing or repeated.
+            EMPTY.replace(EMPTY_PORTS[1] + "\n", ""),
+            EMPTY + EMPTY_PORTS[0] + "\n",
+            # A slot line for another bridge, or an extra one beside them.
+            EMPTY.replace("bdf=00:11.0 secondary", "bdf=00:12.0 secondary"),
+            EMPTY + empty_line.replace("00:11.0", "00:12.0") + "\n",
+            EMPTY + "WOLFOS_PCIE_SLOT bdf=00:11.0 presence=Empty\n",
+            # Trailing text after a line.
+            EMPTY.replace(empty_line, empty_line + "1"),
+            EMPTY.replace(empty_line, empty_line.replace("slot_written=0", "slot_written=01")),
+            # A port line that only contains the report.
+            EMPTY.replace(EMPTY_PORTS[1], "x" + EMPTY_PORTS[1]),
+            # The subordinate bus in place of the secondary one.
+            EMPTY.replace("secondary=2", "secondary=5"),
+            # Two slots on one secondary bus.
+            EMPTY.replace("buses=2-5", "buses=1-5").replace("secondary=2", "secondary=1"),
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_slots(output, smoke.EMPTY_SLOTS))
+
+    def test_the_second_machine_has_one_empty_root_port_with_a_slot(self):
+        devices = smoke.EMPTY_SLOT_DEVICES
+        ports = [devices[i + 1] for i in range(0, len(devices), 2) if devices[i + 1].startswith("pcie-root-port")]
+        self.assertEqual(len(ports), 2)
+        self.assertTrue(all("slot=" in port and "hotplug=off" not in port for port in ports))
+        self.assertEqual([d for d in devices if d.startswith("edu")], ["edu,bus=rp0,addr=0"])
+        self.assertFalse(any("bus=rp1" in d for d in devices))
+        # Without this, q35's ACPI bridge hotplug takes the cold plug and
+        # the EDU's slot would read empty too.
+        self.assertIn("ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off", devices)
+
+    def test_main_fails_unless_both_machines_report_their_slots(self):
+        def run(outputs):
+            calls = iter(outputs)
+            with mock.patch.object(smoke, "boot", side_effect=lambda *a: next(calls)), \
+                    mock.patch.object(smoke, "validate_ecam_probe", return_value=True), \
+                    mock.patch.object(smoke, "validate_mcfg_ownership", return_value=True), \
+                    mock.patch.object(smoke, "validate_ports", return_value=True), \
+                    mock.patch.object(smoke, "validate_paths", return_value=True), \
+                    mock.patch.object(smoke.shutil, "which", return_value="/usr/bin/qemu"), \
+                    mock.patch.object(smoke.sys, "argv", ["smoke", __file__]), \
+                    mock.patch("builtins.print"):
+                return smoke.main()
+
+        boot_ok = "WOLFOS_BOOT_OK\n"
+        self.assertEqual(run([(boot_ok + FULL, 33), (boot_ok + EMPTY, 33)]), 0)
+        for outputs in (
+            [(boot_ok + GOOD, 33), (boot_ok + EMPTY, 33)],
+            [(boot_ok + FULL, 33), (boot_ok + FULL, 33)],
+            [(boot_ok + FULL, 33), (EMPTY, 33)],
+            [(boot_ok + FULL, 33), (boot_ok + EMPTY, 1)],
+            [(boot_ok + FULL, 1), (boot_ok + EMPTY, 33)],
+            [None],
+            [(boot_ok + FULL, 33), None],
+        ):
+            with self.subTest(outputs=outputs):
+                self.assertEqual(run(outputs), 1)
 
 if __name__ == "__main__":
     unittest.main()

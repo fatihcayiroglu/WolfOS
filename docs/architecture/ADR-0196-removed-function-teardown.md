@@ -1,6 +1,6 @@
 # ADR-0196: A removed function's teardown completes only on the supervisor's proof of removal
 
-Status: Accepted (draft PR; host tests; no QEMU or physical hardware evidence)
+Status: Accepted (draft PR; host tests; no QEMU or physical hardware evidence) Amended by ADR-0239: removal now also needs a hot-plug capable slot, a reported link that is down and a native hot-plug grant, and fails closed without them.
 
 ## Context
 
