@@ -11,10 +11,18 @@ const FIRST_RIP: u64 = CODE + if cfg!(feature = "ap-ring3-fx-migration-smoke") {
 const LAST_RIP: u64 = if cfg!(feature = "ap-ring3-repeated-scheduler-smoke") { FIRST_RIP + 0x1c }
     else if cfg!(feature = "ap-ring3-timer-migration-smoke") { FIRST_RIP + 0x15 } else { FIRST_RIP + 9 };
 #[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+#[path = "ap_ring3_sched_frames.rs"]
+mod sched_frames;
+#[cfg(all(feature = "ap-ring3-repeated-scheduler-smoke", not(feature = "ap-ring3-blocking-scheduler-smoke")))]
 #[path = "ap_ring3_repeated_scheduler.rs"]
 mod repeated;
-#[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+#[cfg(all(feature = "ap-ring3-repeated-scheduler-smoke", not(feature = "ap-ring3-blocking-scheduler-smoke")))]
 pub(super) use repeated::initial_claim;
+#[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+#[path = "ap_ring3_blocking_scheduler.rs"]
+mod blocking;
+#[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+pub(super) use blocking::initial_claim;
 #[cfg(feature = "ap-ring3-fx-migration-smoke")]
 #[path = "ap_ring3_fx_migration.rs"]
 mod fx;
@@ -159,7 +167,9 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     };
     #[cfg(not(feature = "ap-ring3-fx-migration-smoke"))]
     if !scratch.is_null() { fail_ap(71); }
-    #[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+    #[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+    return blocking::dispatch(p, cpu, raw, reason, frame, cs, ss, fx_image);
+    #[cfg(all(feature = "ap-ring3-repeated-scheduler-smoke", not(feature = "ap-ring3-blocking-scheduler-smoke")))]
     return repeated::dispatch(p, cpu, raw, reason, frame, cs, ss, fx_image);
 
     #[cfg(not(feature = "ap-ring3-repeated-scheduler-smoke"))]
@@ -256,7 +266,9 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
     }
 }
 
-#[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+#[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+pub(super) fn release_gap(p: Plan) -> bool { blocking::release_rounds(p) }
+#[cfg(all(feature = "ap-ring3-repeated-scheduler-smoke", not(feature = "ap-ring3-blocking-scheduler-smoke")))]
 pub(super) fn release_gap(p: Plan) -> bool { repeated::release_rounds(p) }
 #[cfg(not(feature = "ap-ring3-repeated-scheduler-smoke"))]
 pub(super) fn release_gap(p: Plan) -> bool {
@@ -282,7 +294,9 @@ pub(super) fn release_gap(p: Plan) -> bool {
     GAP_RELEASE.store(true, Ordering::Release);
     true
 }
-#[cfg(feature = "ap-ring3-repeated-scheduler-smoke")]
+#[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+pub(super) fn verify_and_log(p: Plan) -> bool { blocking::verify_log(p) }
+#[cfg(all(feature = "ap-ring3-repeated-scheduler-smoke", not(feature = "ap-ring3-blocking-scheduler-smoke")))]
 pub(super) fn verify_and_log(p: Plan) -> bool { repeated::verify_log(p) }
 #[cfg(not(feature = "ap-ring3-repeated-scheduler-smoke"))]
 pub(super) fn verify_and_log(p: Plan) -> bool {

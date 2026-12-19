@@ -2,11 +2,11 @@
 //! Five hardware time slices per process; explicit peer placement policy
 //! at each BSP-verified zero-active epoch. No reusing a CPU's kernel stack.
 use super::*;
+use super::sched_frames::{capture_valid, claim_matches, data_byte, write_byte, PROGRESS};
 use core::sync::atomic::AtomicU64;
 use crate::{smp_sched::{Sched, Pick, TaskWord, TaskState, SchedError}, steal_deque::StealDeque};
 
 const ROUNDS: usize = 5;
-const PROGRESS: usize = 0x158;
 static DEQUES: [StealDeque; GUESTS] = [StealDeque::new(0), StealDeque::new(1)];
 static TASKS: [TaskWord; GUESTS] = [const { TaskWord::new() }; GUESTS];
 #[derive(Clone, Copy)]
@@ -45,14 +45,6 @@ impl Record { const fn new() -> Self { Self { src: AtomicUsize::new(usize::MAX),
 static HISTORY: [[Record; GUESTS]; ROUNDS] = [const { [const { Record::new() }; GUESTS] }; ROUNDS];
 
 fn scheduler() -> Sched<'static> { Sched::new(&DEQUES, &TASKS).unwrap_or_else(|_| fail_ap(81)) }
-fn data_byte(p: Plan, slot: usize, at: usize) -> Option<u8> {
-    ptr(p.hhdm, p.guests[slot].frames[4]).map(|ptr| unsafe { ptr.add(at).read_volatile() })
-}
-fn write_byte(p: Plan, slot: usize, at: usize, value: u8) -> bool {
-    let Some(data) = ptr(p.hhdm, p.guests[slot].frames[4]) else { return false; };
-    unsafe { data.add(at).write_volatile(value); }
-    data_byte(p, slot, at) == Some(value)
-}
 pub(crate) fn initial_claim(cpu: usize) -> bool {
     let sched = scheduler();
     if cpu >= GUESTS || sched.admit(cpu, cpu).is_err() { return false; }
@@ -61,20 +53,6 @@ pub(crate) fn initial_claim(cpu: usize) -> bool {
     // SAFETY: initial AP entry exclusively owns this slot.
     unsafe { core::ptr::addr_of_mut!((*LOCAL.0.get())[cpu].current).write(Some(pick)); }
     true
-}
-fn capture_valid(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
-    let flags = frame.hardware.rflags & !(1 << 16);
-    let rip = frame.hardware.rip.checked_sub(p.base());
-    let flags_ok = match rip {
-        Some(v) if v == FIRST_RIP || v == FIRST_RIP+7 || v == FIRST_RIP+9 =>
-            flags == 0x203 || flags == 0x246,
-        Some(v) if v == FIRST_RIP+16 => flags == 0x246,
-        _ => false,
-    };
-    flags_ok && data_byte(p, slot, 1) == Some(0) && data_byte(p, slot, PROGRESS) == Some(1)
-}
-fn claim_matches(sched: &Sched<'_>, cpu: usize, pick: Pick) -> bool {
-    sched.state(pick.task()) == Ok(TaskState::Running { cpu, slices: pick.slices() })
 }
 fn start(cpu: usize) {
     if !timer::start_local() { fail_ap(82); }

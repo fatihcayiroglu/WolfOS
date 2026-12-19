@@ -77,15 +77,15 @@ pub(super) fn arm(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
     start_local()
 }
 
-pub(super) fn start_local() -> bool {
-    if !local_ok() || !identity_ok() || read(ISR) & ISR_BIT != 0 { return false; }
+fn prepare_local() -> Option<lapic_timer_plan::OneShotTimerPlan> {
+    if !local_ok() || !identity_ok() || read(ISR) & ISR_BIT != 0 { return None; }
     let Ok(svr) = irq_layout::enabled_svr(read(irq_layout::SPURIOUS_VECTOR_OFFSET), SPURIOUS, TIMER_VECTOR)
-    else { return false; };
-    let Ok(plan) = lapic_timer_plan::one_shot_timer_plan(TIMER_VECTOR, 16, COUNT) else { return false; };
+    else { return None; };
+    let Ok(plan) = lapic_timer_plan::one_shot_timer_plan(TIMER_VECTOR, 16, COUNT) else { return None; };
     // Mask external LINT and all present non-timer LVTs. The fixture
     // owns this AP until halt; no other driver may use this local APIC.
     let max = (read(0x30) >> 16) & 0xff;
-    if max < 5 { return false; }
+    if max < 5 { return None; }
     for offset in [0x330, 0x340, 0x350, 0x360, 0x370] {
         write(offset, read(offset) | layout::LVT_MASKED);
     }
@@ -93,6 +93,14 @@ pub(super) fn start_local() -> bool {
     write(TPR, 0);
     write(irq_layout::SPURIOUS_VECTOR_OFFSET, svr);
     for op in plan.preparation { write(op.offset, op.value); }
+    Some(plan)
+}
+#[cfg(feature = "ap-ring3-blocking-scheduler-smoke")]
+pub(super) fn prepare_stopped_local() -> bool {
+    prepare_local().is_some() && stopped_local()
+}
+pub(super) fn start_local() -> bool {
+    let Some(plan) = prepare_local() else { return false; };
     write(plan.arm.offset, plan.arm.value);
     write(plan.start.offset, plan.start.value);
     read(layout::LVT_TIMER_OFFSET) == plan.arm.value
