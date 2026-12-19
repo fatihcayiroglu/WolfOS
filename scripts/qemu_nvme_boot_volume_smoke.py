@@ -33,6 +33,7 @@ line cut at 72 characters), refuse the binary and the large file and name
 the missing one, read exactly the blocks that takes, and try no write.
 A distinct previous commit excludes backup.tar; explicit previous commands
 read only that generation, then a regular list returns to the newest.
+Binary export proves byte-exact current and previous reads with two passes.
 """
 from pathlib import Path
 import hashlib
@@ -78,6 +79,7 @@ WOLFFS_MAGIC = b"WOLFFS01"
 WOLFFS_GENERATION = 4
 PREVIOUS_GENERATION = WOLFFS_GENERATION - 1
 SHOW_MAX = 4096
+EXPORT_MAX = 65536
 SHOW_WIDTH = 72
 NOTE_LINES = (
     "WolfOS notes",
@@ -144,6 +146,8 @@ HELP = (
     "previous files     list files in the previous generation",
     "previous show NAME print an older text file (read only)",
     "previous check     check files in the previous generation",
+    "export NAME copy a checked file over the console",
+    "previous export NAME copy an older checked file",
 )
 
 
@@ -186,7 +190,16 @@ PREVIOUS_CHECK = (
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = "Type previous files, previous show NAME, or previous check."
+PREVIOUS_USAGE = "Type previous files, previous show NAME, previous check, or previous export NAME."
+def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
+    crc = zlib.crc32(data)
+    return (
+        f"WOLF_EXPORT_BEGIN view={view} generation={generation} size={len(data)} crc={crc:08x}",
+        *(f"WOLF_EXPORT_DATA offset={at} hex={data[at:at+32].hex()}" for at in range(0, len(data), 32)),
+        f"WOLF_EXPORT_END generation={generation} size={len(data)} crc={crc:08x}",
+    )
+
+
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
@@ -199,10 +212,14 @@ CONSOLE_SCRIPT = (
     (b"show backup.tar\r", "show backup.tar", SHOW_BACKUP),
     (b"show diary.txt\r", "show diary.txt", SHOW_MISSING),
     (b"check\r", "check", CHECK_ANSWER),
+    (b"export backup.tar\r", "export backup.tar", export_lines("current", WOLFFS_GENERATION, BACKUP)),
     (b"previous files\r", "previous files", PREVIOUS_LIST),
     (b"previous show notes.txt\r", "previous show notes.txt", PREVIOUS_NOTE),
     (b"previous show backup.tar\r", "previous show backup.tar", PREVIOUS_MISSING),
     (b"previous check\r", "previous check", PREVIOUS_CHECK),
+    (b"previous export photo.png\r", "previous export photo.png",
+     (PREVIOUS_NOTICE, *export_lines("previous", PREVIOUS_GENERATION, PHOTO))),
+    (b"previous export backup.tar\r", "previous export backup.tar", PREVIOUS_MISSING),
     (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
     (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
@@ -257,6 +274,11 @@ def expected_data_reads() -> int:
             data = dict(files).get(cmd[5:])
             if data is not None and len(data) <= SHOW_MAX:
                 reads += -(-len(data) // BLOCK)
+        elif cmd.startswith("export "):
+            reads += mount
+            data = dict(files).get(cmd[7:])
+            if data is not None and len(data) <= EXPORT_MAX:
+                reads += 2 * -(-len(data) // BLOCK)
     return reads
 
 
