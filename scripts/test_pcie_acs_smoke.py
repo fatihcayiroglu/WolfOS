@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import pcie_acs_smoke as smoke
 
@@ -88,15 +89,14 @@ class PathReportTests(unittest.TestCase):
                 self.assertFalse(smoke.validate_paths(output))
 
 
-
 SLOT_LINES = [
-    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied removal=FunctionAnswers slot_written=0",
-    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Occupied removal=FunctionAnswers slot_written=0",
-    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Occupied removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Empty removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Empty removal=FunctionAnswers slot_written=0",
     "WOLFOS_PCIE_SLOTS bridges=3 reported=3 removed=0 slot_written=0",
 ]
 FULL = GOOD + "\n".join(SLOT_LINES + [""])
-EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-2")]
+EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-5")]
 EMPTY = "\n".join(["WOLFOS_BOOT_START", *EMPTY_PORTS,
                    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied removal=FunctionAnswers slot_written=0",
                    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=Removed slot_written=0",
@@ -142,8 +142,19 @@ class SlotReportTests(unittest.TestCase):
             # A port line missing or repeated.
             EMPTY.replace(EMPTY_PORTS[1] + "\n", ""),
             EMPTY + EMPTY_PORTS[0] + "\n",
-            # A slot line for another bridge.
+            # A slot line for another bridge, or an extra one beside them.
             EMPTY.replace("bdf=00:11.0 secondary", "bdf=00:12.0 secondary"),
+            EMPTY + empty_line.replace("00:11.0", "00:12.0") + "\n",
+            EMPTY + "WOLFOS_PCIE_SLOT bdf=00:11.0 presence=Empty\n",
+            # Trailing text after a line.
+            EMPTY.replace(empty_line, empty_line + "1"),
+            EMPTY.replace(empty_line, empty_line.replace("slot_written=0", "slot_written=01")),
+            # A port line that only contains the report.
+            EMPTY.replace(EMPTY_PORTS[1], "x" + EMPTY_PORTS[1]),
+            # The subordinate bus in place of the secondary one.
+            EMPTY.replace("secondary=2", "secondary=5"),
+            # Two slots on one secondary bus.
+            EMPTY.replace("buses=2-5", "buses=1-5").replace("secondary=2", "secondary=1"),
         ):
             with self.subTest(output=output):
                 self.assertFalse(smoke.validate_slots(output, smoke.EMPTY_SLOTS))
@@ -155,6 +166,36 @@ class SlotReportTests(unittest.TestCase):
         self.assertTrue(all("slot=" in port and "hotplug=off" not in port for port in ports))
         self.assertEqual([d for d in devices if d.startswith("edu")], ["edu,bus=rp0,addr=0"])
         self.assertFalse(any("bus=rp1" in d for d in devices))
+        # Without this, q35's ACPI bridge hotplug takes the cold plug and
+        # the EDU's slot would read empty too.
+        self.assertIn("ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off", devices)
+
+    def test_main_fails_unless_both_machines_report_their_slots(self):
+        def run(outputs):
+            calls = iter(outputs)
+            with mock.patch.object(smoke, "boot", side_effect=lambda *a: next(calls)), \
+                    mock.patch.object(smoke, "validate_ecam_probe", return_value=True), \
+                    mock.patch.object(smoke, "validate_mcfg_ownership", return_value=True), \
+                    mock.patch.object(smoke, "validate_ports", return_value=True), \
+                    mock.patch.object(smoke, "validate_paths", return_value=True), \
+                    mock.patch.object(smoke.shutil, "which", return_value="/usr/bin/qemu"), \
+                    mock.patch.object(smoke.sys, "argv", ["smoke", __file__]), \
+                    mock.patch("builtins.print"):
+                return smoke.main()
+
+        boot_ok = "WOLFOS_BOOT_OK\n"
+        self.assertEqual(run([(boot_ok + FULL, 33), (boot_ok + EMPTY, 33)]), 0)
+        for outputs in (
+            [(boot_ok + GOOD, 33), (boot_ok + EMPTY, 33)],
+            [(boot_ok + FULL, 33), (boot_ok + FULL, 33)],
+            [(boot_ok + FULL, 33), (EMPTY, 33)],
+            [(boot_ok + FULL, 33), (boot_ok + EMPTY, 1)],
+            [(boot_ok + FULL, 1), (boot_ok + EMPTY, 33)],
+            [None],
+            [(boot_ok + FULL, 33), None],
+        ):
+            with self.subTest(outputs=outputs):
+                self.assertEqual(run(outputs), 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,13 +26,18 @@ and must read as `phantom=conventional` (ADR-0137).
 
 Each boot also reports every bridge's slot and what the removal check
 (ADR-0196) decides for device 0 on its secondary bus (ADR-0239). QEMU
-8.2.2 gives its root port a slot (`pcie_cap_slot_init`, which sets "Slot
-implemented") and sets Presence Detect State when a device is plugged at
-machine creation (`pcie_cap_slot_plug_cb`); an empty port's state stays
-clear. So on the first machine every slot reads `Occupied` and each
-device answers. A second machine with one EDU port and one empty port
-must read the empty slot `Empty` and prove its bus's function removed,
-and nothing writes Slot Control or Slot Status.
+8.2.2 gives its root port a slot (`rp_realize` calls `pcie_cap_slot_init`,
+which sets "Slot implemented"). Presence Detect State is set for a device
+present at machine creation only in `pcie_cap_slot_plug_cb`, and q35's
+default ACPI PCI hotplug (ich9.c `use_acpi_hotplug_bridge`) makes the
+ICH9 LPC the handler of every cold-plugged root port's bus, so
+`acpi_pcihp_device_plug_cb` takes the plug and the bit stays clear. On
+the first, default machine every slot therefore reads `Empty` while its
+device answers: the removal check must still say `FunctionAnswers`.
+A second machine turns ACPI bridge hotplug off, so the root port's own
+handler sets the bit: its EDU port must read `Occupied`, and its empty
+port `Empty` with the bus's function proven removed. Nothing writes Slot
+Control or Slot Status.
 """
 from __future__ import annotations
 import pathlib
@@ -162,12 +167,15 @@ def validate_slots(output: str, expected: dict[str, tuple[str, str]]) -> bool:
             and not any(line.startswith("WOLFOS_PCIE_SLOT_ERROR") for line in lines))
 
 
-# The first machine: every port holds a device.
-FULL_SLOTS = {"10": ("Occupied", "FunctionAnswers"),
-              "11": ("Occupied", "FunctionAnswers"),
-              "12": ("Occupied", "FunctionAnswers")}
-# The second machine: an EDU behind 00:10.0 and nothing behind 00:11.0.
+# The first machine: every port holds a device, but q35's ACPI bridge
+# hotplug leaves each slot's Presence Detect State clear.
+FULL_SLOTS = {"10": ("Empty", "FunctionAnswers"),
+              "11": ("Empty", "FunctionAnswers"),
+              "12": ("Empty", "FunctionAnswers")}
+# The second machine: native slot handling, an EDU behind 00:10.0 and
+# nothing behind 00:11.0.
 EMPTY_SLOT_DEVICES = [
+    "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
     "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=0x10",
     "-device", "edu,bus=rp0,addr=0",
     "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11",
@@ -253,6 +261,7 @@ def main() -> int:
               " machine the empty slot reads Empty and its bus's function is proven removed"
               " (no slot register written)")
         return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -180,6 +180,7 @@ fn presence_label(presence: Option<Result<SlotPresence, AcsRefusal>>) -> &'stati
         Some(Ok(SlotPresence::Empty)) => "Empty",
         Some(Ok(SlotPresence::Occupied)) => "Occupied",
         Some(Err(AcsRefusal::Absent)) => "Absent",
+        Some(Err(AcsRefusal::NotPcie)) => "NotPcie",
         Some(Err(_)) => "Malformed",
         None => "Unreadable",
     }
