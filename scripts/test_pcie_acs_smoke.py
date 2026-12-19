@@ -188,6 +188,7 @@ class SlotReportTests(unittest.TestCase):
                     mock.patch.object(smoke, "validate_mcfg_ownership", return_value=True), \
                     mock.patch.object(smoke, "validate_ports", return_value=True), \
                     mock.patch.object(smoke, "validate_paths", return_value=True), \
+                    mock.patch.object(smoke, "validate_osc", return_value=True), \
                     mock.patch.object(smoke.shutil, "which", return_value="/usr/bin/qemu"), \
                     mock.patch.object(smoke.sys, "argv", ["smoke", __file__]), \
                     mock.patch("builtins.print"):
@@ -206,6 +207,36 @@ class SlotReportTests(unittest.TestCase):
         ):
             with self.subTest(outputs=outputs):
                 self.assertEqual(run(outputs), 1)
+
+
+class OscReportTests(unittest.TestCase):
+    def test_the_qemu_osc_reports_pass(self):
+        for expected in (smoke.OSC_ACPI_HOTPLUG, smoke.OSC_NATIVE):
+            output = "\n".join([smoke.OSC_TABLE, expected, ""])
+            self.assertTrue(smoke.validate_osc(output, expected))
+
+    def test_any_osc_mismatch_fails(self):
+        good = "\n".join([smoke.OSC_TABLE, smoke.OSC_NATIVE, ""])
+        for output in (
+            good.replace("native_hotplug=1", "native_hotplug=0"),
+            good.replace("committed=0", "committed=1"),
+            good.replace("granted=0x11", "granted=0x10"),
+            good.replace("status=0x1 ", "status=0x11 "),
+            good.replace("buses=0-255", "buses=0-127"),
+            good.replace("bridges=1", "bridges=2"),
+            good.replace("status=read", "status=unreadable"),
+            good.replace(smoke.OSC_TABLE + "\n", ""),
+            good.replace(smoke.OSC_NATIVE + "\n", ""),
+            good + smoke.OSC_NATIVE + "\n",
+            good + smoke.OSC_TABLE + "\n",
+            good.replace("query=1", "query=0"),
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_osc(output, smoke.OSC_NATIVE))
+        # The machines differ: each line fails the other's check.
+        acpi = "\n".join([smoke.OSC_TABLE, smoke.OSC_ACPI_HOTPLUG, ""])
+        self.assertFalse(smoke.validate_osc(acpi, smoke.OSC_NATIVE))
+        self.assertFalse(smoke.validate_osc(good, smoke.OSC_ACPI_HOTPLUG))
 
 if __name__ == "__main__":
     unittest.main()

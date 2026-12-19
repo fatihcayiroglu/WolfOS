@@ -144,6 +144,8 @@ fn discover_inner(
     // ADR-0191: every FACP seen; more than one is reported, never chosen.
     let mut fadt_tables = 0_usize;
     let mut fadt = None;
+    // ADR-0300: where the DSDT is, for the host bridges' `_OSC` query.
+    let mut dsdt_address = None;
     let mut interrupt_topology: Result<InterruptTopology, TopologyError> =
         Err(TopologyError::InvalidEntry);
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -180,6 +182,7 @@ fn discover_inner(
             b"FACP" => {
                 fadt_tables += 1;
                 fadt = Some(parse_fadt(&table));
+                dsdt_address = crate::acpi_power::parse_fadt(table.bytes()).ok().map(|f| f.dsdt);
             }
             b"MCFG" => {
                 mcfg_tables += 1;
@@ -676,6 +679,8 @@ fn discover_inner(
     if !report_fadt(fadt_tables, fadt) {
         return false;
     }
+    // A second FACP was refused above, so the DSDT is the one table's.
+    report_host_bridge_osc(dsdt_address, hhdm, memmap);
     match tpm2 {
         Tpm2Discovery::Absent => serial::write_line("WOLFOS_ACPI_TPM2 status=absent trust=0"),
         Tpm2Discovery::Invalid => serial::write_line("WOLFOS_ACPI_TPM2 status=invalid trust=0"),
@@ -1523,4 +1528,65 @@ pub fn reset_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
     set_reset_mark(false);
     serial::write_fmt(format_args!("WOLFOS_ACPI_RESET_FAIL reason={reason}\n"));
     crate::halt_forever();
+}
+
+/// ADR-0300: every PCI host bridge the DSDT declares, and what its
+/// `_OSC` answers in query mode, which changes nothing in the firmware.
+/// Boot diagnostics: nothing is granted or committed, and no non-query
+/// `_OSC` runs. The evaluator reads no namespace object but the method's
+/// own arguments and the buffers it creates.
+fn report_host_bridge_osc(dsdt: Option<u64>, hhdm: u64, memmap: &[&Entry]) {
+    use crate::pci_osc::{host_bridges, query_osc, OSC_REQUESTED, OSC_SUPPORT};
+    let Some(physical) = dsdt else {
+        serial::write_line("WOLFOS_ACPI_OSC_TABLE status=no_dsdt committed=0");
+        return;
+    };
+    // SAFETY: as in `discover_inner`, the DSDT is bounds- and
+    // checksum-checked inside mapped ACPI firmware RAM before it is read.
+    let table = match unsafe { load_sdt(physical, hhdm, memmap) } {
+        Ok(table) if table.signature() == *b"DSDT" => table,
+        _ => {
+            serial::write_line("WOLFOS_ACPI_OSC_TABLE status=dsdt_unreadable committed=0");
+            return;
+        }
+    };
+    let bytes = table.bytes();
+    let wide = bytes[8] >= 2;
+    let aml = &bytes[SDT_HEADER_LEN..];
+    let (bridges, count) = match host_bridges(aml) {
+        Ok(found) => found,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} committed=0\n"));
+            return;
+        }
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count} committed=0\n",
+        bytes[8],
+    ));
+    for bridge in bridges.iter().flatten() {
+        let (segment, (first, last), osc) = match bridge.usable {
+            Ok(usable) => usable,
+            Err(refusal) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_OSC bridge={:?} refused={refusal:?} native_hotplug=0 committed=0\n",
+                    bridge.path,
+                ));
+                continue;
+            }
+        };
+        match query_osc(osc, wide, &mut |_| None) {
+            Ok(answer) => serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 support={OSC_SUPPORT:#x} requested={OSC_REQUESTED:#x} status={:#x} granted={:#x} native_hotplug={} committed=0\n",
+                bridge.path,
+                answer.status,
+                answer.granted,
+                u8::from(answer.native_hotplug()),
+            )),
+            Err(error) => serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 error={error:?} native_hotplug=0 committed=0\n",
+                bridge.path,
+            )),
+        }
+    }
 }
