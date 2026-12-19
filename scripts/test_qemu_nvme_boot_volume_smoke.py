@@ -8,6 +8,7 @@ import zlib
 
 import qemu_nvme_boot_volume_smoke as smoke
 import wolf_recovery_export as receiver
+import wolf_recovery_parts as parts
 
 
 def good_output() -> str:
@@ -16,7 +17,7 @@ def good_output() -> str:
     return "\n".join([
         "WOLFOS_BOOT_START",
         "WOLFOS_NVME_BEGIN bdf=00:03.0 vendor=0x1b36 device=0x0010 bar0=0xfebd0000 bus_master_was_on=0",
-        "WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=512 blocks=2048 record=40-41 a=64-1023 b=1024-1983 data=1984-2014",
+        f"WOLFOS_BOOT_VOLUME_LAYOUT block_bytes=512 blocks={smoke.BLOCKS} record=40-41 a=64-1023 b=1024-1983 data={smoke.DATA[0]}-{smoke.DATA[1]}",
         "WOLFOS_BOOT_VOLUME_RECORD generation=2 active=b floor=7 loaded_from=1 a=good:0:7 b=pending:3:8",
         f"WOLFOS_BOOT_VOLUME_SLOT slot=a len=100000 sha256={a} manifest_version=7 key_id=1",
         f"WOLFOS_BOOT_VOLUME_SLOT slot=b len=200000 sha256={b} manifest_version=8 key_id=1",
@@ -123,7 +124,13 @@ class DiskTests(unittest.TestCase):
         # (13), previous check (3), current export (20), previous exports
         # (4), deepest exact show (1). Malformed path reads nothing.
         self.assertEqual(-(-len(smoke.BACKUP) // smoke.BLOCK), 10)
-        self.assertEqual(smoke.expected_data_reads(), 18 * 4 + 3 + 13 + 3 + 20 + 4 + 1)
+        archive_blocks = -(-len(smoke.ARCHIVE) // smoke.BLOCK)
+        self.assertEqual(archive_blocks, 137)
+        # New: archive checked once per generation, four mounts
+        # (oversize ordinary export plus three part commands), and its
+        # payload read just once across two successful parts.
+        self.assertEqual(smoke.expected_data_reads(),
+                         18 * 4 + 3 + 13 + 3 + 20 + 4 + 1 + 3 * archive_blocks + 4 * 4)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -145,7 +152,7 @@ class EvidenceTests(unittest.TestCase):
             ("manifest_version=8", "manifest_version=9"),
             ("key_id=1\nWOLFOS_BOOT_VOLUME_SLOT", "key_id=2\nWOLFOS_BOOT_VOLUME_SLOT"),
             ("a=64-1023", "a=64-1022"),
-            ("blocks=2048", "blocks=4096"),
+            (f"blocks={smoke.BLOCKS}", "blocks=4096"),
             ("generation=2", "generation=0"),
             ("loaded_from=1", "loaded_from=0"),
             ("b=pending:3:8", "b=pending:2:8"),
@@ -217,7 +224,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 28)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 33)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -268,6 +275,15 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
 
+    def test_part_transcript_requires_all_read_only_evidence(self):
+        for old, new in (
+            ("WOLF_PART_BEGIN view=previous", "WOLF_PART_BEGIN view=current"),
+            ("WOLF_PART_DATA offset=65536 ", "WOLF_PART_DATA offset=65537 "),
+            ("WOLF_PART_END part=1", "WOLF_PART_ABORT part=1"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
     def test_export_transcript_is_indispensable(self):
         for old, new in (
             ("WOLF_EXPORT_DATA offset=32 ", "WOLF_EXPORT_DATA offset=33 "),
@@ -293,9 +309,9 @@ class EvidenceTests(unittest.TestCase):
         early = good_output().replace(line, "").replace(
             "WOLFOS_RECOVERY_CONSOLE_READY", line + "WOLFOS_RECOVERY_CONSOLE_READY")
         self.assertIsNotNone(smoke.check_evidence(early))
-        changed = good_output().replace("data=1984-2014", "data=1984-2013")
+        changed = good_output().replace(f"data=1984-{smoke.DATA[1]}", f"data=1984-{smoke.DATA[1] - 1}")
         self.assertIsNotNone(smoke.check_evidence(changed))
-        missing = good_output().replace(" data=1984-2014", " data=none")
+        missing = good_output().replace(f" data=1984-{smoke.DATA[1]}", " data=none")
         self.assertIsNotNone(smoke.check_evidence(missing))
 
     def test_a_second_act_or_console_lines_after_boot_ok_fail(self):
@@ -362,6 +378,61 @@ class ExportReceiverTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 receiver.save_export(log, file)
             self.assertEqual(file.read_bytes(), smoke.PHOTO)
+
+
+class PartReceiverTests(unittest.TestCase):
+    def series(self, data=smoke.ARCHIVE, view="previous", generation=12, path="archive.bin"):
+        return [line for index in range(-(-len(data) // parts.PART_BYTES))
+                for line in smoke.part_lines(view, generation, path, data, index)]
+
+    def test_complete_smoke_output_reconstructs_exact_archive(self):
+        sink = io.BytesIO()
+        info = parts.receive_parts(io.StringIO(good_output()), sink)
+        self.assertEqual(sink.getvalue(), smoke.ARCHIVE)
+        self.assertEqual((info.path, info.view, info.generation),
+                         (b"archive.bin", "previous", smoke.PREVIOUS_GENERATION))
+
+    def test_split_identity_corruption_and_order_refused(self):
+        data = smoke.ARCHIVE
+        first = list(smoke.part_lines("previous", 12, "archive.bin", data, 0))
+        second = list(smoke.part_lines("previous", 12, "archive.bin", data, 1))
+        changed = bytearray(data)
+        changed[-1] ^= 1
+        # Even a valid recomputed part CRC cannot hide a different whole CRC.
+        corrupt = list(smoke.part_lines("previous", 12, "archive.bin", bytes(changed), 1))
+        corrupt[0] = second[0]
+        variants = [
+            first, second, second + first, first + first + second,
+            first + second[:-1], first + second + second,
+            first + [second[0].replace("generation=12", "generation=13"), *second[1:]],
+            first + [second[0], "WOLF_PART_PATH hex=6f74686572", *second[2:]],
+            first + [second[0].replace("offset=65536", "offset=65537"), *second[1:]],
+            first + [second[0], second[1], second[2][:-2] + "ff", *second[3:]],
+            first + corrupt,
+            first + ["WOLF_PART_ABORT discard all provisional bytes"],
+            first + [second[0], "WOLF_PART_PATH hex=2f", *second[2:]],
+        ]
+        for index, frame in enumerate(variants):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                parts.receive_parts(frame, io.BytesIO())
+
+    def test_atomic_save_and_no_clobber(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log, file = Path(tmp) / "serial.log", Path(tmp) / "recovered.bin"
+            frame = self.series()
+            log.write_text("\n".join(frame[:-1]), encoding="ascii")
+            with self.assertRaises(ValueError):
+                parts.save_parts(log, file)
+            self.assertFalse(file.exists())
+            self.assertEqual(list(Path(tmp).glob(".wolf-part-*")), [])
+            log.write_text("\n".join(frame), encoding="ascii")
+            parts.save_parts(log, file)
+            self.assertEqual(file.read_bytes(), smoke.ARCHIVE)
+            with self.assertRaises(FileExistsError):
+                parts.save_parts(log, file)
+            self.assertEqual(file.read_bytes(), smoke.ARCHIVE)
+            self.assertEqual(list(Path(tmp).glob(".wolf-part-*")), [])
+
 
 
 if __name__ == "__main__":

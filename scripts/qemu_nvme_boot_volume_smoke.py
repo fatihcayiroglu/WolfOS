@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Require the A/B boot decision to run on a disk QEMU emulates.
 
-The validator writes a 1 MiB GPT disk with the three WolfOS partitions:
+The validator writes a GPT disk with the three WolfOS partitions:
 the slot record (two copies, A confirmed at version 7, B staged at version
 8 and active), slot A with a 100000-byte image and slot B with a
 200000-byte image. Each slot header carries the image's manifest and 64
@@ -39,6 +39,7 @@ Binary export proves byte-exact current and previous reads with two passes.
 """
 from pathlib import Path
 import hashlib
+import io
 import json
 import re
 import struct
@@ -49,8 +50,10 @@ import threading
 import time
 import zlib
 
+import wolf_recovery_parts as parts
+
 BLOCK = 512
-BLOCKS = 2048
+BLOCKS = 2304
 DISK_BYTES = BLOCK * BLOCKS
 ENTRIES = 128
 ENTRY_BYTES = 128
@@ -62,7 +65,7 @@ SERIAL = "wolfos-boot0"
 RECORD = (40, 41)
 SLOT_A = (64, 1023)
 SLOT_B = (1024, 1983)
-DATA = (1984, 2014)
+DATA = (1984, LAST_USABLE)
 A_VERSION, A_LEN = 7, 100_000
 B_VERSION, B_LEN = 8, 200_000
 KEY_ID = 1
@@ -79,12 +82,12 @@ DATA_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f33"))
 
 # The WolfFS volume on the data partition (kernel/src/wolffs.rs layout).
 WOLFFS_MAGIC = b"WOLFFS01"
-WOLFFS_GENERATION = 12
+WOLFFS_GENERATION = 13
 PREVIOUS_GENERATION = WOLFFS_GENERATION - 1
 SHOW_MAX = 4096
 EXPORT_MAX = 65536
 SHOW_WIDTH = 72
-MAX_LINE = 2 * 263 + 32
+MAX_LINE = 2 * 263 + 56
 NOTE_LINES = (
     "WolfOS notes",
     "",
@@ -94,14 +97,15 @@ NOTE_LINES = (
 NOTE = ("\n".join(NOTE_LINES) + "\n").encode()
 PHOTO = bytes([0x89]) + b"PNG\r\n\x1a\n" + bytes(range(56))
 BACKUP = bytes((i * 7 + 3) & 0xFF for i in range(5000))
+ARCHIVE = bytes((i * 17 + (i >> 8)) & 0xFF for i in range(70003))
 EXACT_NAME = " " + '\\"' * 15 + " "
 EXACT_TEXT = b"exact path\n"
 DIRECTORIES = ('\\"' * 16,) * 7
 EXACT_PATH = "/".join((*DIRECTORIES, EXACT_NAME))
 EXACT_QUOTED = json.dumps(EXACT_PATH)
 assert len(EXACT_NAME) == 32 and len(EXACT_PATH) == 263
-DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), (EXACT_PATH, EXACT_TEXT), ("backup.tar", BACKUP))
-PREVIOUS_FILES = DATA_FILES[:3]
+DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), (EXACT_PATH, EXACT_TEXT), ("archive.bin", ARCHIVE), ("backup.tar", BACKUP))
+PREVIOUS_FILES = DATA_FILES[:-1]
 
 FORBIDDEN = (
     "WOLFOS_NVME_ERROR",
@@ -162,6 +166,8 @@ HELP = (
     'show-path "PATH" print an exact path from paths',
     'export-path "PATH" copy an exact path from paths',
     "previous paths / show-path / export-path select the older generation",
+    'export-part INDEX "PATH" copy a 64 KiB provisional part (index starts at 0)',
+    'previous export-part INDEX "PATH" copy an older provisional part',
 )
 
 
@@ -204,7 +210,7 @@ PREVIOUS_CHECK = (
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", or previous export-path "PATH".'
+PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", or previous export-part INDEX "PATH".'
 PATHS_ANSWER = (
     *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in DATA_FILES),
     FILES_ANSWER[-1],
@@ -232,6 +238,18 @@ def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
     )
 
 
+def part_lines(view: str, generation: int, path: str, data: bytes, index: int) -> tuple[str, ...]:
+    offset = index * EXPORT_MAX
+    part = data[offset:offset + EXPORT_MAX]
+    assert part
+    return (
+        f"WOLF_PART_BEGIN view={view} generation={generation} size={len(data)} crc={zlib.crc32(data):08x} part={index} offset={offset} length={len(part)}",
+        f"WOLF_PART_PATH hex={path.encode('ascii').hex()}",
+        *(f"WOLF_PART_DATA offset={offset+at} hex={part[at:at+32].hex()}" for at in range(0, len(part), 32)),
+        f"WOLF_PART_END part={index} end={offset+len(part)} crc={zlib.crc32(part):08x}",
+    )
+
+
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
@@ -248,6 +266,8 @@ CONSOLE_SCRIPT = (
     (b"show diary.txt\r", "show diary.txt", SHOW_MISSING),
     (b"check\r", "check", CHECK_ANSWER),
     (b"export backup.tar\r", "export backup.tar", export_lines("current", WOLFFS_GENERATION, BACKUP)),
+    (b"export archive.bin\r", "export archive.bin",
+     (f"archive.bin has {len(ARCHIVE)} bytes; export limit is {EXPORT_MAX} bytes.",)),
     (b"previous files\r", "previous files", PREVIOUS_LIST),
     (b"previous paths\r", "previous paths", PREVIOUS_PATHS),
     ((EXACT_EXPORT_COMMAND + "\r").encode(), EXACT_EXPORT_COMMAND,
@@ -258,6 +278,14 @@ CONSOLE_SCRIPT = (
     (b"previous export photo.png\r", "previous export photo.png",
      (PREVIOUS_NOTICE, *export_lines("previous", PREVIOUS_GENERATION, PHOTO))),
     (b"previous export backup.tar\r", "previous export backup.tar", PREVIOUS_MISSING),
+    (b'previous export-part 0 "archive.bin"\r', 'previous export-part 0 "archive.bin"',
+     (PREVIOUS_NOTICE, *part_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 0))),
+    (b'previous export-part 1 "archive.bin"\r', 'previous export-part 1 "archive.bin"',
+     (PREVIOUS_NOTICE, *part_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 1))),
+    (b'previous export-part 2 "archive.bin"\r', 'previous export-part 2 "archive.bin"',
+     (PREVIOUS_NOTICE, "No such export part; parts start at 0.")),
+    (b'export-part +1 "archive.bin"\r', 'export-part +1 "archive.bin"',
+     ('Use export-part INDEX "PATH" (zero-based index, quoted path).',)),
     (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
     (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
@@ -307,6 +335,16 @@ def expected_data_reads() -> int:
             reads += mount
         elif cmd == "check":
             reads += mount + sum(-(-len(data) // BLOCK) for _, data in files)
+        elif cmd.startswith("export-part "):
+            _, index, quoted = cmd.split(" ", 2)
+            if not index.isdigit():
+                continue
+            reads += mount
+            data = dict(files).get(json.loads(quoted))
+            if data is not None:
+                offset = int(index) * EXPORT_MAX
+                if offset < len(data):
+                    reads += -(-min(EXPORT_MAX, len(data) - offset) // BLOCK)
         elif cmd.startswith(("show-path ", "export-path ")):
             # Exact-path commands emitted by the fixed script; malformed
             # escape syntax must not touch the disk.
@@ -556,8 +594,22 @@ def check_evidence(output: str) -> str | None:
         return f"Recovery counted {end.group(1)} lines, want {len(RECOVERY_WORDS)}"
     console = list(CONSOLE_LINE.finditer(output))
     got = [(m.group(1), m.group(2)) for m in console]
-    if got != expected_transcript():
-        return f"console transcript {got!r}, want {expected_transcript()!r}"
+    want_transcript = expected_transcript()
+    if got != want_transcript:
+        # A multi-part export has thousands of lines; report the first
+        # mismatch instead of copying the complete payload into a failure.
+        for index, (actual, wanted) in enumerate(zip(got, want_transcript)):
+            if actual != wanted:
+                return f"console line {index}: {actual!r}, want {wanted!r}"
+        return f"console transcript length {len(got)}, want {len(want_transcript)}"
+    staged = io.BytesIO()
+    try:
+        recovered = parts.receive_parts(io.StringIO(output), staged)
+    except (ValueError, OSError) as error:
+        return f"part receiver refused serial evidence: {error}"
+    if (staged.getvalue() != ARCHIVE or recovered.path != b"archive.bin" or
+            recovered.view != "previous" or recovered.generation != PREVIOUS_GENERATION):
+        return "part receiver reconstructed the wrong file identity or bytes"
     data, problem = one(DATA_LINE, output, "RECOVERY_DATA")
     if problem:
         return problem
@@ -641,7 +693,8 @@ def run(iso: Path) -> bool:
             "SHA-256 and length, refused both with no provisioned keys and chose Recovery, "
             "the disk is unchanged, Recovery explained it in the exact expected words, and "
             "its COM1 console answered the typed script exactly, listing and showing the "
-            "WolfFS data partition read-only and acting only on a confirmed power off"
+            "WolfFS data partition read-only, reconstructed the complete 70003-byte archive, "
+            "and acted only on a confirmed power off"
         )
         return True
 

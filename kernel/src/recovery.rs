@@ -159,7 +159,7 @@ pub fn explain(cause: &Cause, trusted_keys: usize, out: &mut impl Write) -> fmt:
 /// WolfFS permits eight 32-byte names separated by seven slashes.
 pub const MAX_PATH_BYTES: usize = 263;
 /// Every path byte can require escaping, plus quotes and the longest command.
-pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 32;
+pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 56;
 /// A complete quoted path, file size, and surrounding console text.
 pub const MAX_OUTPUT_LINE: usize = MAX_LINE + 64;
 
@@ -189,6 +189,7 @@ pub enum FilesError {
     FileDamaged,
     /// The file is larger than `SHOW_MAX`; its size.
     TooLarge(u64),
+    PartOutOfRange,
 }
 
 /// What `check` read: the committed files and how many of them failed.
@@ -215,6 +216,13 @@ pub struct ExportInfo {
     pub size: u64,
     pub crc: u32,
 }
+/// Canonical nonempty part of a file. Empty files use ordinary export.
+pub fn part_bounds(size: u64, index: u64) -> Option<(u64, u64)> {
+    let offset = index.checked_mul(EXPORT_MAX)?;
+    if offset >= size { return None; }
+    Some((offset, (size - offset).min(EXPORT_MAX)))
+}
+
 pub enum ExportPart<'a> {
     Begin(ExportInfo),
     Data { offset: u64, bytes: &'a [u8] },
@@ -237,6 +245,12 @@ pub trait UserFiles {
     fn export_in(&mut self, view: DataView, name: &str,
         emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<ExportInfo, FilesError>;
 
+
+    /// Provisional range bytes and observed range CRC. Unlike export_in,
+    /// this does not verify the whole file; the receiver MUST assemble all
+    /// parts from one identity and verify the committed whole-file CRC.
+    fn export_part_in(&mut self, view: DataView, name: &str, index: u64,
+        emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError>;
 
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
         self.each_in(DataView::Current, visit)
@@ -268,7 +282,7 @@ fn files_error(error: FilesError, view: DataView, out: &mut impl Write) -> fmt::
         ),
         FilesError::NoPrevious => writeln!(out, "No distinct previous generation is available."),
         // Answered per file by `show`.
-        FilesError::NotFound | FilesError::FileDamaged | FilesError::TooLarge(_) => {
+        FilesError::NotFound | FilesError::FileDamaged | FilesError::TooLarge(_) | FilesError::PartOutOfRange => {
             writeln!(out, "The data partition could not be read.")
         }
     }
@@ -486,6 +500,64 @@ fn export(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &m
     }
 }
 
+/// Bounded provisional part frame. The receiver is the final authority
+/// for completeness and the committed whole-file CRC.
+fn export_part(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, index: u64,
+    out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else { return files_error(FilesError::NoPartition, view, out); };
+    let mut output = Ok(());
+    let mut info = None;
+    let mut next = 0u64;
+    let mut end = 0u64;
+    let mut valid = true;
+    let result = files.export_part_in(view, name, index, &mut |part| {
+        if !valid || output.is_err() { return; }
+        match part {
+            ExportPart::Begin(header) if info.is_none() => {
+                let Some((offset, length)) = part_bounds(header.size, index) else {
+                    valid = false;
+                    return;
+                };
+                info = Some(header);
+                next = offset;
+                end = offset + length;
+                output = (|| {
+                    writeln!(out, "WOLF_PART_BEGIN view={} generation={} size={} crc={:08x} part={index} offset={offset} length={length}",
+                        if view == DataView::Previous { "previous" } else { "current" },
+                        header.generation, header.size, header.crc)?;
+                    write!(out, "WOLF_PART_PATH hex=")?;
+                    for byte in name.bytes() { write!(out, "{byte:02x}")?; }
+                    writeln!(out)
+                })();
+            }
+            ExportPart::Data { offset, bytes } if info.is_some() && offset == next && !bytes.is_empty()
+                && offset.checked_add(bytes.len() as u64).is_some_and(|last| last <= end)
+                && (offset + bytes.len() as u64 == end || bytes.len() % EXPORT_CHUNK == 0) => {
+                for piece in bytes.chunks(EXPORT_CHUNK) {
+                    if output.is_err() { break; }
+                    output = (|| {
+                        write!(out, "WOLF_PART_DATA offset={next} hex=")?;
+                        for byte in piece { write!(out, "{byte:02x}")?; }
+                        writeln!(out)
+                    })();
+                    next += piece.len() as u64;
+                }
+            }
+            _ => valid = false,
+        }
+    });
+    output?;
+    match result {
+        Ok((done, crc)) if valid && info == Some(done) && next == end =>
+            writeln!(out, "WOLF_PART_END part={index} end={end} crc={crc:08x}"),
+        _ if info.is_some() => writeln!(out, "WOLF_PART_ABORT discard all provisional bytes"),
+        Err(FilesError::PartOutOfRange) => writeln!(out, "No such export part; parts start at 0."),
+        Err(FilesError::NotFound) => writeln!(out, "There is no file named {name}."),
+        Err(error) => files_error(error, view, out),
+        Ok(_) => writeln!(out, "WOLF_PART_ABORT discard all provisional bytes"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     /// Run the boot decision again, for example after reconnecting a disk.
@@ -548,13 +620,29 @@ impl Console {
         let (first, second, rest) = (words.next(), words.next(), words.next());
         if view == DataView::Previous {
             let valid = (is(first, "show") || is(first, "export") ||
-                         is(first, "show-path") || is(first, "export-path")) && second.is_some()
+                         is(first, "show-path") || is(first, "export-path") || is(first, "export-part")) && second.is_some()
                 || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check"));
             if !valid {
-                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", or previous export-path \"PATH\".")?;
+                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", or previous export-part INDEX \"PATH\".")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
+        }
+        if is(first, "export-part") {
+            let argument = line[first.map_or(0, str::len)..].trim();
+            let mut buffer = [0; MAX_PATH_BYTES];
+            let parsed = if let Some(index) = argument.split_ascii_whitespace().next() {
+                let number = if index.bytes().all(|b| b.is_ascii_digit()) {
+                    index.parse::<u64>().ok()
+                } else { None };
+                number.zip(decode_path(argument[index.len()..].trim(), &mut buffer))
+            } else { None };
+            if let Some((index, path)) = parsed {
+                export_part(files, view, path, index, out)?;
+            } else {
+                writeln!(out, "Use export-part INDEX \"PATH\" (zero-based index, quoted path).")?;
+            }
+            return Ok(Reply::Said);
         }
         if is(first, "show-path") || is(first, "export-path") {
             let argument = line[first.map_or(0, str::len)..].trim();
@@ -612,6 +700,8 @@ impl Console {
                 writeln!(out, "show-path \"PATH\" print an exact path from paths")?;
                 writeln!(out, "export-path \"PATH\" copy an exact path from paths")?;
                 writeln!(out, "previous paths / show-path / export-path select the older generation")?;
+                writeln!(out, "export-part INDEX \"PATH\" copy a 64 KiB provisional part (index starts at 0)")?;
+                writeln!(out, "previous export-part INDEX \"PATH\" copy an older provisional part")?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
@@ -858,6 +948,11 @@ mod tests {
             Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
         }
 
+        fn export_part_in(&mut self, view: DataView, _name: &str, _index: u64,
+            _emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError> {
+            Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
+        }
+
         fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
             if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             if let Some(error) = self.fail {
@@ -913,13 +1008,31 @@ mod tests {
                     "previous files now", "previous check notes", "previous show", "previous paths now", "previous show-path"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", or previous export-path \"PATH\".\n"
+                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", or previous export-part INDEX \"PATH\".\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         data(&mut c, &mut f, "previous files");
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         assert!(data(&mut c, &mut f, "files").contains("volume generation 9"));
+    }
+
+    #[test]
+    fn canonical_part_bounds_and_malformed_index_are_refused() {
+        assert_eq!(part_bounds(0, 0), None);
+        assert_eq!(part_bounds(EXPORT_MAX, 0), Some((0, EXPORT_MAX)));
+        assert_eq!(part_bounds(EXPORT_MAX, 1), None);
+        assert_eq!(part_bounds(EXPORT_MAX + 1, 1), Some((EXPORT_MAX, 1)));
+        assert_eq!(part_bounds(u64::MAX, u64::MAX), None);
+        let (mut c, mut f) = (console(), fake());
+        for cmd in ["export-part +1 \"notes\"", "export-part -1 \"notes\"",
+                    "export-part 18446744073709551616 \"notes\"", "export-part 0 notes"] {
+            assert_eq!(data(&mut c, &mut f, cmd),
+                "Use export-part INDEX \"PATH\" (zero-based index, quoted path).\n");
+        }
+        assert_eq!(data(&mut c, &mut f, "previous export-part 0 \"notes\""),
+            format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n"));
+        assert_eq!(f.reads, 0);
     }
 
     #[test]
