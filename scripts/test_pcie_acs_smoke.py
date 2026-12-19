@@ -98,9 +98,9 @@ SLOT_LINES = [
 FULL = GOOD + "\n".join(SLOT_LINES + [""])
 EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-5")]
 EMPTY = "\n".join(["WOLFOS_BOOT_START", *EMPTY_PORTS,
-                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied hot_plug=1 link=Active hotplug_grant=0 removal=FunctionAnswers slot_written=0",
-                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0",
-                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0", ""])
+                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied hot_plug=1 link=Active hotplug_grant=1 removal=FunctionAnswers slot_written=0",
+                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=1 removal=Removed slot_written=0",
+                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0", ""])
 
 
 class SlotReportTests(unittest.TestCase):
@@ -113,18 +113,19 @@ class SlotReportTests(unittest.TestCase):
         self.assertFalse(smoke.validate_slots(EMPTY, smoke.FULL_SLOTS))
 
     def test_any_slot_mismatch_fails(self):
-        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=0 removal=Unprovable slot_written=0"
-        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=0 slot_written=0"
+        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty hot_plug=1 link=Inactive hotplug_grant=1 removal=Removed slot_written=0"
+        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0"
         for output in (
-            # The empty slot taken as proof of removal: the fail-closed
-            # check must never say Removed without a native hot-plug grant.
-            EMPTY.replace("removal=Unprovable", "removal=Removed"),
-            EMPTY.replace(empty_summary, empty_summary.replace("removed=0", "removed=1")),
-            EMPTY.replace("hotplug_grant=0 removal=Unprovable", "hotplug_grant=1 removal=Unprovable"),
+            # Removal claimed without a grant, the grant missing where the
+            # commit gave one, or the removal not counted.
+            EMPTY.replace("hotplug_grant=1 removal=Removed", "hotplug_grant=0 removal=Removed"),
+            EMPTY.replace("removal=Removed", "removal=Unprovable"),
+            EMPTY.replace(empty_summary, empty_summary.replace("removed=1", "removed=0")),
+            EMPTY.replace("Active hotplug_grant=1", "Active hotplug_grant=0"),
             # The empty slot read differently.
             EMPTY.replace("presence=Empty", "presence=Occupied"),
-            EMPTY.replace("removal=Unprovable", "removal=SlotOccupied"),
-            EMPTY.replace("removal=Unprovable", "removal=Unnumbered"),
+            EMPTY.replace("removal=Removed", "removal=SlotOccupied"),
+            EMPTY.replace("removal=Removed", "removal=Unnumbered"),
             EMPTY.replace("presence=Empty", "presence=NoSlot"),
             EMPTY.replace("link=Inactive", "link=Active"),
             EMPTY.replace("link=Inactive", "link=NotReported"),
@@ -219,7 +220,10 @@ class OscReportTests(unittest.TestCase):
         good = "\n".join([smoke.OSC_TABLE, smoke.OSC_NATIVE, ""])
         for output in (
             good.replace("native_hotplug=1", "native_hotplug=0"),
-            good.replace("committed=0", "committed=1"),
+            good.replace("committed=1", "committed=0"),
+            good.replace("commit_status=0x0", "commit_status=0x10"),
+            good.replace("commit_granted=0x11", "commit_granted=0x10"),
+            good.replace(" commit_status=0x0 commit_granted=0x11", ""),
             good.replace("granted=0x11", "granted=0x10"),
             good.replace("status=0x1 ", "status=0x11 "),
             good.replace("buses=0-255", "buses=0-127"),

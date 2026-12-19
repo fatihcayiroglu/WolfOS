@@ -620,6 +620,11 @@ fn discover_inner(
     // Whether the TPM window is known not to alias any ECAM region: no
     // MCFG at all, or an ownership check that came back clear. Only the
     // feature-gated TPM probe reads it.
+    // ADR-0300/0301: the host bridges' `_OSC`, before the slot report,
+    // which needs to know which bridges granted native hot-plug. With more
+    // than one FACP the DSDT is not chosen, and nothing is asked.
+    let (osc_bridges, osc_ranges_known) =
+        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, hhdm, memmap);
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
         (0, _) => {
             serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
@@ -654,7 +659,7 @@ fn discover_inner(
                         hhdm, memmap, &summary,
                     )
                     || !crate::driver_security::kernel_pci_config::report_slot_removals(
-                        hhdm, memmap, &summary,
+                        hhdm, memmap, &summary, &osc_bridges, osc_ranges_known,
                     ))
             {
                 return false;
@@ -679,8 +684,6 @@ fn discover_inner(
     if !report_fadt(fadt_tables, fadt) {
         return false;
     }
-    // A second FACP was refused above, so the DSDT is the one table's.
-    report_host_bridge_osc(dsdt_address, hhdm, memmap);
     match tpm2 {
         Tpm2Discovery::Absent => serial::write_line("WOLFOS_ACPI_TPM2 status=absent trust=0"),
         Tpm2Discovery::Invalid => serial::write_line("WOLFOS_ACPI_TPM2 status=invalid trust=0"),
@@ -1532,14 +1535,22 @@ pub fn reset_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
 
 /// ADR-0300: every PCI host bridge the DSDT declares, and what its
 /// `_OSC` answers in query mode, which changes nothing in the firmware.
-/// Boot diagnostics: nothing is granted or committed, and no non-query
-/// `_OSC` runs. The evaluator reads no namespace object but the method's
-/// own arguments and the buffers it creates.
-fn report_host_bridge_osc(dsdt: Option<u64>, hhdm: u64, memmap: &[&Entry]) {
-    use crate::pci_osc::{host_bridges, query_osc, OSC_REQUESTED, OSC_SUPPORT};
+/// ADR-0301: where the query offers native hot-plug, the request is
+/// committed (`_OSC` without the query flag), handing hot-plug of that
+/// bridge's slots to this kernel; a commit the firmware accepts in full is
+/// returned as the bridge's proof. The evaluator reads no namespace object
+/// but the method's own arguments and the buffers it creates.
+fn report_host_bridge_osc(
+    dsdt: Option<u64>,
+    hhdm: u64,
+    memmap: &[&Entry],
+) -> ([crate::pci_osc::BridgeOutcome; crate::pci_osc::MAX_HOST_BRIDGES], bool) {
+    use crate::pci_osc::{host_bridges, osc_handshake, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
+    // With no table read, no bridge's range is known, so nothing is granted.
+    let mut committed = ([BridgeOutcome::default(); MAX_HOST_BRIDGES], false);
     let Some(physical) = dsdt else {
         serial::write_line("WOLFOS_ACPI_OSC_TABLE status=no_dsdt committed=0");
-        return;
+        return committed;
     };
     // SAFETY: as in `discover_inner`, the DSDT is bounds- and
     // checksum-checked inside mapped ACPI firmware RAM before it is read.
@@ -1547,7 +1558,7 @@ fn report_host_bridge_osc(dsdt: Option<u64>, hhdm: u64, memmap: &[&Entry]) {
         Ok(table) if table.signature() == *b"DSDT" => table,
         _ => {
             serial::write_line("WOLFOS_ACPI_OSC_TABLE status=dsdt_unreadable committed=0");
-            return;
+            return committed;
         }
     };
     let bytes = table.bytes();
@@ -1557,14 +1568,16 @@ fn report_host_bridge_osc(dsdt: Option<u64>, hhdm: u64, memmap: &[&Entry]) {
         Ok(found) => found,
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} committed=0\n"));
-            return;
+            return committed;
         }
     };
     serial::write_fmt(format_args!(
-        "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count} committed=0\n",
+        "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count}\n",
         bytes[8],
     ));
-    for bridge in bridges.iter().flatten() {
+    committed.1 = bridges.iter().flatten().all(|bridge| bridge.range.is_some());
+    for (slot, bridge) in committed.0.iter_mut().zip(bridges.iter().flatten()) {
+        slot.range = bridge.range;
         let (segment, (first, last), osc) = match bridge.usable {
             Ok(usable) => usable,
             Err(refusal) => {
@@ -1575,18 +1588,39 @@ fn report_host_bridge_osc(dsdt: Option<u64>, hhdm: u64, memmap: &[&Entry]) {
                 continue;
             }
         };
-        match query_osc(osc, wide, &mut |_| None) {
-            Ok(answer) => serial::write_fmt(format_args!(
-                "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 support={OSC_SUPPORT:#x} requested={OSC_REQUESTED:#x} status={:#x} granted={:#x} native_hotplug={} committed=0\n",
-                bridge.path,
-                answer.status,
-                answer.granted,
-                u8::from(answer.native_hotplug()),
-            )),
-            Err(error) => serial::write_fmt(format_args!(
-                "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 error={error:?} native_hotplug=0 committed=0\n",
-                bridge.path,
-            )),
+        let (query, commit) = osc_handshake(osc, wide, &mut |_| None, segment, (first, last));
+        let query = match query {
+            Ok(answer) => answer,
+            Err(error) => {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 error={error:?} native_hotplug=0 committed=0\n",
+                    bridge.path,
+                ));
+                continue;
+            }
+        };
+        serial::write_fmt(format_args!(
+            "WOLFOS_ACPI_OSC bridge={:?} seg={segment} buses={first}-{last} query=1 support={OSC_SUPPORT:#x} requested={OSC_REQUESTED:#x} status={:#x} granted={:#x} native_hotplug={}",
+            bridge.path,
+            query.status,
+            query.granted,
+            u8::from(query.native_hotplug()),
+        ));
+        match commit {
+            None => serial::write_line(" committed=0"),
+            Some((Ok(answer), proof)) => {
+                serial::write_fmt(format_args!(
+                    " commit_status={:#x} commit_granted={:#x} committed={}\n",
+                    answer.status,
+                    answer.granted,
+                    u8::from(proof.is_some()),
+                ));
+                slot.committed = proof;
+            }
+            Some((Err(error), _)) => {
+                serial::write_fmt(format_args!(" commit_error={error:?} committed=0\n"));
+            }
         }
     }
+    committed
 }

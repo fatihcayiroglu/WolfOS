@@ -1,6 +1,6 @@
 # ADR-0239: Removal proof fails closed; slot evidence in QEMU
 
-Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence). Amends ADR-0196.
+Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence). Amends ADR-0196. ADR-0300 and ADR-0301 add the `_OSC` evaluation that can now mint the grant.
 
 ## Context
 
