@@ -856,6 +856,12 @@ impl Volume {
         self.entries.iter().filter(|e| e.file())
     }
 
+    /// Extent records in the directory (ADR-0210): one for every
+    /// `RUNS_PER_RECORD` runs a split file holds past its first.
+    pub fn extent_records(&self) -> usize {
+        self.entries.iter().filter(|e| e.record).count()
+    }
+
     /// Every file and directory, wherever it is.
     pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().filter(|e| e.used())
@@ -2900,7 +2906,7 @@ mod tests {
     }
 
     fn records(volume: &Volume) -> usize {
-        volume.entries.iter().filter(|e| e.record).count()
+        volume.extent_records()
     }
 
     /// A volume in holes, with `big` split across them.
