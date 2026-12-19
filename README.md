@@ -129,3 +129,12 @@ reaping during five inactive-but-queued epochs, and retires both
 processes with an exact 14-frame reap. This is a bounded two-guest
 fixture, not a general production scheduling policy; see
 [ADR-0234](docs/architecture/ADR-0234-ap-ring3-repeated-scheduler.md).
+
+`make ap-ring3-blocking-scheduler-smoke` exercises a genuine user
+blocking INT80 with a locally parked kernel handler. Its peer runs
+three actual timer slices while the blocked task stays off the queues;
+the BSP-attested completion authorizes one exact-ticket wake and two
+cross-AP returns. It verifies stale wait rejection, state preservation
+and exact retirement. See
+[ADR-0235](docs/architecture/ADR-0235-ap-ring3-blocked-wait.md) for the
+bounded fixture and non-production limits.
