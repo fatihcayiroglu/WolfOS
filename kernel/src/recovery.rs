@@ -13,7 +13,8 @@
 //! (`files`) and show a small plain-text file (`show NAME`), through
 //! `UserFiles`, so notes or settings can be read while no system starts.
 //! `UserFiles` has no way to write: Recovery reads data, it never changes
-//! it.
+//! it. Explicit previous-generation commands never change the default
+//! view and always identify older data.
 //!
 //! No allocation; output goes to any `core::fmt::Write`.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -173,6 +174,8 @@ pub enum FilesError {
     NotFormatted,
     /// The volume does not match its checksums or its rules.
     Damaged,
+    /// No distinct, valid older superblock is available.
+    NoPrevious,
     NotFound,
     /// The file's contents do not match its checksum.
     FileDamaged,
@@ -189,29 +192,56 @@ pub struct Checked {
     pub generation: u64,
 }
 
+/// Select the generation for exactly one command. No persistent option
+/// can cause an ordinary read to silently use older data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataView {
+    Current,
+    Previous,
+}
+
 /// Read-only access to the files on the data partition.
 pub trait UserFiles {
     /// Call `visit` with each file's name and size, then return the
-    /// volume's generation.
-    fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError>;
-    /// The whole contents of `name`, checked against its checksum.
-    fn read(&mut self, name: &str) -> Result<&[u8], FilesError>;
+    /// selected volume's generation.
+    fn each_in(&mut self, view: DataView, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError>;
+    /// The selected volume's generation and the whole contents of
+    /// `name`, checked against its checksum.
+    fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError>;
     /// Read every file, whatever its size, against its checksum. Each one
     /// that fails is passed to `bad` with `FileDamaged` or `Io`, and the
     /// check goes on. Nothing is written or repaired.
-    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError>;
+    fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError>;
+
+    fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+        self.each_in(DataView::Current, visit)
+    }
+    fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
+        self.read_in(DataView::Current, name).map(|(_, bytes)| bytes)
+    }
+    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+        self.check_in(DataView::Current, bad)
+    }
 }
 
+const PREVIOUS_NOTICE: &str =
+    "Requested previous generation only (read-only; may be out of date).";
+
 /// Why a data command printed no files.
-fn files_error(error: FilesError, out: &mut impl Write) -> fmt::Result {
+fn files_error(error: FilesError, view: DataView, out: &mut impl Write) -> fmt::Result {
     match error {
         FilesError::NoPartition => writeln!(out, "This disk has no WolfOS data partition."),
         FilesError::Io => writeln!(out, "The data partition could not be read."),
         FilesError::NotFormatted => writeln!(out, "The data partition holds no WolfFS volume."),
+        FilesError::Damaged if view == DataView::Previous => writeln!(
+            out,
+            "The previous generation is damaged; Recovery shows nothing from it and changes nothing."
+        ),
         FilesError::Damaged => writeln!(
             out,
             "The data partition is damaged; Recovery shows nothing from it and changes nothing."
         ),
+        FilesError::NoPrevious => writeln!(out, "No distinct previous generation is available."),
         // Answered per file by `show`.
         FilesError::NotFound | FilesError::FileDamaged | FilesError::TooLarge(_) => {
             writeln!(out, "The data partition could not be read.")
@@ -219,14 +249,14 @@ fn files_error(error: FilesError, out: &mut impl Write) -> fmt::Result {
     }
 }
 
-fn list(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result {
+fn list(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Write) -> fmt::Result {
     let Some(files) = files else {
-        return files_error(FilesError::NoPartition, out);
+        return files_error(FilesError::NoPartition, view, out);
     };
     let mut written = Ok(());
     let mut count = 0usize;
     let mut bytes = 0u64;
-    let listed = files.each(&mut |name, size| {
+    let listed = files.each_in(view, &mut |name, size| {
         count += 1;
         bytes += size;
         if written.is_ok() {
@@ -235,7 +265,9 @@ fn list(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result 
     });
     written?;
     match listed {
-        Err(error) => files_error(error, out),
+        Err(error) => files_error(error, view, out),
+        Ok(generation) if count == 0 && view == DataView::Previous =>
+            writeln!(out, "The previous volume generation {generation} has no files."),
         Ok(_) if count == 0 => writeln!(out, "The data partition has no files."),
         Ok(generation) => writeln!(
             out,
@@ -245,12 +277,12 @@ fn list(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result 
     }
 }
 
-fn check(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result {
+fn check(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Write) -> fmt::Result {
     let Some(files) = files else {
-        return files_error(FilesError::NoPartition, out);
+        return files_error(FilesError::NoPartition, view, out);
     };
     let mut written = Ok(());
-    let checked = files.check(&mut |name, error| {
+    let checked = files.check_in(view, &mut |name, error| {
         if written.is_ok() {
             written = if error == FilesError::FileDamaged {
                 writeln!(out, "{name} does not match its checksum.")
@@ -261,7 +293,10 @@ fn check(files: Option<&mut dyn UserFiles>, out: &mut impl Write) -> fmt::Result
     });
     written?;
     let checked = match checked {
-        Err(error) => return files_error(error, out),
+        Err(error) => return files_error(error, view, out),
+        Ok(checked) if checked.files == 0 && view == DataView::Previous => {
+            return writeln!(out, "The previous volume generation {} has no files.", checked.generation);
+        }
         Ok(checked) if checked.files == 0 => {
             return writeln!(out, "The data partition has no files.");
         }
@@ -294,12 +329,12 @@ fn plain_text(bytes: &[u8]) -> bool {
         .all(|&b| b == b'\n' || (b' '..=b'~').contains(&b))
 }
 
-fn show(files: Option<&mut dyn UserFiles>, name: &str, out: &mut impl Write) -> fmt::Result {
+fn show(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &mut impl Write) -> fmt::Result {
     let Some(files) = files else {
-        return files_error(FilesError::NoPartition, out);
+        return files_error(FilesError::NoPartition, view, out);
     };
-    let bytes = match files.read(name) {
-        Ok(bytes) => bytes,
+    let (generation, bytes) = match files.read_in(view, name) {
+        Ok(data) => data,
         Err(FilesError::NotFound) => return writeln!(out, "There is no file named {name}."),
         Err(FilesError::TooLarge(size)) => {
             return writeln!(
@@ -313,8 +348,11 @@ fn show(files: Option<&mut dyn UserFiles>, name: &str, out: &mut impl Write) -> 
                 "{name} does not match its checksum, so it is not shown."
             );
         }
-        Err(error) => return files_error(error, out),
+        Err(error) => return files_error(error, view, out),
     };
+    if view == DataView::Previous {
+        writeln!(out, "Previous volume generation {generation} (read-only).")?;
+    }
     if !plain_text(bytes) {
         return writeln!(
             out,
@@ -390,15 +428,30 @@ impl Console {
         }
         let is =
             |word: Option<&str>, want: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(want));
+        let prefix = line.split_ascii_whitespace().next();
+        let (view, line) = if is(prefix, "previous") {
+            (DataView::Previous, line[prefix.map_or(0, str::len)..].trim())
+        } else {
+            (DataView::Current, line)
+        };
         let mut words = line.split_ascii_whitespace();
         let (first, second, rest) = (words.next(), words.next(), words.next());
+        if view == DataView::Previous {
+            let valid = is(first, "show") && second.is_some()
+                || second.is_none() && (is(first, "files") || is(first, "check"));
+            if !valid {
+                writeln!(out, "Type previous files, previous show NAME, or previous check.")?;
+                return Ok(Reply::Said);
+            }
+            writeln!(out, "{PREVIOUS_NOTICE}")?;
+        }
         if is(first, "show") {
             // The rest of the line is the name: WolfFS names may hold spaces.
             let name = line[first.map_or(0, str::len)..].trim();
             if name.is_empty() {
                 writeln!(out, "Type show and a file name, for example show notes.")?;
             } else {
-                show(files, name, out)?;
+                show(files, view, name, out)?;
             }
             return Ok(Reply::Said);
         }
@@ -416,14 +469,17 @@ impl Console {
                 writeln!(out, "files     list your files on the data partition")?;
                 writeln!(out, "show NAME print a small text file (read only)")?;
                 writeln!(out, "check     check every file against its checksum")?;
+                writeln!(out, "previous files     list files in the previous generation")?;
+                writeln!(out, "previous show NAME print an older text file (read only)")?;
+                writeln!(out, "previous check     check files in the previous generation")?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
-                check(files, out)?;
+                check(files, view, out)?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "files") && second.is_none() => {
-                list(files, out)?;
+                list(files, view, out)?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "status") && second.is_none() => {
@@ -629,7 +685,8 @@ mod tests {
     }
 
     impl UserFiles for Fake {
-        fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+        fn each_in(&mut self, view: DataView, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+            if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             if let Some(error) = self.fail {
                 return Err(error);
             }
@@ -639,7 +696,8 @@ mod tests {
             Ok(9)
         }
 
-        fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
+        fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError> {
+            if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             self.reads += 1;
             if let Some(error) = self.fail {
                 return Err(error);
@@ -652,10 +710,11 @@ mod tests {
             if bytes.len() > SHOW_MAX {
                 return Err(FilesError::TooLarge(bytes.len() as u64));
             }
-            Ok(bytes)
+            Ok((9, bytes))
         }
 
-        fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+        fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+            if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             if let Some(error) = self.fail {
                 return Err(error);
             }
@@ -693,6 +752,29 @@ mod tests {
         let reply = console.handle_with(line, &mut out, Some(files)).unwrap();
         assert_eq!(reply, Reply::Said, "{line}");
         out.0
+    }
+
+    #[test]
+    fn previous_commands_do_not_act_or_fall_back_to_current() {
+        let (mut c, mut f) = (console(), fake());
+        for cmd in ["previous files", "previous show notes", "PREVIOUS CHECK"] {
+            assert_eq!(
+                data(&mut c, &mut f, cmd),
+                format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n")
+            );
+        }
+        assert_eq!(f.reads, 0);
+        for cmd in ["previous", "previous reboot", "previous power off", "previous retry",
+                    "previous files now", "previous check notes", "previous show"] {
+            assert_eq!(
+                data(&mut c, &mut f, cmd),
+                "Type previous files, previous show NAME, or previous check.\n"
+            );
+        }
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+        data(&mut c, &mut f, "previous files");
+        assert_eq!(say(&mut c, "reboot").0, Reply::Said);
+        assert!(data(&mut c, &mut f, "files").contains("volume generation 9"));
     }
 
     #[test]
