@@ -1,6 +1,8 @@
 import hashlib
 import io
 import struct
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -433,6 +435,165 @@ class PartReceiverTests(unittest.TestCase):
             self.assertEqual(file.read_bytes(), smoke.ARCHIVE)
             self.assertEqual(list(Path(tmp).glob(".wolf-part-*")), [])
 
+
+class PartResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.first = list(smoke.part_lines("previous", 12, "archive.bin", smoke.ARCHIVE, 0))
+        self.second = list(smoke.part_lines("previous", 12, "archive.bin", smoke.ARCHIVE, 1))
+
+    @staticmethod
+    def capture(lines):
+        return io.StringIO("\n".join(lines) + "\n")
+
+    def test_torn_capture_and_retry_publish_from_two_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first_log = Path(tmp) / "first.log"
+            retry = Path(tmp) / "retry.log"
+            output = Path(tmp) / "recovered.bin"
+            # Cut during a hex-data line, without a newline.
+            first_log.write_text("\n".join(self.first + self.second[:4]) + "\n" +
+                                 self.second[4][:37], encoding="ascii")
+            retry.write_text("\n".join(self.second) + "\n", encoding="ascii")
+            progress = parts.inspect_parts([first_log])
+            self.assertEqual((progress.accepted, progress.next_index, progress.discarded, progress.complete),
+                             (65536, 1, 1, False))
+            self.assertEqual(progress.next_command(), 'previous export-part 1 "archive.bin"')
+            self.assertFalse(output.exists())
+            with self.assertRaises(ValueError):
+                parts.save_resumed_parts([first_log], output)
+            self.assertFalse(output.exists())
+            self.assertEqual(list(Path(tmp).glob(".wolf-part-*")), [])
+            result = parts.save_resumed_parts([first_log, retry], output)
+            self.assertEqual(result, progress.identity)
+            self.assertEqual(output.read_bytes(), smoke.ARCHIVE)
+            self.assertTrue(parts.inspect_parts([first_log, retry]).complete)
+            with self.assertRaises(FileExistsError):
+                parts.save_resumed_parts([first_log, retry], output)
+            self.assertEqual(output.read_bytes(), smoke.ARCHIVE)
+            self.assertEqual(list(Path(tmp).glob(".wolf-part-*")), [])
+
+    def test_abort_discards_only_uncompleted_bytes_same_capture(self):
+        sink = io.BytesIO()
+        state = parts.PartAssembler(sink)
+        state.consume(self.capture(self.first[:3] + [parts.ABORT] + self.first), resume=True)
+        self.assertEqual(sink.getvalue(), smoke.ARCHIVE[:65536])
+        self.assertEqual(state.progress().discarded, 1)
+        state.consume(self.capture(self.second), resume=True)
+        self.assertEqual(state.finish().path, b"archive.bin")
+        self.assertEqual(sink.getvalue(), smoke.ARCHIVE)
+
+    def test_abort_and_torn_path_pin_even_before_first_complete_part(self):
+        for aborted in (True, False):
+            with self.subTest(aborted=aborted):
+                state = parts.PartAssembler(io.BytesIO())
+                capture = (self.capture(self.first[:2] + [parts.ABORT]) if aborted
+                           else self.capture(self.first[:2]))
+                state.consume(capture, resume=True)
+                self.assertEqual(state.progress().accepted, 0)
+                self.assertEqual(state.progress().next_index, 0)
+                other = list(smoke.part_lines("previous", 12, "other.bin", smoke.ARCHIVE, 0))
+                with self.assertRaises(ValueError):
+                    state.consume(self.capture(other), resume=True)
+
+    def test_header_only_cut_pins_metadata_before_path(self):
+        state = parts.PartAssembler(io.BytesIO())
+        state.consume(self.capture(self.first[:1]), resume=True)
+        self.assertIsNone(state.progress().identity)
+        self.assertIsNone(state.progress().next_command())
+        changed = list(smoke.part_lines("current", 12, "archive.bin", smoke.ARCHIVE, 0))
+        with self.assertRaises(ValueError):
+            state.consume(self.capture(changed), resume=True)
+
+    def test_retry_never_ignores_complete_bad_frames_or_duplicate_parts(self):
+        broken_crc = self.second[-1][:-8] + "00000000"
+        bad_offset = self.second[2].replace("offset=65536", "offset=65537")
+        variants = (
+            self.capture(self.second[:2] + [bad_offset]),
+            self.capture(self.second[:-1] + [broken_crc]),
+            self.capture(self.second[:2] + ["WOLF_PART_DATA invalid"]),
+            self.capture(self.first),  # already completed
+            self.capture([parts.ABORT]),  # no frame to discard
+        )
+        for index, log in enumerate(variants):
+            with self.subTest(index=index):
+                state = parts.PartAssembler(io.BytesIO())
+                state.consume(self.capture(self.first), resume=True)
+                with self.assertRaises(ValueError):
+                    state.consume(log, resume=True)
+
+    def test_every_marker_may_be_cut_even_if_truncated_text_looks_valid(self):
+        data = bytes(range(33))
+        frame = list(smoke.part_lines("current", 12, ' a"b ', data, 0))
+        for index, line in enumerate(frame):
+            for count in (1, len(line) - 1, len(line)):
+                with self.subTest(marker=index, count=count):
+                    sink = io.BytesIO()
+                    state = parts.PartAssembler(sink)
+                    prefix = "".join(item + "\n" for item in frame[:index])
+                    state.consume(io.StringIO(prefix + line[:count]), resume=True)
+                    self.assertEqual(state.progress().accepted, 0)
+                    self.assertEqual(sink.getvalue(), b"")
+                    self.assertFalse(state.progress().complete)
+                    state.consume(self.capture(frame), resume=True)
+                    self.assertEqual(state.finish().path, b' a"b ')
+                    self.assertEqual(sink.getvalue(), data)
+
+    def test_resume_checks_committed_crc_even_when_retry_part_has_valid_crc(self):
+        damaged = bytearray(smoke.ARCHIVE)
+        damaged[-1] ^= 1
+        # Keep the original committed whole-file identity but use a valid
+        # observed CRC for the damaged part, as a corrupt disk could do.
+        corrupt = list(smoke.part_lines("previous", 12, "archive.bin", bytes(damaged), 1))
+        corrupt[0] = self.second[0]
+        sink = io.BytesIO()
+        state = parts.PartAssembler(sink)
+        state.consume(self.capture(self.first), resume=True)
+        with self.assertRaisesRegex(ValueError, "committed CRC32"):
+            state.consume(self.capture(corrupt), resume=True)
+        self.assertEqual(sink.getvalue(), smoke.ARCHIVE[:65536])
+        with self.assertRaises(ValueError):
+            state.finish()
+
+    def test_extra_part_marker_after_complete_file_is_refused(self):
+        state = parts.PartAssembler(io.BytesIO())
+        state.consume(self.capture(self.first + self.second), resume=True)
+        self.assertTrue(state.progress().complete)
+        with self.assertRaisesRegex(ValueError, "extra part marker"):
+            state.consume(io.StringIO("WOLF_PART_BEGIN view=previous"), resume=True)
+        with self.assertRaises(ValueError):
+            state.finish()
+
+    def test_failed_assembler_cannot_be_reused_or_published(self):
+        state = parts.PartAssembler(io.BytesIO())
+        state.consume(self.capture(self.first), resume=True)
+        with self.assertRaises(ValueError):
+            state.consume(self.capture(self.first), resume=True)
+        with self.assertRaises(ValueError):
+            state.consume(self.capture(self.second), resume=True)
+        with self.assertRaises(ValueError):
+            state.finish()
+
+    def test_torn_marker_is_only_allowed_at_physical_eof(self):
+        state = parts.PartAssembler(io.BytesIO())
+        state.consume(self.capture(self.first), resume=True)
+        with self.assertRaises(ValueError):
+            state.consume([line + "\n" for line in self.second[:2]] +
+                          ["WOLF_PART_DATA off", self.second[2] + "\n"], resume=True)
+
+    def test_cli_inspect_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, retry, output = (Path(tmp) / name for name in ("first.log", "retry.log", "out.bin"))
+            first.write_text("\n".join(self.first + self.second[:3]), encoding="ascii")
+            retry.write_text("\n".join(self.second) + "\n", encoding="ascii")
+            command = [sys.executable, str(Path(parts.__file__).resolve()), str(first)]
+            info = subprocess.run(command + ["--inspect"], capture_output=True, text=True)
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertIn('Next command: previous export-part 1 "archive.bin"', info.stdout)
+            self.assertFalse(output.exists())
+            saved = subprocess.run(command + [str(output), "--resume", "--log", str(retry)],
+                                   capture_output=True, text=True)
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            self.assertEqual(output.read_bytes(), smoke.ARCHIVE)
 
 
 if __name__ == "__main__":

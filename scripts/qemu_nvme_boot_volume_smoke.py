@@ -610,6 +610,30 @@ def check_evidence(output: str) -> str | None:
     if (staged.getvalue() != ARCHIVE or recovered.path != b"archive.bin" or
             recovered.view != "previous" or recovered.generation != PREVIOUS_GENERATION):
         return "part receiver reconstructed the wrong file identity or bytes"
+    # Use the actual captured QEMU frames to simulate a host capture
+    # interruption during part 1, followed by a new capture of that part.
+    # This tests receiver resume, not a physical UART disconnect.
+    part_records = [line + "\n" for line in output.splitlines()
+                    if line.startswith("WOLFOS_RECOVERY_OUT WOLF_PART_")]
+    boundary = next((i + 1 for i, line in enumerate(part_records)
+                     if line.startswith("WOLFOS_RECOVERY_OUT WOLF_PART_END part=0 ")), None)
+    if boundary is None or len(part_records) < boundary + 5:
+        return "missing two-part resume evidence"
+    interrupted = "".join(part_records[:boundary + 3]) + part_records[boundary + 3][:45]
+    retry = "".join(part_records[boundary:])
+    resumed = io.BytesIO()
+    assembler = parts.PartAssembler(resumed)
+    try:
+        assembler.consume(io.StringIO(interrupted), resume=True)
+        progress = assembler.progress()
+        if (progress.accepted != EXPORT_MAX or progress.discarded != 1 or progress.complete or
+                progress.next_command() != 'previous export-part 1 "archive.bin"'):
+            return "incorrect resume progress after simulated capture cut"
+        assembler.consume(io.StringIO(retry), resume=True)
+        if assembler.finish() != recovered or resumed.getvalue() != ARCHIVE:
+            return "resume reconstructed the wrong file identity or bytes"
+    except (ValueError, OSError) as error:
+        return f"part receiver resume refused serial evidence: {error}"
     data, problem = one(DATA_LINE, output, "RECOVERY_DATA")
     if problem:
         return problem
