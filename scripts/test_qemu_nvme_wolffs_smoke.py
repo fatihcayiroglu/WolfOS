@@ -7,8 +7,12 @@ without QEMU, including that it refuses a kernel that gets them wrong.
 """
 import re
 import struct
+import subprocess
+import tempfile
 import unittest
 import zlib
+from pathlib import Path
+from unittest import mock
 
 import qemu_nvme_wolffs_smoke as v
 
@@ -1120,6 +1124,149 @@ class ExtentRecords(unittest.TestCase):
 
     def test_the_contents_checksum_covers_every_run(self):
         self.refuses(self.volume(self.RUNS, flip=30 * BLOCK)[0], "contents checksum")
+
+
+class SplitSession(unittest.TestCase):
+    """The split session's checks (ADR-0238) against real WolfFS: the
+    host stand-in `wolffs_split_host.rs` runs the session's changes with
+    the kernel's own `wolffs.rs` on an image file, as the kernel does on
+    the NVMe namespace, and prints the same lines."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="wolffs-split-")
+        cls.host = Path(cls.tmp.name) / "host"
+        source = Path(__file__).with_name("wolffs_split_host.rs")
+        subprocess.run(["rustc", "--edition=2024", "-O", str(source), "-o", str(cls.host)],
+                       check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def boot(self, image: bytes, number: int, plan) -> tuple[bytes, bytes, str]:
+        """(before, after, output) of one split boot."""
+        before = bytearray(image)
+        before[v.SPLIT_VOLUME_BLOCKS * BLOCK:] = v.plan_block(number, *plan)
+        path = Path(self.tmp.name) / "split.img"
+        path.write_bytes(before)
+        done = subprocess.run([str(self.host), str(path)], capture_output=True, text=True, check=True)
+        return bytes(before), path.read_bytes(), done.stdout
+
+    def session(self, plans=None):
+        """Every boot of the session, each checked: [(before, after, output, generation)]."""
+        image, generation, boots = bytes(BLOCK * v.SPLIT_DISK_BLOCKS), 0, []
+        for number, plan in zip(v.SPLIT_BOOTS, plans or v.SPLIT_PLANS):
+            before, image, output = self.boot(image, number, plan)
+            generation_before = generation
+            generation, _ = v.check_boot(number, plan, output, generation, before, image)
+            boots.append((before, image, output, generation_before))
+        return boots
+
+    def test_the_session_ends_with_the_split_file_in_runs(self):
+        boots = self.session()
+        _, after, output, _ = boots[-1]
+        generation, slot, files, _, dirs, tree = v.read_tree(after)
+        self.assertEqual(files, v.split_state(v.SPLIT_CHANGES))
+        self.assertEqual(dirs, set())
+        self.assertTrue(tree)
+        self.assertEqual(v.split_records(after, slot), 1)
+        self.assertIn(" records=1\n", output)
+        # The plans cut where they say: a landed seal, the split file's
+        # seal, and its superblock once the volume is sealed.
+        self.assertIn("change=9 write=1 ", boots[0][2])
+        self.assertIn("change=35 write=5 ", boots[1][2])
+        self.assertIn("change=35 write=8 ", boots[2][2])
+
+    def test_other_cuts_are_predicted_too(self):
+        # Cuts the default plans do not make: a data block and a directory
+        # block (garbage), nothing written, and a seal that lands.
+        plan_sets = [
+            [(9, 0, "nothing"), (9, 3, "whole"), (35, 0, "garbage"), (0, 0, "nothing")],
+            [(1, 1, "garbage"), (35, 7, "first_half"), (0, 0, "nothing"), (0, 0, "nothing")],
+        ]
+        for plans in plan_sets:
+            with self.subTest(plans=plans):
+                boots = self.session(plans)
+                self.assertIn("result=io", "".join(output for _, _, output, _ in boots))
+                _, after, _, _ = boots[-1]
+                _, slot, files, _, _, _ = v.read_tree(after)
+                self.assertEqual(files, v.split_state(v.SPLIT_CHANGES))
+                self.assertEqual(v.split_records(after, slot), 1)
+
+    def test_wrong_lines_are_caught(self):
+        boots = self.session()
+        cases = [
+            (3, "records=1", "records=2"),
+            (3, "done=35", "done=34"),
+            (0, "held_generation=9", "held_generation=10"),
+            (1, "result=remount", "result=io"),
+            (2, " reads=", " reads=1"),
+            (2, " writes=9 ", " writes=10 "),
+            (0, "volume_blocks=31", "volume_blocks=2047"),
+            (1, "verify_bad=0", "verify_bad=1"),
+        ]
+        for index, old, new in cases:
+            before, after, output, generation = boots[index]
+            self.assertIn(old, output)
+            number, plan = v.SPLIT_BOOTS[index], v.SPLIT_PLANS[index]
+            with self.subTest(old), self.assertRaises(v.Corrupt):
+                v.check_boot(number, plan, output.replace(old, new, 1), generation, before, after)
+
+    def test_a_disk_without_the_record_or_out_of_step_is_caught(self):
+        boots = self.session()
+        before, after, output, generation = boots[-1]
+        number, plan = v.SPLIT_BOOTS[-1], v.SPLIT_PLANS[-1]
+        with mock.patch.object(v, "split_records", return_value=0), \
+                self.assertRaisesRegex(v.Corrupt, "no extent record"):
+            v.check_boot(number, plan, output, generation, before, after)
+        # The disk left as it was: the generation is not the predicted one.
+        with self.assertRaises(v.Corrupt):
+            v.check_boot(number, plan, output, generation, before, before)
+        # A first boot on a disk that was not blank.
+        first_before, first_after, first_output, _ = boots[0]
+        with self.assertRaisesRegex(v.Corrupt, "not blank"):
+            v.check_boot(v.SPLIT_BOOTS[0], v.SPLIT_PLANS[0], first_output, 0, after, first_after)
+
+    def test_the_kernel_the_stand_in_and_the_validator_agree_on_the_session(self):
+        root = Path(__file__).resolve().parent.parent
+        kernel = (root / "kernel/src/nvme_wolffs_smoke.rs").read_text()
+        host = Path(__file__).with_name("wolffs_split_host.rs").read_text()
+        for text in (kernel, host):
+            for line in (f"const SPLIT_FIRST_BOOT: u32 = {v.SPLIT_FIRST_BOOT};",
+                         f"const SPLIT_FILES: usize = {v.SPLIT_FILES};",
+                         "const SPLIT_REMOVES: usize = SPLIT_FILES / 2;",
+                         f"const SPLIT_SMALL: usize = {v.SPLIT_SMALL};",
+                         "const SPLIT_LEN: usize = 5 * 512 - 3;",
+                         "const SPLIT_CHANGES: usize = SPLIT_FILES + SPLIT_REMOVES + 1;",
+                         "const MAX_FILE: usize = 2560;",
+                         f"const SPLIT_SEED: u8 = {v.SPLIT_SEED};"):
+                with self.subTest(line):
+                    self.assertIn(line, text)
+        # The same contents everywhere: the kernel's pattern, the stand-in's
+        # and the validator's.
+        self.assertIn("(index as u8).wrapping_mul(31).wrapping_add(seed)", kernel)
+        self.assertIn("(i as u8).wrapping_mul(31).wrapping_add(seed)", host)
+        self.assertEqual(v.pattern(300, 7), bytes((i * 31 + 7) & 0xFF for i in range(300)))
+        self.assertEqual(v.SPLIT_CHANGES, v.SPLIT_FILES + v.SPLIT_REMOVES + 1)
+        self.assertEqual(v.SPLIT_LEN, 5 * 512 - 3)
+        self.assertEqual(v.SPLIT_REMOVES, v.SPLIT_FILES // 2)
+        self.assertEqual(v.SPLIT_BOOTS[0], len(v.PLANS) + 1)
+        self.assertIn("split: u32_at(block, 24) == 4", kernel)
+        self.assertEqual(struct.unpack_from("<I", v.plan_block(15, 0, 0, "nothing"), 24)[0], 4)
+
+    def test_split_state_and_slots(self):
+        self.assertEqual(v.split_state(0), {})
+        self.assertEqual(len(v.split_state(v.SPLIT_FILES)), v.SPLIT_FILES)
+        self.assertEqual(sorted(v.split_state(v.SPLIT_FILES + v.SPLIT_REMOVES)),
+                         [f"f{i:02d}" for i in range(0, v.SPLIT_FILES, 2)])
+        slots, occupied = v.split_slots(v.SPLIT_CHANGES)
+        self.assertEqual(slots["split"], 1)
+        self.assertEqual(max(occupied), 22)
+        for done in (0, 9, 30, v.SPLIT_CHANGES):
+            self.assertEqual(v.split_done(v.split_state(done), set()), done)
+        with self.assertRaises(v.Corrupt):
+            v.split_done({"f01": v.pattern(v.SPLIT_SMALL, 1)}, set())
 
 
 if __name__ == "__main__":

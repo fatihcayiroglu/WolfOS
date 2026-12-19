@@ -2,7 +2,8 @@
 """Require WolfFS to survive power cuts on a disk QEMU emulates.
 
 The validator attaches a blank 1 MiB disk (2048 blocks of 512 bytes) as an
-NVMe namespace and boots the nvme-wolffs-smoke kernel fourteen times. Before each
+NVMe namespace and boots the nvme-wolffs-smoke kernel fourteen times, then
+a blank 32-block disk four more times for the split session (ADR-0238). Before each
 boot it writes a plan into the last block: the boot number, the change at
 which the power goes, the write of that change it interrupts, and what that
 write leaves on the disk (nothing, its first half, its second half,
@@ -207,7 +208,8 @@ def superblock_write(change: int) -> int:
 
 
 def plan_block(boot: int, cut_change: int, cut_write: int, tear: str) -> bytes:
-    data = 1 if boot == DATA_BOOT else 2 if boot in TREE_BOOTS else 3 if boot in WIDE_BOOTS else 0
+    data = (1 if boot == DATA_BOOT else 2 if boot in TREE_BOOTS else 3 if boot in WIDE_BOOTS
+            else 4 if boot in SPLIT_BOOTS else 0)
     head = PLAN_MAGIC + struct.pack("<5I", boot, cut_change, cut_write, TEARS.index(tear), data)
     head += struct.pack("<I", zlib.crc32(head))
     return head + bytes(BLOCK - len(head))
@@ -670,6 +672,238 @@ def check_wide_boot(boot: int, plan, output: str, generation_before: int,
         f"{seals} seal(s) written; a narrow kernel mounts {narrow_mounts}")
 
 
+# The split session (ADR-0238) runs on its own blank disk of
+# SPLIT_DISK_BLOCKS blocks, small enough that the kernel itself leaves the
+# free space in holes: it writes f00 to f22, one block each, removes f01,
+# f03, ... f21, and then writes `split`, five blocks, which no free run
+# holds, so WolfFS places it in several runs with an extent record
+# (ADR-0210). Boot numbers go on from the last list boot.
+SPLIT_DISK_BLOCKS = 32
+SPLIT_VOLUME_BLOCKS = SPLIT_DISK_BLOCKS - 1
+SPLIT_FILES = 23
+SPLIT_REMOVES = SPLIT_FILES // 2
+SPLIT_CHANGES = SPLIT_FILES + SPLIT_REMOVES + 1
+SPLIT_SMALL = 500
+SPLIT_LEN = 5 * BLOCK - 3
+SPLIT_SEED = 9
+SPLIT_FIRST_BOOT = len(PLANS) + 1
+SPLIT_PLANS = [
+    (9, 1, "whole"),         # format, changes 1-8; change 9 grows the directory: its seal lands
+    (35, 5, "first_half"),   # changes 9-34; the split file's seal lands, its commit is lost
+    (35, 8, "second_half"),  # sealed already: data, directory, a superblock that never lands
+    (0, 0, "nothing"),       # finish: `split` in runs, with an extent record
+]
+SPLIT_BOOTS = tuple(range(SPLIT_FIRST_BOOT, SPLIT_FIRST_BOOT + len(SPLIT_PLANS)))
+
+
+def split_state(done: int) -> dict[str, bytes]:
+    """The files after the first `done` split changes."""
+    files = {f"f{i:02d}": pattern(SPLIT_SMALL, i) for i in range(min(done, SPLIT_FILES))}
+    for k in range(min(max(0, done - SPLIT_FILES), SPLIT_REMOVES)):
+        del files[f"f{2 * k + 1:02d}"]
+    if done == SPLIT_CHANGES:
+        files["split"] = pattern(SPLIT_LEN, SPLIT_SEED)
+    return files
+
+
+def split_done(files: dict[str, bytes], dirs: set[str]) -> int:
+    """How many split changes the state holds, or raise."""
+    for done in range(SPLIT_CHANGES + 1):
+        if not dirs and files == split_state(done):
+            return done
+    raise Corrupt(f"split state {sorted(dirs)} {sorted(files)} is none the session makes")
+
+
+def split_slots(done: int) -> tuple[dict[str, int], set[int]]:
+    """Each file's directory entry after the first `done` split changes,
+    and every occupied entry, records included. A file takes the lowest
+    free entry, and its extent records the lowest free after it."""
+    slots: dict[str, int] = {}
+    records: set[int] = set()
+
+    def lowest() -> int:
+        return min(set(range(MAX_FILES)) - set(slots.values()) - records)
+
+    for number in range(1, done + 1):
+        if number <= SPLIT_FILES:
+            slots[f"f{number - 1:02d}"] = lowest()
+        elif number <= SPLIT_FILES + SPLIT_REMOVES:
+            del slots[f"f{2 * (number - SPLIT_FILES) - 1:02d}"]
+        else:
+            slots["split"] = lowest()
+            records.add(lowest())
+    return slots, set(slots.values()) | records
+
+
+def split_records(disk: bytes, slot: int) -> int:
+    """Extent records in the directory the superblock in `slot` names."""
+    raw = disk[slot * BLOCK:(slot + 1) * BLOCK]
+    _, _, word, _, directory, _, _ = struct.unpack_from("<QIIQQII", raw, 8)
+    span = (word & ~(TREE | WIDE)) + 1
+    table = disk[directory * BLOCK:(directory + span) * BLOCK]
+    return sum(1 for at in range(0, len(table), ENTRY)
+               if table[at + 62] == 2 and any(table[at:at + ENTRY]))
+
+
+def check_split_boot(boot: int, plan, output: str, generation_before: int,
+                     before: bytes, after: bytes) -> tuple[int, str]:
+    """A split boot (ADR-0238): the generation the disk must hold after it,
+    or raise. A change writes its data, then, where an older kernel reads
+    the committed state but would not read the new one, a seal into the
+    other slot, then the whole directory and the superblock. The split
+    file's single extent record goes in the lowest free entry, which the
+    removals left below the last file, so the directory keeps its length;
+    the record is what makes the seal, and the image must hold it."""
+    cut_change, cut_write, tear = plan
+    got = one(r"^WOLFOS_WOLFFS_PLAN (.*)$", output, "PLAN")
+    want = {"boot": str(boot), "cut_change": str(cut_change),
+            "cut_write": str(cut_write), "tear": tear}
+    if got != want:
+        raise Corrupt(f"plan echoed {got}, wrote {want}")
+    first = boot == SPLIT_FIRST_BOOT
+    if first:
+        if any(before[:SPLIT_VOLUME_BLOCKS * BLOCK]):
+            raise Corrupt("the split disk was not blank before its first boot")
+        mounted, mounted_slot, files, committed_blocks, dirs = 1, 0, {}, set(), set()
+        span, tree = 1, False
+    else:
+        mounted, mounted_slot, files, committed_blocks, dirs, tree = read_tree(before)
+        if mounted != generation_before:
+            raise Corrupt(f"the disk held generation {mounted}, the last boot left {generation_before}")
+        _, span, _ = directory_slots(before, mounted_slot)
+    done = split_done(files, dirs)
+    got = one(r"^WOLFOS_WOLFFS_SPLIT_MOUNT (.*)$", output, "SPLIT_MOUNT")
+    want = {"boot": str(boot), "generation": str(mounted), "done": str(done),
+            "files": str(len(files)), "dirs": "0", "verified": str(len(files)),
+            "verify_bad": "0"}
+    if got != want:
+        raise Corrupt(f"split mount {got}, expected {want}")
+    # The plan, both slots (twice on a blank disk, before and after the
+    # format) and the directory, then every file twice: by the session's
+    # own check and by verify.
+    file_blocks = sum(blocks(len(d)) for d in files.values())
+    reads = 1 + 2 + (3 if first else span) + 2 * file_blocks
+    writes = 3 if first else 0
+    flushes = 2 if first else 0
+    narrow = NARROW_DIRECTORY_BLOCKS
+    per_block = BLOCK // ENTRY
+
+    def kinds_of(number: int) -> list[str]:
+        """What each write of change `number` is, and the state after it."""
+        nonlocal span, tree
+        data = 1 if number <= SPLIT_FILES else 0 if number < SPLIT_CHANGES else blocks(SPLIT_LEN)
+        _, occupied = split_slots(number)
+        grown = max(occupied, default=0) // per_block + 1
+        needs_tree = number == SPLIT_CHANGES
+        # The directory stays within the narrow length, so this session never
+        # needs WIDE (ADR-0220) and the seal is only the older kernels' one.
+        assert grown <= narrow, "split session outgrew the narrow directory"
+        older_reads_committed = not tree and span <= narrow
+        older_reads_new = not needs_tree and grown <= narrow and (grown == 1 or span > 1)
+        seal = older_reads_committed and not older_reads_new
+        span, tree = grown, needs_tree
+        return ["data"] * data + ["seal"] * seal + ["directory"] * grown + ["super"]
+
+    generation = mounted
+    seals = 0
+    last = cut_change if cut_change else SPLIT_CHANGES + 1
+    for number in range(done + 1, last):
+        kinds = kinds_of(number)
+        writes += len(kinds)
+        flushes += flushes_before(kinds, len(kinds))
+        generation += 1 + ("seal" in kinds)
+        seals += "seal" in kinds
+    if cut_change:
+        if not done < cut_change <= SPLIT_CHANGES:
+            raise Corrupt("the plan cuts outside the changes this boot makes")
+        kinds = kinds_of(cut_change)
+        if cut_write >= len(kinds):
+            raise Corrupt("the plan cuts after the change's last write")
+        kind = kinds[cut_write]
+        sealed_before = "seal" in kinds[:cut_write]
+        seals += "seal" in kinds[:cut_write + (tear != "nothing")]
+        writes += cut_write + (tear != "nothing")
+        flushes += flushes_before(kinds, cut_write) + (tear != "nothing")
+        reads += tear != "nothing"
+        held = generation + sealed_before
+        got = one(r"^WOLFOS_WOLFFS_SPLIT_CUT (.*)$", output, "SPLIT_CUT")
+        lba = int(got.pop("lba"))
+        want = {"boot": str(boot), "change": str(cut_change), "write": str(cut_write),
+                "tear": tear, "result": "remount" if kind in ("seal", "super") else "io",
+                "held_generation": str(held), "mounted_generation": str(mounted)}
+        if got != want:
+            raise Corrupt(f"split cut {got}, expected {want}")
+        if kind in ("seal", "super"):
+            if lba not in (0, 1):
+                raise Corrupt(f"superblock cut at lba {lba}")
+        elif not 2 <= lba < SPLIT_VOLUME_BLOCKS:
+            raise Corrupt(f"cut at lba {lba}")
+        lands = tear in ("first_half", "whole")
+        if kind == "super" and lands:
+            expected_generation, expected_done = held + 1, cut_change
+        elif kind == "seal" and lands:
+            expected_generation, expected_done = held + 1, cut_change - 1
+        else:
+            expected_generation, expected_done = held, cut_change - 1
+        if cut_change == done + 1 and not first:
+            held_blocks = set(committed_blocks)
+            if sealed_before:
+                held_blocks = (held_blocks - {mounted_slot}) | {1 - mounted_slot}
+            if lba in held_blocks:
+                raise Corrupt(f"the cut write hit committed block {lba}")
+            changed = [b for b in sorted(committed_blocks - {0, 1})
+                       if before[b * BLOCK:(b + 1) * BLOCK] != after[b * BLOCK:(b + 1) * BLOCK]]
+            if changed:
+                raise Corrupt(f"committed blocks changed: {changed}")
+    else:
+        if re.search(r"^WOLFOS_WOLFFS_SPLIT_CUT ", output, re.M):
+            raise Corrupt("a cut without a plan")
+        expected_generation, expected_done = generation, SPLIT_CHANGES
+        reads += sum(blocks(len(d)) for d in split_state(SPLIT_CHANGES).values())
+    got = one(r"^WOLFOS_WOLFFS_DISK (.*)$", output, "DISK")
+    want = {"block_bytes": str(BLOCK), "volume_blocks": str(SPLIT_VOLUME_BLOCKS),
+            "reads": str(reads), "writes": str(writes), "flushes": str(flushes)}
+    if got != want:
+        raise Corrupt(f"disk {got}, expected {want}")
+    for bad in ("WOLFOS_WOLFFS_TEST_FAILED", "WOLFOS_NVME_FAIL", "panicked",
+                "WOLFOS_WOLFFS_OK ", "WOLFOS_WOLFFS_CUT ", "WOLFOS_VFS_DATA",
+                "WOLFOS_WOLFFS_TREE_", "WOLFOS_WOLFFS_WIDE_"):
+        if bad in output:
+            raise Corrupt(f"{bad.strip()} in the output of a split boot")
+    generation_now, slot_now, files_now, _, dirs_now, _ = read_tree(after)
+    if generation_now != expected_generation:
+        raise Corrupt(f"the disk holds generation {generation_now}, expected {expected_generation}")
+    if split_done(files_now, dirs_now) != expected_done:
+        raise Corrupt("the disk's split state is not the predicted one")
+    records = split_records(after, slot_now)
+    if expected_done < SPLIT_CHANGES and records:
+        raise Corrupt("an extent record before the split file")
+    if not cut_change:
+        if not records:
+            raise Corrupt("the split file is in one run: no extent record on the disk")
+        got = one(r"^WOLFOS_WOLFFS_SPLIT_OK (.*)$", output, "SPLIT_OK")
+        want = {"boot": str(boot), "mounted_generation": str(mounted),
+                "generation": str(expected_generation), "done": str(expected_done),
+                "files": str(len(files_now)), "dirs": "0", "records": str(records)}
+        if got != want:
+            raise Corrupt(f"split ok {got}, expected {want}")
+    # A kernel from before directories, or from ADR-0209 to ADR-0219,
+    # mounts the newest state or nothing, never an older one.
+    for older, narrow_ in ((True, False), (False, True)):
+        try:
+            _, _, seen, _, seen_dirs, _ = read_tree(after, older=older, narrow=narrow_)
+        except Corrupt:
+            continue
+        if (seen, seen_dirs) != (files_now, dirs_now):
+            raise Corrupt("an older kernel would mount an older state")
+    if after[SPLIT_VOLUME_BLOCKS * BLOCK:] != before[SPLIT_VOLUME_BLOCKS * BLOCK:]:
+        raise Corrupt("the plan block changed")
+    return expected_generation, (
+        f"boot {boot}: split, generation {mounted} -> {expected_generation}, "
+        f"{expected_done} of {SPLIT_CHANGES} split changes, {len(files_now)} files, "
+        f"{records} extent record(s), {seals} seal(s) written")
+
+
 def one(pattern_: str, output: str, what: str) -> dict[str, str]:
     found = re.findall(pattern_, output, re.M)
     if len(found) != 1:
@@ -699,6 +933,8 @@ def check_boot(boot: int, plan, output: str, generation_before: int,
         return check_tree_boot(boot, plan, output, generation_before, before, after)
     if boot in WIDE_BOOTS:
         return check_wide_boot(boot, plan, output, generation_before, before, after)
+    if boot in SPLIT_BOOTS:
+        return check_split_boot(boot, plan, output, generation_before, before, after)
     cut_change, cut_write, tear = plan
     got = one(r"^WOLFOS_WOLFFS_PLAN (.*)$", output, "PLAN")
     want = {"boot": str(boot), "cut_change": str(cut_change),
@@ -859,6 +1095,27 @@ def run(iso: Path) -> bool:
                 print(f"FAIL: boot {number}: {problem}")
                 return False
             print(f"BOOT {summary}")
+        # The split session (ADR-0238), on its own blank disk.
+        disk = Path(tmp) / "split.img"
+        disk.write_bytes(bytes(BLOCK * SPLIT_DISK_BLOCKS))
+        split_generation = 0
+        for number, plan in zip(SPLIT_BOOTS, SPLIT_PLANS):
+            image = bytearray(disk.read_bytes())
+            image[SPLIT_VOLUME_BLOCKS * BLOCK:] = plan_block(number, *plan)
+            before = bytes(image)
+            disk.write_bytes(before)
+            code, output = boot(iso, disk)
+            print(output)
+            if code != 33:
+                print(f"FAIL: boot {number}: QEMU exit {code}, expected 33")
+                return False
+            try:
+                split_generation, summary = check_boot(
+                    number, plan, output, split_generation, before, disk.read_bytes())
+            except Corrupt as problem:
+                print(f"FAIL: boot {number}: {problem}")
+                return False
+            print(f"BOOT {summary}")
         print(
             "PASS: WolfFS on the native NVMe driver kept exactly the old state through power "
             "cuts in a data block, the directory and the superblock (garbage, half and whole "
@@ -875,7 +1132,11 @@ def run(iso: Path) -> bool:
             "state or nothing; then a directory grew past 64 entries (ADR-0222) through a cut "
             "after its WIDE seal and a lost superblock, sealed once, ending at generation "
             f"{generation} with the predicted files, and a kernel from ADR-0209 to ADR-0219 "
-            "would have mounted the newest state while it fit and nothing after"
+            "would have mounted the newest state while it fit and nothing after; then, on "
+            f"a blank {SPLIT_DISK_BLOCKS}-block disk, the kernel left its free space in holes "
+            "and wrote a file in several runs with an extent record (ADR-0210, ADR-0238), "
+            "through a cut after a landed seal and a lost superblock, ending at generation "
+            f"{split_generation} with the predicted files and the record on the disk"
         )
         return True
 
