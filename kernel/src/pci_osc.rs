@@ -189,9 +189,69 @@ pub fn query_osc(
     wide: bool,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
 ) -> Result<OscAnswer, OscError> {
+    run_osc(osc_body, wide, lookup, OSC_QUERY_ENABLE)
+}
+
+/// Proof that a host bridge's firmware handed this kernel native PCI
+/// Express hot-plug and the PCI Express capability through a committed
+/// (non-query) `_OSC` (ADR-0301): the bridge's segment and bus range.
+/// Only [`commit_osc`] makes one, so holding one means that call ran and
+/// the firmware granted both controls with no status bit set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CommittedOsc {
+    segment: u16,
+    first_bus: u8,
+    last_bus: u8,
+}
+
+impl CommittedOsc {
+    pub fn segment(&self) -> u16 {
+        self.segment
+    }
+
+    pub fn buses(&self) -> (u8, u8) {
+        (self.first_bus, self.last_bus)
+    }
+}
+
+/// Commit the request after a query that offered native hot-plug: run
+/// `_OSC` again without the query flag, as the PCI Firmware
+/// Specification's sequence and Linux's `acpi_pci_osc_control_set` do.
+/// This hands hot-plug of the bridge's slots from firmware to this
+/// kernel. Nothing runs when `query` did not offer it. The commit's
+/// answer must grant both controls and set no status bit at all: in a
+/// committed call the capabilities-masked bit means something requested
+/// was refused, so it is not accepted either.
+pub fn commit_osc(
+    osc_body: &[u8],
+    wide: bool,
+    lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
+    segment: u16,
+    (first_bus, last_bus): (u8, u8),
+    query: OscAnswer,
+) -> Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)> {
+    if !query.native_hotplug() {
+        return None;
+    }
+    let answer = run_osc(osc_body, wide, lookup, 0);
+    let committed = match answer {
+        Ok(answer) if answer.status == 0 && answer.granted & OSC_REQUESTED == OSC_REQUESTED => {
+            Some(CommittedOsc { segment, first_bus, last_bus })
+        }
+        _ => None,
+    };
+    Some((answer, committed))
+}
+
+fn run_osc(
+    osc_body: &[u8],
+    wide: bool,
+    lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
+    first_dword: u32,
+) -> Result<OscAnswer, OscError> {
     let mut frame = Frame::new(wide);
     let mut capabilities = [0u8; 12];
-    capabilities[0..4].copy_from_slice(&OSC_QUERY_ENABLE.to_le_bytes());
+    capabilities[0..4].copy_from_slice(&first_dword.to_le_bytes());
     capabilities[4..8].copy_from_slice(&OSC_SUPPORT.to_le_bytes());
     capabilities[8..12].copy_from_slice(&OSC_REQUESTED.to_le_bytes());
     let uuid = frame.new_buffer(16, &PCI_HOST_BRIDGE_UUID).map_err(OscError::Aml)?;
@@ -290,6 +350,62 @@ mod tests {
         let answer = query(&q35_dsdt(true)).unwrap();
         assert_eq!(answer, OscAnswer { status: OSC_QUERY_ENABLE, granted: OSC_REQUESTED });
         assert!(answer.native_hotplug());
+    }
+
+    #[test]
+    fn a_commit_follows_only_a_query_that_offered_native_hotplug() {
+        let osc = |native| {
+            let aml = q35_dsdt(native);
+            let (bridges, _) = host_bridges(&aml).unwrap();
+            let (_, _, body) = bridges[0].unwrap().usable.unwrap();
+            body.to_vec()
+        };
+        // Withheld: nothing is committed or even run.
+        let withheld = osc(false);
+        let query = query_osc(&withheld, false, &mut |_| None).unwrap();
+        assert_eq!(commit_osc(&withheld, false, &mut |_| None, 0, (0, 0xff), query), None);
+        // Offered: the commit runs without the query flag, and the
+        // firmware's answer (no status bit, both controls) is the proof.
+        let offered = osc(true);
+        let query = query_osc(&offered, false, &mut |_| None).unwrap();
+        let (answer, committed) = commit_osc(&offered, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
+        assert_eq!(answer, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
+        let committed = committed.unwrap();
+        assert_eq!((committed.segment(), committed.buses()), (0, (0, 0xff)));
+        // A query that offered it, then a commit the firmware refuses or
+        // narrows, gives no proof.
+        let refuses = cat(&[
+            vec![0x8a, 0x6b, 0x00],
+            seg("CDW1"),
+            vec![0x8a, 0x6b, 0x0a, 0x08],
+            seg("CDW3"),
+            // If the query flag is clear, mask the controls and say so.
+            if_(cat(&[vec![0x92], seg("CDW1")]), cat(&[
+                vec![0x70, 0x0a, 0x10],
+                seg("CDW3"),
+                vec![0x70, 0x0a, 0x10],
+                seg("CDW1"),
+            ])),
+            vec![0xa4, 0x6b],
+        ]);
+        let query = query_osc(&refuses, false, &mut |_| None).unwrap();
+        assert!(query.native_hotplug());
+        let (answer, committed) = commit_osc(&refuses, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
+        assert_eq!(answer, Ok(OscAnswer { status: 0x10, granted: 0x10 }));
+        assert_eq!(committed, None);
+        // A commit whose evaluation needs more than the subset (here a
+        // name only read when the query flag is clear) gives no proof.
+        let fails = cat(&[
+            vec![0x8a, 0x6b, 0x00],
+            seg("CDW1"),
+            if_(cat(&[vec![0x92], seg("CDW1")]), cat(&[vec![0xa4], seg("FOO_")])),
+            vec![0xa4, 0x6b],
+        ]);
+        let query = query_osc(&fails, false, &mut |_| None).unwrap();
+        assert!(query.native_hotplug());
+        let (answer, committed) = commit_osc(&fails, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
+        assert_eq!(answer, Err(OscError::Aml(AmlError::Unsupported)));
+        assert_eq!(committed, None);
     }
 
     #[test]

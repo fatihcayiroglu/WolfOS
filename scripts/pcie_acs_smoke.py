@@ -137,11 +137,11 @@ def validate_paths(output: str) -> bool:
 
 SLOT = re.compile(
     r"WOLFOS_PCIE_SLOT bdf=00:(1[0-2])\.0 secondary=(\d+) presence=(\w+) hot_plug=([01])"
-    r" link=(\w+) hotplug_grant=0 removal=(\w+) slot_written=0"
+    r" link=(\w+) hotplug_grant=([01]) removal=(\w+) slot_written=0"
 )
 
 
-def validate_slots(output: str, expected: dict[str, tuple[str, str, str, str]]) -> bool:
+def validate_slots(output: str, expected: dict[str, tuple[str, str, str, str, str]]) -> bool:
     """One slot line per bridge, by device number: its presence and the
     removal check's answer as expected, on the secondary bus its port
     line reports, and a summary that counts the removed functions."""
@@ -167,22 +167,24 @@ def validate_slots(output: str, expected: dict[str, tuple[str, str, str, str]]) 
             return False
     if len({secondary for secondary, _ in found.values()}) != len(found):
         return False
-    removed = sum(fields[3] == "Removed" for fields in expected.values())
+    removed = sum(fields[4] == "Removed" for fields in expected.values())
     summary = (f"WOLFOS_PCIE_SLOTS bridges={len(expected)} reported={len(expected)}"
                f" removed={removed} slot_written=0")
     return ([line for line in lines if line.startswith("WOLFOS_PCIE_SLOTS ")] == [summary]
             and not any(line.startswith("WOLFOS_PCIE_SLOT_ERROR") for line in lines))
 
 
-# (presence, hot_plug, link, removal) per root port.
-OSC_TABLE = "WOLFOS_ACPI_OSC_TABLE status=read revision=1 bridges=1 committed=0"
+OSC_TABLE = "WOLFOS_ACPI_OSC_TABLE status=read revision=1 bridges=1"
 OSC_PREFIX = ("WOLFOS_ACPI_OSC bridge=\\_SB_.PCI0 seg=0 buses=0-255 query=1 support=0x11"
               " requested=0x11")
 # QEMU 8.2.2's q35 `_OSC` (`build_q35_osc_method`) grants everything asked
 # but native hot-plug while ACPI bridge hot-plug is on, and sets the
-# capabilities-masked bit; with it off, it grants both.
+# capabilities-masked bit; then nothing is committed. With it off, the
+# query offers both controls and the commit (no query flag) grants both
+# with no status bit (ADR-0301).
 OSC_ACPI_HOTPLUG = OSC_PREFIX + " status=0x11 granted=0x10 native_hotplug=0 committed=0"
-OSC_NATIVE = OSC_PREFIX + " status=0x1 granted=0x11 native_hotplug=1 committed=0"
+OSC_NATIVE = (OSC_PREFIX + " status=0x1 granted=0x11 native_hotplug=1"
+              " commit_status=0x0 commit_granted=0x11 committed=1")
 
 
 def validate_osc(output: str, expected: str) -> bool:
@@ -194,11 +196,13 @@ def validate_osc(output: str, expected: str) -> bool:
     return tables == [OSC_TABLE] and bridges == [expected]
 
 
+# (presence, hot_plug, link, hotplug_grant, removal) per root port.
 # The first machine: every port holds a device, but q35's ACPI bridge
-# hotplug leaves each slot looking empty with its link down.
-FULL_SLOTS = {"10": ("Empty", "1", "Inactive", "FunctionAnswers"),
-              "11": ("Empty", "1", "Inactive", "FunctionAnswers"),
-              "12": ("Empty", "1", "Inactive", "FunctionAnswers")}
+# hotplug leaves each slot looking empty with its link down, and its
+# firmware keeps hot-plug, so there is no grant.
+FULL_SLOTS = {"10": ("Empty", "1", "Inactive", "0", "FunctionAnswers"),
+              "11": ("Empty", "1", "Inactive", "0", "FunctionAnswers"),
+              "12": ("Empty", "1", "Inactive", "0", "FunctionAnswers")}
 # The second machine: native slot handling, an EDU behind 00:10.0 and
 # nothing behind 00:11.0.
 EMPTY_SLOT_DEVICES = [
@@ -207,10 +211,11 @@ EMPTY_SLOT_DEVICES = [
     "-device", "edu,bus=rp0,addr=0",
     "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11",
 ]
-# Every register agrees that 00:11.0 is empty, and without the grant the
-# check still refuses to call its function removed.
-EMPTY_SLOTS = {"10": ("Occupied", "1", "Active", "FunctionAnswers"),
-               "11": ("Empty", "1", "Inactive", "Unprovable")}
+# The committed `_OSC` grants native hot-plug for PCI0's buses, every
+# register agrees that 00:11.0 is empty, and its bus's function is proven
+# removed; the occupied slot's device answers.
+EMPTY_SLOTS = {"10": ("Occupied", "1", "Active", "1", "FunctionAnswers"),
+               "11": ("Empty", "1", "Inactive", "1", "Removed")}
 
 
 def boot(iso: pathlib.Path, devices: list[str], tmp: str, name: str) -> tuple[str, int] | None:
@@ -290,11 +295,11 @@ def main() -> int:
               " the kernel path check refuses every bridged endpoint for its port's reason,"
               " and reads phantom functions disabled on the PCI Express endpoint;"
               " under q35's ACPI bridge hotplug every slot looks empty with its link down while"
-              " its device answers; on a second machine with native slots the EDU slot reads"
-              " Occupied with its link up, and the empty slot, link down, is still not taken as"
-              " proof of removal without a native hot-plug grant (no slot register written);"
-              " the DSDT's _OSC query withholds native hot-plug on the first machine and offers"
-              " it on the second, and nothing is committed")
+              " its device answers, the DSDT's _OSC withholds native hot-plug and nothing is"
+              " committed or granted; on a second machine with native slots the _OSC commit"
+              " grants native hot-plug, the EDU slot reads Occupied with its link up, and the"
+              " empty slot, link down, proves its bus's function removed (no slot register"
+              " written)")
         return 0
 
 

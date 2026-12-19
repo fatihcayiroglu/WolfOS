@@ -209,14 +209,33 @@ fn removal_label(removal: FunctionRemoval) -> &'static str {
 /// For every bridge in segment 0, print its slot's evidence (Presence
 /// Detect State, Hot-Plug Capable, link) and what the removal check
 /// (ADR-0196) decides for function 0 of device 0 on its secondary bus
-/// (ADR-0239). The check runs without a native hot-plug grant, as every
-/// caller in the kernel must today, so it cannot answer `Removed`: an
-/// empty-looking slot is reported, never taken as proof. Boot diagnostics only:
+/// (ADR-0239). The check gets a native hot-plug grant only for a port
+/// under a host bridge whose `_OSC` was committed with native hot-plug
+/// granted (ADR-0301); otherwise it cannot answer `Removed`. Boot
+/// diagnostics only:
 /// no driver instance is touched, nothing is torn down, and no Slot
 /// Control or Slot Status bit is written. Returns `false` only when an
 /// ECAM mapping could not be removed, which must stop the boot.
-pub(crate) fn report_slot_removals(hhdm: u64, entries: &[&Entry], mcfg: &McfgSummary) -> bool {
+pub(crate) fn report_slot_removals(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: &McfgSummary,
+    committed: &[Option<crate::pci_osc::CommittedOsc>],
+) -> bool {
     let config = KernelPciConfig::new(hhdm, entries, mcfg);
+    // The grant of the one host bridge whose bus range holds `bus` on
+    // segment 0, from a committed `_OSC` (ADR-0301). Two bridges claiming
+    // the bus is ambiguous, so no grant.
+    let grant_for = |bus: u8| {
+        let mut covering = committed
+            .iter()
+            .flatten()
+            .filter(|osc| osc.segment() == 0 && (osc.buses().0..=osc.buses().1).contains(&bus));
+        match (covering.next(), covering.next()) {
+            (Some(osc), None) => Some(super::group_audit::NativeHotplugGrant::from_committed_osc(osc)),
+            _ => None,
+        }
+    };
     let mut bridges = 0usize;
     let mut reported = 0usize;
     let mut removed = 0usize;
@@ -242,9 +261,10 @@ pub(crate) fn report_slot_removals(hhdm: u64, entries: &[&Entry], mcfg: &McfgSum
                 let evidence = port_slot_evidence(&config, 0, bus, device, function);
                 // A bridge firmware left unnumbered forwards no bus of
                 // its own; asking about bus 0 would ask about the root.
+                let grant = grant_for(bus);
                 let removal = if secondary > bus {
                     let location = PciLocation { segment: 0, bus: secondary, device: 0, function: 0 };
-                    Some(function_removal(&config, location, None))
+                    Some(function_removal(&config, location, grant.as_ref()))
                 } else {
                     None
                 };
@@ -254,10 +274,11 @@ pub(crate) fn report_slot_removals(hhdm: u64, entries: &[&Entry], mcfg: &McfgSum
                 }
                 removed += usize::from(removal == Some(FunctionRemoval::Removed));
                 serial::write_fmt(format_args!(
-                    "WOLFOS_PCIE_SLOT bdf={bus:02x}:{device:02x}.{function} secondary={secondary} presence={} hot_plug={} link={} hotplug_grant=0 removal={} slot_written=0\n",
+                    "WOLFOS_PCIE_SLOT bdf={bus:02x}:{device:02x}.{function} secondary={secondary} presence={} hot_plug={} link={} hotplug_grant={} removal={} slot_written=0\n",
                     presence_label(evidence),
                     u8::from(matches!(evidence, Some(Ok(SlotEvidence { hot_plug_capable: true, .. })))),
                     link_label(evidence),
+                    u8::from(grant.is_some()),
                     removal.map_or("Unnumbered", removal_label),
                 ));
             }

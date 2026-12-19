@@ -684,10 +684,11 @@ pub(crate) enum FunctionRemoval {
 /// `_OSC`), so a grant names one segment and the bus range below that
 /// host bridge, and covers only ports on those buses.
 ///
-/// Nothing in the kernel can mint one yet: that needs `_OSC`, which
-/// WolfOS cannot evaluate. Until it can, every removal check runs without
-/// one and fails closed. Host tests build one to exercise the rest of
-/// the check.
+/// The kernel mints one only from a committed `_OSC` in which the
+/// bridge's firmware granted native hot-plug (ADR-0301), and only for
+/// that bridge's segment and `_CRS` bus range. Without one, every removal
+/// check fails closed. Host tests build one to exercise the rest of the
+/// check.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct NativeHotplugGrant {
     segment: u16,
@@ -696,6 +697,13 @@ pub(crate) struct NativeHotplugGrant {
 }
 
 impl NativeHotplugGrant {
+    /// The grant a committed `_OSC` proves, for exactly its host bridge.
+    #[cfg(not(test))]
+    pub(crate) fn from_committed_osc(osc: &crate::pci_osc::CommittedOsc) -> Self {
+        let (first_bus, last_bus) = osc.buses();
+        Self { segment: osc.segment(), first_bus, last_bus }
+    }
+
     /// A grant for every bus of segment 0.
     #[cfg(test)]
     pub(crate) const fn host_test_fixture() -> Self {
