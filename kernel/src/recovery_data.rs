@@ -7,7 +7,9 @@
 //! every write or flush is refused and counted, so nothing Recovery does
 //! can change the volume, a system slot or the boot record. `DataFiles`
 //! mounts the volume afresh for each command, so it always answers from
-//! what is on the disk now. `read` reads a file only if it fits
+//! what is on the disk now. The previous-generation view mounts only
+//! the distinct older superblock; it never falls back to the current one.
+//! `read` reads a file only if it fits
 //! `SHOW_MAX`; `check` reads every file against its checksum through
 //! `Volume::verify` (ADR-0207) and reports each one that fails.
 //!
@@ -33,7 +35,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{Checked, FilesError, SHOW_MAX, UserFiles};
+use crate::recovery::{Checked, DataView, FilesError, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 #[cfg(not(test))]
 use crate::wolffs;
@@ -125,17 +127,27 @@ impl<'a, D: BlockDevice> DataFiles<'a, D> {
 fn mount<'p, 'a, D: BlockDevice>(
     partition: &'p mut Option<Partition<'a, D>>,
     scratch: &'p mut [u8; 4096],
+    view: DataView,
 ) -> Result<(Volume, &'p mut Partition<'a, D>, &'p mut [u8]), FilesError> {
     let partition = partition.as_mut().ok_or(FilesError::NoPartition)?;
     let size = partition.block_size();
     let scratch = scratch.get_mut(..size).ok_or(FilesError::NotFormatted)?;
-    let volume = Volume::mount(partition, scratch).map_err(volume_error)?;
+    let volume = match view {
+        DataView::Current => Volume::mount(partition, scratch).map_err(volume_error)?,
+        DataView::Previous => Volume::mount_previous(partition, scratch).map_err(|error| {
+            if error == wolffs::Error::NotFound {
+                FilesError::NoPrevious
+            } else {
+                volume_error(error)
+            }
+        })?,
+    };
     Ok((volume, partition, scratch))
 }
 
 impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
-    fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
-        let (volume, _, _) = mount(&mut self.partition, &mut self.scratch)?;
+    fn each_in(&mut self, view: DataView, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
+        let (volume, _, _) = mount(&mut self.partition, &mut self.scratch, view)?;
         let mut path = [0u8; wolffs::PATH_BYTES];
         for entry in volume.files() {
             // Each file by its path from the root (ADR-0209), so `show`
@@ -145,8 +157,8 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
         Ok(volume.generation())
     }
 
-    fn read(&mut self, name: &str) -> Result<&[u8], FilesError> {
-        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
+    fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
         // `show` takes files only: a directory is no file of that name.
         let size = volume
             .find(name)
@@ -162,11 +174,11 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
                 wolffs::Error::Corrupt => FilesError::FileDamaged,
                 other => volume_error(other),
             })?;
-        Ok(&self.contents[..len])
+        Ok((volume.generation(), &self.contents[..len]))
     }
 
-    fn check(&mut self, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
-        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch)?;
+    fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
         let verified = volume
             .verify(partition, scratch, |entry, error| {
                 let mut path = [0u8; wolffs::PATH_BYTES];
@@ -531,6 +543,92 @@ mod tests {
         assert_eq!(files.counts().1, 0);
         drop(files);
         assert_eq!(mem.bytes, before);
+    }
+
+    #[test]
+    fn previous_view_works_after_newest_directory_damage_and_never_mutates() {
+        for size in [512, 4096] {
+            // Generation 2 contains old notes. Generation 3 replaces them.
+            let mut mem = volume(size, &[("notes", b"old notes\n")]);
+            let old_block = first_block(&mut mem, "notes");
+            let mut scratch = vec![0u8; size];
+            {
+                let mut setup = Setup(&mut mem, DATA);
+                let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+                volume.write(&mut setup, &mut scratch, "notes", b"new notes\n").unwrap();
+            }
+            let newest_dir = {
+                let mut probe = Partition::new(&mut mem, DATA);
+                assert_eq!(Volume::mount(&mut probe, &mut scratch).unwrap().generation(), 3);
+                drop(probe);
+                *mem.reads.last().unwrap()
+            };
+            let mut console = Console::new(Cause::Slots {
+                refusals: [Refusal::ImageRejected; 2], unread: [None, None],
+            }, 0);
+            let before = mem.bytes.clone();
+            {
+                let mut files = DataFiles::new(&mut mem, Some(DATA));
+                assert_eq!(files.read_in(DataView::Previous, "notes").unwrap(), (2, &b"old notes\n"[..]));
+                assert_eq!(files.read("notes").unwrap(), b"new notes\n");
+                assert_eq!(files.counts().1, 0);
+            }
+            assert_eq!(mem.bytes, before);
+            mem.bytes[newest_dir as usize * size + 3] ^= 1;
+            let damaged = mem.bytes.clone();
+            {
+                let mut files = DataFiles::new(&mut mem, Some(DATA));
+                assert_eq!(files.read("notes"), Err(FilesError::Damaged));
+                let mut out = Text(String::new());
+                for line in ["previous files", "previous show notes", "previous check", "files"] {
+                    assert_eq!(console.handle_with(line, &mut out, Some(&mut files)).unwrap(), Reply::Said);
+                }
+                assert!(out.0.contains("1 file, 10 bytes, volume generation 2."));
+                assert!(out.0.contains("Previous volume generation 2 (read-only).\nold notes\n"));
+                assert!(out.0.contains("Checked 1 file, 10 bytes, volume generation 2: all match their checksums."));
+                assert!(out.0.ends_with("The data partition is damaged; Recovery shows nothing from it and changes nothing.\n"));
+                assert_eq!(files.counts().1, 0);
+            }
+            assert_eq!(mem.bytes, damaged);
+            mem.bytes[old_block as usize * size] ^= 1;
+            let corrupted_old = mem.bytes.clone();
+            {
+                let mut files = DataFiles::new(&mut mem, Some(DATA));
+                assert_eq!(files.read_in(DataView::Previous, "notes"), Err(FilesError::FileDamaged));
+                let mut bad = Vec::new();
+                let report = files.check_in(DataView::Previous, &mut |name, error| {
+                    bad.push((name.to_string(), error));
+                }).unwrap();
+                assert_eq!((report.generation, report.bad), (2, 1));
+                assert_eq!(bad, [("notes".to_string(), FilesError::FileDamaged)]);
+                assert_eq!(files.counts().1, 0);
+            }
+            assert_eq!(mem.bytes, corrupted_old);
+            assert!(mem.reads.iter().all(|lba| (DATA.first..=DATA.last).contains(lba)));
+        }
+    }
+
+    #[test]
+    fn previous_view_needs_two_distinct_valid_superblocks() {
+        let mut mem = volume(512, &[("notes", b"x")]);
+        // Either invalid superblock leaves only one valid generation;
+        // never silently return that one as "previous".
+        for slot in 0..2 {
+            let index = (DATA.first as usize + slot) * 512 + 9;
+            mem.bytes[index] ^= 1;
+            {
+                let mut files = DataFiles::new(&mut mem, Some(DATA));
+                assert_eq!(
+                    files.each_in(DataView::Previous, &mut |_, _| panic!("no previous view")),
+                    Err(FilesError::NoPrevious)
+                );
+                assert_eq!(files.read_in(DataView::Previous, "notes"), Err(FilesError::NoPrevious));
+                assert_eq!(files.check_in(DataView::Previous, &mut |_, _| {}), Err(FilesError::NoPrevious));
+                assert!(files.each(&mut |_, _| {}).is_ok());
+                assert_eq!(files.counts().1, 0);
+            }
+            mem.bytes[index] ^= 1;
+        }
     }
 
     #[test]

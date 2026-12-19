@@ -31,6 +31,8 @@ Recovery shows. The typed script lists the files and asks to show each of
 them and a missing one; the console must print the note whole (its long
 line cut at 72 characters), refuse the binary and the large file and name
 the missing one, read exactly the blocks that takes, and try no write.
+A distinct previous commit excludes backup.tar; explicit previous commands
+read only that generation, then a regular list returns to the newest.
 """
 from pathlib import Path
 import hashlib
@@ -74,6 +76,7 @@ DATA_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f33"))
 # The WolfFS volume on the data partition (kernel/src/wolffs.rs layout).
 WOLFFS_MAGIC = b"WOLFFS01"
 WOLFFS_GENERATION = 4
+PREVIOUS_GENERATION = WOLFFS_GENERATION - 1
 SHOW_MAX = 4096
 SHOW_WIDTH = 72
 NOTE_LINES = (
@@ -86,6 +89,7 @@ NOTE = ("\n".join(NOTE_LINES) + "\n").encode()
 PHOTO = bytes([0x89]) + b"PNG\r\n\x1a\n" + bytes(range(56))
 BACKUP = bytes((i * 7 + 3) & 0xFF for i in range(5000))
 DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), ("backup.tar", BACKUP))
+PREVIOUS_FILES = DATA_FILES[:2]
 
 FORBIDDEN = (
     "WOLFOS_NVME_ERROR",
@@ -137,6 +141,9 @@ HELP = (
     "files     list your files on the data partition",
     "show NAME print a small text file (read only)",
     "check     check every file against its checksum",
+    "previous files     list files in the previous generation",
+    "previous show NAME print an older text file (read only)",
+    "previous check     check files in the previous generation",
 )
 
 
@@ -165,6 +172,21 @@ CHECK_ANSWER = (
     f"Checked 3 files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
     f"volume generation {WOLFFS_GENERATION}: all match their checksums.",
 )
+PREVIOUS_NOTICE = "Requested previous generation only (read-only; may be out of date)."
+PREVIOUS_LIST = (
+    PREVIOUS_NOTICE,
+    *(f"{name}  {len(data)} bytes" for name, data in PREVIOUS_FILES),
+    f"2 files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
+    f"volume generation {PREVIOUS_GENERATION}.",
+)
+PREVIOUS_CHECK = (
+    PREVIOUS_NOTICE,
+    f"Checked 2 files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
+    f"volume generation {PREVIOUS_GENERATION}: all match their checksums.",
+)
+PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
+PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
+PREVIOUS_USAGE = "Type previous files, previous show NAME, or previous check."
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
@@ -177,6 +199,12 @@ CONSOLE_SCRIPT = (
     (b"show backup.tar\r", "show backup.tar", SHOW_BACKUP),
     (b"show diary.txt\r", "show diary.txt", SHOW_MISSING),
     (b"check\r", "check", CHECK_ANSWER),
+    (b"previous files\r", "previous files", PREVIOUS_LIST),
+    (b"previous show notes.txt\r", "previous show notes.txt", PREVIOUS_NOTE),
+    (b"previous show backup.tar\r", "previous show backup.tar", PREVIOUS_MISSING),
+    (b"previous check\r", "previous check", PREVIOUS_CHECK),
+    (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
+    (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
     (b"Frobnicate\n", "Frobnicate", (UNKNOWN,)),
     ("\u00e7\r".encode(), "not_ascii=1", (UNKNOWN,)),
@@ -217,21 +245,24 @@ def expected_data_reads() -> int:
     mount = 3
     reads = 0
     for _, echoed, _ in CONSOLE_SCRIPT:
-        if echoed == "files":
+        previous = echoed.startswith("previous ")
+        files = PREVIOUS_FILES if previous else DATA_FILES
+        cmd = echoed.removeprefix("previous ") if previous else echoed
+        if cmd == "files":
             reads += mount
-        elif echoed == "check":
-            reads += mount + sum(-(-len(data) // BLOCK) for _, data in DATA_FILES)
-        elif echoed.startswith("show "):
+        elif cmd == "check":
+            reads += mount + sum(-(-len(data) // BLOCK) for _, data in files)
+        elif cmd.startswith("show "):
             reads += mount
-            data = dict(DATA_FILES).get(echoed[5:])
+            data = dict(files).get(cmd[5:])
             if data is not None and len(data) <= SHOW_MAX:
                 reads += -(-len(data) // BLOCK)
     return reads
 
 
 def wolffs_volume(blocks: int) -> bytes:
-    """A committed WolfFS volume: superblock slot 0 empty, slot 1 at
-    WOLFFS_GENERATION, directory in block 2, files packed from block 3."""
+    """Two valid commits: slot 0 before backup.tar was added, slot 1
+    newest. Their directories are disjoint; unchanged files share runs."""
     volume = bytearray(blocks * BLOCK)
     directory = bytearray(BLOCK)
     lba = 3
@@ -242,7 +273,16 @@ def wolffs_volume(blocks: int) -> bytes:
         directory[index * 64:(index + 1) * 64] = entry_bytes
         volume[lba * BLOCK:lba * BLOCK + len(data)] = data
         lba += count
-    assert lba <= blocks
+    assert lba < blocks
+    older_directory = bytearray(BLOCK)
+    older_directory[:len(PREVIOUS_FILES) * 64] = directory[:len(PREVIOUS_FILES) * 64]
+    volume[lba * BLOCK:(lba + 1) * BLOCK] = older_directory
+    older_head = WOLFFS_MAGIC + struct.pack(
+        "<QIIQQII", PREVIOUS_GENERATION, BLOCK, 0, blocks, lba,
+        zlib.crc32(older_directory), len(PREVIOUS_FILES))
+    assert len(older_head) == 48
+    older_head += struct.pack("<I", zlib.crc32(older_head))
+    volume[:len(older_head)] = older_head
     volume[2 * BLOCK:3 * BLOCK] = directory
     head = WOLFFS_MAGIC + struct.pack(
         "<QIIQQII", WOLFFS_GENERATION, BLOCK, 0, blocks, 2, zlib.crc32(bytes(directory)),

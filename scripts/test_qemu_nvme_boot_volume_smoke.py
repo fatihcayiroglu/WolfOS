@@ -94,6 +94,14 @@ class DiskTests(unittest.TestCase):
         generation, slot, files, _ = wolffs.read_volume(volume)
         self.assertEqual((generation, slot), (smoke.WOLFFS_GENERATION, 1))
         self.assertEqual(files, dict(smoke.DATA_FILES))
+        # Hide the newest superblock to independently decode the older
+        # directory using the existing WolfFS validator.
+        prior = bytearray(volume)
+        prior[smoke.BLOCK:2 * smoke.BLOCK] = bytes(smoke.BLOCK)
+        old_gen, old_slot, old_files, _ = wolffs.read_volume(bytes(prior))
+        self.assertEqual((old_gen, old_slot), (smoke.PREVIOUS_GENERATION, 0))
+        self.assertEqual(old_files, dict(smoke.PREVIOUS_FILES))
+        self.assertNotIn("backup.tar", old_files)
         # One file to show, one that is not text, one too large to show.
         self.assertTrue(all(0x20 <= b <= 0x7e or b == 0x0a for b in smoke.NOTE))
         self.assertGreater(max(map(len, smoke.NOTE_LINES)), smoke.SHOW_WIDTH)
@@ -104,9 +112,13 @@ class DiskTests(unittest.TestCase):
         # files, show notes (1 block), show photo (1), show backup (too
         # large, not read), show diary (missing), then check, which reads
         # every file: notes (1), photo (1) and backup (10, too large to show).
+        # Previous: files, show note, missing backup, check (2 blocks),
+        # and a final current list. Invalid previous reboot reads nothing.
         self.assertEqual(-(-len(smoke.BACKUP) // smoke.BLOCK), 10)
         self.assertEqual(
-            smoke.expected_data_reads(), 3 + (3 + 1) + (3 + 1) + 3 + 3 + (3 + 1 + 1 + 10)
+            smoke.expected_data_reads(),
+            3 + (3 + 1) + (3 + 1) + 3 + 3 + (3 + 1 + 1 + 10)
+            + 3 + (3 + 1) + 3 + (3 + 1 + 1) + 3
         )
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
@@ -201,7 +213,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 14)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 20)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -225,6 +237,19 @@ class EvidenceTests(unittest.TestCase):
              "1 damaged or unreadable. Recovery changed nothing."),
             ("WOLFOS_RECOVERY_IN check\n", ""),
             ("WOLFOS_RECOVERY_OUT check     check every file against its checksum\n", ""),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_previous_generation_transcript_is_indispensable(self):
+        for old, new in (
+            ("WOLFOS_RECOVERY_OUT " + smoke.PREVIOUS_NOTICE + "\n", ""),
+            (f"WOLFOS_RECOVERY_OUT Previous volume generation {smoke.PREVIOUS_GENERATION} (read-only).",
+             f"WOLFOS_RECOVERY_OUT Previous volume generation {smoke.WOLFFS_GENERATION} (read-only)."),
+            ("WOLFOS_RECOVERY_OUT There is no file named backup.tar.",
+             "WOLFOS_RECOVERY_OUT There is no file named diary.txt."),
+            ("WOLFOS_RECOVERY_OUT " + smoke.PREVIOUS_USAGE,
+             "WOLFOS_RECOVERY_ACT act=reboot"),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
