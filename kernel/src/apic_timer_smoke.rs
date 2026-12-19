@@ -608,6 +608,11 @@ pub fn verify(expected_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     flush.flush();
     let correct_mapping = mapper.translate_addr(virtual_addr)
         .map(|a| a.as_u64()) == Some(base);
+    // No mapper may be live while the test runs (ADR-0236): with the ring-3
+    // timer features, run_mapped_test hands off to
+    // user_yield_switch_smoke::enter, which never returns and reads and
+    // builds page tables itself.
+    drop(mapper);
     let result = if correct_mapping {
         run_mapped_test(expected_id,hhdm)
     } else {
@@ -615,6 +620,12 @@ pub fn verify(expected_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         false
     };
     x86_64::instructions::interrupts::disable();
+    // SAFETY: the same PML4 the page was mapped into, still reached through
+    // Limine's HHDM. The test has returned, so nothing it started is still
+    // using a mapper; the BSP is again the sole writer, with IF=0, and the
+    // APs stay parked.
+    let pml4 = unsafe { &mut *pml4_addr.as_mut_ptr::<PageTable>() };
+    let mut mapper = unsafe { OffsetPageTable::new(pml4, hhdm_addr) };
     let Ok((unmapped, flush)) = mapper.unmap(page) else {
         serial::write_line("WOLFOS_APIC_TIMER_ERROR unmap_failed");
         return false;
