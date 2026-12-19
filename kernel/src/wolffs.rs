@@ -1078,6 +1078,24 @@ impl Volume {
         Err(Error::Corrupt)
     }
 
+    /// Measure one committed file, regardless of size, one block at a time.
+    /// The returned CRC is the observed contents, even if they differ from
+    /// the committed entry CRC. No other file is read, nothing is written.
+    pub fn measure_file(
+        &self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        name: &str,
+    ) -> Result<(Entry, u32), Error> {
+        if self.stale { return Err(Error::Remount); }
+        if scratch.len() != self.block_size { return Err(Error::Geometry); }
+        let (parent, last) = resolve(&self.entries, name)?;
+        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let entry = self.entries.get(index);
+        if entry.dir { return Err(Error::IsADirectory); }
+        Ok((entry, self.file_crc(dev, scratch, index)?))
+    }
+
     /// Read every committed file and check it against its CRC, as `read`
     /// does, a block at a time so no file has to fit in memory (ADR-0207).
     /// A file that fails is passed to `bad`, with `Error::Corrupt` for a
@@ -1123,9 +1141,11 @@ impl Volume {
         for block in runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count) {
             dev.read(block, scratch)?;
             let take = left.min(self.block_size as u64) as usize;
+            if take == 0 { return Err(Error::Corrupt); }
             crc = crc32_update(crc, &scratch[..take]);
             left -= take as u64;
         }
+        if left != 0 { return Err(Error::Corrupt); }
         Ok(!crc)
     }
 
@@ -3572,6 +3592,28 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         mounted.read(&mut dev, &mut scratch, "big", &mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn a_single_file_measurement_checks_fragmented_bytes_and_reports_actual_crc() {
+        let (mut dev, volume, mut scratch, expected) = split(64);
+        let entry = volume.find("big").unwrap();
+        let other = volume.files().find(|e| e.name() != "big" && e.count > 0).unwrap();
+        dev.fail_read = Some(other.first);
+        let before = dev.bytes.clone();
+        assert_eq!(volume.measure_file(&mut dev, &mut scratch, "big"), Ok((entry, crc32(&expected))));
+        assert_eq!(dev.bytes, before);
+        let runs = runs_at(&volume, "big");
+        assert!(runs.len() > 1);
+        dev.block(runs[1].0)[0] ^= 0x01;
+        let mut damaged = expected;
+        damaged[runs[0].1 as usize * BS] ^= 0x01;
+        let measured = volume.measure_file(&mut dev, &mut scratch, "big").unwrap();
+        assert_eq!(measured.0, entry);
+        assert_eq!(measured.1, crc32(&damaged));
+        assert_ne!(measured.1, entry.crc);
+        dev.fail_read = Some(runs[1].0);
+        assert_eq!(volume.measure_file(&mut dev, &mut scratch, "big"), Err(Error::Io));
     }
 
     #[test]

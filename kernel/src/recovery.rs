@@ -216,6 +216,24 @@ pub struct ExportInfo {
     pub size: u64,
     pub crc: u32,
 }
+/// Metadata alone never proves the file contents can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectionMode {
+    Metadata,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileInspection {
+    pub info: ExportInfo,
+    /// Only present after a complete read; a mismatch is evidence of damage.
+    pub observed_crc: Option<u32>,
+}
+
+pub fn part_count(size: u64) -> u64 {
+    size / EXPORT_MAX + u64::from(size % EXPORT_MAX != 0)
+}
+
 /// Canonical nonempty part of a file. Empty files use ordinary export.
 pub fn part_bounds(size: u64, index: u64) -> Option<(u64, u64)> {
     let offset = index.checked_mul(EXPORT_MAX)?;
@@ -236,6 +254,9 @@ pub trait UserFiles {
     /// The selected volume's generation and the whole contents of
     /// `name`, checked against its checksum.
     fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError>;
+    /// Inspect committed metadata, or measure the entire selected file.
+    /// Verification never silently falls back to metadata or another generation.
+    fn inspect_in(&mut self, view: DataView, name: &str, mode: InspectionMode) -> Result<FileInspection, FilesError>;
     /// Read every file, whatever its size, against its checksum. Each one
     /// that fails is passed to `bad` with `FileDamaged` or `Io`, and the
     /// check goes on. Nothing is written or repaired.
@@ -452,6 +473,35 @@ fn show(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &mut
     writeln!(out, "(end of {name}, {len} bytes)")
 }
 
+/// A targeted recovery preflight. A matching CRC applies only to this
+/// read from this mounted generation; transfers still need their own checks.
+fn inspect(files: Option<&mut dyn UserFiles>, view: DataView, name: &str,
+    mode: InspectionMode, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else { return files_error(FilesError::NoPartition, view, out); };
+    let detail = match files.inspect_in(view, name, mode) {
+        Ok(detail) if detail.observed_crc.is_some() == (mode == InspectionMode::Verify) => detail,
+        Ok(_) => return writeln!(out, "File inspection incomplete; no verification reported."),
+        Err(FilesError::NotFound) => return writeln!(out, "There is no file named {name}."),
+        Err(error) => return files_error(error, view, out),
+    };
+    write!(out, "File: ")?;
+    quote_path(name, out)?;
+    writeln!(out)?;
+    let info = detail.info;
+    let selected = if view == DataView::Previous { "previous" } else { "current" };
+    writeln!(out, "Generation {} ({selected}): {} bytes, committed CRC32 {:08x}.",
+        info.generation, info.size, info.crc)?;
+    writeln!(out, "Export parts: {} (64 KiB maximum per part; use export-path for small files).",
+        part_count(info.size))?;
+    match detail.observed_crc {
+        None => writeln!(out, "Contents not read; metadata only."),
+        Some(observed) if observed == info.crc =>
+            writeln!(out, "Contents match committed CRC32 (read-only)."),
+        Some(observed) => writeln!(out,
+            "Contents damaged: observed CRC32 {observed:08x} differs; Recovery changed nothing."),
+    }
+}
+
 /// A machine-readable serial frame, not a write to the boot disk.
 /// Only the success trailer commits provisional data to a receiver.
 fn export(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &mut impl Write) -> fmt::Result {
@@ -620,10 +670,11 @@ impl Console {
         let (first, second, rest) = (words.next(), words.next(), words.next());
         if view == DataView::Previous {
             let valid = (is(first, "show") || is(first, "export") ||
-                         is(first, "show-path") || is(first, "export-path") || is(first, "export-part")) && second.is_some()
+                         is(first, "show-path") || is(first, "export-path") || is(first, "export-part") ||
+                         is(first, "inspect-path") || is(first, "verify-path")) && second.is_some()
                 || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check"));
             if !valid {
-                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", or previous export-part INDEX \"PATH\".")?;
+                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
@@ -644,7 +695,8 @@ impl Console {
             }
             return Ok(Reply::Said);
         }
-        if is(first, "show-path") || is(first, "export-path") {
+        if is(first, "show-path") || is(first, "export-path") ||
+            is(first, "inspect-path") || is(first, "verify-path") {
             let argument = line[first.map_or(0, str::len)..].trim();
             let mut buffer = [0; MAX_PATH_BYTES];
             let Some(path) = decode_path(argument, &mut buffer) else {
@@ -653,8 +705,11 @@ impl Console {
             };
             if is(first, "show-path") {
                 show(files, view, path, out)?;
-            } else {
+            } else if is(first, "export-path") {
                 export(files, view, path, out)?;
+            } else {
+                let mode = if is(first, "verify-path") { InspectionMode::Verify } else { InspectionMode::Metadata };
+                inspect(files, view, path, mode, out)?;
             }
             return Ok(Reply::Said);
         }
@@ -702,6 +757,9 @@ impl Console {
                 writeln!(out, "previous paths / show-path / export-path select the older generation")?;
                 writeln!(out, "export-part INDEX \"PATH\" copy a 64 KiB provisional part (index starts at 0)")?;
                 writeln!(out, "previous export-part INDEX \"PATH\" copy an older provisional part")?;
+                writeln!(out, "inspect-path \"PATH\" report committed size, CRC32 and parts without reading contents")?;
+                writeln!(out, "verify-path \"PATH\" read one entire file and compare with its committed CRC32")?;
+                writeln!(out, "previous inspect-path / verify-path select the older generation")?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
@@ -943,6 +1001,25 @@ mod tests {
             Ok((9, bytes))
         }
 
+        fn inspect_in(&mut self, view: DataView, name: &str, mode: InspectionMode) -> Result<FileInspection, FilesError> {
+            if view == DataView::Previous { return Err(FilesError::NoPrevious); }
+            if let Some(error) = self.fail { return Err(error); }
+            let (_, bytes) = self.files.iter().find(|(n, _)| *n == name).ok_or(FilesError::NotFound)?;
+            let mut observed_crc = None;
+            if mode == InspectionMode::Verify {
+                self.reads += 1;
+                observed_crc = Some(0x12345678);
+                if let Some((_, error)) = self.damaged.iter().find(|(n, _)| *n == name) {
+                    if *error == FilesError::FileDamaged { observed_crc = Some(0); }
+                    else { return Err(*error); }
+                }
+            }
+            Ok(FileInspection {
+                info: ExportInfo { generation: 9, size: bytes.len() as u64, crc: 0x12345678 },
+                observed_crc,
+            })
+        }
+
         fn export_in(&mut self, view: DataView, _name: &str,
             _emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<ExportInfo, FilesError> {
             Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
@@ -1008,13 +1085,45 @@ mod tests {
                     "previous files now", "previous check notes", "previous show", "previous paths now", "previous show-path"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", or previous export-part INDEX \"PATH\".\n"
+                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         data(&mut c, &mut f, "previous files");
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         assert!(data(&mut c, &mut f, "files").contains("volume generation 9"));
+    }
+
+    #[test]
+    fn inspection_distinguishes_metadata_verified_damage_and_no_previous() {
+        assert_eq!(part_count(0), 0);
+        assert_eq!(part_count(EXPORT_MAX), 1);
+        assert_eq!(part_count(EXPORT_MAX + 1), 2);
+        assert_eq!(part_count(u64::MAX), 1u64 << 48);
+        let (mut c, mut f) = (console(), fake());
+        let expected = "File: \"my plan.txt\"\nGeneration 9 (current): 150 bytes, committed CRC32 12345678.\nExport parts: 1 (64 KiB maximum per part; use export-path for small files).\n";
+        assert_eq!(data(&mut c, &mut f, "inspect-path \"my plan.txt\""),
+            format!("{expected}Contents not read; metadata only.\n"));
+        assert_eq!(f.reads, 0);
+        assert_eq!(data(&mut c, &mut f, "verify-path \"my plan.txt\""),
+            format!("{expected}Contents match committed CRC32 (read-only).\n"));
+        assert_eq!(f.reads, 1);
+        f.damaged.push(("my plan.txt", FilesError::FileDamaged));
+        assert_eq!(data(&mut c, &mut f, "verify-path \"my plan.txt\""),
+            format!("{expected}Contents damaged: observed CRC32 00000000 differs; Recovery changed nothing.\n"));
+        assert_eq!(f.reads, 2);
+        assert!(data(&mut c, &mut f, "inspect-path \"empty\"").contains("Export parts: 0"));
+        assert_eq!(data(&mut c, &mut f, "verify-path \"missing\""), "There is no file named missing.\n");
+        for cmd in ["previous inspect-path \"my plan.txt\"", "previous verify-path \"my plan.txt\""] {
+            assert_eq!(data(&mut c, &mut f, cmd),
+                format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n"));
+        }
+        assert_eq!(f.reads, 2);
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        assert_eq!(data(&mut c, &mut f, r#"verify-path "bad\q""#),
+            "Use a quoted path from paths (escape quotes and backslashes).\n");
+        assert_eq!(f.reads, 2);
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
     }
 
     #[test]
