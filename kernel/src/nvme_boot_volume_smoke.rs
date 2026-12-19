@@ -40,7 +40,7 @@ use crate::boot_volume::{self, Extent, GptError, Layout, Prepared, SlotReadError
 use crate::nvme_driver_smoke::{self, Frames, Volume};
 use crate::line_input::{Line, LineInput};
 use crate::prefixed_lines::PrefixedLines;
-use crate::recovery::{self, Act, Console, Reply, UserFiles, MAX_LINE};
+use crate::recovery::{self, Act, Console, Reply, UserFiles, MAX_LINE, MAX_OUTPUT_LINE};
 use crate::recovery_data::DataFiles;
 use crate::serial;
 
@@ -338,7 +338,7 @@ fn console(mut console: Console, files: &mut dyn UserFiles) -> bool {
                 "?"
             }
         };
-        let mut out = PrefixedLines::<160, _>::new("WOLFOS_RECOVERY_OUT ", |text| {
+        let mut out = PrefixedLines::<MAX_OUTPUT_LINE, _>::new("WOLFOS_RECOVERY_OUT ", |text| {
             serial::write_fmt(format_args!("{text}"));
         });
         let reply = console.handle_with(text, &mut out, Some(&mut *files));
