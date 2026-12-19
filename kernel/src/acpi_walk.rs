@@ -623,7 +623,8 @@ fn discover_inner(
     // ADR-0300/0301: the host bridges' `_OSC`, before the slot report,
     // which needs to know which bridges granted native hot-plug. With more
     // than one FACP the DSDT is not chosen, and nothing is asked.
-    let committed_osc = report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, hhdm, memmap);
+    let (osc_bridges, osc_ranges_known) =
+        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, hhdm, memmap);
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
         (0, _) => {
             serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
@@ -658,7 +659,7 @@ fn discover_inner(
                         hhdm, memmap, &summary,
                     )
                     || !crate::driver_security::kernel_pci_config::report_slot_removals(
-                        hhdm, memmap, &summary, &committed_osc,
+                        hhdm, memmap, &summary, &osc_bridges, osc_ranges_known,
                     ))
             {
                 return false;
@@ -1543,9 +1544,10 @@ fn report_host_bridge_osc(
     dsdt: Option<u64>,
     hhdm: u64,
     memmap: &[&Entry],
-) -> [Option<crate::pci_osc::CommittedOsc>; crate::pci_osc::MAX_HOST_BRIDGES] {
-    use crate::pci_osc::{commit_osc, host_bridges, query_osc, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
-    let mut committed = [None; MAX_HOST_BRIDGES];
+) -> ([crate::pci_osc::BridgeOutcome; crate::pci_osc::MAX_HOST_BRIDGES], bool) {
+    use crate::pci_osc::{host_bridges, osc_handshake, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
+    // With no table read, no bridge's range is known, so nothing is granted.
+    let mut committed = ([BridgeOutcome::default(); MAX_HOST_BRIDGES], false);
     let Some(physical) = dsdt else {
         serial::write_line("WOLFOS_ACPI_OSC_TABLE status=no_dsdt committed=0");
         return committed;
@@ -1573,7 +1575,9 @@ fn report_host_bridge_osc(
         "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count}\n",
         bytes[8],
     ));
-    for (slot, bridge) in committed.iter_mut().zip(bridges.iter().flatten()) {
+    committed.1 = bridges.iter().flatten().all(|bridge| bridge.range.is_some());
+    for (slot, bridge) in committed.0.iter_mut().zip(bridges.iter().flatten()) {
+        slot.range = bridge.range;
         let (segment, (first, last), osc) = match bridge.usable {
             Ok(usable) => usable,
             Err(refusal) => {
@@ -1584,7 +1588,8 @@ fn report_host_bridge_osc(
                 continue;
             }
         };
-        let query = match query_osc(osc, wide, &mut |_| None) {
+        let (query, commit) = osc_handshake(osc, wide, &mut |_| None, segment, (first, last));
+        let query = match query {
             Ok(answer) => answer,
             Err(error) => {
                 serial::write_fmt(format_args!(
@@ -1601,7 +1606,7 @@ fn report_host_bridge_osc(
             query.granted,
             u8::from(query.native_hotplug()),
         ));
-        match commit_osc(osc, wide, &mut |_| None, segment, (first, last), query) {
+        match commit {
             None => serial::write_line(" committed=0"),
             Some((Ok(answer), proof)) => {
                 serial::write_fmt(format_args!(
@@ -1610,7 +1615,7 @@ fn report_host_bridge_osc(
                     answer.granted,
                     u8::from(proof.is_some()),
                 ));
-                *slot = proof;
+                slot.committed = proof;
             }
             Some((Err(error), _)) => {
                 serial::write_fmt(format_args!(" commit_error={error:?} committed=0\n"));

@@ -402,7 +402,8 @@ impl DriverInstance {
     ///
     /// Without a [`NativeHotplugGrant`] the removal check fails closed
     /// (ADR-0239): an empty-looking slot is not proof, and nothing is
-    /// released. No production caller holds one yet.
+    /// released. The kernel mints a grant only from a committed `_OSC`
+    /// (ADR-0301); no production caller runs this yet.
     pub(super) fn confirm_removed<const N: usize>(
         &mut self,
         config: &impl PciConfigRead,

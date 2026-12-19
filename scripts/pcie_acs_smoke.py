@@ -189,7 +189,8 @@ OSC_NATIVE = (OSC_PREFIX + " status=0x1 granted=0x11 native_hotplug=1"
 
 def validate_osc(output: str, expected: str) -> bool:
     """The DSDT was read, its one host bridge was found, and its `_OSC`
-    query answered as expected, with nothing committed."""
+    query, and commit where the query offered native hot-plug, answered
+    as expected."""
     lines = output.splitlines()
     tables = [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_TABLE ")]
     bridges = [line for line in lines if line.startswith("WOLFOS_ACPI_OSC ")]

@@ -11,7 +11,9 @@
 //! bridge UUID, revision 1 and three capability dwords, with the query
 //! flag set, through the fail-closed evaluator in [`crate::aml`]. In
 //! query mode the firmware reports what it would grant and changes
-//! nothing. Nothing is committed here: no non-query `_OSC` is run.
+//! nothing. [`osc_handshake`] queries and, only when native hot-plug is
+//! offered, commits (ADR-0301); [`grant_covering`] says which committed
+//! bridge, if exactly one known bridge, covers a port.
 //!
 //! The dword layout and bit values are Linux 6.12's (`include/linux/acpi.h`
 //! `OSC_*`, `drivers/acpi/pci_root.c`), saved under `refs/linux-v6.12/`.
@@ -72,6 +74,9 @@ pub enum BridgeRefusal {
 #[derive(Clone, Copy, Debug)]
 pub struct HostBridge<'a> {
     pub path: Path,
+    /// The bridge's segment and bus range when both are known, whether or
+    /// not it is usable for `_OSC`.
+    pub range: Option<(u16, (u8, u8))>,
     /// Segment, first and last bus, and the `_OSC` body, or why not.
     pub usable: Result<(u16, (u8, u8), &'a [u8]), BridgeRefusal>,
 }
@@ -134,6 +139,11 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
             }
             Walk::Continue
         })?;
+        let duplicate = seen.iter().any(|&count| count > 1);
+        let range = match (segment.unwrap_or(Ok(0)), crs.flatten()) {
+            (Ok(segment), Some(buses)) if !duplicate => Some((segment, buses)),
+            _ => None,
+        };
         let usable = (|| {
             // A later declaration would replace an earlier one, or be an
             // error; either way the value is not certain.
@@ -145,7 +155,7 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
             let osc = osc.flatten().ok_or(BridgeRefusal::NoOsc)?;
             Ok((segment, buses, osc))
         })();
-        *slot = Some(HostBridge { path: *path, usable });
+        *slot = Some(HostBridge { path: *path, range, usable });
     }
     Ok((bridges, count))
 }
@@ -195,7 +205,7 @@ pub fn query_osc(
 /// Proof that a host bridge's firmware handed this kernel native PCI
 /// Express hot-plug and the PCI Express capability through a committed
 /// (non-query) `_OSC` (ADR-0301): the bridge's segment and bus range.
-/// Only [`commit_osc`] makes one, so holding one means that call ran and
+/// Only [`osc_handshake`] makes one, so holding one means its query and commit ran and
 /// the firmware granted both controls with no status bit set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommittedOsc {
@@ -214,24 +224,25 @@ impl CommittedOsc {
     }
 }
 
-/// Commit the request after a query that offered native hot-plug: run
-/// `_OSC` again without the query flag, as the PCI Firmware
-/// Specification's sequence and Linux's `acpi_pci_osc_control_set` do.
-/// This hands hot-plug of the bridge's slots from firmware to this
-/// kernel. Nothing runs when `query` did not offer it. The commit's
-/// answer must grant both controls and set no status bit at all: in a
-/// committed call the capabilities-masked bit means something requested
-/// was refused, so it is not accepted either.
-pub fn commit_osc(
+/// Query a bridge's `_OSC`, then commit the request (run it again
+/// without the query flag) only when the query offered native hot-plug, as
+/// the PCI Firmware Specification's sequence and Linux's
+/// `acpi_pci_osc_control_set` do (ADR-0301). The commit asks for the same
+/// support and controls as the query. It is accepted only when it grants
+/// both controls and sets no status bit at all: in a committed call the
+/// capabilities-masked bit means something requested was refused. Query
+/// and commit run here together, with the bridge's own segment and bus
+/// range, so a proof can come from nothing else.
+pub fn osc_handshake(
     osc_body: &[u8],
     wide: bool,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
     segment: u16,
     (first_bus, last_bus): (u8, u8),
-    query: OscAnswer,
-) -> Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)> {
-    if !query.native_hotplug() {
-        return None;
+) -> (Result<OscAnswer, OscError>, Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)>) {
+    let query = query_osc(osc_body, wide, lookup);
+    if !matches!(query, Ok(answer) if answer.native_hotplug()) {
+        return (query, None);
     }
     let answer = run_osc(osc_body, wide, lookup, 0);
     let committed = match answer {
@@ -240,7 +251,33 @@ pub fn commit_osc(
         }
         _ => None,
     };
-    Some((answer, committed))
+    (query, Some((answer, committed)))
+}
+
+/// One host bridge as the boot walk left it: its known range, and the
+/// proof of its committed `_OSC`, if any.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BridgeOutcome {
+    pub range: Option<(u16, (u8, u8))>,
+    pub committed: Option<CommittedOsc>,
+}
+
+/// The committed `_OSC` that covers a port at `bus` of `segment`, if
+/// exactly one known host bridge's range holds that bus and its `_OSC` was
+/// committed. When any bridge's range is unknown (`all_known` false), or
+/// two bridges, committed or not, claim the bus, there is no grant: the
+/// port's host bridge is not certain.
+pub fn grant_covering(bridges: &[BridgeOutcome], all_known: bool, segment: u16, bus: u8) -> Option<CommittedOsc> {
+    if !all_known {
+        return None;
+    }
+    let mut claiming = bridges.iter().filter(|bridge| {
+        matches!(bridge.range, Some((s, (first, last))) if s == segment && (first..=last).contains(&bus))
+    });
+    match (claiming.next(), claiming.next()) {
+        (Some(bridge), None) => bridge.committed.filter(|c| c.segment == segment && (c.first_bus..=c.last_bus).contains(&bus)),
+        _ => None,
+    }
 }
 
 fn run_osc(
@@ -352,6 +389,25 @@ mod tests {
         assert!(answer.native_hotplug());
     }
 
+    /// An `_OSC` that answers the query as `query` and the commit as
+    /// `commit` (first dword, control dword).
+    fn scripted_osc(query: (u32, u32), commit: (u32, u32)) -> Vec<u8> {
+        let set = |dword: &str, value: u32| cat(&[vec![0x70], dword_const(value), seg(dword)]);
+        cat(&[
+            vec![0x8a, 0x6b, 0x00],
+            seg("CDW1"),
+            vec![0x8a, 0x6b, 0x0a, 0x08],
+            seg("CDW3"),
+            if_(seg("CDW1"), cat(&[set("CDW1", query.0), set("CDW3", query.1)])),
+            else_(cat(&[set("CDW1", commit.0), set("CDW3", commit.1)])),
+            vec![0xa4, 0x6b],
+        ])
+    }
+
+    fn dword_const(value: u32) -> Vec<u8> {
+        dword(value)
+    }
+
     #[test]
     fn a_commit_follows_only_a_query_that_offered_native_hotplug() {
         let osc = |native| {
@@ -360,39 +416,46 @@ mod tests {
             let (_, _, body) = bridges[0].unwrap().usable.unwrap();
             body.to_vec()
         };
-        // Withheld: nothing is committed or even run.
-        let withheld = osc(false);
-        let query = query_osc(&withheld, false, &mut |_| None).unwrap();
-        assert_eq!(commit_osc(&withheld, false, &mut |_| None, 0, (0, 0xff), query), None);
+        // Withheld: the query answers and nothing is committed or run.
+        let (query, commit) = osc_handshake(&osc(false), false, &mut |_| None, 0, (0, 0xff));
+        assert!(!query.unwrap().native_hotplug());
+        assert!(commit.is_none());
         // Offered: the commit runs without the query flag, and the
-        // firmware's answer (no status bit, both controls) is the proof.
-        let offered = osc(true);
-        let query = query_osc(&offered, false, &mut |_| None).unwrap();
-        let (answer, committed) = commit_osc(&offered, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
+        // firmware's answer (no status bit, both controls) is the proof,
+        // carrying the bridge's own segment and range.
+        let (query, commit) = osc_handshake(&osc(true), false, &mut |_| None, 3, (0x40, 0x7f));
+        assert!(query.unwrap().native_hotplug());
+        let (answer, committed) = commit.unwrap();
         assert_eq!(answer, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
         let committed = committed.unwrap();
-        assert_eq!((committed.segment(), committed.buses()), (0, (0, 0xff)));
-        // A query that offered it, then a commit the firmware refuses or
-        // narrows, gives no proof.
-        let refuses = cat(&[
-            vec![0x8a, 0x6b, 0x00],
-            seg("CDW1"),
-            vec![0x8a, 0x6b, 0x0a, 0x08],
-            seg("CDW3"),
-            // If the query flag is clear, mask the controls and say so.
-            if_(cat(&[vec![0x92], seg("CDW1")]), cat(&[
-                vec![0x70, 0x0a, 0x10],
-                seg("CDW3"),
-                vec![0x70, 0x0a, 0x10],
-                seg("CDW1"),
-            ])),
-            vec![0xa4, 0x6b],
-        ]);
-        let query = query_osc(&refuses, false, &mut |_| None).unwrap();
-        assert!(query.native_hotplug());
-        let (answer, committed) = commit_osc(&refuses, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
-        assert_eq!(answer, Ok(OscAnswer { status: 0x10, granted: 0x10 }));
-        assert_eq!(committed, None);
+        assert_eq!((committed.segment(), committed.buses()), (3, (0x40, 0x7f)));
+    }
+
+    #[test]
+    fn a_commit_that_is_not_a_full_clean_grant_gives_no_proof() {
+        let offered = (OSC_QUERY_ENABLE, OSC_REQUESTED);
+        for commit in [
+            (0x10, OSC_REQUESTED),
+            (0x01, OSC_REQUESTED),
+            (0x02, OSC_REQUESTED),
+            (0, OSC_NATIVE_HOTPLUG),
+            (0, OSC_PCIE_CAPABILITY),
+            (0, 0),
+        ] {
+            let (_, outcome) = osc_handshake(&scripted_osc(offered, commit), false, &mut |_| None, 0, (0, 0xff));
+            let (answer, committed) = outcome.unwrap();
+            assert_eq!(answer, Ok(OscAnswer { status: commit.0, granted: commit.1 }), "{commit:x?}");
+            assert_eq!(committed, None, "{commit:x?}");
+        }
+        // The same script with a clean commit is a proof, so the cases
+        // above fail on the commit's answer alone.
+        let (_, outcome) = osc_handshake(&scripted_osc(offered, (0, OSC_REQUESTED | 0x0c)), false, &mut |_| None, 0, (0, 0xff));
+        assert!(outcome.unwrap().1.is_some());
+        // A query that does not offer both controls commits nothing.
+        for query in [(OSC_QUERY_ENABLE, OSC_NATIVE_HOTPLUG), (OSC_QUERY_ENABLE | 0x02, OSC_REQUESTED)] {
+            let (_, outcome) = osc_handshake(&scripted_osc(query, (0, OSC_REQUESTED)), false, &mut |_| None, 0, (0, 0xff));
+            assert!(outcome.is_none(), "{query:x?}");
+        }
         // A commit whose evaluation needs more than the subset (here a
         // name only read when the query flag is clear) gives no proof.
         let fails = cat(&[
@@ -401,11 +464,57 @@ mod tests {
             if_(cat(&[vec![0x92], seg("CDW1")]), cat(&[vec![0xa4], seg("FOO_")])),
             vec![0xa4, 0x6b],
         ]);
-        let query = query_osc(&fails, false, &mut |_| None).unwrap();
-        assert!(query.native_hotplug());
-        let (answer, committed) = commit_osc(&fails, false, &mut |_| None, 0, (0, 0xff), query).unwrap();
+        let (query, outcome) = osc_handshake(&fails, false, &mut |_| None, 0, (0, 0xff));
+        assert!(query.unwrap().native_hotplug());
+        let (answer, committed) = outcome.unwrap();
         assert_eq!(answer, Err(OscError::Aml(AmlError::Unsupported)));
         assert_eq!(committed, None);
+    }
+
+    #[test]
+    fn a_grant_covers_a_bus_only_under_one_known_committed_bridge() {
+        let committed = |segment, first, last| {
+            let (_, outcome) =
+                osc_handshake(&scripted_osc((1, OSC_REQUESTED), (0, OSC_REQUESTED)), false, &mut |_| None, segment, (first, last));
+            outcome.unwrap().1.unwrap()
+        };
+        let bridge = |segment, first, last, done: bool| BridgeOutcome {
+            range: Some((segment, (first, last))),
+            committed: done.then(|| committed(segment, first, last)),
+        };
+        let pci0 = bridge(0, 0x00, 0x7f, true);
+        let pci1 = bridge(0, 0x80, 0xff, false);
+        let seg1 = bridge(1, 0x00, 0xff, true);
+        let set = [pci0, pci1, seg1];
+        assert_eq!(grant_covering(&set, true, 0, 0x00).map(|c| c.buses()), Some((0, 0x7f)));
+        assert_eq!(grant_covering(&set, true, 0, 0x7f).map(|c| c.buses()), Some((0, 0x7f)));
+        // Under the bridge that was not committed, or past every range.
+        assert_eq!(grant_covering(&set, true, 0, 0x80), None);
+        assert_eq!(grant_covering(&set, true, 2, 0x00), None);
+        assert_eq!(grant_covering(&set, true, 1, 0x10).map(|c| c.segment()), Some(1));
+        // A bridge with an unknown range anywhere: no grant at all.
+        assert_eq!(grant_covering(&set, false, 0, 0x00), None);
+        // Two bridges claim the bus, even if only one was committed.
+        let overlapping = [pci0, bridge(0, 0x40, 0xff, false)];
+        assert_eq!(grant_covering(&overlapping, true, 0, 0x50), None);
+        assert_eq!(grant_covering(&overlapping, true, 0, 0x10).map(|c| c.buses()), Some((0, 0x7f)));
+        // A proof for another range than the bridge's own is not used.
+        let mismatched = [BridgeOutcome { range: Some((0, (0, 0xff))), committed: Some(committed(0, 0x80, 0xff)) }];
+        assert_eq!(grant_covering(&mismatched, true, 0, 0x10), None);
+    }
+
+    #[test]
+    fn a_bridge_range_is_known_apart_from_its_osc() {
+        let bridge = |body: Vec<u8>| scope(&["_SB"], true, device("PCI0", cat(&[name("_HID", dword(eisa_id(b"PNP0A08"))), body])));
+        let crs_name = name("_CRS", buffer(&crs(0, 0x7f)));
+        let only_crs = bridge(crs_name.clone());
+        let found = host_bridges(&only_crs).unwrap().0[0].unwrap();
+        assert_eq!(found.range, Some((0, (0, 0x7f))));
+        assert_eq!(found.usable.map(|_| ()), Err(BridgeRefusal::NoOsc));
+        let crs_method = bridge(method("_CRS", 0, vec![0xa4, 0x00]));
+        assert_eq!(host_bridges(&crs_method).unwrap().0[0].unwrap().range, None);
+        let twice = bridge(cat(&[crs_name.clone(), crs_name]));
+        assert_eq!(host_bridges(&twice).unwrap().0[0].unwrap().range, None);
     }
 
     #[test]

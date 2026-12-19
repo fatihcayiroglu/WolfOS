@@ -220,21 +220,16 @@ pub(crate) fn report_slot_removals(
     hhdm: u64,
     entries: &[&Entry],
     mcfg: &McfgSummary,
-    committed: &[Option<crate::pci_osc::CommittedOsc>],
+    osc_bridges: &[crate::pci_osc::BridgeOutcome],
+    osc_ranges_known: bool,
 ) -> bool {
     let config = KernelPciConfig::new(hhdm, entries, mcfg);
-    // The grant of the one host bridge whose bus range holds `bus` on
-    // segment 0, from a committed `_OSC` (ADR-0301). Two bridges claiming
-    // the bus is ambiguous, so no grant.
+    // The grant of the one known host bridge whose range holds `bus` on
+    // segment 0, if its `_OSC` was committed (ADR-0301). An unknown range
+    // anywhere, or two bridges claiming the bus, gives no grant.
     let grant_for = |bus: u8| {
-        let mut covering = committed
-            .iter()
-            .flatten()
-            .filter(|osc| osc.segment() == 0 && (osc.buses().0..=osc.buses().1).contains(&bus));
-        match (covering.next(), covering.next()) {
-            (Some(osc), None) => Some(super::group_audit::NativeHotplugGrant::from_committed_osc(osc)),
-            _ => None,
-        }
+        crate::pci_osc::grant_covering(osc_bridges, osc_ranges_known, 0, bus)
+            .map(|osc| super::group_audit::NativeHotplugGrant::from_committed_osc(&osc))
     };
     let mut bridges = 0usize;
     let mut reported = 0usize;
