@@ -37,6 +37,7 @@ mod wolffs;
 use crate::boot_volume::{BlockDevice, Extent};
 use crate::recovery::{Checked, DataView, ExportInfo, ExportPart, FilesError, EXPORT_MAX, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
+const _: () = assert!(crate::recovery::MAX_PATH_BYTES >= wolffs::PATH_BYTES);
 #[cfg(not(test))]
 use crate::wolffs;
 
@@ -152,7 +153,7 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
         for entry in volume.files() {
             // Each file by its path from the root (ADR-0209), so `show`
             // takes back exactly what `list` prints.
-            visit(volume.path(&entry, &mut path).unwrap_or(entry.name()), entry.size);
+            visit(volume.path(&entry, &mut path).ok_or(FilesError::Damaged)?, entry.size);
         }
         Ok(volume.generation())
     }
@@ -702,6 +703,62 @@ mod tests {
         assert_eq!(files.export_in(DataView::Current, "oversized", &mut |_| panic!("oversized frame")),
             Err(FilesError::TooLarge(EXPORT_MAX + 1)));
         assert_eq!(files.counts(), (3, 0));
+    }
+
+    #[test]
+    fn deepest_exact_path_is_listed_shown_and_exported_without_writes() {
+        for size in [512, 4096] {
+            let mut mem = Mem::new(size, 200);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, DATA);
+            wolffs::format(&mut setup, &mut scratch).unwrap();
+            let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+            let segment = "\\\"".repeat(16);
+            let mut path = String::new();
+            for _ in 0..7 {
+                if !path.is_empty() { path.push('/'); }
+                path.push_str(&segment);
+                volume.mkdir(&mut setup, &mut scratch, &path).unwrap();
+            }
+            path.push('/');
+            path.push_str(&format!(" {} ", "\\\"".repeat(15)));
+            assert_eq!(path.len(), wolffs::PATH_BYTES);
+            volume.write(&mut setup, &mut scratch, &path, b"abc\n").unwrap();
+            let previous = volume.generation();
+            volume.write(&mut setup, &mut scratch, "new", b"new").unwrap();
+            let current = volume.generation();
+            let quoted = format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
+            assert!(format!("previous export-path {quoted}").len() <= crate::recovery::MAX_LINE);
+
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let mut console = Console::new(Cause::Slots { refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None] }, 0);
+            for (prefix, generation) in [("", current), ("previous ", previous)] {
+                let mut listed = Text(String::new());
+                assert_eq!(console.handle_with(&format!("{prefix}paths"), &mut listed, Some(&mut files)).unwrap(), Reply::Said);
+                assert!(listed.0.lines().any(|line| line == format!("{quoted}  4 bytes")));
+                assert!(listed.0.lines().all(|line| line.len() <= crate::recovery::MAX_OUTPUT_LINE));
+                assert_eq!(listed.0.contains("\"new\"  3 bytes"), prefix.is_empty());
+
+                let mut shown = Text(String::new());
+                assert_eq!(console.handle_with(&format!("{prefix}show-path {quoted}"), &mut shown, Some(&mut files)).unwrap(), Reply::Said);
+                assert!(shown.0.contains(&format!("abc\n(end of {path}, 4 bytes)\n")));
+
+                let mut exported = Text(String::new());
+                assert_eq!(console.handle_with(&format!("{prefix}export-path {quoted}"), &mut exported, Some(&mut files)).unwrap(), Reply::Said);
+                assert!(exported.0.contains(&format!("generation={generation} size=4 crc={:08x}", wolffs::crc32(b"abc\n"))));
+                assert!(exported.0.contains("WOLF_EXPORT_DATA offset=0 hex=6162630a\n"));
+                assert!(exported.0.contains("WOLF_EXPORT_END"));
+            }
+            let mut missing = Text(String::new());
+            assert_eq!(console.handle_with("previous export-path \"new\"", &mut missing, Some(&mut files)).unwrap(), Reply::Said);
+            assert!(missing.0.contains("There is no file named new."));
+            assert!(!missing.0.contains("WOLF_EXPORT_BEGIN"));
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, before);
+        }
     }
 
     #[test]

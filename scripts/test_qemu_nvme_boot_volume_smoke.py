@@ -105,25 +105,25 @@ class DiskTests(unittest.TestCase):
         self.assertEqual((old_gen, old_slot), (smoke.PREVIOUS_GENERATION, 0))
         self.assertEqual(old_files, dict(smoke.PREVIOUS_FILES))
         self.assertNotIn("backup.tar", old_files)
+        self.assertEqual(old_files[smoke.EXACT_PATH], smoke.EXACT_TEXT)
+        self.assertEqual(len(smoke.EXACT_PATH), 263)
+        self.assertGreater(len(smoke.EXACT_EXPORT_COMMAND), 500)
+        _, _, _, _, directories, tree = wolffs.read_tree(volume)
+        self.assertTrue(tree)
+        self.assertEqual(directories, {"/".join(smoke.DIRECTORIES[:i]) for i in range(1, 8)})
         # One file to show, one that is not text, one too large to show.
         self.assertTrue(all(0x20 <= b <= 0x7e or b == 0x0a for b in smoke.NOTE))
         self.assertGreater(max(map(len, smoke.NOTE_LINES)), smoke.SHOW_WIDTH)
         self.assertFalse(all(0x20 <= b <= 0x7e for b in smoke.PHOTO))
         self.assertGreater(len(smoke.BACKUP), smoke.SHOW_MAX)
 
-    def test_data_reads_count_three_per_mount_and_the_shown_files(self):
-        # files, show notes (1 block), show photo (1), show backup (too
-        # large, not read), show diary (missing), then check, which reads
-        # every file: notes (1), photo (1) and backup (10, too large to show).
-        # Previous: files, show note, missing backup, check (2 blocks),
-        # and a final current list. Invalid previous reboot reads nothing.
+    def test_data_reads_count_four_per_mount_and_the_shown_files(self):
+        # Both superblocks + two directory blocks for each of 18 valid
+        # data commands. Payload reads: ordinary shows (3), current check
+        # (13), previous check (3), current export (20), previous exports
+        # (4), deepest exact show (1). Malformed path reads nothing.
         self.assertEqual(-(-len(smoke.BACKUP) // smoke.BLOCK), 10)
-        self.assertEqual(
-            smoke.expected_data_reads(),
-            3 + (3 + 1) + (3 + 1) + 3 + 3 + (3 + 1 + 1 + 10)
-            + 3 + (3 + 1) + 3 + (3 + 1 + 1) + 3
-            + (3 + 2 * 10) + (3 + 2 * 1) + 3
-        )
+        self.assertEqual(smoke.expected_data_reads(), 18 * 4 + 3 + 13 + 3 + 20 + 4 + 1)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -217,7 +217,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 23)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 28)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -232,7 +232,7 @@ class EvidenceTests(unittest.TestCase):
             ("WOLFOS_RECOVERY_CONSOLE_READY input=COM1\n", ""),
             ("WOLFOS_RECOVERY_ACT act=power_off\n",
              "WOLFOS_RECOVERY_CONSOLE_ERROR reason=input_timeout\n"),
-            ("WOLFOS_RECOVERY_OUT 3 files, 5216 bytes", "WOLFOS_RECOVERY_OUT 2 files, 5216 bytes"),
+            ("WOLFOS_RECOVERY_OUT " + smoke.FILES_ANSWER[-1], "WOLFOS_RECOVERY_OUT wrong file count"),
             ("WOLFOS_RECOVERY_OUT  all times please ok\n", ""),
             ("Wi-Fi: home-5g", "Wi-Fi: home-6g"),
             ("photo.png is not plain text", "photo.png is plain text"),
@@ -258,11 +258,21 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
 
+    def test_exact_path_transcript_is_indispensable(self):
+        for old, new in (
+            ("WOLFOS_RECOVERY_IN " + smoke.EXACT_SHOW_COMMAND, "WOLFOS_RECOVERY_IN show wrong"),
+            ("WOLFOS_RECOVERY_OUT " + smoke.EXACT_SHOW[-1], "WOLFOS_RECOVERY_OUT wrong name"),
+            ("WOLFOS_RECOVERY_OUT " + smoke.EXACT_QUOTED, "WOLFOS_RECOVERY_OUT wrong path"),
+            ("WOLFOS_RECOVERY_OUT " + smoke.BAD_PATH[0], "WOLFOS_RECOVERY_OUT accepted bad path"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
     def test_export_transcript_is_indispensable(self):
         for old, new in (
             ("WOLF_EXPORT_DATA offset=32 ", "WOLF_EXPORT_DATA offset=33 "),
             ("WOLF_EXPORT_BEGIN view=current", "WOLF_EXPORT_BEGIN view=previous"),
-            ("WOLF_EXPORT_END generation=4", "WOLF_EXPORT_ABORT generation=4"),
+            (f"WOLF_EXPORT_END generation={smoke.WOLFFS_GENERATION}", f"WOLF_EXPORT_ABORT generation={smoke.WOLFFS_GENERATION}"),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))

@@ -156,7 +156,12 @@ pub fn explain(cause: &Cause, trusted_keys: usize, out: &mut impl Write) -> fmt:
     writeln!(out, "Type help to see what you can do.")
 }
 
-pub const MAX_LINE: usize = 64;
+/// WolfFS permits eight 32-byte names separated by seven slashes.
+pub const MAX_PATH_BYTES: usize = 263;
+/// Every path byte can require escaping, plus quotes and the longest command.
+pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 32;
+/// A complete quoted path, file size, and surrounding console text.
+pub const MAX_OUTPUT_LINE: usize = MAX_LINE + 64;
 
 /// The largest file `show` prints.
 pub const SHOW_MAX: usize = 4096;
@@ -269,7 +274,40 @@ fn files_error(error: FilesError, view: DataView, out: &mut impl Write) -> fmt::
     }
 }
 
-fn list(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Write) -> fmt::Result {
+/// The contents of the quotes are exact ASCII bytes. Only the quote and
+/// backslash need an escape; do not trim or reinterpret a decoded path.
+fn quote_path(path: &str, out: &mut impl Write) -> fmt::Result {
+    out.write_char('"')?;
+    for c in path.chars() {
+        if c == '"' || c == '\\' {
+            out.write_char('\\')?;
+        }
+        out.write_char(c)?;
+    }
+    out.write_char('"')
+}
+
+fn decode_path<'a>(argument: &str, buffer: &'a mut [u8; MAX_PATH_BYTES]) -> Option<&'a str> {
+    let body = argument.strip_prefix('"')?.strip_suffix('"')?;
+    let mut bytes = body.bytes();
+    let mut len = 0;
+    while let Some(mut byte) = bytes.next() {
+        if byte == b'\\' {
+            byte = bytes.next()?;
+            if byte != b'"' && byte != b'\\' {
+                return None;
+            }
+        } else if byte == b'"' || !(b' '..=b'~').contains(&byte) {
+            return None;
+        }
+        *buffer.get_mut(len)? = byte;
+        len += 1;
+    }
+    if len == 0 { return None; }
+    core::str::from_utf8(&buffer[..len]).ok()
+}
+
+fn list(files: Option<&mut dyn UserFiles>, view: DataView, exact: bool, out: &mut impl Write) -> fmt::Result {
     let Some(files) = files else {
         return files_error(FilesError::NoPartition, view, out);
     };
@@ -280,7 +318,11 @@ fn list(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Write)
         count += 1;
         bytes += size;
         if written.is_ok() {
-            written = writeln!(out, "{name}  {size} bytes");
+            written = if exact {
+                quote_path(name, out).and_then(|_| writeln!(out, "  {size} bytes"))
+            } else {
+                writeln!(out, "{name}  {size} bytes")
+            };
         }
     });
     written?;
@@ -489,11 +531,11 @@ impl Console {
         files: Option<&mut dyn UserFiles>,
     ) -> Result<Reply, fmt::Error> {
         let pending = self.pending.take();
-        let line = line.trim();
         if line.len() > MAX_LINE {
             writeln!(out, "That line is too long. Type help to see the commands.")?;
             return Ok(Reply::Said);
         }
+        let line = line.trim();
         let is =
             |word: Option<&str>, want: &str| word.is_some_and(|w| w.eq_ignore_ascii_case(want));
         let prefix = line.split_ascii_whitespace().next();
@@ -505,13 +547,28 @@ impl Console {
         let mut words = line.split_ascii_whitespace();
         let (first, second, rest) = (words.next(), words.next(), words.next());
         if view == DataView::Previous {
-            let valid = (is(first, "show") || is(first, "export")) && second.is_some()
-                || second.is_none() && (is(first, "files") || is(first, "check"));
+            let valid = (is(first, "show") || is(first, "export") ||
+                         is(first, "show-path") || is(first, "export-path")) && second.is_some()
+                || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check"));
             if !valid {
-                writeln!(out, "Type previous files, previous show NAME, previous check, or previous export NAME.")?;
+                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", or previous export-path \"PATH\".")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
+        }
+        if is(first, "show-path") || is(first, "export-path") {
+            let argument = line[first.map_or(0, str::len)..].trim();
+            let mut buffer = [0; MAX_PATH_BYTES];
+            let Some(path) = decode_path(argument, &mut buffer) else {
+                writeln!(out, "Use a quoted path from paths (escape quotes and backslashes).")?;
+                return Ok(Reply::Said);
+            };
+            if is(first, "show-path") {
+                show(files, view, path, out)?;
+            } else {
+                export(files, view, path, out)?;
+            }
+            return Ok(Reply::Said);
         }
         if is(first, "export") {
             let name = line[first.map_or(0, str::len)..].trim();
@@ -551,14 +608,18 @@ impl Console {
                 writeln!(out, "previous check     check files in the previous generation")?;
                 writeln!(out, "export NAME copy a checked file over the console")?;
                 writeln!(out, "previous export NAME copy an older checked file")?;
+                writeln!(out, "paths     list exact quoted paths and sizes")?;
+                writeln!(out, "show-path \"PATH\" print an exact path from paths")?;
+                writeln!(out, "export-path \"PATH\" copy an exact path from paths")?;
+                writeln!(out, "previous paths / show-path / export-path select the older generation")?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
                 check(files, view, out)?;
                 return Ok(Reply::Said);
             }
-            _ if is(first, "files") && second.is_none() => {
-                list(files, view, out)?;
+            _ if (is(first, "files") || is(first, "paths")) && second.is_none() => {
+                list(files, view, is(first, "paths"), out)?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "status") && second.is_none() => {
@@ -841,7 +902,7 @@ mod tests {
     #[test]
     fn previous_commands_do_not_act_or_fall_back_to_current() {
         let (mut c, mut f) = (console(), fake());
-        for cmd in ["previous files", "previous show notes", "PREVIOUS CHECK", "previous export notes"] {
+        for cmd in ["previous files", "previous show notes", "PREVIOUS CHECK", "previous export notes", "previous paths", "previous show-path \"notes\"", "previous export-path \"notes\""] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
                 format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n")
@@ -849,16 +910,55 @@ mod tests {
         }
         assert_eq!(f.reads, 0);
         for cmd in ["previous", "previous reboot", "previous power off", "previous retry",
-                    "previous files now", "previous check notes", "previous show"] {
+                    "previous files now", "previous check notes", "previous show", "previous paths now", "previous show-path"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous show NAME, previous check, or previous export NAME.\n"
+                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", or previous export-path \"PATH\".\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         data(&mut c, &mut f, "previous files");
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         assert!(data(&mut c, &mut f, "files").contains("volume generation 9"));
+    }
+
+    #[test]
+    fn quoted_paths_round_trip_and_refuse_malformed_syntax() {
+        let segment = "\\\"".repeat(16);
+        let deepest = vec![segment; 8].join("/");
+        assert_eq!(deepest.len(), MAX_PATH_BYTES);
+        for path in [" leading and trailing ", r#"a\"b/c"#, deepest.as_str()] {
+            let mut encoded = String::new();
+            quote_path(path, &mut encoded).unwrap();
+            let mut buffer = [0; MAX_PATH_BYTES];
+            assert_eq!(decode_path(&encoded, &mut buffer), Some(path));
+            assert!("previous export-path ".len() + encoded.len() <= MAX_LINE);
+            assert!(encoded.len() + 2 + 20 + " bytes".len() <= MAX_OUTPUT_LINE);
+        }
+        for invalid in ["", "bare", "\"\"", r#""wrong\n""#, r#""a"b""#, r#""unfinished\"#,
+                        "\"non\nprintable\"", "\"ç\""] {
+            let mut buffer = [0; MAX_PATH_BYTES];
+            assert_eq!(decode_path(invalid, &mut buffer), None, "{invalid:?}");
+        }
+        let too_large = format!("\"{}\"", "x".repeat(MAX_PATH_BYTES + 1));
+        assert_eq!(decode_path(&too_large, &mut [0; MAX_PATH_BYTES]), None);
+    }
+
+    #[test]
+    fn exact_path_commands_preserve_names_and_cancel_confirmation() {
+        let (mut c, mut f) = (console(), fake());
+        f.files.push((r#" a"b\c "#, b"exact\n".to_vec()));
+        let listed = data(&mut c, &mut f, "paths");
+        assert!(listed.contains(r#"" a\"b\\c "  6 bytes"#));
+        let shown = data(&mut c, &mut f, r#"SHOW-PATH " a\"b\\c ""#);
+        assert_eq!(shown, "exact\n(end of  a\"b\\c , 6 bytes)\n");
+        let before = f.reads;
+        say(&mut c, "power off");
+        assert_eq!(data(&mut c, &mut f, r#"show-path "bad\q""#),
+            "Use a quoted path from paths (escape quotes and backslashes).\n");
+        assert_eq!(f.reads, before);
+        assert_eq!(say(&mut c, "power off").0, Reply::Said);
+        assert_eq!(data(&mut c, &mut f, "show my plan.txt").lines().take(3).map(str::len).sum::<usize>(), 150);
     }
 
     #[test]

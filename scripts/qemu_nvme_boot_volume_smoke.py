@@ -33,10 +33,13 @@ line cut at 72 characters), refuse the binary and the large file and name
 the missing one, read exactly the blocks that takes, and try no write.
 A distinct previous commit excludes backup.tar; explicit previous commands
 read only that generation, then a regular list returns to the newest.
+Quoted paths also round-trip a literal name with spaces, quotes and backslashes
+through commands longer than the former console limit.
 Binary export proves byte-exact current and previous reads with two passes.
 """
 from pathlib import Path
 import hashlib
+import json
 import re
 import struct
 import subprocess
@@ -76,11 +79,12 @@ DATA_TYPE = guid(0x5A3C1E70, 0x9B2D, 0x4F61, bytes.fromhex("8e471d0c6a2b9f33"))
 
 # The WolfFS volume on the data partition (kernel/src/wolffs.rs layout).
 WOLFFS_MAGIC = b"WOLFFS01"
-WOLFFS_GENERATION = 4
+WOLFFS_GENERATION = 12
 PREVIOUS_GENERATION = WOLFFS_GENERATION - 1
 SHOW_MAX = 4096
 EXPORT_MAX = 65536
 SHOW_WIDTH = 72
+MAX_LINE = 2 * 263 + 32
 NOTE_LINES = (
     "WolfOS notes",
     "",
@@ -90,8 +94,14 @@ NOTE_LINES = (
 NOTE = ("\n".join(NOTE_LINES) + "\n").encode()
 PHOTO = bytes([0x89]) + b"PNG\r\n\x1a\n" + bytes(range(56))
 BACKUP = bytes((i * 7 + 3) & 0xFF for i in range(5000))
-DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), ("backup.tar", BACKUP))
-PREVIOUS_FILES = DATA_FILES[:2]
+EXACT_NAME = " " + '\\"' * 15 + " "
+EXACT_TEXT = b"exact path\n"
+DIRECTORIES = ('\\"' * 16,) * 7
+EXACT_PATH = "/".join((*DIRECTORIES, EXACT_NAME))
+EXACT_QUOTED = json.dumps(EXACT_PATH)
+assert len(EXACT_NAME) == 32 and len(EXACT_PATH) == 263
+DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), (EXACT_PATH, EXACT_TEXT), ("backup.tar", BACKUP))
+PREVIOUS_FILES = DATA_FILES[:3]
 
 FORBIDDEN = (
     "WOLFOS_NVME_ERROR",
@@ -148,6 +158,10 @@ HELP = (
     "previous check     check files in the previous generation",
     "export NAME copy a checked file over the console",
     "previous export NAME copy an older checked file",
+    "paths     list exact quoted paths and sizes",
+    'show-path "PATH" print an exact path from paths',
+    'export-path "PATH" copy an exact path from paths',
+    "previous paths / show-path / export-path select the older generation",
 )
 
 
@@ -163,7 +177,7 @@ def shown(lines: tuple[str, ...]) -> tuple[str, ...]:
 
 FILES_ANSWER = (
     *(f"{name}  {len(data)} bytes" for name, data in DATA_FILES),
-    f"3 files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
+    f"{len(DATA_FILES)} files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
     f"volume generation {WOLFFS_GENERATION}.",
 )
 SHOW_NOTE = (*shown(NOTE_LINES), f"(end of notes.txt, {len(NOTE)} bytes)")
@@ -173,24 +187,42 @@ SHOW_BACKUP = (
 )
 SHOW_MISSING = ("There is no file named diary.txt.",)
 CHECK_ANSWER = (
-    f"Checked 3 files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
+    f"Checked {len(DATA_FILES)} files, {sum(len(data) for _, data in DATA_FILES)} bytes, "
     f"volume generation {WOLFFS_GENERATION}: all match their checksums.",
 )
 PREVIOUS_NOTICE = "Requested previous generation only (read-only; may be out of date)."
 PREVIOUS_LIST = (
     PREVIOUS_NOTICE,
     *(f"{name}  {len(data)} bytes" for name, data in PREVIOUS_FILES),
-    f"2 files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
+    f"{len(PREVIOUS_FILES)} files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
     f"volume generation {PREVIOUS_GENERATION}.",
 )
 PREVIOUS_CHECK = (
     PREVIOUS_NOTICE,
-    f"Checked 2 files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
+    f"Checked {len(PREVIOUS_FILES)} files, {sum(len(data) for _, data in PREVIOUS_FILES)} bytes, "
     f"volume generation {PREVIOUS_GENERATION}: all match their checksums.",
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = "Type previous files, previous show NAME, previous check, or previous export NAME."
+PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", or previous export-path "PATH".'
+PATHS_ANSWER = (
+    *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in DATA_FILES),
+    FILES_ANSWER[-1],
+)
+PREVIOUS_PATHS = (
+    PREVIOUS_NOTICE,
+    *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in PREVIOUS_FILES),
+    PREVIOUS_LIST[-1],
+)
+EXACT_SHOW_COMMAND = f"show-path {EXACT_QUOTED}"
+EXACT_EXPORT_COMMAND = f"previous export-path {EXACT_QUOTED}"
+assert len(EXACT_SHOW_COMMAND) > 160 and len(EXACT_EXPORT_COMMAND) <= MAX_LINE
+EXACT_SHOW = ("exact path", f"(end of {EXACT_PATH}, {len(EXACT_TEXT)} bytes)")
+BAD_PATH_COMMAND = 'show-path "bad\\q"'
+BAD_PATH = ("Use a quoted path from paths (escape quotes and backslashes).",)
+
+
+
 def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
     crc = zlib.crc32(data)
     return (
@@ -207,6 +239,9 @@ TOO_LONG = "That line is too long. Type help to see the commands."
 CONSOLE_SCRIPT = (
     (b"help\r\n", "help", HELP),
     (b"files\r", "files", FILES_ANSWER),
+    (b"paths\r", "paths", PATHS_ANSWER),
+    ((EXACT_SHOW_COMMAND + "\r").encode(), EXACT_SHOW_COMMAND, EXACT_SHOW),
+    ((BAD_PATH_COMMAND + "\r").encode(), BAD_PATH_COMMAND, BAD_PATH),
     (b"show notes.txt\r", "show notes.txt", SHOW_NOTE),
     (b"show photo.png\r", "show photo.png", SHOW_PHOTO),
     (b"show backup.tar\r", "show backup.tar", SHOW_BACKUP),
@@ -214,6 +249,9 @@ CONSOLE_SCRIPT = (
     (b"check\r", "check", CHECK_ANSWER),
     (b"export backup.tar\r", "export backup.tar", export_lines("current", WOLFFS_GENERATION, BACKUP)),
     (b"previous files\r", "previous files", PREVIOUS_LIST),
+    (b"previous paths\r", "previous paths", PREVIOUS_PATHS),
+    ((EXACT_EXPORT_COMMAND + "\r").encode(), EXACT_EXPORT_COMMAND,
+     (PREVIOUS_NOTICE, *export_lines("previous", PREVIOUS_GENERATION, EXACT_TEXT))),
     (b"previous show notes.txt\r", "previous show notes.txt", PREVIOUS_NOTE),
     (b"previous show backup.tar\r", "previous show backup.tar", PREVIOUS_MISSING),
     (b"previous check\r", "previous check", PREVIOUS_CHECK),
@@ -226,7 +264,7 @@ CONSOLE_SCRIPT = (
     (b"Frobnicate\n", "Frobnicate", (UNKNOWN,)),
     ("\u00e7\r".encode(), "not_ascii=1", (UNKNOWN,)),
     (b"power off\r\n", "power off", (CONFIRM,)),
-    (b"x" * 70 + b"\r", "too_long=1", (TOO_LONG,)),
+    (b"x" * (MAX_LINE + 2) + b"\r", "too_long=1", (TOO_LONG,)),
     (b"POWER  OFF\r", "POWER  OFF", (CONFIRM,)),
     (b"poweroff\r", "poweroff", None),
 )
@@ -257,18 +295,29 @@ DATA_LINE = re.compile(
 
 def expected_data_reads() -> int:
     """Each data command mounts afresh: both superblock slots and the
-    directory. show then reads a file's blocks only if it fits SHOW_MAX
+    two-block directory. show then reads a file's blocks only if it fits SHOW_MAX
     and exists; check reads every file's blocks, whatever its size."""
-    mount = 3
+    mount = 4
     reads = 0
     for _, echoed, _ in CONSOLE_SCRIPT:
         previous = echoed.startswith("previous ")
         files = PREVIOUS_FILES if previous else DATA_FILES
         cmd = echoed.removeprefix("previous ") if previous else echoed
-        if cmd == "files":
+        if cmd in ("files", "paths"):
             reads += mount
         elif cmd == "check":
             reads += mount + sum(-(-len(data) // BLOCK) for _, data in files)
+        elif cmd.startswith(("show-path ", "export-path ")):
+            # Exact-path commands emitted by the fixed script; malformed
+            # escape syntax must not touch the disk.
+            try:
+                path = json.loads(cmd.split(" ", 1)[1])
+            except json.JSONDecodeError:
+                continue
+            reads += mount
+            data = dict(files).get(path)
+            if data is not None:
+                reads += (2 if cmd.startswith("export-path ") else 1) * -(-len(data) // BLOCK)
         elif cmd.startswith("show "):
             reads += mount
             data = dict(files).get(cmd[5:])
@@ -286,29 +335,40 @@ def wolffs_volume(blocks: int) -> bytes:
     """Two valid commits: slot 0 before backup.tar was added, slot 1
     newest. Their directories are disjoint; unchanged files share runs."""
     volume = bytearray(blocks * BLOCK)
-    directory = bytearray(BLOCK)
-    lba = 3
-    for index, (name, data) in enumerate(DATA_FILES):
+    directory = bytearray(2 * BLOCK)
+    # Seven directory entries followed by files, in directory order.
+    # Both commits have the deepest possible path; only the current one
+    # includes backup.tar. TREE=1 and length word=1 (two blocks).
+    for index, name in enumerate(DIRECTORIES):
+        entry_bytes = name.encode().ljust(32, b"\0") + struct.pack(
+            "<QQQIHBB", 0, index + 1, 0, 0, index, 1, 0)
+        directory[index * 64:(index + 1) * 64] = entry_bytes
+    lba = 4
+    for index, (path, data) in enumerate(DATA_FILES, start=len(DIRECTORIES)):
+        name = path.rsplit("/", 1)[-1]
+        parent = len(DIRECTORIES) if path == EXACT_PATH else 0
         count = -(-len(data) // BLOCK)
         entry_bytes = name.encode().ljust(32, b"\0") + struct.pack(
-            "<QQQI", len(data), lba, count, zlib.crc32(data)) + bytes(4)
+            "<QQQIHBB", len(data), lba, count, zlib.crc32(data), parent, 0, 0)
         directory[index * 64:(index + 1) * 64] = entry_bytes
         volume[lba * BLOCK:lba * BLOCK + len(data)] = data
         lba += count
-    assert lba < blocks
-    older_directory = bytearray(BLOCK)
-    older_directory[:len(PREVIOUS_FILES) * 64] = directory[:len(PREVIOUS_FILES) * 64]
-    volume[lba * BLOCK:(lba + 1) * BLOCK] = older_directory
+    assert lba + 2 <= blocks
+    older_count = len(DIRECTORIES) + len(PREVIOUS_FILES)
+    older_directory = bytearray(2 * BLOCK)
+    older_directory[:older_count * 64] = directory[:older_count * 64]
+    volume[lba * BLOCK:(lba + 2) * BLOCK] = older_directory
+    tree_word = (1 << 31) | 1
     older_head = WOLFFS_MAGIC + struct.pack(
-        "<QIIQQII", PREVIOUS_GENERATION, BLOCK, 0, blocks, lba,
-        zlib.crc32(older_directory), len(PREVIOUS_FILES))
+        "<QIIQQII", PREVIOUS_GENERATION, BLOCK, tree_word, blocks, lba,
+        zlib.crc32(older_directory), older_count)
     assert len(older_head) == 48
     older_head += struct.pack("<I", zlib.crc32(older_head))
     volume[:len(older_head)] = older_head
-    volume[2 * BLOCK:3 * BLOCK] = directory
+    volume[2 * BLOCK:4 * BLOCK] = directory
     head = WOLFFS_MAGIC + struct.pack(
-        "<QIIQQII", WOLFFS_GENERATION, BLOCK, 0, blocks, 2, zlib.crc32(bytes(directory)),
-        len(DATA_FILES))
+        "<QIIQQII", WOLFFS_GENERATION, BLOCK, tree_word, blocks, 2, zlib.crc32(directory),
+        len(DIRECTORIES) + len(DATA_FILES))
     assert len(head) == 48
     head += struct.pack("<I", zlib.crc32(head))
     volume[BLOCK:BLOCK + len(head)] = head
