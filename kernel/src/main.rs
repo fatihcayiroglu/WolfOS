@@ -793,6 +793,8 @@ mod acpi_layout;
 #[cfg_attr(not(feature = "acpi-reset-smoke"), allow(dead_code))]
 mod acpi_power;
 mod acpi_tables;
+mod aml;
+mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
 mod ecam_window;

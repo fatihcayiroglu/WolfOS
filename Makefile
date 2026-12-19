@@ -1373,6 +1373,10 @@ test:
 	$(OUT)/acpi_tables_tests
 	rustc --edition=2024 --test kernel/src/acpi_power.rs -o $(OUT)/acpi_power_tests
 	$(OUT)/acpi_power_tests
+	rustc --edition=2024 --test kernel/src/aml.rs -o $(OUT)/aml_tests
+	$(OUT)/aml_tests
+	rustc --edition=2024 --test kernel/src/pci_osc.rs -o $(OUT)/pci_osc_tests
+	$(OUT)/pci_osc_tests
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_poweroff_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_acpi_reset_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_shell_power_smoke.py' -v

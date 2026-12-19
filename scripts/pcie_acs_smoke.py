@@ -175,6 +175,25 @@ def validate_slots(output: str, expected: dict[str, tuple[str, str, str, str]]) 
 
 
 # (presence, hot_plug, link, removal) per root port.
+OSC_TABLE = "WOLFOS_ACPI_OSC_TABLE status=read revision=1 bridges=1 committed=0"
+OSC_PREFIX = ("WOLFOS_ACPI_OSC bridge=\\_SB_.PCI0 seg=0 buses=0-255 query=1 support=0x11"
+              " requested=0x11")
+# QEMU 8.2.2's q35 `_OSC` (`build_q35_osc_method`) grants everything asked
+# but native hot-plug while ACPI bridge hot-plug is on, and sets the
+# capabilities-masked bit; with it off, it grants both.
+OSC_ACPI_HOTPLUG = OSC_PREFIX + " status=0x11 granted=0x10 native_hotplug=0 committed=0"
+OSC_NATIVE = OSC_PREFIX + " status=0x1 granted=0x11 native_hotplug=1 committed=0"
+
+
+def validate_osc(output: str, expected: str) -> bool:
+    """The DSDT was read, its one host bridge was found, and its `_OSC`
+    query answered as expected, with nothing committed."""
+    lines = output.splitlines()
+    tables = [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_TABLE ")]
+    bridges = [line for line in lines if line.startswith("WOLFOS_ACPI_OSC ")]
+    return tables == [OSC_TABLE] and bridges == [expected]
+
+
 # The first machine: every port holds a device, but q35's ACPI bridge
 # hotplug leaves each slot looking empty with its link down.
 FULL_SLOTS = {"10": ("Empty", "1", "Inactive", "FunctionAnswers"),
@@ -250,6 +269,7 @@ def main() -> int:
             "ports": validate_ports(output),
             "paths": validate_paths(output),
             "slots": validate_slots(output, FULL_SLOTS),
+            "osc": validate_osc(output, OSC_ACPI_HOTPLUG),
             "exit": code == 33,
         }
         second = boot(iso, EMPTY_SLOT_DEVICES, tmp, "empty-slot")
@@ -259,6 +279,7 @@ def main() -> int:
         checks.update({
             "empty_slot_boot": "WOLFOS_BOOT_OK" in output,
             "empty_slot": validate_slots(output, EMPTY_SLOTS),
+            "empty_slot_osc": validate_osc(output, OSC_NATIVE),
             "empty_slot_exit": code == 33,
         })
         failed = [name for name, ok in checks.items() if not ok]
@@ -271,7 +292,9 @@ def main() -> int:
               " under q35's ACPI bridge hotplug every slot looks empty with its link down while"
               " its device answers; on a second machine with native slots the EDU slot reads"
               " Occupied with its link up, and the empty slot, link down, is still not taken as"
-              " proof of removal without a native hot-plug grant (no slot register written)")
+              " proof of removal without a native hot-plug grant (no slot register written);"
+              " the DSDT's _OSC query withholds native hot-plug on the first machine and offers"
+              " it on the second, and nothing is committed")
         return 0
 
 
