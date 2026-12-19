@@ -649,6 +649,9 @@ fn discover_inner(
                     || !crate::pcie_port_report::report(hhdm, memmap, &summary)
                     || !crate::driver_security::kernel_pci_config::report_endpoint_paths(
                         hhdm, memmap, &summary,
+                    )
+                    || !crate::driver_security::kernel_pci_config::report_slot_removals(
+                        hhdm, memmap, &summary,
                     ))
             {
                 return false;

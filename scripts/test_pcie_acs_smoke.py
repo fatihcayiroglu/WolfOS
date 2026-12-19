@@ -88,5 +88,73 @@ class PathReportTests(unittest.TestCase):
                 self.assertFalse(smoke.validate_paths(output))
 
 
+
+SLOT_LINES = [
+    "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Occupied removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOT bdf=00:12.0 secondary=3 presence=Occupied removal=FunctionAnswers slot_written=0",
+    "WOLFOS_PCIE_SLOTS bridges=3 reported=3 removed=0 slot_written=0",
+]
+FULL = GOOD + "\n".join(SLOT_LINES + [""])
+EMPTY_PORTS = [WITH, WITH.replace("00:10.0", "00:11.0").replace("buses=1-1", "buses=2-2")]
+EMPTY = "\n".join(["WOLFOS_BOOT_START", *EMPTY_PORTS,
+                   "WOLFOS_PCIE_SLOT bdf=00:10.0 secondary=1 presence=Occupied removal=FunctionAnswers slot_written=0",
+                   "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=Removed slot_written=0",
+                   "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0", ""])
+
+
+class SlotReportTests(unittest.TestCase):
+    def test_the_qemu_slot_reports_pass(self):
+        self.assertTrue(smoke.validate_slots(FULL, smoke.FULL_SLOTS))
+        self.assertTrue(smoke.validate_slots(EMPTY, smoke.EMPTY_SLOTS))
+
+    def test_the_machines_are_not_interchangeable(self):
+        self.assertFalse(smoke.validate_slots(FULL, smoke.EMPTY_SLOTS))
+        self.assertFalse(smoke.validate_slots(EMPTY, smoke.FULL_SLOTS))
+
+    def test_any_slot_mismatch_fails(self):
+        empty_line = "WOLFOS_PCIE_SLOT bdf=00:11.0 secondary=2 presence=Empty removal=Removed slot_written=0"
+        empty_summary = "WOLFOS_PCIE_SLOTS bridges=2 reported=2 removed=1 slot_written=0"
+        for output in (
+            # The empty slot read as occupied, or its function not proven gone.
+            EMPTY.replace("presence=Empty", "presence=Occupied"),
+            EMPTY.replace("removal=Removed", "removal=SlotOccupied"),
+            EMPTY.replace("removal=Removed", "removal=Unprovable"),
+            EMPTY.replace("removal=Removed", "removal=Unnumbered"),
+            EMPTY.replace("presence=Empty", "presence=NoSlot"),
+            # The occupied slot read as empty or its device not answering.
+            EMPTY.replace("presence=Occupied", "presence=Empty"),
+            EMPTY.replace("removal=FunctionAnswers", "removal=Removed"),
+            # A register written, a line lost or repeated, a wrong count.
+            EMPTY.replace(empty_line, empty_line.replace("slot_written=0", "slot_written=1")),
+            EMPTY.replace(empty_summary, empty_summary.replace("slot_written=0", "slot_written=1")),
+            EMPTY.replace(empty_line + "\n", ""),
+            EMPTY + empty_line + "\n",
+            EMPTY.replace(empty_summary, empty_summary.replace("removed=1", "removed=0")),
+            EMPTY.replace(empty_summary, empty_summary.replace("bridges=2", "bridges=3")),
+            EMPTY + empty_summary + "\n",
+            EMPTY.replace(empty_summary + "\n", ""),
+            EMPTY + "WOLFOS_PCIE_SLOT_ERROR mapping_rollback\n",
+            # The slot's secondary bus is not the one its port forwards.
+            EMPTY.replace("secondary=2", "secondary=1"),
+            EMPTY.replace("secondary=2", "secondary=3"),
+            EMPTY.replace("secondary=1", "secondary=0").replace("buses=1-1", "buses=0-0"),
+            # A port line missing or repeated.
+            EMPTY.replace(EMPTY_PORTS[1] + "\n", ""),
+            EMPTY + EMPTY_PORTS[0] + "\n",
+            # A slot line for another bridge.
+            EMPTY.replace("bdf=00:11.0 secondary", "bdf=00:12.0 secondary"),
+        ):
+            with self.subTest(output=output):
+                self.assertFalse(smoke.validate_slots(output, smoke.EMPTY_SLOTS))
+
+    def test_the_second_machine_has_one_empty_root_port_with_a_slot(self):
+        devices = smoke.EMPTY_SLOT_DEVICES
+        ports = [devices[i + 1] for i in range(0, len(devices), 2) if devices[i + 1].startswith("pcie-root-port")]
+        self.assertEqual(len(ports), 2)
+        self.assertTrue(all("slot=" in port and "hotplug=off" not in port for port in ports))
+        self.assertEqual([d for d in devices if d.startswith("edu")], ["edu,bus=rp0,addr=0"])
+        self.assertFalse(any("bus=rp1" in d for d in devices))
+
 if __name__ == "__main__":
     unittest.main()

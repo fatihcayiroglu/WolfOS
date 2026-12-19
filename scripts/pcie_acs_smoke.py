@@ -23,10 +23,21 @@ capability (hw/virtio/virtio-pci.c, saved under refs/qemu-v8.2.2/),
 and QEMU never sets Phantom Functions, so the kernel must read its
 Device Control as `phantom=disabled`. The EDUs are conventional PCI
 and must read as `phantom=conventional` (ADR-0137).
+
+Each boot also reports every bridge's slot and what the removal check
+(ADR-0196) decides for device 0 on its secondary bus (ADR-0239). QEMU
+8.2.2 gives its root port a slot (`pcie_cap_slot_init`, which sets "Slot
+implemented") and sets Presence Detect State when a device is plugged at
+machine creation (`pcie_cap_slot_plug_cb`); an empty port's state stays
+clear. So on the first machine every slot reads `Occupied` and each
+device answers. A second machine with one EDU port and one empty port
+must read the empty slot `Empty` and prove its bus's function removed,
+and nothing writes Slot Control or Slot Status.
 """
 from __future__ import annotations
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -113,6 +124,82 @@ def validate_paths(output: str) -> bool:
             and not any(line.startswith("WOLFOS_PCIE_PATH_ERROR") for line in lines))
 
 
+SLOT = re.compile(
+    r"WOLFOS_PCIE_SLOT bdf=00:(1[0-2])\.0 secondary=(\d+) presence=(\w+) removal=(\w+) slot_written=0"
+)
+
+
+def validate_slots(output: str, expected: dict[str, tuple[str, str]]) -> bool:
+    """One slot line per bridge, by device number: its presence and the
+    removal check's answer as expected, on the secondary bus its port
+    line reports, and a summary that counts the removed functions."""
+    lines = output.splitlines()
+    ports = {}
+    for line in lines:
+        match = re.fullmatch(r"WOLFOS_PCIE_PORT bdf=00:(1[0-2])\.0 buses=(\d+)-(\d+) .*", line)
+        if match:
+            if match.group(1) in ports:
+                return False
+            ports[match.group(1)] = int(match.group(2))
+    slots = [line for line in lines if line.startswith("WOLFOS_PCIE_SLOT ")]
+    found = {}
+    for match in map(SLOT.fullmatch, slots):
+        if not match or match.group(1) in found:
+            return False
+        found[match.group(1)] = (int(match.group(2)), match.group(3), match.group(4))
+    if set(found) != set(expected) or set(ports) != set(expected):
+        return False
+    for device, (presence, removal) in expected.items():
+        secondary, got_presence, got_removal = found[device]
+        if not 1 <= secondary == ports[device] or (got_presence, got_removal) != (presence, removal):
+            return False
+    if len({secondary for secondary, _, _ in found.values()}) != len(found):
+        return False
+    removed = sum(removal == "Removed" for _, removal in expected.values())
+    summary = (f"WOLFOS_PCIE_SLOTS bridges={len(expected)} reported={len(expected)}"
+               f" removed={removed} slot_written=0")
+    return ([line for line in lines if line.startswith("WOLFOS_PCIE_SLOTS ")] == [summary]
+            and not any(line.startswith("WOLFOS_PCIE_SLOT_ERROR") for line in lines))
+
+
+# The first machine: every port holds a device.
+FULL_SLOTS = {"10": ("Occupied", "FunctionAnswers"),
+              "11": ("Occupied", "FunctionAnswers"),
+              "12": ("Occupied", "FunctionAnswers")}
+# The second machine: an EDU behind 00:10.0 and nothing behind 00:11.0.
+EMPTY_SLOT_DEVICES = [
+    "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=0x10",
+    "-device", "edu,bus=rp0,addr=0",
+    "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11",
+]
+EMPTY_SLOTS = {"10": ("Occupied", "FunctionAnswers"), "11": ("Empty", "Removed")}
+
+
+def boot(iso: pathlib.Path, devices: list[str], tmp: str, name: str) -> tuple[str, int] | None:
+    """Boot one machine; its serial output and exit code, or None on a
+    timeout (after printing what it wrote)."""
+    log = pathlib.Path(tmp) / f"{name}.log"
+    cmd = [
+        "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-vga", "std",
+        *devices,
+        "-cdrom", str(iso), "-boot", "d",
+        "-serial", f"file:{log}", "-display", "none", "-no-reboot",
+        "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    ]
+    try:
+        run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45, check=False)
+    except subprocess.TimeoutExpired:
+        print(f"FAIL: QEMU ({name}) did not reach smoke-exit in 45 seconds")
+        if log.exists():
+            print(log.read_text(errors="replace"))
+        return None
+    output = log.read_text(errors="replace") if log.exists() else ""
+    print(output)
+    if run.returncode != 33:
+        print(run.stderr.decode(errors="replace"))
+    return output, run.returncode
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: pcie_acs_smoke.py path/to/wolfos-smoke.iso")
@@ -121,50 +208,51 @@ def main() -> int:
     if not iso.is_file():
         print(f"ERROR: ISO not found: {iso}")
         return 2
+    if shutil.which("qemu-system-x86_64") is None:
+        print("FAIL: qemu-system-x86_64 missing")
+        return 2
     with tempfile.TemporaryDirectory(prefix="wolfos-pcie-acs-") as tmp:
-        log = pathlib.Path(tmp) / "serial.log"
-        cmd = [
-            "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-vga", "std",
+        devices = [
             "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=0x10",
             "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11,disable-acs=on",
             "-device", "edu,bus=rp0,addr=0",
             "-device", "edu,bus=rp1,addr=0",
             "-device", "pcie-root-port,id=rp2,chassis=3,slot=3,addr=0x12",
             "-device", "virtio-rng-pci,bus=rp2,addr=0",
-            "-cdrom", str(iso), "-boot", "d",
-            "-serial", f"file:{log}", "-display", "none", "-no-reboot",
-            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
         ]
-        try:
-            run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45, check=False)
-        except subprocess.TimeoutExpired:
-            print("FAIL: QEMU did not reach smoke-exit in 45 seconds")
-            if log.exists():
-                print(log.read_text(errors="replace"))
+        first = boot(iso, devices, tmp, "serial")
+        if first is None:
             return 1
-        except FileNotFoundError:
-            print("FAIL: qemu-system-x86_64 missing")
-            return 2
-        output = log.read_text(errors="replace") if log.exists() else ""
-        print(output)
+        output, code = first
         checks = {
             "boot": "WOLFOS_BOOT_OK" in output,
             "ecam_probe": validate_ecam_probe(output),
             "mcfg_ownership": validate_mcfg_ownership(output, 0),
             "ports": validate_ports(output),
             "paths": validate_paths(output),
-            "exit": run.returncode == 33,
+            "slots": validate_slots(output, FULL_SLOTS),
+            "exit": code == 33,
         }
+        second = boot(iso, EMPTY_SLOT_DEVICES, tmp, "empty-slot")
+        if second is None:
+            return 1
+        output, code = second
+        checks.update({
+            "empty_slot_boot": "WOLFOS_BOOT_OK" in output,
+            "empty_slot": validate_slots(output, EMPTY_SLOTS),
+            "empty_slot_exit": code == 33,
+        })
         failed = [name for name, ok in checks.items() if not ok]
         if failed:
             print(f"FAIL: {failed}")
-            print(run.stderr.decode(errors="replace"))
             return 1
         print("PASS: ECAM port report matches QEMU's root-port ACS emulation (no ACS written);"
               " the kernel path check refuses every bridged endpoint for its port's reason,"
-              " and reads phantom functions disabled on the PCI Express endpoint")
+              " and reads phantom functions disabled on the PCI Express endpoint;"
+              " every occupied slot reads Occupied with its device answering, and on a second"
+              " machine the empty slot reads Empty and its bus's function is proven removed"
+              " (no slot register written)")
         return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
