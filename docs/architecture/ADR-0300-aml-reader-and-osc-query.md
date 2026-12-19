@@ -31,7 +31,9 @@ Two new modules, both pure and host-tested:
     ThermalZone.
     - Definitions inside a namespace-level `If`/`Else` are skipped and
       reported as skipped, because whether they exist depends on
-      evaluation.
+      evaluation. An `Else` with no `If` before it is an error.
+    - An OperationRegion's offset and length must be constants. A name
+      there could be a method call whose arguments the walk cannot size.
     - Any other opcode, a length that overruns, or a malformed name ends
       the walk with an error. A table that cannot be read whole is not
       used.
@@ -43,20 +45,26 @@ Two new modules, both pure and host-tested:
     - reading an integer Name only through a caller-given lookup.
   - The evaluator refuses everything else, including:
     - a store to anything but a Local, an Arg or a field this method
-      created over a buffer;
+      created over a buffer, and a store of a buffer to a Local or an Arg
+      (AML copies the buffer there; this evaluator would share it, so it
+      refuses);
     - operation region and field unit access;
     - method calls, While, Notify, Mutex and Sleep.
 
     Any refusal is `Unsupported`, and the result is not used. Execution
-    is bounded to 4096 steps, a nesting depth of 32, 8 buffers of 64 bytes
-    and 8 fields.
+    is bounded to 4096 steps, 8 buffers of 64 bytes and 8 fields. Blocks
+    and expressions each nest at most 32 deep, so a method cannot exhaust
+    the kernel stack. No operand may read past its enclosing package, and
+    a block must end exactly at its package's end. Malformed AML is an
+    error, never a panic.
 - `pci_osc`: host bridges and the `_OSC` query.
   - `host_bridges` finds every device whose `_HID` or `_CID` Name is
     `PNP0A08` or `PNP0A03`. It reads its `_SEG` (0 when absent) and the
     one bus-number descriptor of its `_CRS` resource template. A `_SEG`
     or `_CRS` that is a method, or a template without exactly one bus
     range, makes the bridge unusable, because those values would need
-    evaluation.
+    evaluation. So does a second declaration of `_SEG`, `_CRS` or `_OSC`
+    under the same bridge.
   - `query_osc` evaluates the bridge's `_OSC` with:
     - the PCI host bridge UUID `33DB4D5B-1FF7-401C-9657-7441C03DD766`;
     - revision 1;
@@ -68,8 +76,12 @@ Two new modules, both pure and host-tested:
       kernel does. Nothing else is claimed.
     - Control requested: native PCI Express hot-plug and the PCI Express
       capability, as Linux requests them together.
-    - Native hot-plug is offered only when no error bit is set and both
-      requested controls come back.
+    - Native hot-plug is offered only when both requested controls come
+      back and no status bit is set but the query flag and the
+      capabilities-masked bit. Linux's `acpi_run_osc` treats every other
+      bit as an error, and so does this kernel, unknown bits included.
+    - The returned buffer must be exactly the twelve bytes given, as
+      Linux requires.
 
 Values come from these sources (Linux 6.12, ACPICA, under
 `refs/linux-v6.12/`):
@@ -116,7 +128,11 @@ capabilities-masked bit when it drops something requested.
   - QEMU's `_OSC` answering as above for both settings;
   - refusal of every construct outside the subset, including a store to
     a global name, as much firmware's `_OSC` does;
-  - bounded execution.
+  - bounded execution, including 4000 nested expressions refused within
+    the nesting bound on a 2 MiB stack;
+  - errors, not panics, on operands that overrun their package; an
+    independent review's fuzzing of the evaluator (3 million random
+    method bodies) found no panic after these fixes.
 - Proves in QEMU, once CI passes: the kernel reads QEMU's real DSDT
   whole, finds PCI0 and its bus range, and evaluates its `_OSC` to the
   answer QEMU's source predicts, on both machines.

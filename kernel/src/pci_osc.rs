@@ -33,13 +33,8 @@ pub const PCI_HOST_BRIDGE_UUID: [u8; 16] =
 
 /// First capability dword, input: `OSC_QUERY_ENABLE`.
 pub const OSC_QUERY_ENABLE: u32 = 0x0000_0001;
-/// First capability dword, output errors: `OSC_REQUEST_ERROR`,
-/// `OSC_INVALID_UUID_ERROR`, `OSC_INVALID_REVISION_ERROR`.
-pub const OSC_ERRORS: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008;
 /// First capability dword, output: `OSC_CAPABILITIES_MASK_ERROR`, some
-/// requested control was not granted. The boot report prints it within
-/// the status dword.
-#[cfg_attr(not(test), allow(dead_code))]
+/// requested control was not granted.
 pub const OSC_CAPABILITIES_MASKED: u32 = 0x0000_0010;
 /// Support dword: `OSC_PCI_EXT_CONFIG_SUPPORT` (this kernel reads
 /// extended configuration through ECAM) and `OSC_PCI_MSI_SUPPORT` (it
@@ -69,6 +64,8 @@ pub enum BridgeRefusal {
     /// The bridge has no `_OSC` method, or one with other than four
     /// arguments.
     NoOsc,
+    /// `_SEG`, `_CRS` or `_OSC` is declared more than once under it.
+    Duplicate,
 }
 
 /// One host bridge the DSDT declares.
@@ -110,11 +107,16 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
         let mut segment: Option<Result<u16, BridgeRefusal>> = None;
         let mut crs: Option<Option<(u8, u8)>> = None;
         let mut osc: Option<Option<&[u8]>> = None;
+        let mut seen = [0usize; 3];
         for_each_object(aml, &mut |object_path, object| {
             if object_path.parent() != Some(*path) {
                 return Walk::Continue;
             }
-            match (object_path.last().unwrap_or([0; 4]), object) {
+            let id = object_path.last().unwrap_or([0; 4]);
+            for (n, name) in [*b"_SEG", *b"_CRS", *b"_OSC"].iter().enumerate() {
+                seen[n] += usize::from(id == *name);
+            }
+            match (id, object) {
                 (id, Object::Name(data)) if id == *b"_SEG" => {
                     segment = Some(
                         name_integer(data)
@@ -133,6 +135,11 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
             Walk::Continue
         })?;
         let usable = (|| {
+            // A later declaration would replace an earlier one, or be an
+            // error; either way the value is not certain.
+            if seen.iter().any(|&count| count > 1) {
+                return Err(BridgeRefusal::Duplicate);
+            }
             let segment = segment.unwrap_or(Ok(0))?;
             let buses = crs.flatten().ok_or(BridgeRefusal::BusRange)?;
             let osc = osc.flatten().ok_or(BridgeRefusal::NoOsc)?;
@@ -154,10 +161,13 @@ pub struct OscAnswer {
 
 impl OscAnswer {
     /// Whether the firmware would hand this kernel native PCI Express
-    /// hot-plug and the PCI Express capability: no error bit, and both
-    /// control bits granted.
+    /// hot-plug and the PCI Express capability: both control bits granted,
+    /// and no status bit set but the query flag and the capabilities-masked
+    /// bit, which a query may return (Linux 6.12 `acpi_run_osc` treats every
+    /// other bit as an error). An unknown bit is an error here too.
     pub fn native_hotplug(&self) -> bool {
-        self.status & OSC_ERRORS == 0 && self.granted & OSC_REQUESTED == OSC_REQUESTED
+        self.status & !(OSC_QUERY_ENABLE | OSC_CAPABILITIES_MASKED) == 0
+            && self.granted & OSC_REQUESTED == OSC_REQUESTED
     }
 }
 
@@ -166,7 +176,8 @@ impl OscAnswer {
 pub enum OscError {
     /// The method could not be evaluated within the evaluator's subset.
     Aml(AmlError),
-    /// It returned something other than a buffer of three dwords or more.
+    /// It returned something other than a buffer of exactly the three
+    /// dwords given (Linux refuses any other length).
     Shape,
 }
 
@@ -191,7 +202,7 @@ pub fn query_osc(
     frame.set_arg(3, buffer);
     let returned = evaluate(&mut frame, osc_body, lookup).map_err(OscError::Aml)?;
     let bytes = frame.buffer(returned).ok_or(OscError::Shape)?;
-    if bytes.len() < 12 {
+    if bytes.len() != 12 {
         return Err(OscError::Shape);
     }
     let dword = |n: usize| u32::from_le_bytes(bytes[4 * n..4 * n + 4].try_into().unwrap());
@@ -207,7 +218,11 @@ mod tests {
     /// QEMU 8.2.2's q35 `_OSC` (`build_q35_osc_method` in
     /// `hw/i386/acpi-build.c`), encoded as its AML builder does.
     fn qemu_q35_osc(native_hotplug: bool) -> Vec<u8> {
-        let cdw = |n: &str, offset: u8| cat(&[vec![0x8a, 0x6b, 0x0a, offset], seg(n)]);
+        // QEMU's `aml_int(0)` is ZeroOp; other offsets are BytePrefix.
+        let cdw = |n: &str, offset: u8| {
+            let index = if offset == 0 { vec![0x00] } else { vec![0x0a, offset] };
+            cat(&[vec![0x8a, 0x6b], index, seg(n)])
+        };
         let mask = 0x1e | u8::from(native_hotplug);
         let uuid = cat(&[vec![0x11], pkg(cat(&[vec![0x0a, 0x10], PCI_HOST_BRIDGE_UUID.to_vec()]))]);
         let inner = cat(&[
@@ -283,6 +298,9 @@ mod tests {
             (0x0000_0002, OSC_REQUESTED),
             (0x0000_0004, OSC_REQUESTED),
             (0x0000_0008, OSC_REQUESTED),
+            // An unknown status bit is an error, not ignored.
+            (0x0000_0020, OSC_REQUESTED),
+            (0x8000_0000, OSC_REQUESTED),
             (0, OSC_NATIVE_HOTPLUG),
             (0, OSC_PCIE_CAPABILITY),
             (0, 0),
@@ -307,6 +325,8 @@ mod tests {
         assert_eq!(query_osc(&[0xa4, 0x01], false, &mut |_| None), Err(OscError::Shape));
         let short = cat(&[vec![0xa4], buffer(&[0; 8])]);
         assert_eq!(query_osc(&short, false, &mut |_| None), Err(OscError::Shape));
+        let long = cat(&[vec![0xa4], buffer(&[0; 16])]);
+        assert_eq!(query_osc(&long, false, &mut |_| None), Err(OscError::Shape));
         // A wrong UUID compare leaves the else branch: invalid UUID set.
         let mut other = qemu_q35_osc(true);
         let at = other.windows(4).position(|w| w == [0x5b, 0x4d, 0xdb, 0x33]).unwrap();
@@ -329,7 +349,12 @@ mod tests {
         assert_eq!(usable(bridge(cat(&[osc.clone(), method("_CRS", 0, vec![0xa4, 0x00])]))), Err(BridgeRefusal::BusRange));
         assert_eq!(usable(bridge(osc.clone())), Err(BridgeRefusal::BusRange));
         assert_eq!(usable(bridge(crs_name.clone())), Err(BridgeRefusal::NoOsc));
-        assert_eq!(usable(bridge(cat(&[method("_OSC", 3, vec![]), crs_name]))), Err(BridgeRefusal::NoOsc));
+        assert_eq!(usable(bridge(cat(&[method("_OSC", 3, vec![]), crs_name.clone()]))), Err(BridgeRefusal::NoOsc));
+        // A second declaration of any of the three is not trusted.
+        for extra in [crs_name.clone(), osc.clone(), name("_SEG", vec![0x00])] {
+            let twice = cat(&[osc.clone(), crs_name.clone(), name("_SEG", vec![0x00]), extra]);
+            assert_eq!(usable(bridge(twice)), Err(BridgeRefusal::Duplicate));
+        }
         // A device that is not a host bridge is not reported; one named by
         // _CID only is; a table that cannot be walked is an error.
         let other = scope(&["_SB"], true, device("ISA0", name("_HID", dword(eisa_id(b"PNP0A05")))));

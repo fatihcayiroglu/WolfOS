@@ -218,6 +218,9 @@ fn name_string(aml: &[u8], at: usize) -> Result<(NameString, usize), AmlError> {
         }
         MULTI_NAME_PREFIX => {
             let count = usize::from(byte(aml, i + 1)?);
+            if count == 0 {
+                return Err(AmlError::BadName);
+            }
             i += 2;
             count
         }
@@ -312,12 +315,13 @@ fn data_object_len(aml: &[u8], at: usize, limit: usize) -> Result<usize, AmlErro
 }
 
 /// A TermArg that a namespace-level object carries (a region's offset or
-/// length): a constant or a name. Returns its length.
+/// length). Only a constant is read: a name could be a method call whose
+/// arguments follow, which this walk cannot size. Returns its length.
 fn simple_term_len(aml: &[u8], at: usize) -> Result<usize, AmlError> {
-    if let Some((_, used)) = const_integer(aml, at)? {
-        return Ok(used);
+    match const_integer(aml, at)? {
+        Some((_, used)) => Ok(used),
+        None => Err(AmlError::Unsupported),
     }
-    Ok(name_string(aml, at)?.1)
 }
 
 /// One object the namespace walk found.
@@ -419,10 +423,14 @@ fn walk_terms<'a>(
                 }
                 at += 1 + first + second;
             }
-            IF_OP | ELSE_OP => {
+            IF_OP => {
                 // A conditional definition: whether its names exist
-                // depends on evaluation, so none of them is reported.
-                let (block_end, _) = package_end(aml, at + 1, end)?;
+                // depends on evaluation, so none of them is reported, nor
+                // those of an Else that follows it.
+                let (mut block_end, _) = package_end(aml, at + 1, end)?;
+                if block_end < end && byte(aml, block_end)? == ELSE_OP {
+                    block_end = package_end(aml, block_end + 1, end)?.0;
+                }
                 *skipped = true;
                 at = block_end;
             }
@@ -736,13 +744,14 @@ fn block(
     if depth > MAX_NESTING {
         return Err(AmlError::Limit);
     }
+    let aml = aml.get(..end).ok_or(AmlError::Truncated)?;
     while at < end {
         frame.step()?;
         let op = byte(aml, at)?;
         match op {
             IF_OP => {
                 let (if_end, used) = package_end(aml, at + 1, end)?;
-                let (predicate, pred_len) = term(frame, aml, at + 1 + used, if_end, lookup)?;
+                let (predicate, pred_len) = term(frame, aml, at + 1 + used, if_end, depth, lookup)?;
                 let taken = frame.integer(predicate)? != 0;
                 let mut next = if_end;
                 let else_block = if byte(aml, if_end).ok() == Some(ELSE_OP) && if_end < end {
@@ -765,13 +774,13 @@ fn block(
                 at = next;
             }
             RETURN_OP => {
-                let (value, _) = term(frame, aml, at + 1, end, lookup)?;
+                let (value, _) = term(frame, aml, at + 1, end, depth, lookup)?;
                 return Ok(Flow::Return(value));
             }
             NOOP_OP => at += 1,
             CREATE_DWORD_FIELD_OP => {
-                let (source, a) = term(frame, aml, at + 1, end, lookup)?;
-                let (index, b) = term(frame, aml, at + 1 + a, end, lookup)?;
+                let (source, a) = term(frame, aml, at + 1, end, depth, lookup)?;
+                let (index, b) = term(frame, aml, at + 1 + a, end, depth, lookup)?;
                 let (name, c) = name_string(aml, at + 1 + a + b)?;
                 let Value::Buffer(buffer) = source else {
                     return Err(AmlError::Fatal);
@@ -790,10 +799,13 @@ fn block(
             }
             _ => {
                 // An expression used as a statement: its result is dropped.
-                let (_, used) = term(frame, aml, at, end, lookup)?;
+                let (_, used) = term(frame, aml, at, end, depth, lookup)?;
                 at += used;
             }
         }
+    }
+    if at != end {
+        return Err(AmlError::Truncated);
     }
     Ok(Flow::Next)
 }
@@ -824,6 +836,9 @@ fn target(frame: &Frame, aml: &[u8], at: usize) -> Result<(Target, usize), AmlEr
 fn store(frame: &mut Frame, value: Value, target: &Target) -> Result<(), AmlError> {
     match *target {
         Target::None => Ok(()),
+        // A buffer stored to a Local or Arg is a copy in AML; this
+        // evaluator shares storage, so it refuses rather than alias.
+        Target::Local(_) | Target::Arg(_) if matches!(value, Value::Buffer(_)) => Err(AmlError::Unsupported),
         Target::Local(n) => {
             frame.locals[n] = Some(value);
             Ok(())
@@ -847,9 +862,16 @@ fn term(
     aml: &[u8],
     at: usize,
     end: usize,
+    depth: usize,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
 ) -> Result<(Value, usize), AmlError> {
+    // Expressions nest by recursion, so they are bounded like blocks.
+    if depth > MAX_NESTING {
+        return Err(AmlError::Limit);
+    }
     frame.step()?;
+    // Nothing an operand reads may lie past the enclosing package.
+    let aml = aml.get(..end).ok_or(AmlError::Truncated)?;
     if let Some((value, used)) = const_integer(aml, at)? {
         return Ok((Value::Integer(frame.mask(value)), used));
     }
@@ -865,20 +887,20 @@ fn term(
         }
         BUFFER_OP => {
             let (buffer_end, used) = package_end(aml, at + 1, end)?;
-            let (size, size_len) = term(frame, aml, at + 1 + used, buffer_end, lookup)?;
+            let (size, size_len) = term(frame, aml, at + 1 + used, buffer_end, depth + 1, lookup)?;
             let size = usize::try_from(frame.integer(size)?).map_err(|_| AmlError::Limit)?;
-            let init = &aml[at + 1 + used + size_len..buffer_end];
+            let init = aml.get(at + 1 + used + size_len..buffer_end).ok_or(AmlError::Truncated)?;
             Ok((frame.new_buffer(size.max(init.len()), init)?, buffer_end - at))
         }
         STORE_OP => {
-            let (value, a) = term(frame, aml, at + 1, end, lookup)?;
+            let (value, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
             let (target, b) = target(frame, aml, at + 1 + a)?;
             store(frame, value, &target)?;
             Ok((value, 1 + a + b))
         }
         AND_OP | OR_OP => {
-            let (left, a) = term(frame, aml, at + 1, end, lookup)?;
-            let (right, b) = term(frame, aml, at + 1 + a, end, lookup)?;
+            let (left, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
+            let (right, b) = term(frame, aml, at + 1 + a, end, depth + 1, lookup)?;
             let (target, c) = target(frame, aml, at + 1 + a + b)?;
             let (left, right) = (frame.integer(left)?, frame.integer(right)?);
             let value = Value::Integer(if op == AND_OP { left & right } else { left | right });
@@ -886,26 +908,26 @@ fn term(
             Ok((value, 1 + a + b + c))
         }
         NOT_OP => {
-            let (operand, a) = term(frame, aml, at + 1, end, lookup)?;
+            let (operand, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
             let (target, b) = target(frame, aml, at + 1 + a)?;
             let value = Value::Integer(frame.mask(!frame.integer(operand)?));
             store(frame, value, &target)?;
             Ok((value, 1 + a + b))
         }
         LNOT_OP => {
-            let (operand, a) = term(frame, aml, at + 1, end, lookup)?;
+            let (operand, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
             Ok((logical(frame, frame.integer(operand)? == 0), 1 + a))
         }
         LAND_OP | LOR_OP => {
-            let (left, a) = term(frame, aml, at + 1, end, lookup)?;
-            let (right, b) = term(frame, aml, at + 1 + a, end, lookup)?;
+            let (left, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
+            let (right, b) = term(frame, aml, at + 1 + a, end, depth + 1, lookup)?;
             let (left, right) = (frame.integer(left)? != 0, frame.integer(right)? != 0);
             let result = if op == LAND_OP { left && right } else { left || right };
             Ok((logical(frame, result), 1 + a + b))
         }
         LEQUAL_OP => {
-            let (left, a) = term(frame, aml, at + 1, end, lookup)?;
-            let (right, b) = term(frame, aml, at + 1 + a, end, lookup)?;
+            let (left, a) = term(frame, aml, at + 1, end, depth + 1, lookup)?;
+            let (right, b) = term(frame, aml, at + 1 + a, end, depth + 1, lookup)?;
             let equal = match (left, right) {
                 (Value::Integer(l), Value::Integer(r)) => l == r,
                 (Value::Buffer(_), Value::Buffer(_)) => frame.buffer(left) == frame.buffer(right),
@@ -921,10 +943,10 @@ fn term(
             }
             // A namespace Name holding an integer may be read. A method
             // call or any other object is not evaluated.
-            let value = lookup(&name.segments[..name.count]).ok_or(AmlError::Unsupported)?;
             if name.root || name.parents != 0 {
                 return Err(AmlError::Unsupported);
             }
+            let value = lookup(&name.segments[..name.count]).ok_or(AmlError::Unsupported)?;
             Ok((Value::Integer(frame.mask(value)), used))
         }
     }
@@ -1255,6 +1277,92 @@ mod tests {
         let mut frame = Frame::new(true);
         let body = cat(&[vec![0xa4], seg("SUPP")]);
         assert_eq!(evaluate(&mut frame, &body, &mut |name| (name == [*b"SUPP"]).then_some(9)), Ok(Value::Integer(9)));
+    }
+
+    #[test]
+    fn malformed_operands_are_errors_not_panics() {
+        // A Buffer whose size operand runs past its package.
+        assert_eq!(run(&[0xa4, 0x11, 0x02, 0x0c, 0, 0, 0, 0], &mut Frame::new(true)), Err(AmlError::Truncated));
+        // An If whose body ends before its last statement's operand.
+        assert_eq!(run(&[0xa0, 0x03, 0x01, 0xa4, 0x0a, 0x2a], &mut Frame::new(true)), Err(AmlError::Truncated));
+        // A method body that ends inside an operand.
+        assert_eq!(run(&[0x7b, 0x01], &mut Frame::new(true)), Err(AmlError::Truncated));
+        // A MultiNamePrefix with no segments.
+        assert_eq!(objects(&[0x08, 0x2f, 0x00, 0x0a, 0x05]).err(), Some(AmlError::BadName));
+        // A region whose offset is a name (perhaps a call) is not sized.
+        let region = cat(&[vec![0x5b, 0x80], seg("REG0"), vec![0x00], seg("BASE"), vec![0x0a, 0x10]]);
+        assert_eq!(objects(&region).err(), Some(AmlError::Unsupported));
+        // An Else with no If before it.
+        assert_eq!(objects(&else_(vec![])).err(), Some(AmlError::Unsupported));
+    }
+
+    #[test]
+    fn deep_expressions_stop_at_the_nesting_bound() {
+        // Without the bound, 4000 nested LNot would need far more than a
+        // 2 MiB stack even in an unoptimized build (400 overflowed the
+        // kernel's 128 KiB in an optimized one).
+        let mut body = vec![0xa4];
+        body.extend(vec![0x92; 4000]);
+        body.push(0x01);
+        let result = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || run(&body, &mut Frame::new(true)))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(result, Err(AmlError::Limit));
+        // Within the bound it evaluates.
+        let mut body = vec![0xa4];
+        body.extend(vec![0x92; 20]);
+        body.push(0x01);
+        assert_eq!(run(&body, &mut Frame::new(true)), Ok(Value::Integer(u64::MAX)));
+    }
+
+    #[test]
+    fn a_buffer_is_never_shared_between_names() {
+        let mut frame = Frame::new(true);
+        let arg = frame.new_buffer(4, &[]).unwrap();
+        frame.set_arg(3, arg);
+        // Store (Arg3, Local0) would copy in AML; refused here.
+        assert_eq!(run(&[0x70, 0x6b, 0x60], &mut frame), Err(AmlError::Unsupported));
+        // An integer stores as before.
+        assert_eq!(run(&[0x70, 0x0a, 0x07, 0x60, 0xa4, 0x60], &mut Frame::new(true)), Ok(Value::Integer(7)));
+    }
+
+    #[test]
+    fn the_namespace_forms_firmware_uses_are_sized_right() {
+        // Processor (CPU0, 1, 0x0000b010, 6) { Name (X, 1) }
+        let processor = cat(&[
+            vec![0x5b, 0x83],
+            pkg(cat(&[seg("CPU0"), vec![0x01, 0x10, 0xb0, 0x00, 0x00, 0x06], name("X", vec![0x01])])),
+        ]);
+        // PowerResource (PWR0, 0, 0) { }
+        let power = cat(&[vec![0x5b, 0x84], pkg(cat(&[seg("PWR0"), vec![0x00, 0x00, 0x00]]))]);
+        let event = cat(&[vec![0x5b, 0x02], seg("EVT0")]);
+        let qword = name("QW", cat(&[vec![0x0e], 0x1122_3344_5566_7788u64.to_le_bytes().to_vec()]));
+        let var_package = name("VP", cat(&[vec![0x13], pkg(vec![0x0a, 0x02, 0x01, 0x00])]));
+        let string = name("ST", b"\x0dQEMU\x00".to_vec());
+        let alias = cat(&[vec![0x06], seg("QW"), seg("AL")]);
+        // A scope larger than 4 KiB needs a three-byte PkgLength.
+        let big = name("BIG", buffer(&[0x5a; 200]));
+        let mut large_body = Vec::new();
+        for _ in 0..25 {
+            large_body.extend(big.clone());
+        }
+        let mut large_inner = path(&["LRG"], false);
+        large_inner.extend(large_body);
+        let length = large_inner.len() + 3;
+        assert!(length > 0xfff);
+        let mut large = vec![0x10, 0x80 | (length & 0x0f) as u8, (length >> 4) as u8, (length >> 12) as u8];
+        large.extend(large_inner);
+        let aml = cat(&[processor, power, event, qword, var_package, string, alias, large, name("END", vec![0x00])]);
+        let (found, _) = objects(&aml).unwrap();
+        let names: Vec<_> = found.iter().map(|(p, _)| p.as_str()).collect();
+        let mut expected = vec!["\\CPU0", "\\CPU0.X___", "\\PWR0", "\\EVT0", "\\QW__", "\\VP__", "\\ST__", "\\AL__"];
+        expected.extend(std::iter::repeat_n("\\LRG_.BIG_", 25));
+        expected.push("\\END_");
+        assert_eq!(names, expected);
+        assert!(found[4].1.contains("0e, 88, 77"), "{}", found[4].1);
     }
 
     #[test]
