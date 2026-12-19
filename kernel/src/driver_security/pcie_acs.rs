@@ -190,6 +190,14 @@ pub(crate) enum SlotPresence {
 /// or clears a Slot Status bit.
 pub(crate) fn slot_presence<C: ExtConfigRead>(cfg: &C) -> Result<SlotPresence, AcsRefusal> {
     let (pointer, role) = express_capability(cfg)?;
+    slot_presence_at(cfg, pointer, role)
+}
+
+/// [`slot_presence`] for the PCI Express capability already found at
+/// `pointer` with `role`, so a caller that reads more of the capability
+/// walks the list once. Checks that the capability through Slot Status
+/// lies in the first 256 bytes.
+fn slot_presence_at<C: ExtConfigRead>(cfg: &C, pointer: u16, role: PcieRole) -> Result<SlotPresence, AcsRefusal> {
     if !matches!(role, PcieRole::RootPort | PcieRole::DownstreamPort | PcieRole::PciToPcieBridge) {
         return Ok(SlotPresence::NoSlot);
     }
@@ -252,11 +260,13 @@ pub(crate) struct SlotEvidence {
 pub(crate) fn slot_evidence<C: ExtConfigRead>(cfg: &C) -> Result<SlotEvidence, AcsRefusal> {
     let no_slot =
         SlotEvidence { presence: SlotPresence::NoSlot, hot_plug_capable: false, link: LinkActivity::NotReported };
-    let presence = slot_presence(cfg)?;
+    // One walk of the capability list: the bounds that slot_presence_at
+    // checks (through Slot Status at 0x1a) cover every register read here.
+    let (pointer, role) = express_capability(cfg)?;
+    let presence = slot_presence_at(cfg, pointer, role)?;
     if presence == SlotPresence::NoSlot {
         return Ok(no_slot);
     }
-    let (pointer, _) = express_capability(cfg)?;
     let link_capabilities = cfg.read_u32(pointer + EXP_LNKCAP);
     let link_status = cfg.read_u32(pointer + EXP_LNKCTL);
     let slot_capabilities = cfg.read_u32(pointer + EXP_SLTCAP);

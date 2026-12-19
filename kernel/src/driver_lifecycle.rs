@@ -2777,10 +2777,12 @@ mod tests {
         assert_eq!(instance.finish_stop(&ResourceLedger::<1>::new(), 2), Ok(Phase::Stopped));
     }
 
-    /// The root port at 0:1c.0 above `DEVICE`'s bus, its slot empty or
-    /// occupied, and `DEVICE` itself gone.
+    /// Native hot-plug control of segment 0, which no kernel code can
+    /// hold yet (ADR-0239).
     const GRANT: NativeHotplugGrant = NativeHotplugGrant::host_test_fixture();
 
+    /// The root port at 0:1c.0 above `DEVICE`'s bus, its slot empty or
+    /// occupied, and `DEVICE` itself gone.
     fn unplugged(occupied: bool) -> FakeConfig {
         FakeConfig::new(&[FakeFunction::root_port_with_slot(0, 0, 0x1c, 0, DEVICE.bus, occupied)])
     }

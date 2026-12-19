@@ -680,19 +680,37 @@ pub(crate) enum FunctionRemoval {
 /// Express hot-plug, so that a port's Presence Detect State reflects the
 /// slot rather than a firmware or hypervisor hot-plug model (ADR-0239).
 ///
-/// Nothing in the kernel can mint one yet: that needs the platform's
-/// grant of native hot-plug control (ACPI `_OSC`), which WolfOS cannot
-/// evaluate. Until it can, every removal check runs without one and fails
-/// closed. Host tests build one to exercise the rest of the check.
+/// The platform grants native hot-plug control per host bridge (ACPI
+/// `_OSC`), so a grant names one segment and the bus range below that
+/// host bridge, and covers only ports on those buses.
+///
+/// Nothing in the kernel can mint one yet: that needs `_OSC`, which
+/// WolfOS cannot evaluate. Until it can, every removal check runs without
+/// one and fails closed. Host tests build one to exercise the rest of
+/// the check.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct NativeHotplugGrant {
-    _sealed: (),
+    segment: u16,
+    first_bus: u8,
+    last_bus: u8,
 }
 
 impl NativeHotplugGrant {
+    /// A grant for every bus of segment 0.
     #[cfg(test)]
     pub(crate) const fn host_test_fixture() -> Self {
-        Self { _sealed: () }
+        Self::host_test_covering(0, 0, u8::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn host_test_covering(segment: u16, first_bus: u8, last_bus: u8) -> Self {
+        Self { segment, first_bus, last_bus }
+    }
+
+    /// Whether the port at `bus` of `segment` is below the host bridge
+    /// this grant was given for.
+    fn covers(&self, segment: u16, bus: u8) -> bool {
+        self.segment == segment && (self.first_bus..=self.last_bus).contains(&bus)
     }
 }
 
@@ -706,8 +724,9 @@ impl NativeHotplugGrant {
 /// - the slot is Hot-Plug Capable, the port reports Data Link Layer Link
 ///   Active, and the link is down: a second register agrees that nothing
 ///   is attached;
-/// - the caller holds a [`NativeHotplugGrant`], so the presence bit is
-///   the slot's own and not a hot-plug model's;
+/// - the caller holds a [`NativeHotplugGrant`] for the host bridge the
+///   port is under, so the presence bit is the slot's own and not a
+///   hot-plug model's;
 /// - after all that, the function still reads all ones, and the port's
 ///   evidence reads back the same.
 ///
@@ -761,7 +780,8 @@ pub(super) fn function_removal(
     // report it empty with a card present (ADR-0239). The slot must be
     // hot-plug capable, its link must be reported and down, and this
     // kernel must own native hot-plug.
-    if !evidence.hot_plug_capable || evidence.link != LinkActivity::Inactive || grant.is_none() {
+    let granted = grant.is_some_and(|grant| grant.covers(segment, port.bus));
+    if !evidence.hot_plug_capable || evidence.link != LinkActivity::Inactive || !granted {
         return FunctionRemoval::Unprovable;
     }
     // A vendor-id sentinel alone is sufficient for enumeration to skip
@@ -2043,6 +2063,19 @@ mod tests {
         let ungranted = FakeConfig::new(&[slot_port(false)]);
         assert_eq!(function_removal(&ungranted, REMOVED, None), FunctionRemoval::Unprovable);
         assert_eq!(ungranted.writes.get(), 0);
+        // A grant for another host bridge does not cover the port, which
+        // is on bus 0 of segment 0.
+        for (segment, first, last) in [(1, 0, 255), (0, 1, 255), (0, 0x80, 0xff)] {
+            let elsewhere = NativeHotplugGrant::host_test_covering(segment, first, last);
+            let config = FakeConfig::new(&[slot_port(false)]);
+            assert_eq!(
+                function_removal(&config, REMOVED, Some(&elsewhere)),
+                FunctionRemoval::Unprovable,
+                "{segment} {first}-{last}",
+            );
+        }
+        let exact = NativeHotplugGrant::host_test_covering(0, 0, 0);
+        assert_eq!(function_removal(&FakeConfig::new(&[slot_port(false)]), REMOVED, Some(&exact)), FunctionRemoval::Removed);
         for (offset, value, why) in [
             // Not hot-plug capable: a fixed slot's card cannot leave.
             (0x64, 0, "no Hot-Plug Capable"),
@@ -2101,15 +2134,37 @@ mod tests {
 
     #[test]
     fn a_port_that_changes_during_the_check_proves_nothing() {
-        for later in [empty_slot_with(0x60, 0x2000 << 16), slot_port(true), empty_slot_with(0x64, 0)] {
+        let unreachable = {
+            let mut config = FakeConfig::new(&[slot_port(false)]);
+            config.extended = false;
+            config
+        };
+        let laters = [
+            FakeConfig::new(&[empty_slot_with(0x60, 0x2000 << 16)]),
+            FakeConfig::new(&[slot_port(true)]),
+            FakeConfig::new(&[empty_slot_with(0x64, 0)]),
+            // The second read fails: the port is gone (all ones), or its
+            // extended space cannot be mapped.
+            FakeConfig::new(&[]),
+            unreachable,
+        ];
+        for later in laters {
             let training = Training {
                 inner: FakeConfig::new(&[slot_port(false)]),
-                up: FakeConfig::new(&[later]),
+                up: later,
                 opened: core::cell::Cell::new(0),
             };
             assert_eq!(function_removal(&training, REMOVED, Some(&GRANT)), FunctionRemoval::Unprovable);
             assert_eq!(training.opened.get(), 2);
         }
+        // The same port twice is removal, so the cases above fail only on
+        // the second read.
+        let steady = Training {
+            inner: FakeConfig::new(&[slot_port(false)]),
+            up: FakeConfig::new(&[slot_port(false)]),
+            opened: core::cell::Cell::new(0),
+        };
+        assert_eq!(function_removal(&steady, REMOVED, Some(&GRANT)), FunctionRemoval::Removed);
     }
 
     #[test]

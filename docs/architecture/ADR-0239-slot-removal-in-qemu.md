@@ -36,12 +36,14 @@ answering or the slot occupied is `Unprovable`:
    `PCI_EXP_LNKCAP_DLLLARC` 0x00100000 at 0x0c), and the link is down
    (Link Status, `PCI_EXP_LNKSTA_DLLLA` 0x2000 at 0x12). A second,
    independent register must agree that nothing is attached.
-6. The caller holds a `NativeHotplugGrant`: proof that this kernel, not
-   platform firmware, controls native PCI Express hot-plug, so the
-   presence and link bits are the slot's own. That proof is the
-   platform's grant of native hot-plug control (ACPI `_OSC`), which
-   WolfOS cannot evaluate yet, so nothing in the kernel can create a
-   grant. Host tests build one to test the rest of the check.
+6. The caller holds a `NativeHotplugGrant` that covers the port: proof
+   that this kernel, not platform firmware, controls native PCI Express
+   hot-plug below that host bridge, so the presence and link bits are
+   the slot's own. The platform gives that control per host bridge
+   (ACPI `_OSC`), so a grant names one segment and one bus range and
+   covers only ports on those buses. WolfOS cannot evaluate `_OSC` yet,
+   so nothing in the kernel can create a grant. Host tests build one to
+   test the rest of the check.
 7. After all that, the function still reads all ones, and a second read
    of the port gives exactly the same evidence.
 
@@ -66,16 +68,23 @@ and the read-only ECAM window.
 
 ## QEMU's slots (8.2.2, sources under `refs/qemu-v8.2.2/`)
 
+These hold for `-M q35`, which QEMU 8.2.2 resolves to `pc-q35-8.2`; the
+expectations depend on that machine version's compatibility properties.
+
 - `rp_realize` (`pcie_root_port.c`) calls `pcie_cap_slot_init`, which
-  sets "Slot implemented" and, with hot-plug on, Hot-Plug Capable.
+  sets "Slot implemented" and, when the slot's `hotplug` property is on
+  (its default, `pcie_port.c`), Hot-Plug Capable. Hot-Plug Capable is
+  hidden only when ACPI bridge hot-plug is on and the ICH9 LPC's
+  `x-keep-pci-slot-hpc` is off (`pc_q35.c`); that property defaults to on
+  (`ich9.c`) and is off only for the 6.1 machine type.
 - The generic root port's default speed is 16 GT/s, so
   `pcie_cap_fill_slot_lnk` sets Link Active Reporting Capable.
 - Presence Detect State and Link Active are set for a device present at
   machine creation only in `pcie_cap_slot_plug_cb`.
 - q35 turns ACPI PCI hot-plug for bridges on by default (`ich9.c`,
   `use_acpi_hotplug_bridge`). The ICH9 LPC then handles every cold plug
-  behind a root port, and `acpi_pcihp_device_plug_cb` returns without
-  touching the slot or the link.
+  behind a root port, and `acpi_pcihp_device_plug_cb` (`pcihp.c`)
+  returns without touching the slot or the link.
 
 So `scripts/pcie_acs_smoke.py` expects, on its existing machine, every
 slot `presence=Empty hot_plug=1 link=Inactive` with its device answering
@@ -85,8 +94,8 @@ passes `-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off`, so the
 root port's own handler sets both bits. Its EDU port must read `Occupied`
 with the link `Active`. Its empty port reads `Empty` with the link
 `Inactive`, every hardware condition holds, and the check must still say
-`Unprovable` because no grant exists. The first machine's existing checks
-are unchanged.
+`Unprovable` because no grant exists. The first machine's devices and its
+ACS, path, ECAM and MCFG checks are unchanged; only its slot lines are new.
 
 ## What this proves, and what it does not
 
@@ -96,8 +105,9 @@ are unchanged.
   even when every register agrees.
 - Proves on the host: with a grant, each missing hardware condition
   (no Hot-Plug Capable, no link reporting, link up, an unreadable
-  register, a port that changes between reads) is `Unprovable`, and only
-  the full set is `Removed`.
+  register, a port that changes or cannot be read again between reads)
+  is `Unprovable`, a grant for another segment or bus range is no
+  grant, and only the full set is `Removed`.
 - Does not provide a way to obtain the grant. A removed function's
   teardown stays open, as it did before ADR-0196, until WolfOS can
   evaluate the platform's `_OSC` grant or another verified source.
