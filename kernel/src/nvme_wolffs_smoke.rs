@@ -634,6 +634,7 @@ const fn error_name(error: Error) -> &'static str {
         Error::TooDeep => "too_deep",
         Error::IntoItself => "into_itself",
         Error::TooFragmented => "too_fragmented",
+        Error::ReadOnly => "read_only",
     }
 }
 

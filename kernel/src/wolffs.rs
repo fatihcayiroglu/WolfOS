@@ -128,6 +128,9 @@ pub enum Error {
     IntoItself,
     /// The free blocks are there, but only in more than `MAX_RUNS` runs.
     TooFragmented,
+    /// The volume was mounted from its previous generation, for reading
+    /// only (ADR-0303); nothing may change through it.
+    ReadOnly,
 }
 
 /// Runs one extent record holds (ADR-0210).
@@ -515,6 +518,8 @@ pub struct Volume {
     /// The committed superblock carries `WIDE`.
     wide: bool,
     stale: bool,
+    /// Mounted from the older slot (ADR-0303): every change is refused.
+    previous: bool,
 }
 
 /// Entries a kernel from before ADR-0209 would misread: a directory or an
@@ -715,31 +720,78 @@ impl Volume {
         volume.ok_or(Error::Corrupt)
     }
 
+    /// Mount the previous generation, for reading only (ADR-0303): the
+    /// valid superblock slot that is not the newest, under every check
+    /// `mount` makes. For recovery when the newest state does not mount.
+    ///
+    /// A commit writes only blocks the commit before it does not use, so
+    /// the previous generation is whole until a later change starts
+    /// writing. After that its directory or files may have been written
+    /// over: the directory's checksum then refuses the mount, and a file's
+    /// checksum refuses its read, so nothing overwritten is ever taken
+    /// for the previous state. `NotFound` when only one slot is valid,
+    /// and `Corrupt` when both carry the same generation.
+    pub fn mount_previous(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<Self, Error> {
+        let mut volume = None;
+        let result = Self::read_slot(&mut volume, dev, scratch, true);
+        match (result, volume) {
+            (Ok(()), Some(volume)) => Ok(volume),
+            (Ok(()), None) => Err(Error::Corrupt),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// Whether this volume is the previous generation (ADR-0303).
+    pub fn is_previous(&self) -> bool {
+        self.previous
+    }
+
     /// `mount`, into storage the caller already holds, such as a mount
     /// table: the directory is read straight into `volume`, so nothing the
     /// size of the directory is copied or moved on the way (ADR-0221).
     /// `volume` is `None` unless the mount succeeds.
     pub fn mount_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
         *volume = None;
-        let result = Self::read_into(volume, dev, scratch);
+        let result = Self::read_slot(volume, dev, scratch, false);
         if result.is_err() {
             *volume = None;
         }
         result
     }
 
-    fn read_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
+    /// Read the newest valid slot, or with `previous` the other valid one.
+    fn read_slot(
+        volume: &mut Option<Self>,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        previous: bool,
+    ) -> Result<(), Error> {
+        let result = Self::read_into(volume, dev, scratch, previous);
+        if result.is_err() {
+            *volume = None;
+        }
+        result
+    }
+
+    fn read_into(volume: &mut Option<Self>, dev: &mut impl Disk, scratch: &mut [u8], previous: bool) -> Result<(), Error> {
         let (size, blocks) = check_geometry(dev, scratch)?;
-        let mut newest: Option<(Super, u64)> = None;
+        let mut found: [Option<Super>; SLOTS as usize] = [None; SLOTS as usize];
         for slot in 0..SLOTS {
             dev.read(slot, scratch)?;
-            if let Some(found) = Super::decode(scratch, size, blocks)
-                && newest.is_none_or(|(best, _)| found.generation > best.generation)
-            {
-                newest = Some((found, slot));
-            }
+            found[slot as usize] = Super::decode(scratch, size, blocks);
         }
-        let (sb, slot) = newest.ok_or(Error::NotFormatted)?;
+        let (sb, slot) = match (found[0], found[1]) {
+            (None, None) => return Err(Error::NotFormatted),
+            (Some(sb), None) | (None, Some(sb)) if !previous => (sb, u64::from(found[0].is_none())),
+            (Some(_), None) | (None, Some(_)) => return Err(Error::NotFound),
+            (Some(a), Some(b)) if a.generation == b.generation && previous => return Err(Error::Corrupt),
+            // The newest wins; a tie keeps slot 0, as before.
+            (Some(a), Some(b)) => {
+                let newest = if b.generation > a.generation { 1 } else { 0 };
+                let slot = if previous { 1 - newest } else { newest };
+                (if slot == 0 { a } else { b }, slot)
+            }
+        };
         let volume = volume.insert(Self {
             block_size: size,
             blocks: sb.blocks,
@@ -751,6 +803,7 @@ impl Volume {
             tree: sb.tree,
             wide: sb.wide,
             stale: false,
+            previous,
         });
         let mut files = 0u32;
         let mut crc = !0u32;
@@ -1081,6 +1134,9 @@ impl Volume {
         block: u64,
         count: u64,
     ) -> Result<(), Error> {
+        if self.previous {
+            return Err(Error::ReadOnly);
+        }
         if self.generation == u64::MAX {
             return Err(Error::GenerationExhausted);
         }
@@ -1196,11 +1252,16 @@ impl Volume {
         Ok((!crc, files))
     }
 
-    /// Refuse use of a volume that lost track of its committed state, or a
-    /// scratch block of the wrong size.
+    /// Refuse a change to a volume that lost track of its committed state
+    /// or was mounted from its previous generation, or with a scratch
+    /// block of the wrong size. Every change starts here, before it
+    /// writes a block (ADR-0303).
     fn usable(&self, scratch: &[u8]) -> Result<(), Error> {
         if self.stale {
             return Err(Error::Remount);
+        }
+        if self.previous {
+            return Err(Error::ReadOnly);
         }
         if scratch.len() != self.block_size {
             return Err(Error::Geometry);
@@ -1553,6 +1614,12 @@ mod tests {
     fn snapshot(dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
         let mut scratch = vec![0u8; dev.size];
         let volume = Volume::mount(dev, &mut scratch).expect("mounts");
+        snapshot_of(&volume, dev)
+    }
+
+    /// `snapshot` of a volume already mounted.
+    fn snapshot_of(volume: &Volume, dev: &mut Mem) -> Vec<(String, Vec<u8>)> {
+        let mut scratch = vec![0u8; dev.size];
         let mut buf = [0u8; PATH_BYTES];
         let mut files: Vec<(String, Vec<u8>)> = volume
             .entries
@@ -1784,6 +1851,71 @@ mod tests {
         // Neither slot valid.
         let mut blank = Mem::new(32, BS);
         assert_eq!(Volume::mount(&mut blank, &mut scratch).err(), Some(Error::NotFormatted));
+    }
+
+    #[test]
+    fn the_previous_generation_mounts_read_only_when_the_newest_directory_is_damaged() {
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        volume.write(&mut dev, &mut scratch, "g", &pattern(700, 2)).unwrap();
+        let previous = snapshot(&mut dev);
+        let previous_generation = volume.generation();
+        volume.write(&mut dev, &mut scratch, "h", &pattern(900, 3)).unwrap();
+        // Healthy: the newest mounts, the previous is the state before.
+        let older = Volume::mount_previous(&mut dev, &mut scratch).unwrap();
+        assert!(older.is_previous() && !volume.is_previous());
+        assert_eq!(older.generation(), previous_generation);
+        assert_eq!(older.find("h"), None);
+        let mut out = vec![0u8; 1024];
+        assert_eq!(older.read(&mut dev, &mut scratch, "g", &mut out), Ok(700));
+        assert_eq!(&out[..700], &pattern(700, 2)[..]);
+        // The newest directory damaged: mount refuses, the previous
+        // generation still reads, whole, and verifies.
+        let mut bad = dev.clone();
+        bad.block(volume.directory)[33] ^= 1;
+        assert_eq!(Volume::mount(&mut bad, &mut scratch).err(), Some(Error::Corrupt));
+        let mut older = Volume::mount_previous(&mut bad, &mut scratch).unwrap();
+        assert_eq!(snapshot_of(&older, &mut bad), previous);
+        let mut failed = 0;
+        older.verify(&mut bad, &mut scratch, |_, _| failed += 1).unwrap();
+        assert_eq!(failed, 0);
+        // Nothing changes through it, and no block is written.
+        bad.writes.clear();
+        assert_eq!(older.write(&mut bad, &mut scratch, "n", b"x"), Err(Error::ReadOnly));
+        assert_eq!(older.mkdir(&mut bad, &mut scratch, "d"), Err(Error::ReadOnly));
+        assert_eq!(older.remove(&mut bad, &mut scratch, "g"), Err(Error::ReadOnly));
+        assert_eq!(older.rename(&mut bad, &mut scratch, "g", "k"), Err(Error::ReadOnly));
+        assert!(bad.writes.is_empty());
+    }
+
+    #[test]
+    fn the_previous_generation_needs_a_second_valid_slot() {
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        volume.write(&mut dev, &mut scratch, "a", &pattern(300, 1)).unwrap();
+        let older = Volume::mount_previous(&mut dev, &mut scratch).unwrap();
+        // Either slot made invalid leaves no previous generation; the
+        // other one still mounts as the newest.
+        for slot in 0..SLOTS {
+            let mut one = dev.clone();
+            one.block(slot)[9] ^= 1;
+            assert_eq!(Volume::mount_previous(&mut one, &mut scratch).err(), Some(Error::NotFound), "{slot}");
+            assert!(Volume::mount(&mut one, &mut scratch).is_ok(), "{slot}");
+        }
+        let mut blank = Mem::new(32, BS);
+        assert_eq!(Volume::mount_previous(&mut blank, &mut scratch).err(), Some(Error::NotFormatted));
+        // A previous directory that a later change has written over is
+        // refused by its checksum, never taken for the previous state,
+        // and the newest is untouched: a commit's directory never shares
+        // a block with the one before it.
+        assert_ne!(older.directory, volume.directory);
+        let mut over = dev.clone();
+        over.block(older.directory)[40] ^= 0xff;
+        assert_eq!(Volume::mount_previous(&mut over, &mut scratch).err(), Some(Error::Corrupt));
+        assert_eq!(snapshot(&mut over), snapshot(&mut dev));
+        // Two slots with the same generation give no previous one.
+        let mut twin = dev.clone();
+        let newest = twin.block(volume.slot).to_vec();
+        twin.block(1 - volume.slot).copy_from_slice(&newest);
+        assert_eq!(Volume::mount_previous(&mut twin, &mut scratch).err(), Some(Error::Corrupt));
     }
 
     #[test]
