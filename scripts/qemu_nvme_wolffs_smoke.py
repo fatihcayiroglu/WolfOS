@@ -85,6 +85,12 @@ TREE = 1 << 31
 # Bit 30: the slot seals the volume against kernels that read at most
 # NARROW_FILES entries (ADR-0220).
 WIDE = 1 << 30
+# A file in more than one run lists the runs after its first in extent
+# records (ADR-0210): entries of kind 2, each naming its file by index and
+# holding up to RUNS_PER_RECORD runs. Every record of a file but its last
+# is full, and a file has at most MAX_RECORDS of them.
+RUNS_PER_RECORD = 3
+MAX_RECORDS = 5
 
 TEARS = ["nothing", "first_half", "second_half", "garbage", "whole"]
 
@@ -263,9 +269,24 @@ def read_tree(disk: bytes, older: bool = False, narrow: bool = False):
     used = {slot, *range(directory, directory + span)}
     # (name, parent, data) for a file, (name, parent, id) for a directory.
     found_files, found_dirs = [], []
+    # Files as (index, name, parent, size, first, n, crc) and extent records
+    # as (owner index, runs), in directory order (ADR-0210).
+    plain, records = [], []
     for at in range(0, len(raw), ENTRY):
         entry = raw[at:at + ENTRY]
         if not any(entry):
+            continue
+        kind, reserved = entry[62], entry[63]
+        if kind == 2 and not reserved:
+            # Owner index, then three (first, count) runs; a zero run is
+            # all zero, only zero runs follow it, and the first is not zero.
+            if any(entry[2:8]) or any(entry[56:62]):
+                raise Corrupt("extent record padding")
+            runs = [struct.unpack_from("<QQ", entry, 8 + 16 * k) for k in range(RUNS_PER_RECORD)]
+            ends = next((k for k, run in enumerate(runs) if run[1] == 0), RUNS_PER_RECORD)
+            if ends == 0 or any(run != (0, 0) for run in runs[ends:]):
+                raise Corrupt("extent record")
+            records.append((struct.unpack_from("<H", entry, 0)[0], runs[:ends]))
             continue
         name = entry[:32].rstrip(b"\0")
         if not name or b"\0" in name or b"/" in name or any(b < 0x20 or b > 0x7E for b in name):
@@ -279,20 +300,37 @@ def read_tree(disk: bytes, older: bool = False, narrow: bool = False):
                 raise Corrupt("directory entry")
             found_dirs.append((name.decode(), parent, first))
             continue
-        if n != -(-size // BLOCK) or (n and not (2 <= first and first + n <= blocks)):
+        plain.append((at // ENTRY, name.decode(), parent, size, first, n, crc))
+    # A record continues a file that has a run of its own (ADR-0210).
+    owners = {index for index, _, _, _, _, n, _ in plain if n}
+    if any(owner not in owners for owner, _ in records):
+        raise Corrupt("extent record owner")
+    for index, name, parent, size, first, n, crc in plain:
+        # No run means block 0 (the kernel's rule); its size the sum checks.
+        if not n and first:
             raise Corrupt("extent")
-        extent = set(range(first, first + n))
-        if extent & used:
-            raise Corrupt("overlap")
-        used |= extent
-        data = b"".join(disk[b * BLOCK:(b + 1) * BLOCK] for b in range(first, first + n))[:size]
+        mine = [runs for owner, runs in records if owner == index]
+        if len(mine) > MAX_RECORDS or any(len(runs) < RUNS_PER_RECORD for runs in mine[:-1]):
+            raise Corrupt("extent records")
+        runs = ([(first, n)] if n else []) + [run for runs in mine for run in runs]
+        if sum(length for _, length in runs) != -(-size // BLOCK):
+            raise Corrupt("extent")
+        for start, length in runs:
+            if not (2 <= start and start + length <= blocks):
+                raise Corrupt("extent")
+            extent = set(range(start, start + length))
+            if extent & used:
+                raise Corrupt("overlap")
+            used |= extent
+        data = b"".join(disk[b * BLOCK:(b + 1) * BLOCK]
+                        for start, length in runs for b in range(start, start + length))[:size]
         if zlib.crc32(data) != crc:
             raise Corrupt("contents checksum")
-        found_files.append((name.decode(), parent, data))
-    if len(found_files) + len(found_dirs) != count:
+        found_files.append((name, parent, data))
+    if len(found_files) + len(found_dirs) + len(records) != count:
         raise Corrupt("file count")
-    if found_dirs and not tree:
-        raise Corrupt("directories without the TREE bit")
+    if (found_dirs or records) and not tree:
+        raise Corrupt("directories or extent records without the TREE bit")
     ids = {}
     for name, parent, ident in found_dirs:
         if ident in ids:
