@@ -42,6 +42,13 @@
 //! validator checks on the image that such a kernel would mount the newest
 //! state or nothing, and that the seal is written once.
 //!
+//! A plan may instead ask for a split session (boots 15 to 18, ADR-0238),
+//! on its own blank 32-block disk: the first of these boots formats it,
+//! and the session writes 23 one-block files, removes every other one, and
+//! writes a five-block file that no free run holds, so WolfFS splits it
+//! into runs with an extent record (ADR-0210). The validator checks the
+//! record on the image.
+//!
 //! QEMU's NVMe device keeps no volatile write cache, so writes that complete
 //! but are lost before a flush are covered by the host tests only. This is
 //! emulator evidence: DMA goes to kernel frames without an IOMMU domain, as
@@ -210,6 +217,89 @@ fn apply_wide(disk: &mut Cut<'_>, scratch: &mut [u8], volume: &mut Volume, numbe
     volume.write(disk, scratch, wide_path(number - 2, &mut path), &[])
 }
 
+/// The split session (ADR-0238), on its own blank disk of 32 blocks
+/// (the validator's `SPLIT_DISK_BLOCKS`) so the kernel itself can leave the free space in holes: it writes
+/// `f00` to `f22`, one block each, removes `f01`, `f03`, ... `f21`, and then
+/// writes `split`, five blocks, which no free run holds, so WolfFS places
+/// it in several runs with an extent record (ADR-0210).
+pub const SPLIT_FIRST_BOOT: u32 = 15;
+const SPLIT_FILES: usize = 23;
+const SPLIT_REMOVES: usize = SPLIT_FILES / 2;
+const SPLIT_CHANGES: usize = SPLIT_FILES + SPLIT_REMOVES + 1;
+const SPLIT_SMALL: usize = 500;
+const SPLIT_LEN: usize = 5 * 512 - 3;
+const SPLIT_SEED: u8 = 9;
+
+/// The path of the split session's small file `file`, written into `out`.
+fn split_path(file: usize, out: &mut [u8; 3]) -> &str {
+    *out = *b"f00";
+    out[1] = b'0' + (file / 10 % 10) as u8;
+    out[2] = b'0' + (file % 10) as u8;
+    core::str::from_utf8(out).unwrap_or("")
+}
+
+/// After the first `done` split changes: which small files are there (bit
+/// `file`), and whether `split` is.
+const fn split_state(done: usize) -> (u32, bool) {
+    let written = if done < SPLIT_FILES { done } else { SPLIT_FILES };
+    let mut present = (1u32 << written) - 1;
+    let removed = if done > SPLIT_FILES { done - SPLIT_FILES } else { 0 };
+    let mut k = 0;
+    while k < removed && k < SPLIT_REMOVES {
+        present &= !(1 << (2 * k + 1));
+        k += 1;
+    }
+    (present, done == SPLIT_CHANGES)
+}
+
+/// How many split changes the volume holds, checked down to the contents
+/// of every file.
+fn split_done(disk: &mut Cut<'_>, scratch: &mut [u8], volume: &Volume) -> Result<usize, &'static str> {
+    let mut present = 0u32;
+    let mut path = [0u8; 3];
+    for file in 0..SPLIT_FILES {
+        if volume.find(split_path(file, &mut path)).is_some() {
+            present |= 1 << file;
+        }
+    }
+    let split = volume.find("split").is_some();
+    let others = volume.entries().count() - present.count_ones() as usize - usize::from(split);
+    let done = (0..=SPLIT_CHANGES)
+        .find(|&done| split_state(done) == (present, split))
+        .filter(|_| others == 0)
+        .ok_or("split_state_unknown")?;
+    let mut data = [0u8; MAX_FILE];
+    for file in (0..SPLIT_FILES).filter(|f| present & (1 << f) != 0) {
+        let read = volume.read(disk, scratch, split_path(file, &mut path), &mut data).map_err(error_name)?;
+        if read != SPLIT_SMALL || !matches(&data[..read], file as u8) {
+            return Err("split_contents_mismatch");
+        }
+    }
+    if split {
+        let read = volume.read(disk, scratch, "split", &mut data).map_err(error_name)?;
+        if read != SPLIT_LEN || !matches(&data[..read], SPLIT_SEED) {
+            return Err("split_contents_mismatch");
+        }
+    }
+    Ok(done)
+}
+
+fn apply_split(disk: &mut Cut<'_>, scratch: &mut [u8], volume: &mut Volume, number: usize) -> Result<(), Error> {
+    disk.change_writes = 0;
+    let mut path = [0u8; 3];
+    let mut data = [0u8; MAX_FILE];
+    if number <= SPLIT_FILES {
+        let file = number - 1;
+        fill(&mut data[..SPLIT_SMALL], file as u8);
+        volume.write(disk, scratch, split_path(file, &mut path), &data[..SPLIT_SMALL])
+    } else if number <= SPLIT_FILES + SPLIT_REMOVES {
+        volume.remove(disk, scratch, split_path(2 * (number - SPLIT_FILES) - 1, &mut path))
+    } else {
+        fill(&mut data[..SPLIT_LEN], SPLIT_SEED);
+        volume.write(disk, scratch, "split", &data[..SPLIT_LEN])
+    }
+}
+
 /// How many tree changes the volume holds, checked down to the contents of
 /// the session's file.
 fn tree_done(disk: &mut Cut<'_>, scratch: &mut [u8], volume: &Volume) -> Result<usize, &'static str> {
@@ -261,9 +351,21 @@ fn tree_session(
     volume: &mut Volume,
     plan: &Plan,
 ) -> Result<TreeEvidence, &'static str> {
-    let (label, changes) = if plan.wide { ("WIDE", WIDE_CHANGES) } else { ("TREE", TREE_CHANGES.len()) };
+    let (label, changes) = if plan.split {
+        ("SPLIT", SPLIT_CHANGES)
+    } else if plan.wide {
+        ("WIDE", WIDE_CHANGES)
+    } else {
+        ("TREE", TREE_CHANGES.len())
+    };
     let mounted_generation = volume.generation();
-    let done = if plan.wide { wide_done(volume)? } else { tree_done(disk, scratch, volume)? };
+    let done = if plan.split {
+        split_done(disk, scratch, volume)?
+    } else if plan.wide {
+        wide_done(volume)?
+    } else {
+        tree_done(disk, scratch, volume)?
+    };
     let dirs = volume.entries().filter(|e| e.is_dir()).count();
     let verified = volume.verify(disk, scratch, |_, _| {}).map_err(error_name)?;
     serial::write_fmt(format_args!(
@@ -278,7 +380,9 @@ fn tree_session(
         if number as u32 == plan.cut_change {
             disk.armed = Some((plan.cut_write, plan.tear));
         }
-        let applied = if plan.wide {
+        let applied = if plan.split {
+            apply_split(disk, scratch, volume, number)
+        } else if plan.wide {
             apply_wide(disk, scratch, volume, number)
         } else {
             apply_tree(disk, scratch, volume, TREE_CHANGES[number - 1])
@@ -299,10 +403,14 @@ fn tree_session(
     if plan.cut_change != 0 && cut.is_none() {
         return Err("cut_change_never_reached");
     }
-    let final_done = match (cut.is_some(), plan.wide) {
-        (true, _) => done,
-        (false, true) => wide_done(volume)?,
-        (false, false) => tree_done(disk, scratch, volume)?,
+    let final_done = if cut.is_some() {
+        done
+    } else if plan.split {
+        split_done(disk, scratch, volume)?
+    } else if plan.wide {
+        wide_done(volume)?
+    } else {
+        tree_done(disk, scratch, volume)?
     };
     Ok(TreeEvidence {
         label,
@@ -312,11 +420,12 @@ fn tree_session(
         final_done,
         final_files: volume.files().count(),
         final_dirs: volume.entries().filter(|e| e.is_dir()).count(),
+        final_records: volume.extent_records(),
     })
 }
 
 struct TreeEvidence {
-    /// `TREE` or `WIDE`, for the output lines.
+    /// `TREE`, `WIDE` or `SPLIT`, for the output lines.
     label: &'static str,
     mounted_generation: u64,
     cut: Option<(usize, u32, Error, u64, u64)>,
@@ -324,6 +433,8 @@ struct TreeEvidence {
     final_done: usize,
     final_files: usize,
     final_dirs: usize,
+    /// Extent records the volume holds at the end (ADR-0210).
+    final_records: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -374,6 +485,9 @@ struct Plan {
     /// Run the wide session (ADR-0222) instead; the cut counts wide
     /// changes.
     wide: bool,
+    /// Run the split session (ADR-0238) instead, on its own disk; the cut
+    /// counts split changes.
+    split: bool,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -395,19 +509,23 @@ fn parse_plan(block: &[u8]) -> Result<Plan, &'static str> {
         data: u32_at(block, 24) == 1,
         tree: u32_at(block, 24) == 2,
         wide: u32_at(block, 24) == 3,
+        split: u32_at(block, 24) == 4,
     };
     let changes = if plan.tree {
         TREE_CHANGES.len()
     } else if plan.wide {
         WIDE_CHANGES
+    } else if plan.split {
+        SPLIT_CHANGES
     } else {
         CHANGES.len()
     };
-    if !(1..=16).contains(&plan.boot)
+    if !(1..=24).contains(&plan.boot)
         || plan.cut_change as usize > changes
         || plan.cut_write >= 64
-        || u32_at(block, 24) > 3
+        || u32_at(block, 24) > 4
         || ((plan.tree || plan.wide) && plan.boot == 1)
+        || (plan.split != (plan.boot >= SPLIT_FIRST_BOOT))
         || (plan.data && (plan.cut_change != 0 || plan.boot == 1))
     {
         return Err("plan_range");
@@ -742,16 +860,19 @@ fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence,
             plan.tear.name(),
         ));
 
+        // The first boot of the list, and the first of the split session on
+        // its own disk, find the disk blank and format it.
+        let fresh = plan.boot == 1 || plan.boot == SPLIT_FIRST_BOOT;
         let (mut volume, formatted) = match Volume::mount(&mut disk, scratch) {
-            Ok(volume) if plan.boot > 1 => (volume, false),
+            Ok(volume) if !fresh => (volume, false),
             Ok(_) => return Err("first_boot_found_a_volume"),
-            Err(Error::NotFormatted) if plan.boot == 1 => {
+            Err(Error::NotFormatted) if fresh => {
                 wolffs::format(&mut disk, scratch).map_err(error_name)?;
                 (Volume::mount(&mut disk, scratch).map_err(error_name)?, true)
             }
             Err(error) => return Err(error_name(error)),
         };
-        if plan.tree || plan.wide {
+        if plan.tree || plan.wide || plan.split {
             let tree = tree_session(&mut disk, scratch, &mut volume, &plan)?;
             let (reads, writes, flushes) = (disk.dev.reads, disk.dev.writes, disk.dev.flushes);
             return Ok(Evidence {
@@ -884,6 +1005,11 @@ pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
                 error_name(error),
                 held,
                 t.mounted_generation,
+            )),
+            None if e.plan.split => serial::write_fmt(format_args!(
+                "WOLFOS_WOLFFS_SPLIT_OK boot={} mounted_generation={} generation={} done={} files={} dirs={} records={}\n",
+                e.plan.boot, t.mounted_generation, t.final_generation, t.final_done, t.final_files, t.final_dirs,
+                t.final_records,
             )),
             None => serial::write_fmt(format_args!(
                 "WOLFOS_WOLFFS_{}_OK boot={} mounted_generation={} generation={} done={} files={} dirs={}\n",
