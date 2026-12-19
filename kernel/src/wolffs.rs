@@ -995,6 +995,41 @@ impl Volume {
         Ok(size)
     }
 
+    /// Read a bounded file twice: first verify its committed CRC without
+    /// exposing any bytes, then hand the caller provisional chunks in run
+    /// order. The second pass has its own CRC check: a caller MUST discard
+    /// all chunks unless this returns Ok. No writes or allocations.
+    pub fn stream_checked(
+        &self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        name: &str,
+        limit: u64,
+        mut chunk: impl FnMut(u64, &[u8]),
+    ) -> Result<(), Error> {
+        if self.stale { return Err(Error::Remount); }
+        if scratch.len() != self.block_size { return Err(Error::Geometry); }
+        let (parent, last) = resolve(&self.entries, name)?;
+        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let entry = self.entries.get(index);
+        if entry.dir { return Err(Error::IsADirectory); }
+        if entry.size > limit { return Err(Error::BufferTooSmall); }
+        if self.file_crc(dev, scratch, index)? != entry.crc { return Err(Error::Corrupt); }
+        let mut crc = !0u32;
+        let mut at = 0u64;
+        for lba in runs_of(&self.entries, index).flat_map(|(first, count)| first..first + count) {
+            dev.read(lba, scratch)?;
+            let take = (entry.size - at).min(self.block_size as u64) as usize;
+            if take == 0 { return Err(Error::Corrupt); }
+            let bytes = &scratch[..take];
+            crc = crc32_update(crc, bytes);
+            chunk(at, bytes);
+            at += take as u64;
+        }
+        if at != entry.size || !crc != entry.crc { return Err(Error::Corrupt); }
+        Ok(())
+    }
+
     /// Read every committed file and check it against its CRC, as `read`
     /// does, a block at a time so no file has to fit in memory (ADR-0207).
     /// A file that fails is passed to `bad`, with `Error::Corrupt` for a
@@ -1607,6 +1642,51 @@ mod tests {
         format(&mut dev, &mut scratch).unwrap();
         let volume = Volume::mount(&mut dev, &mut scratch).unwrap();
         (dev, volume, scratch)
+    }
+
+    #[test]
+    fn stream_checks_empty_limit_and_data_changed_between_passes() {
+        struct ChangeOnSecondRead {
+            inner: Mem,
+            target: u64,
+            reads: usize,
+        }
+
+        impl Disk for ChangeOnSecondRead {
+            fn block_size(&self) -> usize { self.inner.block_size() }
+            fn blocks(&self) -> u64 { self.inner.blocks() }
+            fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+                self.inner.read(lba, block)?;
+                if lba == self.target {
+                    self.reads += 1;
+                    if self.reads == 2 { block[0] ^= 1; }
+                }
+                Ok(())
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), IoError> {
+                panic!("stream must not write")
+            }
+            fn flush(&mut self) -> Result<(), IoError> { panic!("stream must not flush") }
+        }
+
+        let (mut dev, mut volume, mut scratch) = fresh(32);
+        volume.write(&mut dev, &mut scratch, "binary", b"abc").unwrap();
+        volume.write(&mut dev, &mut scratch, "empty", b"").unwrap();
+        let target = volume.find("binary").unwrap().first;
+        let mut dev = ChangeOnSecondRead { inner: dev, target, reads: 0 };
+        volume.stream_checked(&mut dev, &mut scratch, "empty", 0,
+            |_, _| panic!("empty has no data")).unwrap();
+        assert_eq!(volume.stream_checked(&mut dev, &mut scratch, "binary", 2,
+            |_, _| panic!("over limit")), Err(Error::BufferTooSmall));
+        assert_eq!(dev.reads, 0);
+        let mut provisional = Vec::new();
+        assert_eq!(volume.stream_checked(&mut dev, &mut scratch, "binary", 3,
+            |offset, bytes| {
+                assert_eq!(offset, 0);
+                provisional.extend_from_slice(bytes);
+            }), Err(Error::Corrupt));
+        assert_eq!(dev.reads, 2);
+        assert_eq!(provisional.as_slice(), b"`bc");
     }
 
     /// Every file and its contents, and every directory as its path with a

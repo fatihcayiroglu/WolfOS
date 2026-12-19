@@ -35,7 +35,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{Checked, DataView, FilesError, SHOW_MAX, UserFiles};
+use crate::recovery::{Checked, DataView, ExportInfo, ExportPart, FilesError, EXPORT_MAX, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 #[cfg(not(test))]
 use crate::wolffs;
@@ -175,6 +175,22 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
                 other => volume_error(other),
             })?;
         Ok((volume.generation(), &self.contents[..len]))
+    }
+
+    fn export_in(&mut self, view: DataView, name: &str,
+        emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<ExportInfo, FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
+        let entry = volume.find(name).filter(|e| !e.is_dir()).ok_or(FilesError::NotFound)?;
+        if entry.size > EXPORT_MAX { return Err(FilesError::TooLarge(entry.size)); }
+        let info = ExportInfo { generation: volume.generation(), size: entry.size, crc: entry.crc };
+        emit(ExportPart::Begin(info));
+        volume.stream_checked(partition, scratch, name, EXPORT_MAX, |offset, bytes| {
+            emit(ExportPart::Data { offset, bytes });
+        }).map_err(|error| match error {
+            wolffs::Error::Corrupt => FilesError::FileDamaged,
+            other => volume_error(other),
+        })?;
+        Ok(info)
     }
 
     fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
@@ -629,6 +645,63 @@ mod tests {
             }
             mem.bytes[index] ^= 1;
         }
+    }
+
+    #[test]
+    fn binary_export_is_bounded_read_only_and_distinguishes_previous() {
+        for size in [512, 4096] {
+            let payload: Vec<u8> = (0..5000).map(|i| (i * 7) as u8).collect();
+            let mut mem = volume(size, &[("binary", payload.as_slice()), ("new", b"new")]);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            for view in [DataView::Current, DataView::Previous] {
+                let mut data = Vec::new();
+                let mut header = None;
+                let info = files.export_in(view, "binary", &mut |part| match part {
+                    ExportPart::Begin(meta) => { assert!(header.replace(meta).is_none()); }
+                    ExportPart::Data { offset, bytes } => {
+                        assert!(header.is_some());
+                        assert_eq!(offset, data.len() as u64);
+                        data.extend_from_slice(bytes);
+                    }
+                }).unwrap();
+                assert_eq!(Some(info), header);
+                assert_eq!(info.generation, if view == DataView::Current { 3 } else { 2 });
+                assert_eq!(info.crc, wolffs::crc32(&payload));
+                assert_eq!(data, payload);
+            }
+            assert_eq!(files.export_in(DataView::Previous, "new", &mut |_| panic!("missing file")),
+                Err(FilesError::NotFound));
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, before);
+            let block = first_block(&mut mem, "binary");
+            mem.bytes[block as usize * size] ^= 1;
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let mut chunks = 0;
+            assert_eq!(files.export_in(DataView::Current, "binary", &mut |part| {
+                if let ExportPart::Data { .. } = part { chunks += 1; }
+            }), Err(FilesError::FileDamaged));
+            assert_eq!(chunks, 0);
+            let mut console = Console::new(Cause::Slots { refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None] }, 0);
+            let mut out = Text(String::new());
+            assert_eq!(console.handle_with("export binary", &mut out, Some(&mut files)).unwrap(), Reply::Said);
+            assert!(out.0.contains("WOLF_EXPORT_ABORT"));
+            assert!(!out.0.contains("WOLF_EXPORT_DATA"));
+            assert!(!out.0.contains("WOLF_EXPORT_END"));
+            assert_eq!(files.counts().1, 0);
+        }
+    }
+
+    #[test]
+    fn oversized_export_never_emits_a_frame() {
+        let data = vec![0x8a; EXPORT_MAX as usize + 1];
+        let mut mem = volume(4096, &[("oversized", data.as_slice())]);
+        let mut files = DataFiles::new(&mut mem, Some(DATA));
+        assert_eq!(files.export_in(DataView::Current, "oversized", &mut |_| panic!("oversized frame")),
+            Err(FilesError::TooLarge(EXPORT_MAX + 1)));
+        assert_eq!(files.counts(), (3, 0));
     }
 
     #[test]

@@ -1,10 +1,13 @@
 import hashlib
 import io
 import struct
+import tempfile
+from pathlib import Path
 import unittest
 import zlib
 
 import qemu_nvme_boot_volume_smoke as smoke
+import wolf_recovery_export as receiver
 
 
 def good_output() -> str:
@@ -119,6 +122,7 @@ class DiskTests(unittest.TestCase):
             smoke.expected_data_reads(),
             3 + (3 + 1) + (3 + 1) + 3 + 3 + (3 + 1 + 1 + 10)
             + 3 + (3 + 1) + 3 + (3 + 1 + 1) + 3
+            + (3 + 2 * 10) + (3 + 2 * 1) + 3
         )
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
@@ -213,7 +217,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 20)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 23)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -254,6 +258,15 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
 
+    def test_export_transcript_is_indispensable(self):
+        for old, new in (
+            ("WOLF_EXPORT_DATA offset=32 ", "WOLF_EXPORT_DATA offset=33 "),
+            ("WOLF_EXPORT_BEGIN view=current", "WOLF_EXPORT_BEGIN view=previous"),
+            ("WOLF_EXPORT_END generation=4", "WOLF_EXPORT_ABORT generation=4"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
     def test_data_reads_and_refused_writes_must_match(self):
         line = (f"WOLFOS_RECOVERY_DATA reads={smoke.expected_data_reads()} writes_refused=0 "
                 "volume_writes_refused=0\n")
@@ -289,6 +302,56 @@ class EvidenceTests(unittest.TestCase):
         received = bytearray()
         smoke.pump(io.BytesIO(data), received)
         self.assertEqual(bytes(received), data)
+
+
+
+
+class ExportReceiverTests(unittest.TestCase):
+    def test_round_trip_binary_empty_and_limit(self):
+        for view, generation in (("current", 4), ("previous", 3)):
+            for payload in (b"", smoke.PHOTO, smoke.BACKUP, bytes(range(256)) * 256):
+                frame = smoke.export_lines(view, generation, payload)
+                for prefix in ("", receiver.PREFIX):
+                    meta, data = receiver.decode_export(["console before", *(prefix + line for line in frame), "console after"])
+                    self.assertEqual((meta.view, meta.generation, meta.size, meta.crc),
+                                     (view, generation, len(payload), zlib.crc32(payload)))
+                    self.assertEqual(data, payload)
+
+    def test_invalid_frames_are_rejected(self):
+        begin, first, second, end = smoke.export_lines("current", 4, bytes(range(64)))
+        for frame in (
+            (), (begin,), (first, end), (begin, first, end),
+            (begin, second, first, end), (begin, first, first, end),
+            (begin, first, second, end, begin), (begin, begin, first, second, end),
+            (begin, first, "WOLF_EXPORT_ABORT discard all provisional bytes"),
+            (begin.replace("size=64", "size=65537"), first, second, end),
+            (begin.replace("generation=4", "generation=0"), first, second, end),
+            (begin, first.replace("offset=0", "offset=1"), second, end),
+            (begin, first[:-2], second, end),
+            (begin, first[:-1] + "z", second, end),
+            (begin, first[:-2] + "ff", second, end),
+            (begin, first, second, end.replace("generation=4", "generation=3")),
+            (begin, first, "unexpected", second, end),
+        ):
+            with self.subTest(frame=frame):
+                with self.assertRaises(ValueError):
+                    receiver.decode_export(frame)
+
+    def test_save_only_valid_complete_export_and_never_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "serial.txt"
+            file = Path(tmp) / "recovered.bin"
+            lines = smoke.export_lines("previous", 3, smoke.PHOTO)
+            log.write_text("\n".join(lines[:-1]), encoding="ascii")
+            with self.assertRaises(ValueError):
+                receiver.save_export(log, file)
+            self.assertFalse(file.exists())
+            log.write_text("\n".join(lines), encoding="ascii")
+            receiver.save_export(log, file)
+            self.assertEqual(file.read_bytes(), smoke.PHOTO)
+            with self.assertRaises(FileExistsError):
+                receiver.save_export(log, file)
+            self.assertEqual(file.read_bytes(), smoke.PHOTO)
 
 
 if __name__ == "__main__":

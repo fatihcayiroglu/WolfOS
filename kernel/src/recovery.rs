@@ -160,6 +160,9 @@ pub const MAX_LINE: usize = 64;
 
 /// The largest file `show` prints.
 pub const SHOW_MAX: usize = 4096;
+/// Maximum bytes in one serial recovery export (no file-sized allocation).
+pub const EXPORT_MAX: u64 = 64 * 1024;
+pub const EXPORT_CHUNK: usize = 32;
 /// Printed lines of a shown file are cut into pieces of at most this many
 /// characters, so each fits a console line.
 pub const SHOW_WIDTH: usize = 72;
@@ -200,6 +203,18 @@ pub enum DataView {
     Previous,
 }
 
+/// The metadata comes from the same mounted generation as the bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportInfo {
+    pub generation: u64,
+    pub size: u64,
+    pub crc: u32,
+}
+pub enum ExportPart<'a> {
+    Begin(ExportInfo),
+    Data { offset: u64, bytes: &'a [u8] },
+}
+
 /// Read-only access to the files on the data partition.
 pub trait UserFiles {
     /// Call `visit` with each file's name and size, then return the
@@ -212,6 +227,11 @@ pub trait UserFiles {
     /// that fails is passed to `bad` with `FileDamaged` or `Io`, and the
     /// check goes on. Nothing is written or repaired.
     fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError>;
+    /// Provisional chunks from one checked, bounded file. The receiver
+    /// must discard them unless the complete transfer returns success.
+    fn export_in(&mut self, view: DataView, name: &str,
+        emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<ExportInfo, FilesError>;
+
 
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
         self.each_in(DataView::Current, visit)
@@ -376,6 +396,54 @@ fn show(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &mut
     writeln!(out, "(end of {name}, {len} bytes)")
 }
 
+/// A machine-readable serial frame, not a write to the boot disk.
+/// Only the success trailer commits provisional data to a receiver.
+fn export(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else { return files_error(FilesError::NoPartition, view, out); };
+    let mut output = Ok(());
+    let mut info = None;
+    let mut next = 0u64;
+    let mut valid = true;
+    let result = files.export_in(view, name, &mut |part| {
+        if !valid || output.is_err() { return; }
+        match part {
+            ExportPart::Begin(header) if info.is_none() && header.size <= EXPORT_MAX => {
+                info = Some(header);
+                output = writeln!(out, "WOLF_EXPORT_BEGIN view={} generation={} size={} crc={:08x}",
+                    if view == DataView::Previous { "previous" } else { "current" },
+                    header.generation, header.size, header.crc);
+            }
+            ExportPart::Data { offset, bytes } if info.is_some_and(|h| {
+                offset == next && !bytes.is_empty()
+                    && offset.checked_add(bytes.len() as u64).is_some_and(|end| end <= h.size)
+                    && (offset + bytes.len() as u64 == h.size || bytes.len() % EXPORT_CHUNK == 0)
+            }) => {
+                for piece in bytes.chunks(EXPORT_CHUNK) {
+                    if output.is_err() { break; }
+                    output = (|| {
+                        write!(out, "WOLF_EXPORT_DATA offset={next} hex=")?;
+                        for b in piece { write!(out, "{b:02x}")?; }
+                        writeln!(out)
+                    })();
+                    next += piece.len() as u64;
+                }
+            }
+            _ => valid = false,
+        }
+    });
+    output?;
+    match result {
+        Ok(done) if valid && info == Some(done) && next == done.size =>
+            writeln!(out, "WOLF_EXPORT_END generation={} size={} crc={:08x}", done.generation, done.size, done.crc),
+        _ if info.is_some() => writeln!(out, "WOLF_EXPORT_ABORT discard all provisional bytes"),
+        Err(FilesError::TooLarge(size)) => writeln!(out, "{name} has {size} bytes; export limit is {EXPORT_MAX} bytes."),
+        Err(FilesError::NotFound) => writeln!(out, "There is no file named {name}."),
+        Err(FilesError::FileDamaged) => writeln!(out, "{name} does not match its checksum; no export completed."),
+        Err(error) => files_error(error, view, out),
+        Ok(_) => writeln!(out, "WOLF_EXPORT_ABORT discard all provisional bytes"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     /// Run the boot decision again, for example after reconnecting a disk.
@@ -437,13 +505,22 @@ impl Console {
         let mut words = line.split_ascii_whitespace();
         let (first, second, rest) = (words.next(), words.next(), words.next());
         if view == DataView::Previous {
-            let valid = is(first, "show") && second.is_some()
+            let valid = (is(first, "show") || is(first, "export")) && second.is_some()
                 || second.is_none() && (is(first, "files") || is(first, "check"));
             if !valid {
-                writeln!(out, "Type previous files, previous show NAME, or previous check.")?;
+                writeln!(out, "Type previous files, previous show NAME, previous check, or previous export NAME.")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
+        }
+        if is(first, "export") {
+            let name = line[first.map_or(0, str::len)..].trim();
+            if name.is_empty() {
+                writeln!(out, "Type export and a file name.")?;
+            } else {
+                export(files, view, name, out)?;
+            }
+            return Ok(Reply::Said);
         }
         if is(first, "show") {
             // The rest of the line is the name: WolfFS names may hold spaces.
@@ -472,6 +549,8 @@ impl Console {
                 writeln!(out, "previous files     list files in the previous generation")?;
                 writeln!(out, "previous show NAME print an older text file (read only)")?;
                 writeln!(out, "previous check     check files in the previous generation")?;
+                writeln!(out, "export NAME copy a checked file over the console")?;
+                writeln!(out, "previous export NAME copy an older checked file")?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
@@ -713,6 +792,11 @@ mod tests {
             Ok((9, bytes))
         }
 
+        fn export_in(&mut self, view: DataView, _name: &str,
+            _emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<ExportInfo, FilesError> {
+            Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
+        }
+
         fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
             if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             if let Some(error) = self.fail {
@@ -757,7 +841,7 @@ mod tests {
     #[test]
     fn previous_commands_do_not_act_or_fall_back_to_current() {
         let (mut c, mut f) = (console(), fake());
-        for cmd in ["previous files", "previous show notes", "PREVIOUS CHECK"] {
+        for cmd in ["previous files", "previous show notes", "PREVIOUS CHECK", "previous export notes"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
                 format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n")
@@ -768,7 +852,7 @@ mod tests {
                     "previous files now", "previous check notes", "previous show"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous show NAME, or previous check.\n"
+                "Type previous files, previous show NAME, previous check, or previous export NAME.\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
