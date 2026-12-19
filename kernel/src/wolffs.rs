@@ -1030,6 +1030,54 @@ impl Volume {
         Ok(())
     }
 
+    /// Stream one nonempty block-aligned range in logical run order.
+    /// The returned CRC is of the observed range, NOT the committed file.
+    /// The receiver must verify the complete file against its committed CRC.
+    /// No reads outside the requested blocks, writes, or allocation.
+    pub fn stream_region(
+        &self,
+        dev: &mut impl Disk,
+        scratch: &mut [u8],
+        name: &str,
+        offset: u64,
+        length: u64,
+        mut chunk: impl FnMut(u64, &[u8]),
+    ) -> Result<u32, Error> {
+        if self.stale { return Err(Error::Remount); }
+        if scratch.len() != self.block_size { return Err(Error::Geometry); }
+        let (parent, last) = resolve(&self.entries, name)?;
+        let index = lookup(&self.entries, parent, last).ok_or(Error::NotFound)?;
+        let entry = self.entries.get(index);
+        if entry.dir { return Err(Error::IsADirectory); }
+        let bs = self.block_size as u64;
+        if length == 0 || offset % bs != 0 ||
+            !offset.checked_add(length).is_some_and(|end| end <= entry.size) {
+            return Err(Error::BufferTooSmall);
+        }
+        let mut skip = offset / bs;
+        let mut left = length;
+        let mut at = offset;
+        let mut crc = !0u32;
+        for (first, count) in runs_of(&self.entries, index) {
+            if skip >= count {
+                skip -= count;
+                continue;
+            }
+            for lba in first + skip..first + count {
+                dev.read(lba, scratch)?;
+                let take = left.min(bs) as usize;
+                let bytes = &scratch[..take];
+                crc = crc32_update(crc, bytes);
+                chunk(at, bytes);
+                at += take as u64;
+                left -= take as u64;
+                if left == 0 { return Ok(!crc); }
+            }
+            skip = 0;
+        }
+        Err(Error::Corrupt)
+    }
+
     /// Read every committed file and check it against its CRC, as `read`
     /// does, a block at a time so no file has to fit in memory (ADR-0207).
     /// A file that fails is passed to `bad`, with `Error::Corrupt` for a
@@ -3524,6 +3572,33 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         mounted.read(&mut dev, &mut scratch, "big", &mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn region_crosses_fragmented_runs_without_touching_earlier_or_later_blocks() {
+        let (mut dev, volume, mut scratch, expected) = split(64);
+        let runs = runs_at(&volume, "big");
+        assert!(runs.len() > 1);
+        let (first, count) = runs[0];
+        let offset = (count - 1) * BS as u64;
+        let length = BS as u64 + 7;
+        let entry = volume.find("big").unwrap();
+        assert!(offset + length <= entry.size);
+        let mut bytes = Vec::new();
+        // Reading exactly the tail of run 0 and the start of run 1 only.
+        let snapshot = dev.bytes.clone();
+        if count > 1 { dev.fail_read = Some(first); }
+        let crc = volume.stream_region(&mut dev, &mut scratch, "big", offset, length, |at, data| {
+            assert_eq!(at, offset + bytes.len() as u64);
+            bytes.extend_from_slice(data);
+        }).unwrap();
+        assert_eq!(bytes.as_slice(), &expected[offset as usize..(offset + length) as usize]);
+        assert_eq!(crc, crc32(&bytes));
+        assert_eq!(dev.bytes, snapshot);
+        assert_eq!(volume.stream_region(&mut dev, &mut scratch, "big", 1, 1, |_, _| panic!("misaligned")),
+            Err(Error::BufferTooSmall));
+        assert_eq!(volume.stream_region(&mut dev, &mut scratch, "big", 0, entry.size + 1, |_, _| panic!("overrun")),
+            Err(Error::BufferTooSmall));
     }
 
     #[test]

@@ -35,7 +35,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{Checked, DataView, ExportInfo, ExportPart, FilesError, EXPORT_MAX, SHOW_MAX, UserFiles};
+use crate::recovery::{part_bounds, Checked, DataView, ExportInfo, ExportPart, FilesError, EXPORT_MAX, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 const _: () = assert!(crate::recovery::MAX_PATH_BYTES >= wolffs::PATH_BYTES);
 #[cfg(not(test))]
@@ -192,6 +192,19 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
             other => volume_error(other),
         })?;
         Ok(info)
+    }
+
+    fn export_part_in(&mut self, view: DataView, name: &str, index: u64,
+        emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
+        let entry = volume.find(name).filter(|e| !e.is_dir()).ok_or(FilesError::NotFound)?;
+        let (offset, length) = part_bounds(entry.size, index).ok_or(FilesError::PartOutOfRange)?;
+        let info = ExportInfo { generation: volume.generation(), size: entry.size, crc: entry.crc };
+        emit(ExportPart::Begin(info));
+        let crc = volume.stream_region(partition, scratch, name, offset, length, |at, bytes| {
+            emit(ExportPart::Data { offset: at, bytes });
+        }).map_err(volume_error)?;
+        Ok((info, crc))
     }
 
     fn check_in(&mut self, view: DataView, bad: &mut dyn FnMut(&str, FilesError)) -> Result<Checked, FilesError> {
@@ -703,6 +716,68 @@ mod tests {
         assert_eq!(files.export_in(DataView::Current, "oversized", &mut |_| panic!("oversized frame")),
             Err(FilesError::TooLarge(EXPORT_MAX + 1)));
         assert_eq!(files.counts(), (3, 0));
+    }
+
+    #[test]
+    fn parts_read_only_requested_blocks_for_large_file_and_preserve_generation() {
+        for size in [512, 4096] {
+            let data: Vec<u8> = (0..70003).map(|n| (n * 13) as u8).collect();
+            let extent = Extent { first: 100, last: 399 };
+            let mut mem = Mem::new(size, 400);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, extent);
+            wolffs::format(&mut setup, &mut scratch).unwrap();
+            let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+            volume.write(&mut setup, &mut scratch, "large", &data).unwrap();
+            let prior = volume.generation();
+            volume.write(&mut setup, &mut scratch, "new", b"new").unwrap();
+            let current = volume.generation();
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(extent));
+            for (view, generation) in [(DataView::Current, current), (DataView::Previous, prior)] {
+                let mut whole = Vec::new();
+                for index in [0, 1] {
+                    let (offset, len) = part_bounds(data.len() as u64, index).unwrap();
+                    let reads = files.counts().0;
+                    let mut header = None;
+                    let (info, crc) = files.export_part_in(view, "large", index, &mut |part| match part {
+                        ExportPart::Begin(meta) => { assert!(header.replace(meta).is_none()); }
+                        ExportPart::Data { offset, bytes } => {
+                            assert_eq!(offset, whole.len() as u64);
+                            whole.extend_from_slice(bytes);
+                        }
+                    }).unwrap();
+                    assert_eq!(header, Some(info));
+                    assert_eq!(info.generation, generation);
+                    assert_eq!(info.size, data.len() as u64);
+                    assert_eq!(info.crc, wolffs::crc32(&data));
+                    assert_eq!(crc, wolffs::crc32(&data[offset as usize..(offset + len) as usize]));
+                    assert_eq!(files.counts().0 - reads, 3 + (len + size as u64 - 1) / size as u64);
+                }
+                assert_eq!(whole, data);
+                assert_eq!(files.export_part_in(view, "large", 2, &mut |_| panic!("out of bounds")),
+                    Err(FilesError::PartOutOfRange));
+            }
+            assert_eq!(files.export_part_in(DataView::Previous, "new", 0, &mut |_| panic!("no fallback")),
+                Err(FilesError::NotFound));
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, before);
+            // Fault in the first block of part 1: no success trailer.
+            let first = {
+                let mut setup = Setup(&mut mem, extent);
+                Volume::mount(&mut setup, &mut scratch).unwrap().find("large").unwrap().first
+            };
+            mem.fail_read = Some(extent.first + first + EXPORT_MAX / size as u64);
+            let mut files = DataFiles::new(&mut mem, Some(extent));
+            let mut console = Console::new(Cause::Slots { refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None] }, 0);
+            let mut out = Text(String::new());
+            assert_eq!(console.handle_with("export-part 1 \"large\"", &mut out, Some(&mut files)).unwrap(), Reply::Said);
+            assert!(out.0.contains("WOLF_PART_ABORT"));
+            assert!(!out.0.contains("WOLF_PART_END"));
+            assert_eq!(files.counts().1, 0);
+        }
     }
 
     #[test]
