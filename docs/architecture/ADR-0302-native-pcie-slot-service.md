@@ -117,7 +117,9 @@ The kernel side (`kernel_pci_config::hotplug`) is built only with the
    later.
 3. `device_del` it.
 4. Expect `RemoveRequested` then `Removed` at least 5000 ms later, and
-   QEMU's `DEVICE_DELETED` for that device.
+   QEMU's `DEVICE_DELETED` for that device. The kernel keeps servicing
+   its slots for one more second, and in that time QMP `query-pci` must
+   no longer list the device.
 5. Expect no event on the other slot and no fault event.
 
 ## Consequences
@@ -137,7 +139,7 @@ The kernel side (`kernel_pci_config::hotplug`) is built only with the
   expects that when native hot-plug is taken, so that duty stays open.
 - Evidence:
   - Host tests: `pcie_hotplug` (14), `slot_functions_quiet`,
-    `slot_capability`, and the smoke validator (5).
+    `slot_capability`, and the smoke validator (7).
   - QEMU: the `pcie-hotplug-smoke` CI step.
   - Physical hardware: none. Real controllers can differ (for example,
     Command Completed errata that pciehp works around); nothing here is

@@ -12,7 +12,8 @@ cancel window, power the slot, and read the EDU's ID. QMP `device_del`
 then presses the button again; the kernel must wait out the window, find
 the EDU unable to master the bus, power the slot off, and prove the
 removal (ADR-0239) once QEMU has detached it. QEMU's DEVICE_DELETED
-event must name the device.
+event must name the device, and QMP query-pci, asked while the kernel
+is still servicing its slots, must no longer list it.
 
 This is emulator evidence only. It says nothing about any physical
 hot-plug controller.
@@ -52,7 +53,20 @@ DEVICES = [
 ]
 
 
-def validate(output: str, events: list[dict], code: int) -> list[str]:
+def device_listed(pci: list, qdev_id: str) -> bool:
+    """Whether QMP query-pci still lists a device with this id."""
+    def walk(devices: list) -> bool:
+        for device in devices:
+            if device.get("qdev_id") == qdev_id:
+                return True
+            bridge = device.get("pci_bridge", {})
+            if walk(bridge.get("devices", [])):
+                return True
+        return False
+    return any(walk(bus.get("devices", [])) for bus in pci)
+
+
+def validate(output: str, events: list[dict], code: int, listed_after: bool | None = False) -> list[str]:
     """Every check that failed, by name; empty when the proof holds."""
     lines = [line.strip() for line in output.splitlines()]
     failed = []
@@ -95,6 +109,8 @@ def validate(output: str, events: list[dict], code: int) -> list[str]:
     deleted = [e for e in events if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == "hp0"]
     if len(deleted) != 1:
         failed.append("device_deleted")
+    if listed_after is not False:
+        failed.append(f"query_pci_after_removal={listed_after}")
     if code != 33:
         failed.append(f"exit={code}")
     return failed
@@ -177,6 +193,7 @@ def main() -> int:
         deadline = time.monotonic() + 90
         problem = None
         qmp = None
+        listed_after = None
         try:
             qmp = Qmp(qmp_path, deadline)
             if not wait_for(log, "WOLFOS_PCIE_HOTPLUG ready slots=", deadline):
@@ -187,6 +204,10 @@ def main() -> int:
                     problem = "the hot-added EDU was never reported"
                 else:
                     qmp.execute("device_del", {"id": "hp0"})
+                    # The kernel keeps servicing its slots for a second
+                    # after the removal, so QEMU is still up to answer.
+                    if wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
+                        listed_after = device_listed(qmp.execute("query-pci")["return"], "hp0")
             qmp.drain(deadline)
             _, stderr = process.communicate(timeout=max(1.0, deadline - time.monotonic()))
         except (TimeoutError, socket.timeout, subprocess.TimeoutExpired, RuntimeError, OSError) as error:
@@ -198,7 +219,7 @@ def main() -> int:
         events = qmp.events if qmp else []
         for event in events:
             print(f"QMP {json.dumps(event, sort_keys=True)}")
-        failed = validate(output, events, process.returncode)
+        failed = validate(output, events, process.returncode, listed_after)
         if problem:
             failed.insert(0, problem)
         if failed:

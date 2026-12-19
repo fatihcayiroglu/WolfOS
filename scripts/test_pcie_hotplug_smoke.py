@@ -62,6 +62,20 @@ class ValidateTests(unittest.TestCase):
         self.check_fails(GOOD, events=[{"event": "DEVICE_DELETED", "data": {"device": "boot0"}}])
         self.check_fails(GOOD, code=1)
 
+    def test_query_pci_must_have_answered_without_the_device(self):
+        self.assertNotEqual(smoke.validate(GOOD, DELETED, 33, None), [])
+        self.assertNotEqual(smoke.validate(GOOD, DELETED, 33, True), [])
+
+    def test_device_listed_walks_bridges(self):
+        pci = [{"bus": 0, "devices": [
+            {"qdev_id": "", "pci_bridge": {"devices": [{"qdev_id": "boot0"}]}},
+            {"qdev_id": "", "pci_bridge": {"devices": []}},
+        ]}]
+        self.assertTrue(smoke.device_listed(pci, "boot0"))
+        self.assertFalse(smoke.device_listed(pci, "hp0"))
+        pci[0]["devices"][1]["pci_bridge"]["devices"].append({"qdev_id": "hp0"})
+        self.assertTrue(smoke.device_listed(pci, "hp0"))
+
 
 if __name__ == "__main__":
     unittest.main()

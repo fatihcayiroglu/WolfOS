@@ -315,6 +315,9 @@ mod hotplug {
     const STEP_MS: u32 = 10;
     /// How long the proof services its slots.
     const BUDGET_MS: u64 = 40_000;
+    /// How long it keeps servicing them once a device has been added
+    /// and removed, so that a late event on any slot is still seen.
+    const SETTLE_MS: u64 = 1000;
 
     struct LegacySlot {
         port: PciAddress,
@@ -386,7 +389,7 @@ mod hotplug {
 
     /// Service every granted hot-plug slot on segment 0 for
     /// [`BUDGET_MS`], or until one slot has had a device added and then
-    /// removed and every slot is settled. False only when an ECAM
+    /// removed and every slot has stayed settled for [`SETTLE_MS`]. False only when an ECAM
     /// mapping could not be removed.
     pub(super) fn service_slots(
         config: &KernelPciConfig<'_>,
@@ -438,6 +441,7 @@ mod hotplug {
         let mut seen_added = [false; MAX_SLOTS];
         let mut now = 0u64;
         let mut clock = true;
+        let mut settle_until = None;
         while now < BUDGET_MS {
             if !legacy_pit::wait_periods(STEP_MS) {
                 clock = false;
@@ -475,7 +479,12 @@ mod hotplug {
                 ));
             }
             if cycled && slots.iter().flatten().all(|(_, _, slot)| slot.is_settled()) {
-                break;
+                let until = *settle_until.get_or_insert(now + SETTLE_MS);
+                if now >= until {
+                    break;
+                }
+            } else {
+                settle_until = None;
             }
         }
         legacy_pit::set(legacy_pit::MODE3_SQUARE, 0);
