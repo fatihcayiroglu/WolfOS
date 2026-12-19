@@ -981,6 +981,44 @@ pub(super) fn quiesce_state(
     }
 }
 
+/// Whether every function of device 0 on `bus` that answers can no
+/// longer master the bus (ADR-0302): Bus Master Enable reads clear
+/// before and after Device Status' Transactions Pending, which must be
+/// clear or absent. A function that answers with a malformed ID, or any
+/// read that proves nothing, makes the answer false. Interrupt sources
+/// are not required off: a slot that is powered off raises none.
+/// Reads only.
+pub(super) fn slot_functions_quiet(config: &impl PciConfigRead, segment: u16, bus: u8) -> bool {
+    for function in 0..8u8 {
+        let id = config.read_u32(segment, bus, 0, function, CONFIG_ID);
+        if id == u32::MAX {
+            continue;
+        }
+        if bus_master_state(config, segment, bus, 0, function) != BusMasterState::Disabled {
+            return false;
+        }
+        match pending_transactions(&LegacyHeader { config, segment, bus, device: 0, function }) {
+            Ok(PendingTransactions::Conventional | PendingTransactions::Clear) => {}
+            Ok(PendingTransactions::Pending) | Err(_) => return false,
+        }
+        if bus_master_state(config, segment, bus, 0, function) != BusMasterState::Disabled {
+            return false;
+        }
+    }
+    true
+}
+
+/// A port's slot registers as [`slot_capability`] finds them.
+pub(super) fn port_slot_capability(
+    config: &impl PciConfigRead,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<Option<(u16, u32)>, AcsRefusal> {
+    super::pcie_acs::slot_capability(&LegacyHeader { config, segment, bus, device, function })
+}
+
 #[cfg(test)]
 pub(super) mod fake {
     use super::PciConfigRead;
@@ -1207,7 +1245,7 @@ mod tests {
     use super::super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
     use super::{
         audit_function_path, audit_group, audit_member_paths, bus_master_state, interrupt_mask_state,
-        phantom_state, quiesce_state, BusMasterState, InterruptMaskState, QuiesceState,
+        phantom_state, quiesce_state, slot_functions_quiet, BusMasterState, InterruptMaskState, QuiesceState,
         FirmwareIsolationGroup, GroupAuditRefusal,
         PathRefusal, MAX_PATH_DEPTH,
     };
@@ -1857,6 +1895,33 @@ mod tests {
         let config = FakeConfig::new(&[function]);
         assert_eq!(bus_master_state(&config, SEGMENT, 0, 3, 0), BusMasterState::Enabled);
         assert_eq!(config.writes.get(), 0);
+    }
+
+    #[test]
+    fn slot_functions_are_quiet_only_when_none_can_master() {
+        let quiet = |functions: &[FakeFunction]| {
+            let config = FakeConfig::new(functions);
+            let answer = slot_functions_quiet(&config, SEGMENT, 4);
+            assert_eq!(config.writes.get(), 0);
+            answer
+        };
+        assert!(quiet(&[]), "an empty bus has nothing to master");
+        let mut zero = FakeFunction::endpoint(SEGMENT, 4, 0, 0);
+        zero.command = 0x0003;
+        let mut one = FakeFunction::endpoint(SEGMENT, 4, 0, 1);
+        one.command = 0x0000;
+        assert!(quiet(&[zero, one]));
+        one.command = 0x0004;
+        assert!(!quiet(&[zero, one]), "any function mastering refuses");
+        one.command = 0xffff;
+        assert!(!quiet(&[zero, one]), "an unreadable command refuses");
+        one.command = 0;
+        one.id = 0x1234_ffff;
+        assert!(!quiet(&[zero, one]), "a malformed ID refuses");
+        // Device 0 only: another device on the bus is not below the slot.
+        let mut other = FakeFunction::endpoint(SEGMENT, 4, 1, 0);
+        other.command = 0x0004;
+        assert!(quiet(&[zero, other]));
     }
 
     fn quiet_of(function: FakeFunction) -> QuiesceState {

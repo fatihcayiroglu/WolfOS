@@ -1404,6 +1404,12 @@ pub(crate) use function_presence::{qemu_edu_presence, FunctionPresence};
 #[path = "driver_security/pcie_acs.rs"]
 pub(crate) mod pcie_acs;
 
+/// Native PCI Express slot service (ADR-0302): attention-button
+/// requests, slot power and removal proof under a committed `_OSC`.
+#[allow(dead_code)]
+#[path = "driver_security/pcie_hotplug.rs"]
+pub(crate) mod pcie_hotplug;
+
 /// The kernel's read-only configuration reader and the boot report of
 /// each bridged endpoint's path (ADR-0132). Diagnostics only.
 #[cfg(not(test))]

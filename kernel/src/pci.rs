@@ -178,7 +178,7 @@ pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
     (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke"))]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
 fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
     0x8000_0000u32
         | ((bus as u32) << 16)
@@ -197,6 +197,29 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
             options(nomem,nostack,preserves_flags));
         asm!("out dx, eax",in("dx") CONFIG_DATA,in("eax") value,
             options(nomem,nostack,preserves_flags));
+    }
+}
+
+/// Native slot service (ADR-0302): a 16-bit write to a port's Slot
+/// Control or Slot Status in the first 256 bytes. Only word-aligned
+/// offsets are written; the other half of the dword is never touched,
+/// so Slot Status' write-one-to-clear bits are written only when they
+/// are the target. Same constraints as [`read_u32`]: BSP only,
+/// interrupts disabled.
+#[cfg(feature = "pcie-hotplug-smoke")]
+pub(crate) fn legacy_write_u16(address: PciAddress, offset: u8, value: u16) {
+    if offset & 1 != 0 {
+        return;
+    }
+    let select = config_select(address.bus, address.device, address.function, offset);
+    let data = CONFIG_DATA + u16::from(offset & 2);
+    // SAFETY: legacy configuration mechanism #1 on the BSP at CPL0 with
+    // interrupts disabled; the caller names a hot-plug port it owns.
+    unsafe {
+        asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") select,
+            options(nomem, nostack, preserves_flags));
+        asm!("out dx, ax", in("dx") data, in("ax") value,
+            options(nomem, nostack, preserves_flags));
     }
 }
 

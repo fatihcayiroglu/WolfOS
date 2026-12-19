@@ -127,6 +127,8 @@ else ifeq ($(FLAVOR),hhdm-alias-fault)
 FEATURES := --features hhdm-alias-fault-smoke
 else ifeq ($(FLAVOR),timer)
 FEATURES := --features timer-smoke
+else ifeq ($(FLAVOR),pcie-hotplug)
+FEATURES := --features pcie-hotplug-smoke
 else ifeq ($(FLAVOR),edu-msi)
 FEATURES := --features edu-msi-smoke
 else ifeq ($(FLAVOR),ioapic-irq)
@@ -428,6 +430,13 @@ smoke:
 pcie-acs-smoke:
 	$(MAKE) iso FLAVOR=smoke
 	python3 scripts/pcie_acs_smoke.py $(OUT)/wolfos-smoke.iso
+
+.PHONY: pcie-hotplug-smoke
+# Native PCIe slot service on q35 (ADR-0302): QEMU hot-adds and removes
+# a device through the attention button; the kernel powers the slot.
+pcie-hotplug-smoke:
+	$(MAKE) iso FLAVOR=pcie-hotplug
+	python3 scripts/pcie_hotplug_smoke.py $(OUT)/wolfos-pcie-hotplug.iso
 
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke qemu-tpm-tis-smoke qemu-tpm-crb-smoke
 .PHONY: qemu-virtio-gpu-pci-smoke qemu-iommu-smoke qemu-amdvi-smoke acpi-poweroff-smoke acpi-reset-smoke
@@ -1282,6 +1291,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_hhdm_stack_alias_evidence.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_hhdm_alias_fault_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_acs_smoke.py -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_pcie_hotplug_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_topology_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_ap_stack_overflow_smoke.py -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_bsp_stack_overflow_smoke.py -v

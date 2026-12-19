@@ -283,6 +283,21 @@ pub(crate) fn slot_evidence<C: ExtConfigRead>(cfg: &C) -> Result<SlotEvidence, A
     Ok(SlotEvidence { presence, hot_plug_capable: slot_capabilities & EXP_SLTCAP_HPC != 0, link })
 }
 
+/// Where a port's slot registers are (ADR-0302): the offset of its PCI
+/// Express capability and its Slot Capabilities, or `None` when the port
+/// has no slot. Uses only the first 256 bytes; reads only.
+pub(crate) fn slot_capability<C: ExtConfigRead>(cfg: &C) -> Result<Option<(u16, u32)>, AcsRefusal> {
+    let (pointer, role) = express_capability(cfg)?;
+    if slot_presence_at(cfg, pointer, role)? == SlotPresence::NoSlot {
+        return Ok(None);
+    }
+    let slot_capabilities = cfg.read_u32(pointer + EXP_SLTCAP);
+    if slot_capabilities == u32::MAX {
+        return Err(AcsRefusal::Absent);
+    }
+    Ok(Some((pointer, slot_capabilities)))
+}
+
 /// Whether a function can issue requests under requester IDs other
 /// than its own through Phantom Functions (ADR-0133).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
