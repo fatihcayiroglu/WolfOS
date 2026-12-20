@@ -168,6 +168,9 @@ HELP = (
     "previous paths / show-path / export-path select the older generation",
     'export-part INDEX "PATH" copy a 64 KiB provisional part (index starts at 0)',
     'previous export-part INDEX "PATH" copy an older provisional part',
+    'inspect-path "PATH" report committed size, CRC32 and parts without reading contents',
+    'verify-path "PATH" read one entire file and compare with its committed CRC32',
+    "previous inspect-path / verify-path select the older generation",
 )
 
 
@@ -210,7 +213,7 @@ PREVIOUS_CHECK = (
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", or previous export-part INDEX "PATH".'
+PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", previous export-part INDEX "PATH", previous inspect-path "PATH", or previous verify-path "PATH".'
 PATHS_ANSWER = (
     *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in DATA_FILES),
     FILES_ANSWER[-1],
@@ -222,11 +225,24 @@ PREVIOUS_PATHS = (
 )
 EXACT_SHOW_COMMAND = f"show-path {EXACT_QUOTED}"
 EXACT_EXPORT_COMMAND = f"previous export-path {EXACT_QUOTED}"
+EXACT_VERIFY_COMMAND = f"verify-path {EXACT_QUOTED}"
+PREVIOUS_EXACT_INSPECT_COMMAND = f"previous inspect-path {EXACT_QUOTED}"
+BAD_VERIFY_COMMAND = 'verify-path "bad\\q"'
+assert len(PREVIOUS_EXACT_INSPECT_COMMAND) <= MAX_LINE
 assert len(EXACT_SHOW_COMMAND) > 160 and len(EXACT_EXPORT_COMMAND) <= MAX_LINE
 EXACT_SHOW = ("exact path", f"(end of {EXACT_PATH}, {len(EXACT_TEXT)} bytes)")
 BAD_PATH_COMMAND = 'show-path "bad\\q"'
 BAD_PATH = ("Use a quoted path from paths (escape quotes and backslashes).",)
 
+
+
+def inspection_lines(view: str, generation: int, path: str, data: bytes, verified: bool) -> tuple[str, ...]:
+    return (
+        f"File: {json.dumps(path)}",
+        f"Generation {generation} ({view}): {len(data)} bytes, committed CRC32 {zlib.crc32(data):08x}.",
+        f"Export parts: {-(-len(data)//EXPORT_MAX)} (64 KiB maximum per part; use export-path for small files).",
+        "Contents match committed CRC32 (read-only)." if verified else "Contents not read; metadata only.",
+    )
 
 
 def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
@@ -286,6 +302,16 @@ CONSOLE_SCRIPT = (
      (PREVIOUS_NOTICE, "No such export part; parts start at 0.")),
     (b'export-part +1 "archive.bin"\r', 'export-part +1 "archive.bin"',
      ('Use export-part INDEX "PATH" (zero-based index, quoted path).',)),
+    (b'inspect-path "archive.bin"\r', 'inspect-path "archive.bin"',
+     inspection_lines("current", WOLFFS_GENERATION, "archive.bin", ARCHIVE, False)),
+    ((EXACT_VERIFY_COMMAND + "\r").encode(), EXACT_VERIFY_COMMAND,
+     inspection_lines("current", WOLFFS_GENERATION, EXACT_PATH, EXACT_TEXT, True)),
+    ((PREVIOUS_EXACT_INSPECT_COMMAND + "\r").encode(), PREVIOUS_EXACT_INSPECT_COMMAND,
+     (PREVIOUS_NOTICE, *inspection_lines("previous", PREVIOUS_GENERATION, EXACT_PATH, EXACT_TEXT, False))),
+    (b'previous verify-path "archive.bin"\r', 'previous verify-path "archive.bin"',
+     (PREVIOUS_NOTICE, *inspection_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, True))),
+    (b'previous verify-path "backup.tar"\r', 'previous verify-path "backup.tar"', PREVIOUS_MISSING),
+    ((BAD_VERIFY_COMMAND + "\r").encode(), BAD_VERIFY_COMMAND, BAD_PATH),
     (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
     (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
@@ -345,6 +371,15 @@ def expected_data_reads() -> int:
                 offset = int(index) * EXPORT_MAX
                 if offset < len(data):
                     reads += -(-min(EXPORT_MAX, len(data) - offset) // BLOCK)
+        elif cmd.startswith(("inspect-path ", "verify-path ")):
+            try:
+                path = json.loads(cmd.split(" ", 1)[1])
+            except json.JSONDecodeError:
+                continue
+            reads += mount
+            data = dict(files).get(path)
+            if cmd.startswith("verify-path ") and data is not None:
+                reads += -(-len(data) // BLOCK)
         elif cmd.startswith(("show-path ", "export-path ")):
             # Exact-path commands emitted by the fixed script; malformed
             # escape syntax must not touch the disk.

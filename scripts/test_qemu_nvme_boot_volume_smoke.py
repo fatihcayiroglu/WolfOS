@@ -132,7 +132,8 @@ class DiskTests(unittest.TestCase):
         # (oversize ordinary export plus three part commands), and its
         # payload read just once across two successful parts.
         self.assertEqual(smoke.expected_data_reads(),
-                         18 * 4 + 3 + 13 + 3 + 20 + 4 + 1 + 3 * archive_blocks + 4 * 4)
+                         18 * 4 + 3 + 13 + 3 + 20 + 4 + 1 + 3 * archive_blocks + 4 * 4
+                         + 5 * 4 + 1 + archive_blocks)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -226,7 +227,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 33)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 39)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -273,6 +274,17 @@ class EvidenceTests(unittest.TestCase):
             ("WOLFOS_RECOVERY_OUT " + smoke.EXACT_SHOW[-1], "WOLFOS_RECOVERY_OUT wrong name"),
             ("WOLFOS_RECOVERY_OUT " + smoke.EXACT_QUOTED, "WOLFOS_RECOVERY_OUT wrong path"),
             ("WOLFOS_RECOVERY_OUT " + smoke.BAD_PATH[0], "WOLFOS_RECOVERY_OUT accepted bad path"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_inspection_transcript_is_indispensable(self):
+        for old, new in (
+            ("Contents not read; metadata only.", "Contents match committed CRC32 (read-only)."),
+            ("Contents match committed CRC32 (read-only).", "Contents damaged."),
+            ("Export parts: 2 (64 KiB", "Export parts: 3 (64 KiB"),
+            (f"Generation {smoke.WOLFFS_GENERATION} (current): {len(smoke.ARCHIVE)} bytes",
+             f"Generation {smoke.PREVIOUS_GENERATION} (previous): {len(smoke.ARCHIVE)} bytes"),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))

@@ -35,7 +35,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{part_bounds, Checked, DataView, ExportInfo, ExportPart, FilesError, EXPORT_MAX, SHOW_MAX, UserFiles};
+use crate::recovery::{part_bounds, Checked, DataView, ExportInfo, ExportPart, FileInspection, FilesError, InspectionMode, EXPORT_MAX, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 const _: () = assert!(crate::recovery::MAX_PATH_BYTES >= wolffs::PATH_BYTES);
 #[cfg(not(test))]
@@ -176,6 +176,23 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
                 other => volume_error(other),
             })?;
         Ok((volume.generation(), &self.contents[..len]))
+    }
+
+    fn inspect_in(&mut self, view: DataView, name: &str, mode: InspectionMode) -> Result<FileInspection, FilesError> {
+        let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
+        let entry = volume.find(name).filter(|e| !e.is_dir()).ok_or(FilesError::NotFound)?;
+        let observed_crc = match mode {
+            InspectionMode::Metadata => None,
+            InspectionMode::Verify => {
+                let (measured, crc) = volume.measure_file(partition, scratch, name).map_err(volume_error)?;
+                if measured != entry { return Err(FilesError::Damaged); }
+                Some(crc)
+            }
+        };
+        Ok(FileInspection {
+            info: ExportInfo { generation: volume.generation(), size: entry.size, crc: entry.crc },
+            observed_crc,
+        })
     }
 
     fn export_in(&mut self, view: DataView, name: &str,
@@ -716,6 +733,80 @@ mod tests {
         assert_eq!(files.export_in(DataView::Current, "oversized", &mut |_| panic!("oversized frame")),
             Err(FilesError::TooLarge(EXPORT_MAX + 1)));
         assert_eq!(files.counts(), (3, 0));
+    }
+
+    #[test]
+    fn targeted_inspection_selects_one_generation_and_never_reads_unrelated_file() {
+        for size in [512, 4096] {
+            let old: Vec<u8> = (0..70003).map(|n| (n * 19) as u8).collect();
+            let new: &[u8] = b"new data";
+            let extent = Extent { first: 100, last: 399 };
+            let mut mem = Mem::new(size, 400);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, extent);
+            wolffs::format(&mut setup, &mut scratch).unwrap();
+            let mut volume = Volume::mount(&mut setup, &mut scratch).unwrap();
+            volume.write(&mut setup, &mut scratch, "other", b"unrelated").unwrap();
+            volume.write(&mut setup, &mut scratch, "empty", b"").unwrap();
+            volume.mkdir(&mut setup, &mut scratch, "dir").unwrap();
+            volume.write(&mut setup, &mut scratch, "dir/file", &old).unwrap();
+            let previous = volume.generation();
+            volume.write(&mut setup, &mut scratch, "dir/file", new).unwrap();
+            let current = volume.generation();
+            let first_new = extent.first + volume.find("dir/file").unwrap().first;
+            let first_other = extent.first + volume.find("other").unwrap().first;
+            let before = mem.bytes.clone();
+            // The verify operation must not touch this other payload.
+            mem.fail_read = Some(first_other);
+            let mut files = DataFiles::new(&mut mem, Some(extent));
+            for (view, generation, data) in [(DataView::Current, current, new),
+                                             (DataView::Previous, previous, old.as_slice())] {
+                let reads = files.counts().0;
+                let info = files.inspect_in(view, "dir/file", InspectionMode::Metadata).unwrap();
+                assert_eq!(info.info, ExportInfo { generation, size: data.len() as u64, crc: wolffs::crc32(data) });
+                assert_eq!(info.observed_crc, None);
+                assert_eq!(files.counts().0 - reads, 3);
+                let reads = files.counts().0;
+                let verified = files.inspect_in(view, "dir/file", InspectionMode::Verify).unwrap();
+                assert_eq!(verified.info, info.info);
+                assert_eq!(verified.observed_crc, Some(info.info.crc));
+                assert_eq!(files.counts().0 - reads, 3 + (data.len() as u64).div_ceil(size as u64));
+                assert_eq!(files.inspect_in(view, "dir", InspectionMode::Verify), Err(FilesError::NotFound));
+                let reads = files.counts().0;
+                let empty = files.inspect_in(view, "empty", InspectionMode::Verify).unwrap();
+                assert_eq!(empty.info, ExportInfo { generation, size: 0, crc: 0 });
+                assert_eq!(empty.observed_crc, Some(0));
+                assert_eq!(files.counts().0 - reads, 3);
+            }
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, before);
+
+            // Corrupt only the newest COW file: the previous one still agrees.
+            mem.bytes[first_new as usize * size] ^= 1;
+            let corrupted = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(extent));
+            let reads = files.counts().0;
+            let details = files.inspect_in(DataView::Current, "dir/file", InspectionMode::Metadata).unwrap();
+            assert_eq!(details.observed_crc, None);
+            assert_eq!(details.info.crc, wolffs::crc32(new));
+            assert_eq!(files.counts().0 - reads, 3);
+            let details = files.inspect_in(DataView::Current, "dir/file", InspectionMode::Verify).unwrap();
+            assert_ne!(details.observed_crc, Some(details.info.crc));
+            assert!(details.observed_crc.is_some());
+            let verified = files.inspect_in(DataView::Previous, "dir/file", InspectionMode::Verify).unwrap();
+            assert_eq!(verified.observed_crc, Some(wolffs::crc32(&old)));
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, corrupted);
+
+            // A read failure is never reported as a successful verification.
+            mem.fail_read = Some(first_new);
+            let mut files = DataFiles::new(&mut mem, Some(extent));
+            assert_eq!(files.inspect_in(DataView::Current, "dir/file", InspectionMode::Verify), Err(FilesError::Io));
+            assert_eq!(files.inspect_in(DataView::Current, "dir/file", InspectionMode::Metadata).unwrap().observed_crc, None);
+            assert_eq!(files.counts().1, 0);
+        }
     }
 
     #[test]
