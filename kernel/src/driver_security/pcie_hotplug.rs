@@ -32,6 +32,8 @@ pub(crate) const SLTCAP_ABP: u32 = 0x0000_0001;
 pub(crate) const SLTCAP_PCP: u32 = 0x0000_0002;
 pub(crate) const SLTCAP_AIP: u32 = 0x0000_0008;
 pub(crate) const SLTCAP_PIP: u32 = 0x0000_0010;
+/// Hot-Plug Surprise: a card may be added or pulled without warning.
+pub(crate) const SLTCAP_HPS: u32 = 0x0000_0020;
 pub(crate) const SLTCAP_HPC: u32 = 0x0000_0040;
 pub(crate) const SLTCAP_NCCS: u32 = 0x0004_0000;
 
@@ -62,6 +64,10 @@ pub(crate) const COMMAND_TIMEOUT_MS: u64 = 1000;
 /// How long a powered slot may take to bring its function up before
 /// the service gives up and powers it off again.
 pub(crate) const POWER_ON_TIMEOUT_MS: u64 = 1000;
+/// How long a card in a slot without a power controller must stay present
+/// with its link up before it is configured (ADR-0317), as pciehp lets a
+/// surprise insertion settle before it enumerates.
+pub(crate) const SETTLE_MS: u64 = 1000;
 /// How long after power-off the service looks for proof of removal
 /// before it reports the slot as off and waiting for the card to go.
 pub(crate) const DETACH_TIMEOUT_MS: u64 = 1000;
@@ -75,7 +81,8 @@ pub(crate) enum Unserviceable {
     Unreadable,
     /// Not Hot-Plug Capable.
     NotHotPlug,
-    /// No power controller: the service cannot make the slot safe.
+    /// No power controller and no Hot-Plug Surprise: the service could
+    /// neither make the slot safe nor expect a card to leave on its own.
     NoPowerController,
     /// No attention button: nobody can ask for a change.
     NoButton,
@@ -85,6 +92,11 @@ pub(crate) enum Unserviceable {
 pub(crate) struct SlotCaps {
     power_indicator: bool,
     command_completed: bool,
+    /// The slot has a power controller. Without one (ADR-0317) the card
+    /// is powered whenever it is in, the service never writes Power
+    /// Controller Control, and a card is configured or released instead
+    /// of powered on or off.
+    power_controller: bool,
 }
 
 impl SlotCaps {
@@ -97,13 +109,21 @@ impl SlotCaps {
         if sltcap & SLTCAP_HPC == 0 {
             return Err(Unserviceable::NotHotPlug);
         }
-        if sltcap & SLTCAP_PCP == 0 {
+        let power_controller = sltcap & SLTCAP_PCP != 0;
+        // A slot without a power controller is serviced only when it says
+        // cards may come and go by surprise (ADR-0317); its button, if it
+        // has one, then only asks for a release.
+        if !power_controller && sltcap & SLTCAP_HPS == 0 {
             return Err(Unserviceable::NoPowerController);
         }
-        if sltcap & SLTCAP_ABP == 0 {
+        if power_controller && sltcap & SLTCAP_ABP == 0 {
             return Err(Unserviceable::NoButton);
         }
-        Ok(Self { power_indicator: sltcap & SLTCAP_PIP != 0, command_completed: sltcap & SLTCAP_NCCS == 0 })
+        Ok(Self {
+            power_indicator: sltcap & SLTCAP_PIP != 0,
+            command_completed: sltcap & SLTCAP_NCCS == 0,
+            power_controller,
+        })
     }
 }
 
@@ -171,8 +191,15 @@ enum State {
     PoweringOn { deadline: u64 },
     /// Powered off with a card that has not yet been proven gone.
     Detaching { deadline: u64 },
-    /// Powered off; the card is still reported present.
+    /// Powered off; the card is still reported present. Without a power
+    /// controller: a card is in but not configured (ADR-0317).
     OffPresent,
+    /// Without a power controller: a card arrived and must stay present
+    /// with its link up until the deadline (ADR-0317).
+    Settling { deadline: u64 },
+    /// Without a power controller: removal was accepted and the card may
+    /// be pulled (ADR-0317).
+    Released,
     /// Nothing more is written to this slot.
     Stopped(Fault),
 }
@@ -206,6 +233,10 @@ pub(crate) enum SlotReport {
     PoweredOff,
     /// Presence was lost while powered; the slot was powered off.
     Surprise,
+    /// Without a power controller: a release was accepted; the functions
+    /// below are unowned and quiet, and the card may now be pulled
+    /// (ADR-0317).
+    ReadyForRemoval,
     /// The slot is stopped.
     Stopped(Fault),
 }
@@ -244,6 +275,11 @@ impl Slot {
         Self { caps, state, pending: None }
     }
 
+    /// Whether the slot has a power controller (ADR-0317).
+    pub(crate) fn has_power_controller(&self) -> bool {
+        self.caps.power_controller
+    }
+
     /// Whether the slot is powered with a function up.
     pub(crate) fn is_on(&self) -> bool {
         self.state == State::On
@@ -252,7 +288,8 @@ impl Slot {
     /// Whether the slot is waiting for nothing: idle on, idle off, or
     /// stopped.
     pub(crate) fn is_settled(&self) -> bool {
-        self.pending.is_none() && matches!(self.state, State::On | State::Off | State::OffPresent | State::Stopped(_))
+        self.pending.is_none()
+            && matches!(self.state, State::On | State::Off | State::OffPresent | State::Released | State::Stopped(_))
     }
 
     /// Change Slot Control's `mask` bits to `value`, keeping the rest
@@ -263,6 +300,11 @@ impl Slot {
         if !self.caps.power_indicator {
             mask &= !SLTCTL_PIC;
             value &= !SLTCTL_PIC;
+        }
+        // Power Controller Control is reserved without a power controller.
+        if !self.caps.power_controller {
+            mask &= !SLTCTL_PCC;
+            value &= !SLTCTL_PCC;
         }
         if mask == 0 {
             self.after(next, now);
@@ -336,6 +378,81 @@ impl Slot {
         let indicator = |slot: &mut Self, port: &mut _, value| {
             slot.command(port, control, value, SLTCTL_PIC, now, Next::None)
         };
+        if !self.caps.power_controller {
+            let link_event = events & (SLTSTA_PDC | SLTSTA_DLLSC) != 0;
+            match self.state {
+                State::Off | State::OffPresent if present && (pressed || link_event) => {
+                    self.state = State::Settling { deadline: now + SETTLE_MS };
+                    indicator(self, port, SLTCTL_PWR_IND_BLINK);
+                    return Some(SlotReport::InsertRequested);
+                }
+                State::Settling { .. } if !present => {
+                    self.state = State::Off;
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return Some(SlotReport::InsertAbandoned);
+                }
+                State::Settling { .. } if pressed => {
+                    self.state = State::OffPresent;
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return Some(SlotReport::Cancelled);
+                }
+                State::Settling { deadline } if now >= deadline => {
+                    // The card is already powered; what the gate withholds
+                    // here is its configuration (ADR-0314, ADR-0317).
+                    if !probe.unowned() {
+                        self.state = State::OffPresent;
+                        indicator(self, port, SLTCTL_PWR_IND_OFF);
+                        return Some(SlotReport::InsertRefused(Refusal::Owned));
+                    }
+                    self.state = State::PoweringOn { deadline: now + POWER_ON_TIMEOUT_MS };
+                    indicator(self, port, SLTCTL_PWR_IND_ON);
+                    return None;
+                }
+                State::Settling { .. } => return None,
+                State::PoweringOn { deadline } if now >= deadline || !present => {
+                    if present && probe.link_active() && let Some(id) = probe.function_id() {
+                        self.state = State::On;
+                        return Some(SlotReport::Added(id));
+                    }
+                    self.state = if present { State::OffPresent } else { State::Off };
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return Some(SlotReport::AddFailed);
+                }
+                State::On | State::Released if !present || (events & SLTSTA_DLLSC != 0 && !probe.link_active()) => {
+                    // A released card that is pulled is the expected end;
+                    // one pulled while in use is a surprise. Either way its
+                    // removal must still be proven.
+                    let released = self.state == State::Released;
+                    self.state = State::Detaching { deadline: now + DETACH_TIMEOUT_MS };
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return if released { None } else { Some(SlotReport::Surprise) };
+                }
+                State::Released if pressed => {
+                    self.state = State::On;
+                    indicator(self, port, SLTCTL_PWR_IND_ON);
+                    return Some(SlotReport::Cancelled);
+                }
+                State::Released => return None,
+                State::ButtonOff { deadline } if now >= deadline && !pressed => {
+                    let refusal = if !probe.unowned() {
+                        Some(Refusal::Owned)
+                    } else if !probe.quiet() {
+                        Some(Refusal::Busy)
+                    } else {
+                        None
+                    };
+                    if let Some(refusal) = refusal {
+                        self.state = State::On;
+                        indicator(self, port, SLTCTL_PWR_IND_ON);
+                        return Some(SlotReport::RemoveRefused(refusal));
+                    }
+                    self.state = State::Released;
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return Some(SlotReport::ReadyForRemoval);
+                }
+                _ => {}
+            }
+        }
         match self.state {
             State::Off | State::OffPresent if pressed && present => {
                 self.state = State::ButtonOn { deadline: now + BUTTON_WINDOW_MS };
@@ -435,6 +552,9 @@ impl Slot {
                 }
                 None
             }
+            // Reached only without a power controller, whose steps above
+            // returned already.
+            State::Settling { .. } | State::Released => None,
             State::Stopped(_) => None,
         }
     }
@@ -744,6 +864,143 @@ mod tests {
         assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::InsertRequested));
         assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::InsertRefused(Refusal::Owned)));
         assert_eq!(port.control & SLTCTL_PCC, SLTCTL_PWR_OFF);
+    }
+
+    /// A slot without a power controller whose cards come and go by
+    /// surprise (ADR-0317), as Thunderbolt and U.2 bays report.
+    const SURPRISE_CAPS: u32 = SLTCAP_HPS | SLTCAP_PIP | SLTCAP_HPC;
+
+    fn surprise_caps() -> SlotCaps {
+        SlotCaps::from_sltcap(SURPRISE_CAPS).unwrap()
+    }
+
+    /// Power Controller Control is never written on such a slot.
+    fn pcc_untouched(port: &FakePort) -> bool {
+        port.writes.iter().all(|value| value & SLTCTL_PCC == 0)
+    }
+
+    #[test]
+    fn a_slot_without_a_power_controller_needs_hot_plug_surprise() {
+        assert_eq!(SlotCaps::from_sltcap(SLTCAP_HPC | SLTCAP_ABP), Err(Unserviceable::NoPowerController));
+        assert!(SlotCaps::from_sltcap(SURPRISE_CAPS).is_ok());
+        assert!(SlotCaps::from_sltcap(SURPRISE_CAPS | SLTCAP_ABP).is_ok());
+        assert_eq!(SlotCaps::from_sltcap(SLTCAP_HPC | SLTCAP_PCP | SLTCAP_HPS), Err(Unserviceable::NoButton));
+    }
+
+    #[test]
+    fn a_surprise_card_is_configured_once_it_settles_unowned() {
+        let mut port = FakePort::new(SLTCTL_PWR_IND_OFF, 0);
+        let mut slot = Slot::new(surprise_caps(), port.read());
+        let mut probe = FakeProbe { link: true, id: Some(0x11e8_1234), ..FakeProbe::default() };
+        let mut now = 0;
+        assert!(!slot.is_on());
+        port.status |= SLTSTA_PDS | SLTSTA_PDC | SLTSTA_DLLSC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::InsertRequested));
+        // Nothing is configured before the card has settled.
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 90), None);
+        assert!(!slot.is_on());
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 20), Some(SlotReport::Added(0x11e8_1234)));
+        assert!(slot.is_on());
+        assert!(pcc_untouched(&port));
+    }
+
+    #[test]
+    fn a_held_surprise_slot_leaves_the_new_card_unconfigured() {
+        let mut port = FakePort::new(SLTCTL_PWR_IND_OFF, 0);
+        let mut slot = Slot::new(surprise_caps(), port.read());
+        let mut probe = FakeProbe { owned: true, link: true, id: Some(0x11e8_1234), ..FakeProbe::default() };
+        let mut now = 0;
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::InsertRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 200), Some(SlotReport::InsertRefused(Refusal::Owned)));
+        assert!(!slot.is_on());
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 200), None);
+        // Once the driver lets go, a press asks again and the card is configured.
+        probe.owned = false;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::InsertRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 200), Some(SlotReport::Added(0x11e8_1234)));
+        assert!(pcc_untouched(&port));
+    }
+
+    #[test]
+    fn a_surprise_card_pulled_while_settling_is_abandoned() {
+        let mut port = FakePort::new(SLTCTL_PWR_IND_OFF, 0);
+        let mut slot = Slot::new(surprise_caps(), port.read());
+        let mut probe = FakeProbe { link: true, id: Some(1), ..FakeProbe::default() };
+        let mut now = 0;
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        run(&mut slot, &mut port, &mut probe, &mut now, 1);
+        port.status &= !SLTSTA_PDS;
+        port.status |= SLTSTA_PDC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 2), Some(SlotReport::InsertAbandoned));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 200), None);
+        assert!(pcc_untouched(&port));
+    }
+
+    #[test]
+    fn a_surprise_removal_needs_proof_and_never_writes_power() {
+        // A card present at boot on such a slot is up.
+        let mut port = FakePort::new(SLTCTL_PWR_IND_ON, SLTSTA_PDS);
+        let mut slot = Slot::new(surprise_caps(), port.read());
+        assert!(slot.is_on());
+        let mut probe = FakeProbe { owned: true, ..FakeProbe::default() };
+        let mut now = 0;
+        port.status = SLTSTA_PDC | SLTSTA_DLLSC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::Surprise));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 200), Some(SlotReport::PoweredOff));
+        probe.gone = true;
+        port.status |= SLTSTA_PDC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 2), Some(SlotReport::Removed));
+        assert!(pcc_untouched(&port));
+    }
+
+    #[test]
+    fn a_button_release_is_refused_while_owned_and_ends_when_the_card_is_pulled() {
+        let mut port = FakePort::new(SLTCTL_PWR_IND_ON, SLTSTA_PDS);
+        let mut slot = Slot::new(SlotCaps::from_sltcap(SURPRISE_CAPS | SLTCAP_ABP).unwrap(), port.read());
+        let mut probe = FakeProbe { owned: true, link: true, ..FakeProbe::default() };
+        let mut now = 0;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::RemoveRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::RemoveRefused(Refusal::Owned)));
+        assert!(slot.is_on());
+        probe.owned = false;
+        probe.busy = true;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::RemoveRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::RemoveRefused(Refusal::Busy)));
+        probe.busy = false;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::RemoveRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::ReadyForRemoval));
+        assert_eq!(port.control & SLTCTL_PIC, SLTCTL_PWR_IND_OFF);
+        // A press while released takes the card back.
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Cancelled));
+        assert!(slot.is_on());
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::RemoveRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::ReadyForRemoval));
+        // The card is pulled: its removal is proven, not assumed.
+        port.status &= !SLTSTA_PDS;
+        port.status |= SLTSTA_PDC;
+        probe.gone = true;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Removed));
+        assert!(pcc_untouched(&port));
+    }
+
+    #[test]
+    fn a_power_fault_on_a_slot_without_a_power_controller_writes_no_power_control() {
+        let mut port = FakePort::new(SLTCTL_PWR_IND_ON, SLTSTA_PDS);
+        let mut slot = Slot::new(surprise_caps(), port.read());
+        let mut probe = FakeProbe::default();
+        let mut now = 0;
+        port.status |= SLTSTA_PFD;
+        let report = run(&mut slot, &mut port, &mut probe, &mut now, 5);
+        assert_eq!(report, Some(SlotReport::Stopped(Fault::PowerFault)));
+        assert!(!port.writes.is_empty());
+        assert!(pcc_untouched(&port));
     }
 
     #[test]

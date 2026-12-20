@@ -69,7 +69,12 @@ OSC_NATIVE = (
     "WOLFOS_ACPI_OSC bridge=\\_SB_.PCI0 seg=0 buses=0-255 query=1 support=0x11 requested=0x11"
     " status=0x1 granted=0x11 native_hotplug=1 commit_status=0x0 commit_granted=0x11 committed=1"
 )
-SLOTS = {"00:10.0": ("1", "1", "On", "1"), "00:11.0": ("2", "2", "Off", "1")}
+SLOTS = {"00:10.0": ("1", "1", "On", "1"), "00:11.0": ("2", "2", "Off", "1"), "00:12.0": ("3", "3", "Off", "0")}
+# ADR-0317: 00:12.0 has no power controller (QEMU's power_controller_present=off),
+# so its card is configured once it settles and released, never powered.
+SURPRISE_SLOT = "00:12.0"
+SURPRISE_ORDER = ["InsertRequested", "Added", "RemoveRequested", "ReadyForRemoval"]
+SETTLE_MS = 1000
 EVENT = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG bdf=([0-9a-f:.]+) event=([\w:]+)(?: id=(0x[0-9a-f]+))?(?: released=([01]))? t_ms=(\d+)$"
 )
@@ -79,7 +84,7 @@ SLOT = re.compile(
 HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0"
 STALE_HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 holder=02:00.0 quiesced_peer=0"
 RESOURCES = re.compile(
-    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.([01]) bar=0 base=(0x[0-9a-f]+) size=0x100000"
+    r"^WOLFOS_PCIE_RESOURCES bdf=(0[23]:00\.[01]) bar=0 base=(0x[0-9a-f]+) size=0x100000"
     r" host_aperture=(0x[0-9a-f]+)-(0x[0-9a-f]+) decode=mem master=0 reg0=0x010000ed$"
 )
 # ADR-0313: QEMU 8.2.2's q35 _OSC keeps its dwords in Local0, so no Name of
@@ -94,22 +99,30 @@ OSC_SSDTS = "WOLFOS_ACPI_OSC_SSDTS walked=1"
 OSC_TABLE = "WOLFOS_ACPI_OSC_TABLE status=read revision=1 bridges=2"
 OSC_SSDT_BRIDGE = "WOLFOS_ACPI_OSC bridge=\\_SB_.PCI1 refused=NoOsc native_hotplug=0 committed=0"
 APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
-WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[01]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
+WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[012]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
-FUNCTIONS = "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"
+# ADR-0318: the boot inventory reads every function's capabilities and
+# clears nothing; the three root ports are PCI Express with AER, and each
+# hot-added function's capabilities are reported after it is configured.
+INVENTORY = re.compile(
+    r"^WOLFOS_PCI_INVENTORY functions=(\d+) express=(\d+) extended_read=(\d+) links_degraded=0"
+    r" aer_reporting=(\d+) aer_errors=\d+ devsta_errors=\d+ fatal=0 malformed=0 cleared=0$"
+)
+CAPS = re.compile(r"^WOLFOS_PCI_CAPS bdf=([0-9a-f]{2}:[0-9a-f]{2}\.\d) caps=(\S+)(.*)$")
+FUNCTIONS = ["WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1", "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"]
 # The second insert is one card with two functions (ADR-0315): QEMU raises
 # the slot event when function 0 goes in, after function 1.
-CARD = {"0": "hp0", "1": "hp0f1"}
+CARD = {"02:00.0": "hp0", "02:00.1": "hp0f1", "03:00.0": "hp2"}
 # Each function with address space is matched against the trusted registry
 # (ADR-0315). The registry holds no signed driver, so none is selected and
 # nothing is bound.
 DRIVER = re.compile(
-    r"^WOLFOS_PCIE_DRIVER bdf=02:00\.([01]) vendor=0x1234 device=0x11e8 class=0x[0-9a-f]{6}"
+    r"^WOLFOS_PCIE_DRIVER bdf=(0[23]:00\.[01]) vendor=0x1234 device=0x11e8 class=0x[0-9a-f]{6}"
     r" selection=NoTrustedDriver bound=0$"
 )
 DONE = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) owner_cycles=(\d+)"
-    r" held=([01]) clock=([01]) t_ms=(\d+) slot_written=(\d+)$"
+    r" released=(\d+) held=([01]) clock=([01]) t_ms=(\d+) slot_written=(\d+)$"
 )
 FAULTS = {"AddFailed", "RemoveRefused:Busy", "InsertRefused:Busy", "Surprise", "InsertAbandoned", "Cancelled",
           "PoweredOff"}
@@ -122,6 +135,7 @@ DEVICES = [
     "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=0x10",
     "-device", "edu,bus=rp0,addr=0,id=boot0",
     "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11,mem-reserve=2M",
+    "-device", "pcie-root-port,id=rp2,chassis=3,slot=3,addr=0x12,mem-reserve=2M,power_controller_present=off",
 ]
 
 
@@ -196,7 +210,7 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     slots = {m.group(1): m.groups()[1:] for m in map(SLOT.match, lines) if m}
     if slots != SLOTS:
         failed.append(f"slots={slots}")
-    if "WOLFOS_PCIE_HOTPLUG ready slots=2" not in lines:
+    if "WOLFOS_PCIE_HOTPLUG ready slots=3" not in lines:
         failed.append("ready")
     unparsed = [line for line in lines if line.startswith("WOLFOS_PCIE_HOTPLUG bdf=")
                 and not EVENT.match(line) and line not in (HOLDER, STALE_HOLDER)]
@@ -209,9 +223,9 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     seen = [m.groups() for m in map(EVENT.match, lines) if m]
     if any(event in FAULTS or event.startswith("Stopped") for _, event, _, _, _ in seen):
         failed.append(f"fault_events={seen}")
-    if any(bdf not in (ADD_SLOT, OWNED_SLOT) for bdf, _, _, _, _ in seen):
+    if any(bdf not in (ADD_SLOT, OWNED_SLOT, SURPRISE_SLOT) for bdf, _, _, _, _ in seen):
         failed.append("other_slot_touched")
-    for slot, expected in ((ADD_SLOT, ADD_ORDER), (OWNED_SLOT, OWNED_ORDER)):
+    for slot, expected in ((ADD_SLOT, ADD_ORDER), (OWNED_SLOT, OWNED_ORDER), (SURPRISE_SLOT, SURPRISE_ORDER)):
         on_slot = [(event, ident, released, int(t)) for bdf, event, ident, released, t in seen if bdf == slot]
         order = [event for event, _, _, _ in on_slot]
         if order != expected:
@@ -225,6 +239,11 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
                 failed.append("added_id")
             if any(times[end] - times[start] < WINDOW_MS for start, end in ((0, 1), (4, 5), (6, 7))):
                 failed.append("add_slot_windows")
+        elif slot == SURPRISE_SLOT:
+            if on_slot[1][1] != EDU_ID:
+                failed.append("surprise_added_id")
+            if times[1] - times[0] < SETTLE_MS or times[3] - times[2] < WINDOW_MS:
+                failed.append("surprise_slot_windows")
         else:
             if on_slot[2][2] != "1":
                 failed.append("owner_released")
@@ -234,10 +253,12 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     if len(done) != 1:
         failed.append("done")
     else:
-        counts, written = done[0][:7], done[0][8]
-        if counts != ("2", "1", "3", "1", "2", "0", "1") or int(written) == 0:
+        counts, written = done[0][:8], done[0][9]
+        if counts != ("3", "2", "3", "1", "2", "1", "0", "1") or int(written) == 0:
             failed.append(f"done={done[0]}")
-    for device, times in (("hp0", 2), ("hp0f1", 1), ("boot0", 1)):
+    # QEMU waits for the guest to power a slot off before it detaches a
+    # card, which a slot without a power controller cannot do: hp2 stays.
+    for device, times in (("hp0", 2), ("hp0f1", 1), ("boot0", 1), ("hp2", 0)):
         deleted = [e for e in events
                    if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
         if len(deleted) != times:
@@ -260,35 +281,54 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
         if int(apertures[0][0]) != len(declared) or not any(kind == "mem" for kind, _ in declared):
             failed.append("host_aperture_count")
     windows = {m.group(1): m.groups()[1:] for m in map(WINDOWS.match, lines) if m}
-    if set(windows) != {"00:10.0", "00:11.0"} or any(
+    if set(windows) != {"00:10.0", "00:11.0", "00:12.0"} or any(
         memory != "inside" or prefetch not in ("inside", "closed") or io not in ("inside", "closed")
         for memory, prefetch, io in windows.values()
     ):
         failed.append(f"windows={windows}")
     resources = [m.groups() for m in map(RESOURCES.match, lines) if m]
-    if ([function for function, *_ in resources] != ["0", "1"] or lines.count(FUNCTIONS) != 1
-            or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line) and line != FUNCTIONS
+    if (sorted(function for function, *_ in resources) != sorted(CARD)
+            or [line for line in lines if line in FUNCTIONS] != FUNCTIONS
+            or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line) and line not in FUNCTIONS
                    for line in lines)):
         failed.append(f"resources={resources}")
     else:
-        bases = []
+        bases = {}
         for function, *values in resources:
             base, low, high = (int(value, 16) for value in values)
-            bases.append(base)
+            bases[function] = base
             if base % EDU_BAR_SIZE != 0:
                 failed.append(f"resources_alignment_{function}")
             if not (low <= base and base + EDU_BAR_SIZE - 1 <= high) or ("mem", f"{low:#x}-{high:#x}") not in declared:
                 failed.append(f"resources_host_aperture_{function}")
             if listed.get(f"{CARD[function]}_bar0") != [base, EDU_BAR_SIZE]:
                 failed.append(f"query_pci_bar0_{function}={listed.get(CARD[function] + '_bar0')}")
-        if abs(bases[0] - bases[1]) < EDU_BAR_SIZE:
+        if abs(bases["02:00.0"] - bases["02:00.1"]) < EDU_BAR_SIZE:
             failed.append("resources_overlap")
     drivers = [m.group(1) for m in map(DRIVER.match, lines) if m]
-    if drivers != ["0", "1"] or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
+    if sorted(drivers) != sorted(CARD) or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
         failed.append(f"drivers={drivers}")
+    inventory = [m.groups() for m in map(INVENTORY.match, lines) if m]
+    if (len(inventory) != 1 or any(line.startswith("WOLFOS_PCI_INVENTORY") and not INVENTORY.match(line) for line in lines)
+            or any(int(value) < 3 for value in inventory[0][1:])):
+        failed.append(f"inventory={inventory}")
+    caps = {}
+    for match in map(CAPS.match, lines):
+        if match:
+            caps.setdefault(match.group(1), []).append(match.group(2) + match.group(3))
+    for port in ("00:10.0", "00:11.0", "00:12.0"):
+        if not any(" type=root_port " in f" {line} "
+                   and "aer" in (re.search(r" ext=([a-z0-9,]+)", line) or re.match("()", "")).group(1).split(",")
+                   for line in caps.get(port, [])):
+            failed.append(f"caps_{port}")
+    for function in CARD:
+        if not caps.get(function):
+            failed.append(f"caps_{function}")
+    if any(line.startswith("WOLFOS_PCI_CAPS") and " refused=" in line for line in lines):
+        failed.append("caps_refused")
     rest = {key: value for key, value in listed.items() if not key.endswith("_bar0")}
     expected_listed = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False,
-                       "hp0_at_end": False, "hp0f1_at_end": False}
+                       "hp0_at_end": False, "hp0f1_at_end": False, "hp2_at_end": True}
     if rest != expected_listed:
         failed.append(f"query_pci={rest}")
     if code != 33:
@@ -376,6 +416,14 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     """Run the five steps; the first one that did not happen, if any."""
     if not wait_for(log, "WOLFOS_PCIE_HOTPLUG ready slots=", deadline):
         return "the kernel never reported its slots ready"
+    qmp.execute("device_add", {"driver": "edu", "bus": "rp2", "id": "hp2"})
+    if not wait_for(log, "WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=", deadline):
+        return "the card in the slot without a power controller was never configured"
+    regions = device_regions(qmp.execute("query-pci")["return"], "hp2") or []
+    listed["hp2_bar0"] = next(([r.get("address"), r.get("size")] for r in regions if r.get("bar") == 0), None)
+    qmp.execute("device_del", {"id": "hp2"})
+    if not wait_for(log, f"bdf={SURPRISE_SLOT} event=ReadyForRemoval", deadline):
+        return "the card in the slot without a power controller was never released"
     qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=OwnerReleased", deadline):
         return "the insert under a held bus range was never refused and released"
@@ -406,6 +454,7 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     listed["boot0_at_end"] = device_listed(pci, "boot0")
     listed["hp0_at_end"] = device_listed(pci, "hp0")
     listed["hp0f1_at_end"] = device_listed(pci, "hp0f1")
+    listed["hp2_at_end"] = device_listed(pci, "hp2")
     return None
 
 

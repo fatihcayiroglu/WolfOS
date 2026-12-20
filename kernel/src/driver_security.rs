@@ -1411,10 +1411,15 @@ pub(crate) mod pcie_acs;
 pub(crate) mod pcie_hotplug;
 
 /// Address space for a function firmware never configured (ADR-0311):
-/// BAR sizing, bridge windows and placement. Pure.
-#[allow(dead_code)]
+/// BAR sizing, bridge windows and placement. Pure. The boot report
+/// decodes bridge windows; only the hot-plug proof assigns address space.
 #[path = "driver_security/pci_resources.rs"]
 pub(crate) mod pci_resources;
+
+/// One function's capabilities, link and error status. Read-only
+/// (ADR-0318).
+#[path = "driver_security/pci_capabilities.rs"]
+pub(crate) mod pci_capabilities;
 
 /// The kernel's read-only configuration reader and the boot report of
 /// each bridged endpoint's path (ADR-0132). Diagnostics only.
