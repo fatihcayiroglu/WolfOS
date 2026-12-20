@@ -156,8 +156,11 @@ pub fn explain(cause: &Cause, trusted_keys: usize, out: &mut impl Write) -> fmt:
     writeln!(out, "Type help to see what you can do.")
 }
 
+#[path = "recovery_path_contract.rs"]
+mod recovery_path_contract;
+
 /// WolfFS permits eight 32-byte names separated by seven slashes.
-pub const MAX_PATH_BYTES: usize = 263;
+pub const MAX_PATH_BYTES: usize = recovery_path_contract::MAX_PATH_BYTES;
 /// Every path byte can require escaping, plus quotes and the longest command.
 pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 56;
 /// A complete quoted path, file size, and surrounding console text.

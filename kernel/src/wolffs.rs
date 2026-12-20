@@ -145,6 +145,12 @@ pub const MAX_DEPTH: usize = 8;
 /// The longest path, with a '/' between names.
 pub const PATH_BYTES: usize = MAX_DEPTH * (NAME_BYTES + 1) - 1;
 
+#[path = "recovery_path_contract.rs"]
+mod recovery_path_contract;
+// Check the filesystem geometry against the recovery protocol in every build,
+// including kernels that do not include its runtime command handlers.
+const _: () = assert!(PATH_BYTES <= recovery_path_contract::MAX_PATH_BYTES);
+
 impl From<IoError> for Error {
     fn from(_: IoError) -> Self {
         Self::Io
