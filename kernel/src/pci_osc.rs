@@ -86,6 +86,27 @@ pub struct HostBridge<'a> {
     /// (ADR-0313): each a constant integer or a short constant buffer
     /// whose name occurs in the `_OSC` body. Empty when `_OSC` is unusable.
     pub osc_names: OscNames<'a>,
+    /// Whether integers are 64-bit in the table that defines `_OSC`
+    /// (revision 2 or later), which may not be the DSDT (ADR-0316).
+    pub osc_wide: bool,
+}
+
+/// One definition block given to [`host_bridges_in`]: its AML (the
+/// bytes after the header) and whether its revision makes integers
+/// 64-bit.
+#[derive(Clone, Copy, Debug)]
+pub struct Block<'a> {
+    pub aml: &'a [u8],
+    pub wide: bool,
+}
+
+/// Walk every block in turn, as one namespace; any block this reader
+/// cannot walk is an error.
+fn for_each_in<'a>(blocks: &[Block<'a>], visit: &mut dyn FnMut(&Path, Object<'a>, bool) -> Walk) -> Result<(), AmlError> {
+    for block in blocks {
+        for_each_object(block.aml, &mut |path, object| visit(path, object, block.wide))?;
+    }
+    Ok(())
 }
 
 /// A Name's constant value as the table declares it (ADR-0313).
@@ -108,11 +129,11 @@ pub const NO_NAMES: OscNames<'static> = [None; MAX_NAMES];
 /// out too. A left-out Name the method reads or writes fails the
 /// evaluation, as it did before ADR-0313. Names beginning with `_` are
 /// the ACPI-defined objects, read only by their own readers.
-fn osc_names<'a>(aml: &'a [u8], device: Path, osc_body: &[u8]) -> Result<OscNames<'a>, AmlError> {
+fn osc_names<'a>(blocks: &[Block<'a>], device: Path, osc_body: &[u8]) -> Result<OscNames<'a>, AmlError> {
     let mut names = NO_NAMES;
     let mut twice = [false; MAX_NAMES];
     let mut count = 0;
-    for_each_object(aml, &mut |path, object| {
+    for_each_in(blocks, &mut |path, object, _| {
         let (Some(id), Object::Name(data)) = (path.last(), object) else {
             return Walk::Continue;
         };
@@ -145,11 +166,22 @@ fn osc_names<'a>(aml: &'a [u8], device: Path, osc_body: &[u8]) -> Result<OscName
 
 /// The host bridges in one definition block. A table this reader cannot
 /// walk whole is an error, and then no bridge is usable.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRIDGES], usize), AmlError> {
+    host_bridges_in(&[Block { aml, wide: false }])
+}
+
+/// The host bridges the DSDT and every SSDT declare together (ADR-0316):
+/// one namespace, so a bridge declared in one block may have its `_SEG`,
+/// `_CRS`, `_OSC` or Names in another, and an object declared in two
+/// blocks is a duplicate. Any block this reader cannot walk whole is an
+/// error, and then no bridge is usable, since that block might declare
+/// one.
+pub fn host_bridges_in<'a>(blocks: &[Block<'a>]) -> Result<([Option<HostBridge<'a>>; MAX_HOST_BRIDGES], usize), AmlError> {
     let mut paths = [None::<Path>; MAX_HOST_BRIDGES];
     let mut count = 0;
     let mut overflow = false;
-    for_each_object(aml, &mut |path, object| {
+    for_each_in(blocks, &mut |path, object, _| {
         if let (Some(id), Object::Name(data)) = (path.last(), object) {
             if (id == *b"_HID" || id == *b"_CID") && (names_id(data, PNP0A08) || names_id(data, PNP0A03)) {
                 let device = path.parent().unwrap_or(Path::ROOT);
@@ -175,8 +207,9 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
         let mut crs: Option<Option<(u8, u8)>> = None;
         let mut windows: Option<Option<[Option<Aperture>; MAX_APERTURES]>> = None;
         let mut osc: Option<Option<&[u8]>> = None;
+        let mut osc_wide = false;
         let mut seen = [0usize; 3];
-        for_each_object(aml, &mut |object_path, object| {
+        for_each_in(blocks, &mut |object_path, object, wide| {
             if object_path.parent() != Some(*path) {
                 return Walk::Continue;
             }
@@ -200,6 +233,7 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
                 (id, Object::Method { .. }) if id == *b"_CRS" => crs = Some(None),
                 (id, Object::Method { args, body, .. }) if id == *b"_OSC" => {
                     osc = Some((args == 4).then_some(body));
+                    osc_wide = wide;
                 }
                 _ => {}
             }
@@ -223,10 +257,10 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
         })();
         let apertures = if duplicate { None } else { windows.flatten() };
         let osc_names = match usable {
-            Ok((_, _, body)) => osc_names(aml, *path, body)?,
+            Ok((_, _, body)) => osc_names(blocks, *path, body)?,
             Err(_) => NO_NAMES,
         };
-        *slot = Some(HostBridge { path: *path, range, usable, apertures, osc_names });
+        *slot = Some(HostBridge { path: *path, range, usable, apertures, osc_names, osc_wide });
     }
     Ok((bridges, count))
 }
@@ -915,4 +949,73 @@ mod tests {
         ])));
         assert_eq!(handshake(&compare).0, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
     }
+
+    #[test]
+    fn a_bridge_may_be_completed_in_an_ssdt_and_ssdts_may_add_bridges() {
+        let dsdt = scope(&["_SB"], true, device("PCI0", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("SUPP", vec![0x00]),
+        ])));
+        // The bridge's _CRS, its _OSC and a Name its _OSC reads come from an SSDT.
+        let ssdt = scope(&["_SB", "PCI0"], true, cat(&[
+            name("_CRS", buffer(&crs(0, 0x7f))),
+            name("CTRL", vec![0x00]),
+            method("_OSC", 4, sbsa_qemu_osc(0x10)),
+        ]));
+        let blocks = [Block { aml: &dsdt, wide: false }, Block { aml: &ssdt, wide: true }];
+        let (bridges, count) = host_bridges_in(&blocks).unwrap();
+        assert_eq!(count, 1);
+        let bridge = bridges[0].unwrap();
+        let (segment, buses, osc) = bridge.usable.unwrap();
+        assert_eq!((segment, buses), (0, (0, 0x7f)));
+        assert!(bridge.osc_wide, "the width of the table that defines _OSC");
+        let names: Vec<_> = bridge.osc_names.iter().flatten().map(|(n, _)| *n).collect();
+        assert_eq!(names, [*b"SUPP", *b"CTRL"]);
+        let (query, commit) = osc_handshake_with_names(osc, bridge.osc_wide, &mut |_| None, &bridge.osc_names, segment, buses);
+        assert_eq!(query, Ok(OscAnswer { status: OSC_QUERY_ENABLE, granted: OSC_REQUESTED }));
+        assert!(commit.unwrap().1.is_some());
+        // A second host bridge declared only in an SSDT is found.
+        let second = scope(&["_SB"], true, device("PCI1", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CRS", buffer(&crs(0x80, 0xff))),
+        ])));
+        let blocks = [Block { aml: &dsdt, wide: false }, Block { aml: &ssdt, wide: true }, Block { aml: &second, wide: true }];
+        let (bridges, count) = host_bridges_in(&blocks).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(bridges[1].unwrap().range, Some((0, (0x80, 0xff))));
+        assert_eq!(bridges[1].unwrap().usable.map(|_| ()), Err(BridgeRefusal::NoOsc));
+    }
+
+    #[test]
+    fn what_two_blocks_both_declare_or_one_block_hides_is_not_trusted() {
+        let dsdt = sbsa_qemu_dsdt(0x10, vec![]);
+        // An SSDT declaring _OSC again under the same bridge: a duplicate.
+        let again = scope(&["_SB", "PCI0"], true, method("_OSC", 4, qemu_q35_osc(true)));
+        let bridge = host_bridges_in(&[Block { aml: &dsdt, wide: true }, Block { aml: &again, wide: true }]).unwrap().0[0].unwrap();
+        assert_eq!(bridge.usable.map(|_| ()), Err(BridgeRefusal::Duplicate));
+        assert_eq!(bridge.range, None);
+        // An SSDT this reader cannot walk might declare a bridge: nothing
+        // is usable.
+        assert!(host_bridges_in(&[Block { aml: &dsdt, wide: true }, Block { aml: &[0x70, 0x00], wide: true }]).is_err());
+        // An SSDT bridge claiming the DSDT bridge's buses makes the bus
+        // unowned for any grant.
+        let overlap = scope(&["_SB"], true, device("PCI1", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CRS", buffer(&crs(0x80, 0xff))),
+        ])));
+        let (bridges, count) = host_bridges_in(&[Block { aml: &dsdt, wide: true }, Block { aml: &overlap, wide: true }]).unwrap();
+        let outcomes: Vec<BridgeOutcome> = bridges[..count].iter().flatten().map(|bridge| {
+            let (segment, buses, osc) = bridge.usable.unwrap_or((0, (0, 0), &[]));
+            let committed = if osc.is_empty() {
+                None
+            } else {
+                osc_handshake_with_names(osc, true, &mut |_| None, &bridge.osc_names, segment, buses).1.and_then(|(_, c)| c)
+            };
+            BridgeOutcome { range: bridge.range, committed, apertures: None }
+        }).collect();
+        assert!(outcomes[0].committed.is_some());
+        assert!(grant_covering(&outcomes, true, 0, 0x10).is_some());
+        assert_eq!(grant_covering(&outcomes, true, 0, 0x90), None, "two bridges claim the bus");
+    }
+
 }
