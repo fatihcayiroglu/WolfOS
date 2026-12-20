@@ -5,6 +5,7 @@
 //! The bootloader's HHDM remains required to access page tables and RAM.
 //! One boot CPU only, with maskable interrupts disabled.
 
+#[cfg(feature = "paging-fault-smoke")]
 use core::arch::asm;
 
 use x86_64::registers::control::Cr3;

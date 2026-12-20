@@ -41,6 +41,7 @@ use crate::virtio_gpu_scanout_contract as scanout;
 struct EdidProof{
     size:u32,modes:usize,width:u32,height:u32,refresh_millihz:u32,
     monitor: crate::display_edid_base::MonitorIdentity,
+    base_edid: [u8; crate::display_scale::EDID_BYTES],
     // Every advertised connector geometry, retained only so the display mode
     // catalog can prove each one is refused without host-verified GPU proof.
     geometries:[(u32,u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
@@ -150,7 +151,12 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
         geometry_len+=1;
     }
     let size=u32::from_le_bytes([data[24],data[25],data[26],data[27]]);
+    let mut base_edid = [0u8; crate::display_scale::EDID_BYTES];
+    base_edid.copy_from_slice(
+        &data[edid::EDID_OFFSET..edid::EDID_OFFSET + crate::display_scale::EDID_BYTES],
+    );
     Ok(EdidProof{
+        base_edid,
         size,modes:verified.modes().len(),width:preferred.width,
         height:preferred.height,refresh_millihz:preferred.refresh_millihz,
         monitor: verified.monitor(),
@@ -158,6 +164,52 @@ fn query_edid(vas:&[u64;FRAMES],frames:&[u64;FRAMES],port:u64)
     })
 }
 
+
+/// Report a recommendation, not a mode set or an applied desktop scale.
+#[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
+fn report_display_scale(width: u32, height: u32, enabled: bool, base_edid: &[u8]) -> bool {
+    use crate::display_scale::{self, Overrides, Panel, SizeSource};
+
+    let Ok(size) = display_scale::physical_size(base_edid) else {
+        return false;
+    };
+    // Only the actual enabled GET_DISPLAY_INFO scanout is eligible. EDID
+    // preferred geometry is not proof of a currently active display mode.
+    serial::write_fmt(format_args!("WOLFOS_DISPLAY_SCALE_EDID scanout=0 base="));
+    for byte in base_edid {
+        serial::write_fmt(format_args!("{byte:02x}"));
+    }
+    serial::write_line("");
+    if !enabled {
+        serial::write_line("WOLFOS_DISPLAY_SCALE_UNAVAILABLE scanout=0 reason=disabled applied=0");
+        return true;
+    }
+    let Ok(decision) = display_scale::decide(
+        Panel { width_px: width, height_px: height, size, touch: false },
+        Overrides::default(),
+    ) else {
+        serial::write_line("WOLFOS_DISPLAY_SCALE_UNAVAILABLE scanout=0 reason=invalid_mode applied=0");
+        return true;
+    };
+    let (source, mm_width, mm_height) = match size {
+        Some(size) => {
+            let source = match size.source {
+                SizeSource::DetailedTiming => "detailed",
+                SizeSource::BaseBlock => "base",
+            };
+            (source, size.width_mm, size.height_mm)
+        }
+        None => ("none", 0, 0),
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_DISPLAY_SCALE_PREVIEW scanout=0 width={} height={} source={} mm_width={} mm_height={} basis={:?} form={:?} quarters={} dpi_milli={} diagonal_centi_inch={} logical_width={} logical_height={} limited={} applied=0\n",
+        width, height, source, mm_width, mm_height, decision.basis,
+        decision.form_factor, decision.quarters, decision.dpi_milli.unwrap_or(0),
+        decision.diagonal_centi_inch.unwrap_or(0), decision.logical_width,
+        decision.logical_height, u8::from(decision.limited),
+    ));
+    true
+}
 
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
 fn send_resource_command(
@@ -2321,6 +2373,10 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
     ));
     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]
     if let Some(edid)=edid_info{
+        if !report_display_scale(mode.width, mode.height, mode.enabled == 1, &edid.base_edid) {
+            serial::write_line("WOLFOS_VIRTIO_GPU_EDID_LIVE_FAIL scale_edid");
+            return false;
+        }
         let manufacturer = edid.monitor.manufacturer.as_ref()
             .and_then(|code| core::str::from_utf8(code).ok()).unwrap_or("unknown");
         serial::write_fmt(format_args!(
