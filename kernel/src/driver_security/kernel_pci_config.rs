@@ -1184,3 +1184,81 @@ mod hotplug {
         true
     }
 }
+
+/// Result of the conventional nonzero-segment scan, including partial status.
+pub(crate) struct NonzeroInventory {
+    pub status: &'static str,
+    pub stats: super::pci_segment_inventory::ScanStats,
+    pub regions: usize,
+}
+
+/// Scan the nonzero segments covered by validated MCFG allocations.
+/// This runs only after ACPI has proved ECAM clear of known owned MMIO.
+/// No legacy CF8/CFC access, resource assignment or DMA authorisation.
+pub(crate) fn report_nonzero_segments(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: &McfgSummary,
+    mut observe: impl FnMut(PciLocation),
+) -> Result<NonzeroInventory, ()> {
+    use super::pci_segment_inventory::{ConfigWords, ScanStats, Stop, scan};
+    use super::pcie_acs::ExtConfigRead;
+
+    // Bound the work even when firmware declares many populated buses.
+    // A bounded/refused scan must not be presented as a complete inventory.
+    const MAX_PROBES: usize = 65_536;
+    const MAX_LOGGED: usize = 64;
+    let declared = mcfg.regions().iter().filter(|region| region.segment != 0).count();
+    let mut stats = ScanStats::default();
+    let mut logged = 0usize;
+    let result = scan(mcfg.regions(), MAX_PROBES, &mut stats,
+        |loc| ecam_window::with_function(
+            hhdm, entries, mcfg, loc.segment, loc.bus, loc.device, loc.function, |window| {
+                let id = window.read_u32(0x00);
+                if id as u16 == u16::MAX {
+                    return None;
+                }
+                let command_status = window.read_u32(0x04);
+                let class_revision = window.read_u32(0x08);
+                let header = window.read_u32(0x0c);
+                let id_after = window.read_u32(0x00);
+                Some(ConfigWords { id, id_after, class_revision, header, command_status })
+            }
+        ),
+        |record| {
+            // The diagnostic log cap must not cap the caller's inventory.
+            // scan calls this only after the ECAM window has been unmapped.
+            observe(record.location);
+            if logged >= MAX_LOGGED {
+                return;
+            }
+            let loc = record.location;
+            let words = record.words;
+            serial::write_fmt(format_args!(
+                "WOLFOS_PCI_SEGMENT_FUNCTION bdf={:04x}:{:02x}:{:02x}.{} id={:#010x} class_rev={:#010x} header={:#04x} bus_master={} readonly=1 dma_authorized=0\n",
+                loc.segment, loc.bus, loc.device, loc.function, words.id, words.class_revision,
+                (words.header >> 16) & 0xff, u8::from(words.command_status & 4 != 0),
+            ));
+            logged += 1;
+        });
+    let status = match &result {
+        Ok(()) if declared == 0 => "none",
+        Ok(()) => "complete",
+        Err(Stop::Budget(_)) => "budget_exhausted",
+        Err(Stop::Read(_, _)) => "read_refused",
+        Err(Stop::InvalidSnapshot(_)) => "invalid_snapshot",
+    };
+    if let Err(ref stop) = result {
+        serial::write_fmt(format_args!("WOLFOS_PCI_SEGMENT_SCAN_STOP reason={stop:?}\n"));
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_PCI_SEGMENT_INVENTORY status={status} scope=conventional regions={declared} completed={} probes={} functions={} logged={logged} readonly=1 dma_authorized=0\n",
+        stats.regions_completed, stats.probes, stats.functions,
+    ));
+    // Same fatal rollback rule as the other ECAM diagnostics.
+    if matches!(result, Err(Stop::Read(_, EcamError::Rollback))) {
+        Err(())
+    } else {
+        Ok(NonzeroInventory { status, stats, regions: declared })
+    }
+}

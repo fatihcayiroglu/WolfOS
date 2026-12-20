@@ -226,7 +226,11 @@ mod shell_command;
 mod boot_image_check;
 mod boot_slots;
 mod boot_volume;
+// The recovery console is reached by the NVMe boot-volume runtime. Host
+// recovery tests also compile their modules directly as separate binaries.
+#[cfg(any(test, feature = "nvme-boot-volume-smoke"))]
 mod recovery;
+#[cfg(any(test, feature = "nvme-boot-volume-smoke"))]
 mod recovery_data;
 // WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
 mod wolffs;

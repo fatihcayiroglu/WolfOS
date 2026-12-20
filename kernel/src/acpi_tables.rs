@@ -951,6 +951,8 @@ pub struct TranslatedEndpoint {
     function: u8,
     unit_base: u64,
     claim: TranslationClaim,
+    // Firmware enumeration only; never a hardware group audit or DMA proof.
+    firmware_group: (bool, usize),
 }
 
 impl TranslatedEndpoint {
@@ -981,6 +983,12 @@ impl TranslatedEndpoint {
         self.claim
     }
 
+    /// Whether firmware enumerated the whole claimed group and its member
+    /// count. This is diagnostic metadata, not hardware isolation evidence.
+    pub const fn firmware_group(&self) -> (bool, usize) {
+        self.firmware_group
+    }
+
     /// Host-test fixture for the DMA policy state machine.
     #[cfg(test)]
     pub(crate) fn host_test_fixture(
@@ -990,7 +998,8 @@ impl TranslatedEndpoint {
         function: u8,
         unit_base: u64,
     ) -> Self {
-        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::DmarEndpoint }
+        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::DmarEndpoint,
+            firmware_group: (false, 0) }
     }
 
     /// Host-test fixture for an endpoint an IVHD entry names (AMD-Vi).
@@ -1002,7 +1011,8 @@ impl TranslatedEndpoint {
         function: u8,
         unit_base: u64,
     ) -> Self {
-        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::IvrsSpecific }
+        Self { segment, bus, device, function, unit_base, claim: TranslationClaim::IvrsSpecific,
+            firmware_group: (false, 0) }
     }
 }
 
@@ -1019,9 +1029,10 @@ pub fn dmar_translated_endpoint<'a>(
 ) -> Result<TranslatedEndpoint, TableError> {
     let group = dmar_isolation_group(units, segment, bus, device, function)?
         .ok_or(TableError::UnclaimedDevice)?;
-    if group.claim.segment != segment
-        || group.claim.register_base == 0
-        || group.claim.register_base & 0xfff != 0
+    let claim = group.claim();
+    if claim.segment() != segment
+        || claim.register_base() == 0
+        || claim.register_base() & 0xfff != 0
     {
         return Err(TableError::InvalidDmar);
     }
@@ -1030,8 +1041,9 @@ pub fn dmar_translated_endpoint<'a>(
         bus,
         device,
         function,
-        unit_base: group.claim.register_base,
-        claim: match group.claim.kind {
+        unit_base: claim.register_base(),
+        firmware_group: (group.group_complete(), group.member_count()),
+        claim: match claim.kind() {
             DmarClaimKind::Endpoint => TranslationClaim::DmarEndpoint,
             DmarClaimKind::IncludeAll => TranslationClaim::DmarIncludeAll,
         },
@@ -1055,9 +1067,10 @@ pub fn ivrs_translated_endpoint<'a>(
     let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
     let group = ivrs_isolation_group(blocks, segment, requester)?
         .ok_or(TableError::UnclaimedDevice)?;
-    if group.claim.segment != segment
-        || group.claim.register_base == 0
-        || group.claim.register_base & 0xfff != 0
+    let claim = group.claim();
+    if claim.segment() != segment
+        || claim.register_base() == 0
+        || claim.register_base() & 0xfff != 0
     {
         return Err(TableError::InvalidIvrs);
     }
@@ -1066,8 +1079,9 @@ pub fn ivrs_translated_endpoint<'a>(
         bus,
         device,
         function,
-        unit_base: group.claim.register_base,
-        claim: match group.claim.kind {
+        unit_base: claim.register_base(),
+        firmware_group: (group.group_complete(), group.member_count()),
+        claim: match claim.kind() {
             IvrsClaimKind::Specific => TranslationClaim::IvrsSpecific,
             IvrsClaimKind::All => TranslationClaim::IvrsAll,
         },
@@ -3487,11 +3501,14 @@ mod tests {
             (0, 0x40, 3, 1, 0x2000)
         );
         assert_eq!(ep.claim(), TranslationClaim::DmarEndpoint);
+        assert_eq!(ep.firmware_group(), (true, 1));
         let ep = dmar_translated_endpoint(dmar_units(&table).unwrap(), 0, 0x40, 7, 0).unwrap();
         assert_eq!(ep.unit_base(), 0x1000);
         assert_eq!(ep.claim(), TranslationClaim::DmarIncludeAll);
+        assert_eq!(ep.firmware_group(), (false, 0));
         let ep = dmar_translated_endpoint(dmar_units(&table).unwrap(), 1, 0x40, 3, 1).unwrap();
         assert_eq!((ep.segment(), ep.unit_base()), (1, 0x3000));
+        assert_eq!(ep.firmware_group(), (true, 1));
 
         // No include-all unit in segment 1: an unscoped device there
         // is unclaimed, not silently given some other unit.
@@ -4031,9 +4048,11 @@ mod tests {
             (ep.segment(), ep.bus(), ep.device(), ep.function(), ep.unit_base(), ep.claim()),
             (0, 0x12, 6, 4, 0x2000, TranslationClaim::IvrsSpecific)
         );
+        assert_eq!(ep.firmware_group(), (true, 1));
         let ep = ivrs_translated_endpoint(ivrs_hardware_blocks(&table).unwrap(), 0, 0x12, 6, 5)
             .unwrap();
         assert_eq!((ep.unit_base(), ep.claim()), (0x3000, TranslationClaim::IvrsAll));
+        assert_eq!(ep.firmware_group(), (false, 0));
 
         let bytes = ivrs_bytes(&[(0, 0x2000, specific)]);
         let table = parse_sdt(&bytes).unwrap();

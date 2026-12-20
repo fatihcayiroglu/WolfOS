@@ -11,6 +11,7 @@ import zlib
 import qemu_nvme_boot_volume_smoke as smoke
 import wolf_recovery_export as receiver
 import wolf_recovery_parts as parts
+import wolf_recovery_catalog as catalog
 
 
 def good_output() -> str:
@@ -133,7 +134,7 @@ class DiskTests(unittest.TestCase):
         # payload read just once across two successful parts.
         self.assertEqual(smoke.expected_data_reads(),
                          18 * 4 + 3 + 13 + 3 + 20 + 4 + 1 + 3 * archive_blocks + 4 * 4
-                         + 5 * 4 + 1 + archive_blocks)
+                         + 7 * 4 + 1 + archive_blocks)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -227,7 +228,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 39)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 41)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -285,6 +286,15 @@ class EvidenceTests(unittest.TestCase):
             ("Export parts: 2 (64 KiB", "Export parts: 3 (64 KiB"),
             (f"Generation {smoke.WOLFFS_GENERATION} (current): {len(smoke.ARCHIVE)} bytes",
              f"Generation {smoke.PREVIOUS_GENERATION} (previous): {len(smoke.ARCHIVE)} bytes"),
+        ):
+            with self.subTest(old=old):
+                self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
+
+    def test_catalog_transcript_is_indispensable(self):
+        for old, new in (
+            ("WOLF_CATALOG_BEGIN view=current", "WOLF_CATALOG_BEGIN view=previous"),
+            (f"WOLF_CATALOG_FILE path={smoke.EXACT_PATH.encode('ascii').hex()}", "WOLF_CATALOG_FILE path=78"),
+            (f"WOLF_CATALOG_END generation={smoke.WOLFFS_GENERATION} files=5", "WOLF_CATALOG_END generation=13 files=4"),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
@@ -606,6 +616,98 @@ class PartResumeTests(unittest.TestCase):
                                    capture_output=True, text=True)
             self.assertEqual(saved.returncode, 0, saved.stderr)
             self.assertEqual(output.read_bytes(), smoke.ARCHIVE)
+
+
+
+
+
+class CatalogTests(unittest.TestCase):
+    @staticmethod
+    def lines(view="current", generation=13, rows=smoke.DATA_FILES):
+        return [line + "\n" for line in smoke.catalog_lines(view, generation, rows)]
+
+    def test_current_and_previous_catalog_and_comparison(self):
+        now = catalog.read_catalog(self.lines())
+        old = catalog.read_catalog(self.lines("previous", 12, smoke.PREVIOUS_FILES))
+        self.assertEqual(now.get(smoke.EXACT_PATH).crc, zlib.crc32(smoke.EXACT_TEXT))
+        self.assertEqual(now.get("archive.bin").part_count, 2)
+        changes = {d.path: d.kind for d in catalog.compare(old, now)}
+        self.assertEqual(changes[b"backup.tar"], "added")
+        self.assertEqual(changes[b"archive.bin"], "unchanged")
+        other = catalog.read_catalog(self.lines("previous", 12, (("notes.txt", b"old"), ("gone", b"x"))))
+        changes = {d.path: d.kind for d in catalog.compare(other, now)}
+        self.assertEqual(changes[b"notes.txt"], "changed")
+        self.assertEqual(changes[b"gone"], "removed")
+        with self.assertRaises(ValueError):
+            catalog.compare(now, old)
+
+    def test_catalog_is_exact_and_empty_is_supported(self):
+        empty = catalog.read_catalog(self.lines(rows=()))
+        self.assertEqual(empty.records, ())
+        data = catalog.read_catalog(self.lines(rows=(("empty", b""), ("a /b", bytes(65537)))))
+        self.assertEqual(catalog.command(data, "empty"), 'export-path "empty"')
+        self.assertEqual(catalog.command(data, "a /b", 1), 'export-part 1 "a /b"')
+        for path, i in (("empty", 1), ("a /b", 2), ("a /b", -1), ("a/b", 0)):
+            with self.subTest(path=path, part=i), self.assertRaises(ValueError):
+                catalog.command(data, path, i)
+        old = catalog.read_catalog(self.lines("previous", 12, smoke.PREVIOUS_FILES))
+        self.assertEqual(catalog.command(old, smoke.EXACT_PATH), f"previous export-part 0 {smoke.EXACT_QUOTED}")
+
+    def test_partial_duplicate_corrupt_and_conflicting_metadata_refused(self):
+        good = self.lines()
+        invalid = [
+            good[:-1], good + good, good[:-1] + [good[-1].rstrip()],
+            good[:1] + ["unexpected data\n"] + good[1:],
+            good[:2] + good[1:], [good[0].replace("generation=13", "generation=14"), *good[1:]],
+            [good[0], good[1].replace("size=", "size=9"), *good[2:]],
+            good[:-1] + ["WOLF_CATALOG_ABORT discard incomplete metadata\n"],
+            self.lines(rows=(("x", b"1"), ("x", b"2"))),
+            self.lines(rows=(("x", b"1"), ("x/y", b"2"))),
+            self.lines(rows=tuple((str(i), b"") for i in range(129))),
+            self.lines(rows=(("a//b", b"1"),)),
+        ]
+        for n, lines in enumerate(invalid):
+            with self.subTest(case=n), self.assertRaises(ValueError):
+                catalog.read_catalog(lines)
+
+    def test_qemu_catalog_transcript_and_part_recovery_match(self):
+        old = catalog.read_catalog(self.lines("previous", 12, smoke.PREVIOUS_FILES))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / "first.log", root / "second.log"
+            for n, file in enumerate((first, second)):
+                file.write_text("\n".join(smoke.part_lines("previous", 12, "archive.bin", smoke.ARCHIVE, n)) + "\n", encoding="ascii")
+            logs = [first, second]
+            self.assertEqual(catalog.verify_capture(old, "archive.bin", logs), old.identity("archive.bin"))
+            output = root / "archive"
+            catalog.recover(old, "archive.bin", logs, output)
+            self.assertEqual(output.read_bytes(), smoke.ARCHIVE)
+            with self.assertRaises(FileExistsError):
+                catalog.recover(old, "archive.bin", logs, output)
+            with self.assertRaises(ValueError):
+                catalog.recover(old, "photo.png", logs, root / "wrong")
+            now = catalog.read_catalog(self.lines())
+            with self.assertRaises(ValueError):
+                catalog.recover(now, "archive.bin", logs, root / "wrong-generation")
+            self.assertFalse((root / "wrong").exists())
+            self.assertFalse((root / "wrong-generation").exists())
+            self.assertFalse(list(root.glob(".wolf-part-*")))
+
+    def test_empty_recovery_is_exclusive_and_checks_generation(self):
+        info = catalog.read_catalog(self.lines(rows=(("empty", b""),)))
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "serial"
+            out = Path(directory) / "output"
+            log.write_text("\n".join(smoke.export_lines("current", 12, b"")) + "\n", encoding="ascii")
+            with self.assertRaises(ValueError):
+                catalog.recover(info, "empty", [log], out)
+            self.assertFalse(out.exists())
+            log.write_text("\n".join(smoke.export_lines("current", 13, b"")) + "\n", encoding="ascii")
+            self.assertEqual(catalog.verify_capture(info, "empty", [log]), info.identity("empty"))
+            catalog.recover(info, "empty", [log], out)
+            self.assertEqual(out.read_bytes(), b"")
+            with self.assertRaises(FileExistsError):
+                catalog.recover(info, "empty", [log], out)
 
 
 if __name__ == "__main__":

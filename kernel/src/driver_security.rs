@@ -1439,6 +1439,10 @@ pub(crate) mod isolation_map;
 #[path = "driver_security/pci_capabilities.rs"]
 pub(crate) mod pci_capabilities;
 
+/// Read-only conventional PCI inventory for nonzero MCFG segments.
+#[path = "driver_security/pci_segment_inventory.rs"]
+pub(crate) mod pci_segment_inventory;
+
 /// The kernel's read-only configuration reader and the boot report of
 /// each bridged endpoint's path (ADR-0132). Diagnostics only.
 #[cfg(not(test))]
