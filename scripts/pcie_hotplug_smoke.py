@@ -11,7 +11,11 @@ EDU in its resource ledger, as a bound driver would.
 1. QMP `device_add` puts an EDU (`hp0`) into the empty slot. QEMU
    announces it with Presence Detect Changed and an attention-button
    press. The kernel must wait out the five-second cancel window, power
-   the slot, and read the EDU's ID.
+   the slot, and read the EDU's ID. It must then size the EDU's BAR,
+   place it in the window the root port forwards, turn memory decode on
+   and read the EDU's identification register (0x010000ed) through it
+   (ADR-0311). QMP `query-pci` must report the same BAR address and
+   size.
 2. QMP `device_del hp0` presses the button again. The kernel must wait
    out the window, find the EDU unowned and unable to master the bus,
    and power the slot off. It must then prove the removal once QEMU has
@@ -57,6 +61,10 @@ SLOT = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG_SLOT bdf=([0-9a-f:.]+) secondary=(\d+) subordinate=(\d+) state=(On|Off) owner_claim=([01])$"
 )
 HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0"
+RESOURCES = re.compile(
+    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.0 bar=0 base=(0x[0-9a-f]+) size=0x100000 decode=mem master=0 reg0=0x010000ed$"
+)
+EDU_BAR_SIZE = 0x100000
 DONE = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) owner_cycles=(\d+)"
     r" held=([01]) clock=([01]) t_ms=(\d+) slot_written=(\d+)$"
@@ -69,8 +77,25 @@ DEVICES = [
     "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
     "-device", "pcie-root-port,id=rp0,chassis=1,slot=1,addr=0x10",
     "-device", "edu,bus=rp0,addr=0,id=boot0",
-    "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11",
+    "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11,mem-reserve=2M",
 ]
+
+
+def device_regions(pci: list, qdev_id: str) -> list | None:
+    """The regions QMP query-pci reports for a device, or None."""
+    def walk(devices: list) -> list | None:
+        for device in devices:
+            if device.get("qdev_id") == qdev_id:
+                return device.get("regions", [])
+            found = walk(device.get("pci_bridge", {}).get("devices", []))
+            if found is not None:
+                return found
+        return None
+    for bus in pci:
+        found = walk(bus.get("devices", []))
+        if found is not None:
+            return found
+    return None
 
 
 def device_listed(pci: list, qdev_id: str) -> bool:
@@ -142,9 +167,20 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
                    if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
         if len(deleted) != 1:
             failed.append(f"device_deleted_{device}")
+    resources = [m.group(1) for m in map(RESOURCES.match, lines) if m]
+    if len(resources) != 1 or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line)
+                                  for line in lines):
+        failed.append(f"resources={resources}")
+    else:
+        base = int(resources[0], 16)
+        if base % EDU_BAR_SIZE != 0:
+            failed.append("resources_alignment")
+        if listed.get("hp0_bar0") != [base, EDU_BAR_SIZE]:
+            failed.append(f"query_pci_bar0={listed.get('hp0_bar0')}")
+    rest = {key: value for key, value in listed.items() if key != "hp0_bar0"}
     expected_listed = {"boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False}
-    if listed != expected_listed:
-        failed.append(f"query_pci={listed}")
+    if rest != expected_listed:
+        failed.append(f"query_pci={rest}")
     if code != 33:
         failed.append(f"exit={code}")
     return failed
@@ -223,6 +259,10 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Added", deadline):
         return "the hot-added EDU was never reported"
+    if not wait_for(log, "WOLFOS_PCIE_RESOURCES bdf=02:00.0", deadline):
+        return "the hot-added EDU's resources were never reported"
+    regions = device_regions(qmp.execute("query-pci")["return"], "hp0") or []
+    listed["hp0_bar0"] = next(([r.get("address"), r.get("size")] for r in regions if r.get("bar") == 0), None)
     qmp.execute("device_del", {"id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
         return "the hot-added EDU was never removed"
@@ -287,7 +327,8 @@ def main() -> int:
             print(f"FAIL: {failed}")
             return 1
     print("PASS: under the committed _OSC grant the kernel serviced q35's native slots: a hot-added EDU"
-          " was powered on and identified after the five-second cancel window and powered off after it,"
+          " was powered on and identified after the five-second cancel window, given its BAR inside the port's window"
+          " (QEMU reports the same address) and read through it, and powered off after the window,"
           " with removal proven once QEMU detached it; a removal request for an EDU the kernel's resource"
           " ledger held was refused after the window with QEMU still listing it, and once the claim was"
           " released a second request powered the slot off and proved the removal"

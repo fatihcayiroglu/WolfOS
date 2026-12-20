@@ -10,6 +10,7 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG ready slots=2",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=40",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=5060",
+    "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 decode=mem master=0 reg0=0x010000ed",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=5100",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=10120",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=10300",
@@ -26,7 +27,7 @@ DELETED = [
     {"event": "DEVICE_DELETED", "data": {"device": "hp0", "path": "/machine/peripheral/hp0"}},
     {"event": "DEVICE_DELETED", "data": {"device": "boot0", "path": "/machine/peripheral/boot0"}},
 ]
-LISTED = {"boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False}
+LISTED = {"boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0_bar0": [0xfe800000, 0x100000]}
 
 
 class ValidateTests(unittest.TestCase):
@@ -61,6 +62,11 @@ class ValidateTests(unittest.TestCase):
             ("clock=1", "clock=0"),
             ("slot_written=24", "slot_written=0"),
             ("WOLFOS_BOOT_OK", ""),
+            ("reg0=0x010000ed", "reg0=0xffffffff"),
+            ("base=0xfe800000", "base=0xfe880000"),
+            ("size=0x100000", "size=0x1000"),
+            ("decode=mem", "decode=none"),
+            ("master=0", "master=1"),
         ]:
             self.assertIn(old, GOOD)
             self.check_fails(GOOD.replace(old, new, 1))
@@ -79,7 +85,7 @@ class ValidateTests(unittest.TestCase):
         lines = GOOD.splitlines()
         self.check_fails("\n".join(line for line in lines if "event=Added" not in line))
         swapped = lines[:]
-        swapped[5], swapped[6] = swapped[6], swapped[5]
+        swapped[5], swapped[7] = swapped[7], swapped[5]
         self.check_fails("\n".join(swapped))
 
     def test_no_other_slot_may_change_and_no_fault_may_appear(self):
@@ -96,11 +102,25 @@ class ValidateTests(unittest.TestCase):
         self.check_fails(code=1)
 
     def test_query_pci_must_agree(self):
-        for key in LISTED:
+        for key in ("boot0_after_refusal", "boot0_at_end", "hp0_at_end"):
             listed = dict(LISTED)
             listed[key] = not listed[key]
             self.check_fails(listed=listed)
         self.check_fails(listed={})
+        for bar0 in (None, [0xfe900000, 0x100000], [0xfe800000, 0x1000]):
+            self.check_fails(listed={**LISTED, "hp0_bar0": bar0})
+
+    def test_resources_must_be_reported_once_or_refusal_fails(self):
+        self.check_fails(GOOD.replace(
+            "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 decode=mem master=0 reg0=0x010000ed",
+            "WOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit"))
+        self.check_fails(GOOD + "\nWOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit")
+
+    def test_device_regions_walks_bridges(self):
+        pci = [{"bus": 0, "devices": [{"qdev_id": "", "pci_bridge": {"devices": [
+            {"qdev_id": "hp0", "regions": [{"bar": 0, "address": 0xfe800000, "size": 0x100000}]}]}}]}]
+        self.assertEqual(smoke.device_regions(pci, "hp0")[0]["address"], 0xfe800000)
+        self.assertIsNone(smoke.device_regions(pci, "boot0"))
 
     def test_device_listed_walks_bridges(self):
         pci = [{"bus": 0, "devices": [
