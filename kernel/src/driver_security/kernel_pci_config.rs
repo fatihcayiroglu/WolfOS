@@ -302,8 +302,8 @@ mod hotplug {
         NativeHotplugGrant, PciConfigRead,
     };
     use super::super::pcie_acs::{LinkActivity, SlotEvidence};
-    use super::super::pcie_hotplug::{Fault, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
-    use super::super::PciLocation;
+    use super::super::pcie_hotplug::{Fault, Refusal, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
+    use super::super::{HardwareResource, PciLocation, ResourceLease, ResourceLedger, SlotHolder};
     use super::KernelPciConfig;
     use crate::legacy_pit;
     use crate::pci::{self, PciAddress};
@@ -311,10 +311,12 @@ mod hotplug {
 
     /// Most slots serviced.
     const MAX_SLOTS: usize = 8;
+    /// Claims the proof's ledger holds.
+    const LEDGER_CLAIMS: usize = 8;
     /// Polling period, in PIT periods of one millisecond.
     const STEP_MS: u32 = 10;
     /// How long the proof services its slots.
-    const BUDGET_MS: u64 = 40_000;
+    const BUDGET_MS: u64 = 60_000;
     /// How long it keeps servicing them once a device has been added
     /// and removed, so that a late event on any slot is still seen.
     const SETTLE_MS: u64 = 1000;
@@ -341,14 +343,30 @@ mod hotplug {
 
     struct Below<'c, 'a> {
         config: &'c KernelPciConfig<'a>,
+        ledger: &'c ResourceLedger<LEDGER_CLAIMS>,
         port: PciAddress,
         secondary: u8,
+        subordinate: u8,
         grant: Option<NativeHotplugGrant>,
     }
 
     impl SlotProbe for Below<'_, '_> {
+        fn unowned(&mut self) -> bool {
+            match self.ledger.holder_below(0, self.secondary, self.subordinate) {
+                None => true,
+                Some(holder) => {
+                    let (SlotHolder::Owner(owner) | SlotHolder::QuiescedPeer { peer: owner, .. }) = holder;
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_PCIE_HOTPLUG bdf={:02x}:{:02x}.0 holder={:02x}:{:02x}.{} quiesced_peer={}\n",
+                        self.port.bus, self.port.device, owner.bus, owner.device, owner.function,
+                        u8::from(matches!(holder, SlotHolder::QuiescedPeer { .. })),
+                    ));
+                    false
+                }
+            }
+        }
         fn quiet(&mut self) -> bool {
-            slot_functions_quiet(self.config, 0, self.secondary)
+            slot_functions_quiet(self.config, 0, self.secondary, self.subordinate)
         }
         fn link_active(&mut self) -> bool {
             matches!(
@@ -377,7 +395,8 @@ mod hotplug {
             SlotReport::InsertAbandoned => "InsertAbandoned",
             SlotReport::Added(_) => "Added",
             SlotReport::AddFailed => "AddFailed",
-            SlotReport::RemoveRefused => "RemoveRefused",
+            SlotReport::RemoveRefused(Refusal::Owned) => "RemoveRefused:Owned",
+            SlotReport::RemoveRefused(Refusal::Busy) => "RemoveRefused:Busy",
             SlotReport::Removed => "Removed",
             SlotReport::PoweredOff => "PoweredOff",
             SlotReport::Surprise => "Surprise",
@@ -391,6 +410,42 @@ mod hotplug {
     /// [`BUDGET_MS`], or until one slot has had a device added and then
     /// removed and every slot has stayed settled for [`SETTLE_MS`]. False only when an ECAM
     /// mapping could not be removed.
+    /// One serviced slot and the proof's stand-in ownership of it.
+    struct Serviced {
+        port: LegacySlot,
+        secondary: u8,
+        subordinate: u8,
+        slot: Slot,
+        /// The stand-in claim on the boot-time function's BAR0, made in
+        /// place of a driver (ADR-0310); released only after the slot
+        /// service refused to power the slot off under it.
+        lease: Option<ResourceLease>,
+        /// The claim existed when a power-off was refused for ownership.
+        refused_owned: bool,
+        /// After that refusal and the release, the slot was removed.
+        freed_removed: bool,
+    }
+
+    /// The first memory BAR's base of function 0 on `bus`, if it has one.
+    fn bar0_memory(config: &KernelPciConfig<'_>, bus: u8) -> Option<u64> {
+        let low = config.read_u32(0, bus, 0, 0, 0x10);
+        if low == u32::MAX || low & 1 != 0 {
+            return None;
+        }
+        let high = if low & 0x6 == 0x4 { config.read_u32(0, bus, 0, 0, 0x14) } else { 0 };
+        if high == u32::MAX {
+            return None;
+        }
+        let base = (u64::from(high) << 32) | u64::from(low & !0xf);
+        (base != 0).then_some(base)
+    }
+
+    /// Service every granted hot-plug slot on segment 0 for
+    /// [`BUDGET_MS`], or until one slot has had a device added and then
+    /// removed, every slot that held a stand-in claim was refused under
+    /// it and removed once it was released, and every slot has stayed
+    /// settled for [`SETTLE_MS`]. False only when an ECAM mapping could
+    /// not be removed.
     pub(super) fn service_slots(
         config: &KernelPciConfig<'_>,
         grant_for: &impl Fn(u8) -> Option<NativeHotplugGrant>,
@@ -399,7 +454,8 @@ mod hotplug {
             serial::write_line("WOLFOS_PCIE_HOTPLUG refused=InterruptsEnabled slot_written=0");
             return true;
         }
-        let mut slots: [Option<(LegacySlot, u8, Slot)>; MAX_SLOTS] = Default::default();
+        let mut ledger = ResourceLedger::<LEDGER_CLAIMS>::new();
+        let mut slots: [Option<Serviced>; MAX_SLOTS] = Default::default();
         let mut count = 0usize;
         for bus in 0..=u8::MAX {
             for device in 0..32u8 {
@@ -409,8 +465,10 @@ mod hotplug {
                 if (config.read_u32(0, bus, device, 0, 0x0c) >> 16) & 0x7f != 1 {
                     continue;
                 }
-                let secondary = ((config.read_u32(0, bus, device, 0, 0x18) >> 8) & 0xff) as u8;
-                if secondary <= bus || grant_for(bus).is_none() || count == MAX_SLOTS {
+                let numbers = config.read_u32(0, bus, device, 0, 0x18);
+                let secondary = ((numbers >> 8) & 0xff) as u8;
+                let subordinate = ((numbers >> 16) & 0xff) as u8;
+                if secondary <= bus || subordinate < secondary || grant_for(bus).is_none() || count == MAX_SLOTS {
                     continue;
                 }
                 let Ok(Some((pointer, sltcap))) = port_slot_capability(config, 0, bus, device, 0) else {
@@ -424,11 +482,23 @@ mod hotplug {
                 }
                 let mut port = LegacySlot { port: PciAddress { bus, device, function: 0 }, control, written: 0 };
                 let slot = Slot::new(caps, port.read());
+                // A function already up at boot gets a stand-in claim, as a
+                // driver bound to it would hold.
+                let owner = PciLocation { segment: 0, bus: secondary, device: 0, function: 0 };
+                let lease = if slot.is_on() {
+                    bar0_memory(config, secondary)
+                        .and_then(|base| ledger.claim(owner, HardwareResource::Memory { base, length: 1 }).ok())
+                } else {
+                    None
+                };
                 serial::write_fmt(format_args!(
-                    "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} state={}\n",
+                    "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} subordinate={subordinate} state={} owner_claim={}\n",
                     if slot.is_on() { "On" } else { "Off" },
+                    u8::from(lease.is_some()),
                 ));
-                slots[count] = Some((port, secondary, slot));
+                slots[count] = Some(Serviced {
+                    port, secondary, subordinate, slot, lease, refused_owned: false, freed_removed: false,
+                });
                 count += 1;
             }
         }
@@ -449,9 +519,17 @@ mod hotplug {
             }
             now += u64::from(STEP_MS);
             for (index, entry) in slots.iter_mut().enumerate() {
-                let Some((port, secondary, slot)) = entry else { continue };
-                let mut below = Below { config, port: port.port, secondary: *secondary, grant: grant_for(port.port.bus) };
-                let report = slot.poll(port, &mut below, now);
+                let Some(serviced) = entry else { continue };
+                let (bus, device) = (serviced.port.port.bus, serviced.port.port.device);
+                let mut below = Below {
+                    config,
+                    ledger: &ledger,
+                    port: serviced.port.port,
+                    secondary: serviced.secondary,
+                    subordinate: serviced.subordinate,
+                    grant: grant_for(bus),
+                };
+                let report = serviced.slot.poll(&mut serviced.port, &mut below, now);
                 if config.rolled_back() {
                     serial::write_line("WOLFOS_PCIE_HOTPLUG_ERROR mapping_rollback");
                     return false;
@@ -462,23 +540,39 @@ mod hotplug {
                         added += 1;
                         seen_added[index] = true;
                         serial::write_fmt(format_args!(
-                            "WOLFOS_PCIE_HOTPLUG bdf={:02x}:{:02x}.0 event=Added id={id:#010x} t_ms={now}\n",
-                            port.port.bus, port.port.device,
+                            "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event=Added id={id:#010x} t_ms={now}\n",
                         ));
                         continue;
                     }
                     SlotReport::Removed => {
                         removed += 1;
                         cycled |= seen_added[index];
+                        serviced.freed_removed |= serviced.refused_owned && serviced.lease.is_none();
                     }
                     _ => {}
                 }
                 serial::write_fmt(format_args!(
-                    "WOLFOS_PCIE_HOTPLUG bdf={:02x}:{:02x}.0 event={} t_ms={now}\n",
-                    port.port.bus, port.port.device, label(report),
+                    "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event={} t_ms={now}\n",
+                    label(report),
                 ));
+                // The stand-in owner lets go only after the refusal, so the
+                // next request finds the slot free.
+                if report == SlotReport::RemoveRefused(Refusal::Owned)
+                    && let Some(lease) = serviced.lease.take()
+                {
+                    let released = ledger.release(lease).is_ok();
+                    serviced.refused_owned = true;
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event=OwnerReleased released={} t_ms={now}\n",
+                        u8::from(released),
+                    ));
+                }
             }
-            if cycled && slots.iter().flatten().all(|(_, _, slot)| slot.is_settled()) {
+            let owners_done = slots.iter().flatten().all(|s| s.freed_removed || (s.lease.is_none() && !s.refused_owned));
+            let any_claim = slots.iter().flatten().any(|s| s.refused_owned || s.lease.is_some());
+            if cycled && owners_done && any_claim
+                && slots.iter().flatten().all(|s| s.slot.is_settled())
+            {
                 let until = *settle_until.get_or_insert(now + SETTLE_MS);
                 if now >= until {
                     break;
@@ -488,10 +582,11 @@ mod hotplug {
             }
         }
         legacy_pit::set(legacy_pit::MODE3_SQUARE, 0);
-        let written: u32 = slots.iter().flatten().map(|(port, _, _)| port.written).sum();
+        let written: u32 = slots.iter().flatten().map(|s| s.port.written).sum();
+        let owner_cycles = slots.iter().flatten().filter(|s| s.freed_removed).count();
         serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} clock={} t_ms={now} slot_written={written}\n",
-            u8::from(cycled), u8::from(clock),
+            "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} owner_cycles={owner_cycles} held={} clock={} t_ms={now} slot_written={written}\n",
+            u8::from(cycled), u8::from(ledger.holder_below(0, 0, u8::MAX).is_some()), u8::from(clock),
         ));
         true
     }

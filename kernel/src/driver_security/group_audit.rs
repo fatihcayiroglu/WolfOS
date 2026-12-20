@@ -981,31 +981,52 @@ pub(super) fn quiesce_state(
     }
 }
 
-/// Whether every function of device 0 on `bus` that answers can no
-/// longer master the bus (ADR-0302): Bus Master Enable reads clear
-/// before and after Device Status' Transactions Pending, which must be
-/// clear or absent. A function that answers with a malformed ID, or any
-/// read that proves nothing, makes the answer false. Interrupt sources
-/// are not required off: a slot that is powered off raises none.
-/// Reads only.
-pub(super) fn slot_functions_quiet(config: &impl PciConfigRead, segment: u16, bus: u8) -> bool {
-    for function in 0..8u8 {
-        let id = config.read_u32(segment, bus, 0, function, CONFIG_ID);
-        if id == u32::MAX {
-            continue;
-        }
-        if bus_master_state(config, segment, bus, 0, function) != BusMasterState::Disabled {
-            return false;
-        }
-        match pending_transactions(&LegacyHeader { config, segment, bus, device: 0, function }) {
-            Ok(PendingTransactions::Conventional | PendingTransactions::Clear) => {}
-            Ok(PendingTransactions::Pending) | Err(_) => return false,
-        }
-        if bus_master_state(config, segment, bus, 0, function) != BusMasterState::Disabled {
-            return false;
+/// Whether every function on a bus from `first_bus` to `last_bus` that
+/// answers can no longer master the bus (ADR-0302, ADR-0310): Bus Master
+/// Enable reads clear before and after Device Status' Transactions
+/// Pending, which must be clear or absent. A card in a slot may carry a
+/// bridge or a switch, so every bus the port forwards is read, not only
+/// the first. A function that answers with a malformed ID, or any read
+/// that proves nothing, makes the answer false. Interrupt sources are
+/// not required off: a slot that is powered off raises none. Reads only.
+pub(super) fn slot_functions_quiet(config: &impl PciConfigRead, segment: u16, first_bus: u8, last_bus: u8) -> bool {
+    if first_bus > last_bus {
+        return false;
+    }
+    for bus in first_bus..=last_bus {
+        for device in 0..32u8 {
+            let id = config.read_u32(segment, bus, device, 0, CONFIG_ID);
+            if id == u32::MAX {
+                continue;
+            }
+            let header = config.read_u32(segment, bus, device, 0, CONFIG_HEADER);
+            if header == u32::MAX {
+                return false;
+            }
+            let functions = if (header >> 16) & HEADER_MULTI_FUNCTION != 0 { 8 } else { 1 };
+            for function in 0..functions {
+                if !function_quiet(config, segment, bus, device, function) {
+                    return false;
+                }
+            }
         }
     }
     true
+}
+
+fn function_quiet(config: &impl PciConfigRead, segment: u16, bus: u8, device: u8, function: u8) -> bool {
+    let id = config.read_u32(segment, bus, device, function, CONFIG_ID);
+    if id == u32::MAX && function != 0 {
+        return true;
+    }
+    if bus_master_state(config, segment, bus, device, function) != BusMasterState::Disabled {
+        return false;
+    }
+    match pending_transactions(&LegacyHeader { config, segment, bus, device, function }) {
+        Ok(PendingTransactions::Conventional | PendingTransactions::Clear) => {}
+        Ok(PendingTransactions::Pending) | Err(_) => return false,
+    }
+    bus_master_state(config, segment, bus, device, function) == BusMasterState::Disabled
 }
 
 /// A port's slot registers as [`slot_capability`] finds them.
@@ -1899,29 +1920,45 @@ mod tests {
 
     #[test]
     fn slot_functions_are_quiet_only_when_none_can_master() {
-        let quiet = |functions: &[FakeFunction]| {
+        let quiet = |functions: &[FakeFunction], first: u8, last: u8| {
             let config = FakeConfig::new(functions);
-            let answer = slot_functions_quiet(&config, SEGMENT, 4);
+            let answer = slot_functions_quiet(&config, SEGMENT, first, last);
             assert_eq!(config.writes.get(), 0);
             answer
         };
-        assert!(quiet(&[]), "an empty bus has nothing to master");
+        assert!(quiet(&[], 4, 4), "an empty bus has nothing to master");
+        assert!(!quiet(&[], 5, 4), "a reversed range proves nothing");
         let mut zero = FakeFunction::endpoint(SEGMENT, 4, 0, 0);
         zero.command = 0x0003;
+        zero.header |= 0x80 << 16;
         let mut one = FakeFunction::endpoint(SEGMENT, 4, 0, 1);
         one.command = 0x0000;
-        assert!(quiet(&[zero, one]));
+        assert!(quiet(&[zero, one], 4, 4));
         one.command = 0x0004;
-        assert!(!quiet(&[zero, one]), "any function mastering refuses");
+        assert!(!quiet(&[zero, one], 4, 4), "any function mastering refuses");
         one.command = 0xffff;
-        assert!(!quiet(&[zero, one]), "an unreadable command refuses");
+        assert!(!quiet(&[zero, one], 4, 4), "an unreadable command refuses");
         one.command = 0;
         one.id = 0x1234_ffff;
-        assert!(!quiet(&[zero, one]), "a malformed ID refuses");
-        // Device 0 only: another device on the bus is not below the slot.
+        assert!(!quiet(&[zero, one], 4, 4), "a malformed ID refuses");
+        one.id = zero.id;
+        // Functions past 0 are read only on a multi-function device.
+        let mut single = zero;
+        single.header &= !(0x80 << 16);
+        let mut hidden = one;
+        hidden.command = 0x0004;
+        assert!(quiet(&[single, hidden], 4, 4));
+        // Every device and every bus of the range is below the slot: a
+        // card may carry a bridge or a switch.
         let mut other = FakeFunction::endpoint(SEGMENT, 4, 1, 0);
         other.command = 0x0004;
-        assert!(quiet(&[zero, other]));
+        assert!(!quiet(&[zero, other], 4, 4));
+        let mut deeper = FakeFunction::endpoint(SEGMENT, 6, 3, 0);
+        deeper.command = 0x0004;
+        assert!(!quiet(&[zero, deeper], 4, 6));
+        assert!(quiet(&[zero, deeper], 4, 5), "a bus past the range is not below the slot");
+        deeper.command = 0;
+        assert!(quiet(&[zero, deeper], 4, 6));
     }
 
     fn quiet_of(function: FakeFunction) -> QuiesceState {
