@@ -166,7 +166,7 @@ fn osc_names<'a>(blocks: &[Block<'a>], device: Path, osc_body: &[u8]) -> Result<
 
 /// The host bridges in one definition block. A table this reader cannot
 /// walk whole is an error, and then no bridge is usable.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRIDGES], usize), AmlError> {
     host_bridges_in(&[Block { aml, wide: false }])
 }
@@ -299,7 +299,7 @@ pub enum OscError {
 /// Evaluate `osc_body` (a host bridge's `_OSC`) in query mode. `wide` is
 /// whether the table's revision makes integers 64-bit. `lookup` reads an
 /// integer Name the method refers to, if the caller allows it.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn query_osc(
     osc_body: &[u8],
     wide: bool,
@@ -339,7 +339,7 @@ impl CommittedOsc {
 /// capabilities-masked bit means something requested was refused. Query
 /// and commit run here together, with the bridge's own segment and bus
 /// range, so a proof can come from nothing else.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn osc_handshake(
     osc_body: &[u8],
     wide: bool,
