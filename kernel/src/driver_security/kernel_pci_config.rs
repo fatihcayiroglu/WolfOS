@@ -20,7 +20,7 @@ use super::group_audit::{
     PciConfigRead,
 };
 use super::pcie_acs::{AcsRefusal, LinkActivity, PhantomFunctions, SlotEvidence, SlotPresence};
-use super::PciLocation;
+use super::{pci_capabilities, PciLocation};
 use crate::acpi_tables::McfgSummary;
 use crate::ecam_window::{self, EcamError, MappedFunction};
 use crate::pci::{self, PciAddress};
@@ -206,6 +206,190 @@ fn removal_label(removal: FunctionRemoval) -> &'static str {
         FunctionRemoval::SlotOccupied => "SlotOccupied",
         FunctionRemoval::Unprovable => "Unprovable",
     }
+}
+
+/// A function's first 256 bytes through legacy configuration reads, for
+/// a function ECAM cannot reach: everything from 0x100 reads all ones.
+struct LegacyFunction {
+    address: PciAddress,
+}
+
+impl super::pcie_acs::ExtConfigRead for LegacyFunction {
+    fn read_u32(&self, offset: u16) -> u32 {
+        match u8::try_from(offset) {
+            Ok(offset) if offset & 3 == 0 => pci::legacy_read_u32(self.address, offset),
+            _ => u32::MAX,
+        }
+    }
+}
+
+/// Most functions given a line of their own in the inventory.
+const MAX_INVENTORY_LOGGED: usize = 32;
+/// Most bridges whose PCI Express capability is remembered for the link
+/// comparison below them.
+const MAX_INVENTORY_BRIDGES: usize = 32;
+
+/// One function's capabilities through ECAM where its mapping succeeds,
+/// otherwise through legacy reads of the first 256 bytes (ADR-0318).
+pub(super) fn function_capabilities(
+    config: &KernelPciConfig<'_>,
+    address: PciAddress,
+) -> Result<pci_capabilities::Capabilities, pci_capabilities::CapabilityError> {
+    let PciAddress { bus, device, function } = address;
+    match config.with_port(0, bus, device, function, |port| pci_capabilities::inventory(port, true)) {
+        Some(result) => result,
+        None => pci_capabilities::inventory(&LegacyFunction { address }, false),
+    }
+}
+
+/// Print one function's capabilities, link and error state (ADR-0318).
+/// `upstream` is the PCI Express capability of the port above it, if
+/// any, for the link comparison.
+pub(super) fn print_capabilities(
+    address: PciAddress,
+    caps: &pci_capabilities::Capabilities,
+    upstream: Option<&pci_capabilities::Express>,
+) {
+    use pci_capabilities::{extended_name, standard_name, MAX_KEPT};
+    let PciAddress { bus, device, function } = address;
+    serial::write_fmt(format_args!("WOLFOS_PCI_CAPS bdf={bus:02x}:{device:02x}.{function} caps="));
+    if caps.standard_count == 0 {
+        serial::write_fmt(format_args!("none"));
+    }
+    for (index, id) in caps.standard[..caps.standard_count.min(MAX_KEPT)].iter().enumerate() {
+        serial::write_fmt(format_args!("{}{}", if index == 0 { "" } else { "," }, standard_name(*id)));
+    }
+    if caps.extended_unreadable {
+        serial::write_fmt(format_args!(" ext=unreadable"));
+    } else if caps.express.is_some() {
+        serial::write_fmt(format_args!(" ext="));
+        if caps.extended_count == 0 {
+            serial::write_fmt(format_args!("none"));
+        }
+        for (index, id) in caps.extended[..caps.extended_count.min(MAX_KEPT)].iter().enumerate() {
+            serial::write_fmt(format_args!("{}{}", if index == 0 { "" } else { "," }, extended_name(*id)));
+        }
+    }
+    if let Some(express) = &caps.express {
+        serial::write_fmt(format_args!(" type={}", express.port_type.label()));
+        match (express.max, express.negotiated) {
+            (Some(max), Some(now)) => serial::write_fmt(format_args!(
+                " link=gen{}x{}/gen{}x{}",
+                now.generation, now.width, max.generation, max.width,
+            )),
+            (Some(max), None) => serial::write_fmt(format_args!(" link=down/gen{}x{}", max.generation, max.width)),
+            _ => serial::write_fmt(format_args!(" link=none")),
+        }
+        let degraded = upstream.is_some_and(|port| pci_capabilities::degraded_between(port, express));
+        serial::write_fmt(format_args!(
+            " below_max={} degraded={} devsta={:#x}",
+            u8::from(express.below_own_maximum()), u8::from(degraded), express.errors_detected,
+        ));
+    }
+    match &caps.aer {
+        Some(aer) if aer.clean() => serial::write_fmt(format_args!(" aer=clean")),
+        Some(aer) => serial::write_fmt(format_args!(
+            " aer=fatal:{:#x},nonfatal:{:#x},correctable:{:#x}",
+            aer.fatal(), aer.non_fatal(), aer.correctable_unmasked(),
+        )),
+        None if caps.has_extended(pci_capabilities::EXT_CAP_ID_ERR) => serial::write_fmt(format_args!(" aer=unreadable")),
+        None => {}
+    }
+    if let Some(power) = &caps.power {
+        serial::write_fmt(format_args!(" pm=D{}", power.state));
+    }
+    if let Some(msi) = &caps.msi {
+        serial::write_fmt(format_args!(" msi={}", msi.vectors));
+    }
+    if let Some(msix) = &caps.msix {
+        serial::write_fmt(format_args!(" msix={}", msix.vectors));
+    }
+    serial::write_line("");
+}
+
+/// ADR-0318: every function's capabilities, its link against the port
+/// above it, and any error its Device Status or AER registers hold.
+/// Reads only; no status bit is cleared. Returns `false` only when an
+/// ECAM mapping could not be removed.
+pub(crate) fn report_device_inventory(hhdm: u64, entries: &[&Entry], mcfg: &McfgSummary) -> bool {
+    let config = KernelPciConfig::new(hhdm, entries, mcfg);
+    // The PCI Express capability of each bridge, by its secondary bus.
+    let mut bridges = [None::<(u8, u8, pci_capabilities::Express)>; MAX_INVENTORY_BRIDGES];
+    let mut bridge_count = 0usize;
+    let (mut functions, mut express_functions, mut degraded, mut aer_reporting) = (0usize, 0usize, 0usize, 0usize);
+    let (mut aer_errors, mut status_errors, mut malformed, mut extended_read) = (0usize, 0usize, 0usize, 0usize);
+    let mut fatal = 0usize;
+    for bus in 0..=u8::MAX {
+        for device in 0..32u8 {
+            if config.read_u32(0, bus, device, 0, 0x00) == u32::MAX {
+                continue;
+            }
+            let multi = config.read_u32(0, bus, device, 0, 0x0c) & (0x80 << 16) != 0;
+            for function in 0..if multi { 8 } else { 1 } {
+                let address = PciAddress { bus, device, function };
+                let header = config.read_u32(0, bus, device, function, 0x0c);
+                if config.read_u32(0, bus, device, function, 0x00) == u32::MAX || header == u32::MAX {
+                    continue;
+                }
+                functions += 1;
+                let caps = function_capabilities(&config, address);
+                if config.rolled_back() {
+                    serial::write_line("WOLFOS_PCI_INVENTORY_ERROR mapping_rollback");
+                    return false;
+                }
+                let caps = match caps {
+                    Ok(caps) => caps,
+                    Err(error) => {
+                        malformed += 1;
+                        if functions <= MAX_INVENTORY_LOGGED {
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_PCI_CAPS bdf={bus:02x}:{device:02x}.{function} refused={error:?}\n"
+                            ));
+                        }
+                        continue;
+                    }
+                };
+                let upstream = bridges[..bridge_count]
+                    .iter()
+                    .flatten()
+                    .find(|(first, last, _)| (*first..=*last).contains(&bus))
+                    .map(|(_, _, express)| express);
+                if let Some(express) = &caps.express {
+                    express_functions += 1;
+                    extended_read += usize::from(!caps.extended_unreadable);
+                    status_errors += usize::from(express.errors_detected & 0x7 != 0);
+                    if upstream.is_some_and(|port| pci_capabilities::degraded_between(port, express)) {
+                        degraded += 1;
+                    }
+                }
+                fatal += usize::from(caps.fatal_error());
+                if let Some(aer) = &caps.aer {
+                    aer_reporting += 1;
+                    aer_errors += usize::from(!aer.clean());
+                }
+                if functions <= MAX_INVENTORY_LOGGED {
+                    print_capabilities(address, &caps, upstream);
+                }
+                // A type 1 header with a PCI Express capability is a port
+                // whose links below are compared against it.
+                if (header >> 16) & 0x7f == 1
+                    && let Some(express) = caps.express
+                    && bridge_count < MAX_INVENTORY_BRIDGES
+                {
+                    let numbers = config.read_u32(0, bus, device, function, 0x18);
+                    let (secondary, subordinate) = (((numbers >> 8) & 0xff) as u8, ((numbers >> 16) & 0xff) as u8);
+                    if secondary > bus && subordinate >= secondary {
+                        bridges[bridge_count] = Some((secondary, secondary, express));
+                        bridge_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_PCI_INVENTORY functions={functions} express={express_functions} extended_read={extended_read} links_degraded={degraded} aer_reporting={aer_reporting} aer_errors={aer_errors} devsta_errors={status_errors} fatal={fatal} malformed={malformed} cleared=0\n"
+    ));
+    true
 }
 
 /// For every bridge in segment 0, print its slot's evidence (Presence
@@ -531,6 +715,13 @@ mod hotplug {
             if (pci::legacy_read_u32(at(function), 0x0c) >> 16) & 0x7f != 0 {
                 return Err((function, "NotEndpoint"));
             }
+            // A function whose capabilities cannot be read, or that already
+            // reports a fatal error, is not given address space (ADR-0318).
+            match super::function_capabilities(config, at(function)) {
+                Err(_) => return Err((function, "CapabilitiesMalformed")),
+                Ok(caps) if caps.fatal_error() => return Err((function, "FatalError")),
+                Ok(_) => {}
+            }
             let command = pci::legacy_read_u32(at(function), 0x04) & 0xffff;
             if command & 0x7 != 0 {
                 return Err((function, "AlreadyDecoding"));
@@ -811,6 +1002,21 @@ mod hotplug {
                                 // binding stays with the authorized driver path.
                                 for a in assigned[..count].iter().flatten() {
                                     report_driver_selection(config, secondary, a.function);
+                                }
+                                // Each function's capabilities and link
+                                // against the slot's port (ADR-0318).
+                                let port_express = super::function_capabilities(config, serviced.port.port)
+                                    .ok()
+                                    .and_then(|caps| caps.express);
+                                for a in assigned[..count].iter().flatten() {
+                                    let address = PciAddress { bus: secondary, device: 0, function: a.function };
+                                    match super::function_capabilities(config, address) {
+                                        Ok(caps) => super::print_capabilities(address, &caps, port_express.as_ref()),
+                                        Err(error) => serial::write_fmt(format_args!(
+                                            "WOLFOS_PCI_CAPS bdf={secondary:02x}:00.{} refused={error:?}\n",
+                                            a.function,
+                                        )),
+                                    }
                                 }
                             }
                             Err((function, reason)) => serial::write_fmt(format_args!(

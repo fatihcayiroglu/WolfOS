@@ -101,6 +101,14 @@ OSC_SSDT_BRIDGE = "WOLFOS_ACPI_OSC bridge=\\_SB_.PCI1 refused=NoOsc native_hotpl
 APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
 WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[012]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
+# ADR-0318: the boot inventory reads every function's capabilities and
+# clears nothing; the three root ports are PCI Express with AER, and each
+# hot-added function's capabilities are reported after it is configured.
+INVENTORY = re.compile(
+    r"^WOLFOS_PCI_INVENTORY functions=(\d+) express=(\d+) extended_read=(\d+) links_degraded=0"
+    r" aer_reporting=(\d+) aer_errors=\d+ devsta_errors=\d+ fatal=0 malformed=0 cleared=0$"
+)
+CAPS = re.compile(r"^WOLFOS_PCI_CAPS bdf=([0-9a-f]{2}:[0-9a-f]{2}\.\d) caps=(\S+)(.*)$")
 FUNCTIONS = ["WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1", "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"]
 # The second insert is one card with two functions (ADR-0315): QEMU raises
 # the slot event when function 0 goes in, after function 1.
@@ -300,6 +308,24 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     drivers = [m.group(1) for m in map(DRIVER.match, lines) if m]
     if sorted(drivers) != sorted(CARD) or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
         failed.append(f"drivers={drivers}")
+    inventory = [m.groups() for m in map(INVENTORY.match, lines) if m]
+    if (len(inventory) != 1 or any(line.startswith("WOLFOS_PCI_INVENTORY") and not INVENTORY.match(line) for line in lines)
+            or any(int(value) < 3 for value in inventory[0][1:])):
+        failed.append(f"inventory={inventory}")
+    caps = {}
+    for match in map(CAPS.match, lines):
+        if match:
+            caps.setdefault(match.group(1), []).append(match.group(2) + match.group(3))
+    for port in ("00:10.0", "00:11.0", "00:12.0"):
+        if not any(" type=root_port " in f" {line} "
+                   and "aer" in (re.search(r" ext=([a-z0-9,]+)", line) or re.match("()", "")).group(1).split(",")
+                   for line in caps.get(port, [])):
+            failed.append(f"caps_{port}")
+    for function in CARD:
+        if not caps.get(function):
+            failed.append(f"caps_{function}")
+    if any(line.startswith("WOLFOS_PCI_CAPS") and " refused=" in line for line in lines):
+        failed.append("caps_refused")
     rest = {key: value for key, value in listed.items() if not key.endswith("_bar0")}
     expected_listed = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False,
                        "hp0_at_end": False, "hp0f1_at_end": False, "hp2_at_end": True}
