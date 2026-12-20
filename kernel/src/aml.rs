@@ -703,6 +703,9 @@ pub fn inside_apertures(apertures: &[Option<Aperture>], kind: ApertureKind, min:
 pub const MAX_BUFFER: usize = 64;
 /// Most buffers live in one evaluation.
 const MAX_BUFFERS: usize = 8;
+/// Most namespace names one evaluation may hold a private copy of
+/// (ADR-0313).
+pub const MAX_NAMES: usize = 16;
 /// Most fields a method may create.
 const MAX_FIELDS: usize = 8;
 /// Most opcodes one evaluation may execute.
@@ -738,6 +741,10 @@ pub struct Frame {
     field_count: usize,
     args: [Option<Value>; 7],
     locals: [Option<Value>; 8],
+    /// Namespace names of the method's own scope, copied in before the
+    /// call (ADR-0313). A method reads them and may store integers to
+    /// them; every store changes this copy only, never the firmware's.
+    names: [Option<([u8; 4], Value)>; MAX_NAMES],
     steps: usize,
     /// Integers are 64-bit for a definition block of revision 2 or
     /// later, 32-bit before.
@@ -759,6 +766,7 @@ impl Frame {
             field_count: 0,
             args: [None; 7],
             locals: [None; 8],
+            names: [None; MAX_NAMES],
             steps: 0,
             wide,
         }
@@ -779,6 +787,27 @@ impl Frame {
 
     pub fn set_arg(&mut self, n: usize, value: Value) {
         self.args[n] = Some(value);
+    }
+
+    /// Give the method a private copy of a name in its own scope
+    /// (ADR-0313): an integer, or a buffer made with [`Frame::new_buffer`].
+    /// A name given twice is refused, as is one past [`MAX_NAMES`].
+    pub fn add_name(&mut self, name: [u8; 4], value: Value) -> Result<(), AmlError> {
+        if self.name_index(name).is_some() {
+            return Err(AmlError::Unsupported);
+        }
+        let slot = self.names.iter_mut().find(|slot| slot.is_none()).ok_or(AmlError::Limit)?;
+        *slot = Some((name, value));
+        Ok(())
+    }
+
+    /// The current value of a name given with [`Frame::add_name`].
+    pub fn name_value(&self, name: [u8; 4]) -> Option<Value> {
+        self.name_index(name).and_then(|n| self.names[n]).map(|(_, value)| value)
+    }
+
+    fn name_index(&self, name: [u8; 4]) -> Option<usize> {
+        self.names.iter().position(|slot| matches!(slot, Some((n, _)) if *n == name))
     }
 
     pub fn buffer(&self, value: Value) -> Option<&[u8]> {
@@ -912,6 +941,8 @@ enum Target {
     Local(usize),
     Arg(usize),
     Field(Field),
+    /// A name the caller copied into the frame (ADR-0313).
+    Name(usize),
 }
 
 fn target(frame: &Frame, aml: &[u8], at: usize) -> Result<(Target, usize), AmlError> {
@@ -921,10 +952,15 @@ fn target(frame: &Frame, aml: &[u8], at: usize) -> Result<(Target, usize), AmlEr
         op @ ARG0..=ARG6 => Ok((Target::Arg(usize::from(op - ARG0)), 1)),
         _ => {
             let (name, used) = name_string(aml, at)?;
-            // Only a field this method created may be written: a store to
-            // any other name would change global or hardware state.
-            let field = name.single().and_then(|n| frame.field(n)).ok_or(AmlError::Unsupported)?;
-            Ok((Target::Field(field), used))
+            // Only a field this method created, or a name the caller copied
+            // into the frame, may be written: a store to any other name
+            // would change global or hardware state.
+            let single = name.single();
+            if let Some(field) = single.and_then(|n| frame.field(n)) {
+                return Ok((Target::Field(field), used));
+            }
+            let index = single.and_then(|n| frame.name_index(n)).ok_or(AmlError::Unsupported)?;
+            Ok((Target::Name(index), used))
         }
     }
 }
@@ -949,6 +985,15 @@ fn store(frame: &mut Frame, value: Value, target: &Target) -> Result<(), AmlErro
                 .copy_from_slice(&(integer as u32).to_le_bytes());
             Ok(())
         }
+        // A copied name holding an integer takes an integer; a buffer
+        // would alias storage, and a name holding a buffer is not resized.
+        Target::Name(index) => match (frame.names[index], value) {
+            (Some((name, Value::Integer(_))), Value::Integer(integer)) => {
+                frame.names[index] = Some((name, Value::Integer(frame.mask(integer))));
+                Ok(())
+            }
+            _ => Err(AmlError::Unsupported),
+        },
     }
 }
 
@@ -1036,6 +1081,9 @@ fn term(
             let (name, used) = name_string(aml, at).map_err(|_| AmlError::Unsupported)?;
             if let Some(field) = name.single().and_then(|n| frame.field(n)) {
                 return Ok((Value::Integer(frame.read_field(field)), used));
+            }
+            if let Some(value) = name.single().and_then(|n| frame.name_value(n)) {
+                return Ok((value, used));
             }
             // A namespace Name holding an integer may be read. A method
             // call or any other object is not evaluated.
@@ -1267,6 +1315,23 @@ mod tests {
         d.extend((body.len() as u16).to_le_bytes());
         d.extend(body);
         d
+    }
+
+    #[test]
+    fn copied_names_are_bounded_and_change_only_the_copy() {
+        let mut frame = Frame::new(false);
+        frame.add_name(*b"CTRL", Value::Integer(7)).unwrap();
+        assert_eq!(frame.add_name(*b"CTRL", Value::Integer(8)), Err(AmlError::Unsupported));
+        for n in 1..MAX_NAMES {
+            frame.add_name([b'N', b'0' + (n / 10) as u8, b'0' + (n % 10) as u8, b'_'], Value::Integer(0)).unwrap();
+        }
+        assert_eq!(frame.add_name(*b"MORE", Value::Integer(0)), Err(AmlError::Limit));
+        // Or (CTRL, 0xFFFFFFFF0, CTRL) in a 32-bit table keeps 32 bits.
+        let body = cat(&[vec![0x7d], seg("CTRL"), vec![0x0e], 0xf_ffff_fff0u64.to_le_bytes().to_vec(), seg("CTRL"), vec![0xa4], seg("CTRL")]);
+        assert_eq!(evaluate(&mut frame, &body, &mut |_| None), Ok(Value::Integer(0xffff_fff7)));
+        assert_eq!(frame.name_value(*b"CTRL"), Some(Value::Integer(0xffff_fff7)));
+        // A name that was not copied is still refused as a target.
+        assert_eq!(evaluate(&mut frame, &cat(&[vec![0x70, 0x01], seg("OSCC")]), &mut |_| None), Err(AmlError::Unsupported));
     }
 
     #[test]
