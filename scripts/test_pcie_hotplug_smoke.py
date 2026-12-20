@@ -30,9 +30,9 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG ready slots=3",
     "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=InsertRequested t_ms=20",
     "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=Added id=0x11e81234 t_ms=1040",
+    smoke.ADDRESS[0],
     "WOLFOS_PCIE_RESOURCES bdf=03:00.0 bar=0 base=0xfe500000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
     "WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1",
-    smoke.ADDRESS[0],
     "WOLFOS_PCIE_DRIVER bdf=03:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCI_CAPS bdf=03:00.0 caps=msi msi=1",
     "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=RemoveRequested t_ms=1100",
@@ -44,17 +44,17 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=5300",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=5400",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=10420",
+    smoke.ADDRESS[1],
     "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
     "WOLFOS_PCIE_RESOURCES bdf=02:00.1 bar=0 base=0xfe900000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
     smoke.FUNCTIONS[1],
-    smoke.ADDRESS[1],
     "WOLFOS_PCIE_DRIVER bdf=02:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCIE_DRIVER bdf=02:00.1 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCI_CAPS bdf=02:00.0 caps=msi msi=1",
     "WOLFOS_PCI_CAPS bdf=02:00.1 caps=msi msi=1",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=10500",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=15520",
     smoke.ADDRESS[2],
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=15520",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=15700",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRefused:Owned t_ms=20710",
@@ -88,7 +88,7 @@ class ValidateTests(unittest.TestCase):
         lines = GOOD.split("\n")
         released = lines.index(smoke.ADDRESS[2])
         early = [*lines]
-        early.insert(lines.index(smoke.ADDRESS[1]) + 1, early.pop(released))
+        early.insert(lines.index(smoke.FUNCTIONS[1]) + 1, early.pop(released))
         self.check_fails("\n".join(early))
         self.check_fails(GOOD.replace(smoke.ADDRESS[2] + "\n", ""))
         self.check_fails(GOOD + "\n" + smoke.ADDRESS[0])

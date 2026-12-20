@@ -332,8 +332,11 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
         claimed = [lines.index(line) for line in ADDRESS[:3]]
         functions = [lines.index(line) if line in lines else -1 for line in FUNCTIONS]
         removals = [i for i, line in enumerate(lines) if line.startswith(f"WOLFOS_PCIE_HOTPLUG bdf={ADD_SLOT} event=Removed")]
+        # Each card's claims are reported before its resources, and the
+        # release just before the Removed event that proved it gone.
         if not (removals and -1 not in functions
-                and functions[0] < claimed[0] < functions[1] < claimed[1] < removals[-1] < claimed[2]):
+                and claimed[0] < functions[0] < claimed[1] < functions[1]
+                and claimed[2] + 1 == removals[-1]):
             failed.append("address_map_order")
     maps = [m.groups() for m in map(ISOLATION_MAP.match, lines) if m]
     entries = [line for line in lines if line.startswith("WOLFOS_DMA_ISOLATION ")]
