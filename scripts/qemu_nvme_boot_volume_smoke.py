@@ -171,6 +171,8 @@ HELP = (
     'inspect-path "PATH" report committed size, CRC32 and parts without reading contents',
     'verify-path "PATH" read one entire file and compare with its committed CRC32',
     "previous inspect-path / verify-path select the older generation",
+    "catalog   export a metadata-only file catalog",
+    "previous catalog   export an older metadata-only catalog",
 )
 
 
@@ -213,7 +215,7 @@ PREVIOUS_CHECK = (
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", previous export-part INDEX "PATH", previous inspect-path "PATH", or previous verify-path "PATH".'
+PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", previous export-part INDEX "PATH", previous inspect-path "PATH", or previous verify-path "PATH".'
 PATHS_ANSWER = (
     *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in DATA_FILES),
     FILES_ANSWER[-1],
@@ -243,6 +245,18 @@ def inspection_lines(view: str, generation: int, path: str, data: bytes, verifie
         f"Export parts: {-(-len(data)//EXPORT_MAX)} (64 KiB maximum per part; use export-path for small files).",
         "Contents match committed CRC32 (read-only)." if verified else "Contents not read; metadata only.",
     )
+
+
+def catalog_lines(view: str, generation: int, files) -> tuple[str, ...]:
+    crc = zlib.crc32(struct.pack("<BQ", view == "previous", generation))
+    lines = [f"WOLF_CATALOG_BEGIN view={view} generation={generation}"]
+    for name, data in files:
+        path = name.encode("ascii")
+        committed = zlib.crc32(data)
+        crc = zlib.crc32(struct.pack("<H", len(path)) + path + struct.pack("<QI", len(data), committed), crc)
+        lines.append(f"WOLF_CATALOG_FILE path={path.hex()} size={len(data)} crc={committed:08x}")
+    lines.append(f"WOLF_CATALOG_END generation={generation} files={len(files)} bytes={sum(len(data) for _, data in files)} crc={crc:08x}")
+    return tuple(lines)
 
 
 def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
@@ -312,6 +326,9 @@ CONSOLE_SCRIPT = (
      (PREVIOUS_NOTICE, *inspection_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, True))),
     (b'previous verify-path "backup.tar"\r', 'previous verify-path "backup.tar"', PREVIOUS_MISSING),
     ((BAD_VERIFY_COMMAND + "\r").encode(), BAD_VERIFY_COMMAND, BAD_PATH),
+    (b"catalog\r", "catalog", catalog_lines("current", WOLFFS_GENERATION, DATA_FILES)),
+    (b"previous catalog\r", "previous catalog",
+     (PREVIOUS_NOTICE, *catalog_lines("previous", PREVIOUS_GENERATION, PREVIOUS_FILES))),
     (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
     (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
@@ -357,7 +374,7 @@ def expected_data_reads() -> int:
         previous = echoed.startswith("previous ")
         files = PREVIOUS_FILES if previous else DATA_FILES
         cmd = echoed.removeprefix("previous ") if previous else echoed
-        if cmd in ("files", "paths"):
+        if cmd in ("files", "paths", "catalog"):
             reads += mount
         elif cmd == "check":
             reads += mount + sum(-(-len(data) // BLOCK) for _, data in files)

@@ -241,6 +241,12 @@ pub fn part_bounds(size: u64, index: u64) -> Option<(u64, u64)> {
     Some((offset, (size - offset).min(EXPORT_MAX)))
 }
 
+/// One metadata-only catalog, streamed from one selected mount.
+pub enum CatalogItem<'a> {
+    Begin(u64),
+    File { path: &'a str, size: u64, crc: u32 },
+}
+
 pub enum ExportPart<'a> {
     Begin(ExportInfo),
     Data { offset: u64, bytes: &'a [u8] },
@@ -251,6 +257,9 @@ pub trait UserFiles {
     /// Call `visit` with each file's name and size, then return the
     /// selected volume's generation.
     fn each_in(&mut self, view: DataView, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError>;
+    /// Emit the generation before any file entry, with no payload reads.
+    fn catalog_in(&mut self, view: DataView,
+        emit: &mut dyn for<'a> FnMut(CatalogItem<'a>)) -> Result<u64, FilesError>;
     /// The selected volume's generation and the whole contents of
     /// `name`, checked against its checksum.
     fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError>;
@@ -371,6 +380,65 @@ fn list(files: Option<&mut dyn UserFiles>, view: DataView, exact: bool, out: &mu
             "{count} file{}, {bytes} bytes, volume generation {generation}.",
             if count == 1 { "" } else { "s" }
         ),
+    }
+}
+
+/// IEEE CRC32, updated over the canonical catalog encoding, not file data.
+fn catalog_crc(mut state: u32, bytes: &[u8]) -> u32 {
+    for byte in bytes {
+        state ^= u32::from(*byte);
+        for _ in 0..8 {
+            state = (state >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(state & 1));
+        }
+    }
+    state
+}
+
+fn catalog(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Write) -> fmt::Result {
+    let Some(files) = files else { return files_error(FilesError::NoPartition, view, out); };
+    let selected = if view == DataView::Previous { "previous" } else { "current" };
+    let mut generation = None;
+    let mut count = 0u32;
+    let mut total = 0u64;
+    let mut crc = !0u32;
+    let mut written = Ok(());
+    let mut valid = true;
+    let done = files.catalog_in(view, &mut |item| {
+        if !valid || written.is_err() { return; }
+        match item {
+            CatalogItem::Begin(gen) if generation.is_none() && gen != 0 => {
+                generation = Some(gen);
+                crc = catalog_crc(crc, &[u8::from(view == DataView::Previous)]);
+                crc = catalog_crc(crc, &gen.to_le_bytes());
+                written = writeln!(out, "WOLF_CATALOG_BEGIN view={selected} generation={gen}");
+            }
+            CatalogItem::File { path, size, crc: committed } if generation.is_some()
+                && !path.is_empty() && path.len() <= MAX_PATH_BYTES
+                && path.bytes().all(|b| (b' '..=b'~').contains(&b))
+                && count < 128 && (size != 0 || committed == 0) => {
+                let Some(bytes) = total.checked_add(size) else { valid = false; return; };
+                total = bytes;
+                count += 1;
+                crc = catalog_crc(crc, &(path.len() as u16).to_le_bytes());
+                crc = catalog_crc(crc, path.as_bytes());
+                crc = catalog_crc(crc, &size.to_le_bytes());
+                crc = catalog_crc(crc, &committed.to_le_bytes());
+                written = (|| {
+                    write!(out, "WOLF_CATALOG_FILE path=")?;
+                    for b in path.bytes() { write!(out, "{b:02x}")?; }
+                    writeln!(out, " size={size} crc={committed:08x}")
+                })();
+            }
+            _ => valid = false,
+        }
+    });
+    written?;
+    match done {
+        Ok(gen) if valid && generation == Some(gen) =>
+            writeln!(out, "WOLF_CATALOG_END generation={gen} files={count} bytes={total} crc={:08x}", !crc),
+        _ if generation.is_some() => writeln!(out, "WOLF_CATALOG_ABORT discard incomplete metadata"),
+        Err(error) => files_error(error, view, out),
+        Ok(_) => writeln!(out, "WOLF_CATALOG_ABORT discard incomplete metadata"),
     }
 }
 
@@ -672,9 +740,9 @@ impl Console {
             let valid = (is(first, "show") || is(first, "export") ||
                          is(first, "show-path") || is(first, "export-path") || is(first, "export-part") ||
                          is(first, "inspect-path") || is(first, "verify-path")) && second.is_some()
-                || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check"));
+                || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check") || is(first, "catalog"));
             if !valid {
-                writeln!(out, "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".")?;
+                writeln!(out, "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
@@ -760,6 +828,12 @@ impl Console {
                 writeln!(out, "inspect-path \"PATH\" report committed size, CRC32 and parts without reading contents")?;
                 writeln!(out, "verify-path \"PATH\" read one entire file and compare with its committed CRC32")?;
                 writeln!(out, "previous inspect-path / verify-path select the older generation")?;
+                writeln!(out, "catalog   export a metadata-only file catalog")?;
+                writeln!(out, "previous catalog   export an older metadata-only catalog")?;
+                return Ok(Reply::Said);
+            }
+            _ if is(first, "catalog") && second.is_none() => {
+                catalog(files, view, out)?;
                 return Ok(Reply::Said);
             }
             _ if is(first, "check") && second.is_none() => {
@@ -984,6 +1058,17 @@ mod tests {
             Ok(9)
         }
 
+        fn catalog_in(&mut self, view: DataView, emit: &mut dyn for<'a> FnMut(CatalogItem<'a>)) -> Result<u64, FilesError> {
+            if view == DataView::Previous { return Err(FilesError::NoPrevious); }
+            if let Some(error) = self.fail { return Err(error); }
+            emit(CatalogItem::Begin(9));
+            for (path, bytes) in &self.files {
+                emit(CatalogItem::File { path, size: bytes.len() as u64,
+                    crc: if bytes.is_empty() { 0 } else { 0x12345678 } });
+            }
+            Ok(9)
+        }
+
         fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError> {
             if view == DataView::Previous { return Err(FilesError::NoPrevious); }
             self.reads += 1;
@@ -1085,13 +1170,29 @@ mod tests {
                     "previous files now", "previous check notes", "previous show", "previous paths now", "previous show-path"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous paths, previous check, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".\n"
+                "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         data(&mut c, &mut f, "previous files");
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
         assert!(data(&mut c, &mut f, "files").contains("volume generation 9"));
+    }
+
+    #[test]
+    fn catalog_has_a_complete_metadata_frame_and_never_reads_payload() {
+        let (mut c, mut f) = (console(), fake());
+        f.files.clear();
+        f.files.push(("empty", Vec::new()));
+        assert_eq!(data(&mut c, &mut f, "catalog"),
+            "WOLF_CATALOG_BEGIN view=current generation=9\nWOLF_CATALOG_FILE path=656d707479 size=0 crc=00000000\nWOLF_CATALOG_END generation=9 files=1 bytes=0 crc=6d4ad35a\n");
+        assert_eq!(f.reads, 0);
+        assert_eq!(data(&mut c, &mut f, "previous catalog"),
+            format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n"));
+        assert_eq!(f.reads, 0);
+        f.files.push(("not read", b"x".to_vec()));
+        assert!(data(&mut c, &mut f, "catalog").contains("path=6e6f742072656164 size=1 crc=12345678"));
+        assert_eq!(f.reads, 0);
     }
 
     #[test]

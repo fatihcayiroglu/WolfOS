@@ -35,7 +35,7 @@ mod recovery;
 mod wolffs;
 
 use crate::boot_volume::{BlockDevice, Extent};
-use crate::recovery::{part_bounds, Checked, DataView, ExportInfo, ExportPart, FileInspection, FilesError, InspectionMode, EXPORT_MAX, SHOW_MAX, UserFiles};
+use crate::recovery::{part_bounds, CatalogItem, Checked, DataView, ExportInfo, ExportPart, FileInspection, FilesError, InspectionMode, EXPORT_MAX, SHOW_MAX, UserFiles};
 use crate::wolffs::{Disk, Volume};
 const _: () = assert!(crate::recovery::MAX_PATH_BYTES >= wolffs::PATH_BYTES);
 #[cfg(not(test))]
@@ -156,6 +156,21 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
             visit(volume.path(&entry, &mut path).ok_or(FilesError::Damaged)?, entry.size);
         }
         Ok(volume.generation())
+    }
+
+    fn catalog_in(&mut self, view: DataView,
+        emit: &mut dyn for<'a> FnMut(CatalogItem<'a>)) -> Result<u64, FilesError> {
+        let (volume, _, _) = mount(&mut self.partition, &mut self.scratch, view)?;
+        let generation = volume.generation();
+        emit(CatalogItem::Begin(generation));
+        let mut path = [0u8; wolffs::PATH_BYTES];
+        for entry in volume.files() {
+            emit(CatalogItem::File {
+                path: volume.path(&entry, &mut path).ok_or(FilesError::Damaged)?,
+                size: entry.size, crc: entry.crc,
+            });
+        }
+        Ok(generation)
     }
 
     fn read_in(&mut self, view: DataView, name: &str) -> Result<(u64, &[u8]), FilesError> {
@@ -733,6 +748,43 @@ mod tests {
         assert_eq!(files.export_in(DataView::Current, "oversized", &mut |_| panic!("oversized frame")),
             Err(FilesError::TooLarge(EXPORT_MAX + 1)));
         assert_eq!(files.counts(), (3, 0));
+    }
+
+    #[test]
+    fn catalog_is_metadata_only_and_generation_bound() {
+        for size in [512, 4096] {
+            let mut mem = volume(size, &[("old", b"known"), ("empty", b"")]);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, DATA);
+            let mut vol = Volume::mount(&mut setup, &mut scratch).unwrap();
+            let previous = vol.generation();
+            vol.write(&mut setup, &mut scratch, "new", b"current").unwrap();
+            let current = vol.generation();
+            let first = DATA.first + vol.find("old").unwrap().first;
+            mem.fail_read = Some(first);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            for (view, expected) in [(DataView::Current, current), (DataView::Previous, previous)] {
+                let reads = files.counts().0;
+                let mut seen = Vec::new();
+                let mut header = None;
+                let done = files.catalog_in(view, &mut |item| match item {
+                    CatalogItem::Begin(gen) => { assert!(header.replace(gen).is_none()); }
+                    CatalogItem::File { path, size, crc } => {
+                        assert_eq!(header, Some(expected));
+                        seen.push((path.to_string(), size, crc));
+                    }
+                }).unwrap();
+                assert_eq!(done, expected);
+                assert!(seen.contains(&("old".to_string(), 5, wolffs::crc32(b"known"))));
+                assert!(seen.contains(&("empty".to_string(), 0, 0)));
+                assert_eq!(seen.iter().any(|row| row.0 == "new"), view == DataView::Current);
+                assert_eq!(files.counts().0 - reads, 3);
+                assert_eq!(files.counts().1, 0);
+            }
+            drop(files);
+            assert_eq!(mem.bytes, before);
+        }
     }
 
     #[test]

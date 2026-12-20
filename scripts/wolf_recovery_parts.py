@@ -237,7 +237,7 @@ def inspect_parts(logs) -> Progress:
     return consume_logs(logs, DiscardSink(), resume=True).progress()
 
 
-def _save_logs(logs, output: Path, *, resume: bool) -> Identity:
+def _save_logs(logs, output: Path, *, resume: bool, expected: Identity | None = None) -> Identity:
     """Stage in the destination directory, then atomically create a hard link.
 
     Existing paths and filesystems without hard links fail closed.
@@ -248,6 +248,8 @@ def _save_logs(logs, output: Path, *, resume: bool) -> Identity:
                                          prefix=".wolf-part-", delete=False) as stage:
             temporary = Path(stage.name)
             info = consume_logs(logs, stage, resume=resume).finish()
+            if expected is not None and info != expected:
+                raise ValueError("captured file identity differs from catalog")
             stage.flush()
             os.fsync(stage.fileno())
         # Atomic, exclusive publication; never replace another file.
@@ -264,6 +266,11 @@ def save_parts(serial_log: Path, output: Path) -> Identity:
 
 def save_resumed_parts(logs, output: Path) -> Identity:
     return _save_logs(logs, output, resume=True)
+
+
+def save_pinned_parts(logs, output: Path, expected: Identity) -> Identity:
+    """Recover only the explicitly selected catalog identity, without overwriting."""
+    return _save_logs(logs, output, resume=True, expected=expected)
 
 
 def main():
