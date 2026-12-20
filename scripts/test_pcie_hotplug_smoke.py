@@ -43,7 +43,7 @@ DELETED = [
     {"event": "DEVICE_DELETED", "data": {"device": "hp0f1", "path": "/machine/peripheral/hp0f1"}},
     {"event": "DEVICE_DELETED", "data": {"device": "boot0", "path": "/machine/peripheral/boot0"}},
 ]
-LISTED = {"hp0_after_refusal": True, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0f1_at_end": False,
+LISTED = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0f1_at_end": False,
           "hp0_bar0": [0xfe800000, 0x100000], "hp0f1_bar0": [0xfe900000, 0x100000]}
 
 

@@ -15,10 +15,13 @@ surprise removal itself is covered by host tests only.
 0. QMP `device_add` puts an EDU (`hp0`) into the empty slot. QEMU
    announces it with Presence Detect Changed and an attention-button
    press. When the five-second window ends the kernel must refuse to
-   power the slot on, because the ledger still holds 02:00.0. QMP
-   `query-pci` must still list `hp0`. The stand-in owner then releases
-   its claim. QMP `device_del hp0` removes the unpowered card at once,
-   and the kernel must prove the removal.
+   power the slot on, because the ledger still holds 02:00.0, and turn
+   the blinking power indicator off. The stand-in owner then releases
+   its claim. QEMU 8.2.2 detaches the devices of a populated slot whose
+   power and indicator the guest has just turned both off
+   (`pcie_cap_slot_write_config`), so it removes `hp0` by itself; on
+   real hardware the card would stay in. The kernel must prove the
+   removal, and QMP `query-pci` must no longer list `hp0`.
 1. QMP `device_add` puts a two-function card into the empty slot:
    function 1 (`hp0f1`) and then function 0 (`hp0`, multi-function).
    The kernel must wait out the window, power the slot, and read
@@ -241,7 +244,7 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     if drivers != ["0", "1"] or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
         failed.append(f"drivers={drivers}")
     rest = {key: value for key, value in listed.items() if not key.endswith("_bar0")}
-    expected_listed = {"hp0_after_refusal": True, "boot0_after_refusal": True, "boot0_at_end": False,
+    expected_listed = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False,
                        "hp0_at_end": False, "hp0f1_at_end": False}
     if rest != expected_listed:
         failed.append(f"query_pci={rest}")
@@ -333,10 +336,9 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=OwnerReleased", deadline):
         return "the insert under a held bus range was never refused and released"
-    listed["hp0_after_refusal"] = device_listed(qmp.execute("query-pci")["return"], "hp0")
-    qmp.execute("device_del", {"id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
         return "the refused EDU was never proven removed"
+    listed["hp0_after_refusal"] = device_listed(qmp.execute("query-pci")["return"], "hp0")
     qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "addr": "0.1", "id": "hp0f1"})
     qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "addr": "0.0", "multifunction": "on", "id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Added", deadline):

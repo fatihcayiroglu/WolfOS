@@ -63,12 +63,15 @@ card the old owner's identity:
     one after a surprise removal. QEMU cannot pull a powered card
     without warning, so the surprise removal itself has host evidence
     only.
-  - `device_add hp0` must end in
-    `holder=02:00.0`, `InsertRefused:Owned` and `OwnerReleased released=1`,
-    and `query-pci` must still list `hp0`.
-  - `device_del hp0` removes the unpowered card at once, and the kernel
-    must report `Removed`. A second `device_add hp0` then goes through
-    the ADR-0311 cycle as before.
+  - `device_add hp0` must end in `holder=02:00.0`,
+    `InsertRefused:Owned` and `OwnerReleased released=1`.
+  - QEMU 8.2.2 detaches the devices of a populated slot when the guest
+    turns its power and indicator both off (`pcie_cap_slot_write_config`
+    in `refs/qemu-v8.2.2/pcie.c`). So QEMU removes the refused card by
+    itself, and the kernel must report `Removed` for it. On real
+    hardware the card stays in the slot, powered off; the host test
+    covers its later removal.
+  - A second `device_add` then goes through the ADR-0311 cycle.
   - QEMU must report `DEVICE_DELETED` twice for `hp0`.
   - The done line must read
     `added=1 removed=3 cycled=1 owner_cycles=2 held=0`.
