@@ -13,9 +13,18 @@ GOOD = "\n".join([
     smoke.OSC_NATIVE,
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
     "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
+    "WOLFOS_PCIE_WINDOWS bdf=00:12.0 memory=inside prefetch=closed io=closed",
     "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:10.0 secondary=1 subordinate=1 state=On owner_claim=1",
     "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:11.0 secondary=2 subordinate=2 state=Off owner_claim=1",
-    "WOLFOS_PCIE_HOTPLUG ready slots=2",
+    "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:12.0 secondary=3 subordinate=3 state=Off owner_claim=0",
+    "WOLFOS_PCIE_HOTPLUG ready slots=3",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=InsertRequested t_ms=20",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=Added id=0x11e81234 t_ms=1040",
+    "WOLFOS_PCIE_RESOURCES bdf=03:00.0 bar=0 base=0xfe500000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
+    "WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1",
+    "WOLFOS_PCIE_DRIVER bdf=03:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=RemoveRequested t_ms=1100",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:12.0 event=ReadyForRemoval t_ms=6110",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=40",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 holder=02:00.0 quiesced_peer=0",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRefused:Owned t_ms=5050",
@@ -25,7 +34,7 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=10420",
     "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
     "WOLFOS_PCIE_RESOURCES bdf=02:00.1 bar=0 base=0xfe900000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
-    smoke.FUNCTIONS,
+    smoke.FUNCTIONS[1],
     "WOLFOS_PCIE_DRIVER bdf=02:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCIE_DRIVER bdf=02:00.1 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=10500",
@@ -36,7 +45,7 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=OwnerReleased released=1 t_ms=20710",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=21000",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=Removed t_ms=26020",
-    "WOLFOS_PCIE_HOTPLUG done slots=2 added=1 removed=3 cycled=1 owner_cycles=2 held=0 clock=1"
+    "WOLFOS_PCIE_HOTPLUG done slots=3 added=2 removed=3 cycled=1 owner_cycles=2 released=1 held=0 clock=1"
     " t_ms=27020 slot_written=30",
     "WOLFOS_BOOT_OK",
 ])
@@ -47,7 +56,8 @@ DELETED = [
     {"event": "DEVICE_DELETED", "data": {"device": "boot0", "path": "/machine/peripheral/boot0"}},
 ]
 LISTED = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0f1_at_end": False,
-          "hp0_bar0": [0xfe800000, 0x100000], "hp0f1_bar0": [0xfe900000, 0x100000]}
+          "hp0_bar0": [0xfe800000, 0x100000], "hp0f1_bar0": [0xfe900000, 0x100000],
+          "hp2_at_end": True, "hp2_bar0": [0xfe500000, 0x100000]}
 
 
 class ValidateTests(unittest.TestCase):
@@ -71,7 +81,6 @@ class ValidateTests(unittest.TestCase):
             ("state=Off owner_claim=1", "state=On owner_claim=1"),
             ("state=On owner_claim=1", "state=On owner_claim=0"),
             ("subordinate=2", "subordinate=3"),
-            ("ready slots=2", "ready slots=1"),
             ("event=Added id=0x11e81234", "event=Added id=0x12345678"),
             ("t_ms=10420", "t_ms=9000"),
             ("InsertRefused:Owned t_ms=5050", "InsertRefused:Owned t_ms=3000"),
@@ -97,6 +106,13 @@ class ValidateTests(unittest.TestCase):
             ("base=0xfe900000", "base=0xfe800000"),
             ("bdf=02:00.1 bar=0", "bdf=02:00.2 bar=0"),
             ("functions=2", "functions=1"),
+            ("ready slots=3", "ready slots=2"),
+            ("00:12.0 secondary=3 subordinate=3 state=Off owner_claim=0", "00:12.0 secondary=3 subordinate=3 state=Off owner_claim=1"),
+            ("event=ReadyForRemoval t_ms=6110", "event=ReadyForRemoval t_ms=2000"),
+            ("event=Added id=0x11e81234 t_ms=1040", "event=Added id=0x11e81234 t_ms=500"),
+            ("event=ReadyForRemoval", "event=PoweredOff"),
+            ("released=1", "released=0"),
+            ("bdf=03:00.0 functions=1", "bdf=03:00.0 functions=2"),
             ("selection=NoTrustedDriver bound=0", "selection=Selected bound=0"),
             ("NoTrustedDriver bound=0", "NoTrustedDriver bound=1"),
             ("02:00.1 vendor=", "02:00.2 vendor="),
@@ -169,7 +185,8 @@ class ValidateTests(unittest.TestCase):
         self.check_fails(code=1)
 
     def test_query_pci_must_agree(self):
-        for key in ("hp0_after_refusal", "boot0_after_refusal", "boot0_at_end", "hp0_at_end", "hp0f1_at_end"):
+        for key in ("hp0_after_refusal", "boot0_after_refusal", "boot0_at_end", "hp0_at_end", "hp0f1_at_end",
+                    "hp2_at_end"):
             listed = dict(LISTED)
             listed[key] = not listed[key]
             self.check_fails(listed=listed)

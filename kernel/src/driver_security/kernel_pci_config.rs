@@ -351,7 +351,7 @@ mod hotplug {
     const STEP_MS: u32 = 10;
     /// How long the proof services its slots: three button windows on
     /// the empty slot and two on the owned one, with room for QEMU.
-    const BUDGET_MS: u64 = 75_000;
+    const BUDGET_MS: u64 = 90_000;
     /// The stand-in DMA domain an empty slot's former owner holds
     /// (ADR-0314). Only the proof's own ledger ever sees it.
     const STALE_DOMAIN: u16 = 0x0314;
@@ -431,6 +431,7 @@ mod hotplug {
             SlotReport::RemoveRequested => "RemoveRequested",
             SlotReport::Cancelled => "Cancelled",
             SlotReport::InsertAbandoned => "InsertAbandoned",
+            SlotReport::ReadyForRemoval => "ReadyForRemoval",
             SlotReport::InsertRefused(Refusal::Owned) => "InsertRefused:Owned",
             SlotReport::InsertRefused(Refusal::Busy) => "InsertRefused:Busy",
             SlotReport::Added(_) => "Added",
@@ -466,6 +467,9 @@ mod hotplug {
         refused_owned: bool,
         /// After that refusal and the release, the slot was removed.
         freed_removed: bool,
+        /// A slot without a power controller had a card added and then
+        /// released for removal (ADR-0317).
+        released: bool,
     }
 
     /// What [`assign`] gave one function.
@@ -694,6 +698,10 @@ mod hotplug {
         let mut ledger = ResourceLedger::<LEDGER_CLAIMS>::new();
         let mut slots: [Option<Serviced>; MAX_SLOTS] = Default::default();
         let mut count = 0usize;
+        // Only the first empty slot with a power controller stands in for
+        // a slot a surprise removal left held (ADR-0314); any other empty
+        // slot starts unowned.
+        let mut stale_given = false;
         for bus in 0..=u8::MAX {
             for device in 0..32u8 {
                 if config.read_u32(0, bus, device, 0, 0x00) == u32::MAX {
@@ -727,8 +735,11 @@ mod hotplug {
                 let lease = if slot.is_on() {
                     bar0_memory(config, secondary)
                         .and_then(|base| ledger.claim(owner, HardwareResource::Memory { base, length: 1 }).ok())
-                } else {
+                } else if slot.has_power_controller() && !stale_given {
+                    stale_given = true;
                     ledger.claim(owner, HardwareResource::DmaDomain { segment: 0, domain: STALE_DOMAIN }).ok()
+                } else {
+                    None
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} subordinate={subordinate} state={} owner_claim={}\n",
@@ -736,7 +747,7 @@ mod hotplug {
                     u8::from(lease.is_some()),
                 ));
                 slots[count] = Some(Serviced {
-                    port, secondary, subordinate, slot, lease, refused_owned: false, freed_removed: false,
+                    port, secondary, subordinate, slot, lease, refused_owned: false, freed_removed: false, released: false,
                 });
                 count += 1;
             }
@@ -808,6 +819,9 @@ mod hotplug {
                         }
                         continue;
                     }
+                    SlotReport::ReadyForRemoval => {
+                        serviced.released |= seen_added[index];
+                    }
                     SlotReport::Removed => {
                         removed += 1;
                         cycled |= seen_added[index];
@@ -834,7 +848,10 @@ mod hotplug {
             }
             let owners_done = slots.iter().flatten().all(|s| s.freed_removed || (s.lease.is_none() && !s.refused_owned));
             let any_claim = slots.iter().flatten().any(|s| s.refused_owned || s.lease.is_some());
-            if cycled && owners_done && any_claim
+            // Every slot without a power controller has had a card added
+            // and released (ADR-0317).
+            let surprise_done = slots.iter().flatten().all(|s| s.slot.has_power_controller() || s.released);
+            if cycled && owners_done && any_claim && surprise_done
                 && slots.iter().flatten().all(|s| s.slot.is_settled())
             {
                 let until = *settle_until.get_or_insert(now + SETTLE_MS);
@@ -848,8 +865,9 @@ mod hotplug {
         legacy_pit::set(legacy_pit::MODE3_SQUARE, 0);
         let written: u32 = slots.iter().flatten().map(|s| s.port.written).sum();
         let owner_cycles = slots.iter().flatten().filter(|s| s.freed_removed).count();
+        let released = slots.iter().flatten().filter(|s| s.released).count();
         serial::write_fmt(format_args!(
-            "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} owner_cycles={owner_cycles} held={} clock={} t_ms={now} slot_written={written}\n",
+            "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} owner_cycles={owner_cycles} released={released} held={} clock={} t_ms={now} slot_written={written}\n",
             u8::from(cycled), u8::from(ledger.holder_below(0, 0, u8::MAX).is_some()), u8::from(clock),
         ));
         true
