@@ -15,10 +15,15 @@ GOOD = "\n".join([
     "WOLFOS_PCI_CAPS bdf=00:11.0 caps=exp,msix,pm ext=aer,acs type=root_port link=down/gen1x1 below_max=0 degraded=0 devsta=0x0 aer=clean pm=D0 msix=1",
     "WOLFOS_PCI_CAPS bdf=00:12.0 caps=exp,msix,pm ext=aer,acs type=root_port link=down/gen1x1 below_max=0 degraded=0 devsta=0x0 aer=clean pm=D0 msix=1",
     "WOLFOS_PCI_CAPS bdf=01:00.0 caps=msi msi=1",
-    *[f"WOLFOS_DMA_ISOLATION bdf=00:{device:02x}.0 claim=unclaimed unit=0x0 group_complete=0 members=0"
+    *[f"WOLFOS_DMA_ISOLATION bdf=0000:00:{device:02x}.0 claim=unclaimed unit=0x0 group_complete=0 members=0"
       " unit_verified=0 translating=0 ir=0 evidence=000000 first_missing=remapping_table_valid permits=0"
       for device in range(7)],
-    "WOLFOS_DMA_ISOLATION_MAP backend=unavailable functions=7 named=0 catch_all=0 unclaimed=7 refused=0"
+    "WOLFOS_PCI_SEGMENT segment=0 buses=256 functions=7 endpoints=4 bridges=3 bridges_outside=0 retrying=0"
+    " unreadable=0 other_headers=0",
+    "WOLFOS_PCI_SEGMENTS segments=1 functions=7 segment0_ecam=7 segment0_legacy=7 mismatched=0 beyond_admission=0"
+    " readonly=1",
+    smoke.SEGMENT_ADMISSION,
+    "WOLFOS_DMA_ISOLATION_MAP backend=unavailable source=ecam segments=1 functions=7 named=0 catch_all=0 unclaimed=7 refused=0"
     " group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0",
     "WOLFOS_PCI_INVENTORY functions=12 express=3 extended_read=3 links_degraded=0 aer_reporting=3 aer_errors=0 devsta_errors=0 fatal=0 malformed=0 cleared=0",
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
@@ -165,7 +170,13 @@ class ValidateTests(unittest.TestCase):
             ("functions=7 named=0", "functions=8 named=0"),
             ("unclaimed=7", "unclaimed=6"),
             ("permits=0 dma=0", "permits=1 dma=0"),
-            ("bdf=00:03.0 claim=unclaimed", "bdf=00:03.0 claim=endpoint"),
+            ("bdf=0000:00:03.0 claim=unclaimed", "bdf=0000:00:03.0 claim=endpoint"),
+            ("segment0_legacy=7", "segment0_legacy=8"),
+            ("mismatched=0 beyond", "mismatched=1 beyond"),
+            ("bridges=3 bridges_outside=0", "bridges=3 bridges_outside=1"),
+            ("unreadable=0 other_headers=0", "unreadable=1 other_headers=0"),
+            ("status=ok functions=0", "status=failed functions=0"),
+            ("source=ecam segments=1", "source=legacy segments=1"),
             ("translating=0 ir=0 evidence=000000", "translating=1 ir=0 evidence=000000"),
         ]:
             self.assertIn(old, GOOD)

@@ -122,14 +122,28 @@ ADDRESS = [
 # ADR-0319: with no IOMMU, every function is mapped unclaimed and nothing
 # is permitted.
 ISOLATION_ENTRY = re.compile(
-    r"^WOLFOS_DMA_ISOLATION bdf=[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] claim=unclaimed unit=0x0 group_complete=0"
+    r"^WOLFOS_DMA_ISOLATION bdf=0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] claim=unclaimed unit=0x0 group_complete=0"
     r" members=0 unit_verified=0 translating=0 ir=0 evidence=000000 first_missing=remapping_table_valid permits=0$"
 )
 ISOLATION_MAP = re.compile(
-    r"^WOLFOS_DMA_ISOLATION_MAP backend=unavailable functions=(\d+) named=0 catch_all=0 unclaimed=(\d+)"
+    r"^WOLFOS_DMA_ISOLATION_MAP backend=unavailable source=ecam segments=1 functions=(\d+) named=0 catch_all=0 unclaimed=(\d+)"
     r" refused=0 group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0$"
 )
 ISOLATION_LINES = 24
+# ADR-0321: segment 0 walked through ECAM finds exactly what legacy access
+# finds, with the same identities; the three root ports are its bridges and
+# every bus they forward is inside the MCFG region. q35 has one segment,
+# so no function is left for the other-segment admission pass.
+SEGMENT = re.compile(
+    r"^WOLFOS_PCI_SEGMENT segment=0 buses=256 functions=(\d+) endpoints=(\d+) bridges=3 bridges_outside=0"
+    r" retrying=0 unreadable=0 other_headers=0$"
+)
+SEGMENTS = re.compile(
+    r"^WOLFOS_PCI_SEGMENTS segments=1 functions=(\d+) segment0_ecam=(\d+) segment0_legacy=(\d+) mismatched=0"
+    r" beyond_admission=0 readonly=1$"
+)
+SEGMENT_ADMISSION = ("WOLFOS_DRIVER_ADMISSION_SEGMENTS status=ok functions=0 admitted=0 refused=0 command_changed=0"
+                     " command_unreadable=0 native_binding=0")
 FUNCTIONS = ["WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1", "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"]
 # The second insert is one card with two functions (ADR-0315): QEMU raises
 # the slot event when function 0 goes in, after function 1.
@@ -345,6 +359,16 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
             or not all(ISOLATION_ENTRY.match(line) for line in entries)
             or any(line.startswith("WOLFOS_DMA_ISOLATION_") and not ISOLATION_MAP.match(line) for line in lines)):
         failed.append(f"isolation_map={maps}")
+    segment = [m.groups() for m in map(SEGMENT.match, lines) if m]
+    segments = [m.groups() for m in map(SEGMENTS.match, lines) if m]
+    if (len(segment) != 1 or len(segments) != 1 or len(set(segments[0])) != 1
+            or segment[0][0] != segments[0][0] or int(segment[0][1]) + 3 != int(segment[0][0])
+            or (maps and maps[0][0] != segments[0][0])
+            or lines.count(SEGMENT_ADMISSION) != 1
+            or any(line.startswith(("WOLFOS_PCI_SEGMENT ", "WOLFOS_PCI_SEGMENTS"))
+                   and not (SEGMENT.match(line) or SEGMENTS.match(line)) for line in lines)
+            or any(line.startswith("WOLFOS_PCI_SEGMENT_MISMATCH") for line in lines)):
+        failed.append(f"segments={segment}{segments}")
     drivers = [m.group(1) for m in map(DRIVER.match, lines) if m]
     if sorted(drivers) != sorted(CARD) or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
         failed.append(f"drivers={drivers}")

@@ -147,3 +147,35 @@ pub fn with_function<R>(
     }
     result.ok_or(EcamError::MappingFailed)
 }
+
+/// The segment scanner's reader over ECAM (ADR-0321): each function's
+/// identity dwords through its own transient window.
+pub struct EcamWords<'a> {
+    pub hhdm: u64,
+    pub entries: &'a [&'a Entry],
+    pub mcfg: &'a McfgSummary,
+}
+
+impl crate::pci_segments::FunctionWords for EcamWords<'_> {
+    fn words(
+        &mut self,
+        segment: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+    ) -> Result<crate::pci_segments::Words, crate::pci_segments::Fault> {
+        use crate::driver_security::pcie_acs::ExtConfigRead;
+        use crate::pci_segments::{Fault, Words};
+        match with_function(self.hhdm, self.entries, self.mcfg, segment, bus, device, function, |window| Words {
+            id: window.read_u32(0x00),
+            class_rev: window.read_u32(0x08),
+            header: window.read_u32(0x0c),
+            buses: window.read_u32(0x18),
+            subsystem: window.read_u32(0x2c),
+        }) {
+            Ok(words) => Ok(words),
+            Err(EcamError::Rollback) => Err(Fault::Rollback),
+            Err(_) => Err(Fault::Unreadable),
+        }
+    }
+}

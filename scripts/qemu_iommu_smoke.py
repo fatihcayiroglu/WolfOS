@@ -566,13 +566,13 @@ def validate_endpoint_resolved(output: str) -> bool:
 
 ISOLATION_ENTRY = "WOLFOS_DMA_ISOLATION "
 ISOLATION_ENTRY_FIELDS = re.compile(
-    r"WOLFOS_DMA_ISOLATION bdf=([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) claim=(\w+) unit=(0x[0-9a-f]+) "
+    r"WOLFOS_DMA_ISOLATION bdf=0000:([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) claim=(\w+) unit=(0x[0-9a-f]+) "
     r"group_complete=([01]) members=(\d+) unit_verified=([01]) translating=([01]) ir=([01]) "
     r"evidence=([01]{6}) first_missing=(\w+) permits=0"
 )
 ISOLATION_MAP = "WOLFOS_DMA_ISOLATION_MAP "
 ISOLATION_MAP_FIELDS = re.compile(
-    r"WOLFOS_DMA_ISOLATION_MAP backend=(\w+) functions=(\d+) named=(\d+) catch_all=(\d+) "
+    r"WOLFOS_DMA_ISOLATION_MAP backend=(\w+) source=ecam segments=1 functions=(\d+) named=(\d+) catch_all=(\d+) "
     r"unclaimed=(\d+) refused=(\d+) group_complete=(\d+) unit_unverified=(\d+) translating=(\d+) "
     r"ir=(\d+) attached=(\d+) permits=(\d+) dma=0"
 )

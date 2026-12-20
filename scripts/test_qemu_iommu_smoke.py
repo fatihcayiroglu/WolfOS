@@ -93,12 +93,12 @@ PRESENCE_LINE = (
 )
 
 ISOLATION_LINES = "\n".join(
-    f"WOLFOS_DMA_ISOLATION bdf={bdf} claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+    f"WOLFOS_DMA_ISOLATION bdf=0000:{bdf} claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
     "unit_verified=1 translating=0 ir=0 evidence=000000 first_missing=remapping_table_valid permits=0"
     for bdf in ("00:00.0", "00:01.0", "00:02.0", "00:1f.0")
 )
 ISOLATION_SUMMARY = (
-    "WOLFOS_DMA_ISOLATION_MAP backend=intel_vtd functions=4 named=4 catch_all=0 unclaimed=0 "
+    "WOLFOS_DMA_ISOLATION_MAP backend=intel_vtd source=ecam segments=1 functions=4 named=4 catch_all=0 unclaimed=0 "
     "refused=0 group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0"
 )
 COMPLETE_SERIAL = f"""\
@@ -182,14 +182,16 @@ class TestIommuSmoke(unittest.TestCase):
             COMPLETE_SERIAL.replace(ISOLATION_SUMMARY, ISOLATION_SUMMARY + "\n" + ISOLATION_SUMMARY),
             COMPLETE_SERIAL.replace("functions=4 named=4", "functions=5 named=5"),
             COMPLETE_SERIAL.replace("permits=0 dma=0", "permits=1 dma=0"),
+            COMPLETE_SERIAL.replace("source=ecam segments=1", "source=legacy segments=1"),
+            COMPLETE_SERIAL.replace("source=ecam segments=1", "source=ecam segments=2"),
             COMPLETE_SERIAL.replace("named=4 catch_all=0 unclaimed=0", "named=3 catch_all=0 unclaimed=1"),
-            COMPLETE_SERIAL.replace("bdf=00:02.0 claim=endpoint", "bdf=00:03.0 claim=endpoint"),
-            COMPLETE_SERIAL.replace("bdf=00:01.0 claim=endpoint", "bdf=00:00.0 claim=endpoint"),
-            COMPLETE_SERIAL.replace("bdf=00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+            COMPLETE_SERIAL.replace("bdf=0000:00:02.0 claim=endpoint", "bdf=0000:00:03.0 claim=endpoint"),
+            COMPLETE_SERIAL.replace("bdf=0000:00:01.0 claim=endpoint", "bdf=0000:00:00.0 claim=endpoint"),
+            COMPLETE_SERIAL.replace("bdf=0000:00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
                                     "unit_verified=1 translating=0",
-                                    "bdf=00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+                                    "bdf=0000:00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
                                     "unit_verified=1 translating=1"),
-            COMPLETE_SERIAL.replace("bdf=00:1f.0 claim=endpoint", "bdf=00:1f.0 claim=include_all"),
+            COMPLETE_SERIAL.replace("bdf=0000:00:1f.0 claim=endpoint", "bdf=0000:00:1f.0 claim=include_all"),
             COMPLETE_SERIAL.replace("evidence=000000 first_missing=remapping_table_valid permits=0\nWOLFOS_DMA_ISOLATION_MAP",
                                     "evidence=010000 first_missing=remapping_table_valid permits=0\nWOLFOS_DMA_ISOLATION_MAP"),
             COMPLETE_SERIAL + "WOLFOS_DMA_ISOLATION_ERROR permits_dma_at_boot\n",

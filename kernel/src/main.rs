@@ -798,6 +798,8 @@ mod pci_osc;
 mod acpi_pm_timer;
 mod acpi_walk;
 mod ecam_window;
+/// Segment-aware PCI enumeration through ECAM (ADR-0321).
+mod pci_segments;
 mod bar_window;
 #[cfg(feature = "qemu-tpm-crb-smoke")]
 mod tpm_crb;

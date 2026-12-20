@@ -88,10 +88,10 @@ class TestAmdViSmoke(unittest.TestCase):
                    "truncated=0 head=0x0")
     # Serial order of a real run: detection and endpoint, the proof, the
     # detach and id release, then the unit's shutdown proof and frames.
-    ISOLATION_ENTRY = ("WOLFOS_DMA_ISOLATION bdf=00:03.0 claim=specific unit=0xfed80000 "
+    ISOLATION_ENTRY = ("WOLFOS_DMA_ISOLATION bdf=0000:00:03.0 claim=specific unit=0xfed80000 "
                        "group_complete=0 members=6 unit_verified=1 translating=0 ir=0 "
                        "evidence=000000 first_missing=remapping_table_valid permits=0")
-    ISOLATION_MAP = ("WOLFOS_DMA_ISOLATION_MAP backend=amd_vi functions=1 named=1 catch_all=0 "
+    ISOLATION_MAP = ("WOLFOS_DMA_ISOLATION_MAP backend=amd_vi source=ecam segments=1 functions=1 named=1 catch_all=0 "
                      "unclaimed=0 refused=0 group_complete=0 unit_unverified=0 translating=0 "
                      "ir=0 attached=0 permits=0 dma=0")
     COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
@@ -157,6 +157,7 @@ class TestAmdViSmoke(unittest.TestCase):
             ("permits=0 dma=0", "permits=1 dma=0"),
             ("claim=specific", "claim=refused"),
             ("evidence=000000", "evidence=010000"),
+            ("segments=1", "segments=2"),
         ]:
             lines = [line.replace(old, new) for line in self.COMPLETE]
             self.assertFalse(smoke.validate_isolation_map("\n".join(lines)), old)

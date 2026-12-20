@@ -640,6 +640,9 @@ fn discover_inner(
     // than one FACP the DSDT is not chosen, and nothing is asked.
     let (osc_bridges, osc_ranges_known) =
         report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, &ssdts, ssdt_count, hhdm, memmap);
+    // ADR-0321: the MCFG regions every segment-aware walk reads through,
+    // kept only when no region aliases an owned register window.
+    let mut ecam_regions: Option<McfgSummary> = None;
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
         (0, _) => {
             serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
@@ -676,9 +679,13 @@ fn discover_inner(
                     || !crate::driver_security::kernel_pci_config::report_slot_removals(
                         hhdm, memmap, &summary, &osc_bridges, osc_ranges_known,
                     )
-                    || !crate::driver_security::kernel_pci_config::report_device_inventory(hhdm, memmap, &summary))
+                    || !crate::driver_security::kernel_pci_config::report_device_inventory(hhdm, memmap, &summary)
+                    || !report_segments(hhdm, memmap, &summary))
             {
                 return false;
+            }
+            if clear {
+                ecam_regions = Some(summary);
             }
             clear
         }
@@ -752,7 +759,9 @@ fn discover_inner(
         u8::from(dma_report.evidence.permits_dma()),
         dma_report.first_missing_gate,
     ));
-    report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical);
+    if !report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical, ecam_regions.as_ref()) {
+        return false;
+    }
     if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }
@@ -1729,6 +1738,7 @@ const MAX_ISOLATION_LINES: u32 = 24;
 fn isolation_claim(
     backend: FirmwareIommuBackend,
     table: Option<&Sdt<'_>>,
+    segment: u16,
     bus: u8,
     device: u8,
     function: u8,
@@ -1747,11 +1757,11 @@ fn isolation_claim(
             let (Ok(units), Ok(again)) = (dmar_units(table), dmar_units(table)) else {
                 return Claim::Refused;
             };
-            match dmar_endpoint(units, 0, bus, device, function) {
+            match dmar_endpoint(units, segment, bus, device, function) {
                 Ok(endpoint) => {
                     // The group of the same unit, or none: a resolver that
                     // disagrees on the unit leaves the group incomplete.
-                    let group = dmar_isolation_group(again, 0, bus, device, function)
+                    let group = dmar_isolation_group(again, segment, bus, device, function)
                         .ok()
                         .flatten()
                         .filter(|group| group.claim().register_base() == endpoint.unit_base());
@@ -1770,10 +1780,10 @@ fn isolation_claim(
             let (Ok(blocks), Ok(again)) = (ivrs_hardware_blocks(table), ivrs_hardware_blocks(table)) else {
                 return Claim::Refused;
             };
-            match ivrs_endpoint(blocks, 0, bus, device, function) {
+            match ivrs_endpoint(blocks, segment, bus, device, function) {
                 Ok(endpoint) => {
                     let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
-                    let group = ivrs_isolation_group(again, 0, requester)
+                    let group = ivrs_isolation_group(again, segment, requester)
                         .ok()
                         .flatten()
                         .filter(|group| group.claim().register_base() == endpoint.unit_base());
@@ -1804,7 +1814,8 @@ fn report_isolation_map(
     detection: &crate::iommu_backend::IommuDetection,
     dmar_physical: Option<u64>,
     ivrs_physical: Option<u64>,
-) {
+    ecam: Option<&McfgSummary>,
+) -> bool {
     use crate::driver_security::PciLocation;
     use crate::driver_security::isolation_map::{Live, Tally, classify, group_of};
     use crate::iommu_backend::LiveUnitState;
@@ -1821,12 +1832,17 @@ fn report_isolation_map(
         serial::write_line("WOLFOS_DMA_ISOLATION_MAP_ERROR table_reload dma=0");
     }
     let mut tally = Tally::default();
-    crate::pci::for_each_function(|address| {
-        let location = PciLocation { segment: 0, bus: address.bus, device: address.device, function: address.function };
-        let claim = isolation_claim(backend, table.as_ref(), address.bus, address.device, address.function);
+    let mut segments = [None::<u16>; crate::pci_segments::MAX_SEGMENTS];
+    let mut visit = |location: PciLocation| {
+        if !segments.iter().flatten().any(|segment| *segment == location.segment)
+            && let Some(slot) = segments.iter_mut().find(|slot| slot.is_none())
+        {
+            *slot = Some(location.segment);
+        }
+        let claim = isolation_claim(backend, table.as_ref(), location.segment, location.bus, location.device, location.function);
         let live = claim
             .register_base()
-            .and_then(|base| detection.live_unit(0, base))
+            .and_then(|base| detection.live_unit(location.segment, base))
             .map_or(Live::Unverified, |unit| match unit.state {
                 LiveUnitState::Vtd { gsts, rtaddr, address_width } => Live::Vtd { gsts, rtaddr, address_width },
                 LiveUnitState::AmdVi { translation_enabled } => Live::AmdVi { translation_enabled },
@@ -1842,10 +1858,11 @@ fn report_isolation_map(
                 }
             }
             serial::write_fmt(format_args!(
-                "WOLFOS_DMA_ISOLATION bdf={:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} permits=0\n",
-                address.bus,
-                address.device,
-                address.function,
+                "WOLFOS_DMA_ISOLATION bdf={:04x}:{:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} permits=0\n",
+                location.segment,
+                location.bus,
+                location.device,
+                location.function,
                 claim.name(),
                 claim.register_base().unwrap_or(0),
                 u8::from(complete),
@@ -1862,10 +1879,41 @@ fn report_isolation_map(
         if entry.evidence.permits_dma() {
             serial::write_line("WOLFOS_DMA_ISOLATION_ERROR permits_dma_at_boot");
         }
-    });
+    };
+    // Every segment through ECAM where MCFG is usable (ADR-0321);
+    // segment 0 through legacy access otherwise.
+    match ecam {
+        Some(summary) => {
+            let (regions, count) = segment_regions(summary);
+            let mut reader = ecam_window::EcamWords { hhdm, entries: memmap, mcfg: summary };
+            let result = crate::pci_segments::scan(&mut reader, &regions[..count], |function| {
+                visit(PciLocation {
+                    segment: function.segment,
+                    bus: function.bus,
+                    device: function.device,
+                    function: function.function,
+                })
+            });
+            match result {
+                Ok(_) => {}
+                Err(crate::pci_segments::ScanError::Rollback) => {
+                    serial::write_line("WOLFOS_DMA_ISOLATION_MAP_ERROR mapping_rollback dma=0");
+                    return false;
+                }
+                Err(error) => {
+                    serial::write_fmt(format_args!("WOLFOS_DMA_ISOLATION_MAP_ERROR scan={error:?} dma=0\n"));
+                }
+            }
+        }
+        None => crate::pci::for_each_function(|address| {
+            visit(PciLocation { segment: 0, bus: address.bus, device: address.device, function: address.function })
+        }),
+    }
     serial::write_fmt(format_args!(
-        "WOLFOS_DMA_ISOLATION_MAP backend={} functions={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
+        "WOLFOS_DMA_ISOLATION_MAP backend={} source={} segments={} functions={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
         backend.name(),
+        if ecam.is_some() { "ecam" } else { "legacy" },
+        segments.iter().flatten().count(),
         tally.functions,
         tally.named,
         tally.catch_all,
@@ -1878,4 +1926,112 @@ fn report_isolation_map(
         tally.domain_attached,
         tally.permits,
     ));
+    true
 }
+
+/// The scanner's regions: every MCFG allocation, and how many there are.
+fn segment_regions(summary: &McfgSummary) -> ([crate::pci_segments::Region; crate::acpi_tables::MAX_ECAM_REGIONS], usize) {
+    let empty = crate::pci_segments::Region { segment: 0, start_bus: 0, end_bus: 0 };
+    let mut regions = [empty; crate::acpi_tables::MAX_ECAM_REGIONS];
+    let mut count = 0;
+    for (slot, region) in regions.iter_mut().zip(summary.regions()) {
+        *slot = crate::pci_segments::Region { segment: region.segment, start_bus: region.start_bus, end_bus: region.end_bus };
+        count += 1;
+    }
+    (regions, count)
+}
+
+/// Walk every bus of every MCFG region through ECAM and report what
+/// answers on each segment (ADR-0321). Segment 0 is also reachable
+/// through legacy configuration access, so its functions are checked
+/// against it one by one: the same set must answer with the same
+/// identity both ways. False only when an ECAM mapping could not be
+/// removed.
+fn report_segments(hhdm: u64, memmap: &[&Entry], summary: &McfgSummary) -> bool {
+    use crate::driver_security::{PciIdentity, PciLocation};
+    use crate::pci_segments::{ScanError, scan};
+    let (regions, count) = segment_regions(summary);
+    let mut reader = ecam_window::EcamWords { hhdm, entries: memmap, mcfg: summary };
+    let (mut ecam_on_zero, mut mismatched) = (0u32, 0u32);
+    // Functions on other segments, for the boot admission pass that
+    // legacy access cannot give them.
+    let mut others = [None::<(PciLocation, PciIdentity)>; MAX_OTHER_SEGMENT_FUNCTIONS];
+    let mut other_count = 0usize;
+    let mut other_overflow = 0u32;
+    let result = scan(&mut reader, &regions[..count], |function| {
+        if function.segment != 0 {
+            let location = PciLocation {
+                segment: function.segment,
+                bus: function.bus,
+                device: function.device,
+                function: function.function,
+            };
+            let identity = PciIdentity::from_config_words(
+                u32::from(function.device_id) << 16 | u32::from(function.vendor_id),
+                function.class_rev,
+                function.subsystem,
+            );
+            match others.get_mut(other_count) {
+                Some(slot) => {
+                    *slot = Some((location, identity));
+                    other_count += 1;
+                }
+                None => other_overflow += 1,
+            }
+            return;
+        }
+        ecam_on_zero += 1;
+        let address = pci::PciAddress { bus: function.bus, device: function.device, function: function.function };
+        let legacy_id = pci::legacy_read_u32(address, 0x00);
+        let legacy_class = pci::legacy_read_u32(address, 0x08);
+        let ecam_id = u32::from(function.device_id) << 16 | u32::from(function.vendor_id);
+        if legacy_id != ecam_id || legacy_class != function.class_rev {
+            mismatched += 1;
+            serial::write_fmt(format_args!(
+                "WOLFOS_PCI_SEGMENT_MISMATCH bdf=0000:{:02x}:{:02x}.{} ecam_id={ecam_id:#010x} legacy_id={legacy_id:#010x} ecam_class={:#010x} legacy_class={legacy_class:#010x}\n",
+                function.bus, function.device, function.function, function.class_rev,
+            ));
+        }
+    });
+    let scan = match result {
+        Ok(scan) => scan,
+        Err(ScanError::Rollback) => {
+            serial::write_line("WOLFOS_PCI_SEGMENTS_ERROR mapping_rollback");
+            return false;
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_PCI_SEGMENTS refused={error:?} ecam=0\n"));
+            return true;
+        }
+    };
+    for tally in scan.tallies() {
+        serial::write_fmt(format_args!(
+            "WOLFOS_PCI_SEGMENT segment={} buses={} functions={} endpoints={} bridges={} bridges_outside={} retrying={} unreadable={} other_headers={}\n",
+            tally.segment, tally.buses, tally.functions, tally.endpoints, tally.bridges, tally.bridges_outside,
+            tally.retrying, tally.unreadable, tally.other_headers,
+        ));
+    }
+    // Segment 0 through legacy access: every function it reaches. A
+    // function ECAM missed shows as a count that differs.
+    let mut legacy = 0u32;
+    pci::for_each_function(|_| legacy += 1);
+    serial::write_fmt(format_args!(
+        "WOLFOS_PCI_SEGMENTS segments={} functions={} segment0_ecam={ecam_on_zero} segment0_legacy={legacy} mismatched={mismatched} beyond_admission={other_overflow} readonly=1\n",
+        scan.tallies().count(),
+        scan.functions(),
+    ));
+    // The other segments' functions go through the same admission as
+    // segment 0's; their COMMAND register is read through ECAM.
+    crate::driver_boot_admission::run_segments(others.iter().flatten().copied(), |location| {
+        use crate::driver_security::pcie_acs::ExtConfigRead;
+        ecam_window::with_function(hhdm, memmap, summary, location.segment, location.bus, location.device, location.function, |window| {
+            window.read_u32(0x04) as u16
+        })
+        .ok()
+    });
+    true
+}
+
+/// Functions on segments other than 0 the boot admission pass is given.
+/// More are counted and reported, never admitted.
+const MAX_OTHER_SEGMENT_FUNCTIONS: usize = 256;
