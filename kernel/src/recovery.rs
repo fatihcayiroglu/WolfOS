@@ -162,7 +162,7 @@ mod recovery_path_contract;
 /// WolfFS permits eight 32-byte names separated by seven slashes.
 pub const MAX_PATH_BYTES: usize = recovery_path_contract::MAX_PATH_BYTES;
 /// Every path byte can require escaping, plus quotes and the longest command.
-pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 56;
+pub const MAX_LINE: usize = 2 * MAX_PATH_BYTES + 112;
 /// A complete quoted path, file size, and surrounding console text.
 pub const MAX_OUTPUT_LINE: usize = MAX_LINE + 64;
 
@@ -193,6 +193,8 @@ pub enum FilesError {
     /// The file is larger than `SHOW_MAX`; its size.
     TooLarge(u64),
     PartOutOfRange,
+    /// Selected committed file metadata no longer matches a pinned command.
+    IdentityChanged,
 }
 
 /// What `check` read: the committed files and how many of them failed.
@@ -234,11 +236,12 @@ pub struct FileInspection {
 }
 
 pub fn part_count(size: u64) -> u64 {
-    size / EXPORT_MAX + u64::from(size % EXPORT_MAX != 0)
+    (size / EXPORT_MAX + u64::from(size % EXPORT_MAX != 0)).max(1)
 }
 
-/// Canonical nonempty part of a file. Empty files use ordinary export.
+/// Canonical part of a file. Empty files have exactly one zero-byte part.
 pub fn part_bounds(size: u64, index: u64) -> Option<(u64, u64)> {
+    if size == 0 { return (index == 0).then_some((0, 0)); }
     let offset = index.checked_mul(EXPORT_MAX)?;
     if offset >= size { return None; }
     Some((offset, (size - offset).min(EXPORT_MAX)))
@@ -282,7 +285,8 @@ pub trait UserFiles {
     /// Provisional range bytes and observed range CRC. Unlike export_in,
     /// this does not verify the whole file; the receiver MUST assemble all
     /// parts from one identity and verify the committed whole-file CRC.
-    fn export_part_in(&mut self, view: DataView, name: &str, index: u64,
+    /// A pin must match the same selected mount before any payload reads or emission.
+    fn export_part_in(&mut self, view: DataView, name: &str, index: u64, expected: Option<ExportInfo>,
         emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError>;
 
     fn each(&mut self, visit: &mut dyn FnMut(&str, u64)) -> Result<u64, FilesError> {
@@ -314,6 +318,7 @@ fn files_error(error: FilesError, view: DataView, out: &mut impl Write) -> fmt::
             "The data partition is damaged; Recovery shows nothing from it and changes nothing."
         ),
         FilesError::NoPrevious => writeln!(out, "No distinct previous generation is available."),
+        FilesError::IdentityChanged => writeln!(out, "Pinned file metadata differs; no export started."),
         // Answered per file by `show`.
         FilesError::NotFound | FilesError::FileDamaged | FilesError::TooLarge(_) | FilesError::PartOutOfRange => {
             writeln!(out, "The data partition could not be read.")
@@ -352,6 +357,35 @@ fn decode_path<'a>(argument: &str, buffer: &'a mut [u8; MAX_PATH_BYTES]) -> Opti
     }
     if len == 0 { return None; }
     core::str::from_utf8(&buffer[..len]).ok()
+}
+
+/// Read one whitespace-delimited token without normalizing the quoted path.
+fn token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let input = (*rest).trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let word = input.split_ascii_whitespace().next()?;
+    *rest = input[word.len()..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    Some(word)
+}
+
+fn decimal(word: &str) -> Option<u64> {
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    word.parse().ok()
+}
+
+/// Parse a catalog pin. No disk I/O or fallback on a malformed command.
+fn pinned_arguments(mut rest: &str) -> Option<(ExportInfo, u64, &str)> {
+    let generation = decimal(token(&mut rest)?)?;
+    let size = decimal(token(&mut rest)?)?;
+    let crc = token(&mut rest)?;
+    if generation == 0 || crc.len() != 8 ||
+        !crc.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let crc = u32::from_str_radix(crc, 16).ok()?;
+    if size == 0 && crc != 0 { return None; }
+    let index = decimal(token(&mut rest)?)?;
+    part_bounds(size, index)?;
+    Some((ExportInfo { generation, size, crc }, index, rest))
 }
 
 fn list(files: Option<&mut dyn UserFiles>, view: DataView, exact: bool, out: &mut impl Write) -> fmt::Result {
@@ -623,7 +657,7 @@ fn export(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, out: &m
 
 /// Bounded provisional part frame. The receiver is the final authority
 /// for completeness and the committed whole-file CRC.
-fn export_part(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, index: u64,
+fn export_part(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, index: u64, expected: Option<ExportInfo>,
     out: &mut impl Write) -> fmt::Result {
     let Some(files) = files else { return files_error(FilesError::NoPartition, view, out); };
     let mut output = Ok(());
@@ -631,10 +665,14 @@ fn export_part(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, in
     let mut next = 0u64;
     let mut end = 0u64;
     let mut valid = true;
-    let result = files.export_part_in(view, name, index, &mut |part| {
+    let result = files.export_part_in(view, name, index, expected, &mut |part| {
         if !valid || output.is_err() { return; }
         match part {
             ExportPart::Begin(header) if info.is_none() => {
+                if expected.is_some_and(|pin| pin != header) || (header.size == 0 && header.crc != 0) {
+                    valid = false;
+                    return;
+                }
                 let Some((offset, length)) = part_bounds(header.size, index) else {
                     valid = false;
                     return;
@@ -669,7 +707,7 @@ fn export_part(files: Option<&mut dyn UserFiles>, view: DataView, name: &str, in
     });
     output?;
     match result {
-        Ok((done, crc)) if valid && info == Some(done) && next == end =>
+        Ok((done, crc)) if valid && info == Some(done) && next == end && (done.size != 0 || crc == 0) =>
             writeln!(out, "WOLF_PART_END part={index} end={end} crc={crc:08x}"),
         _ if info.is_some() => writeln!(out, "WOLF_PART_ABORT discard all provisional bytes"),
         Err(FilesError::PartOutOfRange) => writeln!(out, "No such export part; parts start at 0."),
@@ -741,26 +779,36 @@ impl Console {
         let (first, second, rest) = (words.next(), words.next(), words.next());
         if view == DataView::Previous {
             let valid = (is(first, "show") || is(first, "export") ||
-                         is(first, "show-path") || is(first, "export-path") || is(first, "export-part") ||
+                         is(first, "show-path") || is(first, "export-path") || is(first, "export-part") || is(first, "export-pinned") ||
                          is(first, "inspect-path") || is(first, "verify-path")) && second.is_some()
                 || second.is_none() && (is(first, "files") || is(first, "paths") || is(first, "check") || is(first, "catalog"));
             if !valid {
-                writeln!(out, "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".")?;
+                writeln!(out, "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous export-pinned GEN SIZE CRC INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".")?;
                 return Ok(Reply::Said);
             }
             writeln!(out, "{PREVIOUS_NOTICE}")?;
+        }
+        if is(first, "export-pinned") {
+            let argument = line[first.map_or(0, str::len)..].trim();
+            let mut buffer = [0; MAX_PATH_BYTES];
+            if let Some((expected, index, quoted)) = pinned_arguments(argument) {
+                if let Some(path) = decode_path(quoted, &mut buffer) {
+                    export_part(files, view, path, index, Some(expected), out)?;
+                    return Ok(Reply::Said);
+                }
+            }
+            writeln!(out, "Use export-pinned GEN SIZE CRC INDEX \"PATH\" (eight lowercase hex CRC digits).")?;
+            return Ok(Reply::Said);
         }
         if is(first, "export-part") {
             let argument = line[first.map_or(0, str::len)..].trim();
             let mut buffer = [0; MAX_PATH_BYTES];
             let parsed = if let Some(index) = argument.split_ascii_whitespace().next() {
-                let number = if index.bytes().all(|b| b.is_ascii_digit()) {
-                    index.parse::<u64>().ok()
-                } else { None };
+                let number = decimal(index);
                 number.zip(decode_path(argument[index.len()..].trim(), &mut buffer))
             } else { None };
             if let Some((index, path)) = parsed {
-                export_part(files, view, path, index, out)?;
+                export_part(files, view, path, index, None, out)?;
             } else {
                 writeln!(out, "Use export-part INDEX \"PATH\" (zero-based index, quoted path).")?;
             }
@@ -828,6 +876,8 @@ impl Console {
                 writeln!(out, "previous paths / show-path / export-path select the older generation")?;
                 writeln!(out, "export-part INDEX \"PATH\" copy a 64 KiB provisional part (index starts at 0)")?;
                 writeln!(out, "previous export-part INDEX \"PATH\" copy an older provisional part")?;
+                writeln!(out, "export-pinned GEN SIZE CRC INDEX \"PATH\" require catalog metadata before reading")?;
+                writeln!(out, "previous export-pinned GEN SIZE CRC INDEX \"PATH\" pin the older generation")?;
                 writeln!(out, "inspect-path \"PATH\" report committed size, CRC32 and parts without reading contents")?;
                 writeln!(out, "verify-path \"PATH\" read one entire file and compare with its committed CRC32")?;
                 writeln!(out, "previous inspect-path / verify-path select the older generation")?;
@@ -1113,7 +1163,7 @@ mod tests {
             Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
         }
 
-        fn export_part_in(&mut self, view: DataView, _name: &str, _index: u64,
+        fn export_part_in(&mut self, view: DataView, _name: &str, _index: u64, _expected: Option<ExportInfo>,
             _emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError> {
             Err(if view == DataView::Previous { FilesError::NoPrevious } else { FilesError::NotFound })
         }
@@ -1173,7 +1223,7 @@ mod tests {
                     "previous files now", "previous check notes", "previous show", "previous paths now", "previous show-path"] {
             assert_eq!(
                 data(&mut c, &mut f, cmd),
-                "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".\n"
+                "Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path \"PATH\", previous export-path \"PATH\", previous export-part INDEX \"PATH\", previous export-pinned GEN SIZE CRC INDEX \"PATH\", previous inspect-path \"PATH\", or previous verify-path \"PATH\".\n"
             );
         }
         assert_eq!(say(&mut c, "reboot").0, Reply::Said);
@@ -1200,7 +1250,7 @@ mod tests {
 
     #[test]
     fn inspection_distinguishes_metadata_verified_damage_and_no_previous() {
-        assert_eq!(part_count(0), 0);
+        assert_eq!(part_count(0), 1);
         assert_eq!(part_count(EXPORT_MAX), 1);
         assert_eq!(part_count(EXPORT_MAX + 1), 2);
         assert_eq!(part_count(u64::MAX), 1u64 << 48);
@@ -1216,7 +1266,7 @@ mod tests {
         assert_eq!(data(&mut c, &mut f, "verify-path \"my plan.txt\""),
             format!("{expected}Contents damaged: observed CRC32 00000000 differs; Recovery changed nothing.\n"));
         assert_eq!(f.reads, 2);
-        assert!(data(&mut c, &mut f, "inspect-path \"empty\"").contains("Export parts: 0"));
+        assert!(data(&mut c, &mut f, "inspect-path \"empty\"").contains("Export parts: 1"));
         assert_eq!(data(&mut c, &mut f, "verify-path \"missing\""), "There is no file named missing.\n");
         for cmd in ["previous inspect-path \"my plan.txt\"", "previous verify-path \"my plan.txt\""] {
             assert_eq!(data(&mut c, &mut f, cmd),
@@ -1232,7 +1282,8 @@ mod tests {
 
     #[test]
     fn canonical_part_bounds_and_malformed_index_are_refused() {
-        assert_eq!(part_bounds(0, 0), None);
+        assert_eq!(part_bounds(0, 0), Some((0, 0)));
+        assert_eq!(part_bounds(0, 1), None);
         assert_eq!(part_bounds(EXPORT_MAX, 0), Some((0, EXPORT_MAX)));
         assert_eq!(part_bounds(EXPORT_MAX, 1), None);
         assert_eq!(part_bounds(EXPORT_MAX + 1, 1), Some((EXPORT_MAX, 1)));
@@ -1245,6 +1296,45 @@ mod tests {
         }
         assert_eq!(data(&mut c, &mut f, "previous export-part 0 \"notes\""),
             format!("{PREVIOUS_NOTICE}\nNo distinct previous generation is available.\n"));
+        assert_eq!(f.reads, 0);
+    }
+
+    #[test]
+    fn pinned_arguments_preserve_exact_paths_and_refuse_bad_metadata() {
+        let deepest = vec!["\\\"".repeat(16); 8].join("/");
+        assert_eq!(deepest.len(), MAX_PATH_BYTES);
+        let mut quoted = String::new();
+        quote_path(&deepest, &mut quoted).unwrap();
+        let last = part_count(u64::MAX) - 1;
+        let argument = format!("{} {} 89abcdef {last} {quoted}", u64::MAX, u64::MAX);
+        let (pin, index, tail) = pinned_arguments(&argument).unwrap();
+        assert_eq!(pin, ExportInfo { generation: u64::MAX, size: u64::MAX, crc: 0x89abcdef });
+        assert_eq!(index, last);
+        assert!("previous export-pinned ".len() + argument.len() <= MAX_LINE);
+        let mut path = [0; MAX_PATH_BYTES];
+        assert_eq!(decode_path(tail, &mut path), Some(deepest.as_str()));
+
+        let (pin, index, tail) = pinned_arguments("9 0 00000000 0 \" empty \"").unwrap();
+        assert_eq!(pin, ExportInfo { generation: 9, size: 0, crc: 0 });
+        assert_eq!(index, 0);
+        assert_eq!(decode_path(tail, &mut path), Some(" empty "));
+        let (mut c, mut f) = (console(), fake());
+        for command in [
+            r#"export-pinned 0 0 00000000 0 "empty""#,
+            r#"export-pinned +9 0 00000000 0 "empty""#,
+            r#"export-pinned 18446744073709551616 0 00000000 0 "empty""#,
+            r#"export-pinned 9 18446744073709551616 00000000 0 "empty""#,
+            r#"export-pinned 9 0 00000001 0 "empty""#,
+            r#"export-pinned 9 0 00000000 1 "empty""#,
+            r#"export-pinned 9 1 ABCDEFAB 0 "empty""#,
+            r#"export-pinned 9 1 abcdefa 0 "empty""#,
+            r#"export-pinned 9 1 abcdefab -1 "empty""#,
+            r#"export-pinned 9 1 abcdefab 0 "bad\q""#,
+            r#"export-pinned 9 1 abcdefab 0 bare"#,
+        ] {
+            assert_eq!(data(&mut c, &mut f, command),
+                "Use export-pinned GEN SIZE CRC INDEX \"PATH\" (eight lowercase hex CRC digits).\n");
+        }
         assert_eq!(f.reads, 0);
     }
 

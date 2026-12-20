@@ -226,12 +226,21 @@ impl<D: BlockDevice> UserFiles for DataFiles<'_, D> {
         Ok(info)
     }
 
-    fn export_part_in(&mut self, view: DataView, name: &str, index: u64,
+    fn export_part_in(&mut self, view: DataView, name: &str, index: u64, expected: Option<ExportInfo>,
         emit: &mut dyn for<'a> FnMut(ExportPart<'a>)) -> Result<(ExportInfo, u32), FilesError> {
         let (volume, partition, scratch) = mount(&mut self.partition, &mut self.scratch, view)?;
         let entry = volume.find(name).filter(|e| !e.is_dir()).ok_or(FilesError::NotFound)?;
-        let (offset, length) = part_bounds(entry.size, index).ok_or(FilesError::PartOutOfRange)?;
         let info = ExportInfo { generation: volume.generation(), size: entry.size, crc: entry.crc };
+        if expected.is_some_and(|pin| pin != info) { return Err(FilesError::IdentityChanged); }
+        let (offset, length) = part_bounds(entry.size, index).ok_or(FilesError::PartOutOfRange)?;
+        // Empty files have no payload blocks. Verify the committed empty CRC
+        // before minting any frame and retain the exact path in the protocol.
+        if length == 0 {
+            let (_, observed) = volume.measure_file(partition, scratch, name).map_err(volume_error)?;
+            if observed != info.crc || observed != 0 { return Err(FilesError::FileDamaged); }
+            emit(ExportPart::Begin(info));
+            return Ok((info, observed));
+        }
         emit(ExportPart::Begin(info));
         let crc = volume.stream_region(partition, scratch, name, offset, length, |at, bytes| {
             emit(ExportPart::Data { offset: at, bytes });
@@ -862,6 +871,70 @@ mod tests {
     }
 
     #[test]
+    fn pinned_parts_check_the_selected_mount_before_emitting_or_reading_payload() {
+        for size in [512, 4096] {
+            let mut mem = volume(size, &[("old", b"known"), ("empty", b"")]);
+            let mut scratch = vec![0u8; size];
+            let mut setup = Setup(&mut mem, DATA);
+            let mut vol = Volume::mount(&mut setup, &mut scratch).unwrap();
+            let previous = vol.generation();
+            vol.write(&mut setup, &mut scratch, "new", b"current").unwrap();
+            let current = vol.generation();
+            let first = DATA.first + vol.find("old").unwrap().first;
+            // A correct pin of "old" would hit this deliberately unreadable
+            // payload block. A stale pin may do only metadata reads.
+            mem.fail_read = Some(first);
+            let before = mem.bytes.clone();
+            let mut files = DataFiles::new(&mut mem, Some(DATA));
+            let mut console = Console::new(Cause::Slots { refusals: [Refusal::ImageRejected; 2],
+                unread: [None, None] }, 0);
+            for (view, generation) in [(DataView::Current, current), (DataView::Previous, previous)] {
+                let exact = ExportInfo { generation, size: 5, crc: wolffs::crc32(b"known") };
+                for pin in [
+                    ExportInfo { generation: generation + 1, ..exact },
+                    ExportInfo { size: 6, ..exact },
+                    ExportInfo { crc: exact.crc ^ 1, ..exact },
+                ] {
+                    let reads = files.counts().0;
+                    assert_eq!(files.export_part_in(view, "old", 0, Some(pin),
+                        &mut |_| panic!("stale pin emitted a frame")), Err(FilesError::IdentityChanged));
+                    assert_eq!(files.counts().0 - reads, 3);
+                }
+                let mut header = false;
+                assert_eq!(files.export_part_in(view, "old", 0, Some(exact), &mut |part| match part {
+                    ExportPart::Begin(info) => { assert_eq!(info, exact); header = true; }
+                    ExportPart::Data { .. } => panic!("unreadable block emitted data"),
+                }), Err(FilesError::Io));
+                assert!(header);
+
+                let prefix = if view == DataView::Previous { "previous " } else { "" };
+                let mut out = Text(String::new());
+                let reads = files.counts().0;
+                let command = format!("{prefix}export-pinned {generation} 0 00000000 0 \"empty\"");
+                assert_eq!(console.handle_with(&command, &mut out, Some(&mut files)).unwrap(), Reply::Said);
+                assert!(out.0.contains(&format!("generation={generation} size=0 crc=00000000 part=0 offset=0 length=0")));
+                assert!(out.0.contains("WOLF_PART_PATH hex=656d707479\n"));
+                assert!(out.0.contains("WOLF_PART_END part=0 end=0 crc=00000000\n"));
+                assert!(!out.0.contains("WOLF_PART_DATA"));
+                assert_eq!(files.counts().0 - reads, 3);
+                let pin = ExportInfo { generation, size: 0, crc: 0 };
+                assert_eq!(files.export_part_in(view, "empty", 1, Some(pin),
+                    &mut |_| panic!("extra empty part")), Err(FilesError::PartOutOfRange));
+                let reads = files.counts().0;
+                out.0.clear();
+                let command = format!("{prefix}export-pinned {} 0 00000000 0 \"empty\"", generation + 1);
+                assert_eq!(console.handle_with(&command, &mut out, Some(&mut files)).unwrap(), Reply::Said);
+                assert!(out.0.contains("Pinned file metadata differs; no export started."));
+                assert!(!out.0.contains("WOLF_PART_"));
+                assert_eq!(files.counts().0 - reads, 3);
+            }
+            assert_eq!(files.counts().1, 0);
+            drop(files);
+            assert_eq!(mem.bytes, before);
+        }
+    }
+
+    #[test]
     fn parts_read_only_requested_blocks_for_large_file_and_preserve_generation() {
         for size in [512, 4096] {
             let data: Vec<u8> = (0..70003).map(|n| (n * 13) as u8).collect();
@@ -883,7 +956,7 @@ mod tests {
                     let (offset, len) = part_bounds(data.len() as u64, index).unwrap();
                     let reads = files.counts().0;
                     let mut header = None;
-                    let (info, crc) = files.export_part_in(view, "large", index, &mut |part| match part {
+                    let (info, crc) = files.export_part_in(view, "large", index, None, &mut |part| match part {
                         ExportPart::Begin(meta) => { assert!(header.replace(meta).is_none()); }
                         ExportPart::Data { offset, bytes } => {
                             assert_eq!(offset, whole.len() as u64);
@@ -898,10 +971,10 @@ mod tests {
                     assert_eq!(files.counts().0 - reads, 3 + (len + size as u64 - 1) / size as u64);
                 }
                 assert_eq!(whole, data);
-                assert_eq!(files.export_part_in(view, "large", 2, &mut |_| panic!("out of bounds")),
+                assert_eq!(files.export_part_in(view, "large", 2, None, &mut |_| panic!("out of bounds")),
                     Err(FilesError::PartOutOfRange));
             }
-            assert_eq!(files.export_part_in(DataView::Previous, "new", 0, &mut |_| panic!("no fallback")),
+            assert_eq!(files.export_part_in(DataView::Previous, "new", 0, None, &mut |_| panic!("no fallback")),
                 Err(FilesError::NotFound));
             assert_eq!(files.counts().1, 0);
             drop(files);

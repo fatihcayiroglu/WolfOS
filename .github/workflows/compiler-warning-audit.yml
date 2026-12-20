@@ -1,5 +1,5 @@
 name: WolfOS compiler warning audit
-# A bounded compiler-only comparison for the staged DMA workstream.
+# A bounded compiler-only comparison for the measured kernel configurations.
 # It neither repeats the emulator suite nor changes P0 acceptance.
 on:
   pull_request:
@@ -7,12 +7,12 @@ on:
       - 'scripts/compiler_warning_audit.py'
       - 'scripts/test_compiler_warning_audit.py'
       - '.github/workflows/compiler-warning-audit.yml'
-      - 'kernel/src/iommu*.rs'
-      - 'kernel/src/dma_protection.rs'
-      - 'kernel/src/amdvi*.rs'
-      - 'kernel/src/vtd*.rs'
-      - 'kernel/src/main.rs'
-      - 'kernel/src/driver_security.rs'
+      - 'kernel/src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'build.rs'
+      - '.cargo/**'
   workflow_dispatch:
     inputs:
       base:
@@ -45,7 +45,7 @@ jobs:
           targets: x86_64-unknown-none
       - name: Test diagnostic comparison
         run: python3 -m unittest discover -s scripts -p test_compiler_warning_audit.py
-      - name: Compare ordinary and forced dead-code diagnostics on DMA configurations
+      - name: Compare ordinary and forced dead-code diagnostics on measured configurations
         env:
           AUDIT_BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
           AUDIT_HEAD: ${{ github.event.pull_request.head.sha || inputs.head }}

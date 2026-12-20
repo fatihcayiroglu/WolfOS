@@ -134,7 +134,7 @@ class DiskTests(unittest.TestCase):
         # payload read just once across two successful parts.
         self.assertEqual(smoke.expected_data_reads(),
                          18 * 4 + 3 + 13 + 3 + 20 + 4 + 1 + 3 * archive_blocks + 4 * 4
-                         + 7 * 4 + 1 + archive_blocks)
+                         + 7 * 4 + 1 + archive_blocks + 6 * 4 + 1)
 
     def test_expected_reads_count_the_gpt_record_and_whole_images_twice(self):
         self.assertEqual(smoke.expected_reads(), 2 * ((2 + 32) + 2 + (1 + 196) + (1 + 391)))
@@ -228,7 +228,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(want[0], ("WOLFOS_RECOVERY_CONSOLE_READY", "input=COM1"))
         self.assertEqual(want[-1], ("WOLFOS_RECOVERY_ACT", "act=power_off"))
         self.assertEqual(sum(kind == "WOLFOS_RECOVERY_ACT" for kind, _ in want), 1)
-        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 41)
+        self.assertEqual(sum(kind == "WOLFOS_RECOVERY_IN" for kind, _ in want), 48)
 
     def test_every_console_answer_must_match(self):
         for old, new in (
@@ -294,7 +294,7 @@ class EvidenceTests(unittest.TestCase):
         for old, new in (
             ("WOLF_CATALOG_BEGIN view=current", "WOLF_CATALOG_BEGIN view=previous"),
             (f"WOLF_CATALOG_FILE path={smoke.EXACT_PATH.encode('ascii').hex()}", "WOLF_CATALOG_FILE path=78"),
-            (f"WOLF_CATALOG_END generation={smoke.WOLFFS_GENERATION} files=5", "WOLF_CATALOG_END generation=13 files=4"),
+            (f"WOLF_CATALOG_END generation={smoke.WOLFFS_GENERATION} files=6", "WOLF_CATALOG_END generation=13 files=5"),
         ):
             with self.subTest(old=old):
                 self.assertIsNotNone(smoke.check_evidence(self.replaced(old, new)))
@@ -406,12 +406,12 @@ class ExportReceiverTests(unittest.TestCase):
 
 class PartReceiverTests(unittest.TestCase):
     def series(self, data=smoke.ARCHIVE, view="previous", generation=12, path="archive.bin"):
-        return [line for index in range(-(-len(data) // parts.PART_BYTES))
+        return [line for index in range(parts.part_count(len(data)))
                 for line in smoke.part_lines(view, generation, path, data, index)]
 
     def test_complete_smoke_output_reconstructs_exact_archive(self):
         sink = io.BytesIO()
-        info = parts.receive_parts(io.StringIO(good_output()), sink)
+        info = parts.receive_parts(smoke.captured_parts(good_output(), (smoke.ARCHIVE_FIRST, smoke.ARCHIVE_SECOND)), sink)
         self.assertEqual(sink.getvalue(), smoke.ARCHIVE)
         self.assertEqual((info.path, info.view, info.generation),
                          (b"archive.bin", "previous", smoke.PREVIOUS_GENERATION))
@@ -479,7 +479,7 @@ class PartResumeTests(unittest.TestCase):
             progress = parts.inspect_parts([first_log])
             self.assertEqual((progress.accepted, progress.next_index, progress.discarded, progress.complete),
                              (65536, 1, 1, False))
-            self.assertEqual(progress.next_command(), 'previous export-part 1 "archive.bin"')
+            self.assertEqual(progress.next_command(), smoke.ARCHIVE_SECOND)
             self.assertFalse(output.exists())
             with self.assertRaises(ValueError):
                 parts.save_resumed_parts([first_log], output)
@@ -610,7 +610,7 @@ class PartResumeTests(unittest.TestCase):
             command = [sys.executable, str(Path(parts.__file__).resolve()), str(first)]
             info = subprocess.run(command + ["--inspect"], capture_output=True, text=True)
             self.assertEqual(info.returncode, 0, info.stderr)
-            self.assertIn('Next command: previous export-part 1 "archive.bin"', info.stdout)
+            self.assertIn("Next command: " + smoke.ARCHIVE_SECOND, info.stdout)
             self.assertFalse(output.exists())
             saved = subprocess.run(command + [str(output), "--resume", "--log", str(retry)],
                                    capture_output=True, text=True)
@@ -645,13 +645,13 @@ class CatalogTests(unittest.TestCase):
         empty = catalog.read_catalog(self.lines(rows=()))
         self.assertEqual(empty.records, ())
         data = catalog.read_catalog(self.lines(rows=(("empty", b""), ("a /b", bytes(65537)))))
-        self.assertEqual(catalog.command(data, "empty"), 'export-path "empty"')
-        self.assertEqual(catalog.command(data, "a /b", 1), 'export-part 1 "a /b"')
+        self.assertEqual(catalog.command(data, "empty"), 'export-pinned 13 0 00000000 0 "empty"')
+        self.assertEqual(catalog.command(data, "a /b", 1), f'export-pinned 13 65537 {zlib.crc32(bytes(65537)):08x} 1 "a /b"')
         for path, i in (("empty", 1), ("a /b", 2), ("a /b", -1), ("a/b", 0)):
             with self.subTest(path=path, part=i), self.assertRaises(ValueError):
                 catalog.command(data, path, i)
         old = catalog.read_catalog(self.lines("previous", 12, smoke.PREVIOUS_FILES))
-        self.assertEqual(catalog.command(old, smoke.EXACT_PATH), f"previous export-part 0 {smoke.EXACT_QUOTED}")
+        self.assertEqual(catalog.command(old, smoke.EXACT_PATH), smoke.pin_command("previous", 12, smoke.EXACT_PATH, smoke.EXACT_TEXT, 0))
 
     def test_partial_duplicate_corrupt_and_conflicting_metadata_refused(self):
         good = self.lines()
@@ -693,21 +693,108 @@ class CatalogTests(unittest.TestCase):
             self.assertFalse((root / "wrong-generation").exists())
             self.assertFalse(list(root.glob(".wolf-part-*")))
 
-    def test_empty_recovery_is_exclusive_and_checks_generation(self):
-        info = catalog.read_catalog(self.lines(rows=(("empty", b""),)))
+    def test_empty_recovery_is_exclusive_and_checks_exact_identity(self):
+        info = catalog.read_catalog(self.lines(rows=(("empty", b""), ("other", b""))))
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "serial"
             out = Path(directory) / "output"
-            log.write_text("\n".join(smoke.export_lines("current", 12, b"")) + "\n", encoding="ascii")
-            with self.assertRaises(ValueError):
-                catalog.recover(info, "empty", [log], out)
-            self.assertFalse(out.exists())
-            log.write_text("\n".join(smoke.export_lines("current", 13, b"")) + "\n", encoding="ascii")
+            good = smoke.part_lines("current", 13, "empty", b"", 0)
+            invalid = (
+                smoke.export_lines("current", 13, b""),  # ordinary export lacks path
+                smoke.part_lines("current", 12, "empty", b"", 0),
+                smoke.part_lines("previous", 13, "empty", b"", 0),
+                smoke.part_lines("current", 13, "other", b"", 0),
+                good[:-1], good + good,
+                (good[0].replace("crc=00000000", "crc=00000001"), *good[1:]),
+                (good[0].replace("length=0", "length=1"), *good[1:]),
+                (good[0], good[1], "WOLF_PART_DATA offset=0 hex=00", good[2]),
+            )
+            for bad in invalid:
+                with self.subTest(frame=bad):
+                    log.write_text("\n".join(bad) + "\n", encoding="ascii")
+                    with self.assertRaises(ValueError):
+                        catalog.recover(info, "empty", [log], out)
+                    self.assertFalse(out.exists())
+                    self.assertFalse(list(Path(directory).glob(".wolf-part-*")))
+            log.write_text("\n".join(good) + "\n", encoding="ascii")
             self.assertEqual(catalog.verify_capture(info, "empty", [log]), info.identity("empty"))
-            catalog.recover(info, "empty", [log], out)
+            self.assertEqual(catalog.recover(info, "empty", [log], out), info.identity("empty"))
             self.assertEqual(out.read_bytes(), b"")
             with self.assertRaises(FileExistsError):
                 catalog.recover(info, "empty", [log], out)
+
+    def test_empty_part_requires_end_and_can_resume_after_a_cut(self):
+        frame = smoke.part_lines("previous", 12, "empty", b"", 0)
+        expected = parts.Identity("previous", 12, 0, 0, b"empty")
+        for broken in (frame[:1], frame[:2], (*frame[:2], parts.ABORT)):
+            state = parts.PartAssembler(io.BytesIO(), expected)
+            state.consume(io.StringIO("\n".join(broken) + "\n"), resume=True)
+            self.assertFalse(state.progress().complete)
+            with self.assertRaises(ValueError):
+                state.finish()
+            state.consume(io.StringIO("\n".join(frame) + "\n"), resume=True)
+            self.assertEqual(state.finish(), expected)
+            self.assertTrue(state.progress().complete)
+            self.assertEqual(state.progress().next_index, 1)
+        state = parts.PartAssembler(io.BytesIO(), expected)
+        state.consume(io.StringIO("\n".join(frame)), resume=True)
+        self.assertFalse(state.progress().complete)
+        self.assertEqual(state.progress().next_command(), 'previous export-pinned 12 0 00000000 0 "empty"')
+
+    def test_catalog_resume_can_plan_before_any_path_or_payload_arrives(self):
+        now = catalog.read_catalog(self.lines(rows=(("empty", b""), ("archive.bin", smoke.ARCHIVE))))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "serial.log"
+            empty = smoke.part_lines("current", 13, "empty", b"", 0)
+            log.write_text(empty[0][:30], encoding="ascii")
+            progress, command = catalog.resume_plan(now, "empty", [log])
+            self.assertIsNone(progress.identity)
+            self.assertFalse(progress.complete)
+            self.assertEqual(command, 'export-pinned 13 0 00000000 0 "empty"')
+            log.write_text("\n".join(empty) + "\n", encoding="ascii")
+            progress, command = catalog.resume_plan(now, "empty", [log])
+            self.assertTrue(progress.complete)
+            self.assertIsNone(command)
+            first = smoke.part_lines("current", 13, "archive.bin", smoke.ARCHIVE, 0)
+            second = smoke.part_lines("current", 13, "archive.bin", smoke.ARCHIVE, 1)
+            log.write_text("\n".join(first + second[:2]) + "\n", encoding="ascii")
+            progress, command = catalog.resume_plan(now, "archive.bin", [log])
+            self.assertEqual(progress.accepted, parts.PART_BYTES)
+            self.assertEqual(progress.discarded, 1)
+            self.assertEqual(command, smoke.pin_command("current", 13, "archive.bin", smoke.ARCHIVE, 1))
+            self.assertEqual(list(root.iterdir()), [log])
+            with self.assertRaises(ValueError):
+                catalog.resume_plan(now, "empty", [log])
+
+    def test_pinned_receiver_refuses_before_staging_any_payload(self):
+        data = smoke.PHOTO
+        expected = parts.Identity("current", 13, len(data), zlib.crc32(data), b"photo.png")
+        for view, generation, path, contents in (
+                ("previous", 13, "photo.png", data),
+                ("current", 12, "photo.png", data),
+                ("current", 13, "different", data),
+                ("current", 13, "photo.png", data + b"x"),
+                ("current", 13, "photo.png", bytes(len(data)))):
+            sink = io.BytesIO()
+            state = parts.PartAssembler(sink, expected)
+            frame = smoke.part_lines(view, generation, path, contents, 0)
+            with self.assertRaisesRegex(ValueError, "identity differs"):
+                state.consume([line + "\n" for line in frame], resume=True)
+            self.assertEqual(sink.getvalue(), b"")
+
+    def test_live_fixture_pinned_commands_require_exact_outputs(self):
+        # Evidence validator must refuse missing identity, a changed pin refusal,
+        # swapped path or any data attached to a zero-byte frame.
+        good = good_output()
+        self.assertIsNone(smoke.check_evidence(good))
+        for old, new in (
+                (smoke.PIN_CHANGED, "WOLF_PART_BEGIN view=current"),
+                ("WOLF_PART_PATH hex=656d7074792e747874", "WOLF_PART_PATH hex=6f74686572"),
+                ("WOLF_PART_END part=0 end=0 crc=00000000", "WOLF_PART_END part=0 end=1 crc=00000000"),
+                ("WOLFOS_RECOVERY_IN " + smoke.EXACT_PIN, "WOLFOS_RECOVERY_IN export-part 0 wrong")):
+            self.assertIn(old, good)
+            self.assertIsNotNone(smoke.check_evidence(good.replace(old, new, 1)))
 
 
 if __name__ == "__main__":

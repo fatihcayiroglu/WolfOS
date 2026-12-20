@@ -67,3 +67,7 @@ no lint suppression is added. Normal builds do not yet invoke that
 Recovery runtime, so it is not claimed to be a default-boot feature.
 The compiler-warning audit includes the active recovery configuration
 in addition to the existing DMA/PCIe configurations.
+
+The path-bearing empty part and pre-read pinned command protocol in
+[ADR-0401](ADR-0401-recovery-pinned-commands.md) supersede the earlier
+empty-export exception and host-only pin check.

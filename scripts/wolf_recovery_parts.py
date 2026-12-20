@@ -38,6 +38,24 @@ def valid_path(path: bytes) -> bool:
             and all(32 <= b <= 126 for b in path))
 
 
+def part_count(size: int) -> int:
+    """Empty files still have one path-bearing zero-byte frame."""
+    if not 0 <= size <= U64:
+        raise ValueError("invalid file size")
+    return max(1, (size + PART_BYTES - 1) // PART_BYTES)
+
+
+def pinned_command(identity: Identity, index: int) -> str:
+    if (identity.view not in ("current", "previous") or
+            not 1 <= identity.generation <= U64 or not 0 <= identity.crc <= 0xffffffff or
+            (identity.size == 0 and identity.crc != 0) or
+            not valid_path(identity.path) or not 0 <= index < part_count(identity.size)):
+        raise ValueError("invalid pinned file identity or part index")
+    prefix = "previous " if identity.view == "previous" else ""
+    return (f"{prefix}export-pinned {identity.generation} {identity.size} "
+            f"{identity.crc:08x} {index} {json.dumps(identity.path.decode('ascii'))}")
+
+
 ABORT = "WOLF_PART_ABORT discard all provisional bytes"
 
 
@@ -52,8 +70,7 @@ class Progress:
     def next_command(self) -> str | None:
         if self.complete or self.identity is None:
             return None
-        prefix = "previous " if self.identity.view == "previous" else ""
-        return f"{prefix}export-part {self.next_index} {json.dumps(self.identity.path.decode('ascii'))}"
+        return pinned_command(self.identity, self.next_index)
 
 
 def possible_cut(raw: str, line: str, markers: tuple[str, ...]) -> bool:
@@ -74,8 +91,9 @@ class PartAssembler:
     file is not accepted until all parts and the committed CRC validate.
     """
 
-    def __init__(self, sink):
+    def __init__(self, sink, expected: Identity | None = None):
         self.sink = sink
+        self.expected = expected
         self.identity = None
         self.pinned_header = None
         self.index = self.total = self.whole_crc = self.discarded = 0
@@ -84,7 +102,7 @@ class PartAssembler:
     def progress(self) -> Progress:
         if self.failed:
             raise ValueError("part assembler is failed; restart with verified captures")
-        complete = self.identity is not None and self.total == self.identity.size
+        complete = self.identity is not None and self.index > 0 and self.total == self.identity.size
         if complete and self.whole_crc != self.identity.crc:
             raise ValueError("committed CRC32 mismatch")
         return Progress(self.identity, self.total, self.index, self.discarded, complete)
@@ -139,11 +157,18 @@ class PartAssembler:
                     raise ValueError("duplicate or extra part")
                 view, gen, size, crc, num, offset, length = match.groups()
                 generation, size, num, offset, length = map(int, (gen, size, num, offset, length))
-                if not (1 <= generation <= U64 and 1 <= size <= U64 and
-                        num == self.index and offset == self.total == num * PART_BYTES and offset < size and
-                        length == min(PART_BYTES, size - offset)):
+                committed = int(crc, 16)
+                regular = offset < size and length == min(PART_BYTES, size - offset)
+                empty = size == num == offset == length == committed == 0
+                if not (1 <= generation <= U64 and 0 <= size <= U64 and
+                        num == self.index and offset == self.total == num * PART_BYTES and
+                        (regular or empty)):
                     raise ValueError("invalid part bounds or sequence")
-                header = (view, generation, size, int(crc, 16))
+                header = (view, generation, size, committed)
+                if self.expected is not None and header != (
+                        self.expected.view, self.expected.generation,
+                        self.expected.size, self.expected.crc):
+                    raise ValueError("captured file identity differs from catalog")
                 if self.pinned_header is not None and header != self.pinned_header:
                     raise ValueError("file metadata changed between parts or retries")
                 self.pinned_header = header
@@ -158,6 +183,8 @@ class PartAssembler:
                 if not valid_path(path):
                     raise ValueError("invalid file path")
                 new_identity = Identity(*header, path)
+                if self.expected is not None and new_identity != self.expected:
+                    raise ValueError("captured file identity differs from catalog")
                 if self.identity is not None and new_identity != self.identity:
                     raise ValueError("file identity changed between parts or retries")
                 self.identity = new_identity
@@ -219,8 +246,8 @@ def bounded_lines(source):
         yield line
 
 
-def consume_logs(logs, sink, *, resume: bool) -> PartAssembler:
-    assembler = PartAssembler(sink)
+def consume_logs(logs, sink, *, resume: bool, expected: Identity | None = None) -> PartAssembler:
+    assembler = PartAssembler(sink, expected)
     for log in logs:
         with log.open(encoding="ascii", errors="strict") as source:
             assembler.consume(bounded_lines(source), resume=resume)
@@ -247,7 +274,7 @@ def _save_logs(logs, output: Path, *, resume: bool, expected: Identity | None = 
         with tempfile.NamedTemporaryFile(mode="wb", dir=output.parent,
                                          prefix=".wolf-part-", delete=False) as stage:
             temporary = Path(stage.name)
-            info = consume_logs(logs, stage, resume=resume).finish()
+            info = consume_logs(logs, stage, resume=resume, expected=expected).finish()
             if expected is not None and info != expected:
                 raise ValueError("captured file identity differs from catalog")
             stage.flush()
