@@ -4,13 +4,17 @@ import unittest
 import pcie_hotplug_smoke as smoke
 
 GOOD = "\n".join([
+    "WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_.PCI0 count=4 io=0x0-0xcf7 io=0xd00-0xffff"
+    " mem=0xa0000-0xbffff mem=0x80000000-0xfebfffff",
     smoke.OSC_NATIVE,
+    "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
+    "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
     "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:10.0 secondary=1 subordinate=1 state=On owner_claim=1",
     "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:11.0 secondary=2 subordinate=2 state=Off owner_claim=0",
     "WOLFOS_PCIE_HOTPLUG ready slots=2",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=40",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=5060",
-    "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 decode=mem master=0 reg0=0x010000ed",
+    "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=5100",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=10120",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=10300",
@@ -67,6 +71,12 @@ class ValidateTests(unittest.TestCase):
             ("size=0x100000", "size=0x1000"),
             ("decode=mem", "decode=none"),
             ("master=0", "master=1"),
+            ("host_aperture=0x80000000-0xfebfffff", "host_aperture=0x80000000-0xfe8fffff"),
+            ("host_aperture=0x80000000-0xfebfffff", "host_aperture=0xa0000-0xbffff"),
+            ("00:11.0 memory=inside", "00:11.0 memory=outside"),
+            ("00:10.0 memory=inside", "00:10.0 memory=unknown"),
+            ("prefetch=closed", "prefetch=outside"),
+            ("count=4", "count=5"),
         ]:
             self.assertIn(old, GOOD)
             self.check_fails(GOOD.replace(old, new, 1))
@@ -85,7 +95,9 @@ class ValidateTests(unittest.TestCase):
         lines = GOOD.splitlines()
         self.check_fails("\n".join(line for line in lines if "event=Added" not in line))
         swapped = lines[:]
-        swapped[5], swapped[7] = swapped[7], swapped[5]
+        added = next(i for i, line in enumerate(lines) if "event=Added" in line)
+        request = next(i for i, line in enumerate(lines) if "00:11.0 event=RemoveRequested" in line)
+        swapped[added], swapped[request] = swapped[request], swapped[added]
         self.check_fails("\n".join(swapped))
 
     def test_no_other_slot_may_change_and_no_fault_may_appear(self):
@@ -112,7 +124,7 @@ class ValidateTests(unittest.TestCase):
 
     def test_resources_must_be_reported_once_or_refusal_fails(self):
         self.check_fails(GOOD.replace(
-            "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 decode=mem master=0 reg0=0x010000ed",
+            "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
             "WOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit"))
         self.check_fails(GOOD + "\nWOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit")
 

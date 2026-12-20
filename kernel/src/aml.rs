@@ -601,6 +601,102 @@ pub fn bus_range(template: &[u8]) -> Option<(u8, u8)> {
     }
 }
 
+/// Most apertures one host bridge's `_CRS` may declare.
+pub const MAX_APERTURES: usize = 8;
+
+/// What an aperture forwards.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApertureKind {
+    Memory,
+    Io,
+}
+
+/// One range a host bridge forwards to its buses (ADR-0312), inclusive,
+/// in the CPU's address space, which here is also the bus address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Aperture {
+    pub kind: ApertureKind,
+    pub min: u64,
+    pub max: u64,
+}
+
+/// The memory and I/O ranges a host bridge's `_CRS` resource template
+/// declares it produces (ADR-0312): each Word, DWord or QWord address
+/// space descriptor of the memory or I/O type with the producer flag
+/// (`ACPI_RESOURCE_FLAG_PC` clear). Descriptors the bridge consumes, such
+/// as the configuration ports, are skipped, and so is the bus number
+/// descriptor (see [`bus_range`]).
+///
+/// None, so that no range is trusted, when the template is malformed or
+/// has no end tag, when a produced range has its minimum above its
+/// maximum, a length that is not `max - min + 1`, or a nonzero
+/// translation offset (this kernel would have to translate addresses),
+/// when an extended address space descriptor appears, or when there are
+/// more than [`MAX_APERTURES`].
+pub fn apertures(template: &[u8]) -> Option<([Option<Aperture>; MAX_APERTURES], usize)> {
+    const LARGE: u8 = 0x80;
+    const SMALL_NAME: u8 = 0x78;
+    const SMALL_LEN: u8 = 0x07;
+    const END_TAG: u8 = 0x78;
+    const ADDRESS32: u8 = 0x87;
+    const ADDRESS16: u8 = 0x88;
+    const ADDRESS64: u8 = 0x8a;
+    const EXTENDED_ADDRESS64: u8 = 0x8b;
+    const MEMORY_RANGE: u8 = 0x00;
+    const IO_RANGE: u8 = 0x01;
+    const CONSUMER: u8 = 0x01;
+    let mut found = [None; MAX_APERTURES];
+    let mut count = 0;
+    let mut at = 0;
+    loop {
+        let tag = *template.get(at)?;
+        if tag & LARGE == 0 {
+            let len = usize::from(tag & SMALL_LEN);
+            if tag & SMALL_NAME == END_TAG {
+                return Some((found, count));
+            }
+            at += 1 + len;
+            continue;
+        }
+        let len = usize::from(u16::from_le_bytes(template.get(at + 1..at + 3)?.try_into().ok()?));
+        let body = template.get(at + 3..at + 3 + len)?;
+        let width = match tag {
+            ADDRESS16 => 2,
+            ADDRESS32 => 4,
+            ADDRESS64 => 8,
+            EXTENDED_ADDRESS64 => return None,
+            _ => 0,
+        };
+        if width != 0 {
+            if body.len() < 3 + 5 * width {
+                return None;
+            }
+            let kind = match body[0] {
+                MEMORY_RANGE => Some(ApertureKind::Memory),
+                IO_RANGE => Some(ApertureKind::Io),
+                _ => None,
+            };
+            if let Some(kind) = kind.filter(|_| body[1] & CONSUMER == 0) {
+                let field = |n: usize| -> u64 {
+                    body[3 + n * width..3 + (n + 1) * width].iter().rev().fold(0, |acc, &b| acc << 8 | u64::from(b))
+                };
+                let (min, max, translation, length) = (field(1), field(2), field(3), field(4));
+                if min > max || translation != 0 || max - min != length.checked_sub(1)? {
+                    return None;
+                }
+                *found.get_mut(count)? = Some(Aperture { kind, min, max });
+                count += 1;
+            }
+        }
+        at += 3 + len;
+    }
+}
+
+/// Whether `min..=max` of `kind` lies wholly inside one aperture.
+pub fn inside_apertures(apertures: &[Option<Aperture>], kind: ApertureKind, min: u64, max: u64) -> bool {
+    apertures.iter().flatten().any(|a| a.kind == kind && a.min <= min && max <= a.max)
+}
+
 // ---- Method evaluation -------------------------------------------------
 
 /// Largest buffer a method may create or receive.
@@ -1159,6 +1255,69 @@ mod tests {
         assert!(names_id(b"\x0dPNP0A08\x00", b"PNP0A08"));
         assert!(!names_id(b"\x0dPNP0A08X\x00", b"PNP0A08"));
         assert!(!names_id(&cat(&[dword(eisa_id(b"PNP0A08")), vec![0]]), b"PNP0A08"));
+    }
+
+    /// A Word, DWord or QWord address space descriptor.
+    fn address(tag: u8, width: usize, kind: u8, flags: u8, min: u64, max: u64, translation: u64, length: u64) -> Vec<u8> {
+        let mut body = vec![kind, flags, 0];
+        for v in [0, min, max, translation, length] {
+            body.extend(&v.to_le_bytes()[..width]);
+        }
+        let mut d = vec![tag];
+        d.extend((body.len() as u16).to_le_bytes());
+        d.extend(body);
+        d
+    }
+
+    #[test]
+    fn apertures_are_the_produced_memory_and_io_ranges() {
+        let end = vec![0x79, 0x00];
+        // QEMU q35's PCI0: the bus range, the config ports it consumes,
+        // two I/O ranges, the VGA hole, the 32-bit hole and a 64-bit hole.
+        let template = cat(&[
+            address(0x88, 2, 0x02, 0x0c, 0, 0xff, 0, 0x100),
+            vec![0x47, 0x01, 0xf8, 0x0c, 0xf8, 0x0c, 0x01, 0x08],
+            address(0x88, 2, 0x01, 0x0c, 0, 0x0cf7, 0, 0x0cf8),
+            address(0x88, 2, 0x01, 0x0c, 0x0d00, 0xffff, 0, 0xf300),
+            address(0x87, 4, 0x00, 0x0c, 0xa_0000, 0xb_ffff, 0, 0x2_0000),
+            address(0x87, 4, 0x00, 0x0c, 0x8000_0000, 0xafff_ffff, 0, 0x3000_0000),
+            address(0x8a, 8, 0x00, 0x0c, 0x8_0000_0000, 0xf_ffff_ffff, 0, 0x8_0000_0000),
+            end.clone(),
+        ]);
+        let (found, count) = apertures(&template).unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(found[0], Some(Aperture { kind: ApertureKind::Io, min: 0, max: 0x0cf7 }));
+        assert_eq!(found[3], Some(Aperture { kind: ApertureKind::Memory, min: 0x8000_0000, max: 0xafff_ffff }));
+        assert_eq!(found[4], Some(Aperture { kind: ApertureKind::Memory, min: 0x8_0000_0000, max: 0xf_ffff_ffff }));
+        assert!(inside_apertures(&found, ApertureKind::Memory, 0xa000_0000, 0xa01f_ffff));
+        assert!(!inside_apertures(&found, ApertureKind::Memory, 0xaff0_0000, 0xb00f_ffff), "straddles the end");
+        assert!(!inside_apertures(&found, ApertureKind::Io, 0xa000_0000, 0xa01f_ffff), "wrong kind");
+        assert!(!inside_apertures(&found, ApertureKind::Io, 0x0cf8, 0x0cff), "the config ports are consumed");
+        // A consumed memory range is not an aperture.
+        let consumed = cat(&[address(0x87, 4, 0x00, 0x0d, 0x1000, 0x1fff, 0, 0x1000), end.clone()]);
+        assert_eq!(apertures(&consumed).unwrap().1, 0);
+    }
+
+    #[test]
+    fn apertures_refuse_what_this_kernel_cannot_trust() {
+        let end = vec![0x79, 0x00];
+        let good = address(0x87, 4, 0x00, 0x0c, 0x1000_0000, 0x1fff_ffff, 0, 0x1000_0000);
+        assert!(apertures(&cat(&[good.clone(), end.clone()])).is_some());
+        // No end tag, or cut short.
+        assert!(apertures(&good).is_none());
+        assert!(apertures(&cat(&[good.clone(), end.clone()])[..good.len() - 2]).is_none());
+        // A translation offset, a length that disagrees, min above max.
+        assert!(apertures(&cat(&[address(0x87, 4, 0, 0x0c, 0x1000, 0x1fff, 0x1000, 0x1000), end.clone()])).is_none());
+        assert!(apertures(&cat(&[address(0x87, 4, 0, 0x0c, 0x1000, 0x1fff, 0, 0x2000), end.clone()])).is_none());
+        assert!(apertures(&cat(&[address(0x87, 4, 0, 0x0c, 0x2000, 0x1fff, 0, 0), end.clone()])).is_none());
+        // An extended address space descriptor.
+        assert!(apertures(&cat(&[vec![0x8b, 0x35, 0x00], vec![0; 0x35], end.clone()])).is_none());
+        // More than MAX_APERTURES.
+        let many: Vec<Vec<u8>> = (0..=MAX_APERTURES as u64)
+            .map(|n| address(0x87, 4, 0, 0x0c, n << 20, (n << 20) | 0xf_ffff, 0, 0x10_0000))
+            .chain([end.clone()])
+            .collect();
+        assert!(apertures(&cat(&many)).is_none());
     }
 
     #[test]

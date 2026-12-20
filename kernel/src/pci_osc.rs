@@ -24,7 +24,7 @@
 mod aml;
 
 use crate::aml::{
-    bus_range, evaluate, for_each_object, name_buffer, name_integer, names_id, AmlError, Frame, Object, Path, Value,
+    apertures, bus_range, Aperture, MAX_APERTURES, evaluate, for_each_object, name_buffer, name_integer, names_id, AmlError, Frame, Object, Path, Value,
     Walk,
 };
 
@@ -79,6 +79,9 @@ pub struct HostBridge<'a> {
     pub range: Option<(u16, (u8, u8))>,
     /// Segment, first and last bus, and the `_OSC` body, or why not.
     pub usable: Result<(u16, (u8, u8), &'a [u8]), BridgeRefusal>,
+    /// The memory and I/O ranges its `_CRS` declares it forwards
+    /// (ADR-0312), when `_CRS` is a single readable name.
+    pub apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
 }
 
 /// The host bridges in one definition block. A table this reader cannot
@@ -111,6 +114,7 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
     for (slot, path) in bridges.iter_mut().zip(paths.iter().flatten()) {
         let mut segment: Option<Result<u16, BridgeRefusal>> = None;
         let mut crs: Option<Option<(u8, u8)>> = None;
+        let mut windows: Option<Option<[Option<Aperture>; MAX_APERTURES]>> = None;
         let mut osc: Option<Option<&[u8]>> = None;
         let mut seen = [0usize; 3];
         for_each_object(aml, &mut |object_path, object| {
@@ -130,7 +134,10 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
                     );
                 }
                 (id, Object::Method { .. }) if id == *b"_SEG" => segment = Some(Err(BridgeRefusal::Segment)),
-                (id, Object::Name(data)) if id == *b"_CRS" => crs = Some(name_buffer(data).and_then(bus_range)),
+                (id, Object::Name(data)) if id == *b"_CRS" => {
+                    crs = Some(name_buffer(data).and_then(bus_range));
+                    windows = Some(name_buffer(data).and_then(apertures).map(|(found, _)| found));
+                }
                 (id, Object::Method { .. }) if id == *b"_CRS" => crs = Some(None),
                 (id, Object::Method { args, body, .. }) if id == *b"_OSC" => {
                     osc = Some((args == 4).then_some(body));
@@ -155,7 +162,8 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
             let osc = osc.flatten().ok_or(BridgeRefusal::NoOsc)?;
             Ok((segment, buses, osc))
         })();
-        *slot = Some(HostBridge { path: *path, range, usable });
+        let apertures = if duplicate { None } else { windows.flatten() };
+        *slot = Some(HostBridge { path: *path, range, usable, apertures });
     }
     Ok((bridges, count))
 }
@@ -260,6 +268,29 @@ pub fn osc_handshake(
 pub struct BridgeOutcome {
     pub range: Option<(u16, (u8, u8))>,
     pub committed: Option<CommittedOsc>,
+    /// What the bridge's `_CRS` declares it forwards (ADR-0312).
+    pub apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
+}
+
+/// The apertures of the one known host bridge whose range holds `bus` of
+/// `segment` (ADR-0312), under the same rule as [`grant_covering`]: an
+/// unknown range anywhere, or two bridges claiming the bus, gives none.
+pub fn apertures_covering(
+    bridges: &[BridgeOutcome],
+    all_known: bool,
+    segment: u16,
+    bus: u8,
+) -> Option<[Option<Aperture>; MAX_APERTURES]> {
+    if !all_known {
+        return None;
+    }
+    let mut claiming = bridges.iter().filter(|bridge| {
+        matches!(bridge.range, Some((s, (first, last))) if s == segment && (first..=last).contains(&bus))
+    });
+    match (claiming.next(), claiming.next()) {
+        (Some(bridge), None) => bridge.apertures,
+        _ => None,
+    }
 }
 
 /// The committed `_OSC` that covers a port at `bus` of `segment`, if
@@ -481,6 +512,7 @@ mod tests {
         let bridge = |segment, first, last, done: bool| BridgeOutcome {
             range: Some((segment, (first, last))),
             committed: done.then(|| committed(segment, first, last)),
+            apertures: None,
         };
         let pci0 = bridge(0, 0x00, 0x7f, true);
         let pci1 = bridge(0, 0x80, 0xff, false);
@@ -499,7 +531,7 @@ mod tests {
         assert_eq!(grant_covering(&overlapping, true, 0, 0x50), None);
         assert_eq!(grant_covering(&overlapping, true, 0, 0x10).map(|c| c.buses()), Some((0, 0x7f)));
         // A proof for another range than the bridge's own is not used.
-        let mismatched = [BridgeOutcome { range: Some((0, (0, 0xff))), committed: Some(committed(0, 0x80, 0xff)) }];
+        let mismatched = [BridgeOutcome { range: Some((0, (0, 0xff))), committed: Some(committed(0, 0x80, 0xff)), apertures: None }];
         assert_eq!(grant_covering(&mismatched, true, 0, 0x10), None);
     }
 
@@ -588,4 +620,23 @@ mod tests {
         assert_eq!(host_bridges(&by_cid).unwrap().1, 1);
         assert!(host_bridges(&[0x70, 0x00]).is_err());
     }
+
+    #[test]
+    fn apertures_follow_the_one_bridge_that_owns_the_bus() {
+        let window = |min: u64, max: u64| {
+            let mut list = [None; MAX_APERTURES];
+            list[0] = Some(Aperture { kind: crate::aml::ApertureKind::Memory, min, max });
+            Some(list)
+        };
+        let pci0 = BridgeOutcome { range: Some((0, (0, 0x7f))), committed: None, apertures: window(0x8000_0000, 0x8fff_ffff) };
+        let pci1 = BridgeOutcome { range: Some((0, (0x80, 0xff))), committed: None, apertures: window(0x9000_0000, 0x9fff_ffff) };
+        let set = [pci0, pci1];
+        assert_eq!(apertures_covering(&set, true, 0, 0x10), pci0.apertures);
+        assert_eq!(apertures_covering(&set, true, 0, 0x90), pci1.apertures);
+        assert_eq!(apertures_covering(&set, false, 0, 0x10), None, "an unknown range anywhere");
+        assert_eq!(apertures_covering(&set, true, 1, 0x10), None, "another segment");
+        let overlapping = [pci0, BridgeOutcome { range: Some((0, (0x00, 0xff))), ..pci1 }];
+        assert_eq!(apertures_covering(&overlapping, true, 0, 0x10), None, "two bridges claim the bus");
+    }
+
 }
