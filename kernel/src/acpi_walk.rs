@@ -1593,8 +1593,9 @@ fn report_osc_names(bridge: &crate::pci_osc::HostBridge<'_>) {
 /// bridge's slots to this kernel; a commit the firmware accepts in full is
 /// returned as the bridge's proof. The evaluator reads no namespace object
 /// but the method's own arguments and the buffers it creates.
-/// Most SSDTs read for host bridges (ADR-0316).
-const MAX_SSDTS: usize = 16;
+/// Most SSDTs read for host bridges (ADR-0316). Laptops commonly carry
+/// 10 to 30 and servers more; past this many, nothing is granted.
+const MAX_SSDTS: usize = 64;
 
 fn report_host_bridge_osc(
     dsdt: Option<u64>,

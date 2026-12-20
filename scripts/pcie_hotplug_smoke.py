@@ -56,6 +56,7 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -85,7 +86,13 @@ RESOURCES = re.compile(
 # PCI0's scope is copied into its evaluation.
 OSC_NAMES = "WOLFOS_ACPI_OSC_NAMES bridge=\\_SB_.PCI0 count=0"
 # ADR-0316: every SSDT is walked with the DSDT before any bridge is used.
-OSC_SSDTS = re.compile(r"^WOLFOS_ACPI_OSC_SSDTS walked=(\d+)$")
+OSC_SSDTS = "WOLFOS_ACPI_OSC_SSDTS walked=1"
+# QEMU q35 has no SSDT of its own. The proof adds one with `-acpitable`
+# declaring a second host bridge, PCI1, for buses 0xf0-0xff with no _OSC.
+# The kernel must walk it, find PCI1, and refuse it, while PCI0's grant
+# for the slots' buses stands (ADR-0316).
+OSC_TABLE = "WOLFOS_ACPI_OSC_TABLE status=read revision=1 bridges=2"
+OSC_SSDT_BRIDGE = "WOLFOS_ACPI_OSC bridge=\\_SB_.PCI1 refused=NoOsc native_hotplug=0 committed=0"
 APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
 WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[01]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
@@ -116,6 +123,33 @@ DEVICES = [
     "-device", "edu,bus=rp0,addr=0,id=boot0",
     "-device", "pcie-root-port,id=rp1,chassis=2,slot=2,addr=0x11,mem-reserve=2M",
 ]
+
+
+def _pkg(body: bytes) -> bytes:
+    length = len(body) + 2
+    assert length < 0x1000
+    return bytes([0x40 | (length & 0x0F), length >> 4]) + body
+
+def eisa_id(text: str) -> int:
+    c = [ord(ch) - 0x40 for ch in text[:3]]
+    value = (c[0] << 26) | (c[1] << 21) | (c[2] << 16) | int(text[3:], 16)
+    return struct.unpack("<I", struct.pack(">I", value))[0]
+
+def host_bridge_ssdt(name: str, first_bus: int, last_bus: int) -> bytes:
+    """An SSDT declaring one PCI Express host bridge under \\_SB with a _HID
+    and a _CRS holding only its bus range, and no _OSC (ADR-0316)."""
+    word_bus = bytes([0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00]) + struct.pack(
+        "<5H", 0, first_bus, last_bus, 0, last_bus - first_bus + 1)
+    template = word_bus + bytes([0x79, 0x00])
+    crs = b"\x08_CRS" + b"\x11" + _pkg(bytes([0x0A, len(template)]) + template)
+    hid = b"\x08_HID" + b"\x0C" + struct.pack("<I", eisa_id("PNP0A08"))
+    device = b"\x5B\x82" + _pkg(name.encode() + hid + crs)
+    body = b"\x10" + _pkg(b"\\_SB_" + device)
+    header = bytearray(b"SSDT" + struct.pack("<I", 36 + len(body)) + bytes([2, 0]) + b"WOLFOS" + b"HOTPLUG " +
+                       struct.pack("<I", 1) + b"WOLF" + struct.pack("<I", 1))
+    table = bytearray(header + body)
+    table[9] = (-sum(table)) & 0xFF
+    return bytes(table)
 
 
 def device_regions(pci: list, qdev_id: str) -> list | None:
@@ -211,8 +245,12 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     if [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_NAMES ")] != [OSC_NAMES]:
         failed.append("osc_names")
     ssdts = [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_SSDTS ")]
-    if len(ssdts) != 1 or not OSC_SSDTS.match(ssdts[0]):
+    if ssdts != [OSC_SSDTS]:
         failed.append(f"osc_ssdts={ssdts}")
+    if [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_TABLE ")] != [OSC_TABLE]:
+        failed.append("osc_table")
+    if lines.count(OSC_SSDT_BRIDGE) != 1:
+        failed.append("osc_ssdt_bridge")
     apertures = [m.groups() for m in map(APERTURES.match, lines) if m]
     declared = set()
     if len(apertures) != 1:
@@ -385,11 +423,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="wolfos-pcie-hotplug-") as tmp:
         log = pathlib.Path(tmp) / "serial.log"
         qmp_path = pathlib.Path(tmp) / "qmp.sock"
+        ssdt = pathlib.Path(tmp) / "pci1-ssdt.aml"
+        ssdt.write_bytes(host_bridge_ssdt("PCI1", 0xF0, 0xFF))
         cmd = [
             "qemu-system-x86_64", "-M", "q35", "-m", "512M", "-vga", "std", *DEVICES,
             "-cdrom", str(iso), "-boot", "d", "-serial", f"file:{log}", "-display", "none",
             "-no-reboot", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-            "-qmp", f"unix:{qmp_path},server=on,wait=on",
+            "-qmp", f"unix:{qmp_path},server=on,wait=on", "-acpitable", f"file={ssdt}",
         ]
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 150
