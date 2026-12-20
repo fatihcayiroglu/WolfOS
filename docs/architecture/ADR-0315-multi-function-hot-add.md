@@ -43,9 +43,14 @@ It was not matched against the trusted driver registry.
    path. The trusted keys and registry are unchanged, so every function
    reports `NoTrustedDriver`.
 
+6. **Removal proof covers the card.** The slot service proves removal
+   only when every function 0–7 of device 0 on the secondary bus is
+   proven removed (`card_removed`), not function 0 alone.
+
 ## Verification
 
 - **Host.**
+  - `group_audit`: `a_card_is_removed_only_when_every_function_is`.
   - `pci_resources` placement around already-used ranges is covered by
     existing tests.
   - The validator's tests cover both functions, overlap, a missing

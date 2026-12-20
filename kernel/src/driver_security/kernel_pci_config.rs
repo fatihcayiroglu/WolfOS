@@ -331,7 +331,7 @@ fn report_windows(
 #[cfg(feature = "pcie-hotplug-smoke")]
 mod hotplug {
     use super::super::group_audit::{
-        function_removal, port_slot_capability, port_slot_evidence, slot_functions_quiet, FunctionRemoval,
+        card_removed, port_slot_capability, port_slot_evidence, slot_functions_quiet,
         NativeHotplugGrant, PciConfigRead,
     };
     use super::super::pcie_acs::{LinkActivity, SlotEvidence};
@@ -420,8 +420,8 @@ mod hotplug {
             (id != u32::MAX && !matches!(vendor, 0x0000 | 0x0001 | 0xffff)).then_some(id)
         }
         fn removed(&mut self) -> bool {
-            let location = PciLocation { segment: 0, bus: self.secondary, device: 0, function: 0 };
-            function_removal(self.config, location, self.grant.as_ref()) == FunctionRemoval::Removed
+            // Every function of the card, not only function 0 (ADR-0315).
+            card_removed(self.config, 0, self.secondary, self.grant.as_ref())
         }
     }
 
