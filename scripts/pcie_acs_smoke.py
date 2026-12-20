@@ -205,14 +205,23 @@ NO_NONZERO_SEGMENTS = (
     "WOLFOS_PCI_SEGMENT_INVENTORY status=none scope=conventional regions=0"
     " completed=0 probes=0 functions=0 logged=0 readonly=1 dma_authorized=0"
 )
+NO_NONZERO_ISOLATION = (
+    "WOLFOS_DMA_SEGMENT_ISOLATION_MAP backend=unavailable status=none"
+    " inventory_status=none scope=conventional regions=0 completed=0 observed=0"
+    " classified=0 omitted=0 named=0 catch_all=0 unclaimed=0 refused=0"
+    " group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0"
+)
 
 
 def validate_single_segment_inventory(output: str) -> bool:
     lines = [line for line in output.splitlines()
              if line.startswith(("WOLFOS_PCI_SEGMENT_INVENTORY ",
                                  "WOLFOS_PCI_SEGMENT_FUNCTION ",
-                                 "WOLFOS_PCI_SEGMENT_SCAN_STOP "))]
-    return lines == [NO_NONZERO_SEGMENTS]
+                                 "WOLFOS_PCI_SEGMENT_SCAN_STOP ",
+                                 "WOLFOS_DMA_SEGMENT_ISOLATION ",
+                                 "WOLFOS_DMA_SEGMENT_ISOLATION_MAP ",
+                                 "WOLFOS_DMA_SEGMENT_ISOLATION_ERROR "))]
+    return lines == [NO_NONZERO_SEGMENTS, NO_NONZERO_ISOLATION]
 
 # (presence, hot_plug, link, hotplug_grant, removal) per root port.
 # The first machine: every port holds a device, but q35's ACPI bridge
