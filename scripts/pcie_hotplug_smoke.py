@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
-"""QEMU proof of the native PCI Express slot service (ADR-0302).
+"""QEMU proof of the native PCI Express slot service (ADR-0302) and its
+driver-ownership gate (ADR-0310).
 
 The machine has q35's ACPI bridge hot-plug off, so its DSDT `_OSC`
 grants native hot-plug and the kernel commits it (ADR-0301). Two root
-ports have slots: 00:10.0 with an EDU at boot, 00:11.0 empty.
+ports have slots: 00:10.0 with an EDU at boot (`boot0`), 00:11.0 empty.
+The kernel's proof flavor holds a stand-in ownership claim on the boot
+EDU in its resource ledger, as a bound driver would.
 
-Once the kernel reports its slots ready, QMP `device_add` puts an EDU
-into the empty slot, which QEMU announces with Presence Detect Changed
-and an attention-button press. The kernel must wait out the five-second
-cancel window, power the slot, and read the EDU's ID. QMP `device_del`
-then presses the button again; the kernel must wait out the window, find
-the EDU unable to master the bus, power the slot off, and prove the
-removal (ADR-0239) once QEMU has detached it. QEMU's DEVICE_DELETED
-event must name the device, and QMP query-pci, asked while the kernel
-is still servicing its slots, must no longer list it.
+1. QMP `device_add` puts an EDU (`hp0`) into the empty slot. QEMU
+   announces it with Presence Detect Changed and an attention-button
+   press. The kernel must wait out the five-second cancel window, power
+   the slot, and read the EDU's ID.
+2. QMP `device_del hp0` presses the button again. The kernel must wait
+   out the window, find the EDU unowned and unable to master the bus,
+   and power the slot off. It must then prove the removal once QEMU has
+   detached the device.
+3. QMP `device_del boot0`. When the window ends the kernel must refuse
+   the power-off because the ledger holds the EDU. QMP `query-pci` must
+   still list `boot0` after the refusal. The proof's stand-in owner then
+   releases its claim.
+4. QMP `device_del boot0` again. Now the kernel must power the slot off
+   and prove the removal.
+
+QEMU's DEVICE_DELETED must name each device once, and `query-pci`, asked
+while the kernel is still servicing its slots, must list neither at the
+end.
 
 This is emulator evidence only. It says nothing about any physical
 hot-plug controller.
@@ -32,18 +44,26 @@ import time
 
 EDU_ID = "0x11e81234"
 ADD_SLOT = "00:11.0"
+OWNED_SLOT = "00:10.0"
 OSC_NATIVE = (
     "WOLFOS_ACPI_OSC bridge=\\_SB_.PCI0 seg=0 buses=0-255 query=1 support=0x11 requested=0x11"
     " status=0x1 granted=0x11 native_hotplug=1 commit_status=0x0 commit_granted=0x11 committed=1"
 )
-SLOTS = {"00:10.0": "On", "00:11.0": "Off"}
-EVENT = re.compile(r"^WOLFOS_PCIE_HOTPLUG bdf=([0-9a-f:.]+) event=([\w:]+)(?: id=(0x[0-9a-f]+))? t_ms=(\d+)$")
-SLOT = re.compile(r"^WOLFOS_PCIE_HOTPLUG_SLOT bdf=([0-9a-f:.]+) secondary=(\d+) state=(On|Off)$")
-DONE = re.compile(
-    r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) clock=([01])"
-    r" t_ms=(\d+) slot_written=(\d+)$"
+SLOTS = {"00:10.0": ("1", "1", "On", "1"), "00:11.0": ("2", "2", "Off", "0")}
+EVENT = re.compile(
+    r"^WOLFOS_PCIE_HOTPLUG bdf=([0-9a-f:.]+) event=([\w:]+)(?: id=(0x[0-9a-f]+))?(?: released=([01]))? t_ms=(\d+)$"
 )
-FAULTS = {"AddFailed", "RemoveRefused", "Surprise", "InsertAbandoned", "Cancelled", "PoweredOff"}
+SLOT = re.compile(
+    r"^WOLFOS_PCIE_HOTPLUG_SLOT bdf=([0-9a-f:.]+) secondary=(\d+) subordinate=(\d+) state=(On|Off) owner_claim=([01])$"
+)
+HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0"
+DONE = re.compile(
+    r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) owner_cycles=(\d+)"
+    r" held=([01]) clock=([01]) t_ms=(\d+) slot_written=(\d+)$"
+)
+FAULTS = {"AddFailed", "RemoveRefused:Busy", "Surprise", "InsertAbandoned", "Cancelled", "PoweredOff"}
+ADD_ORDER = ["InsertRequested", "Added", "RemoveRequested", "Removed"]
+OWNED_ORDER = ["RemoveRequested", "RemoveRefused:Owned", "OwnerReleased", "RemoveRequested", "Removed"]
 WINDOW_MS = 5000
 DEVICES = [
     "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off",
@@ -66,51 +86,65 @@ def device_listed(pci: list, qdev_id: str) -> bool:
     return any(walk(bus.get("devices", [])) for bus in pci)
 
 
-def validate(output: str, events: list[dict], code: int, listed_after: bool | None = False) -> list[str]:
-    """Every check that failed, by name; empty when the proof holds."""
+def validate(output: str, events: list[dict], code: int, listed: dict | None = None) -> list[str]:
+    """Every check that failed, by name; empty when the proof holds.
+    `listed` holds what query-pci said: whether boot0 was still listed
+    after the refusal, and whether boot0 or hp0 was listed at the end."""
+    listed = listed or {}
     lines = [line.strip() for line in output.splitlines()]
     failed = []
     if "WOLFOS_BOOT_OK" not in output:
         failed.append("boot")
     if OSC_NATIVE not in lines:
         failed.append("osc_committed")
-    slots = {m.group(1): m.group(3) for m in map(SLOT.match, lines) if m}
+    slots = {m.group(1): m.groups()[1:] for m in map(SLOT.match, lines) if m}
     if slots != SLOTS:
         failed.append(f"slots={slots}")
     if "WOLFOS_PCIE_HOTPLUG ready slots=2" not in lines:
         failed.append("ready")
-    unparsed = [line for line in lines if line.startswith("WOLFOS_PCIE_HOTPLUG bdf=") and not EVENT.match(line)]
+    unparsed = [line for line in lines if line.startswith("WOLFOS_PCIE_HOTPLUG bdf=")
+                and not EVENT.match(line) and line != HOLDER]
     if unparsed or any(line.startswith(("WOLFOS_PCIE_HOTPLUG_ERROR", "WOLFOS_PCIE_HOTPLUG refused")) for line in lines):
         failed.append(f"unexpected={unparsed}")
+    if lines.count(HOLDER) != 1:
+        failed.append("holder")
     seen = [m.groups() for m in map(EVENT.match, lines) if m]
-    if any(event in FAULTS or event.startswith("Stopped") for _, event, _, _ in seen):
+    if any(event in FAULTS or event.startswith("Stopped") for _, event, _, _, _ in seen):
         failed.append(f"fault_events={seen}")
-    on_slot = [(event, ident, int(t)) for bdf, event, ident, t in seen if bdf == ADD_SLOT]
-    order = [event for event, _, _ in on_slot]
-    if order != ["InsertRequested", "Added", "RemoveRequested", "Removed"]:
-        failed.append(f"order={order}")
-    else:
-        times = {event: t for event, _, t in on_slot}
-        if dict((event, ident) for event, ident, _ in on_slot)["Added"] != EDU_ID:
-            failed.append("added_id")
-        if times["Added"] - times["InsertRequested"] < WINDOW_MS:
-            failed.append("insert_window")
-        if times["Removed"] - times["RemoveRequested"] < WINDOW_MS:
-            failed.append("remove_window")
-    if any(bdf != ADD_SLOT for bdf, _, _, _ in seen):
+    if any(bdf not in (ADD_SLOT, OWNED_SLOT) for bdf, _, _, _, _ in seen):
         failed.append("other_slot_touched")
+    for slot, expected in ((ADD_SLOT, ADD_ORDER), (OWNED_SLOT, OWNED_ORDER)):
+        on_slot = [(event, ident, released, int(t)) for bdf, event, ident, released, t in seen if bdf == slot]
+        order = [event for event, _, _, _ in on_slot]
+        if order != expected:
+            failed.append(f"order {slot}={order}")
+            continue
+        times = [t for _, _, _, t in on_slot]
+        if slot == ADD_SLOT:
+            if on_slot[1][1] != EDU_ID:
+                failed.append("added_id")
+            if times[1] - times[0] < WINDOW_MS or times[3] - times[2] < WINDOW_MS:
+                failed.append("add_slot_windows")
+        else:
+            if on_slot[2][2] != "1":
+                failed.append("owner_released")
+            if times[1] - times[0] < WINDOW_MS or times[4] - times[3] < WINDOW_MS:
+                failed.append("owned_slot_windows")
     done = [m.groups() for m in map(DONE.match, lines) if m]
     if len(done) != 1:
         failed.append("done")
     else:
-        slots_n, added, removed, cycled, clock, _, written = done[0]
-        if (slots_n, added, removed, cycled, clock) != ("2", "1", "1", "1", "1") or int(written) == 0:
+        counts, written = done[0][:7], done[0][8]
+        if counts != ("2", "1", "2", "1", "1", "0", "1") or int(written) == 0:
             failed.append(f"done={done[0]}")
-    deleted = [e for e in events if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == "hp0"]
-    if len(deleted) != 1:
-        failed.append("device_deleted")
-    if listed_after is not False:
-        failed.append(f"query_pci_after_removal={listed_after}")
+    for device in ("hp0", "boot0"):
+        deleted = [e for e in events
+                   if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
+        if len(deleted) != 1:
+            failed.append(f"device_deleted_{device}")
+    expected_listed = {"boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False}
+    if listed != expected_listed:
+        failed.append(f"query_pci={listed}")
     if code != 33:
         failed.append(f"exit={code}")
     return failed
@@ -169,6 +203,42 @@ def wait_for(log: pathlib.Path, text: str, deadline: float) -> bool:
     return False
 
 
+def delete_again(qmp: Qmp, qdev_id: str, deadline: float) -> None:
+    """device_del once QEMU no longer counts an earlier request for the
+    same device as in progress (it lets one expire after five seconds)."""
+    while True:
+        try:
+            qmp.execute("device_del", {"id": qdev_id})
+            return
+        except RuntimeError as error:
+            if "already in the process of unplug" not in str(error) or time.monotonic() > deadline:
+                raise
+            time.sleep(0.5)
+
+
+def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | None:
+    """Run the four steps; the first one that did not happen, if any."""
+    if not wait_for(log, "WOLFOS_PCIE_HOTPLUG ready slots=", deadline):
+        return "the kernel never reported its slots ready"
+    qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
+    if not wait_for(log, f"bdf={ADD_SLOT} event=Added", deadline):
+        return "the hot-added EDU was never reported"
+    qmp.execute("device_del", {"id": "hp0"})
+    if not wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
+        return "the hot-added EDU was never removed"
+    qmp.execute("device_del", {"id": "boot0"})
+    if not wait_for(log, f"bdf={OWNED_SLOT} event=OwnerReleased", deadline):
+        return "the owned EDU's removal was never refused and released"
+    listed["boot0_after_refusal"] = device_listed(qmp.execute("query-pci")["return"], "boot0")
+    delete_again(qmp, "boot0", deadline)
+    if not wait_for(log, f"bdf={OWNED_SLOT} event=Removed", deadline):
+        return "the released EDU was never removed"
+    pci = qmp.execute("query-pci")["return"]
+    listed["boot0_at_end"] = device_listed(pci, "boot0")
+    listed["hp0_at_end"] = device_listed(pci, "hp0")
+    return None
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: pcie_hotplug_smoke.py path/to/wolfos-pcie-hotplug.iso")
@@ -190,24 +260,13 @@ def main() -> int:
             "-qmp", f"unix:{qmp_path},server=on,wait=on",
         ]
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        deadline = time.monotonic() + 90
+        deadline = time.monotonic() + 120
         problem = None
         qmp = None
-        listed_after = None
+        listed: dict = {}
         try:
             qmp = Qmp(qmp_path, deadline)
-            if not wait_for(log, "WOLFOS_PCIE_HOTPLUG ready slots=", deadline):
-                problem = "the kernel never reported its slots ready"
-            else:
-                qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
-                if not wait_for(log, f"bdf={ADD_SLOT} event=Added", deadline):
-                    problem = "the hot-added EDU was never reported"
-                else:
-                    qmp.execute("device_del", {"id": "hp0"})
-                    # The kernel keeps servicing its slots for a second
-                    # after the removal, so QEMU is still up to answer.
-                    if wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
-                        listed_after = device_listed(qmp.execute("query-pci")["return"], "hp0")
+            problem = drive(qmp, log, deadline, listed)
             qmp.drain(deadline)
             _, stderr = process.communicate(timeout=max(1.0, deadline - time.monotonic()))
         except (TimeoutError, socket.timeout, subprocess.TimeoutExpired, RuntimeError, OSError) as error:
@@ -219,7 +278,8 @@ def main() -> int:
         events = qmp.events if qmp else []
         for event in events:
             print(f"QMP {json.dumps(event, sort_keys=True)}")
-        failed = validate(output, events, process.returncode, listed_after)
+        print(f"QUERY_PCI {json.dumps(listed, sort_keys=True)}")
+        failed = validate(output, events, process.returncode, listed)
         if problem:
             failed.insert(0, problem)
         if failed:
@@ -227,9 +287,10 @@ def main() -> int:
             print(f"FAIL: {failed}")
             return 1
     print("PASS: under the committed _OSC grant the kernel serviced q35's native slots: a hot-added EDU"
-          " was powered on and identified only after the five-second cancel window, and a removal"
-          " request powered the slot off only after the window, with the EDU unable to master the bus;"
-          " removal was proven from the slot and link registers once QEMU detached the device"
+          " was powered on and identified after the five-second cancel window and powered off after it,"
+          " with removal proven once QEMU detached it; a removal request for an EDU the kernel's resource"
+          " ledger held was refused after the window with QEMU still listing it, and once the claim was"
+          " released a second request powered the slot off and proved the removal"
           " (QEMU only; no physical hot-plug hardware).")
     return 0
 

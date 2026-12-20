@@ -1529,6 +1529,16 @@ impl HardwareResource {
     }
 }
 
+/// Why a function below a slot is not free to lose power (ADR-0310).
+#[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SlotHolder {
+    /// This function holds a live claim of its own.
+    Owner(PciLocation),
+    /// `owner` holds this function quiesced as a group peer.
+    QuiescedPeer { owner: PciLocation, peer: PciLocation },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ResourceClaim {
     owner: PciLocation,
@@ -1662,6 +1672,31 @@ impl<const N: usize> ResourceLedger<N> {
     /// True while any live claim in this ledger belongs to `owner`.
     pub(crate) fn holds_any(&self, owner: PciLocation) -> bool {
         self.claims.iter().flatten().any(|claim| claim.owner == owner)
+    }
+
+    /// The first live claim that ties a function on `segment` with a
+    /// bus in `first_bus..=last_bus` to a driver (ADR-0310): a claim that
+    /// function makes, or a `QuiescedFunction` claim another owner holds
+    /// for it. `None` only when no live claim touches the range. The
+    /// native slot service powers a slot off only on `None` for every bus
+    /// below it.
+    #[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+    pub(crate) fn holder_below(&self, segment: u16, first_bus: u8, last_bus: u8) -> Option<SlotHolder> {
+        let below = |location: PciLocation| {
+            location.segment == segment && (first_bus..=last_bus).contains(&location.bus)
+        };
+        self.claims.iter().flatten().find_map(|claim| {
+            if below(claim.owner) {
+                return Some(SlotHolder::Owner(claim.owner));
+            }
+            match claim.resource {
+                HardwareResource::QuiescedFunction { segment, bus, device, function } => {
+                    let peer = PciLocation { segment, bus, device, function };
+                    below(peer).then_some(SlotHolder::QuiescedPeer { owner: claim.owner, peer })
+                }
+                _ => None,
+            }
+        })
     }
 
     /// True while `owner` holds a live `QuiescedFunction` claim for
@@ -3569,5 +3604,37 @@ mod tests {
             transaction.record_applied(InitStep::DeviceQuiesced),
             Err(DriverError::SignatureUnverified),
         );
+    }
+
+    #[test]
+    fn a_slot_is_held_by_any_claim_below_it_and_by_a_quiesced_peer_below_it() {
+        let below = |bus: u8, device: u8, function: u8| PciLocation { segment: 0, bus, device, function };
+        let mut ledger = ResourceLedger::<8>::new();
+        assert_eq!(ledger.holder_below(0, 2, 4), None);
+        // A claim on another segment or outside the range does not hold it.
+        let other_segment = PciLocation { segment: 1, ..below(3, 0, 0) };
+        let far = ledger.claim(other_segment, HardwareResource::Interrupt { vector: 0x50 }).unwrap();
+        let above = ledger.claim(below(1, 0, 0), HardwareResource::Interrupt { vector: 0x51 }).unwrap();
+        let after = ledger.claim(below(5, 0, 0), HardwareResource::Interrupt { vector: 0x52 }).unwrap();
+        assert_eq!(ledger.holder_below(0, 2, 4), None);
+        // Any function, any device, any bus of the range.
+        for owner in [below(2, 0, 0), below(4, 31, 7), below(3, 5, 2)] {
+            let lease = ledger.claim(owner, HardwareResource::Memory { base: 0x1000, length: 0x100 }).unwrap();
+            assert_eq!(ledger.holder_below(0, 2, 4), Some(SlotHolder::Owner(owner)));
+            ledger.release(lease).unwrap();
+            assert_eq!(ledger.holder_below(0, 2, 4), None);
+        }
+        // An owner outside the slot holding a function inside it quiesced.
+        let peer = below(3, 0, 1);
+        let hold = ledger
+            .claim(below(1, 0, 0), HardwareResource::QuiescedFunction { segment: 0, bus: 3, device: 0, function: 1 })
+            .unwrap();
+        assert_eq!(ledger.holder_below(0, 2, 4), Some(SlotHolder::QuiescedPeer { owner: below(1, 0, 0), peer }));
+        assert_eq!(ledger.holder_below(0, 4, 4), None);
+        ledger.release(hold).unwrap();
+        for lease in [far, above, after] {
+            ledger.release(lease).unwrap();
+        }
+        assert_eq!(ledger.holder_below(0, 0, 255), None);
     }
 }

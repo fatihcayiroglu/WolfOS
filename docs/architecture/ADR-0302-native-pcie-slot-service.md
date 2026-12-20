@@ -1,6 +1,6 @@
 # ADR-0302: Native PCI Express slot service
 
-Status: Accepted (draft PR; host tests; QEMU evidence only once the PR's CI run passes; no physical hardware evidence)
+Status: Accepted (merged in #609; QEMU and host evidence; no physical hardware evidence). Ownership gate and full bus range: ADR-0310.
 
 ## Context
 
