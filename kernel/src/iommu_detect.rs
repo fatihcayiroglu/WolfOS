@@ -31,9 +31,6 @@ use crate::{pmm, serial};
 /// Dedicated detection slot; distinct from every smoke and LAPIC slot.
 pub const DETECT_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0010_0000;
 const PAGE_BYTES: u64 = 4096;
-const VTD_PROBE_BYTES: u64 = PAGE_BYTES;
-/// AMD-Vi status lives at 0x2020, so three pages cover every probed register.
-const AMDVI_PROBE_BYTES: u64 = 3 * PAGE_BYTES;
 const DEFAULT_PHYSICAL_ADDRESS_WIDTH: u8 = 36;
 
 /// Physical address width reported by CPUID 0x8000_0008 (36 if absent).
@@ -131,11 +128,8 @@ fn read_unit(
     entries: &[&Entry],
     backend: FirmwareIommuBackend,
     unit: DeclaredUnit,
+    bytes: u64,
 ) -> Option<UnitOutcome> {
-    let bytes = match backend {
-        FirmwareIommuBackend::IntelVtd => VTD_PROBE_BYTES,
-        _ => AMDVI_PROBE_BYTES,
-    };
     if unit.register_base == 0 || !unit.register_base.is_multiple_of(PAGE_BYTES) {
         return Some(UnitOutcome::Rejected("unaligned_register_base"));
     }
@@ -300,8 +294,21 @@ pub fn detect(
                 units.conflicting_repeats(),
             ));
             detection.record_rejected();
-        } else if !probe_units(hhdm, entries, &mut detection, units) {
-            return Err(());
+        } else {
+            match crate::iommu_probe_plan::preflight(backend, units, cpu_physical_address_width()) {
+                Ok(bytes) => {
+                    if !probe_units(hhdm, entries, &mut detection, units, bytes) {
+                        return Err(());
+                    }
+                }
+                Err(refusal) => {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_IOMMU_UNIT_REJECT backend={} reason={} preflight=1 iommu_enabled=0 dma=0\n",
+                        backend.name(), refusal.reason(),
+                    ));
+                    detection.record_rejected();
+                }
+            }
         }
     }
     serial::write_fmt(format_args!(
@@ -322,6 +329,7 @@ fn probe_units(
     entries: &[&Entry],
     detection: &mut IommuDetection,
     units: &DeclaredUnits,
+    bytes: u64,
 ) -> bool {
     let backend = detection.backend();
     if x86_64::instructions::interrupts::are_enabled() {
@@ -344,7 +352,7 @@ fn probe_units(
     };
 
     for (index, unit) in units.iter().enumerate() {
-        let Some(outcome) = read_unit(&mut mapper, hhdm, entries, backend, unit) else {
+        let Some(outcome) = read_unit(&mut mapper, hhdm, entries, backend, unit, bytes) else {
             serial::write_line("WOLFOS_IOMMU_DETECT_ERROR mapping_rollback");
             return false;
         };

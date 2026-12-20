@@ -1,0 +1,60 @@
+name: WolfOS compiler warning audit
+# A bounded compiler-only comparison for the staged DMA workstream.
+# It neither repeats the emulator suite nor changes P0 acceptance.
+on:
+  pull_request:
+    paths:
+      - 'scripts/compiler_warning_audit.py'
+      - 'scripts/test_compiler_warning_audit.py'
+      - '.github/workflows/compiler-warning-audit.yml'
+      - 'kernel/src/iommu*.rs'
+      - 'kernel/src/dma_protection.rs'
+      - 'kernel/src/amdvi*.rs'
+      - 'kernel/src/vtd*.rs'
+      - 'kernel/src/main.rs'
+      - 'kernel/src/driver_security.rs'
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Base commit SHA or ref (same repository)
+        required: true
+        type: string
+      head:
+        description: Head commit SHA or ref (same repository)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wolfos-warning-audit-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Test diagnostic comparison
+        run: python3 -m unittest discover -s scripts -p test_compiler_warning_audit.py
+      - name: Compare ordinary and forced dead-code diagnostics on DMA configurations
+        env:
+          AUDIT_BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+          AUDIT_HEAD: ${{ github.event.pull_request.head.sha || inputs.head }}
+        run: |
+          python3 scripts/compiler_warning_audit.py --base "$AUDIT_BASE" --head "$AUDIT_HEAD"
+      - name: Preserve compact diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiler-warning-audit
+          path: out/compiler-warning-audit.json
+          if-no-files-found: warn
