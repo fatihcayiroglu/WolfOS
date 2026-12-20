@@ -187,7 +187,7 @@ fn config_select(bus: u8,slot: u8,function: u8,offset: u8) -> u32 {
         | (u32::from(offset) & 0xfc)
 }
 
-#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke"))]
+#[cfg(any(feature = "qemu-virtio-gpu-bar-size-smoke", feature = "qemu-qxl-rom-smoke", feature = "pcie-hotplug-smoke"))]
 fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
     // Dedicated QEMU-only BAR-size test. Never exported to regular PCI
     // discovery or enabled for physical hardware.
@@ -206,6 +206,18 @@ fn write_config_u32(bus:u8,slot:u8,function:u8,offset:u8,value:u32) {
 /// so Slot Status' write-one-to-clear bits are written only when they
 /// are the target. Same constraints as [`read_u32`]: BSP only,
 /// interrupts disabled.
+/// Resource assignment for a hot-added function (ADR-0311): a 32-bit
+/// write of one BAR dword in the first 256 bytes. Same constraints as
+/// [`read_u32`]: BSP only, interrupts disabled. Only dword-aligned BAR
+/// offsets of a header type 0 function are written.
+#[cfg(feature = "pcie-hotplug-smoke")]
+pub(crate) fn legacy_write_bar(address: PciAddress, offset: u8, value: u32) {
+    if !(0x10..=0x24).contains(&offset) || offset & 3 != 0 {
+        return;
+    }
+    write_config_u32(address.bus, address.device, address.function, offset, value);
+}
+
 #[cfg(feature = "pcie-hotplug-smoke")]
 pub(crate) fn legacy_write_u16(address: PciAddress, offset: u8, value: u16) {
     if offset & 1 != 0 {

@@ -426,6 +426,99 @@ mod hotplug {
         freed_removed: bool,
     }
 
+    /// Give a hot-added function 0 on `bus` address space (ADR-0311), with
+    /// its decoding and bus mastering found off: size its BARs, place
+    /// them inside the windows `port` forwards, write and read them back,
+    /// and turn memory decode on. Then read the dword at BAR0 through the
+    /// kernel's read-only BAR window. Refuses, with everything restored,
+    /// when any other function answers below the port, when a BAR is
+    /// malformed or does not fit, or when a read-back differs.
+    fn assign(
+        config: &KernelPciConfig<'_>,
+        port: PciAddress,
+        secondary: u8,
+        subordinate: u8,
+    ) -> Result<(usize, u64, u64, u32), &'static str> {
+        use super::super::pci_resources::{bar_values, bridge_windows, place, size_bars, BarKind, BARS};
+        let function = PciAddress { bus: secondary, device: 0, function: 0 };
+        for bus in secondary..=subordinate {
+            for device in 0..32u8 {
+                for index in 0..8u8 {
+                    let other = PciAddress { bus, device, function: index };
+                    if other != function && pci::legacy_read_u32(other, 0x00) != u32::MAX {
+                        return Err("OtherFunctions");
+                    }
+                }
+            }
+        }
+        if (pci::legacy_read_u32(function, 0x0c) >> 16) & 0x7f != 0 {
+            return Err("NotEndpoint");
+        }
+        let command = pci::legacy_read_u32(function, 0x04) & 0xffff;
+        if command & 0x7 != 0 {
+            return Err("AlreadyDecoding");
+        }
+        let mut original = [0u32; BARS];
+        let mut probed = [0u32; BARS];
+        for (index, (low, mask)) in original.iter_mut().zip(probed.iter_mut()).enumerate() {
+            let offset = 0x10 + 4 * index as u8;
+            *low = pci::legacy_read_u32(function, offset);
+            pci::legacy_write_bar(function, offset, u32::MAX);
+            *mask = pci::legacy_read_u32(function, offset);
+            pci::legacy_write_bar(function, offset, *low);
+        }
+        let restore = |original: &[u32; BARS]| {
+            for (index, low) in original.iter().enumerate() {
+                pci::legacy_write_bar(function, 0x10 + 4 * index as u8, *low);
+            }
+        };
+        let bars = size_bars(original, probed).map_err(|_| "Malformed")?;
+        let windows = bridge_windows(
+            pci::legacy_read_u32(port, 0x1c),
+            pci::legacy_read_u32(port, 0x20),
+            pci::legacy_read_u32(port, 0x24),
+            pci::legacy_read_u32(port, 0x28),
+            pci::legacy_read_u32(port, 0x2c),
+            pci::legacy_read_u32(port, 0x30),
+        );
+        let placement = place(&bars, &windows, &[]).map_err(|_| "DoesNotFit")?;
+        let mut memory = false;
+        for bar in bars.iter().flatten() {
+            let Some(address) = placement.address[usize::from(bar.index)] else { continue };
+            let offset = 0x10 + 4 * bar.index;
+            let (low, high) = bar_values(bar, address, original[usize::from(bar.index)]);
+            pci::legacy_write_bar(function, offset, low);
+            if let Some(high) = high {
+                pci::legacy_write_bar(function, offset + 4, high);
+            }
+            let back_high = high.map(|_| pci::legacy_read_u32(function, offset + 4));
+            if pci::legacy_read_u32(function, offset) != low || back_high != high {
+                restore(&original);
+                return Err("ReadBackDiffers");
+            }
+            memory |= bar.kind != BarKind::Io;
+        }
+        let Some(first) = bars.iter().flatten().find(|bar| bar.kind != BarKind::Io) else {
+            restore(&original);
+            return Err("NoMemoryBar");
+        };
+        if !memory {
+            restore(&original);
+            return Err("NoMemoryBar");
+        }
+        // Memory decode only: I/O decode stays off whether or not an I/O
+        // BAR was placed, and bus mastering stays off.
+        pci::legacy_write_u16(function, 0x04, (command as u16) | 0x2);
+        if pci::legacy_read_u32(function, 0x04) & 0x7 != 0x2 {
+            pci::legacy_write_u16(function, 0x04, command as u16);
+            restore(&original);
+            return Err("CommandReadBackDiffers");
+        }
+        let base = placement.address[usize::from(first.index)].unwrap_or(0);
+        let register = crate::bar_window::read_u32(config.hhdm, config.entries, base).map_err(|_| "BarWindow")?;
+        Ok((usize::from(first.index), base, first.size, register))
+    }
+
     /// The first memory BAR's base of function 0 on `bus`, if it has one.
     fn bar0_memory(config: &KernelPciConfig<'_>, bus: u8) -> Option<u64> {
         let low = config.read_u32(0, bus, 0, 0, 0x10);
@@ -542,6 +635,15 @@ mod hotplug {
                         serial::write_fmt(format_args!(
                             "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event=Added id={id:#010x} t_ms={now}\n",
                         ));
+                        let secondary = serviced.secondary;
+                        match assign(config, serviced.port.port, secondary, serviced.subordinate) {
+                            Ok((bar, base, size, register)) => serial::write_fmt(format_args!(
+                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 bar={bar} base={base:#x} size={size:#x} decode=mem master=0 reg0={register:#010x}\n",
+                            )),
+                            Err(reason) => serial::write_fmt(format_args!(
+                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 refused={reason}\n",
+                            )),
+                        }
                         continue;
                     }
                     SlotReport::Removed => {
