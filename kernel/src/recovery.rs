@@ -406,11 +406,11 @@ fn catalog(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Wri
     let done = files.catalog_in(view, &mut |item| {
         if !valid || written.is_err() { return; }
         match item {
-            CatalogItem::Begin(gen) if generation.is_none() && gen != 0 => {
-                generation = Some(gen);
+            CatalogItem::Begin(committed_generation) if generation.is_none() && committed_generation != 0 => {
+                generation = Some(committed_generation);
                 crc = catalog_crc(crc, &[u8::from(view == DataView::Previous)]);
-                crc = catalog_crc(crc, &gen.to_le_bytes());
-                written = writeln!(out, "WOLF_CATALOG_BEGIN view={selected} generation={gen}");
+                crc = catalog_crc(crc, &committed_generation.to_le_bytes());
+                written = writeln!(out, "WOLF_CATALOG_BEGIN view={selected} generation={committed_generation}");
             }
             CatalogItem::File { path, size, crc: committed } if generation.is_some()
                 && !path.is_empty() && path.len() <= MAX_PATH_BYTES
@@ -434,8 +434,8 @@ fn catalog(files: Option<&mut dyn UserFiles>, view: DataView, out: &mut impl Wri
     });
     written?;
     match done {
-        Ok(gen) if valid && generation == Some(gen) =>
-            writeln!(out, "WOLF_CATALOG_END generation={gen} files={count} bytes={total} crc={:08x}", !crc),
+        Ok(committed_generation) if valid && generation == Some(committed_generation) =>
+            writeln!(out, "WOLF_CATALOG_END generation={committed_generation} files={count} bytes={total} crc={:08x}", !crc),
         _ if generation.is_some() => writeln!(out, "WOLF_CATALOG_ABORT discard incomplete metadata"),
         Err(error) => files_error(error, view, out),
         Ok(_) => writeln!(out, "WOLF_CATALOG_ABORT discard incomplete metadata"),

@@ -331,7 +331,7 @@ fn report_windows(
 #[cfg(feature = "pcie-hotplug-smoke")]
 mod hotplug {
     use super::super::group_audit::{
-        function_removal, port_slot_capability, port_slot_evidence, slot_functions_quiet, FunctionRemoval,
+        card_removed, port_slot_capability, port_slot_evidence, slot_functions_quiet,
         NativeHotplugGrant, PciConfigRead,
     };
     use super::super::pcie_acs::{LinkActivity, SlotEvidence};
@@ -349,8 +349,12 @@ mod hotplug {
     const LEDGER_CLAIMS: usize = 8;
     /// Polling period, in PIT periods of one millisecond.
     const STEP_MS: u32 = 10;
-    /// How long the proof services its slots.
-    const BUDGET_MS: u64 = 60_000;
+    /// How long the proof services its slots: three button windows on
+    /// the empty slot and two on the owned one, with room for QEMU.
+    const BUDGET_MS: u64 = 75_000;
+    /// The stand-in DMA domain an empty slot's former owner holds
+    /// (ADR-0314). Only the proof's own ledger ever sees it.
+    const STALE_DOMAIN: u16 = 0x0314;
     /// How long it keeps servicing them once a device has been added
     /// and removed, so that a late event on any slot is still seen.
     const SETTLE_MS: u64 = 1000;
@@ -416,8 +420,8 @@ mod hotplug {
             (id != u32::MAX && !matches!(vendor, 0x0000 | 0x0001 | 0xffff)).then_some(id)
         }
         fn removed(&mut self) -> bool {
-            let location = PciLocation { segment: 0, bus: self.secondary, device: 0, function: 0 };
-            function_removal(self.config, location, self.grant.as_ref()) == FunctionRemoval::Removed
+            // Every function of the card, not only function 0 (ADR-0315).
+            card_removed(self.config, 0, self.secondary, self.grant.as_ref())
         }
     }
 
@@ -427,6 +431,8 @@ mod hotplug {
             SlotReport::RemoveRequested => "RemoveRequested",
             SlotReport::Cancelled => "Cancelled",
             SlotReport::InsertAbandoned => "InsertAbandoned",
+            SlotReport::InsertRefused(Refusal::Owned) => "InsertRefused:Owned",
+            SlotReport::InsertRefused(Refusal::Busy) => "InsertRefused:Busy",
             SlotReport::Added(_) => "Added",
             SlotReport::AddFailed => "AddFailed",
             SlotReport::RemoveRefused(Refusal::Owned) => "RemoveRefused:Owned",
@@ -450,64 +456,83 @@ mod hotplug {
         secondary: u8,
         subordinate: u8,
         slot: Slot,
-        /// The stand-in claim on the boot-time function's BAR0, made in
-        /// place of a driver (ADR-0310); released only after the slot
-        /// service refused to power the slot off under it.
+        /// The stand-in claim below the slot, made in place of a driver:
+        /// on a slot up at boot, the function's BAR0 (ADR-0310); on an
+        /// empty slot, the DMA domain a driver would still hold for a card
+        /// pulled from it without warning (ADR-0314). Released only after
+        /// the slot service refused a power-off or a power-on under it.
         lease: Option<ResourceLease>,
-        /// The claim existed when a power-off was refused for ownership.
+        /// The claim existed when a request was refused for ownership.
         refused_owned: bool,
         /// After that refusal and the release, the slot was removed.
         freed_removed: bool,
     }
 
-    /// Give a hot-added function 0 on `bus` address space (ADR-0311), with
-    /// its decoding and bus mastering found off: size its BARs, place
-    /// them inside the windows `port` forwards, write and read them back,
-    /// and turn memory decode on. Then read the dword at BAR0 through the
-    /// kernel's read-only BAR window. Refuses, with everything restored,
-    /// when any other function answers below the port, when a BAR is
-    /// malformed or does not fit, or when a read-back differs.
+    /// What [`assign`] gave one function.
+    #[derive(Clone, Copy)]
+    struct Assigned {
+        function: u8,
+        bar: usize,
+        base: u64,
+        size: u64,
+        register: u32,
+        aperture: Aperture,
+    }
+
+    /// What [`assign`] did, or the function it stopped at and why.
+    type Assignment = Result<([Option<Assigned>; 8], usize), (u8, &'static str)>;
+
+    /// Give the functions of a hot-added card on `secondary` address
+    /// space (ADR-0311), with their decoding and bus mastering found off:
+    /// function 0 and, when its header says it is multi-function, every
+    /// other function of device 0 that answers (ADR-0315). Size their
+    /// BARs, place them inside the windows `port` forwards and clear of
+    /// each other, write and read them back, and turn memory decode on.
+    /// Then read each function's first memory BAR's first dword through
+    /// the kernel's read-only BAR window. Refuses, with every function
+    /// restored, when any other device or bus answers below the port,
+    /// when a function is not an endpoint, when a BAR is malformed or
+    /// does not fit, or when a read-back differs.
     fn assign(
         config: &KernelPciConfig<'_>,
         port: PciAddress,
         secondary: u8,
         subordinate: u8,
         apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
-    ) -> Result<(usize, u64, u64, u32, Aperture), &'static str> {
-        use super::super::pci_resources::{bar_values, bridge_windows, place, size_bars, BarKind, BARS};
-        let function = PciAddress { bus: secondary, device: 0, function: 0 };
+    ) -> Assignment {
+        use super::super::pci_resources::{bar_values, bridge_windows, place, size_bars, BarKind, Window, BARS};
+        let at = |function: u8| PciAddress { bus: secondary, device: 0, function };
+        let header = pci::legacy_read_u32(at(0), 0x0c);
+        if pci::legacy_read_u32(at(0), 0x00) == u32::MAX || header == u32::MAX {
+            return Err((0, "Gone"));
+        }
+        let multi = (header >> 16) & 0x80 != 0;
+        let mut present = [false; 8];
         for bus in secondary..=subordinate {
             for device in 0..32u8 {
                 for index in 0..8u8 {
                     let other = PciAddress { bus, device, function: index };
-                    if other != function && pci::legacy_read_u32(other, 0x00) != u32::MAX {
-                        return Err("OtherFunctions");
+                    if pci::legacy_read_u32(other, 0x00) == u32::MAX {
+                        continue;
                     }
+                    if bus != secondary || device != 0 || (index != 0 && !multi) {
+                        return Err((index, "OtherFunctions"));
+                    }
+                    present[usize::from(index)] = true;
                 }
             }
         }
-        if (pci::legacy_read_u32(function, 0x0c) >> 16) & 0x7f != 0 {
-            return Err("NotEndpoint");
-        }
-        let command = pci::legacy_read_u32(function, 0x04) & 0xffff;
-        if command & 0x7 != 0 {
-            return Err("AlreadyDecoding");
-        }
-        let mut original = [0u32; BARS];
-        let mut probed = [0u32; BARS];
-        for (index, (low, mask)) in original.iter_mut().zip(probed.iter_mut()).enumerate() {
-            let offset = 0x10 + 4 * index as u8;
-            *low = pci::legacy_read_u32(function, offset);
-            pci::legacy_write_bar(function, offset, u32::MAX);
-            *mask = pci::legacy_read_u32(function, offset);
-            pci::legacy_write_bar(function, offset, *low);
-        }
-        let restore = |original: &[u32; BARS]| {
-            for (index, low) in original.iter().enumerate() {
-                pci::legacy_write_bar(function, 0x10 + 4 * index as u8, *low);
+        let mut commands = [0u32; 8];
+        for function in (0..8u8).filter(|f| present[usize::from(*f)]) {
+            if (pci::legacy_read_u32(at(function), 0x0c) >> 16) & 0x7f != 0 {
+                return Err((function, "NotEndpoint"));
             }
-        };
-        let bars = size_bars(original, probed).map_err(|_| "Malformed")?;
+            let command = pci::legacy_read_u32(at(function), 0x04) & 0xffff;
+            if command & 0x7 != 0 {
+                return Err((function, "AlreadyDecoding"));
+            }
+            commands[usize::from(function)] = command;
+        }
         let windows = bridge_windows(
             pci::legacy_read_u32(port, 0x1c),
             pci::legacy_read_u32(port, 0x20),
@@ -520,7 +545,7 @@ mod hotplug {
         // bridge's `_CRS` declares it forwards (ADR-0312); a window the
         // firmware does not back is not address space to hand out.
         let Some(apertures) = apertures else {
-            return Err("NoHostApertures");
+            return Err((0, "NoHostApertures"));
         };
         for (window, kind) in [
             (windows.memory, ApertureKind::Memory),
@@ -530,56 +555,111 @@ mod hotplug {
             if let Some(window) = window
                 && !inside_apertures(&apertures, kind, window.base, window.limit)
             {
-                return Err("WindowOutsideHostBridge");
+                return Err((0, "WindowOutsideHostBridge"));
             }
         }
-        let placement = place(&bars, &windows, &[]).map_err(|_| "DoesNotFit")?;
-        let mut memory = false;
-        for bar in bars.iter().flatten() {
-            let Some(address) = placement.address[usize::from(bar.index)] else { continue };
-            let offset = 0x10 + 4 * bar.index;
-            let (low, high) = bar_values(bar, address, original[usize::from(bar.index)]);
-            pci::legacy_write_bar(function, offset, low);
-            if let Some(high) = high {
-                pci::legacy_write_bar(function, offset + 4, high);
+        // Each function's BARs as found, for putting everything back.
+        let mut originals = [[0u32; BARS]; 8];
+        let mut touched = [false; 8];
+        let restore_all = |originals: &[[u32; BARS]; 8], touched: &[bool; 8], commands: &[u32; 8]| {
+            for function in (0..8u8).filter(|f| touched[usize::from(*f)]) {
+                pci::legacy_write_u16(at(function), 0x04, commands[usize::from(function)] as u16);
+                for (index, low) in originals[usize::from(function)].iter().enumerate() {
+                    pci::legacy_write_bar(at(function), 0x10 + 4 * index as u8, *low);
+                }
             }
-            let back_high = high.map(|_| pci::legacy_read_u32(function, offset + 4));
-            if pci::legacy_read_u32(function, offset) != low || back_high != high {
-                restore(&original);
-                return Err("ReadBackDiffers");
-            }
-            memory |= bar.kind != BarKind::Io;
-        }
-        let Some(first) = bars.iter().flatten().find(|bar| bar.kind != BarKind::Io) else {
-            restore(&original);
-            return Err("NoMemoryBar");
         };
-        if !memory {
-            restore(&original);
-            return Err("NoMemoryBar");
-        }
-        // Memory decode only: I/O decode stays off whether or not an I/O
-        // BAR was placed, and bus mastering stays off.
-        pci::legacy_write_u16(function, 0x04, (command as u16) | 0x2);
-        if pci::legacy_read_u32(function, 0x04) & 0x7 != 0x2 {
-            pci::legacy_write_u16(function, 0x04, command as u16);
-            restore(&original);
-            return Err("CommandReadBackDiffers");
-        }
-        let base = placement.address[usize::from(first.index)].unwrap_or(0);
-        let end = base + (first.size - 1);
-        let Some(aperture) = apertures
-            .iter()
-            .flatten()
-            .find(|a| a.kind == ApertureKind::Memory && a.min <= base && end <= a.max)
-            .copied()
-        else {
-            pci::legacy_write_u16(function, 0x04, command as u16);
-            restore(&original);
-            return Err("BarOutsideHostBridge");
+        let fail = |function: u8, reason: &'static str, originals: &[[u32; BARS]; 8], touched: &[bool; 8]| {
+            restore_all(originals, touched, &commands);
+            Err((function, reason))
         };
-        let register = crate::bar_window::read_u32(config.hhdm, config.entries, base).map_err(|_| "BarWindow")?;
-        Ok((usize::from(first.index), base, first.size, register, aperture))
+        let mut used = [Window { base: 0, limit: 0 }; 8 * BARS];
+        let mut used_count = 0usize;
+        let mut assigned: [Option<Assigned>; 8] = [None; 8];
+        let mut count = 0usize;
+        for function in (0..8u8).filter(|f| present[usize::from(*f)]) {
+            let address = at(function);
+            let original = &mut originals[usize::from(function)];
+            let mut probed = [0u32; BARS];
+            touched[usize::from(function)] = true;
+            for (index, (low, mask)) in original.iter_mut().zip(probed.iter_mut()).enumerate() {
+                let offset = 0x10 + 4 * index as u8;
+                *low = pci::legacy_read_u32(address, offset);
+                pci::legacy_write_bar(address, offset, u32::MAX);
+                *mask = pci::legacy_read_u32(address, offset);
+                pci::legacy_write_bar(address, offset, *low);
+            }
+            let Ok(bars) = size_bars(*original, probed) else {
+                return fail(function, "Malformed", &originals, &touched);
+            };
+            let Ok(placement) = place(&bars, &windows, &used[..used_count]) else {
+                return fail(function, "DoesNotFit", &originals, &touched);
+            };
+            let mut memory = false;
+            for bar in bars.iter().flatten() {
+                let Some(base) = placement.address[usize::from(bar.index)] else { continue };
+                let offset = 0x10 + 4 * bar.index;
+                let (low, high) = bar_values(bar, base, originals[usize::from(function)][usize::from(bar.index)]);
+                pci::legacy_write_bar(address, offset, low);
+                if let Some(high) = high {
+                    pci::legacy_write_bar(address, offset + 4, high);
+                }
+                let back_high = high.map(|_| pci::legacy_read_u32(address, offset + 4));
+                if pci::legacy_read_u32(address, offset) != low || back_high != high {
+                    return fail(function, "ReadBackDiffers", &originals, &touched);
+                }
+                used[used_count] = Window { base, limit: base + (bar.size - 1) };
+                used_count += 1;
+                memory |= bar.kind != BarKind::Io;
+            }
+            let first = bars.iter().flatten().find(|bar| bar.kind != BarKind::Io);
+            let (Some(first), true) = (first, memory) else {
+                return fail(function, "NoMemoryBar", &originals, &touched);
+            };
+            // Memory decode only: I/O decode stays off whether or not an
+            // I/O BAR was placed, and bus mastering stays off.
+            let command = commands[usize::from(function)];
+            pci::legacy_write_u16(address, 0x04, (command as u16) | 0x2);
+            if pci::legacy_read_u32(address, 0x04) & 0x7 != 0x2 {
+                return fail(function, "CommandReadBackDiffers", &originals, &touched);
+            }
+            let base = placement.address[usize::from(first.index)].unwrap_or(0);
+            let end = base + (first.size - 1);
+            let Some(aperture) = apertures
+                .iter()
+                .flatten()
+                .find(|a| a.kind == ApertureKind::Memory && a.min <= base && end <= a.max)
+                .copied()
+            else {
+                return fail(function, "BarOutsideHostBridge", &originals, &touched);
+            };
+            let Ok(register) = crate::bar_window::read_u32(config.hhdm, config.entries, base) else {
+                return fail(function, "BarWindow", &originals, &touched);
+            };
+            assigned[count] = Some(Assigned { function, bar: usize::from(first.index), base, size: first.size, register, aperture });
+            count += 1;
+        }
+        Ok((assigned, count))
+    }
+
+    /// Report which trusted driver, if any, the registry selects for a
+    /// hot-added function by its exact identity (ADR-0315).
+    fn report_driver_selection(config: &KernelPciConfig<'_>, bus: u8, function: u8) {
+        use super::super::{select_driver, trusted_registry, DriverSelection, PciIdentity};
+        let identity = PciIdentity::from_config_words(
+            config.read_u32(0, bus, 0, function, 0x00),
+            config.read_u32(0, bus, 0, function, 0x08),
+            config.read_u32(0, bus, 0, function, 0x2c),
+        );
+        let selection = match select_driver(trusted_registry(), identity) {
+            DriverSelection::NoTrustedDriver => "NoTrustedDriver",
+            DriverSelection::AmbiguousRegistry => "AmbiguousRegistry",
+            DriverSelection::Selected { .. } => "Selected",
+        };
+        serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_DRIVER bdf={bus:02x}:00.{function} vendor={:#06x} device={:#06x} class={:#04x}{:02x}{:02x} selection={selection} bound=0\n",
+            identity.vendor_id, identity.device_id, identity.class, identity.subclass, identity.programming_interface,
+        ));
     }
 
     /// The first memory BAR's base of function 0 on `bus`, if it has one.
@@ -640,13 +720,15 @@ mod hotplug {
                 let mut port = LegacySlot { port: PciAddress { bus, device, function: 0 }, control, written: 0 };
                 let slot = Slot::new(caps, port.read());
                 // A function already up at boot gets a stand-in claim, as a
-                // driver bound to it would hold.
+                // driver bound to it would hold. An empty slot gets the DMA
+                // domain a driver would still hold for the function 0 a
+                // surprise removal took from it (ADR-0314).
                 let owner = PciLocation { segment: 0, bus: secondary, device: 0, function: 0 };
                 let lease = if slot.is_on() {
                     bar0_memory(config, secondary)
                         .and_then(|base| ledger.claim(owner, HardwareResource::Memory { base, length: 1 }).ok())
                 } else {
-                    None
+                    ledger.claim(owner, HardwareResource::DmaDomain { segment: 0, domain: STALE_DOMAIN }).ok()
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} subordinate={subordinate} state={} owner_claim={}\n",
@@ -702,12 +784,26 @@ mod hotplug {
                         let secondary = serviced.secondary;
                         let apertures = apertures_for(bus);
                         match assign(config, serviced.port.port, secondary, serviced.subordinate, apertures) {
-                            Ok((bar, base, size, register, aperture)) => serial::write_fmt(format_args!(
-                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 bar={bar} base={base:#x} size={size:#x} host_aperture={:#x}-{:#x} decode=mem master=0 reg0={register:#010x}\n",
-                                aperture.min, aperture.max,
-                            )),
-                            Err(reason) => serial::write_fmt(format_args!(
-                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 refused={reason}\n",
+                            Ok((assigned, count)) => {
+                                for a in assigned[..count].iter().flatten() {
+                                    serial::write_fmt(format_args!(
+                                        "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.{} bar={} base={:#x} size={:#x} host_aperture={:#x}-{:#x} decode=mem master=0 reg0={:#010x}\n",
+                                        a.function, a.bar, a.base, a.size, a.aperture.min, a.aperture.max, a.register,
+                                    ));
+                                }
+                                serial::write_fmt(format_args!(
+                                    "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 functions={count}\n",
+                                ));
+                                // Each function with address space is matched
+                                // against the trusted registry by its exact
+                                // identity (ADR-0315). Selection never binds:
+                                // binding stays with the authorized driver path.
+                                for a in assigned[..count].iter().flatten() {
+                                    report_driver_selection(config, secondary, a.function);
+                                }
+                            }
+                            Err((function, reason)) => serial::write_fmt(format_args!(
+                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.{function} refused={reason}\n",
                             )),
                         }
                         continue;
@@ -725,7 +821,7 @@ mod hotplug {
                 ));
                 // The stand-in owner lets go only after the refusal, so the
                 // next request finds the slot free.
-                if report == SlotReport::RemoveRefused(Refusal::Owned)
+                if matches!(report, SlotReport::RemoveRefused(Refusal::Owned) | SlotReport::InsertRefused(Refusal::Owned))
                     && let Some(lease) = serviced.lease.take()
                 {
                     let released = ledger.release(lease).is_ok();

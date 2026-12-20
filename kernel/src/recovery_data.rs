@@ -769,7 +769,7 @@ mod tests {
                 let mut seen = Vec::new();
                 let mut header = None;
                 let done = files.catalog_in(view, &mut |item| match item {
-                    CatalogItem::Begin(gen) => { assert!(header.replace(gen).is_none()); }
+                    CatalogItem::Begin(committed_generation) => { assert!(header.replace(committed_generation).is_none()); }
                     CatalogItem::File { path, size, crc } => {
                         assert_eq!(header, Some(expected));
                         seen.push((path.to_string(), size, crc));

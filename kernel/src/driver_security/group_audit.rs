@@ -981,6 +981,17 @@ pub(super) fn quiesce_state(
     }
 }
 
+/// Whether removal of every function of device 0 on `bus` is proven
+/// (ADR-0239), not only function 0's (ADR-0315): a multi-function card
+/// is gone only when no function of it answers and the slot above says
+/// so. Reads only.
+#[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+pub(super) fn card_removed(config: &impl PciConfigRead, segment: u16, bus: u8, grant: Option<&NativeHotplugGrant>) -> bool {
+    (0..8u8).all(|function| {
+        function_removal(config, PciLocation { segment, bus, device: 0, function }, grant) == FunctionRemoval::Removed
+    })
+}
+
 /// Whether every function on a bus from `first_bus` to `last_bus` that
 /// answers can no longer master the bus (ADR-0302, ADR-0310): Bus Master
 /// Enable reads clear before and after Device Status' Transactions
@@ -1271,7 +1282,7 @@ mod tests {
         PathRefusal, MAX_PATH_DEPTH,
     };
     use super::super::pcie_acs::{AcsRefusal, PcieRole, PhantomFunctions, ACS_REQUIRED, ACS_UF};
-    use super::{function_removal, FunctionRemoval, NativeHotplugGrant, PciConfigRead};
+    use super::{card_removed, function_removal, FunctionRemoval, NativeHotplugGrant, PciConfigRead};
     use super::super::PciLocation;
 
     const SEGMENT: u16 = 2;
@@ -2159,6 +2170,17 @@ mod tests {
         }
         port.overrides = Box::leak(overrides.into_boxed_slice());
         port
+    }
+
+    #[test]
+    fn a_card_is_removed_only_when_every_function_is() {
+        assert!(card_removed(&FakeConfig::new(&[slot_port(false)]), 0, 3, Some(&GRANT)));
+        // Function 1 still answers: not removed, though function 0 is gone.
+        let left = FakeConfig::new(&[slot_port(false), FakeFunction::endpoint(0, 3, 0, 1)]);
+        assert_eq!(function_removal(&left, REMOVED, Some(&GRANT)), FunctionRemoval::Removed);
+        assert!(!card_removed(&left, 0, 3, Some(&GRANT)));
+        assert!(!card_removed(&FakeConfig::new(&[slot_port(false)]), 0, 3, None));
+        assert!(!card_removed(&FakeConfig::new(&[slot_port(true)]), 0, 3, Some(&GRANT)));
     }
 
     #[test]
