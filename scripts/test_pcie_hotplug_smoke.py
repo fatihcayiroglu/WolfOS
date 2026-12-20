@@ -1,4 +1,4 @@
-"""Tests for the native slot service proof's validator (ADR-0302, ADR-0310)."""
+"""Tests for the native slot service proof's validator (ADR-0302, ADR-0310, ADR-0314)."""
 import unittest
 
 import pcie_hotplug_smoke as smoke
@@ -11,28 +11,40 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
     "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
     "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:10.0 secondary=1 subordinate=1 state=On owner_claim=1",
-    "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:11.0 secondary=2 subordinate=2 state=Off owner_claim=0",
+    "WOLFOS_PCIE_HOTPLUG_SLOT bdf=00:11.0 secondary=2 subordinate=2 state=Off owner_claim=1",
     "WOLFOS_PCIE_HOTPLUG ready slots=2",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=40",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=5060",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 holder=02:00.0 quiesced_peer=0",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRefused:Owned t_ms=5050",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=OwnerReleased released=1 t_ms=5050",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=5300",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=5400",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=10420",
     "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=5100",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=10120",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=10300",
+    "WOLFOS_PCIE_RESOURCES bdf=02:00.1 bar=0 base=0xfe900000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
+    smoke.FUNCTIONS,
+    "WOLFOS_PCIE_DRIVER bdf=02:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
+    "WOLFOS_PCIE_DRIVER bdf=02:00.1 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=10500",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=15520",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=15700",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRefused:Owned t_ms=15310",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=OwnerReleased released=1 t_ms=15310",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=15600",
-    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=Removed t_ms=20620",
-    "WOLFOS_PCIE_HOTPLUG done slots=2 added=1 removed=2 cycled=1 owner_cycles=1 held=0 clock=1"
-    " t_ms=21620 slot_written=24",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRefused:Owned t_ms=20710",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=OwnerReleased released=1 t_ms=20710",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=21000",
+    "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=Removed t_ms=26020",
+    "WOLFOS_PCIE_HOTPLUG done slots=2 added=1 removed=3 cycled=1 owner_cycles=2 held=0 clock=1"
+    " t_ms=27020 slot_written=30",
     "WOLFOS_BOOT_OK",
 ])
 DELETED = [
     {"event": "DEVICE_DELETED", "data": {"device": "hp0", "path": "/machine/peripheral/hp0"}},
+    {"event": "DEVICE_DELETED", "data": {"device": "hp0", "path": "/machine/peripheral/hp0"}},
+    {"event": "DEVICE_DELETED", "data": {"device": "hp0f1", "path": "/machine/peripheral/hp0f1"}},
     {"event": "DEVICE_DELETED", "data": {"device": "boot0", "path": "/machine/peripheral/boot0"}},
 ]
-LISTED = {"boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0_bar0": [0xfe800000, 0x100000]}
+LISTED = {"hp0_after_refusal": False, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0f1_at_end": False,
+          "hp0_bar0": [0xfe800000, 0x100000], "hp0f1_bar0": [0xfe900000, 0x100000]}
 
 
 class ValidateTests(unittest.TestCase):
@@ -49,27 +61,38 @@ class ValidateTests(unittest.TestCase):
         for old, new in [
             ("committed=1", "committed=0"),
             ("PCI0 count=0", "PCI0 count=1 name=SUPP"),
-            ("state=Off owner_claim=0", "state=On owner_claim=0"),
+            ("state=Off owner_claim=1", "state=On owner_claim=1"),
             ("state=On owner_claim=1", "state=On owner_claim=0"),
             ("subordinate=2", "subordinate=3"),
             ("ready slots=2", "ready slots=1"),
             ("event=Added id=0x11e81234", "event=Added id=0x12345678"),
-            ("t_ms=5060", "t_ms=4000"),
-            ("RemoveRefused:Owned t_ms=15310", "RemoveRefused:Owned t_ms=12000"),
-            ("event=Removed t_ms=20620", "event=Removed t_ms=16000"),
+            ("t_ms=10420", "t_ms=9000"),
+            ("InsertRefused:Owned t_ms=5050", "InsertRefused:Owned t_ms=3000"),
+            ("InsertRefused:Owned", "InsertRefused:Busy"),
+            ("state=Off owner_claim=1", "state=Off owner_claim=0"),
+            ("holder=02:00.0", "holder=03:00.0"),
+            ("released=1 t_ms=5050", "released=0 t_ms=5050"),
+            ("RemoveRefused:Owned t_ms=20710", "RemoveRefused:Owned t_ms=17000"),
+            ("event=Removed t_ms=26020", "event=Removed t_ms=22000"),
             ("event=RemoveRefused:Owned", "event=RemoveRefused:Busy"),
             ("released=1", "released=0"),
             ("holder=01:00.0", "holder=02:00.0"),
             ("quiesced_peer=0", "quiesced_peer=1"),
-            ("owner_cycles=1", "owner_cycles=0"),
+            ("owner_cycles=2", "owner_cycles=1"),
             ("held=0", "held=1"),
-            ("removed=2", "removed=1"),
+            ("removed=3", "removed=2"),
             ("cycled=1", "cycled=0"),
             ("clock=1", "clock=0"),
-            ("slot_written=24", "slot_written=0"),
+            ("slot_written=30", "slot_written=0"),
             ("WOLFOS_BOOT_OK", ""),
             ("reg0=0x010000ed", "reg0=0xffffffff"),
             ("base=0xfe800000", "base=0xfe880000"),
+            ("base=0xfe900000", "base=0xfe800000"),
+            ("bdf=02:00.1 bar=0", "bdf=02:00.2 bar=0"),
+            ("functions=2", "functions=1"),
+            ("selection=NoTrustedDriver bound=0", "selection=Selected bound=0"),
+            ("NoTrustedDriver bound=0", "NoTrustedDriver bound=1"),
+            ("02:00.1 vendor=", "02:00.2 vendor="),
             ("size=0x100000", "size=0x1000"),
             ("decode=mem", "decode=none"),
             ("master=0", "master=1"),
@@ -91,10 +114,27 @@ class ValidateTests(unittest.TestCase):
         lines = GOOD.splitlines()
         # Powered off at the first request: no refusal, no release.
         skipped = [line for line in lines
-                   if "RemoveRefused" not in line and "OwnerReleased" not in line and "holder=" not in line
-                   and "t_ms=15600" not in line]
+                   if "RemoveRefused" not in line and "00:10.0 event=OwnerReleased" not in line
+                   and "holder=01" not in line and "t_ms=21000" not in line]
         self.check_fails("\n".join(skipped))
-        self.check_fails("\n".join(line for line in lines if "holder=" not in line))
+        self.check_fails("\n".join(line for line in lines if "holder=01" not in line))
+
+    def test_the_held_empty_slot_must_refuse_the_insert_before_it_is_powered(self):
+        lines = GOOD.splitlines()
+        # Powered on at the first press: no refusal, no release, no removal
+        # of the refused card.
+        skipped = [line for line in lines
+                   if "InsertRefused" not in line and "00:11.0 event=OwnerReleased" not in line
+                   and "holder=02" not in line and "t_ms=5300" not in line and "t_ms=5400" not in line]
+        self.check_fails("\n".join(skipped))
+        self.check_fails("\n".join(line for line in lines if "holder=02" not in line))
+        self.check_fails(GOOD + "\n" + smoke.STALE_HOLDER)
+        # Added before the release.
+        swapped = lines[:]
+        added = next(i for i, line in enumerate(lines) if "event=Added" in line)
+        refused = next(i for i, line in enumerate(lines) if "event=InsertRefused" in line)
+        swapped[added], swapped[refused] = swapped[refused], swapped[added]
+        self.check_fails("\n".join(swapped))
         self.check_fails(GOOD + "\nWOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0")
 
     def test_events_must_be_complete_and_ordered(self):
@@ -116,23 +156,30 @@ class ValidateTests(unittest.TestCase):
     def test_qemu_must_delete_each_device_once_and_exit_cleanly(self):
         self.check_fails(events=[])
         self.check_fails(events=DELETED[:1])
-        self.check_fails(events=DELETED + DELETED[1:])
+        self.check_fails(events=DELETED[1:])
+        self.check_fails(events=DELETED + DELETED[3:])
+        self.check_fails(events=[e for e in DELETED if e["data"]["device"] != "hp0f1"])
         self.check_fails(code=1)
 
     def test_query_pci_must_agree(self):
-        for key in ("boot0_after_refusal", "boot0_at_end", "hp0_at_end"):
+        for key in ("hp0_after_refusal", "boot0_after_refusal", "boot0_at_end", "hp0_at_end", "hp0f1_at_end"):
             listed = dict(LISTED)
             listed[key] = not listed[key]
             self.check_fails(listed=listed)
         self.check_fails(listed={})
         for bar0 in (None, [0xfe900000, 0x100000], [0xfe800000, 0x1000]):
             self.check_fails(listed={**LISTED, "hp0_bar0": bar0})
+        for bar0 in (None, [0xfe800000, 0x100000], [0xfe900000, 0x1000]):
+            self.check_fails(listed={**LISTED, "hp0f1_bar0": bar0})
 
     def test_resources_must_be_reported_once_or_refusal_fails(self):
         self.check_fails(GOOD.replace(
             "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
             "WOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit"))
         self.check_fails(GOOD + "\nWOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit")
+        # Only one function given address space, or both at one address.
+        self.check_fails("\n".join(line for line in GOOD.splitlines() if "02:00.1" not in line))
+        self.check_fails(GOOD.replace("base=0xfe900000", "base=0xfe800000"))
 
     def test_device_regions_walks_bridges(self):
         pci = [{"bus": 0, "devices": [{"qdev_id": "", "pci_bridge": {"devices": [
