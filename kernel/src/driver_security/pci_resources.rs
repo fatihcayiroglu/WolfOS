@@ -20,17 +20,26 @@
 //! - A window whose base is above its limit is closed.
 
 /// Standard BARs of a header type 0 function.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) const BARS: usize = 6;
 
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const SPACE_IO: u32 = 0x1;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const MEM_TYPE_MASK: u32 = 0x6;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const MEM_TYPE_64: u32 = 0x4;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const MEM_TYPE_1M: u32 = 0x2;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const MEM_PREFETCH: u32 = 0x8;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const MEM_MASK: u32 = !0xf;
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 const IO_MASK: u32 = !0x3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) enum BarKind {
     Io,
     Mem32 { prefetch: bool },
@@ -39,6 +48,7 @@ pub(crate) enum BarKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) struct Bar {
     pub index: u8,
     pub kind: BarKind,
@@ -47,6 +57,7 @@ pub(crate) struct Bar {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) enum SizeError {
     /// A BAR reads all ones before sizing: the function is not there.
     Absent,
@@ -58,6 +69,7 @@ pub(crate) enum SizeError {
 /// The BARs a function has, from each BAR's value before sizing
 /// (`original`) and after all ones were written to it (`probed`). Unused
 /// BARs, which read back zero, are left out.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn size_bars(original: [u32; BARS], probed: [u32; BARS]) -> Result<[Option<Bar>; BARS], SizeError> {
     let mut bars = [None; BARS];
     let mut index = 0;
@@ -104,6 +116,7 @@ pub(crate) fn size_bars(original: [u32; BARS], probed: [u32; BARS]) -> Result<[O
     Ok(bars)
 }
 
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 fn power_of_two(size: u64, at: u8) -> Result<u64, SizeError> {
     if size == 0 || !size.is_power_of_two() {
         return Err(SizeError::Malformed(at));
@@ -123,6 +136,7 @@ impl Window {
         if base > limit { None } else { Some(Self { base, limit }) }
     }
 
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     const fn overlaps(&self, other: &Window) -> bool {
         self.base <= other.limit && other.base <= self.limit
     }
@@ -164,6 +178,7 @@ pub(crate) fn bridge_windows(io: u32, memory: u32, prefetch: u32, prefetch_base_
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) enum PlaceError {
     /// This memory BAR fits no window the bridge forwards.
     DoesNotFit(u8),
@@ -173,6 +188,7 @@ pub(crate) enum PlaceError {
 /// placement, so nothing is half placed. An I/O BAR with no I/O window,
 /// or none with room, is left unplaced; I/O decode must then stay off.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) struct Placement {
     pub address: [Option<u64>; BARS],
     pub io_unplaced: bool,
@@ -186,6 +202,7 @@ pub(crate) struct Placement {
 ///   one may go there above 4 GiB; a 32-bit one only below.
 /// - Any memory BAR may go in the memory window, which is below 4 GiB.
 /// - A non-prefetchable BAR never goes in the prefetchable window.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn place(bars: &[Option<Bar>; BARS], windows: &Windows, used: &[Window]) -> Result<Placement, PlaceError> {
     let mut placement = Placement::default();
     let mut taken: [Option<Window>; BARS] = [None; BARS];
@@ -220,12 +237,14 @@ pub(crate) fn place(bars: &[Option<Bar>; BARS], windows: &Windows, used: &[Windo
     Ok(placement)
 }
 
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 fn below_4g(window: Window) -> Option<Window> {
     Window::new(window.base, window.limit.min(0xffff_ffff))
 }
 
 /// The lowest `size`-aligned range of `size` bytes inside `window` that
 /// overlaps nothing in `used` or `taken`.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 fn lowest_fit(window: Window, size: u64, used: &[Window], taken: &[Option<Window>; BARS]) -> Option<Window> {
     let mut base = window.base.checked_add(size - 1)? & !(size - 1);
     loop {
@@ -250,6 +269,7 @@ fn lowest_fit(window: Window, size: u64, used: &[Window], taken: &[Option<Window
 
 /// The value to write to a BAR's low dword and, for a 64-bit BAR, the
 /// next one: the address with the BAR's own type bits kept.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn bar_values(bar: &Bar, address: u64, original_low: u32) -> (u32, Option<u32>) {
     match bar.kind {
         BarKind::Io => ((address as u32 & IO_MASK) | (original_low & !IO_MASK), None),

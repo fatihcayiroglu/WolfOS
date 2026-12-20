@@ -985,7 +985,7 @@ pub(super) fn quiesce_state(
 /// (ADR-0239), not only function 0's (ADR-0315): a multi-function card
 /// is gone only when no function of it answers and the slot above says
 /// so. Reads only.
-#[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(super) fn card_removed(config: &impl PciConfigRead, segment: u16, bus: u8, grant: Option<&NativeHotplugGrant>) -> bool {
     (0..8u8).all(|function| {
         function_removal(config, PciLocation { segment, bus, device: 0, function }, grant) == FunctionRemoval::Removed

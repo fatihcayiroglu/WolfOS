@@ -135,6 +135,9 @@ fn discover_inner(
     let mut ivrs_unit_count = None;
     let mut dmar_declared = DeclaredUnits::dmar();
     let mut ivrs_declared = DeclaredUnits::ivrs();
+    // ADR-0319: where the DMAR and IVRS are, for the per-function map.
+    let mut dmar_physical = None;
+    let mut ivrs_physical = None;
     // ADR-0176: the IVHD special devices (I/O APICs and HPETs) of every
     // block, or `None` inside once any block's list was refused.
     let mut ivrs_specials: Option<Option<IvrsSpecialDevices>> = None;
@@ -146,6 +149,10 @@ fn discover_inner(
     let mut fadt = None;
     // ADR-0300: where the DSDT is, for the host bridges' `_OSC` query.
     let mut dsdt_address = None;
+    // ADR-0316: every SSDT, read with the DSDT as one namespace for host
+    // bridges. More than this many leaves the namespace unknown.
+    let mut ssdts = [0u64; MAX_SSDTS];
+    let mut ssdt_count = 0usize;
     let mut interrupt_topology: Result<InterruptTopology, TopologyError> =
         Err(TopologyError::InvalidEntry);
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -183,6 +190,12 @@ fn discover_inner(
                 fadt_tables += 1;
                 fadt = Some(parse_fadt(&table));
                 dsdt_address = crate::acpi_power::parse_fadt(table.bytes()).ok().map(|f| f.dsdt);
+            }
+            b"SSDT" => {
+                if let Some(slot) = ssdts.get_mut(ssdt_count) {
+                    *slot = phys;
+                }
+                ssdt_count += 1;
             }
             b"MCFG" => {
                 mcfg_tables += 1;
@@ -230,6 +243,7 @@ fn discover_inner(
                     }
                 };
                 dmar_unit_count = Some(summary.remapping_units);
+                dmar_physical = Some(phys);
                 #[cfg(feature = "qemu-iommu-smoke")]
                 if summary.remapping_units != 1 {
                     serial::write_line("WOLFOS_QEMU_IOMMU_FAIL expected_single_dmar_unit");
@@ -479,6 +493,7 @@ fn discover_inner(
                     }
                 };
                 ivrs_unit_count = Some(summary.hardware_blocks);
+                ivrs_physical = Some(phys);
                 serial::write_fmt(format_args!(
                     "WOLFOS_ACPI_IVRS_OK structures={} units={} iommu_enabled=0 dma=0\n",
                     summary.structures, summary.hardware_blocks
@@ -624,7 +639,7 @@ fn discover_inner(
     // which needs to know which bridges granted native hot-plug. With more
     // than one FACP the DSDT is not chosen, and nothing is asked.
     let (osc_bridges, osc_ranges_known) =
-        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, hhdm, memmap);
+        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, &ssdts, ssdt_count, hhdm, memmap);
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
         (0, _) => {
             serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
@@ -660,7 +675,8 @@ fn discover_inner(
                     )
                     || !crate::driver_security::kernel_pci_config::report_slot_removals(
                         hhdm, memmap, &summary, &osc_bridges, osc_ranges_known,
-                    ))
+                    )
+                    || !crate::driver_security::kernel_pci_config::report_device_inventory(hhdm, memmap, &summary))
             {
                 return false;
             }
@@ -736,6 +752,7 @@ fn discover_inner(
         u8::from(dma_report.evidence.permits_dma()),
         dma_report.first_missing_gate,
     ));
+    report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical);
     if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }
@@ -1583,12 +1600,18 @@ fn report_osc_names(bridge: &crate::pci_osc::HostBridge<'_>) {
 /// bridge's slots to this kernel; a commit the firmware accepts in full is
 /// returned as the bridge's proof. The evaluator reads no namespace object
 /// but the method's own arguments and the buffers it creates.
+/// Most SSDTs read for host bridges (ADR-0316). Laptops commonly carry
+/// 10 to 30 and servers more; past this many, nothing is granted.
+const MAX_SSDTS: usize = 64;
+
 fn report_host_bridge_osc(
     dsdt: Option<u64>,
+    ssdts: &[u64; MAX_SSDTS],
+    ssdt_count: usize,
     hhdm: u64,
     memmap: &[&Entry],
 ) -> ([crate::pci_osc::BridgeOutcome; crate::pci_osc::MAX_HOST_BRIDGES], bool) {
-    use crate::pci_osc::{host_bridges, osc_handshake_with_names, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
+    use crate::pci_osc::{host_bridges_in, osc_handshake_with_names, Block, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
     // With no table read, no bridge's range is known, so nothing is granted.
     let mut committed = ([BridgeOutcome::default(); MAX_HOST_BRIDGES], false);
     let Some(physical) = dsdt else {
@@ -1605,12 +1628,36 @@ fn report_host_bridge_osc(
         }
     };
     let bytes = table.bytes();
-    let wide = bytes[8] >= 2;
-    let aml = &bytes[SDT_HEADER_LEN..];
-    let (bridges, count) = match host_bridges(aml) {
+    // ADR-0316: the DSDT and every SSDT are one namespace. A bridge may be
+    // declared, or completed, in an SSDT; an SSDT that cannot be read or
+    // walked might declare one, so then no bridge's range is known.
+    if ssdt_count > MAX_SSDTS {
+        serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=too_many_ssdts ssdts={ssdt_count} committed=0\n"));
+        return committed;
+    }
+    let mut loaded = [const { None }; MAX_SSDTS];
+    for (slot, physical) in loaded.iter_mut().zip(&ssdts[..ssdt_count]) {
+        // SAFETY: as for the DSDT above.
+        match unsafe { load_sdt(*physical, hhdm, memmap) } {
+            Ok(ssdt) if ssdt.signature() == *b"SSDT" => *slot = Some(ssdt),
+            _ => {
+                serial::write_line("WOLFOS_ACPI_OSC_TABLE status=ssdt_unreadable committed=0");
+                return committed;
+            }
+        }
+    }
+    let mut blocks = [Block { aml: &[], wide: false }; 1 + MAX_SSDTS];
+    blocks[0] = Block { aml: &bytes[SDT_HEADER_LEN..], wide: bytes[8] >= 2 };
+    for (block, ssdt) in blocks[1..].iter_mut().zip(loaded.iter().flatten()) {
+        let ssdt_bytes = ssdt.bytes();
+        *block = Block { aml: &ssdt_bytes[SDT_HEADER_LEN..], wide: ssdt_bytes[8] >= 2 };
+    }
+    let (bridges, count) = match host_bridges_in(&blocks[..1 + ssdt_count]) {
         Ok(found) => found,
         Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} committed=0\n"));
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} ssdts={ssdt_count} committed=0\n"
+            ));
             return committed;
         }
     };
@@ -1618,6 +1665,7 @@ fn report_host_bridge_osc(
         "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count}\n",
         bytes[8],
     ));
+    serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_SSDTS walked={ssdt_count}\n"));
     committed.1 = bridges.iter().flatten().all(|bridge| bridge.range.is_some());
     for (slot, bridge) in committed.0.iter_mut().zip(bridges.iter().flatten()) {
         slot.range = bridge.range;
@@ -1634,7 +1682,7 @@ fn report_host_bridge_osc(
             }
         };
         report_osc_names(bridge);
-        let (query, commit) = osc_handshake_with_names(osc, wide, &mut |_| None, &bridge.osc_names, segment, (first, last));
+        let (query, commit) = osc_handshake_with_names(osc, bridge.osc_wide, &mut |_| None, &bridge.osc_names, segment, (first, last));
         let query = match query {
             Ok(answer) => answer,
             Err(error) => {
@@ -1669,4 +1717,165 @@ fn report_host_bridge_osc(
         }
     }
     committed
+}
+
+/// Most per-function isolation lines printed; the summary counts them all.
+const MAX_ISOLATION_LINES: u32 = 24;
+
+/// The firmware claim on one function from the selected backend's table:
+/// the translating unit by the same narrow resolution a DMA domain is
+/// bound through (`*_translated_endpoint`), and the unit's firmware group
+/// for completeness.
+fn isolation_claim(
+    backend: FirmwareIommuBackend,
+    table: Option<&Sdt<'_>>,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> crate::driver_security::isolation_map::Claim {
+    use crate::acpi_tables::{
+        TableError as Resolution, TranslationClaim as Kind, dmar_isolation_group,
+        dmar_translated_endpoint as dmar_endpoint, ivrs_isolation_group,
+        ivrs_translated_endpoint as ivrs_endpoint,
+    };
+    use crate::driver_security::isolation_map::Claim;
+    let Some(table) = table else {
+        return Claim::Unclaimed;
+    };
+    match backend {
+        FirmwareIommuBackend::IntelVtd => {
+            let (Ok(units), Ok(again)) = (dmar_units(table), dmar_units(table)) else {
+                return Claim::Refused;
+            };
+            match dmar_endpoint(units, 0, bus, device, function) {
+                Ok(endpoint) => {
+                    // The group of the same unit, or none: a resolver that
+                    // disagrees on the unit leaves the group incomplete.
+                    let group = dmar_isolation_group(again, 0, bus, device, function)
+                        .ok()
+                        .flatten()
+                        .filter(|group| group.claim().register_base() == endpoint.unit_base());
+                    Claim::Vtd {
+                        register_base: endpoint.unit_base(),
+                        endpoint: endpoint.claim() == Kind::DmarEndpoint,
+                        group_complete: group.is_some_and(|group| group.group_complete()),
+                        members: group.map_or(0, |group| group.member_count()),
+                    }
+                }
+                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
+                Err(_) => Claim::Refused,
+            }
+        }
+        FirmwareIommuBackend::AmdVi => {
+            let (Ok(blocks), Ok(again)) = (ivrs_hardware_blocks(table), ivrs_hardware_blocks(table)) else {
+                return Claim::Refused;
+            };
+            match ivrs_endpoint(blocks, 0, bus, device, function) {
+                Ok(endpoint) => {
+                    let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+                    let group = ivrs_isolation_group(again, 0, requester)
+                        .ok()
+                        .flatten()
+                        .filter(|group| group.claim().register_base() == endpoint.unit_base());
+                    Claim::AmdVi {
+                        register_base: endpoint.unit_base(),
+                        specific: endpoint.claim() == Kind::IvrsSpecific,
+                        group_complete: group.is_some_and(|group| group.group_complete()),
+                        members: group.map_or(0, |group| group.member_count()),
+                    }
+                }
+                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
+                Err(_) => Claim::Refused,
+            }
+        }
+        _ => Claim::Unclaimed,
+    }
+}
+
+/// Map every PCI function on segment 0 to the remapping unit the selected
+/// backend's firmware table says translates it, and that unit's live
+/// state, into the binding gate's evidence (ADR-0319). Read only: no unit
+/// is programmed and no table the kernel does not own is read, so DMA
+/// stays denied. A backend that is unavailable or ambiguous maps every
+/// function unclaimed.
+fn report_isolation_map(
+    hhdm: u64,
+    memmap: &[&Entry],
+    detection: &crate::iommu_backend::IommuDetection,
+    dmar_physical: Option<u64>,
+    ivrs_physical: Option<u64>,
+) {
+    use crate::driver_security::PciLocation;
+    use crate::driver_security::isolation_map::{Live, Tally, classify, group_of};
+    use crate::iommu_backend::LiveUnitState;
+    let backend = detection.backend();
+    let physical = match backend {
+        FirmwareIommuBackend::IntelVtd => dmar_physical,
+        FirmwareIommuBackend::AmdVi => ivrs_physical,
+        _ => None,
+    };
+    // SAFETY: the same validation as the discovery walk: memory-map
+    // region, bounds, mapped address, checksum and exact length.
+    let table = physical.and_then(|physical| unsafe { load_sdt(physical, hhdm, memmap) }.ok());
+    if physical.is_some() && table.is_none() {
+        serial::write_line("WOLFOS_DMA_ISOLATION_MAP_ERROR table_reload dma=0");
+    }
+    let mut tally = Tally::default();
+    crate::pci::for_each_function(|address| {
+        let location = PciLocation { segment: 0, bus: address.bus, device: address.device, function: address.function };
+        let claim = isolation_claim(backend, table.as_ref(), address.bus, address.device, address.function);
+        let live = claim
+            .register_base()
+            .and_then(|base| detection.live_unit(0, base))
+            .map_or(Live::Unverified, |unit| match unit.state {
+                LiveUnitState::Vtd { gsts, rtaddr, address_width } => Live::Vtd { gsts, rtaddr, address_width },
+                LiveUnitState::AmdVi { translation_enabled } => Live::AmdVi { translation_enabled },
+            });
+        let entry = classify(location, claim, live);
+        tally.record(&entry);
+        if tally.functions <= MAX_ISOLATION_LINES {
+            let (complete, members) = group_of(claim);
+            let mut digits = [b'0'; 6];
+            for (digit, flag) in digits.iter_mut().zip(entry.evidence.flags()) {
+                if flag {
+                    *digit = b'1';
+                }
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_DMA_ISOLATION bdf={:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} permits=0\n",
+                address.bus,
+                address.device,
+                address.function,
+                claim.name(),
+                claim.register_base().unwrap_or(0),
+                u8::from(complete),
+                members,
+                u8::from(entry.unit_verified),
+                u8::from(entry.translating),
+                u8::from(entry.interrupts_remapped),
+                core::str::from_utf8(&digits).unwrap_or("??????"),
+                entry.evidence.first_missing().unwrap_or("none"),
+            ));
+        }
+        // No table is the kernel's at boot, so no function can be
+        // isolated yet; evidence that says otherwise is a broken invariant.
+        if entry.evidence.permits_dma() {
+            serial::write_line("WOLFOS_DMA_ISOLATION_ERROR permits_dma_at_boot");
+        }
+    });
+    serial::write_fmt(format_args!(
+        "WOLFOS_DMA_ISOLATION_MAP backend={} functions={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
+        backend.name(),
+        tally.functions,
+        tally.named,
+        tally.catch_all,
+        tally.unclaimed,
+        tally.refused,
+        tally.group_complete,
+        tally.unit_unverified,
+        tally.translating,
+        tally.interrupts_remapped,
+        tally.domain_attached,
+        tally.permits,
+    ));
 }

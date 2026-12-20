@@ -633,11 +633,9 @@ impl DmarUnit<'_> {
     }
 }
 
-/// How a DMAR remapping unit claims one PCI function. Staged
-/// API: consumed by the future isolation validator; no production
-/// caller yet. An ACPI claim is a firmware assertion, not
-/// isolation proof — see `dmar_isolation_group`.
-#[allow(dead_code)]
+/// How a DMAR remapping unit claims one PCI function. Read by the
+/// boot DMA isolation map (ADR-0319). An ACPI claim is a firmware
+/// assertion, not isolation proof — see `dmar_isolation_group`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DmarClaimKind {
     /// A single-hop endpoint scope (type 1, path length 1) on the
@@ -651,7 +649,6 @@ pub enum DmarClaimKind {
     IncludeAll,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmarClaim {
     segment: u16,
@@ -664,7 +661,6 @@ pub struct DmarClaim {
 /// than truncating isolation evidence.
 pub const MAX_DMAR_GROUP_DEVICES: usize = 64;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DmarIsolationGroup {
     claim: DmarClaim,
@@ -690,7 +686,6 @@ pub struct DmarIsolationGroup {
 // Read by the boot walk and the DMA validators; built only by the
 // resolvers in this module (ADR-0151). Host tests in sibling
 // modules build fixtures through the cfg(test) constructors.
-#[cfg_attr(test, allow(dead_code))]
 impl DmarClaim {
     pub const fn segment(&self) -> u16 {
         self.segment
@@ -713,7 +708,6 @@ impl DmarClaim {
 // Read by the boot walk and the DMA validators; built only by the
 // resolvers in this module (ADR-0151). Host tests in sibling
 // modules build fixtures through the cfg(test) constructors.
-#[cfg_attr(test, allow(dead_code))]
 impl DmarIsolationGroup {
     pub const fn claim(&self) -> DmarClaim {
         self.claim
@@ -770,7 +764,6 @@ impl DmarIsolationGroup {
 /// units/scopes fail the resolution closed (an earlier ambiguity
 /// decision may return first — both outcomes are errors, never
 /// claims). Unclaimed devices return `Ok(None)`.
-#[allow(dead_code)]
 pub fn dmar_isolation_group<'a>(
     units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
     segment: u16,
@@ -981,9 +974,9 @@ impl TranslatedEndpoint {
         self.unit_base
     }
 
-    /// Read by the QEMU VT-d smoke (endpoint claims only) and the host
-    /// tests; production has no DMA-domain caller yet.
-    #[allow(dead_code)]
+    /// Read by the boot DMA isolation map (ADR-0319), the QEMU VT-d
+    /// smoke (endpoint claims only) and the host tests; production has
+    /// no DMA-domain caller yet.
     pub const fn claim(&self) -> TranslationClaim {
         self.claim
     }
@@ -1017,7 +1010,6 @@ impl TranslatedEndpoint {
 /// same narrow, fail-closed rules as [`dmar_isolation_group`]: an
 /// ambiguous or malformed claim is an error, and an unclaimed device is
 /// [`TableError::UnclaimedDevice`].
-#[allow(dead_code)]
 pub fn dmar_translated_endpoint<'a>(
     units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
     segment: u16,
@@ -1050,7 +1042,6 @@ pub fn dmar_translated_endpoint<'a>(
 /// IVRS hardware blocks, with the fail-closed rules of
 /// [`ivrs_isolation_group`] (ADR-0144). An unclaimed requester is
 /// [`TableError::UnclaimedDevice`].
-#[allow(dead_code)]
 pub fn ivrs_translated_endpoint<'a>(
     blocks: impl Iterator<Item = Result<IvrsHardwareBlock<'a>, TableError>>,
     segment: u16,
@@ -1406,8 +1397,8 @@ pub enum TpmOwnership {
     Unlisted,
 }
 
+#[cfg_attr(test, allow(dead_code))]
 impl TpmOwnership {
-    #[cfg_attr(test, allow(dead_code))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -1790,9 +1781,8 @@ pub struct IvrsHardwareBlock<'a> {
     device_entries: &'a [u8],
 }
 
-/// How an IVHD block claims one requester ID. Staged API: see
-/// `ivrs_isolation_group`.
-#[allow(dead_code)]
+/// How an IVHD block claims one requester ID. Read by the boot DMA
+/// isolation map (ADR-0319); see `ivrs_isolation_group`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IvrsClaimKind {
     /// A specific/range/alias/special entry names this requester.
@@ -1801,7 +1791,6 @@ pub enum IvrsClaimKind {
     All,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvrsClaim {
     segment: u16,
@@ -1839,7 +1828,6 @@ pub struct IvrsSpecialDevice {
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl IvrsSpecialDevice {
     pub const fn variety(&self) -> IvrsSpecialVariety {
         self.variety
@@ -1885,7 +1873,6 @@ pub enum IoApicSourceError {
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl IvrsSpecialDevices {
     pub const fn empty() -> Self {
         Self {
@@ -1951,7 +1938,6 @@ impl IvrsSpecialDevices {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvrsIsolationGroup {
     claim: IvrsClaim,
@@ -1976,7 +1962,6 @@ pub struct IvrsIsolationGroup {
 // Read by the boot walk and the DMA validators; built only by the
 // resolvers in this module (ADR-0151). Host tests in sibling
 // modules build fixtures through the cfg(test) constructors.
-#[cfg_attr(test, allow(dead_code))]
 impl IvrsClaim {
     pub const fn segment(&self) -> u16 {
         self.segment
@@ -1999,7 +1984,6 @@ impl IvrsClaim {
 // Read by the boot walk and the DMA validators; built only by the
 // resolvers in this module (ADR-0151). Host tests in sibling
 // modules build fixtures through the cfg(test) constructors.
-#[cfg_attr(test, allow(dead_code))]
 impl IvrsIsolationGroup {
     pub const fn claim(&self) -> IvrsClaim {
         self.claim
@@ -2312,7 +2296,6 @@ impl IvrsHardwareBlock<'_> {
 /// later blocks are scanned — both outcomes are errors, never
 /// claims), as does a winning specific enumeration over the
 /// device cap. Unclaimed requesters return `Ok(None)`.
-#[allow(dead_code)]
 pub fn ivrs_isolation_group<'a>(
     blocks: impl Iterator<Item = Result<IvrsHardwareBlock<'a>, TableError>>,
     segment: u16,

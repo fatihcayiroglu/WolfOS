@@ -92,6 +92,15 @@ PRESENCE_LINE = (
     "vacant=00:03.0 vacant_result=absent"
 )
 
+ISOLATION_LINES = "\n".join(
+    f"WOLFOS_DMA_ISOLATION bdf={bdf} claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+    "unit_verified=1 translating=0 ir=0 evidence=000000 first_missing=remapping_table_valid permits=0"
+    for bdf in ("00:00.0", "00:01.0", "00:02.0", "00:1f.0")
+)
+ISOLATION_SUMMARY = (
+    "WOLFOS_DMA_ISOLATION_MAP backend=intel_vtd functions=4 named=4 catch_all=0 unclaimed=0 "
+    "refused=0 group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0"
+)
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
@@ -100,6 +109,8 @@ WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=
 {smoke.DMAR_IOAPIC_SCOPES}
 {DETECT_UNIT_LINE}
 {smoke.DETECT}
+{ISOLATION_LINES}
+{ISOLATION_SUMMARY}
 {ENDPOINT_LINE}
 {READBACK_LINE}
 {PRESENCE_LINE}
@@ -163,6 +174,29 @@ class TestIommuSmoke(unittest.TestCase):
 
             with patch.object(smoke.subprocess, "run", side_effect=fake_run):
                 return smoke.main([str(iso)])
+
+    def test_isolation_map_must_cover_every_function_and_permit_nothing(self):
+        self.assertTrue(smoke.validate_isolation_map(COMPLETE_SERIAL))
+        broken = [
+            COMPLETE_SERIAL.replace(ISOLATION_SUMMARY, ""),
+            COMPLETE_SERIAL.replace(ISOLATION_SUMMARY, ISOLATION_SUMMARY + "\n" + ISOLATION_SUMMARY),
+            COMPLETE_SERIAL.replace("functions=4 named=4", "functions=5 named=5"),
+            COMPLETE_SERIAL.replace("permits=0 dma=0", "permits=1 dma=0"),
+            COMPLETE_SERIAL.replace("named=4 catch_all=0 unclaimed=0", "named=3 catch_all=0 unclaimed=1"),
+            COMPLETE_SERIAL.replace("bdf=00:02.0 claim=endpoint", "bdf=00:03.0 claim=endpoint"),
+            COMPLETE_SERIAL.replace("bdf=00:01.0 claim=endpoint", "bdf=00:00.0 claim=endpoint"),
+            COMPLETE_SERIAL.replace("bdf=00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+                                    "unit_verified=1 translating=0",
+                                    "bdf=00:01.0 claim=endpoint unit=0xfed90000 group_complete=0 members=4 "
+                                    "unit_verified=1 translating=1"),
+            COMPLETE_SERIAL.replace("bdf=00:1f.0 claim=endpoint", "bdf=00:1f.0 claim=include_all"),
+            COMPLETE_SERIAL.replace("evidence=000000 first_missing=remapping_table_valid permits=0\nWOLFOS_DMA_ISOLATION_MAP",
+                                    "evidence=010000 first_missing=remapping_table_valid permits=0\nWOLFOS_DMA_ISOLATION_MAP"),
+            COMPLETE_SERIAL + "WOLFOS_DMA_ISOLATION_ERROR permits_dma_at_boot\n",
+            COMPLETE_SERIAL.replace(f"{smoke.DETECT}\n{ISOLATION_LINES}", f"{ISOLATION_LINES}\n{smoke.DETECT}"),
+        ]
+        for serial in broken:
+            self.assertFalse(smoke.validate_isolation_map(serial))
 
     def test_complete_proof_passes(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)
