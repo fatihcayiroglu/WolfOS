@@ -19,12 +19,14 @@ surprise removal itself is covered by host tests only.
    `query-pci` must still list `hp0`. The stand-in owner then releases
    its claim. QMP `device_del hp0` removes the unpowered card at once,
    and the kernel must prove the removal.
-1. QMP `device_add` puts `hp0` into the empty slot again. The kernel
-   must wait out the window, power the slot, and read the EDU's ID. It must then size the EDU's BAR,
-   place it in the window the root port forwards, turn memory decode on
-   and read the EDU's identification register (0x010000ed) through it
-   (ADR-0311). QMP `query-pci` must report the same BAR address and
-   size.
+1. QMP `device_add` puts a two-function card into the empty slot:
+   function 1 (`hp0f1`) and then function 0 (`hp0`, multi-function).
+   The kernel must wait out the window, power the slot, and read
+   function 0's ID. It must then size both functions' BARs, place them
+   apart in the window the root port forwards, turn memory decode on,
+   and read each EDU's identification register (0x010000ed) through
+   them (ADR-0311, ADR-0315). QMP `query-pci` must report the same BAR
+   address and size for each.
 2. QMP `device_del hp0` presses the button again. The kernel must wait
    out the window, find the EDU unowned and unable to master the bus,
    and power the slot off. It must then prove the removal once QEMU has
@@ -36,7 +38,8 @@ surprise removal itself is covered by host tests only.
 4. QMP `device_del boot0` again. Now the kernel must power the slot off
    and prove the removal.
 
-QEMU's DEVICE_DELETED must name `hp0` twice and `boot0` once, and `query-pci`, asked
+QEMU's DEVICE_DELETED must name `hp0` twice and `hp0f1` and `boot0`
+once each, and `query-pci`, asked
 while the kernel is still servicing its slots, must list neither at the
 end.
 
@@ -72,12 +75,23 @@ SLOT = re.compile(
 HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0"
 STALE_HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 holder=02:00.0 quiesced_peer=0"
 RESOURCES = re.compile(
-    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.0 bar=0 base=(0x[0-9a-f]+) size=0x100000"
+    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.([01]) bar=0 base=(0x[0-9a-f]+) size=0x100000"
     r" host_aperture=(0x[0-9a-f]+)-(0x[0-9a-f]+) decode=mem master=0 reg0=0x010000ed$"
 )
 APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
 WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[01]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
+FUNCTIONS = "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"
+# The second insert is one card with two functions (ADR-0315): QEMU raises
+# the slot event when function 0 goes in, after function 1.
+CARD = {"0": "hp0", "1": "hp0f1"}
+# Each function with address space is matched against the trusted registry
+# (ADR-0315). The registry holds no signed driver, so none is selected and
+# nothing is bound.
+DRIVER = re.compile(
+    r"^WOLFOS_PCIE_DRIVER bdf=02:00\.([01]) vendor=0x1234 device=0x11e8 class=0x[0-9a-f]{6}"
+    r" selection=NoTrustedDriver bound=0$"
+)
 DONE = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) owner_cycles=(\d+)"
     r" held=([01]) clock=([01]) t_ms=(\d+) slot_written=(\d+)$"
@@ -181,7 +195,7 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
         counts, written = done[0][:7], done[0][8]
         if counts != ("2", "1", "3", "1", "2", "0", "1") or int(written) == 0:
             failed.append(f"done={done[0]}")
-    for device, times in (("hp0", 2), ("boot0", 1)):
+    for device, times in (("hp0", 2), ("hp0f1", 1), ("boot0", 1)):
         deleted = [e for e in events
                    if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
         if len(deleted) != times:
@@ -201,20 +215,29 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
     ):
         failed.append(f"windows={windows}")
     resources = [m.groups() for m in map(RESOURCES.match, lines) if m]
-    if len(resources) != 1 or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line)
-                                  for line in lines):
+    if ([function for function, *_ in resources] != ["0", "1"] or lines.count(FUNCTIONS) != 1
+            or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line) and line != FUNCTIONS
+                   for line in lines)):
         failed.append(f"resources={resources}")
     else:
-        base, low, high = (int(value, 16) for value in resources[0])
-        if base % EDU_BAR_SIZE != 0:
-            failed.append("resources_alignment")
-        if not (low <= base and base + EDU_BAR_SIZE - 1 <= high) or ("mem", f"{low:#x}-{high:#x}") not in declared:
-            failed.append("resources_host_aperture")
-        if listed.get("hp0_bar0") != [base, EDU_BAR_SIZE]:
-            failed.append(f"query_pci_bar0={listed.get('hp0_bar0')}")
-    rest = {key: value for key, value in listed.items() if key != "hp0_bar0"}
+        bases = []
+        for function, *values in resources:
+            base, low, high = (int(value, 16) for value in values)
+            bases.append(base)
+            if base % EDU_BAR_SIZE != 0:
+                failed.append(f"resources_alignment_{function}")
+            if not (low <= base and base + EDU_BAR_SIZE - 1 <= high) or ("mem", f"{low:#x}-{high:#x}") not in declared:
+                failed.append(f"resources_host_aperture_{function}")
+            if listed.get(f"{CARD[function]}_bar0") != [base, EDU_BAR_SIZE]:
+                failed.append(f"query_pci_bar0_{function}={listed.get(CARD[function] + '_bar0')}")
+        if abs(bases[0] - bases[1]) < EDU_BAR_SIZE:
+            failed.append("resources_overlap")
+    drivers = [m.group(1) for m in map(DRIVER.match, lines) if m]
+    if drivers != ["0", "1"] or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
+        failed.append(f"drivers={drivers}")
+    rest = {key: value for key, value in listed.items() if not key.endswith("_bar0")}
     expected_listed = {"hp0_after_refusal": True, "boot0_after_refusal": True, "boot0_at_end": False,
-                       "hp0_at_end": False}
+                       "hp0_at_end": False, "hp0f1_at_end": False}
     if rest != expected_listed:
         failed.append(f"query_pci={rest}")
     if code != 33:
@@ -267,9 +290,19 @@ class Qmp:
             pass
 
 
-def wait_for(log: pathlib.Path, text: str, deadline: float, times: int = 1) -> bool:
+def wait_for(log: pathlib.Path, text: str | tuple, deadline: float, times: int = 1) -> bool:
+    """Whether `text` (or, for a tuple, a refusal line starting with its
+    second item, or its first item) appears `times` times by `deadline`."""
     while time.monotonic() < deadline:
-        if log.exists() and log.read_text(errors="replace").count(text) >= times:
+        if not log.exists():
+            time.sleep(0.1)
+            continue
+        seen = log.read_text(errors="replace")
+        if isinstance(text, tuple):
+            done, prefix = text
+            if done in seen or any(line.startswith(prefix) and " refused=" in line for line in seen.splitlines()):
+                return True
+        elif seen.count(text) >= times:
             return True
         time.sleep(0.1)
     return False
@@ -299,13 +332,16 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     qmp.execute("device_del", {"id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline):
         return "the refused EDU was never proven removed"
-    qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "id": "hp0"})
+    qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "addr": "0.1", "id": "hp0f1"})
+    qmp.execute("device_add", {"driver": "edu", "bus": "rp1", "addr": "0.0", "multifunction": "on", "id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Added", deadline):
-        return "the hot-added EDU was never reported"
-    if not wait_for(log, "WOLFOS_PCIE_RESOURCES bdf=02:00.0", deadline):
-        return "the hot-added EDU's resources were never reported"
-    regions = device_regions(qmp.execute("query-pci")["return"], "hp0") or []
-    listed["hp0_bar0"] = next(([r.get("address"), r.get("size")] for r in regions if r.get("bar") == 0), None)
+        return "the hot-added card was never reported"
+    if not wait_for(log, ("WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=", "WOLFOS_PCIE_RESOURCES bdf=02:00."), deadline):
+        return "the hot-added card's resources were never reported"
+    pci = qmp.execute("query-pci")["return"]
+    for qdev_id in CARD.values():
+        regions = device_regions(pci, qdev_id) or []
+        listed[f"{qdev_id}_bar0"] = next(([r.get("address"), r.get("size")] for r in regions if r.get("bar") == 0), None)
     qmp.execute("device_del", {"id": "hp0"})
     if not wait_for(log, f"bdf={ADD_SLOT} event=Removed", deadline, times=2):
         return "the hot-added EDU was never removed"
@@ -319,6 +355,7 @@ def drive(qmp: Qmp, log: pathlib.Path, deadline: float, listed: dict) -> str | N
     pci = qmp.execute("query-pci")["return"]
     listed["boot0_at_end"] = device_listed(pci, "boot0")
     listed["hp0_at_end"] = device_listed(pci, "hp0")
+    listed["hp0f1_at_end"] = device_listed(pci, "hp0f1")
     return None
 
 

@@ -20,6 +20,10 @@ GOOD = "\n".join([
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=InsertRequested t_ms=5400",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Added id=0x11e81234 t_ms=10420",
     "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
+    "WOLFOS_PCIE_RESOURCES bdf=02:00.1 bar=0 base=0xfe900000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
+    smoke.FUNCTIONS,
+    "WOLFOS_PCIE_DRIVER bdf=02:00.0 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
+    "WOLFOS_PCIE_DRIVER bdf=02:00.1 vendor=0x1234 device=0x11e8 class=0x00ff00 selection=NoTrustedDriver bound=0",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=RemoveRequested t_ms=10500",
     "WOLFOS_PCIE_HOTPLUG bdf=00:11.0 event=Removed t_ms=15520",
     "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 event=RemoveRequested t_ms=15700",
@@ -35,9 +39,11 @@ GOOD = "\n".join([
 DELETED = [
     {"event": "DEVICE_DELETED", "data": {"device": "hp0", "path": "/machine/peripheral/hp0"}},
     {"event": "DEVICE_DELETED", "data": {"device": "hp0", "path": "/machine/peripheral/hp0"}},
+    {"event": "DEVICE_DELETED", "data": {"device": "hp0f1", "path": "/machine/peripheral/hp0f1"}},
     {"event": "DEVICE_DELETED", "data": {"device": "boot0", "path": "/machine/peripheral/boot0"}},
 ]
-LISTED = {"hp0_after_refusal": True, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0_bar0": [0xfe800000, 0x100000]}
+LISTED = {"hp0_after_refusal": True, "boot0_after_refusal": True, "boot0_at_end": False, "hp0_at_end": False, "hp0f1_at_end": False,
+          "hp0_bar0": [0xfe800000, 0x100000], "hp0f1_bar0": [0xfe900000, 0x100000]}
 
 
 class ValidateTests(unittest.TestCase):
@@ -79,6 +85,12 @@ class ValidateTests(unittest.TestCase):
             ("WOLFOS_BOOT_OK", ""),
             ("reg0=0x010000ed", "reg0=0xffffffff"),
             ("base=0xfe800000", "base=0xfe880000"),
+            ("base=0xfe900000", "base=0xfe800000"),
+            ("bdf=02:00.1 bar=0", "bdf=02:00.2 bar=0"),
+            ("functions=2", "functions=1"),
+            ("selection=NoTrustedDriver bound=0", "selection=Selected bound=0"),
+            ("NoTrustedDriver bound=0", "NoTrustedDriver bound=1"),
+            ("02:00.1 vendor=", "02:00.2 vendor="),
             ("size=0x100000", "size=0x1000"),
             ("decode=mem", "decode=none"),
             ("master=0", "master=1"),
@@ -139,23 +151,29 @@ class ValidateTests(unittest.TestCase):
         self.check_fails(events=[])
         self.check_fails(events=DELETED[:1])
         self.check_fails(events=DELETED[1:])
-        self.check_fails(events=DELETED + DELETED[2:])
+        self.check_fails(events=DELETED + DELETED[3:])
+        self.check_fails(events=[e for e in DELETED if e["data"]["device"] != "hp0f1"])
         self.check_fails(code=1)
 
     def test_query_pci_must_agree(self):
-        for key in ("hp0_after_refusal", "boot0_after_refusal", "boot0_at_end", "hp0_at_end"):
+        for key in ("hp0_after_refusal", "boot0_after_refusal", "boot0_at_end", "hp0_at_end", "hp0f1_at_end"):
             listed = dict(LISTED)
             listed[key] = not listed[key]
             self.check_fails(listed=listed)
         self.check_fails(listed={})
         for bar0 in (None, [0xfe900000, 0x100000], [0xfe800000, 0x1000]):
             self.check_fails(listed={**LISTED, "hp0_bar0": bar0})
+        for bar0 in (None, [0xfe800000, 0x100000], [0xfe900000, 0x1000]):
+            self.check_fails(listed={**LISTED, "hp0f1_bar0": bar0})
 
     def test_resources_must_be_reported_once_or_refusal_fails(self):
         self.check_fails(GOOD.replace(
             "WOLFOS_PCIE_RESOURCES bdf=02:00.0 bar=0 base=0xfe800000 size=0x100000 host_aperture=0x80000000-0xfebfffff decode=mem master=0 reg0=0x010000ed",
             "WOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit"))
         self.check_fails(GOOD + "\nWOLFOS_PCIE_RESOURCES bdf=02:00.0 refused=DoesNotFit")
+        # Only one function given address space, or both at one address.
+        self.check_fails("\n".join(line for line in GOOD.splitlines() if "02:00.1" not in line))
+        self.check_fails(GOOD.replace("base=0xfe900000", "base=0xfe800000"))
 
     def test_device_regions_walks_bridges(self):
         pci = [{"bus": 0, "devices": [{"qdev_id": "", "pci_bridge": {"devices": [
