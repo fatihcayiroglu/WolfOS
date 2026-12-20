@@ -30,6 +30,9 @@ mod acpi_tables;
 #[cfg(test)]
 #[path = "iommu_backend.rs"]
 mod iommu_backend;
+#[cfg(test)]
+#[path = "iommu_probe_plan.rs"]
+mod iommu_probe_plan;
 #[allow(dead_code)]
 #[cfg(test)]
 #[path = "vtd_ir.rs"]

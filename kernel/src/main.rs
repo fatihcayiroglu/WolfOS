@@ -268,6 +268,7 @@ mod ioapic_rte;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_ioapic_uart;
 mod iommu_detect;
+mod iommu_probe_plan;
 mod ioapic_layout;
 mod ioapic_probe;
 #[cfg(feature = "ioapic-irq-smoke")]

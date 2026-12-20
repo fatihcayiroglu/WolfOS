@@ -1285,6 +1285,7 @@ test:
 	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
 	$(OUT)/serial_shell_tests
 	python3 -m unittest discover -s tests -v
+	python3 -m unittest discover -s scripts -p test_compiler_warning_audit.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_iommu_smoke.py -v
 	python3 -m unittest discover -s scripts -p test_acpi_fadt_evidence.py -v
