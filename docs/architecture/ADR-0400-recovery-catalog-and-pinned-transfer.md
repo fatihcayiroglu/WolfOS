@@ -56,3 +56,14 @@ file identity, and exclusive publication. The P0 NVMe console fixture
 requires both catalog frames, exact CRCs, 41 commands and expected 709
 data reads with zero writes. Actual QEMU and Rust results must come from
 P0; Python evidence checks alone do not prove guest execution.
+
+## Build boundary
+
+The kernel's Recovery console and data adapter are included in the
+NVMe boot-volume runtime that actually invokes them
+(`nvme-boot-volume-smoke`); standalone host-test binaries still include
+the same complete implementations. No catalog command is removed and
+no lint suppression is added. Normal builds do not yet invoke that
+Recovery runtime, so it is not claimed to be a default-boot feature.
+The compiler-warning audit includes the active recovery configuration
+in addition to the existing DMA/PCIe configurations.

@@ -20,7 +20,8 @@ import tomllib
 
 TARGET = "x86_64-unknown-none"
 DEFAULT_CONFIGS = ("default", "qemu-iommu-smoke", "qemu-amdvi-smoke",
-                   "pcie-hotplug-smoke", "nvme-iommu-smoke", "vtd-ir-smoke")
+                   "pcie-hotplug-smoke", "nvme-iommu-smoke", "vtd-ir-smoke",
+                   "nvme-boot-volume-smoke")
 OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER",
              "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
 

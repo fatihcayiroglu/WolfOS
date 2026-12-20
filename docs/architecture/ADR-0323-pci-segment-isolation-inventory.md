@@ -46,3 +46,12 @@ The live VT-d evidence decoder now consumes the shared VT-d GSTS
 definitions rather than duplicating five status-bit literals. This is
 a real runtime use of existing staged definitions, not lint suppression;
 the compiler-warning delta still requires the exact-head audit.
+
+## Shared resolver integration
+
+The shared translated-endpoint resolvers now retain the firmware group
+summary they already computed (completeness and member count). The boot
+map consumes that metadata and the resolved full location in one pass,
+rather than bypassing the endpoint APIs used by the DMA policy. Synthetic
+host endpoint fixtures carry no group completeness. The metadata does not
+grant group isolation, DMA, or native binding.

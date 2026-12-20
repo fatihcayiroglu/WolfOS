@@ -193,8 +193,8 @@ pub(crate) fn resolve_claim(
     location: PciLocation,
 ) -> Claim {
     use crate::acpi_tables::{
-        DmarClaimKind, IvrsClaimKind, dmar_isolation_group, dmar_units,
-        ivrs_hardware_blocks, ivrs_isolation_group,
+        TableError, TranslationClaim, dmar_translated_endpoint, dmar_units,
+        ivrs_hardware_blocks, ivrs_translated_endpoint,
     };
     use crate::iommu_backend::FirmwareIommuBackend;
 
@@ -208,51 +208,34 @@ pub(crate) fn resolve_claim(
         };
     };
     let PciLocation { segment, bus, device, function } = location;
-    match backend {
-        FirmwareIommuBackend::IntelVtd => {
-            let Ok(units) = dmar_units(table) else { return Claim::Refused; };
-            match dmar_isolation_group(units, segment, bus, device, function) {
-                Ok(Some(group)) => {
-                    let claim = group.claim();
-                    if claim.segment() != segment || claim.register_base() == 0
-                        || claim.register_base() & 0xfff != 0
-                    {
-                        return Claim::Refused;
-                    }
-                    Claim::Vtd {
-                        register_base: claim.register_base(),
-                        endpoint: claim.kind() == DmarClaimKind::Endpoint,
-                        group_complete: group.group_complete(),
-                        members: group.member_count(),
-                    }
-                }
-                Ok(None) => Claim::Unclaimed,
-                Err(_) => Claim::Refused,
-            }
-        }
-        FirmwareIommuBackend::AmdVi => {
-            let Ok(blocks) = ivrs_hardware_blocks(table) else { return Claim::Refused; };
-            let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
-            match ivrs_isolation_group(blocks, segment, requester) {
-                Ok(Some(group)) => {
-                    let claim = group.claim();
-                    if claim.segment() != segment || claim.register_base() == 0
-                        || claim.register_base() & 0xfff != 0
-                    {
-                        return Claim::Refused;
-                    }
-                    Claim::AmdVi {
-                        register_base: claim.register_base(),
-                        specific: claim.kind() == IvrsClaimKind::Specific,
-                        group_complete: group.group_complete(),
-                        members: group.member_count(),
-                    }
-                }
-                Ok(None) => Claim::Unclaimed,
-                Err(_) => Claim::Refused,
-            }
-        }
-        _ => Claim::Unclaimed,
+    // Both shared endpoint resolvers already compute the firmware group.
+    // Keep its diagnostic metadata from that same traversal, rather than
+    // duplicating the parser or leaving the binding lookup unused.
+    let result = match backend {
+        FirmwareIommuBackend::IntelVtd => dmar_units(table)
+            .and_then(|units| dmar_translated_endpoint(units, segment, bus, device, function)),
+        FirmwareIommuBackend::AmdVi => ivrs_hardware_blocks(table)
+            .and_then(|blocks| ivrs_translated_endpoint(blocks, segment, bus, device, function)),
+        _ => return Claim::Unclaimed,
+    };
+    let endpoint = match result {
+        Ok(endpoint) => endpoint,
+        Err(TableError::UnclaimedDevice) => return Claim::Unclaimed,
+        Err(_) => return Claim::Refused,
+    };
+    if (endpoint.segment(), endpoint.bus(), endpoint.device(), endpoint.function())
+        != (segment, bus, device, function)
+    {
+        return Claim::Refused;
+    }
+    let (group_complete, members) = endpoint.firmware_group();
+    let register_base = endpoint.unit_base();
+    match (backend, endpoint.claim()) {
+        (FirmwareIommuBackend::IntelVtd, kind @ (TranslationClaim::DmarEndpoint | TranslationClaim::DmarIncludeAll)) =>
+            Claim::Vtd { register_base, endpoint: kind == TranslationClaim::DmarEndpoint, group_complete, members },
+        (FirmwareIommuBackend::AmdVi, kind @ (TranslationClaim::IvrsSpecific | TranslationClaim::IvrsAll)) =>
+            Claim::AmdVi { register_base, specific: kind == TranslationClaim::IvrsSpecific, group_complete, members },
+        _ => Claim::Refused,
     }
 }
 
