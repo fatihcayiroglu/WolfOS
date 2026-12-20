@@ -62,8 +62,11 @@ SLOT = re.compile(
 )
 HOLDER = "WOLFOS_PCIE_HOTPLUG bdf=00:10.0 holder=01:00.0 quiesced_peer=0"
 RESOURCES = re.compile(
-    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.0 bar=0 base=(0x[0-9a-f]+) size=0x100000 decode=mem master=0 reg0=0x010000ed$"
+    r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.0 bar=0 base=(0x[0-9a-f]+) size=0x100000"
+    r" host_aperture=(0x[0-9a-f]+)-(0x[0-9a-f]+) decode=mem master=0 reg0=0x010000ed$"
 )
+APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
+WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[01]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
 DONE = re.compile(
     r"^WOLFOS_PCIE_HOTPLUG done slots=(\d+) added=(\d+) removed=(\d+) cycled=([01]) owner_cycles=(\d+)"
@@ -167,14 +170,30 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
                    if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
         if len(deleted) != 1:
             failed.append(f"device_deleted_{device}")
-    resources = [m.group(1) for m in map(RESOURCES.match, lines) if m]
+    apertures = [m.groups() for m in map(APERTURES.match, lines) if m]
+    declared = set()
+    if len(apertures) != 1:
+        failed.append(f"host_apertures={apertures}")
+    else:
+        declared = {tuple(item.split("=")) for item in apertures[0][1].split()}
+        if int(apertures[0][0]) != len(declared) or not any(kind == "mem" for kind, _ in declared):
+            failed.append("host_aperture_count")
+    windows = {m.group(1): m.groups()[1:] for m in map(WINDOWS.match, lines) if m}
+    if set(windows) != {"00:10.0", "00:11.0"} or any(
+        memory != "inside" or prefetch not in ("inside", "closed") or io not in ("inside", "closed")
+        for memory, prefetch, io in windows.values()
+    ):
+        failed.append(f"windows={windows}")
+    resources = [m.groups() for m in map(RESOURCES.match, lines) if m]
     if len(resources) != 1 or any(line.startswith("WOLFOS_PCIE_RESOURCES") and not RESOURCES.match(line)
                                   for line in lines):
         failed.append(f"resources={resources}")
     else:
-        base = int(resources[0], 16)
+        base, low, high = (int(value, 16) for value in resources[0])
         if base % EDU_BAR_SIZE != 0:
             failed.append("resources_alignment")
+        if not (low <= base and base + EDU_BAR_SIZE - 1 <= high) or ("mem", f"{low:#x}-{high:#x}") not in declared:
+            failed.append("resources_host_aperture")
         if listed.get("hp0_bar0") != [base, EDU_BAR_SIZE]:
             failed.append(f"query_pci_bar0={listed.get('hp0_bar0')}")
     rest = {key: value for key, value in listed.items() if key != "hp0_bar0"}

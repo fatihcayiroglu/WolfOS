@@ -1533,6 +1533,29 @@ pub fn reset_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
     crate::halt_forever();
 }
 
+/// One line per host bridge with what its `_CRS` declares it forwards
+/// (ADR-0312): each memory and I/O aperture, or that none can be trusted.
+fn report_apertures(bridge: &crate::pci_osc::HostBridge<'_>) {
+    use crate::aml::ApertureKind;
+    let Some(apertures) = bridge.apertures else {
+        serial::write_fmt(format_args!("WOLFOS_ACPI_HOST_APERTURES bridge={:?} status=unknown\n", bridge.path));
+        return;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_HOST_APERTURES bridge={:?} count={}",
+        bridge.path,
+        apertures.iter().flatten().count(),
+    ));
+    for aperture in apertures.iter().flatten() {
+        let kind = match aperture.kind {
+            ApertureKind::Memory => "mem",
+            ApertureKind::Io => "io",
+        };
+        serial::write_fmt(format_args!(" {kind}={:#x}-{:#x}", aperture.min, aperture.max));
+    }
+    serial::write_line("");
+}
+
 /// ADR-0300: every PCI host bridge the DSDT declares, and what its
 /// `_OSC` answers in query mode, which changes nothing in the firmware.
 /// ADR-0301: where the query offers native hot-plug, the request is
@@ -1578,6 +1601,8 @@ fn report_host_bridge_osc(
     committed.1 = bridges.iter().flatten().all(|bridge| bridge.range.is_some());
     for (slot, bridge) in committed.0.iter_mut().zip(bridges.iter().flatten()) {
         slot.range = bridge.range;
+        slot.apertures = bridge.apertures;
+        report_apertures(bridge);
         let (segment, (first, last), osc) = match bridge.usable {
             Ok(usable) => usable,
             Err(refusal) => {

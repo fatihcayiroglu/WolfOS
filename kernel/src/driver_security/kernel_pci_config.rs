@@ -271,6 +271,7 @@ pub(crate) fn report_slot_removals(
                     return false;
                 }
                 removed += usize::from(removal == Some(FunctionRemoval::Removed));
+                report_windows(&config, bus, device, function, osc_bridges, osc_ranges_known);
                 serial::write_fmt(format_args!(
                     "WOLFOS_PCIE_SLOT bdf={bus:02x}:{device:02x}.{function} secondary={secondary} presence={} hot_plug={} link={} hotplug_grant={} removal={} slot_written=0\n",
                     presence_label(evidence),
@@ -286,10 +287,42 @@ pub(crate) fn report_slot_removals(
         "WOLFOS_PCIE_SLOTS bridges={bridges} reported={reported} removed={removed} slot_written=0\n"
     ));
     #[cfg(feature = "pcie-hotplug-smoke")]
-    if !hotplug::service_slots(&config, &grant_for) {
+    let apertures_for = |bus: u8| crate::pci_osc::apertures_covering(osc_bridges, osc_ranges_known, 0, bus);
+    #[cfg(feature = "pcie-hotplug-smoke")]
+    if !hotplug::service_slots(&config, &grant_for, &apertures_for) {
         return false;
     }
     true
+}
+
+/// For one bridge on segment 0, whether each window it forwards lies
+/// inside an aperture its host bridge's `_CRS` declares (ADR-0312):
+/// `inside`, `outside` or `closed`, or `unknown` when the host bridge or
+/// its apertures are not certain. Reads only.
+fn report_windows(
+    config: &KernelPciConfig<'_>,
+    bus: u8,
+    device: u8,
+    function: u8,
+    osc_bridges: &[crate::pci_osc::BridgeOutcome],
+    osc_ranges_known: bool,
+) {
+    use crate::aml::{inside_apertures, ApertureKind};
+    let read = |offset: u8| config.read_u32(0, bus, device, function, offset);
+    let windows = super::pci_resources::bridge_windows(read(0x1c), read(0x20), read(0x24), read(0x28), read(0x2c), read(0x30));
+    let apertures = crate::pci_osc::apertures_covering(osc_bridges, osc_ranges_known, 0, bus);
+    let label = |window: Option<super::pci_resources::Window>, kind| match (window, apertures.as_ref()) {
+        (None, _) => "closed",
+        (Some(_), None) => "unknown",
+        (Some(w), Some(list)) if inside_apertures(list, kind, w.base, w.limit) => "inside",
+        (Some(_), Some(_)) => "outside",
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_PCIE_WINDOWS bdf={bus:02x}:{device:02x}.{function} memory={} prefetch={} io={}\n",
+        label(windows.memory, ApertureKind::Memory),
+        label(windows.prefetch, ApertureKind::Memory),
+        label(windows.io, ApertureKind::Io),
+    ));
 }
 
 /// The native slot service's QEMU proof (ADR-0302): every hot-plug
@@ -304,6 +337,7 @@ mod hotplug {
     use super::super::pcie_acs::{LinkActivity, SlotEvidence};
     use super::super::pcie_hotplug::{Fault, Refusal, Slot, SlotCaps, SlotPort, SlotProbe, SlotReport};
     use super::super::{HardwareResource, PciLocation, ResourceLease, ResourceLedger, SlotHolder};
+    use crate::aml::{inside_apertures, Aperture, ApertureKind, MAX_APERTURES};
     use super::KernelPciConfig;
     use crate::legacy_pit;
     use crate::pci::{self, PciAddress};
@@ -438,7 +472,8 @@ mod hotplug {
         port: PciAddress,
         secondary: u8,
         subordinate: u8,
-    ) -> Result<(usize, u64, u64, u32), &'static str> {
+        apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
+    ) -> Result<(usize, u64, u64, u32, Aperture), &'static str> {
         use super::super::pci_resources::{bar_values, bridge_windows, place, size_bars, BarKind, BARS};
         let function = PciAddress { bus: secondary, device: 0, function: 0 };
         for bus in secondary..=subordinate {
@@ -481,6 +516,23 @@ mod hotplug {
             pci::legacy_read_u32(port, 0x2c),
             pci::legacy_read_u32(port, 0x30),
         );
+        // Every window the port forwards must lie inside what the host
+        // bridge's `_CRS` declares it forwards (ADR-0312); a window the
+        // firmware does not back is not address space to hand out.
+        let Some(apertures) = apertures else {
+            return Err("NoHostApertures");
+        };
+        for (window, kind) in [
+            (windows.memory, ApertureKind::Memory),
+            (windows.prefetch, ApertureKind::Memory),
+            (windows.io, ApertureKind::Io),
+        ] {
+            if let Some(window) = window
+                && !inside_apertures(&apertures, kind, window.base, window.limit)
+            {
+                return Err("WindowOutsideHostBridge");
+            }
+        }
         let placement = place(&bars, &windows, &[]).map_err(|_| "DoesNotFit")?;
         let mut memory = false;
         for bar in bars.iter().flatten() {
@@ -515,8 +567,19 @@ mod hotplug {
             return Err("CommandReadBackDiffers");
         }
         let base = placement.address[usize::from(first.index)].unwrap_or(0);
+        let end = base + (first.size - 1);
+        let Some(aperture) = apertures
+            .iter()
+            .flatten()
+            .find(|a| a.kind == ApertureKind::Memory && a.min <= base && end <= a.max)
+            .copied()
+        else {
+            pci::legacy_write_u16(function, 0x04, command as u16);
+            restore(&original);
+            return Err("BarOutsideHostBridge");
+        };
         let register = crate::bar_window::read_u32(config.hhdm, config.entries, base).map_err(|_| "BarWindow")?;
-        Ok((usize::from(first.index), base, first.size, register))
+        Ok((usize::from(first.index), base, first.size, register, aperture))
     }
 
     /// The first memory BAR's base of function 0 on `bus`, if it has one.
@@ -542,6 +605,7 @@ mod hotplug {
     pub(super) fn service_slots(
         config: &KernelPciConfig<'_>,
         grant_for: &impl Fn(u8) -> Option<NativeHotplugGrant>,
+        apertures_for: &impl Fn(u8) -> Option<[Option<Aperture>; MAX_APERTURES]>,
     ) -> bool {
         if x86_64::instructions::interrupts::are_enabled() {
             serial::write_line("WOLFOS_PCIE_HOTPLUG refused=InterruptsEnabled slot_written=0");
@@ -636,9 +700,11 @@ mod hotplug {
                             "WOLFOS_PCIE_HOTPLUG bdf={bus:02x}:{device:02x}.0 event=Added id={id:#010x} t_ms={now}\n",
                         ));
                         let secondary = serviced.secondary;
-                        match assign(config, serviced.port.port, secondary, serviced.subordinate) {
-                            Ok((bar, base, size, register)) => serial::write_fmt(format_args!(
-                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 bar={bar} base={base:#x} size={size:#x} decode=mem master=0 reg0={register:#010x}\n",
+                        let apertures = apertures_for(bus);
+                        match assign(config, serviced.port.port, secondary, serviced.subordinate, apertures) {
+                            Ok((bar, base, size, register, aperture)) => serial::write_fmt(format_args!(
+                                "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 bar={bar} base={base:#x} size={size:#x} host_aperture={:#x}-{:#x} decode=mem master=0 reg0={register:#010x}\n",
+                                aperture.min, aperture.max,
                             )),
                             Err(reason) => serial::write_fmt(format_args!(
                                 "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.0 refused={reason}\n",
