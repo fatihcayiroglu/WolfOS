@@ -21,7 +21,17 @@ import tomllib
 TARGET = "x86_64-unknown-none"
 DEFAULT_CONFIGS = ("default", "qemu-iommu-smoke", "qemu-amdvi-smoke",
                    "pcie-hotplug-smoke", "nvme-iommu-smoke", "vtd-ir-smoke",
-                   "nvme-boot-volume-smoke")
+                   "nvme-boot-volume-smoke",
+                   # Measure the feature-specific graphics code as well as
+                   # default; moving it behind its actual consumers must
+                   # not conceal regressions in the enabled builds.
+                   "qemu-virtio-gpu-display-info-smoke",
+                   "qemu-virtio-gpu-edid-live-smoke",
+                   "qemu-virtio-gpu-opaque-occlusion-smoke",
+                   "qemu-virtio-gpu-native-rollback-smoke",
+                   "qemu-qxl-rom-smoke", "qemu-stdvga-software-queue-smoke",
+                   "qemu-surface-reap-pmm-smoke", "user-surface-writer-display-smoke",
+                   "user-surface-fault-recovery-smoke")
 OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER",
              "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
 

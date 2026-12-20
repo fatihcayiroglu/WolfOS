@@ -615,8 +615,9 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_policy;
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_scale;
 // WolfTerminal core; host-tested, no caller yet.
 #[allow(dead_code)]
@@ -635,16 +636,33 @@ mod desktop_terminal_smoke;
 mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_catalog;
+#[cfg(test)]
 mod display_multi_connector;
+#[cfg(any(test, feature = "qemu-qxl-rom-smoke"))]
 mod qxl_rom_contract;
 #[cfg(feature = "qemu-qxl-rom-smoke")]
 mod qxl_rom_live;
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 mod display_mode_transaction;
 mod hpet_clock;
+#[cfg(any(
+    test,
+    feature = "qemu-virtio-gpu-display-info-smoke",
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-ud-retire-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+))]
 mod virtio_gpu_desktop_wire;
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_edid_base;
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_edid_cta;
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod virtio_gpu_edid_wire;
 #[cfg(feature = "qemu-virtio-gpu-edid-live-smoke")]
 mod virtio_gpu_edid_live_contract;
@@ -721,6 +739,7 @@ mod qemu_vbe_full_state_smoke;
 mod qemu_vbe_mode_rollback_contract;
 #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 mod qemu_vbe_mode_rollback_smoke;
+#[cfg(any(test, feature = "qemu-stdvga-software-queue-smoke"))]
 mod gpu_sw_queue_contract;
 // WolfGFX software reference rasterizer; host-tested, no caller yet.
 mod gfx_raster;

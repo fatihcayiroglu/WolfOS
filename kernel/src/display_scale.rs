@@ -178,13 +178,19 @@ pub fn decide(panel: Panel, overrides: Overrides) -> Result<Decision, Error> {
         return Err(Error::InvalidOverride);
     }
     let measured = panel.size.and_then(|size| {
+        // Panel is a public input, not necessarily produced by the EDID parser.
+        if size.width_mm == 0 || size.height_mm == 0 {
+            return None;
+        }
         let mm2 = u128::from(size.width_mm).pow(2) + u128::from(size.height_mm).pow(2);
         let px2 = u128::from(w).pow(2) + u128::from(h).pow(2);
-        let dpi_milli = isqrt(px2 * 25_400u128.pow(2) / mm2) as u32;
-        let plausible = (MIN_PLAUSIBLE_DPI * 1000..=MAX_PLAUSIBLE_DPI * 1000).contains(&dpi_milli);
+        let dpi_milli = u32::try_from(isqrt(px2 * 25_400u128.pow(2) / mm2)).ok()?;
+        if !(MIN_PLAUSIBLE_DPI * 1000..=MAX_PLAUSIBLE_DPI * 1000).contains(&dpi_milli) {
+            return None;
+        }
         // Hundredths of an inch: mm * 100 / 25.4.
-        let diagonal = isqrt(mm2 * 1_000_000 / 64_516) as u32;
-        plausible.then_some((dpi_milli, diagonal))
+        let diagonal = u32::try_from(isqrt(mm2 * 1_000_000 / 64_516)).ok()?;
+        Some((dpi_milli, diagonal))
     });
     let form_factor = overrides.form_factor.unwrap_or(match measured {
         Some((_, diagonal)) if diagonal < PHONE_BELOW_CENTI_INCH => FormFactor::Phone,
@@ -263,6 +269,16 @@ mod tests {
 
     fn auto(p: Panel) -> Decision {
         decide(p, Overrides::default()).unwrap()
+    }
+
+    #[test]
+    fn malformed_public_panel_sizes_fall_back_without_panicking_or_wrapping() {
+        for size in [(0, 0), (0, 300), (530, 0), (u32::MAX, u32::MAX), (1, 1)] {
+            let decision = auto(panel(65_536, 65_536, Some(size), false));
+            assert_eq!(decision, auto(panel(65_536, 65_536, None, false)));
+            assert_eq!(decision.basis, Basis::Resolution);
+            assert_eq!(decision.dpi_milli, None);
+        }
     }
 
     #[test]

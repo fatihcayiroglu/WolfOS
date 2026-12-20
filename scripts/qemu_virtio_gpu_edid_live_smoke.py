@@ -2,13 +2,14 @@
 """Require *genuine* QEMU VirtIO GPU GET_DISPLAY_INFO + GET_EDID responses.
 No physical GPU, no disks, no synthetic response injected by this script.
 """
+from math import isqrt
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 
-from qemu_virtio_gpu_pci_smoke import validate as validate_gpu
+from qemu_virtio_gpu_pci_smoke import DISPLAY_INFO, DISPLAY_INFO_NINE, validate as validate_gpu
 
 EDID = re.compile(
     r"WOLFOS_VIRTIO_GPU_EDID_LIVE_OK scanout=0 edid_size=([0-9]{1,4}) "
@@ -57,6 +58,95 @@ def validate_edid_marker(output: str, frame_count: int = 5) -> bool:
     return (len(display_indices) == len(display_ok_indices) == 1
             and display_indices[0] < index < display_ok_indices[0] < test_index)
 
+# The raw response base block is emitted after DMA completion/reset.
+# Recompute the policy independently instead of trusting a self-reported OK.
+SCALE_EDID = re.compile(r"WOLFOS_DISPLAY_SCALE_EDID scanout=0 base=([0-9a-f]{256})")
+SCALE_PREVIEW_PREFIX = "WOLFOS_DISPLAY_SCALE_PREVIEW "
+SCALE_UNAVAILABLE_PREFIX = "WOLFOS_DISPLAY_SCALE_UNAVAILABLE "
+
+
+def expected_scale(base: bytes, enabled: int, width: int, height: int) -> str | None:
+    if (len(base) != 128 or base[:8] != bytes.fromhex("00ffffffffffff00")
+            or sum(base) % 256 != 0):
+        return None
+    if not enabled:
+        return SCALE_UNAVAILABLE_PREFIX + "scanout=0 reason=disabled applied=0"
+    if not (1 <= width <= 65536 and 1 <= height <= 65536):
+        return SCALE_UNAVAILABLE_PREFIX + "scanout=0 reason=invalid_mode applied=0"
+
+    d = base[54:72]
+    mm_width = d[12] + (d[14] >> 4) * 256
+    mm_height = d[13] + (d[14] & 15) * 256
+    if int.from_bytes(d[:2], "little") and mm_width and mm_height:
+        source = "detailed"
+    elif base[21] and base[22]:
+        mm_width, mm_height = base[21] * 10, base[22] * 10
+        source = "base"
+    else:
+        mm_width = mm_height = 0
+        source = "none"
+
+    dpi = diagonal = 0
+    form, basis = "Desktop", "Resolution"
+    if mm_width and mm_height:
+        mm2 = mm_width**2 + mm_height**2
+        candidate = isqrt((width**2 + height**2) * 25400**2 // mm2)
+        if 40000 <= candidate <= 1200000:
+            dpi = candidate
+            diagonal = isqrt(mm2 * 1000000 // 64516)
+            basis = "Measured"
+            if diagonal < 750:
+                form = "Phone"
+            elif diagonal >= 3900:
+                form = "Large"
+    short = min(width, height)
+    if basis == "Measured":
+        reference = {"Phone": 160000, "Desktop": 96000, "Large": 48000}[form]
+        wanted = (4 * dpi + reference // 2) // reference
+    else:
+        wanted = (4 * short + 540) // 1080
+    wanted = min(16, max(4, wanted))
+    quarters = wanted
+    while quarters > 4 and short * 4 // quarters < 320:
+        quarters -= 1
+    return (
+        SCALE_PREVIEW_PREFIX
+        + f"scanout=0 width={width} height={height} source={source} "
+        f"mm_width={mm_width} mm_height={mm_height} basis={basis} form={form} "
+        f"quarters={quarters} dpi_milli={dpi} diagonal_centi_inch={diagonal} "
+        f"logical_width={width * 4 // quarters} logical_height={height * 4 // quarters} "
+        f"limited={int(quarters != wanted)} applied=0"
+    )
+
+
+def validate_scale_preview(output: str, frame_count: int = 5) -> bool:
+    if not validate_edid_marker(output, frame_count):
+        return False
+    lines = output.splitlines()
+    display_pattern = DISPLAY_INFO if frame_count == 5 else DISPLAY_INFO_NINE
+    displays = [(i, display_pattern.fullmatch(line))
+                for i, line in enumerate(lines)
+                if line.startswith("WOLFOS_VIRTIO_GPU_DISPLAY_INFO_OK ")]
+    raw = [(i, SCALE_EDID.fullmatch(line)) for i, line in enumerate(lines)
+           if line.startswith("WOLFOS_DISPLAY_SCALE_EDID ")]
+    previews = [(i, line) for i, line in enumerate(lines)
+                if line.startswith((SCALE_PREVIEW_PREFIX, SCALE_UNAVAILABLE_PREFIX))]
+    if len(displays) != 1 or len(raw) != 1 or len(previews) != 1:
+        return False
+    di, display = displays[0]
+    ri, edid = raw[0]
+    pi, preview = previews[0]
+    if display is None or edid is None:
+        return False
+    ei = next(i for i, line in enumerate(lines)
+              if line.startswith("WOLFOS_VIRTIO_GPU_EDID_LIVE_OK "))
+    if not di < ri < pi < ei:
+        return False
+    enabled, width, height = map(int, display.groups())
+    expected = expected_scale(bytes.fromhex(edid.group(1)), enabled, width, height)
+    return expected is not None and preview == expected
+
+
 def main() -> int:
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
         print("Usage: qemu_virtio_gpu_edid_live_smoke.py ISO")
@@ -84,13 +174,16 @@ def main() -> int:
         if not validate_edid_marker(output):
             print("FAIL: strict second GET_EDID DMA/EDID/reset proof missing")
             return 1
+        if not validate_scale_preview(output):
+            print("FAIL: read-only EDID display-scale preview missing or inconsistent")
+            return 1
         monitor_lines = [line for line in output.splitlines()
                          if line.startswith(("WOLFOS_VIRTIO_GPU_MONITOR_ID ",
                                              "WOLFOS_VIRTIO_GPU_MONITOR_NAME "))]
         if monitor_lines != [MONITOR_ID, MONITOR_NAME]:
             print("FAIL: QEMU monitor identification proof missing")
             return 1
-        print("PASS: two real QEMU GPU responses, EDID timings validated, reset-before-free")
+        print("PASS: two real QEMU GPU responses, EDID timings and scale preview validated, reset-before-free")
         return 0
 
 if __name__=="__main__":
