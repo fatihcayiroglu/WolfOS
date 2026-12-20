@@ -7,6 +7,7 @@ GOOD = "\n".join([
     "WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_.PCI0 count=4 io=0x0-0xcf7 io=0xd00-0xffff"
     " mem=0xa0000-0xbffff mem=0x80000000-0xfebfffff",
     smoke.OSC_NAMES,
+    "WOLFOS_ACPI_OSC_SSDTS walked=1",
     smoke.OSC_NATIVE,
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
     "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
@@ -61,6 +62,8 @@ class ValidateTests(unittest.TestCase):
         for old, new in [
             ("committed=1", "committed=0"),
             ("PCI0 count=0", "PCI0 count=1 name=SUPP"),
+            ("WOLFOS_ACPI_OSC_SSDTS walked=1", "WOLFOS_ACPI_OSC_SSDTS walked=x"),
+            ("WOLFOS_ACPI_OSC_SSDTS walked=1", ""),
             ("state=Off owner_claim=1", "state=On owner_claim=1"),
             ("state=On owner_claim=1", "state=On owner_claim=0"),
             ("subordinate=2", "subordinate=3"),
