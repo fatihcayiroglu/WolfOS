@@ -1536,7 +1536,7 @@ impl HardwareResource {
 }
 
 /// Why a function below a slot is not free to lose power (ADR-0310).
-#[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SlotHolder {
     /// This function holds a live claim of its own.
@@ -1686,7 +1686,7 @@ impl<const N: usize> ResourceLedger<N> {
     /// for it. `None` only when no live claim touches the range. The
     /// native slot service powers a slot off only on `None` for every bus
     /// below it.
-    #[cfg_attr(not(any(test, feature = "pcie-hotplug-smoke")), allow(dead_code))]
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     pub(crate) fn holder_below(&self, segment: u16, first_bus: u8, last_bus: u8) -> Option<SlotHolder> {
         let below = |location: PciLocation| {
             location.segment == segment && (first_bus..=last_bus).contains(&location.bus)
