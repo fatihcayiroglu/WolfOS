@@ -24,7 +24,7 @@
 mod aml;
 
 use crate::aml::{
-    apertures, bus_range, Aperture, MAX_APERTURES, evaluate, for_each_object, name_buffer, name_integer, names_id, AmlError, Frame, Object, Path, Value,
+    apertures, bus_range, Aperture, MAX_APERTURES, MAX_BUFFER, MAX_NAMES, evaluate, for_each_object, name_buffer, name_integer, names_id, AmlError, Frame, Object, Path, Value,
     Walk,
 };
 
@@ -82,6 +82,65 @@ pub struct HostBridge<'a> {
     /// The memory and I/O ranges its `_CRS` declares it forwards
     /// (ADR-0312), when `_CRS` is a single readable name.
     pub apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
+    /// Plain Names under the bridge that its `_OSC` may read or write
+    /// (ADR-0313): each a constant integer or a short constant buffer
+    /// whose name occurs in the `_OSC` body. Empty when `_OSC` is unusable.
+    pub osc_names: OscNames<'a>,
+}
+
+/// A Name's constant value as the table declares it (ADR-0313).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NameData<'a> {
+    Integer(u64),
+    Buffer(&'a [u8]),
+}
+
+/// The Names copied into an `_OSC` evaluation (ADR-0313).
+pub type OscNames<'a> = [Option<([u8; 4], NameData<'a>)>; MAX_NAMES];
+
+/// No Names.
+pub const NO_NAMES: OscNames<'static> = [None; MAX_NAMES];
+
+/// The plain Names directly under `device` that `osc_body` may refer to
+/// (ADR-0313). A Name whose segment does not occur anywhere in the body
+/// cannot be referred to by it, so is left out; one whose value is not a
+/// constant integer or a buffer of at most [`MAX_BUFFER`] bytes is left
+/// out too. A left-out Name the method reads or writes fails the
+/// evaluation, as it did before ADR-0313. Names beginning with `_` are
+/// the ACPI-defined objects, read only by their own readers.
+fn osc_names<'a>(aml: &'a [u8], device: Path, osc_body: &[u8]) -> Result<OscNames<'a>, AmlError> {
+    let mut names = NO_NAMES;
+    let mut twice = [false; MAX_NAMES];
+    let mut count = 0;
+    for_each_object(aml, &mut |path, object| {
+        let (Some(id), Object::Name(data)) = (path.last(), object) else {
+            return Walk::Continue;
+        };
+        if path.parent() != Some(device) || id[0] == b'_' || !osc_body.windows(4).any(|w| w == id) {
+            return Walk::Continue;
+        }
+        let value = match (name_integer(data), name_buffer(data)) {
+            (Some(value), _) => NameData::Integer(value),
+            (None, Some(bytes)) if bytes.len() <= MAX_BUFFER => NameData::Buffer(bytes),
+            _ => return Walk::Continue,
+        };
+        // A Name declared twice has no single value: it is dropped below.
+        if let Some(n) = names[..count].iter().position(|slot| matches!(slot, Some((n, _)) if *n == id)) {
+            twice[n] = true;
+            return Walk::Continue;
+        }
+        if count < MAX_NAMES {
+            names[count] = Some((id, value));
+            count += 1;
+        }
+        Walk::Continue
+    })?;
+    for (slot, twice) in names.iter_mut().zip(twice) {
+        if twice {
+            *slot = None;
+        }
+    }
+    Ok(names)
 }
 
 /// The host bridges in one definition block. A table this reader cannot
@@ -163,7 +222,11 @@ pub fn host_bridges(aml: &[u8]) -> Result<([Option<HostBridge<'_>>; MAX_HOST_BRI
             Ok((segment, buses, osc))
         })();
         let apertures = if duplicate { None } else { windows.flatten() };
-        *slot = Some(HostBridge { path: *path, range, usable, apertures });
+        let osc_names = match usable {
+            Ok((_, _, body)) => osc_names(aml, *path, body)?,
+            Err(_) => NO_NAMES,
+        };
+        *slot = Some(HostBridge { path: *path, range, usable, apertures, osc_names });
     }
     Ok((bridges, count))
 }
@@ -202,12 +265,13 @@ pub enum OscError {
 /// Evaluate `osc_body` (a host bridge's `_OSC`) in query mode. `wide` is
 /// whether the table's revision makes integers 64-bit. `lookup` reads an
 /// integer Name the method refers to, if the caller allows it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn query_osc(
     osc_body: &[u8],
     wide: bool,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
 ) -> Result<OscAnswer, OscError> {
-    run_osc(osc_body, wide, lookup, OSC_QUERY_ENABLE)
+    run_osc(osc_body, wide, lookup, &mut NO_NAMES.clone(), OSC_QUERY_ENABLE)
 }
 
 /// Proof that a host bridge's firmware handed this kernel native PCI
@@ -241,18 +305,35 @@ impl CommittedOsc {
 /// capabilities-masked bit means something requested was refused. Query
 /// and commit run here together, with the bridge's own segment and bus
 /// range, so a proof can come from nothing else.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn osc_handshake(
     osc_body: &[u8],
     wide: bool,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
     segment: u16,
+    buses: (u8, u8),
+) -> (Result<OscAnswer, OscError>, Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)>) {
+    osc_handshake_with_names(osc_body, wide, lookup, &NO_NAMES, segment, buses)
+}
+
+/// [`osc_handshake`] for a bridge whose `_OSC` reads or writes Names of
+/// its own scope (ADR-0313). The query starts from the table's values;
+/// the commit starts from what the query left in them, as one namespace
+/// would. Nothing is written back to the firmware's namespace.
+pub fn osc_handshake_with_names(
+    osc_body: &[u8],
+    wide: bool,
+    lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
+    names: &OscNames<'_>,
+    segment: u16,
     (first_bus, last_bus): (u8, u8),
 ) -> (Result<OscAnswer, OscError>, Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)>) {
-    let query = query_osc(osc_body, wide, lookup);
+    let mut names = *names;
+    let query = run_osc(osc_body, wide, lookup, &mut names, OSC_QUERY_ENABLE);
     if !matches!(query, Ok(answer) if answer.native_hotplug()) {
         return (query, None);
     }
-    let answer = run_osc(osc_body, wide, lookup, 0);
+    let answer = run_osc(osc_body, wide, lookup, &mut names, 0);
     let committed = match answer {
         Ok(answer) if answer.status == 0 && answer.granted & OSC_REQUESTED == OSC_REQUESTED => {
             Some(CommittedOsc { segment, first_bus, last_bus })
@@ -315,6 +396,7 @@ fn run_osc(
     osc_body: &[u8],
     wide: bool,
     lookup: &mut dyn FnMut(&[[u8; 4]]) -> Option<u64>,
+    names: &mut OscNames<'_>,
     first_dword: u32,
 ) -> Result<OscAnswer, OscError> {
     let mut frame = Frame::new(wide);
@@ -328,7 +410,21 @@ fn run_osc(
     frame.set_arg(1, Value::Integer(1));
     frame.set_arg(2, Value::Integer(3));
     frame.set_arg(3, buffer);
+    for (name, data) in names.iter().flatten() {
+        let value = match *data {
+            NameData::Integer(value) => Value::Integer(value),
+            NameData::Buffer(bytes) => frame.new_buffer(bytes.len(), bytes).map_err(OscError::Aml)?,
+        };
+        frame.add_name(*name, value).map_err(OscError::Aml)?;
+    }
     let returned = evaluate(&mut frame, osc_body, lookup).map_err(OscError::Aml)?;
+    // What the method stored to an integer Name is what the next call
+    // would read; buffers cannot be stored to.
+    for (name, data) in names.iter_mut().flatten() {
+        if let (NameData::Integer(value), Some(Value::Integer(now))) = (data, frame.name_value(*name)) {
+            *value = now;
+        }
+    }
     let bytes = frame.buffer(returned).ok_or(OscError::Shape)?;
     if bytes.len() != 12 {
         return Err(OscError::Shape);
@@ -639,4 +735,184 @@ mod tests {
         assert_eq!(apertures_covering(&overlapping, true, 0, 0x10), None, "two bridges claim the bus");
     }
 
+
+    /// The `_OSC` of EDK2's SbsaQemu DSDT (edk2-platforms b57becab,
+    /// `Silicon/Qemu/SbsaQemu/AcpiTables/Dsdt.asl`, saved under
+    /// `refs/edk2-platforms-b57becab/`), encoded as iASL encodes its ASL:
+    /// it keeps the support and control dwords in `SUPP` and `CTRL`, Names
+    /// of the bridge's own scope (ADR-0313). `needs` is the support bits
+    /// it wants before it offers native hot-plug: 0x16 (ASPM, clock power
+    /// management, MSI) in the original.
+    fn sbsa_qemu_osc(needs: u8) -> Vec<u8> {
+        let cdw = |n: &str, offset: u8| {
+            let index = if offset == 0 { vec![0x00] } else { vec![0x0a, offset] };
+            cat(&[vec![0x8a, 0x6b], index, seg(n)])
+        };
+        let and = |name: &str, mask: u8| cat(&[vec![0x7b], seg(name), vec![0x0a, mask], seg(name)]);
+        let or = |name: &str, bits: u8| cat(&[vec![0x7d], seg(name), vec![0x0a, bits], seg(name)]);
+        let uuid = cat(&[vec![0x11], pkg(cat(&[vec![0x0a, 0x10], PCI_HOST_BRIDGE_UUID.to_vec()]))]);
+        let inner = cat(&[
+            cdw("CDW1", 0),
+            cdw("CDW2", 4),
+            cdw("CDW3", 8),
+            cat(&[vec![0x70], seg("CDW2"), seg("SUPP")]),
+            cat(&[vec![0x70], seg("CDW3"), seg("CTRL")]),
+            if_(cat(&[vec![0x92, 0x93, 0x7b], seg("SUPP"), vec![0x0a, needs, 0x00, 0x0a, needs]]), and("CTRL", 0x1e)),
+            and("CTRL", 0x1d),
+            if_(vec![0x92, 0x93, 0x69, 0x01], or("CDW1", 0x08)),
+            if_(cat(&[vec![0x92, 0x93], seg("CDW3"), seg("CTRL")]), or("CDW1", 0x10)),
+            cat(&[vec![0x70], seg("CTRL"), seg("CDW3")]),
+            vec![0xa4, 0x6b],
+        ]);
+        cat(&[
+            if_(cat(&[vec![0x93, 0x68], uuid]), inner),
+            else_(cat(&[or("CDW1", 0x04), vec![0xa4, 0x6b]])),
+        ])
+    }
+
+    /// SbsaQemu's PCI0 around its `_OSC`, with `extra` added in its scope.
+    fn sbsa_qemu_dsdt(needs: u8, extra: Vec<u8>) -> Vec<u8> {
+        scope(&["_SB"], true, device("PCI0", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CID", dword(eisa_id(b"PNP0A03"))),
+            name("_SEG", vec![0x00]),
+            name("_CRS", buffer(&crs(0, 0xff))),
+            name("SUPP", vec![0x00]),
+            name("CTRL", vec![0x00]),
+            extra,
+            method("_OSC", 4, sbsa_qemu_osc(needs)),
+        ])))
+    }
+
+    fn handshake(aml: &[u8]) -> (Result<OscAnswer, OscError>, Option<(Result<OscAnswer, OscError>, Option<CommittedOsc>)>) {
+        let (bridges, count) = host_bridges(aml).unwrap();
+        assert_eq!(count, 1);
+        let bridge = bridges[0].unwrap();
+        let (segment, buses, osc) = bridge.usable.unwrap();
+        osc_handshake_with_names(osc, true, &mut |_| None, &bridge.osc_names, segment, buses)
+    }
+
+    #[test]
+    fn firmware_that_keeps_its_dwords_in_names_is_evaluated() {
+        let aml = sbsa_qemu_dsdt(0x16, vec![]);
+        let bridge = host_bridges(&aml).unwrap().0[0].unwrap();
+        let names: Vec<_> = bridge.osc_names.iter().flatten().copied().collect();
+        assert_eq!(names, [(*b"SUPP", NameData::Integer(0)), (*b"CTRL", NameData::Integer(0))]);
+        // Before ADR-0313 this firmware gave no answer at all.
+        let (_, _, osc) = bridge.usable.unwrap();
+        assert_eq!(query_osc(osc, true, &mut |_| None), Err(OscError::Aml(AmlError::Unsupported)));
+        // This kernel claims neither ASPM nor clock power management, so the
+        // firmware keeps native hot-plug and grants the PCI Express
+        // capability, saying a requested control was masked; nothing is
+        // committed.
+        let (query, commit) = handshake(&aml);
+        assert_eq!(query, Ok(OscAnswer { status: OSC_QUERY_ENABLE | OSC_CAPABILITIES_MASKED, granted: OSC_PCIE_CAPABILITY }));
+        assert!(commit.is_none());
+        // The bridge's own copy is untouched: the stores changed the
+        // evaluation's copy only.
+        assert_eq!(bridge.osc_names, host_bridges(&aml).unwrap().0[0].unwrap().osc_names);
+    }
+
+    #[test]
+    fn named_firmware_that_offers_native_hotplug_is_committed() {
+        // The same method, wanting only what this kernel claims (MSI).
+        let (query, commit) = handshake(&sbsa_qemu_dsdt(0x10, vec![]));
+        assert_eq!(query, Ok(OscAnswer { status: OSC_QUERY_ENABLE, granted: OSC_REQUESTED }));
+        let (answer, proof) = commit.unwrap();
+        assert_eq!(answer, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
+        let proof = proof.unwrap();
+        assert_eq!((proof.segment(), proof.buses()), (0, (0, 0xff)));
+    }
+
+    #[test]
+    fn the_commit_reads_what_the_query_stored() {
+        // Firmware that remembers the query's control dword in OSCQ and, on
+        // the commit, refuses a request that differs from it.
+        let osc = cat(&[
+            vec![0x8a, 0x6b, 0x00], seg("CDW1"),
+            vec![0x8a, 0x6b, 0x0a, 0x08], seg("CDW3"),
+            if_(cat(&[vec![0x7b], seg("CDW1"), vec![0x01, 0x00]]), cat(&[vec![0x70], seg("CDW3"), seg("OSCQ")])),
+            else_(if_(cat(&[vec![0x92, 0x93], seg("CDW3"), seg("OSCQ")]), cat(&[vec![0x70, 0x0a, 0x10], seg("CDW1")]))),
+            vec![0xa4, 0x6b],
+        ]);
+        let dsdt = |initial: u8| scope(&["_SB"], true, device("PCI0", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CRS", buffer(&crs(0, 0xff))),
+            name("OSCQ", vec![0x0a, initial]),
+            method("_OSC", 4, osc.clone()),
+        ])));
+        // The table's value differs from the request; the query's store is
+        // what the commit sees, so the commit is clean.
+        let (query, commit) = handshake(&dsdt(0x55));
+        assert_eq!(query, Ok(OscAnswer { status: OSC_QUERY_ENABLE, granted: OSC_REQUESTED }));
+        let (answer, proof) = commit.unwrap();
+        assert_eq!(answer, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
+        assert!(proof.is_some());
+    }
+
+    #[test]
+    fn names_the_firmware_does_not_pin_down_are_not_copied() {
+        let names = |extra: Vec<u8>| {
+            let aml = sbsa_qemu_dsdt(0x10, extra);
+            let bridge = host_bridges(&aml).unwrap().0[0].unwrap();
+            bridge.osc_names.iter().flatten().map(|(n, _)| *n).collect::<Vec<_>>()
+        };
+        // A Name the method never mentions, a package, and a buffer longer
+        // than an evaluation holds are left out.
+        assert_eq!(names(name("UNUS", vec![0x01])), [*b"SUPP", *b"CTRL"]);
+        assert_eq!(names(name("SUPP", vec![0x01])), [*b"CTRL"], "a Name declared twice is dropped");
+        // A Name declared twice has no single value: the method then
+        // cannot read it, and gives no answer.
+        assert_eq!(handshake(&sbsa_qemu_dsdt(0x10, name("SUPP", vec![0x01]))).0, Err(OscError::Aml(AmlError::Unsupported)));
+        // Names in a parent scope are not the bridge's.
+        let parent = cat(&[
+            scope(&["_SB"], true, cat(&[name("SUPP", vec![0x00]), name("CTRL", vec![0x00]), device("PCI0", cat(&[
+                name("_HID", dword(eisa_id(b"PNP0A08"))),
+                name("_CRS", buffer(&crs(0, 0xff))),
+                method("_OSC", 4, sbsa_qemu_osc(0x10)),
+            ]))])),
+        ]);
+        let bridge = host_bridges(&parent).unwrap().0[0].unwrap();
+        assert_eq!(bridge.osc_names, NO_NAMES);
+        assert_eq!(handshake(&parent).0, Err(OscError::Aml(AmlError::Unsupported)));
+        // A package or a long buffer under the bridge is not copied, so a
+        // method that reads it fails.
+        let osc_reading = |data: Vec<u8>| scope(&["_SB"], true, device("PCI0", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CRS", buffer(&crs(0, 0xff))),
+            name("BLOB", data),
+            method("_OSC", 4, cat(&[vec![0x70], seg("BLOB"), vec![0x60, 0xa4, 0x6b]])),
+        ])));
+        for data in [vec![0x12, 0x03, 0x01, 0x01], buffer(&[0; 65])] {
+            let aml = osc_reading(data);
+            assert_eq!(host_bridges(&aml).unwrap().0[0].unwrap().osc_names, NO_NAMES);
+            assert_eq!(handshake(&aml).0, Err(OscError::Aml(AmlError::Unsupported)));
+        }
+        let aml = osc_reading(buffer(&[0; 64]));
+        assert!(matches!(host_bridges(&aml).unwrap().0[0].unwrap().osc_names[0], Some((n, NameData::Buffer(b))) if n == *b"BLOB" && b.len() == 64));
+    }
+
+    #[test]
+    fn a_copied_name_takes_only_what_it_held() {
+        let bridge_with = |data: Vec<u8>, body: Vec<u8>| scope(&["_SB"], true, device("PCI0", cat(&[
+            name("_HID", dword(eisa_id(b"PNP0A08"))),
+            name("_CRS", buffer(&crs(0, 0xff))),
+            name("KEEP", data),
+            method("_OSC", 4, cat(&[vec![0x8a, 0x6b, 0x00], seg("CDW1"), body, vec![0xa4, 0x6b]])),
+        ])));
+        // A buffer stored into an integer Name, and anything stored into a
+        // buffer Name, is refused.
+        let into_integer = bridge_with(vec![0x00], cat(&[vec![0x70, 0x6b], seg("KEEP")]));
+        assert_eq!(handshake(&into_integer).0, Err(OscError::Aml(AmlError::Unsupported)));
+        let into_buffer = bridge_with(buffer(&[1, 2, 3, 4]), cat(&[vec![0x70, 0x01], seg("KEEP")]));
+        assert_eq!(handshake(&into_buffer).0, Err(OscError::Aml(AmlError::Unsupported)));
+        // A buffer Name can be read and compared: the method reports the
+        // UUID it was given equals the one it keeps.
+        let uuid = buffer(&PCI_HOST_BRIDGE_UUID);
+        let compare = bridge_with(uuid, if_(cat(&[vec![0x93, 0x68], seg("KEEP")]), cat(&[
+            vec![0x8a, 0x6b, 0x0a, 0x08], seg("CDW3"),
+            vec![0x70, 0x0a, 0x00], seg("CDW1"),
+        ])));
+        assert_eq!(handshake(&compare).0, Ok(OscAnswer { status: 0, granted: OSC_REQUESTED }));
+    }
 }

@@ -1556,6 +1556,26 @@ fn report_apertures(bridge: &crate::pci_osc::HostBridge<'_>) {
     serial::write_line("");
 }
 
+/// ADR-0313: the Names of the bridge's own scope its `_OSC` is given a
+/// private copy of: their segments only, never their values, which are
+/// firmware data.
+fn report_osc_names(bridge: &crate::pci_osc::HostBridge<'_>) {
+    let names = bridge.osc_names.iter().flatten();
+    serial::write_fmt(format_args!(
+        "WOLFOS_ACPI_OSC_NAMES bridge={:?} count={}",
+        bridge.path,
+        names.clone().count(),
+    ));
+    for (name, _) in names {
+        let printable = name.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+        match core::str::from_utf8(name) {
+            Ok(text) if printable => serial::write_fmt(format_args!(" name={text}")),
+            _ => serial::write_fmt(format_args!(" name=?")),
+        }
+    }
+    serial::write_line("");
+}
+
 /// ADR-0300: every PCI host bridge the DSDT declares, and what its
 /// `_OSC` answers in query mode, which changes nothing in the firmware.
 /// ADR-0301: where the query offers native hot-plug, the request is
@@ -1568,7 +1588,7 @@ fn report_host_bridge_osc(
     hhdm: u64,
     memmap: &[&Entry],
 ) -> ([crate::pci_osc::BridgeOutcome; crate::pci_osc::MAX_HOST_BRIDGES], bool) {
-    use crate::pci_osc::{host_bridges, osc_handshake, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
+    use crate::pci_osc::{host_bridges, osc_handshake_with_names, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
     // With no table read, no bridge's range is known, so nothing is granted.
     let mut committed = ([BridgeOutcome::default(); MAX_HOST_BRIDGES], false);
     let Some(physical) = dsdt else {
@@ -1613,7 +1633,8 @@ fn report_host_bridge_osc(
                 continue;
             }
         };
-        let (query, commit) = osc_handshake(osc, wide, &mut |_| None, segment, (first, last));
+        report_osc_names(bridge);
+        let (query, commit) = osc_handshake_with_names(osc, wide, &mut |_| None, &bridge.osc_names, segment, (first, last));
         let query = match query {
             Ok(answer) => answer,
             Err(error) => {
