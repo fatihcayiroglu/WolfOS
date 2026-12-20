@@ -14,11 +14,15 @@
 
 use super::{DmaIsolationEvidence, PciLocation};
 
-pub const GSTS_TES: u32 = 1 << 31;
-pub const GSTS_RTPS: u32 = 1 << 30;
-pub const GSTS_IRES: u32 = 1 << 25;
-pub const GSTS_IRTPS: u32 = 1 << 24;
-pub const GSTS_CFIS: u32 = 1 << 23;
+// Use the shared VT-d register definitions in the actual boot evidence
+// path instead of maintaining parallel status-bit literals.
+pub use crate::vtd_ir::{
+    VTD_GSTS_TES as GSTS_TES,
+    VTD_GSTS_RTPS as GSTS_RTPS,
+    VTD_GSTS_IRES as GSTS_IRES,
+    VTD_GSTS_IRTPS as GSTS_IRTPS,
+    VTD_GSTS_CFIS as GSTS_CFIS,
+};
 
 const PAGE: u64 = 0x1000;
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
