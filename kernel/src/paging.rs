@@ -9,25 +9,32 @@
 use core::arch::asm;
 
 use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{OffsetPageTable, PageTable};
+use x86_64::VirtAddr;
+#[cfg(feature = "smoke-exit")]
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags,
-    PhysFrame, Size4KiB, Translate,
+    FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
-use x86_64::{PhysAddr, VirtAddr};
-
+#[cfg(feature = "smoke-exit")]
+use x86_64::PhysAddr;
+#[cfg(feature = "smoke-exit")]
 use crate::{pmm, serial};
 
 /// Canonical lower-half virtual address deliberately outside Limine mappings.
 /// Do not expose this slot to userspace or general kernel applications.
+#[cfg(feature = "smoke-exit")]
 pub const TEST_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0000_0000;
+#[cfg(feature = "smoke-exit")]
 const MAGIC: u64 = 0x574f_4c46_4f53_5031; // "WOLFOSP1"
 
+#[cfg(feature = "smoke-exit")]
 struct TableFrameAllocator {
     allocated: usize,
 }
 
 // SAFETY: only allocates distinct 4-KiB-aligned MEMMAP_USABLE physical frames
 // from WolfOS PMM, which permanently owns allocated frames until freed.
+#[cfg(feature = "smoke-exit")]
 unsafe impl FrameAllocator<Size4KiB> for TableFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
         let physical = pmm::allocate_frame()?;
@@ -93,6 +100,7 @@ pub(crate) unsafe fn live_mapper_checked(
     Ok(unsafe { OffsetPageTable::new(pml4, offset) })
 }
 
+#[cfg(feature = "smoke-exit")]
 pub fn mapping_roundtrip(hhdm_offset: u64) -> bool {
     // SAFETY: early, single-core serialized initialization with external
     // IRQs masked; the mapper is dropped before boot continues.

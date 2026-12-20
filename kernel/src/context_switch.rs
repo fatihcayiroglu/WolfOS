@@ -11,38 +11,59 @@
 //! APs are parked before this single-CPU context-switch test begins.
 
 use core::arch::global_asm;
+#[cfg(feature = "smoke-exit")]
 use core::cell::UnsafeCell;
+#[cfg(feature = "smoke-exit")]
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
+#[cfg(feature = "smoke-exit")]
 use crate::serial;
 
+#[cfg(feature = "smoke-exit")]
 const STACK_BYTES: usize = 16 * 1024;
+#[cfg(feature = "smoke-exit")]
 const CANARY: u64 = 0x574F_4C46_4354_5853;
+#[cfg(feature = "smoke-exit")]
 const ITERATIONS: usize = 3;
+#[cfg(feature = "smoke-exit")]
 const EXPECTED_SWITCHES: usize = ITERATIONS * 2 + 1;
 
 #[repr(align(16))]
+#[cfg(feature = "smoke-exit")]
 struct Stack([u8; STACK_BYTES]);
 
+#[cfg(feature = "smoke-exit")]
 struct Stacks(UnsafeCell<[Stack; 2]>);
 // SAFETY: the BSP is the only CPU permitted to access these stacks, and
 // no interrupt handler or other kernel function touches the storage.
+#[cfg(feature = "smoke-exit")]
 unsafe impl Sync for Stacks {}
 
+#[cfg(feature = "smoke-exit")]
 static STACKS: Stacks = Stacks(UnsafeCell::new([const { Stack([0; STACK_BYTES]) }; 2]));
 
+#[cfg(feature = "smoke-exit")]
 struct SavedStack(UnsafeCell<usize>);
 // SAFETY: accesses to these RSP cells occur exclusively on the BSP while
 // maskable interrupts are disabled. No AP reads or writes them.
+#[cfg(feature = "smoke-exit")]
 unsafe impl Sync for SavedStack {}
+#[cfg(feature = "smoke-exit")]
 static BSP_RSP: SavedStack = SavedStack(UnsafeCell::new(0));
+#[cfg(feature = "smoke-exit")]
 static A_RSP: SavedStack = SavedStack(UnsafeCell::new(0));
+#[cfg(feature = "smoke-exit")]
 static B_RSP: SavedStack = SavedStack(UnsafeCell::new(0));
 
+#[cfg(feature = "smoke-exit")]
 static EVENT_NEXT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "smoke-exit")]
 static EVENTS: [AtomicU8; 6] = [const { AtomicU8::new(0) }; 6];
+#[cfg(feature = "smoke-exit")]
 static A_FINISHED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke-exit")]
 static B_FINISHED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "smoke-exit")]
 static SWITCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 // System V x86-64 ABI. Input: rdi = &old_rsp, rsi = &new_rsp.
@@ -89,6 +110,7 @@ pub(crate) unsafe fn switch_raw(previous: *mut usize, next: *const usize) {
     unsafe { wolfos_switch_context(previous, next); }
 }
 
+#[cfg(feature = "smoke-exit")]
 fn bottom(index: usize) -> Option<usize> {
     if index >= 2 { return None; }
     // SAFETY: index is checked above and the static backing allocation
@@ -100,6 +122,7 @@ fn bottom(index: usize) -> Option<usize> {
 
 /// Build an initial callee-saved register frame + function return address.
 /// Each new context starts as though it returned from the switch routine.
+#[cfg(feature = "smoke-exit")]
 fn prepare(index: usize, start: extern "C" fn() -> !) -> Option<usize> {
     let base = bottom(index)?;
     let top = base.checked_add(STACK_BYTES)?;
@@ -119,6 +142,7 @@ fn prepare(index: usize, start: extern "C" fn() -> !) -> Option<usize> {
     Some(sp)
 }
 
+#[cfg(feature = "smoke-exit")]
 fn stack_intact(index: usize) -> bool {
     let Some(base) = bottom(index) else { return false; };
     // SAFETY: the first u64 is an exclusive sentinel outside the active
@@ -126,6 +150,7 @@ fn stack_intact(index: usize) -> bool {
     unsafe { (base as *const u64).read_volatile() == (CANARY ^ index as u64) }
 }
 
+#[cfg(feature = "smoke-exit")]
 fn record(who: u8) -> bool {
     let next = EVENT_NEXT.fetch_add(1, Ordering::SeqCst);
     if next >= EVENTS.len() { return false; }
@@ -133,6 +158,7 @@ fn record(who: u8) -> bool {
     true
 }
 
+#[cfg(feature = "smoke-exit")]
 fn switch(previous: &SavedStack, next: &SavedStack) {
     SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
     // SAFETY: previous and next are distinct statically allocated RSP cells,
@@ -143,6 +169,7 @@ fn switch(previous: &SavedStack, next: &SavedStack) {
 
 // Task A and B are separate real Rust call stacks. These functions never
 // return: task B eventually returns control to the original BSP stack.
+#[cfg(feature = "smoke-exit")]
 extern "C" fn task_a() -> ! {
     for round in 0..ITERATIONS {
         if !record(1) || !stack_intact(0) { crate::halt_forever(); }
@@ -155,6 +182,7 @@ extern "C" fn task_a() -> ! {
     crate::halt_forever()
 }
 
+#[cfg(feature = "smoke-exit")]
 extern "C" fn task_b() -> ! {
     for round in 0..ITERATIONS {
         if !record(2) || !stack_intact(1) { crate::halt_forever(); }
@@ -170,6 +198,7 @@ extern "C" fn task_b() -> ! {
 
 /// BSP only, one-shot. Interrupts must remain disabled during this test.
 /// A lost register/stack frame fails the QEMU smoke rather than reporting OK.
+#[cfg(feature = "smoke-exit")]
 pub fn verify_roundtrip() -> bool {
     x86_64::instructions::interrupts::disable();
     let (Some(a), Some(b)) = (prepare(0, task_a), prepare(1, task_b)) else {

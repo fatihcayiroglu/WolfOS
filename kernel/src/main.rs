@@ -221,6 +221,7 @@ use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, MpRequest,
 mod serial;
 mod framebuffer_text;
 mod framebuffer_console;
+#[cfg(any(test, feature = "serial-shell", feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod shell_command;
 // WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
 mod boot_image_check;
@@ -517,6 +518,11 @@ mod amdvi_qemu_smoke;
     feature = "user-vfs-smoke",
 ))]
 mod address_space_retirement;
+#[cfg(any(test, feature = "tlb-shootdown-hardware-smoke",
+    feature = "address-space-retirement-smoke", feature = "smp-address-space-retirement-smoke",
+    feature = "user-elf-run-smoke", feature = "user-process-smoke",
+    feature = "user-copy-smoke", feature = "user-file-io-smoke",
+    feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod tlb_shootdown;
 #[cfg(any(
     feature = "address-space-retirement-smoke",
@@ -897,12 +903,20 @@ mod hhdm_alias_fault_smoke;
 mod scheduler;
 mod thread_scheduler;
 mod context_switch;
+#[cfg(feature = "smoke-exit")]
 mod kernel_threads;
+#[cfg(feature = "smoke-exit")]
 mod context_batch;
 mod percpu_context;
 mod lapic_layout;
 mod lapic_probe;
 mod lapic_mmio_layout;
+#[cfg(any(test, feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke", feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
+    feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke",
+    feature = "ap-runqueue-smoke", feature = "ap-sched-smoke",
+    feature = "ap-ring3-timer-migration-smoke"))]
 mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
@@ -2066,7 +2080,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
                 None
             }
         };
-        serial_shell::run(pci_summary, power);
+        serial_shell::run(pci_summary, power, serial_shell::BootDisplay {
+            cpus: mp.cpus().len(),
+            width: fb.width,
+            height: fb.height,
+        });
     }
 
     #[cfg(any(feature = "p2-ring3-yield-smoke", feature = "p2-ring3-irq-ready-smoke"))]

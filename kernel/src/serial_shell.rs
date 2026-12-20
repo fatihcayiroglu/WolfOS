@@ -12,12 +12,13 @@ struct Input {
     bytes: [u8; CAP],
     len: usize,
     overflow: bool,
+    invalid: bool,
     skip_lf_after_cr: bool,
 }
 
 impl Input {
     const fn new() -> Self {
-        Self { bytes: [0; CAP], len: 0, overflow: false, skip_lf_after_cr: false }
+        Self { bytes: [0; CAP], len: 0, overflow: false, invalid: false, skip_lf_after_cr: false }
     }
 
     fn push(&mut self, byte: u8) -> Option<Command> {
@@ -32,19 +33,28 @@ impl Input {
             b'\r' | b'\n' => {
                 let command = if self.overflow {
                     Command::TooLong
+                } else if self.invalid {
+                    // Never strip unknown bytes into a valid command (in
+                    // particular, never turn corrupted input into a power action).
+                    Command::Unknown
                 } else {
                     Command::parse(&self.bytes[..self.len])
                 };
+                self.bytes.fill(0);
                 self.len = 0;
                 self.overflow = false;
+                self.invalid = false;
                 Some(command)
             }
             b'\x08' | 0x7f => {
-                if !self.overflow && self.len != 0 { self.len -= 1; }
+                if !self.overflow && !self.invalid && self.len != 0 {
+                    self.len -= 1;
+                    self.bytes[self.len] = 0;
+                }
                 None
             }
             0x20..=0x7e => {
-                if !self.overflow {
+                if !self.overflow && !self.invalid {
                     if self.len == CAP {
                         self.overflow = true;
                     } else {
@@ -54,9 +64,21 @@ impl Input {
                 }
                 None
             }
-            _ => None,
+            _ => {
+                self.invalid = true;
+                None
+            }
         }
     }
+}
+
+/// Immutable facts from the already-validated boot display and CPU inventory.
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+pub struct BootDisplay {
+    pub cpus: usize,
+    pub width: u64,
+    pub height: u64,
 }
 
 #[cfg(not(test))]
@@ -64,12 +86,13 @@ fn execute(
     command: Command,
     pci_summary: crate::pci::PciSummary,
     power: Option<&crate::acpi_walk::PowerPlan>,
+    boot: BootDisplay,
 ) {
     use crate::{pmm, serial};
     match command {
         Command::Empty => {}
         Command::Help =>
-            serial::write_line("WOLFOS_SHELL_HELP commands: help about cpu pci mem clear halt poweroff reboot"),
+            serial::write_line("WOLFOS_SHELL_HELP commands: help about cpu pci mem clear halt poweroff reboot status"),
         Command::About =>
             serial::write_line("WOLFOS_SHELL_ABOUT experimental Rust kernel; QEMU COM1, no userspace shell"),
         Command::Cpu => {
@@ -95,6 +118,22 @@ fn execute(
             serial::write_fmt(format_args!(
                 "WOLFOS_SHELL_MEM total_frames={} free_frames={} allocated_frames={}\n",
                 stats.total_frames, stats.free_frames(), stats.allocated_frames,
+            ));
+        }
+        Command::Status => {
+            // Read one lock-protected allocator snapshot; never rescan PCI,
+            // map a device, or mutate the boot inventory after AP startup.
+            let stats = pmm::statistics();
+            let Some(free) = stats.total_frames.checked_sub(stats.metadata_frames)
+                .and_then(|usable| usable.checked_sub(stats.allocated_frames)) else {
+                serial::write_line("WOLFOS_SHELL_STATUS_FAIL reason=pmm_inconsistent");
+                return;
+            };
+            serial::write_fmt(format_args!(
+                "WOLFOS_SHELL_STATUS cpus={} width={} height={} devices={} displays={} networks={} storage={} total_frames={} metadata_frames={} allocated_frames={} free_frames={} mode=diagnostic\n",
+                boot.cpus, boot.width, boot.height, pci_summary.devices, pci_summary.displays,
+                pci_summary.networks, pci_summary.storage, stats.total_frames,
+                stats.metadata_frames, stats.allocated_frames, free,
             ));
         }
         Command::Clear => {
@@ -134,7 +173,11 @@ fn execute(
 }
 
 #[cfg(not(test))]
-pub fn run(pci_summary: crate::pci::PciSummary, power: Option<crate::acpi_walk::PowerPlan>) -> ! {
+pub fn run(
+    pci_summary: crate::pci::PciSummary,
+    power: Option<crate::acpi_walk::PowerPlan>,
+    boot: BootDisplay,
+) -> ! {
     use crate::serial;
     let mut input = Input::new();
     serial::write_line("WOLFOS_SHELL_READY serial=COM1 input=ASCII");
@@ -145,7 +188,7 @@ pub fn run(pci_summary: crate::pci::PciSummary, power: Option<crate::acpi_walk::
                 b'\r' | b'\n' => {
                     if let Some(command) = input.push(byte) {
                         serial::write_line("");
-                        execute(command, pci_summary, power.as_ref());
+                        execute(command, pci_summary, power.as_ref(), boot);
                         serial::write_fmt(format_args!("wolfos> "));
                     }
                 }
@@ -158,7 +201,7 @@ pub fn run(pci_summary: crate::pci::PciSummary, power: Option<crate::acpi_walk::
                 }
                 0x20..=0x7e => {
                     input.push(byte);
-                    if !input.overflow {
+                    if !input.overflow && !input.invalid {
                         serial::write_fmt(format_args!("{}", byte as char));
                     }
                 }
@@ -185,6 +228,8 @@ mod tests {
             (b"help".as_slice(), Command::Help),
             (b"about", Command::About),
             (b"mem", Command::Memory),
+            (b"status", Command::Status),
+            (b"status now", Command::Unknown),
             (b"cpu", Command::Cpu),
             (b"pci", Command::Pci),
             (b"PCI", Command::Unknown),
@@ -209,9 +254,28 @@ mod tests {
     fn backspace_and_unsupported_input_are_safe() {
         let mut i = Input::new();
         assert_eq!(enter(&mut i, b"helpX\x08"), Command::Help);
-        assert_eq!(enter(&mut i, b"m\0em"), Command::Memory);
+        assert_eq!(enter(&mut i, b"m\0em"), Command::Unknown);
         assert_eq!(i.push(0x7f), None);
         assert_eq!(enter(&mut i, b""), Command::Empty);
+    }
+
+    #[test]
+    fn malformed_bytes_poison_entire_line_until_submission() {
+        let mut i = Input::new();
+        for bad in [0, 1, 9, 0x1b, 0x80, 0xff] {
+            for command in [b"halt".as_slice(), b"poweroff", b"reboot"] {
+                assert_eq!(i.push(command[0]), None);
+                assert_eq!(i.push(bad), None);
+                for &byte in &command[1..] {
+                    assert_eq!(i.push(byte), None);
+                }
+                assert_eq!(i.push(8), None);
+                assert_eq!(i.push(*command.last().unwrap()), None);
+                assert_eq!(i.push(b'\r'), Some(Command::Unknown));
+                assert_eq!(i.push(b'\n'), None);
+                assert_eq!(enter(&mut i, b"status"), Command::Status);
+            }
+        }
     }
 
     #[test]
