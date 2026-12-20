@@ -128,10 +128,12 @@ impl ReleaseAuthorization {
         equal
     }
 
+    #[cfg(test)]
     pub(crate) const fn driver_id(&self) -> u32 {
         self.driver_id
     }
 
+    #[cfg(test)]
     pub(crate) const fn release_sequence(&self) -> u64 {
         self.release_sequence
     }

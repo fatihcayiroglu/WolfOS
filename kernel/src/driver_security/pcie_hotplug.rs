@@ -30,6 +30,9 @@
 /// Slot Capabilities (`PCI_EXP_SLTCAP`, at 0x14 in the capability).
 pub(crate) const SLTCAP_ABP: u32 = 0x0000_0001;
 pub(crate) const SLTCAP_PCP: u32 = 0x0000_0002;
+/// Attention Indicator Present: the service does not drive it, so only
+/// the tests' capability words name it.
+#[cfg(test)]
 pub(crate) const SLTCAP_AIP: u32 = 0x0000_0008;
 pub(crate) const SLTCAP_PIP: u32 = 0x0000_0010;
 /// Hot-Plug Surprise: a card may be added or pulled without warning.

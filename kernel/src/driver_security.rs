@@ -17,8 +17,7 @@ pub(crate) mod driver_release;
 pub(crate) mod driver_lifecycle;
 #[path = "driver_admission.rs"]
 pub(crate) mod driver_admission;
-// Read only by the VT-d proofs today; no production path observes a unit.
-#[cfg_attr(not(test), allow(dead_code))]
+// Read by the boot DMA isolation map (ADR-0319) and the VT-d proofs.
 #[path = "vtd_isolation.rs"]
 pub(crate) mod vtd_isolation;
 #[cfg(test)]
@@ -563,18 +562,22 @@ impl DeviceBinding {
         })
     }
 
+    #[cfg(test)]
     pub const fn hardware(self) -> PciIdentity {
         self.hardware
     }
 
+    #[cfg(test)]
     pub const fn location(self) -> PciLocation {
         self.location
     }
 
+    #[cfg(test)]
     pub const fn driver_id(self) -> u32 {
         self.driver_id
     }
 
+    #[cfg(test)]
     pub const fn release_sequence(self) -> u64 {
         self.release_sequence
     }
@@ -795,6 +798,9 @@ fn verify_manifest_signature_with_keys(
 
 /// Verify only with the explicit production key registry. An empty registry
 /// rejects every signature; successful verification is not wired to binding.
+/// Production verifies through the admission pipeline's registries
+/// (`verify_driver_package_with_registries`); this entry is for the tests.
+#[cfg(test)]
 pub fn verify_manifest_signature(
     trusted: &TrustedDriver,
     manifest_bytes: &[u8],
@@ -877,6 +883,9 @@ impl<'a> VerifiedDriverPackage<'a> {
 
 /// Authenticate a package selected for an exact hardware identity and the
 /// active loader ABI. The caller must still obtain authorization to bind.
+/// The admission pipeline calls the registry form directly; this entry,
+/// over the production registries, is exercised by the tests.
+#[cfg(test)]
 pub fn verify_driver_package<'a>(
     hardware: PciIdentity,
     loader_abi: u16,
@@ -1031,8 +1040,8 @@ impl DmaIsolationEvidence {
         })
     }
 
-    // Reported by the VT-d proofs only; the binding gate uses permits_dma.
-    #[cfg_attr(not(test), allow(dead_code))]
+    // Reported by the boot DMA isolation map (ADR-0319) and the VT-d
+    // proofs; the binding gate uses permits_dma.
     /// The properties in a fixed order: remapping table, unit, interrupt
     /// remapping, group isolation, domain attached, mappings validated.
     pub const fn flags(self) -> [bool; 6] {
@@ -1046,7 +1055,6 @@ impl DmaIsolationEvidence {
         ]
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The first property, in `flags` order, that is missing.
     pub const fn first_missing(self) -> Option<&'static str> {
         const NAMES: [&str; 6] = [
@@ -1406,7 +1414,9 @@ pub(crate) mod pcie_acs;
 
 /// Native PCI Express slot service (ADR-0302): attention-button
 /// requests, slot power and removal proof under a committed `_OSC`.
-#[allow(dead_code)]
+/// Only the hot-plug proof services slots; the default boot leaves every
+/// slot as firmware left it.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 #[path = "driver_security/pcie_hotplug.rs"]
 pub(crate) mod pcie_hotplug;
 
@@ -1415,6 +1425,11 @@ pub(crate) mod pcie_hotplug;
 /// decodes bridge windows; only the hot-plug proof assigns address space.
 #[path = "driver_security/pci_resources.rs"]
 pub(crate) mod pci_resources;
+
+/// The boot DMA isolation map's classification of each PCI function
+/// (ADR-0319). Pure and read-only.
+#[path = "driver_security/isolation_map.rs"]
+pub(crate) mod isolation_map;
 
 /// One function's capabilities, link and error status. Read-only
 /// (ADR-0318).
@@ -1685,6 +1700,17 @@ impl<const N: usize> ResourceLedger<N> {
         self.claims.iter().flatten().any(|claim| claim.owner == owner)
     }
 
+    /// Every live address-space claim: `(base, length)` of each memory
+    /// range, and of each I/O range with `io` true (ADR-0320).
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
+    pub(crate) fn address_ranges(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+        self.claims.iter().flatten().filter_map(|claim| match claim.resource {
+            HardwareResource::Memory { base, length } => Some((base, length, false)),
+            HardwareResource::IoPort { base, length } => Some((u64::from(base), u64::from(length), true)),
+            _ => None,
+        })
+    }
+
     /// The first live claim that ties a function on `segment` with a
     /// bus in `first_bus..=last_bus` to a driver (ADR-0310): a claim that
     /// function makes, or a `QuiescedFunction` claim another owner holds
@@ -1931,6 +1957,9 @@ pub fn boot_policy() -> (usize, bool, bool) {
 ///
 /// This type does not provide persistence or authentication. A caller must
 /// authenticate stored data before constructing a ledger and serialize access.
+/// Superseded in the admission path by the release store
+/// (`driver_release`); kept for its host tests.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RollbackLedger {
     /// Entries are append-only and ordered from oldest to newest.
@@ -1939,6 +1968,7 @@ pub struct RollbackLedger {
     count: u8,
 }
 
+#[cfg(test)]
 impl RollbackLedger {
     const fn new() -> Self {
         Self { entries: [0; 8], count: 0 }
@@ -2007,6 +2037,7 @@ impl RollbackLedger {
 }
 
 /// Verification result from rollback ledger entry inspection.
+#[cfg(test)]
 pub struct RollbackVerification {
     /// True if a trusted entry was found
     pub valid: bool,
@@ -2018,6 +2049,7 @@ pub struct RollbackVerification {
 
 /// Inspect the rollback ledger against a trusted driver registry.
 /// Returns the first trusted entry found, or VerificationError if none match.
+#[cfg(test)]
 pub fn inspect_rollback_ledger(ledger: &RollbackLedger, registry: &[TrustedDriver]) -> RollbackVerification {
     let (valid, driver_id, step) = ledger.verify_entry(registry);
     RollbackVerification {
@@ -3647,5 +3679,38 @@ mod tests {
             ledger.release(lease).unwrap();
         }
         assert_eq!(ledger.holder_below(0, 0, 255), None);
+    }
+
+    #[test]
+    fn the_address_map_lists_live_ranges_and_refuses_overlap() {
+        let at = |bus: u8, function: u8| PciLocation { segment: 0, bus, device: 0, function };
+        let mut map = ResourceLedger::<4>::new();
+        assert_eq!(map.address_ranges().count(), 0);
+        let card = map.claim(at(2, 0), HardwareResource::Memory { base: 0xfe80_0000, length: 0x10_0000 }).unwrap();
+        let io = map.claim(at(2, 1), HardwareResource::IoPort { base: 0x1000, length: 0x20 }).unwrap();
+        // Interrupts and domains are not address space.
+        let vector = map.claim(at(2, 0), HardwareResource::Interrupt { vector: 0x60 }).unwrap();
+        let mut ranges: Vec<_> = map.address_ranges().collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(0x1000, 0x20, true), (0xfe80_0000, 0x10_0000, false)]);
+        // Any overlap with a live range is refused, to any owner, and an
+        // adjacent range is not an overlap.
+        for (base, length) in [(0xfe80_0000, 0x10_0000), (0xfe8f_f000, 0x1000), (0xfe70_0000, 0x10_0001)] {
+            assert_eq!(
+                map.claim(at(3, 0), HardwareResource::Memory { base, length }),
+                Err(DriverError::ResourceConflict),
+            );
+        }
+        assert_eq!(map.claim(at(3, 0), HardwareResource::IoPort { base: 0x101f, length: 1 }), Err(DriverError::ResourceConflict));
+        let next = map.claim(at(3, 0), HardwareResource::Memory { base: 0xfe90_0000, length: 0x10_0000 }).unwrap();
+        assert_eq!(map.memory_of(card), Some((0xfe80_0000, 0x10_0000)));
+        // Released ranges are free again.
+        for lease in [card, io, vector, next] {
+            map.release(lease).unwrap();
+        }
+        assert_eq!(map.address_ranges().count(), 0);
+        let again = map.claim(at(3, 0), HardwareResource::Memory { base: 0xfe80_0000, length: 0x10_0000 }).unwrap();
+        assert_eq!(map.memory_of(card), None);
+        assert_eq!(map.memory_of(again), Some((0xfe80_0000, 0x10_0000)));
     }
 }

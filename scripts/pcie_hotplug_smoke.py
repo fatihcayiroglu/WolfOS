@@ -109,6 +109,27 @@ INVENTORY = re.compile(
     r" aer_reporting=(\d+) aer_errors=\d+ devsta_errors=\d+ fatal=0 malformed=0 cleared=0$"
 )
 CAPS = re.compile(r"^WOLFOS_PCI_CAPS bdf=([0-9a-f]{2}:[0-9a-f]{2}\.\d) caps=(\S+)(.*)$")
+# ADR-0320: every BAR given to a hot-added function is claimed for it in
+# the address map, refused to anyone else while held, and given back only
+# once the slot service has proved the card gone. hp2 stays in its slot,
+# so its BAR stays claimed.
+ADDRESS = [
+    "WOLFOS_PCIE_ADDRESS bdf=03:00.0 event=Claimed claims=1 overlap_refused=1 live=1",
+    "WOLFOS_PCIE_ADDRESS bdf=02:00.0 event=Claimed claims=2 overlap_refused=1 live=3",
+    "WOLFOS_PCIE_ADDRESS bdf=02:00.0 event=Released claims=2 live=1",
+    "WOLFOS_PCIE_ADDRESS done claimed=3 released=2 live=1 held_by_cards=1",
+]
+# ADR-0319: with no IOMMU, every function is mapped unclaimed and nothing
+# is permitted.
+ISOLATION_ENTRY = re.compile(
+    r"^WOLFOS_DMA_ISOLATION bdf=[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] claim=unclaimed unit=0x0 group_complete=0"
+    r" members=0 unit_verified=0 translating=0 ir=0 evidence=000000 first_missing=remapping_table_valid permits=0$"
+)
+ISOLATION_MAP = re.compile(
+    r"^WOLFOS_DMA_ISOLATION_MAP backend=unavailable functions=(\d+) named=0 catch_all=0 unclaimed=(\d+)"
+    r" refused=0 group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0$"
+)
+ISOLATION_LINES = 24
 FUNCTIONS = ["WOLFOS_PCIE_RESOURCES bdf=03:00.0 functions=1", "WOLFOS_PCIE_RESOURCES bdf=02:00.0 functions=2"]
 # The second insert is one card with two functions (ADR-0315): QEMU raises
 # the slot event when function 0 goes in, after function 1.
@@ -305,6 +326,25 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
                 failed.append(f"query_pci_bar0_{function}={listed.get(CARD[function] + '_bar0')}")
         if abs(bases["02:00.0"] - bases["02:00.1"]) < EDU_BAR_SIZE:
             failed.append("resources_overlap")
+    if [line for line in lines if line.startswith("WOLFOS_PCIE_ADDRESS")] != ADDRESS:
+        failed.append("address_map")
+    else:
+        claimed = [lines.index(line) for line in ADDRESS[:3]]
+        functions = [lines.index(line) if line in lines else -1 for line in FUNCTIONS]
+        removals = [i for i, line in enumerate(lines) if line.startswith(f"WOLFOS_PCIE_HOTPLUG bdf={ADD_SLOT} event=Removed")]
+        # Each card's claims are reported before its resources, and the
+        # release just before the Removed event that proved it gone.
+        if not (removals and -1 not in functions
+                and claimed[0] < functions[0] < claimed[1] < functions[1]
+                and claimed[2] + 1 == removals[-1]):
+            failed.append("address_map_order")
+    maps = [m.groups() for m in map(ISOLATION_MAP.match, lines) if m]
+    entries = [line for line in lines if line.startswith("WOLFOS_DMA_ISOLATION ")]
+    if (len(maps) != 1 or maps[0][0] != maps[0][1] or int(maps[0][0]) < 6
+            or len(entries) != min(int(maps[0][0]), ISOLATION_LINES)
+            or not all(ISOLATION_ENTRY.match(line) for line in entries)
+            or any(line.startswith("WOLFOS_DMA_ISOLATION_") and not ISOLATION_MAP.match(line) for line in lines)):
+        failed.append(f"isolation_map={maps}")
     drivers = [m.group(1) for m in map(DRIVER.match, lines) if m]
     if sorted(drivers) != sorted(CARD) or any(line.startswith("WOLFOS_PCIE_DRIVER") and not DRIVER.match(line) for line in lines):
         failed.append(f"drivers={drivers}")

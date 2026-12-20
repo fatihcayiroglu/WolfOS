@@ -371,6 +371,28 @@ pub struct IommuDetection {
     verified: usize,
     rejected: usize,
     firmware_enabled: usize,
+    /// What each verified unit's registers read at detection (ADR-0319),
+    /// in verification order.
+    live: [Option<LiveUnit>; MAX_DETECTED_IOMMU_UNITS],
+}
+
+/// The live state of one verified remapping unit, as its registers read
+/// during boot detection (ADR-0319). Present state only: it says nothing
+/// about who enabled translation or what the unit's tables hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveUnit {
+    pub segment: u16,
+    pub register_base: u64,
+    pub state: LiveUnitState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveUnitState {
+    /// Global status and root table address register words, and the
+    /// physical address width the unit's tables must fit in.
+    Vtd { gsts: u32, rtaddr: u64, address_width: u8 },
+    /// CONTROL IommuEn as read back.
+    AmdVi { translation_enabled: bool },
 }
 
 impl IommuDetection {
@@ -381,7 +403,26 @@ impl IommuDetection {
             verified: 0,
             rejected: 0,
             firmware_enabled: 0,
+            live: [None; MAX_DETECTED_IOMMU_UNITS],
         }
+    }
+
+    /// Keep what a verified unit's registers read (ADR-0319). Units past
+    /// the detection bound are not kept; detection is then not ready.
+    pub fn record_live(&mut self, unit: LiveUnit) {
+        if let Some(slot) = self.live.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(unit);
+        }
+    }
+
+    /// The live state of the verified unit at `register_base` on
+    /// `segment`, if detection verified one there.
+    pub fn live_unit(&self, segment: u16, register_base: u64) -> Option<LiveUnit> {
+        self.live
+            .iter()
+            .flatten()
+            .find(|unit| unit.segment == segment && unit.register_base == register_base)
+            .copied()
     }
 
     /// Whether units of the selected family should be probed at all.
