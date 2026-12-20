@@ -87,7 +87,7 @@ PREVIOUS_GENERATION = WOLFFS_GENERATION - 1
 SHOW_MAX = 4096
 EXPORT_MAX = 65536
 SHOW_WIDTH = 72
-MAX_LINE = 2 * 263 + 56
+MAX_LINE = 2 * 263 + 112
 NOTE_LINES = (
     "WolfOS notes",
     "",
@@ -104,7 +104,7 @@ DIRECTORIES = ('\\"' * 16,) * 7
 EXACT_PATH = "/".join((*DIRECTORIES, EXACT_NAME))
 EXACT_QUOTED = json.dumps(EXACT_PATH)
 assert len(EXACT_NAME) == 32 and len(EXACT_PATH) == 263
-DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), (EXACT_PATH, EXACT_TEXT), ("archive.bin", ARCHIVE), ("backup.tar", BACKUP))
+DATA_FILES = (("notes.txt", NOTE), ("photo.png", PHOTO), (EXACT_PATH, EXACT_TEXT), ("archive.bin", ARCHIVE), ("empty.txt", b""), ("backup.tar", BACKUP))
 PREVIOUS_FILES = DATA_FILES[:-1]
 
 FORBIDDEN = (
@@ -168,6 +168,8 @@ HELP = (
     "previous paths / show-path / export-path select the older generation",
     'export-part INDEX "PATH" copy a 64 KiB provisional part (index starts at 0)',
     'previous export-part INDEX "PATH" copy an older provisional part',
+    'export-pinned GEN SIZE CRC INDEX "PATH" require catalog metadata before reading',
+    'previous export-pinned GEN SIZE CRC INDEX "PATH" pin the older generation',
     'inspect-path "PATH" report committed size, CRC32 and parts without reading contents',
     'verify-path "PATH" read one entire file and compare with its committed CRC32',
     "previous inspect-path / verify-path select the older generation",
@@ -215,7 +217,7 @@ PREVIOUS_CHECK = (
 )
 PREVIOUS_NOTE = (PREVIOUS_NOTICE, f"Previous volume generation {PREVIOUS_GENERATION} (read-only).", *SHOW_NOTE)
 PREVIOUS_MISSING = (PREVIOUS_NOTICE, "There is no file named backup.tar.")
-PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", previous export-part INDEX "PATH", previous inspect-path "PATH", or previous verify-path "PATH".'
+PREVIOUS_USAGE = 'Type previous files, previous paths, previous check, previous catalog, previous show NAME, previous export NAME, previous show-path "PATH", previous export-path "PATH", previous export-part INDEX "PATH", previous export-pinned GEN SIZE CRC INDEX "PATH", previous inspect-path "PATH", or previous verify-path "PATH".'
 PATHS_ANSWER = (
     *(f"{json.dumps(name)}  {len(data)} bytes" for name, data in DATA_FILES),
     FILES_ANSWER[-1],
@@ -242,7 +244,7 @@ def inspection_lines(view: str, generation: int, path: str, data: bytes, verifie
     return (
         f"File: {json.dumps(path)}",
         f"Generation {generation} ({view}): {len(data)} bytes, committed CRC32 {zlib.crc32(data):08x}.",
-        f"Export parts: {-(-len(data)//EXPORT_MAX)} (64 KiB maximum per part; use export-path for small files).",
+        f"Export parts: {max(1, -(-len(data)//EXPORT_MAX))} (64 KiB maximum per part; use export-path for small files).",
         "Contents match committed CRC32 (read-only)." if verified else "Contents not read; metadata only.",
     )
 
@@ -271,7 +273,7 @@ def export_lines(view: str, generation: int, data: bytes) -> tuple[str, ...]:
 def part_lines(view: str, generation: int, path: str, data: bytes, index: int) -> tuple[str, ...]:
     offset = index * EXPORT_MAX
     part = data[offset:offset + EXPORT_MAX]
-    assert part
+    assert part or (not data and index == 0)
     return (
         f"WOLF_PART_BEGIN view={view} generation={generation} size={len(data)} crc={zlib.crc32(data):08x} part={index} offset={offset} length={len(part)}",
         f"WOLF_PART_PATH hex={path.encode('ascii').hex()}",
@@ -280,6 +282,24 @@ def part_lines(view: str, generation: int, path: str, data: bytes, index: int) -
     )
 
 
+def pin_command(view: str, generation: int, path: str, data: bytes, index: int) -> str:
+    prefix = "previous " if view == "previous" else ""
+    return f"{prefix}export-pinned {generation} {len(data)} {zlib.crc32(data):08x} {index} {json.dumps(path)}"
+
+
+ARCHIVE_FIRST = 'previous export-part 0 "archive.bin"'
+ARCHIVE_SECOND = pin_command("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 1)
+EMPTY_CURRENT = pin_command("current", WOLFFS_GENERATION, "empty.txt", b"", 0)
+EMPTY_PREVIOUS = pin_command("previous", PREVIOUS_GENERATION, "empty.txt", b"", 0)
+EXACT_PIN = pin_command("current", WOLFFS_GENERATION, EXACT_PATH, EXACT_TEXT, 0)
+PIN_CHANGED = "Pinned file metadata differs; no export started."
+PIN_USAGE = 'Use export-pinned GEN SIZE CRC INDEX "PATH" (eight lowercase hex CRC digits).'
+BAD_PINS = (
+    pin_command("current", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 0),
+    f'export-pinned {WOLFFS_GENERATION} {len(ARCHIVE)+1} {zlib.crc32(ARCHIVE):08x} 0 "archive.bin"',
+    f'export-pinned {WOLFFS_GENERATION} {len(ARCHIVE)} {zlib.crc32(ARCHIVE)^1:08x} 0 "archive.bin"',
+)
+assert len(EXACT_PIN) <= MAX_LINE
 UNKNOWN = "Unknown command. Type help to see the commands."
 CONFIRM = "Type power off again to confirm."
 TOO_LONG = "That line is too long. Type help to see the commands."
@@ -310,7 +330,7 @@ CONSOLE_SCRIPT = (
     (b"previous export backup.tar\r", "previous export backup.tar", PREVIOUS_MISSING),
     (b'previous export-part 0 "archive.bin"\r', 'previous export-part 0 "archive.bin"',
      (PREVIOUS_NOTICE, *part_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 0))),
-    (b'previous export-part 1 "archive.bin"\r', 'previous export-part 1 "archive.bin"',
+    ((ARCHIVE_SECOND + "\r").encode(), ARCHIVE_SECOND,
      (PREVIOUS_NOTICE, *part_lines("previous", PREVIOUS_GENERATION, "archive.bin", ARCHIVE, 1))),
     (b'previous export-part 2 "archive.bin"\r', 'previous export-part 2 "archive.bin"',
      (PREVIOUS_NOTICE, "No such export part; parts start at 0.")),
@@ -329,6 +349,14 @@ CONSOLE_SCRIPT = (
     (b"catalog\r", "catalog", catalog_lines("current", WOLFFS_GENERATION, DATA_FILES)),
     (b"previous catalog\r", "previous catalog",
      (PREVIOUS_NOTICE, *catalog_lines("previous", PREVIOUS_GENERATION, PREVIOUS_FILES))),
+    *((cmd.encode() + b"\r", cmd, (PIN_CHANGED,)) for cmd in BAD_PINS),
+    ((EMPTY_CURRENT + "\r").encode(), EMPTY_CURRENT,
+     part_lines("current", WOLFFS_GENERATION, "empty.txt", b"", 0)),
+    ((EMPTY_PREVIOUS + "\r").encode(), EMPTY_PREVIOUS,
+     (PREVIOUS_NOTICE, *part_lines("previous", PREVIOUS_GENERATION, "empty.txt", b"", 0))),
+    ((EXACT_PIN + "\r").encode(), EXACT_PIN,
+     part_lines("current", WOLFFS_GENERATION, EXACT_PATH, EXACT_TEXT, 0)),
+    (b'export-pinned 13 0 00000000 1 "empty.txt"\r', 'export-pinned 13 0 00000000 1 "empty.txt"', (PIN_USAGE,)),
     (b"previous reboot\r", "previous reboot", (PREVIOUS_USAGE,)),
     (b"files\r", "files", FILES_ANSWER),
     (b"statuz\x08s\r", "status", RECOVERY_WORDS),
@@ -388,6 +416,16 @@ def expected_data_reads() -> int:
                 offset = int(index) * EXPORT_MAX
                 if offset < len(data):
                     reads += -(-min(EXPORT_MAX, len(data) - offset) // BLOCK)
+        elif cmd.startswith("export-pinned "):
+            _, gen, count, crc, index, quoted = cmd.split(" ", 5)
+            gen, count, index = int(gen), int(count), int(index)
+            if not 0 <= index < max(1, -(-count // EXPORT_MAX)):
+                continue
+            reads += mount
+            data = dict(files).get(json.loads(quoted))
+            generation = PREVIOUS_GENERATION if previous else WOLFFS_GENERATION
+            if data is not None and (gen, count, int(crc, 16)) == (generation, len(data), zlib.crc32(data)):
+                reads += -(-min(EXPORT_MAX, len(data) - index * EXPORT_MAX) // BLOCK)
         elif cmd.startswith(("inspect-path ", "verify-path ")):
             try:
                 path = json.loads(cmd.split(" ", 1)[1])
@@ -439,7 +477,7 @@ def wolffs_volume(blocks: int) -> bytes:
         parent = len(DIRECTORIES) if path == EXACT_PATH else 0
         count = -(-len(data) // BLOCK)
         entry_bytes = name.encode().ljust(32, b"\0") + struct.pack(
-            "<QQQIHBB", len(data), lba, count, zlib.crc32(data), parent, 0, 0)
+            "<QQQIHBB", len(data), lba if count else 0, count, zlib.crc32(data), parent, 0, 0)
         directory[index * 64:(index + 1) * 64] = entry_bytes
         volume[lba * BLOCK:lba * BLOCK + len(data)] = data
         lba += count
@@ -588,6 +626,21 @@ def one(regex: re.Pattern, output: str, name: str):
     return found[0], None
 
 
+def captured_parts(output: str, commands: tuple[str, ...]) -> list[str]:
+    """Select actual response records from the named command(s), never another file."""
+    result = []
+    command = None
+    for match in CONSOLE_LINE.finditer(output):
+        kind, line = match.groups()
+        if kind == "WOLFOS_RECOVERY_IN":
+            command = line
+        elif kind == "WOLFOS_RECOVERY_OUT_END" or kind == "WOLFOS_RECOVERY_ACT":
+            command = None
+        elif kind == "WOLFOS_RECOVERY_OUT" and command in commands and line.startswith("WOLF_PART_"):
+            result.append(line + "\n")
+    return result
+
+
 def check_evidence(output: str) -> str | None:
     for marker in FORBIDDEN:
         if marker in output:
@@ -656,7 +709,16 @@ def check_evidence(output: str) -> str | None:
         return f"console transcript length {len(got)}, want {len(want_transcript)}"
     staged = io.BytesIO()
     try:
-        recovered = parts.receive_parts(io.StringIO(output), staged)
+        part_records = captured_parts(output, (ARCHIVE_FIRST, ARCHIVE_SECOND))
+        recovered = parts.receive_parts(part_records, staged)
+        for command, view, generation, path, expected in (
+                (EMPTY_CURRENT, "current", WOLFFS_GENERATION, "empty.txt", b""),
+                (EMPTY_PREVIOUS, "previous", PREVIOUS_GENERATION, "empty.txt", b""),
+                (EXACT_PIN, "current", WOLFFS_GENERATION, EXACT_PATH, EXACT_TEXT)):
+            sink = io.BytesIO()
+            identity = parts.receive_parts(captured_parts(output, (command,)), sink)
+            if identity != parts.Identity(view, generation, len(expected), zlib.crc32(expected), path.encode("ascii")) or sink.getvalue() != expected:
+                return "pinned receiver reconstructed the wrong file identity or contents"
     except (ValueError, OSError) as error:
         return f"part receiver refused serial evidence: {error}"
     if (staged.getvalue() != ARCHIVE or recovered.path != b"archive.bin" or
@@ -665,10 +727,8 @@ def check_evidence(output: str) -> str | None:
     # Use the actual captured QEMU frames to simulate a host capture
     # interruption during part 1, followed by a new capture of that part.
     # This tests receiver resume, not a physical UART disconnect.
-    part_records = [line + "\n" for line in output.splitlines()
-                    if line.startswith("WOLFOS_RECOVERY_OUT WOLF_PART_")]
     boundary = next((i + 1 for i, line in enumerate(part_records)
-                     if line.startswith("WOLFOS_RECOVERY_OUT WOLF_PART_END part=0 ")), None)
+                     if line.startswith("WOLF_PART_END part=0 ")), None)
     if boundary is None or len(part_records) < boundary + 5:
         return "missing two-part resume evidence"
     interrupted = "".join(part_records[:boundary + 3]) + part_records[boundary + 3][:45]
@@ -679,7 +739,7 @@ def check_evidence(output: str) -> str | None:
         assembler.consume(io.StringIO(interrupted), resume=True)
         progress = assembler.progress()
         if (progress.accepted != EXPORT_MAX or progress.discarded != 1 or progress.complete or
-                progress.next_command() != 'previous export-part 1 "archive.bin"'):
+                progress.next_command() != ARCHIVE_SECOND):
             return "incorrect resume progress after simulated capture cut"
         assembler.consume(io.StringIO(retry), resume=True)
         if assembler.finish() != recovered or resumed.getvalue() != ARCHIVE:

@@ -9,7 +9,6 @@ import struct
 import zlib
 
 import wolf_recovery_parts as parts
-import wolf_recovery_export as whole
 
 MAX_FILES = 128
 BEGIN = re.compile(r"WOLF_CATALOG_BEGIN view=(current|previous) generation=([0-9]{1,20})")
@@ -25,7 +24,7 @@ class Record:
 
     @property
     def part_count(self) -> int:
-        return (self.size + parts.PART_BYTES - 1) // parts.PART_BYTES
+        return parts.part_count(self.size)
 
 
 @dataclass(frozen=True)
@@ -137,57 +136,29 @@ def compare(previous: Catalog, current: Catalog) -> tuple[Difference, ...]:
 
 
 def command(catalog: Catalog, path: str, index: int = 0) -> str:
-    record = catalog.get(path)
-    prefix = "previous " if catalog.view == "previous" else ""
-    quoted = json.dumps(record.path.decode("ascii"))
-    if record.size == 0:
-        if index != 0:
-            raise ValueError("empty file has no parts")
-        return f"{prefix}export-path {quoted}"
-    if not 0 <= index < record.part_count:
-        raise ValueError("part index out of range")
-    return f"{prefix}export-part {index} {quoted}"
+    return parts.pinned_command(catalog.identity(path), index)
 
 
 def verify_capture(catalog: Catalog, path: str, logs) -> parts.Identity:
-    """Validate a complete captured file against one selected catalog identity."""
+    """Validate a complete capture pinned to the catalog, including zero-byte paths."""
     expected = catalog.identity(path)
-    if expected.size == 0:
-        _empty_capture(logs, expected)
-    else:
-        got = parts.consume_logs(logs, parts.DiscardSink(), resume=True).finish()
-        if got != expected:
-            raise ValueError("captured file identity differs from catalog")
-    return expected
+    got = parts.consume_logs(logs, parts.DiscardSink(), resume=True, expected=expected).finish()
+    if got != expected:
+        raise ValueError("captured file identity differs from catalog")
+    return got
 
 
-def _empty_capture(logs, expected: parts.Identity):
-    if len(logs) != 1:
-        raise ValueError("empty-file export requires one complete capture")
-    def complete_lines(source):
-        for line in parts.bounded_lines(source):
-            if line.removeprefix(parts.PREFIX).startswith("WOLF_EXPORT") and not line.endswith("\n"):
-                raise ValueError("incomplete empty export marker")
-            yield line
-
-    with logs[0].open(encoding="ascii", errors="strict") as source:
-        info, data = whole.decode_export(complete_lines(source))
-    if data or info != whole.Export(expected.view, expected.generation, 0, 0):
-        raise ValueError("empty export differs from selected catalog metadata")
+def resume_plan(catalog: Catalog, path: str, logs) -> tuple[parts.Progress, str | None]:
+    """Inspect saved captures, using the catalog even if a cut preceded the path."""
+    expected = catalog.identity(path)
+    progress = parts.consume_logs(logs, parts.DiscardSink(), resume=True, expected=expected).progress()
+    command = None if progress.complete else parts.pinned_command(expected, progress.next_index)
+    return progress, command
 
 
 def recover(catalog: Catalog, path: str, logs, output: Path) -> parts.Identity:
     """Use an explicit destination; never interpret a WolfFS name as a host path."""
-    expected = catalog.identity(path)
-    if expected.size == 0:
-        # An ordinary empty export carries no path. Its known byte content
-        # is uniquely empty; do not claim that the capture identified its name.
-        _empty_capture(logs, expected)
-        with output.open("xb"):
-            pass
-    else:
-        parts.save_pinned_parts(logs, output, expected)
-    return expected
+    return parts.save_pinned_parts(logs, output, catalog.identity(path))
 
 
 def main():
@@ -202,7 +173,7 @@ def main():
     plan.add_argument("catalog", type=Path)
     plan.add_argument("path")
     plan.add_argument("--part", type=int, default=0)
-    for action in ("verify", "recover"):
+    for action in ("resume", "verify", "recover"):
         p = sub.add_parser(action, help=f"{action} a capture pinned to catalog metadata")
         p.add_argument("catalog", type=Path)
         p.add_argument("path")
@@ -226,13 +197,19 @@ def main():
             r = catalog.get(args.path)
             print(f"{r.size} bytes; {r.part_count} parts; committed CRC32 {r.crc:08x}")
             print(command(catalog, args.path, args.part))
+        elif args.action == "resume":
+            progress, next_command = resume_plan(catalog, args.path, args.logs)
+            print(f"Accepted {progress.accepted} bytes; {progress.discarded} incomplete attempts discarded.")
+            if next_command is None:
+                print("Complete file identity and CRC32 verified; recover can publish it.")
+            else:
+                print(f"Next command: {next_command}")
         else:
             info = (recover(catalog, args.path, args.logs, args.output) if args.action == "recover"
                     else verify_capture(catalog, args.path, args.logs))
             print(f"{'Saved' if args.action == 'recover' else 'Verified'} {info.size} bytes "
                   f"against {info.view} generation {info.generation}, CRC32 {info.crc:08x}.")
-            if info.size == 0:
-                print("Empty contents verified; the ordinary export does not identify a path.")
+            print("Exact path and complete contents verified against the selected catalog.")
     except (OSError, ValueError) as error:
         parser.exit(1, f"Catalog recovery refused: {error}\n")
 
