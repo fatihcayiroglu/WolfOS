@@ -1698,6 +1698,17 @@ impl<const N: usize> ResourceLedger<N> {
         self.claims.iter().flatten().any(|claim| claim.owner == owner)
     }
 
+    /// Every live address-space claim: `(base, length)` of each memory
+    /// range, and of each I/O range with `io` true (ADR-0320).
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
+    pub(crate) fn address_ranges(&self) -> impl Iterator<Item = (u64, u64, bool)> + '_ {
+        self.claims.iter().flatten().filter_map(|claim| match claim.resource {
+            HardwareResource::Memory { base, length } => Some((base, length, false)),
+            HardwareResource::IoPort { base, length } => Some((u64::from(base), u64::from(length), true)),
+            _ => None,
+        })
+    }
+
     /// The first live claim that ties a function on `segment` with a
     /// bus in `first_bus..=last_bus` to a driver (ADR-0310): a claim that
     /// function makes, or a `QuiescedFunction` claim another owner holds
@@ -3666,5 +3677,38 @@ mod tests {
             ledger.release(lease).unwrap();
         }
         assert_eq!(ledger.holder_below(0, 0, 255), None);
+    }
+
+    #[test]
+    fn the_address_map_lists_live_ranges_and_refuses_overlap() {
+        let at = |bus: u8, function: u8| PciLocation { segment: 0, bus, device: 0, function };
+        let mut map = ResourceLedger::<4>::new();
+        assert_eq!(map.address_ranges().count(), 0);
+        let card = map.claim(at(2, 0), HardwareResource::Memory { base: 0xfe80_0000, length: 0x10_0000 }).unwrap();
+        let io = map.claim(at(2, 1), HardwareResource::IoPort { base: 0x1000, length: 0x20 }).unwrap();
+        // Interrupts and domains are not address space.
+        let vector = map.claim(at(2, 0), HardwareResource::Interrupt { vector: 0x60 }).unwrap();
+        let mut ranges: Vec<_> = map.address_ranges().collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(0x1000, 0x20, true), (0xfe80_0000, 0x10_0000, false)]);
+        // Any overlap with a live range is refused, to any owner, and an
+        // adjacent range is not an overlap.
+        for (base, length) in [(0xfe80_0000, 0x10_0000), (0xfe8f_f000, 0x1000), (0xfe70_0000, 0x10_0001)] {
+            assert_eq!(
+                map.claim(at(3, 0), HardwareResource::Memory { base, length }),
+                Err(DriverError::ResourceConflict),
+            );
+        }
+        assert_eq!(map.claim(at(3, 0), HardwareResource::IoPort { base: 0x101f, length: 1 }), Err(DriverError::ResourceConflict));
+        let next = map.claim(at(3, 0), HardwareResource::Memory { base: 0xfe90_0000, length: 0x10_0000 }).unwrap();
+        assert_eq!(map.memory_of(card), Some((0xfe80_0000, 0x10_0000)));
+        // Released ranges are free again.
+        for lease in [card, io, vector, next] {
+            map.release(lease).unwrap();
+        }
+        assert_eq!(map.address_ranges().count(), 0);
+        let again = map.claim(at(3, 0), HardwareResource::Memory { base: 0xfe80_0000, length: 0x10_0000 }).unwrap();
+        assert_eq!(map.memory_of(card), None);
+        assert_eq!(map.memory_of(again), Some((0xfe80_0000, 0x10_0000)));
     }
 }

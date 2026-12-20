@@ -531,6 +531,11 @@ mod hotplug {
     const MAX_SLOTS: usize = 8;
     /// Claims the proof's ledger holds.
     const LEDGER_CLAIMS: usize = 8;
+    /// Address-space claims the proof's address map holds (ADR-0320):
+    /// every BAR of every function of every serviced slot's card.
+    const ADDRESS_CLAIMS: usize = 64;
+    /// Address-space leases one card can hold: six BARs of eight functions.
+    const ADDRESS_LEASES: usize = 8 * 6;
     /// Polling period, in PIT periods of one millisecond.
     const STEP_MS: u32 = 10;
     /// How long the proof services its slots: three button windows on
@@ -654,6 +659,9 @@ mod hotplug {
         /// A slot without a power controller had a card added and then
         /// released for removal (ADR-0317).
         released: bool,
+        /// The address space its card's functions own (ADR-0320), held
+        /// until the slot service has proved the card gone.
+        addresses: [Option<ResourceLease>; ADDRESS_LEASES],
     }
 
     /// What [`assign`] gave one function.
@@ -667,8 +675,10 @@ mod hotplug {
         aperture: Aperture,
     }
 
-    /// What [`assign`] did, or the function it stopped at and why.
-    type Assignment = Result<([Option<Assigned>; 8], usize), (u8, &'static str)>;
+    /// What [`assign`] did, with the address-space leases it took, or
+    /// the function it stopped at and why.
+    type Assignment =
+        Result<([Option<Assigned>; 8], usize, [Option<ResourceLease>; ADDRESS_LEASES]), (u8, &'static str)>;
 
     /// Give the functions of a hot-added card on `secondary` address
     /// space (ADR-0311), with their decoding and bus mastering found off:
@@ -681,12 +691,18 @@ mod hotplug {
     /// restored, when any other device or bus answers below the port,
     /// when a function is not an endpoint, when a BAR is malformed or
     /// does not fit, or when a read-back differs.
+    ///
+    /// Placement also stays clear of every range the address map
+    /// already holds, and every placed BAR is then claimed in it for its
+    /// function (ADR-0320). A claim the map refuses undoes the whole
+    /// card: every claim taken is released and every function restored.
     fn assign(
         config: &KernelPciConfig<'_>,
         port: PciAddress,
         secondary: u8,
         subordinate: u8,
         apertures: Option<[Option<Aperture>; MAX_APERTURES]>,
+        addresses: &mut ResourceLedger<ADDRESS_CLAIMS>,
     ) -> Assignment {
         use super::super::pci_resources::{bar_values, bridge_windows, place, size_bars, BarKind, Window, BARS};
         let at = |function: u8| PciAddress { bus: secondary, device: 0, function };
@@ -768,8 +784,18 @@ mod hotplug {
             restore_all(originals, touched, &commands);
             Err((function, reason))
         };
-        let mut used = [Window { base: 0, limit: 0 }; 8 * BARS];
+        // Ranges already owned, from any card, and then this card's own.
+        let mut used = [Window { base: 0, limit: 0 }; ADDRESS_CLAIMS + 8 * BARS];
         let mut used_count = 0usize;
+        for (base, length, _) in addresses.address_ranges() {
+            if used_count < ADDRESS_CLAIMS {
+                used[used_count] = Window { base, limit: base + (length - 1) };
+                used_count += 1;
+            }
+        }
+        // Every BAR placed: its function, base, size and whether it is I/O.
+        let mut placed = [(0u8, 0u64, 0u64, false); 8 * BARS];
+        let mut placed_count = 0usize;
         let mut assigned: [Option<Assigned>; 8] = [None; 8];
         let mut count = 0usize;
         for function in (0..8u8).filter(|f| present[usize::from(*f)]) {
@@ -805,6 +831,8 @@ mod hotplug {
                 }
                 used[used_count] = Window { base, limit: base + (bar.size - 1) };
                 used_count += 1;
+                placed[placed_count] = (function, base, bar.size, bar.kind == BarKind::Io);
+                placed_count += 1;
                 memory |= bar.kind != BarKind::Io;
             }
             let first = bars.iter().flatten().find(|bar| bar.kind != BarKind::Io);
@@ -834,7 +862,35 @@ mod hotplug {
             assigned[count] = Some(Assigned { function, bar: usize::from(first.index), base, size: first.size, register, aperture });
             count += 1;
         }
-        Ok((assigned, count))
+        // Claim every placed BAR for its function. Placement already kept
+        // clear of what the map holds, so a refusal is a broken invariant:
+        // nothing of the card is kept.
+        let mut leases = [None; ADDRESS_LEASES];
+        for (index, &(function, base, size, io)) in placed[..placed_count].iter().enumerate() {
+            let owner = PciLocation { segment: 0, bus: secondary, device: 0, function };
+            // An I/O range the 16-bit port space cannot name is not
+            // claimable, and so not kept.
+            let resource = match (io, u16::try_from(base), u16::try_from(size)) {
+                (false, ..) => Some(HardwareResource::Memory { base, length: size }),
+                (true, Ok(base), Ok(length)) => Some(HardwareResource::IoPort { base, length }),
+                (true, ..) => None,
+            };
+            match resource.map(|resource| addresses.claim(owner, resource)) {
+                Some(Ok(lease)) => leases[index] = Some(lease),
+                Some(Err(_)) | None => {
+                    for lease in leases.iter_mut().filter_map(Option::take) {
+                        let _ = addresses.release(lease);
+                    }
+                    return fail(function, "AddressClaimed", &originals, &touched);
+                }
+            }
+        }
+        Ok((assigned, count, leases))
+    }
+
+    /// The resource a lease in the address map stands for.
+    fn claimed_range(addresses: &ResourceLedger<ADDRESS_CLAIMS>, lease: ResourceLease) -> Option<HardwareResource> {
+        addresses.memory_of(lease).map(|(base, length)| HardwareResource::Memory { base, length })
     }
 
     /// Report which trusted driver, if any, the registry selects for a
@@ -887,6 +943,8 @@ mod hotplug {
             return true;
         }
         let mut ledger = ResourceLedger::<LEDGER_CLAIMS>::new();
+        let mut addresses = ResourceLedger::<ADDRESS_CLAIMS>::new();
+        let (mut address_claimed, mut address_released) = (0usize, 0usize);
         let mut slots: [Option<Serviced>; MAX_SLOTS] = Default::default();
         let mut count = 0usize;
         // Only the first empty slot with a power controller stands in for
@@ -939,6 +997,7 @@ mod hotplug {
                 ));
                 slots[count] = Some(Serviced {
                     port, secondary, subordinate, slot, lease, refused_owned: false, freed_removed: false, released: false,
+                    addresses: [None; ADDRESS_LEASES],
                 });
                 count += 1;
             }
@@ -985,8 +1044,32 @@ mod hotplug {
                         ));
                         let secondary = serviced.secondary;
                         let apertures = apertures_for(bus);
-                        match assign(config, serviced.port.port, secondary, serviced.subordinate, apertures) {
-                            Ok((assigned, count)) => {
+                        match assign(config, serviced.port.port, secondary, serviced.subordinate, apertures, &mut addresses) {
+                            Ok((assigned, count, leases)) => {
+                                let claimed = leases.iter().flatten().count();
+                                address_claimed += claimed;
+                                // The map refuses the same range to anyone else
+                                // while the card owns it.
+                                let first = leases.iter().flatten().next().copied();
+                                let stranger = PciLocation { segment: 0, bus: secondary, device: 1, function: 0 };
+                                let refused = match first.and_then(|lease| claimed_range(&addresses, lease)) {
+                                    Some(resource) => match addresses.claim(stranger, resource) {
+                                        Err(_) => true,
+                                        // Never kept: a broken map is reported,
+                                        // and the stray claim given back.
+                                        Ok(stray) => {
+                                            let _ = addresses.release(stray);
+                                            false
+                                        }
+                                    },
+                                    None => false,
+                                };
+                                serviced.addresses = leases;
+                                serial::write_fmt(format_args!(
+                                    "WOLFOS_PCIE_ADDRESS bdf={secondary:02x}:00.0 event=Claimed claims={claimed} overlap_refused={} live={}\n",
+                                    u8::from(refused),
+                                    addresses.address_ranges().count(),
+                                ));
                                 for a in assigned[..count].iter().flatten() {
                                     serial::write_fmt(format_args!(
                                         "WOLFOS_PCIE_RESOURCES bdf={secondary:02x}:00.{} bar={} base={:#x} size={:#x} host_aperture={:#x}-{:#x} decode=mem master=0 reg0={:#010x}\n",
@@ -1032,6 +1115,21 @@ mod hotplug {
                         removed += 1;
                         cycled |= seen_added[index];
                         serviced.freed_removed |= serviced.refused_owned && serviced.lease.is_none();
+                        // The slot service reports Removed only once every
+                        // function of the card reads absent, so its address
+                        // space is free to give out again (ADR-0320).
+                        let mut freed = 0usize;
+                        for lease in serviced.addresses.iter_mut().filter_map(Option::take) {
+                            freed += usize::from(addresses.release(lease).is_ok());
+                        }
+                        if freed != 0 {
+                            address_released += freed;
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_PCIE_ADDRESS bdf={:02x}:00.0 event=Released claims={freed} live={}\n",
+                                serviced.secondary,
+                                addresses.address_ranges().count(),
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -1075,6 +1173,13 @@ mod hotplug {
         serial::write_fmt(format_args!(
             "WOLFOS_PCIE_HOTPLUG done slots={count} added={added} removed={removed} cycled={} owner_cycles={owner_cycles} released={released} held={} clock={} t_ms={now} slot_written={written}\n",
             u8::from(cycled), u8::from(ledger.holder_below(0, 0, u8::MAX).is_some()), u8::from(clock),
+        ));
+        // Address space still owned is exactly what the cards still in
+        // their slots decode (ADR-0320).
+        let held: usize = slots.iter().flatten().map(|s| s.addresses.iter().flatten().count()).sum();
+        serial::write_fmt(format_args!(
+            "WOLFOS_PCIE_ADDRESS done claimed={address_claimed} released={address_released} live={} held_by_cards={held}\n",
+            addresses.address_ranges().count(),
         ));
         true
     }
