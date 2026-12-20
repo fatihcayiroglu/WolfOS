@@ -6,6 +6,7 @@ import pcie_hotplug_smoke as smoke
 GOOD = "\n".join([
     "WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_.PCI0 count=4 io=0x0-0xcf7 io=0xd00-0xffff"
     " mem=0xa0000-0xbffff mem=0x80000000-0xfebfffff",
+    smoke.OSC_NAMES,
     smoke.OSC_NATIVE,
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
     "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
@@ -59,6 +60,7 @@ class ValidateTests(unittest.TestCase):
     def test_each_mutation_fails(self):
         for old, new in [
             ("committed=1", "committed=0"),
+            ("PCI0 count=0", "PCI0 count=1 name=SUPP"),
             ("state=Off owner_claim=1", "state=On owner_claim=1"),
             ("state=On owner_claim=1", "state=On owner_claim=0"),
             ("subordinate=2", "subordinate=3"),
@@ -103,6 +105,10 @@ class ValidateTests(unittest.TestCase):
         ]:
             self.assertIn(old, GOOD)
             self.check_fails(GOOD.replace(old, new, 1))
+
+    def test_the_osc_names_line_must_appear_once(self):
+        self.assertIn("osc_names", self.check(GOOD.replace(smoke.OSC_NAMES + "\n", "")))
+        self.assertIn("osc_names", self.check(GOOD.replace(smoke.OSC_NAMES, smoke.OSC_NAMES + "\n" + smoke.OSC_NAMES)))
 
     def test_the_owned_slot_must_be_refused_before_it_is_removed(self):
         lines = GOOD.splitlines()

@@ -78,6 +78,9 @@ RESOURCES = re.compile(
     r"^WOLFOS_PCIE_RESOURCES bdf=02:00\.([01]) bar=0 base=(0x[0-9a-f]+) size=0x100000"
     r" host_aperture=(0x[0-9a-f]+)-(0x[0-9a-f]+) decode=mem master=0 reg0=0x010000ed$"
 )
+# ADR-0313: QEMU 8.2.2's q35 _OSC keeps its dwords in Local0, so no Name of
+# PCI0's scope is copied into its evaluation.
+OSC_NAMES = "WOLFOS_ACPI_OSC_NAMES bridge=\\_SB_.PCI0 count=0"
 APERTURES = re.compile(r"^WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_\.PCI0 count=(\d+)((?: (?:mem|io)=0x[0-9a-f]+-0x[0-9a-f]+)*)$")
 WINDOWS = re.compile(r"^WOLFOS_PCIE_WINDOWS bdf=(00:1[01]\.0) memory=(\w+) prefetch=(\w+) io=(\w+)$")
 EDU_BAR_SIZE = 0x100000
@@ -200,6 +203,8 @@ def validate(output: str, events: list[dict], code: int, listed: dict | None = N
                    if e.get("event") == "DEVICE_DELETED" and e.get("data", {}).get("device") == device]
         if len(deleted) != times:
             failed.append(f"device_deleted_{device}")
+    if [line for line in lines if line.startswith("WOLFOS_ACPI_OSC_NAMES ")] != [OSC_NAMES]:
+        failed.append("osc_names")
     apertures = [m.groups() for m in map(APERTURES.match, lines) if m]
     declared = set()
     if len(apertures) != 1:
