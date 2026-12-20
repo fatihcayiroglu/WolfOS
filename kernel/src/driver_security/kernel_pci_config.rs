@@ -349,8 +349,12 @@ mod hotplug {
     const LEDGER_CLAIMS: usize = 8;
     /// Polling period, in PIT periods of one millisecond.
     const STEP_MS: u32 = 10;
-    /// How long the proof services its slots.
-    const BUDGET_MS: u64 = 60_000;
+    /// How long the proof services its slots: three button windows on
+    /// the empty slot and two on the owned one, with room for QEMU.
+    const BUDGET_MS: u64 = 75_000;
+    /// The stand-in DMA domain an empty slot's former owner holds
+    /// (ADR-0314). Only the proof's own ledger ever sees it.
+    const STALE_DOMAIN: u16 = 0x0314;
     /// How long it keeps servicing them once a device has been added
     /// and removed, so that a late event on any slot is still seen.
     const SETTLE_MS: u64 = 1000;
@@ -427,6 +431,8 @@ mod hotplug {
             SlotReport::RemoveRequested => "RemoveRequested",
             SlotReport::Cancelled => "Cancelled",
             SlotReport::InsertAbandoned => "InsertAbandoned",
+            SlotReport::InsertRefused(Refusal::Owned) => "InsertRefused:Owned",
+            SlotReport::InsertRefused(Refusal::Busy) => "InsertRefused:Busy",
             SlotReport::Added(_) => "Added",
             SlotReport::AddFailed => "AddFailed",
             SlotReport::RemoveRefused(Refusal::Owned) => "RemoveRefused:Owned",
@@ -450,11 +456,13 @@ mod hotplug {
         secondary: u8,
         subordinate: u8,
         slot: Slot,
-        /// The stand-in claim on the boot-time function's BAR0, made in
-        /// place of a driver (ADR-0310); released only after the slot
-        /// service refused to power the slot off under it.
+        /// The stand-in claim below the slot, made in place of a driver:
+        /// on a slot up at boot, the function's BAR0 (ADR-0310); on an
+        /// empty slot, the DMA domain a driver would still hold for a card
+        /// pulled from it without warning (ADR-0314). Released only after
+        /// the slot service refused a power-off or a power-on under it.
         lease: Option<ResourceLease>,
-        /// The claim existed when a power-off was refused for ownership.
+        /// The claim existed when a request was refused for ownership.
         refused_owned: bool,
         /// After that refusal and the release, the slot was removed.
         freed_removed: bool,
@@ -640,13 +648,15 @@ mod hotplug {
                 let mut port = LegacySlot { port: PciAddress { bus, device, function: 0 }, control, written: 0 };
                 let slot = Slot::new(caps, port.read());
                 // A function already up at boot gets a stand-in claim, as a
-                // driver bound to it would hold.
+                // driver bound to it would hold. An empty slot gets the DMA
+                // domain a driver would still hold for the function 0 a
+                // surprise removal took from it (ADR-0314).
                 let owner = PciLocation { segment: 0, bus: secondary, device: 0, function: 0 };
                 let lease = if slot.is_on() {
                     bar0_memory(config, secondary)
                         .and_then(|base| ledger.claim(owner, HardwareResource::Memory { base, length: 1 }).ok())
                 } else {
-                    None
+                    ledger.claim(owner, HardwareResource::DmaDomain { segment: 0, domain: STALE_DOMAIN }).ok()
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_PCIE_HOTPLUG_SLOT bdf={bus:02x}:{device:02x}.0 secondary={secondary} subordinate={subordinate} state={} owner_claim={}\n",
@@ -725,7 +735,7 @@ mod hotplug {
                 ));
                 // The stand-in owner lets go only after the refusal, so the
                 // next request finds the slot free.
-                if report == SlotReport::RemoveRefused(Refusal::Owned)
+                if matches!(report, SlotReport::RemoveRefused(Refusal::Owned) | SlotReport::InsertRefused(Refusal::Owned))
                     && let Some(lease) = serviced.lease.take()
                 {
                     let released = ledger.release(lease).is_ok();

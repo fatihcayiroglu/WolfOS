@@ -122,7 +122,8 @@ pub(crate) trait SlotPort {
 pub(crate) trait SlotProbe {
     /// No driver holds any function below the slot (ADR-0310): no live
     /// resource claim by one, and none held quiesced for another owner.
-    /// Asked first, immediately before a power-off.
+    /// Asked first, immediately before a power-off, and immediately
+    /// before a power-on (ADR-0314).
     fn unowned(&mut self) -> bool;
     /// Every present function below reads Bus Master Enable clear and
     /// nothing pending. False when any read proves nothing.
@@ -145,10 +146,12 @@ pub(crate) enum Fault {
     PowerFault,
 }
 
-/// Why a power-off request was refused; the slot stays powered.
+/// Why a power-off request was refused, the slot staying powered, or a
+/// power-on request was, the slot staying off.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
-    /// A driver holds a function below the slot (ADR-0310).
+    /// A driver holds a function below the slot (ADR-0310), or still
+    /// holds what it had for a card that has gone (ADR-0314).
     Owned,
     /// A function below can still master the bus (ADR-0302).
     Busy,
@@ -185,6 +188,10 @@ pub(crate) enum SlotReport {
     Cancelled,
     /// The card was pulled while a power-on was pending.
     InsertAbandoned,
+    /// A driver still holds the bus range below the slot, so a new card
+    /// would inherit its addresses and DMA domain (ADR-0314); the slot
+    /// stays off with the card in it.
+    InsertRefused(Refusal),
     /// The slot was powered and function 0 answered with this ID.
     Added(u32),
     /// The slot was powered but nothing answered in time; it was
@@ -364,6 +371,14 @@ impl Slot {
                 Some(SlotReport::InsertAbandoned)
             }
             State::ButtonOn { deadline } if now >= deadline => {
+                // A function below that a driver still holds, as after a
+                // surprise removal its driver has not let go of, would be
+                // the new card's address: never powered on under it.
+                if !probe.unowned() {
+                    self.state = State::OffPresent;
+                    indicator(self, port, SLTCTL_PWR_IND_OFF);
+                    return Some(SlotReport::InsertRefused(Refusal::Owned));
+                }
                 let on = SLTCTL_PWR_ON | SLTCTL_PWR_IND_ON;
                 self.command(port, control, on, SLTCTL_PCC | SLTCTL_PIC, now, Next::PoweringOn);
                 None
@@ -654,6 +669,81 @@ mod tests {
         probe.id = Some(0x11e8_1234);
         assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Added(0x11e8_1234)));
         assert!(slot.is_on());
+    }
+
+    #[test]
+    fn a_held_bus_range_is_never_powered_on() {
+        let mut port = empty();
+        let mut slot = Slot::new(caps(), port.read());
+        // A driver still holds what it had below the slot.
+        let mut probe = FakeProbe { owned: true, link: true, id: Some(0x11e8_1234), ..FakeProbe::default() };
+        let mut now = 0;
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::InsertRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::InsertRefused(Refusal::Owned)));
+        assert!(port.writes.iter().all(|value| value & SLTCTL_PCC == SLTCTL_PWR_OFF));
+        assert_eq!(port.control & SLTCTL_PIC, SLTCTL_PWR_IND_OFF);
+        assert!(!slot.is_on());
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 100), None);
+        // Once the driver lets go, a new press powers the same card on.
+        probe.owned = false;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::InsertRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::Added(0x11e8_1234)));
+        assert_eq!(port.control & SLTCTL_PCC, SLTCTL_PWR_ON);
+    }
+
+    #[test]
+    fn a_refused_card_pulled_out_is_proven_gone() {
+        let mut port = empty();
+        let mut slot = Slot::new(caps(), port.read());
+        let mut probe = FakeProbe { owned: true, ..FakeProbe::default() };
+        let mut now = 0;
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        port.press();
+        run(&mut slot, &mut port, &mut probe, &mut now, 1);
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::InsertRefused(Refusal::Owned)));
+        port.status &= !SLTSTA_PDS;
+        port.status |= SLTSTA_PDC;
+        probe.gone = true;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Removed));
+    }
+
+    #[test]
+    fn ownership_of_an_insert_is_read_when_the_window_ends() {
+        let mut port = empty();
+        let mut slot = Slot::new(caps(), port.read());
+        let mut probe = FakeProbe::default();
+        let mut now = 0;
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        port.press();
+        run(&mut slot, &mut port, &mut probe, &mut now, 1);
+        run(&mut slot, &mut port, &mut probe, &mut now, 100);
+        probe.owned = true;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::InsertRefused(Refusal::Owned)));
+        assert!(port.writes.iter().all(|value| value & SLTCTL_PCC == SLTCTL_PWR_OFF));
+    }
+
+    #[test]
+    fn a_surprise_removed_owned_card_is_not_replaced_until_its_driver_lets_go() {
+        let mut port = occupied();
+        let mut slot = Slot::new(caps(), port.read());
+        let mut probe = FakeProbe { owned: true, ..FakeProbe::default() };
+        let mut now = 0;
+        // The card is pulled while its driver holds it: the slot is
+        // powered off regardless, since nothing is left to protect.
+        port.status = SLTSTA_PDC | SLTSTA_DLLSC;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 1), Some(SlotReport::Surprise));
+        assert_eq!(port.control & SLTCTL_PCC, SLTCTL_PWR_OFF);
+        probe.gone = true;
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::Removed));
+        // A new card goes in; the driver still holds the old one's claims.
+        port.status |= SLTSTA_PDS | SLTSTA_PDC;
+        port.press();
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 5), Some(SlotReport::InsertRequested));
+        assert_eq!(run(&mut slot, &mut port, &mut probe, &mut now, 600), Some(SlotReport::InsertRefused(Refusal::Owned)));
+        assert_eq!(port.control & SLTCTL_PCC, SLTCTL_PWR_OFF);
     }
 
     #[test]
