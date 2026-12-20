@@ -146,6 +146,10 @@ fn discover_inner(
     let mut fadt = None;
     // ADR-0300: where the DSDT is, for the host bridges' `_OSC` query.
     let mut dsdt_address = None;
+    // ADR-0316: every SSDT, read with the DSDT as one namespace for host
+    // bridges. More than this many leaves the namespace unknown.
+    let mut ssdts = [0u64; MAX_SSDTS];
+    let mut ssdt_count = 0usize;
     let mut interrupt_topology: Result<InterruptTopology, TopologyError> =
         Err(TopologyError::InvalidEntry);
     #[cfg(feature = "qemu-iommu-smoke")]
@@ -183,6 +187,12 @@ fn discover_inner(
                 fadt_tables += 1;
                 fadt = Some(parse_fadt(&table));
                 dsdt_address = crate::acpi_power::parse_fadt(table.bytes()).ok().map(|f| f.dsdt);
+            }
+            b"SSDT" => {
+                if let Some(slot) = ssdts.get_mut(ssdt_count) {
+                    *slot = phys;
+                }
+                ssdt_count += 1;
             }
             b"MCFG" => {
                 mcfg_tables += 1;
@@ -624,7 +634,7 @@ fn discover_inner(
     // which needs to know which bridges granted native hot-plug. With more
     // than one FACP the DSDT is not chosen, and nothing is asked.
     let (osc_bridges, osc_ranges_known) =
-        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, hhdm, memmap);
+        report_host_bridge_osc(if fadt_tables == 1 { dsdt_address } else { None }, &ssdts, ssdt_count, hhdm, memmap);
     let tpm_clear_of_ecam = match (mcfg_tables, mcfg) {
         (0, _) => {
             serial::write_line("WOLFOS_ACPI_MCFG status=absent ecam=0");
@@ -1583,12 +1593,17 @@ fn report_osc_names(bridge: &crate::pci_osc::HostBridge<'_>) {
 /// bridge's slots to this kernel; a commit the firmware accepts in full is
 /// returned as the bridge's proof. The evaluator reads no namespace object
 /// but the method's own arguments and the buffers it creates.
+/// Most SSDTs read for host bridges (ADR-0316).
+const MAX_SSDTS: usize = 16;
+
 fn report_host_bridge_osc(
     dsdt: Option<u64>,
+    ssdts: &[u64; MAX_SSDTS],
+    ssdt_count: usize,
     hhdm: u64,
     memmap: &[&Entry],
 ) -> ([crate::pci_osc::BridgeOutcome; crate::pci_osc::MAX_HOST_BRIDGES], bool) {
-    use crate::pci_osc::{host_bridges, osc_handshake_with_names, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
+    use crate::pci_osc::{host_bridges_in, osc_handshake_with_names, Block, BridgeOutcome, MAX_HOST_BRIDGES, OSC_REQUESTED, OSC_SUPPORT};
     // With no table read, no bridge's range is known, so nothing is granted.
     let mut committed = ([BridgeOutcome::default(); MAX_HOST_BRIDGES], false);
     let Some(physical) = dsdt else {
@@ -1605,12 +1620,36 @@ fn report_host_bridge_osc(
         }
     };
     let bytes = table.bytes();
-    let wide = bytes[8] >= 2;
-    let aml = &bytes[SDT_HEADER_LEN..];
-    let (bridges, count) = match host_bridges(aml) {
+    // ADR-0316: the DSDT and every SSDT are one namespace. A bridge may be
+    // declared, or completed, in an SSDT; an SSDT that cannot be read or
+    // walked might declare one, so then no bridge's range is known.
+    if ssdt_count > MAX_SSDTS {
+        serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=too_many_ssdts ssdts={ssdt_count} committed=0\n"));
+        return committed;
+    }
+    let mut loaded = [const { None }; MAX_SSDTS];
+    for (slot, physical) in loaded.iter_mut().zip(&ssdts[..ssdt_count]) {
+        // SAFETY: as for the DSDT above.
+        match unsafe { load_sdt(*physical, hhdm, memmap) } {
+            Ok(ssdt) if ssdt.signature() == *b"SSDT" => *slot = Some(ssdt),
+            _ => {
+                serial::write_line("WOLFOS_ACPI_OSC_TABLE status=ssdt_unreadable committed=0");
+                return committed;
+            }
+        }
+    }
+    let mut blocks = [Block { aml: &[], wide: false }; 1 + MAX_SSDTS];
+    blocks[0] = Block { aml: &bytes[SDT_HEADER_LEN..], wide: bytes[8] >= 2 };
+    for (block, ssdt) in blocks[1..].iter_mut().zip(loaded.iter().flatten()) {
+        let ssdt_bytes = ssdt.bytes();
+        *block = Block { aml: &ssdt_bytes[SDT_HEADER_LEN..], wide: ssdt_bytes[8] >= 2 };
+    }
+    let (bridges, count) = match host_bridges_in(&blocks[..1 + ssdt_count]) {
         Ok(found) => found,
         Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} committed=0\n"));
+            serial::write_fmt(format_args!(
+                "WOLFOS_ACPI_OSC_TABLE status=unreadable reason={error:?} ssdts={ssdt_count} committed=0\n"
+            ));
             return committed;
         }
     };
@@ -1618,6 +1657,7 @@ fn report_host_bridge_osc(
         "WOLFOS_ACPI_OSC_TABLE status=read revision={} bridges={count}\n",
         bytes[8],
     ));
+    serial::write_fmt(format_args!("WOLFOS_ACPI_OSC_SSDTS walked={ssdt_count}\n"));
     committed.1 = bridges.iter().flatten().all(|bridge| bridge.range.is_some());
     for (slot, bridge) in committed.0.iter_mut().zip(bridges.iter().flatten()) {
         slot.range = bridge.range;
@@ -1634,7 +1674,7 @@ fn report_host_bridge_osc(
             }
         };
         report_osc_names(bridge);
-        let (query, commit) = osc_handshake_with_names(osc, wide, &mut |_| None, &bridge.osc_names, segment, (first, last));
+        let (query, commit) = osc_handshake_with_names(osc, bridge.osc_wide, &mut |_| None, &bridge.osc_names, segment, (first, last));
         let query = match query {
             Ok(answer) => answer,
             Err(error) => {
