@@ -135,6 +135,9 @@ fn discover_inner(
     let mut ivrs_unit_count = None;
     let mut dmar_declared = DeclaredUnits::dmar();
     let mut ivrs_declared = DeclaredUnits::ivrs();
+    // ADR-0319: where the DMAR and IVRS are, for the per-function map.
+    let mut dmar_physical = None;
+    let mut ivrs_physical = None;
     // ADR-0176: the IVHD special devices (I/O APICs and HPETs) of every
     // block, or `None` inside once any block's list was refused.
     let mut ivrs_specials: Option<Option<IvrsSpecialDevices>> = None;
@@ -240,6 +243,7 @@ fn discover_inner(
                     }
                 };
                 dmar_unit_count = Some(summary.remapping_units);
+                dmar_physical = Some(phys);
                 #[cfg(feature = "qemu-iommu-smoke")]
                 if summary.remapping_units != 1 {
                     serial::write_line("WOLFOS_QEMU_IOMMU_FAIL expected_single_dmar_unit");
@@ -489,6 +493,7 @@ fn discover_inner(
                     }
                 };
                 ivrs_unit_count = Some(summary.hardware_blocks);
+                ivrs_physical = Some(phys);
                 serial::write_fmt(format_args!(
                     "WOLFOS_ACPI_IVRS_OK structures={} units={} iommu_enabled=0 dma=0\n",
                     summary.structures, summary.hardware_blocks
@@ -746,6 +751,7 @@ fn discover_inner(
         u8::from(dma_report.evidence.permits_dma()),
         dma_report.first_missing_gate,
     ));
+    report_isolation_map(hhdm, memmap, &detection, dmar_physical, ivrs_physical);
     if !ioapic_probe::discover(hhdm, memmap, interrupt_topology) {
         return false;
     }
@@ -1710,4 +1716,165 @@ fn report_host_bridge_osc(
         }
     }
     committed
+}
+
+/// Most per-function isolation lines printed; the summary counts them all.
+const MAX_ISOLATION_LINES: u32 = 24;
+
+/// The firmware claim on one function from the selected backend's table:
+/// the translating unit by the same narrow resolution a DMA domain is
+/// bound through (`*_translated_endpoint`), and the unit's firmware group
+/// for completeness.
+fn isolation_claim(
+    backend: FirmwareIommuBackend,
+    table: Option<&Sdt<'_>>,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> crate::driver_security::isolation_map::Claim {
+    use crate::acpi_tables::{
+        TableError as Resolution, TranslationClaim as Kind, dmar_isolation_group,
+        dmar_translated_endpoint as dmar_endpoint, ivrs_isolation_group,
+        ivrs_translated_endpoint as ivrs_endpoint,
+    };
+    use crate::driver_security::isolation_map::Claim;
+    let Some(table) = table else {
+        return Claim::Unclaimed;
+    };
+    match backend {
+        FirmwareIommuBackend::IntelVtd => {
+            let (Ok(units), Ok(again)) = (dmar_units(table), dmar_units(table)) else {
+                return Claim::Refused;
+            };
+            match dmar_endpoint(units, 0, bus, device, function) {
+                Ok(endpoint) => {
+                    // The group of the same unit, or none: a resolver that
+                    // disagrees on the unit leaves the group incomplete.
+                    let group = dmar_isolation_group(again, 0, bus, device, function)
+                        .ok()
+                        .flatten()
+                        .filter(|group| group.claim().register_base() == endpoint.unit_base());
+                    Claim::Vtd {
+                        register_base: endpoint.unit_base(),
+                        endpoint: endpoint.claim() == Kind::DmarEndpoint,
+                        group_complete: group.is_some_and(|group| group.group_complete()),
+                        members: group.map_or(0, |group| group.member_count()),
+                    }
+                }
+                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
+                Err(_) => Claim::Refused,
+            }
+        }
+        FirmwareIommuBackend::AmdVi => {
+            let (Ok(blocks), Ok(again)) = (ivrs_hardware_blocks(table), ivrs_hardware_blocks(table)) else {
+                return Claim::Refused;
+            };
+            match ivrs_endpoint(blocks, 0, bus, device, function) {
+                Ok(endpoint) => {
+                    let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+                    let group = ivrs_isolation_group(again, 0, requester)
+                        .ok()
+                        .flatten()
+                        .filter(|group| group.claim().register_base() == endpoint.unit_base());
+                    Claim::AmdVi {
+                        register_base: endpoint.unit_base(),
+                        specific: endpoint.claim() == Kind::IvrsSpecific,
+                        group_complete: group.is_some_and(|group| group.group_complete()),
+                        members: group.map_or(0, |group| group.member_count()),
+                    }
+                }
+                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
+                Err(_) => Claim::Refused,
+            }
+        }
+        _ => Claim::Unclaimed,
+    }
+}
+
+/// Map every PCI function on segment 0 to the remapping unit the selected
+/// backend's firmware table says translates it, and that unit's live
+/// state, into the binding gate's evidence (ADR-0319). Read only: no unit
+/// is programmed and no table the kernel does not own is read, so DMA
+/// stays denied. A backend that is unavailable or ambiguous maps every
+/// function unclaimed.
+fn report_isolation_map(
+    hhdm: u64,
+    memmap: &[&Entry],
+    detection: &crate::iommu_backend::IommuDetection,
+    dmar_physical: Option<u64>,
+    ivrs_physical: Option<u64>,
+) {
+    use crate::driver_security::PciLocation;
+    use crate::driver_security::isolation_map::{Live, Tally, classify, group_of};
+    use crate::iommu_backend::LiveUnitState;
+    let backend = detection.backend();
+    let physical = match backend {
+        FirmwareIommuBackend::IntelVtd => dmar_physical,
+        FirmwareIommuBackend::AmdVi => ivrs_physical,
+        _ => None,
+    };
+    // SAFETY: the same validation as the discovery walk: memory-map
+    // region, bounds, mapped address, checksum and exact length.
+    let table = physical.and_then(|physical| unsafe { load_sdt(physical, hhdm, memmap) }.ok());
+    if physical.is_some() && table.is_none() {
+        serial::write_line("WOLFOS_DMA_ISOLATION_MAP_ERROR table_reload dma=0");
+    }
+    let mut tally = Tally::default();
+    crate::pci::for_each_function(|address| {
+        let location = PciLocation { segment: 0, bus: address.bus, device: address.device, function: address.function };
+        let claim = isolation_claim(backend, table.as_ref(), address.bus, address.device, address.function);
+        let live = claim
+            .register_base()
+            .and_then(|base| detection.live_unit(0, base))
+            .map_or(Live::Unverified, |unit| match unit.state {
+                LiveUnitState::Vtd { gsts, rtaddr, address_width } => Live::Vtd { gsts, rtaddr, address_width },
+                LiveUnitState::AmdVi { translation_enabled } => Live::AmdVi { translation_enabled },
+            });
+        let entry = classify(location, claim, live);
+        tally.record(&entry);
+        if tally.functions <= MAX_ISOLATION_LINES {
+            let (complete, members) = group_of(claim);
+            let mut digits = [b'0'; 6];
+            for (digit, flag) in digits.iter_mut().zip(entry.evidence.flags()) {
+                if flag {
+                    *digit = b'1';
+                }
+            }
+            serial::write_fmt(format_args!(
+                "WOLFOS_DMA_ISOLATION bdf={:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} permits=0\n",
+                address.bus,
+                address.device,
+                address.function,
+                claim.name(),
+                claim.register_base().unwrap_or(0),
+                u8::from(complete),
+                members,
+                u8::from(entry.unit_verified),
+                u8::from(entry.translating),
+                u8::from(entry.interrupts_remapped),
+                core::str::from_utf8(&digits).unwrap_or("??????"),
+                entry.evidence.first_missing().unwrap_or("none"),
+            ));
+        }
+        // No table is the kernel's at boot, so no function can be
+        // isolated yet; evidence that says otherwise is a broken invariant.
+        if entry.evidence.permits_dma() {
+            serial::write_line("WOLFOS_DMA_ISOLATION_ERROR permits_dma_at_boot");
+        }
+    });
+    serial::write_fmt(format_args!(
+        "WOLFOS_DMA_ISOLATION_MAP backend={} functions={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
+        backend.name(),
+        tally.functions,
+        tally.named,
+        tally.catch_all,
+        tally.unclaimed,
+        tally.refused,
+        tally.group_complete,
+        tally.unit_unverified,
+        tally.translating,
+        tally.interrupts_remapped,
+        tally.domain_attached,
+        tally.permits,
+    ));
 }

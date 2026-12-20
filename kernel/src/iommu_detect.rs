@@ -23,8 +23,8 @@ use x86_64::{PhysAddr, VirtAddr};
 use crate::iommu_backend::{
     AMDVI_REG_CONTROL, AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AmdViUnitState, DeclaredUnit,
     DeclaredUnits, FirmwareIommuBackend, IommuDetection, IommuError, IommuMmioWindow,
-    VTD_GSTS_TRANSLATION_ENABLED, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_GSTS, VTD_REG_VERSION,
-    VtdCapabilities,
+    LiveUnit, LiveUnitState, VTD_GSTS_TRANSLATION_ENABLED, VTD_REG_CAP, VTD_REG_ECAP, VTD_REG_GSTS,
+    VTD_REG_RTADDR, VTD_REG_VERSION, VtdCapabilities,
 };
 use crate::{pmm, serial};
 
@@ -109,6 +109,7 @@ enum Snapshot {
         cap: u64,
         ecap: u64,
         gsts: u32,
+        rtaddr: u64,
     },
     AmdVi {
         control: u64,
@@ -249,6 +250,7 @@ fn read_registers(
             cap: window.read64(VTD_REG_CAP)?,
             ecap: window.read64(VTD_REG_ECAP)?,
             gsts: window.read32(VTD_REG_GSTS)?,
+            rtaddr: window.read64(VTD_REG_RTADDR)?,
         },
         _ => Snapshot::AmdVi {
             control: window.read64(AMDVI_REG_CONTROL)?,
@@ -360,6 +362,7 @@ fn probe_units(
                 cap,
                 ecap,
                 gsts,
+                rtaddr,
             } => {
                 match VtdCapabilities::from_snapshot(
                     unit.register_base,
@@ -371,6 +374,15 @@ fn probe_units(
                     Ok(capabilities) => {
                         let firmware_enabled = gsts & VTD_GSTS_TRANSLATION_ENABLED != 0;
                         detection.record_verified(firmware_enabled);
+                        detection.record_live(LiveUnit {
+                            segment: unit.segment,
+                            register_base: unit.register_base,
+                            state: LiveUnitState::Vtd {
+                                gsts,
+                                rtaddr,
+                                address_width: unit.physical_address_width,
+                            },
+                        });
                         serial::write_fmt(format_args!(
                             "WOLFOS_IOMMU_UNIT_OK index={} backend=intel_vtd segment={} base={:#x} version={}.{} guest_width={} domains={} interrupt_remapping={} firmware_enabled={} readonly=1 uc=1 unmapped=1\n",
                             index,
@@ -409,6 +421,11 @@ fn probe_units(
                 ) {
                     Ok(state) => {
                         detection.record_verified(state.firmware_enabled);
+                        detection.record_live(LiveUnit {
+                            segment: state.segment,
+                            register_base: state.register_base,
+                            state: LiveUnitState::AmdVi { translation_enabled: state.firmware_enabled },
+                        });
                         serial::write_fmt(format_args!(
                             "WOLFOS_IOMMU_UNIT_OK index={} backend=amd_vi segment={} base={:#x} efr={:#x} host_levels={} firmware_enabled={} readonly=1 uc=1 unmapped=1\n",
                             index,

@@ -564,6 +564,64 @@ def validate_endpoint_resolved(output: str) -> bool:
             and fields.group(1) == programs[0].group(1))
 
 
+ISOLATION_ENTRY = "WOLFOS_DMA_ISOLATION "
+ISOLATION_ENTRY_FIELDS = re.compile(
+    r"WOLFOS_DMA_ISOLATION bdf=([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) claim=(\w+) unit=(0x[0-9a-f]+) "
+    r"group_complete=([01]) members=(\d+) unit_verified=([01]) translating=([01]) ir=([01]) "
+    r"evidence=([01]{6}) first_missing=(\w+) permits=0"
+)
+ISOLATION_MAP = "WOLFOS_DMA_ISOLATION_MAP "
+ISOLATION_MAP_FIELDS = re.compile(
+    r"WOLFOS_DMA_ISOLATION_MAP backend=(\w+) functions=(\d+) named=(\d+) catch_all=(\d+) "
+    r"unclaimed=(\d+) refused=(\d+) group_complete=(\d+) unit_unverified=(\d+) translating=(\d+) "
+    r"ir=(\d+) attached=(\d+) permits=(\d+) dma=0"
+)
+# The boot map prints at most this many per-function lines.
+ISOLATION_LINES = 24
+
+
+def validate_isolation_map(output: str) -> bool:
+    """ADR-0319: right after detection, every PCI function is mapped to the
+    DMAR unit that names it by endpoint scope (QEMU's DMAR lists each
+    device and adds an I/O APIC scope, so no group is complete). With
+    translation off, every function's evidence is empty and nothing is
+    permitted, and the EDU endpoint the proof later programs is one of
+    them."""
+    lines = output.splitlines()
+    detect = [index for index, line in enumerate(lines) if line == DETECT]
+    maps = [index for index, line in enumerate(lines) if line.startswith(ISOLATION_MAP)]
+    entries = [(index, ISOLATION_ENTRY_FIELDS.fullmatch(line))
+               for index, line in enumerate(lines) if line.startswith(ISOLATION_ENTRY)]
+    programs = [PROGRAM_DEVICE.match(line) for line in lines if PROGRAM in line]
+    hardware = [index for index, line in enumerate(lines) if line.startswith(SMOKE_REGISTERS)]
+    if (len(detect) != 1 or len(maps) != 1 or not entries or not hardware
+            or len(programs) != 1 or programs[0] is None
+            or any(fields is None for _, fields in entries)
+            or "WOLFOS_DMA_ISOLATION_ERROR" in output
+            or "WOLFOS_DMA_ISOLATION_MAP_ERROR" in output):
+        return False
+    summary = ISOLATION_MAP_FIELDS.fullmatch(lines[maps[0]])
+    if summary is None:
+        return False
+    functions = int(summary.group(2))
+    if (summary.group(1) != "intel_vtd" or functions < 4
+            or summary.groups()[2:] != (str(functions), "0", "0", "0", "0", "0", "0", "0", "0", "0")
+            or len(entries) != min(functions, ISOLATION_LINES)):
+        return False
+    first, last = entries[0][0], entries[-1][0]
+    if not (detect[0] < first and last < maps[0] < min(hardware)):
+        return False
+    seen = set()
+    for _, fields in entries:
+        bdf, claim, unit, complete, members, verified, translating, ir, evidence, missing = fields.groups()
+        if (claim != "endpoint" or unit != DETECTED_VTD_BASE or complete != "0"
+                or int(members) < 1 or verified != "1" or translating != "0" or ir != "0"
+                or evidence != "000000" or missing != "remapping_table_valid" or bdf in seen):
+            return False
+        seen.add(bdf)
+    return programs[0].group(1)[len("0000:"):] in seen
+
+
 def validate_domain_retired(output: str) -> bool:
     """ADR-0142/0156: the test domain's id went back to its allocator
     exactly once, after the revocation and its stale-fault proof, with
@@ -630,6 +688,7 @@ def main(argv=None) -> int:
             or not validate_iotlb_evidence(output)
             or not validate_domain_retired(output)
             or not validate_endpoint_resolved(output)
+            or not validate_isolation_map(output)
             or not validate_frames_identified(output)
             or not validate_register_readback(output)
             or not validate_function_presence(output)

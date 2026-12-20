@@ -53,6 +53,55 @@ ENDPOINT_RESOLVED_FIELDS = re.compile(
 )
 
 
+ISOLATION_ENTRY = "WOLFOS_DMA_ISOLATION "
+ISOLATION_ENTRY_FIELDS = re.compile(
+    r"WOLFOS_DMA_ISOLATION bdf=([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) claim=(\w+) unit=(0x[0-9a-f]+) "
+    r"group_complete=([01]) members=(\d+) unit_verified=([01]) translating=([01]) ir=([01]) "
+    r"evidence=([01]{6}) first_missing=(\w+) permits=0"
+)
+ISOLATION_MAP = "WOLFOS_DMA_ISOLATION_MAP "
+ISOLATION_MAP_FIELDS = re.compile(
+    r"WOLFOS_DMA_ISOLATION_MAP backend=amd_vi functions=(\d+) named=(\d+) catch_all=(\d+) "
+    r"unclaimed=(\d+) refused=0 group_complete=(\d+) unit_unverified=0 translating=0 "
+    r"ir=0 attached=0 permits=0 dma=0"
+)
+ISOLATION_LINES = 24
+
+
+def validate_isolation_map(output: str) -> bool:
+    """ADR-0319: after detection every PCI function is mapped through the
+    IVRS to the detected unit or left unclaimed, none refused; the unit is
+    not translating, AMD-Vi has no verified remapping producer, and no
+    function's evidence permits DMA."""
+    lines = output.splitlines()
+    detect = [index for index, line in enumerate(lines) if line == DETECT]
+    maps = [index for index, line in enumerate(lines) if line.startswith(ISOLATION_MAP)]
+    entries = [(index, ISOLATION_ENTRY_FIELDS.fullmatch(line))
+               for index, line in enumerate(lines) if line.startswith(ISOLATION_ENTRY)]
+    if (len(detect) != 1 or len(maps) != 1 or any(fields is None for _, fields in entries)
+            or "WOLFOS_DMA_ISOLATION_ERROR" in output
+            or "WOLFOS_DMA_ISOLATION_MAP_ERROR" in output):
+        return False
+    summary = ISOLATION_MAP_FIELDS.fullmatch(lines[maps[0]])
+    if summary is None:
+        return False
+    functions, named, catch_all, unclaimed, _ = map(int, summary.groups())
+    if (named < 1 or named + catch_all + unclaimed != functions
+            or len(entries) != min(functions, ISOLATION_LINES)
+            or not all(detect[0] < index < maps[0] for index, _ in entries)):
+        return False
+    for _, fields in entries:
+        _, claim, unit, _, _, verified, translating, ir, evidence, _ = fields.groups()
+        if claim == "unclaimed":
+            if unit != "0x0" or verified != "0":
+                return False
+        elif claim not in ("specific", "all") or unit != "0xfed80000" or verified != "1":
+            return False
+        if translating != "0" or ir != "0" or evidence != "000000":
+            return False
+    return True
+
+
 def validate_endpoint_resolved(output: str) -> bool:
     """ADR-0144: the test requester was resolved from a specific IVRS
     claim exactly once, to the detected unit, before the proof touched
@@ -475,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             SUCCESS not in output
             or not validate_detection(output)
             or not validate_endpoint_resolved(output)
+            or not validate_isolation_map(output)
             or any(marker not in output for marker in REQUIRED_PREFIXES)
             or STALE_HAZARD not in output
             or STALE_REJECT not in output
