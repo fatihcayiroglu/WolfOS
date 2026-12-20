@@ -676,7 +676,8 @@ fn discover_inner(
                     || !crate::driver_security::kernel_pci_config::report_slot_removals(
                         hhdm, memmap, &summary, &osc_bridges, osc_ranges_known,
                     )
-                    || !crate::driver_security::kernel_pci_config::report_device_inventory(hhdm, memmap, &summary))
+                    || !crate::driver_security::kernel_pci_config::report_device_inventory(hhdm, memmap, &summary)
+                    || !crate::driver_security::kernel_pci_config::report_nonzero_segments(hhdm, memmap, &summary))
             {
                 return false;
             }

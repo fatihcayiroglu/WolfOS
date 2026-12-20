@@ -197,6 +197,23 @@ def validate_osc(output: str, expected: str) -> bool:
     return tables == [OSC_TABLE] and bridges == [expected]
 
 
+
+# Both existing q35 fixtures expose only segment zero. This checks that
+# the new inventory was actually reached, without claiming positive ECAM
+# discovery on a nonzero segment.
+NO_NONZERO_SEGMENTS = (
+    "WOLFOS_PCI_SEGMENT_INVENTORY status=none scope=conventional regions=0"
+    " completed=0 probes=0 functions=0 logged=0 readonly=1 dma_authorized=0"
+)
+
+
+def validate_single_segment_inventory(output: str) -> bool:
+    lines = [line for line in output.splitlines()
+             if line.startswith(("WOLFOS_PCI_SEGMENT_INVENTORY ",
+                                 "WOLFOS_PCI_SEGMENT_FUNCTION ",
+                                 "WOLFOS_PCI_SEGMENT_SCAN_STOP "))]
+    return lines == [NO_NONZERO_SEGMENTS]
+
 # (presence, hot_plug, link, hotplug_grant, removal) per root port.
 # The first machine: every port holds a device, but q35's ACPI bridge
 # hotplug leaves each slot looking empty with its link down, and its
@@ -272,6 +289,7 @@ def main() -> int:
             "boot": "WOLFOS_BOOT_OK" in output,
             "ecam_probe": validate_ecam_probe(output),
             "mcfg_ownership": validate_mcfg_ownership(output, 0),
+            "segment_inventory": validate_single_segment_inventory(output),
             "ports": validate_ports(output),
             "paths": validate_paths(output),
             "slots": validate_slots(output, FULL_SLOTS),
@@ -286,6 +304,7 @@ def main() -> int:
             "empty_slot_boot": "WOLFOS_BOOT_OK" in output,
             "empty_slot": validate_slots(output, EMPTY_SLOTS),
             "empty_slot_osc": validate_osc(output, OSC_NATIVE),
+            "empty_slot_segment_inventory": validate_single_segment_inventory(output),
             "empty_slot_exit": code == 33,
         })
         failed = [name for name, ok in checks.items() if not ok]
