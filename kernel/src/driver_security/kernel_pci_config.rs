@@ -1185,10 +1185,22 @@ mod hotplug {
     }
 }
 
+/// Result of the conventional nonzero-segment scan, including partial status.
+pub(crate) struct NonzeroInventory {
+    pub status: &'static str,
+    pub stats: super::pci_segment_inventory::ScanStats,
+    pub regions: usize,
+}
+
 /// Scan the nonzero segments covered by validated MCFG allocations.
 /// This runs only after ACPI has proved ECAM clear of known owned MMIO.
 /// No legacy CF8/CFC access, resource assignment or DMA authorisation.
-pub(crate) fn report_nonzero_segments(hhdm: u64, entries: &[&Entry], mcfg: &McfgSummary) -> bool {
+pub(crate) fn report_nonzero_segments(
+    hhdm: u64,
+    entries: &[&Entry],
+    mcfg: &McfgSummary,
+    mut observe: impl FnMut(PciLocation),
+) -> Result<NonzeroInventory, ()> {
     use super::pci_segment_inventory::{ConfigWords, ScanStats, Stop, scan};
     use super::pcie_acs::ExtConfigRead;
 
@@ -1214,6 +1226,9 @@ pub(crate) fn report_nonzero_segments(hhdm: u64, entries: &[&Entry], mcfg: &Mcfg
             }
         ),
         |record| {
+            // The diagnostic log cap must not cap the caller's inventory.
+            // scan calls this only after the ECAM window has been unmapped.
+            observe(record.location);
             if logged >= MAX_LOGGED {
                 return;
             }
@@ -1241,5 +1256,9 @@ pub(crate) fn report_nonzero_segments(hhdm: u64, entries: &[&Entry], mcfg: &Mcfg
         stats.regions_completed, stats.probes, stats.functions,
     ));
     // Same fatal rollback rule as the other ECAM diagnostics.
-    !matches!(result, Err(Stop::Read(_, EcamError::Rollback)))
+    if matches!(result, Err(Stop::Read(_, EcamError::Rollback))) {
+        Err(())
+    } else {
+        Ok(NonzeroInventory { status, stats, regions: declared })
+    }
 }

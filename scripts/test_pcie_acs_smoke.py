@@ -195,7 +195,8 @@ class SlotReportTests(unittest.TestCase):
                     mock.patch("builtins.print"):
                 return smoke.main()
 
-        boot_ok = "WOLFOS_BOOT_OK\n" + smoke.NO_NONZERO_SEGMENTS + "\n"
+        boot_ok = ("WOLFOS_BOOT_OK\n" + smoke.NO_NONZERO_SEGMENTS + "\n"
+                   + smoke.NO_NONZERO_ISOLATION + "\n")
         self.assertEqual(run([(boot_ok + FULL, 33), (boot_ok + EMPTY, 33)]), 0)
         for outputs in (
             [(boot_ok + GOOD, 33), (boot_ok + EMPTY, 33)],
@@ -245,7 +246,7 @@ class OscReportTests(unittest.TestCase):
 
 class SegmentInventoryTests(unittest.TestCase):
     def test_no_nonzero_segment_scans_are_explicit(self):
-        good = smoke.NO_NONZERO_SEGMENTS + "\n"
+        good = smoke.NO_NONZERO_SEGMENTS + "\n" + smoke.NO_NONZERO_ISOLATION + "\n"
         self.assertTrue(smoke.validate_single_segment_inventory(good))
         for bad in (
             "",
@@ -255,6 +256,12 @@ class SegmentInventoryTests(unittest.TestCase):
             good.replace("dma_authorized=0", "dma_authorized=1"),
             good + "WOLFOS_PCI_SEGMENT_FUNCTION bdf=0001:00:00.0\n",
             good + "WOLFOS_PCI_SEGMENT_SCAN_STOP reason=refused\n",
+            smoke.NO_NONZERO_SEGMENTS + "\n",
+            good.replace("classified=0", "classified=1"),
+            good.replace("omitted=0", "omitted=1"),
+            good.replace("permits=0", "permits=1"),
+            good + "WOLFOS_DMA_SEGMENT_ISOLATION_ERROR inconsistent_inventory\n",
+            good + "WOLFOS_DMA_SEGMENT_ISOLATION bdf=0001:00:00.0\n",
         ):
             with self.subTest(output=bad):
                 self.assertFalse(smoke.validate_single_segment_inventory(bad))
