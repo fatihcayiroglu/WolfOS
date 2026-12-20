@@ -62,7 +62,21 @@ pub fn run() -> bool {
             ));
         }
         if let Ok(admission) = outcome {
-            serial::write_line("WOLFOS_DRIVER_ADMISSION_ERROR unexpected_admission");
+            // Name exactly what was admitted, from the sealed admission and
+            // its verified package, so the broken invariant can be traced.
+            let sealed = admission.admission();
+            let driver = sealed.driver();
+            let location = sealed.location();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DRIVER_ADMISSION_ERROR unexpected_admission bdf={:02x}:{:02x}.{} driver={:#x} release={} abi={} image_bytes={}\n",
+                location.bus,
+                location.device,
+                location.function,
+                driver.driver_id(),
+                driver.release_sequence(),
+                driver.abi_version(),
+                admission.package().image().len(),
+            ));
             if admission.withdraw(&mut ledger).is_err() {
                 withdraw_failed += 1;
             }

@@ -7,7 +7,9 @@ GOOD = "\n".join([
     "WOLFOS_ACPI_HOST_APERTURES bridge=\\_SB_.PCI0 count=4 io=0x0-0xcf7 io=0xd00-0xffff"
     " mem=0xa0000-0xbffff mem=0x80000000-0xfebfffff",
     smoke.OSC_NAMES,
-    "WOLFOS_ACPI_OSC_SSDTS walked=1",
+    smoke.OSC_TABLE,
+    smoke.OSC_SSDTS,
+    smoke.OSC_SSDT_BRIDGE,
     smoke.OSC_NATIVE,
     "WOLFOS_PCIE_WINDOWS bdf=00:10.0 memory=inside prefetch=inside io=inside",
     "WOLFOS_PCIE_WINDOWS bdf=00:11.0 memory=inside prefetch=closed io=closed",
@@ -62,8 +64,10 @@ class ValidateTests(unittest.TestCase):
         for old, new in [
             ("committed=1", "committed=0"),
             ("PCI0 count=0", "PCI0 count=1 name=SUPP"),
-            ("WOLFOS_ACPI_OSC_SSDTS walked=1", "WOLFOS_ACPI_OSC_SSDTS walked=x"),
+            ("WOLFOS_ACPI_OSC_SSDTS walked=1", "WOLFOS_ACPI_OSC_SSDTS walked=0"),
             ("WOLFOS_ACPI_OSC_SSDTS walked=1", ""),
+            ("bridges=2", "bridges=1"),
+            ("PCI1 refused=NoOsc", "PCI1 refused=Duplicate"),
             ("state=Off owner_claim=1", "state=On owner_claim=1"),
             ("state=On owner_claim=1", "state=On owner_claim=0"),
             ("subordinate=2", "subordinate=3"),
@@ -183,6 +187,18 @@ class ValidateTests(unittest.TestCase):
         # Only one function given address space, or both at one address.
         self.check_fails("\n".join(line for line in GOOD.splitlines() if "02:00.1" not in line))
         self.check_fails(GOOD.replace("base=0xfe900000", "base=0xfe800000"))
+
+    def test_the_ssdt_is_a_valid_table_declaring_one_host_bridge(self):
+        table = smoke.host_bridge_ssdt("PCI1", 0xF0, 0xFF)
+        self.assertEqual(table[:4], b"SSDT")
+        self.assertEqual(int.from_bytes(table[4:8], "little"), len(table))
+        self.assertEqual(sum(table) & 0xFF, 0)
+        # QEMU's aml_eisaid encoding of PNP0A08, as the kernel's tests use.
+        self.assertEqual(smoke.eisa_id("PNP0A08"), 0x080AD041)
+        self.assertIn(b"\\_SB_", table)
+        self.assertIn(b"PCI1", table)
+        # A WordBusNumber descriptor for 0xf0-0xff, then the end tag.
+        self.assertIn(bytes([0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00, 0, 0, 0xF0, 0, 0xFF, 0, 0, 0, 0x10, 0, 0x79, 0]), table)
 
     def test_device_regions_walks_bridges(self):
         pci = [{"bus": 0, "devices": [{"qdev_id": "", "pci_bridge": {"devices": [
