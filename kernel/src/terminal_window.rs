@@ -658,7 +658,7 @@ pub mod desk {
     pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub type Status = TerminalWindow<COLS, 2>;
     pub const MONITOR_COLS: usize = 34;
-    pub const MONITOR_ROWS: usize = 8;
+    pub const MONITOR_ROWS: usize = 12;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
     pub const SETTINGS_ROWS: usize = 7;
@@ -828,6 +828,8 @@ pub mod desk {
         pending: (Option<&'static str>, Action),
         /// The machine as last read, for redraws that read nothing.
         facts: Facts,
+        /// Keyboard and mouse interrupts taken so far, as last read.
+        irqs: (usize, usize),
         router: Router,
         shell: Shell,
         width: u32,
@@ -1058,6 +1060,7 @@ pub mod desk {
                 shown: None,
                 pending: (None, Action::None),
                 facts: Facts::default(),
+                irqs: (0, 0),
                 router: Router::new(MOVE_KEY),
                 shell: Shell::new(),
                 width,
@@ -1884,8 +1887,42 @@ pub mod desk {
             text.number(self.commands);
             text.put(b"\r\n Power         ");
             text.put(if facts.power_plan { b"ACPI S5" } else { b"none" });
+            // Live: what the desktop itself is using.
+            text.put(b"\r\n Key, mouse IRQ ");
+            text.number(self.irqs.0 as u64);
+            text.put(b", ");
+            text.number(self.irqs.1 as u64);
+            text.put(b"\r\n WolfFS (RAM)  ");
+            match self.files.summary() {
+                Some((generation, files, free)) => {
+                    let total = self.files.capacity_kib();
+                    let free = free * wolf_files::BLOCK as u64 / 1024;
+                    text.number(total.saturating_sub(free));
+                    text.put(b" of ");
+                    text.number(total);
+                    text.put(b" KiB\r\n Files, gen    ");
+                    text.number(files as u64);
+                    text.put(b", ");
+                    text.number(generation);
+                }
+                None => text.put(b"none\r\n Files, gen    -"),
+            }
+            text.put(b"\r\n Apps open     ");
+            text.number(self.running.iter().filter(|&&on| on).count() as u64);
+            text.put(b" of ");
+            text.number(APPS.len() as u64);
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
+        }
+
+        /// The machine read again and the input interrupts counted so far:
+        /// WolfMonitor shows them, and what WolfFS and the desktop are
+        /// using, at once. Returns what to repaint.
+        pub fn sample(&mut self, facts: Facts, irqs: (usize, usize), screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            self.facts = facts;
+            self.irqs = irqs;
+            self.show_monitor()?;
+            self.compose(screen)
         }
 
         /// WolfSettings' text for the values in use.
@@ -3243,6 +3280,31 @@ pub mod desk {
             ctrl(&mut desk, KEY_S, &mut b.screen);
             assert_eq!(read(&mut desk, "todo.txt"), b"wolf");
             assert_eq!(desk.editor_saves(), (1, 4));
+        }
+
+        #[test]
+        fn wolfmonitor_follows_interrupts_wolffs_and_open_apps() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (_, files, _) = desk.files_summary().unwrap();
+            let total = desk.files.capacity_kib();
+            desk.sample(facts(), (40, 9), &mut b.screen).unwrap().expect("the monitor repainted");
+            assert_eq!(mon_row(&desk, 8), " Key, mouse IRQ 40, 9");
+            assert!(mon_row(&desk, 9).starts_with(" WolfFS (RAM)  "), "{}", mon_row(&desk, 9));
+            assert!(mon_row(&desk, 9).ends_with(&format!(" of {total} KiB")), "{}", mon_row(&desk, 9));
+            assert!(mon_row(&desk, 10).starts_with(&format!(" Files, gen    {files}, ")));
+            assert_eq!(mon_row(&desk, 11), " Apps open     2 of 5");
+            // A new file and a launch show at the next sample.
+            desk.files.write_file("new.txt", &[b'x'; 2048]).unwrap();
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            let mut more = facts();
+            more.allocated_frames += 512;
+            desk.sample(more, (41, 12), &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 8), " Key, mouse IRQ 41, 12");
+            assert!(mon_row(&desk, 10).starts_with(&format!(" Files, gen    {}, ", files + 1)));
+            assert_eq!(mon_row(&desk, 11), " Apps open     3 of 5");
+            assert!(mon_row(&desk, 1).starts_with(&format!(" Memory free   {} of", free_mib(&more))));
         }
 
         #[test]

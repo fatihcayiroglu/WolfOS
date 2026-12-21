@@ -453,6 +453,12 @@ pub fn run(boot: Boot) -> ! {
                 }
             }
         }
+        // WolfMonitor follows the machine and the desktop as they change.
+        let irqs = x86_64::instructions::interrupts::without_interrupts(|| (ps2_irq::evidence().0, ps2_irq::aux_evidence().0));
+        match desk.sample(facts(&boot), irqs, screen) {
+            Ok(repaint) => shown.show_rect(screen, repaint),
+            Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=sample reason={error}\n")),
+        }
         // Say what the pointer changed, for the QEMU acceptance step.
         if desk.focused() != focus {
             focus = desk.focused();
