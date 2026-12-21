@@ -2,10 +2,11 @@
 import unittest
 
 from qemu_desktop_session_smoke import (
-    ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, STATUS_Y, check_screen, plan, ppm, ready, validate,
+    ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, check_frames,
+    check_screen, frame_colours, monitor_title, plan, ppm, ready, validate,
 )
 
-READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 "
+READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 "
               "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
 INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_dropped=0 keyboard_lost=0 "
               "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
@@ -25,6 +26,9 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None)
         "WOLFOS_DESKTOP_FOCUS window=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        "WOLFOS_DESKTOP_MOVED window=3 x=467 y=392",
+        "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -95,6 +99,9 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             "WOLFOS_DESKTOP_FOCUS window=1",
             "WOLFOS_DESKTOP_FOCUS window=2",
             "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
+            "WOLFOS_DESKTOP_FOCUS window=3",
+            "WOLFOS_DESKTOP_MOVED window=3 x=467 y=392",
+            "WOLFOS_DESKTOP_FOCUS window=2",
             "WOLFOS_DESKTOP_COMMAND name=poweroff",
         ]
         for n in range(len(events)):
@@ -168,6 +175,53 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             ppm(b"P6 2 1 65535\n" + bytes(12))
         with self.assertRaises(ValueError):
             ppm(b"P6 2 1 255\n" + bytes(5))
+
+
+class WindowFrameEvidenceTests(unittest.TestCase):
+    COLOURS = frame_colours(FRAME_SOURCE.read_text())
+
+    def frames(self, width=1024, height=768, paint=None):
+        r = ready(log())
+        pixels = bytearray(bytes(BACKGROUND) * (width * height))
+
+        def put(x, y, rgb):
+            i = (y * width + x) * 3
+            pixels[i:i + 3] = bytes(rgb)
+
+        put(112 + 587 + MONITOR_DRAG[0] - 1 + 2, 84 + 52 + MONITOR_DRAG[1] - 16 + 2, self.COLOURS["ACTIVE"])
+        put(112 + 100 + DRAG[0] - 1 + 2, 84 + 116 + DRAG[1] - 16 + 2, self.COLOURS["INACTIVE"])
+        if paint:
+            paint(put)
+        return r, b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels)
+
+    def test_colours_come_from_the_rust_source(self):
+        self.assertEqual(self.COLOURS, {"ACTIVE": (0x2F, 0x6D, 0xB5), "INACTIVE": (0x3A, 0x3F, 0x4A)})
+        with self.assertRaises(ValueError):
+            frame_colours("const ACTIVE: Colours = nothing;")
+
+    def test_the_monitor_title_is_clear_of_the_terminal(self):
+        r = ready(log())
+        self.assertEqual(monitor_title(r), (736, 44))
+        crowded = READY_LINE.replace("monitor=587,52", "monitor=450,52")
+        with self.assertRaises(ValueError):
+            monitor_title(ready(log(ready_line=crowded)))
+
+    def test_frames_on_screen(self):
+        r, shot = self.frames()
+        self.assertIn("WolfMonitor moved", check_frames(shot, r, self.COLOURS))
+        # The monitor's bar not active, or the terminal's active, fails.
+        mx, my = 112 + 587 + MONITOR_DRAG[0] + 1, 84 + 52 + MONITOR_DRAG[1] - 14
+        r, shot = self.frames(paint=lambda put: put(mx, my, self.COLOURS["INACTIVE"]))
+        with self.assertRaises(ValueError):
+            check_frames(shot, r, self.COLOURS)
+        tx, ty = 112 + 100 + DRAG[0] + 1, 84 + 116 + DRAG[1] - 14
+        r, shot = self.frames(paint=lambda put: put(tx, ty, self.COLOURS["ACTIVE"]))
+        with self.assertRaises(ValueError):
+            check_frames(shot, r, self.COLOURS)
+        # Something left where the monitor's bar was fails.
+        r, shot = self.frames(paint=lambda put: put(112 + 587 + 40, 84 + 52 - 14, self.COLOURS["INACTIVE"]))
+        with self.assertRaises(ValueError):
+            check_frames(shot, r, self.COLOURS)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,8 @@ pub const fn on_title(x: i32, y: i32, width: u32) -> bool {
     x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < TITLE_H
 }
 
-/// The title text's colour, for tests and for anyone checking a screen.
+/// The title bar's colour, for tests.
+#[cfg(test)]
 pub const fn title_colour(focused: bool) -> u32 {
     if focused { ACTIVE.title } else { INACTIVE.title }
 }

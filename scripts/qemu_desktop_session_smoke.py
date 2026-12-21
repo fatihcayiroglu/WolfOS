@@ -18,7 +18,11 @@ mouse, never writing to serial:
    terminal's old corner must show the desktop background, and the
    framebuffer around the desktop too; the five Unicode sample glyphs
    must have the expected foreground/background pixels;
-5. types `poweroff` and Enter: the input counts must balance (every IRQ
+5. Alt-Tab focuses WolfMonitor; a drag on its title bar moves it with its
+   frame; a second screendump must show WolfMonitor's title bar active at
+   its new place, the terminal's inactive and the background where
+   WolfMonitor was; Alt-Tab returns to the terminal;
+6. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
 
@@ -47,7 +51,7 @@ FORBIDDEN = (
     "WOLFOS_DESKTOP_POWEROFF_FAIL",
 )
 READY = re.compile(
-    r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) "
+    r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) monitor=(\d+),(\d+) "
     r"keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal"
 )
 INPUT = re.compile(
@@ -63,12 +67,29 @@ ARROW_FILL = (0xFF, 0xFF, 0xFF)
 # The status bar is 2 rows of 10-pixel cells, 4 pixels from the top.
 STATUS_Y = 14
 DRAG = (-40, -16)
+# WolfMonitor is dragged by its title bar (ADR-0329).
+MONITOR_DRAG = (-120, 340)
+# Frames: the content sits 1 pixel right of and 16 below its frame's corner.
+FRAME_OFFSET = (1, 16)
+FRAME_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "window_frame.rs"
+
+
+def frame_colours(source: str) -> dict[str, tuple[int, int, int]]:
+    """The active and inactive title bar colours, read from the Rust source."""
+    colours = {}
+    for name in ("ACTIVE", "INACTIVE"):
+        found = re.findall(rf"const {name}: Colours = Colours {{ edge: 0x[0-9a-f_]+, title: 0x([0-9a-f_]+),", source)
+        if len(found) != 1:
+            raise ValueError(f"{name} frame colours not published exactly once")
+        value = int(found[0].replace("_", ""), 16)
+        colours[name] = ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+    return colours
 
 
 class Ready:
     def __init__(self, match: re.Match):
         values = [int(v) for v in match.groups()]
-        self.width, self.height, self.x0, self.y0, self.tx, self.ty = values
+        self.width, self.height, self.x0, self.y0, self.tx, self.ty, self.mx, self.my = values
 
     @property
     def centre(self) -> tuple[int, int]:
@@ -118,6 +139,9 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        f"WOLFOS_DESKTOP_MOVED window=3 x={r.mx + MONITOR_DRAG[0]} y={r.my + MONITOR_DRAG[1]}",
+        "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
@@ -175,6 +199,39 @@ def ppm(data: bytes) -> tuple[int, int, bytes]:
     if len(pixels) != width * height * 3:
         raise ValueError("image size does not match its header")
     return width, height, pixels
+
+
+def monitor_title(r: Ready) -> tuple[int, int]:
+    """A point on WolfMonitor's title bar, right of the dragged terminal."""
+    fx, fy = r.mx - FRAME_OFFSET[0], r.my - FRAME_OFFSET[1]
+    x, y = fx + 150, fy + 8
+    terminal_right = r.tx + DRAG[0] + 600
+    if x <= terminal_right or not (0 <= y < r.height):
+        raise ValueError("WolfMonitor's title bar is not clear of the terminal")
+    return x, y
+
+
+def check_frames(image: bytes, r: Ready, colours: dict[str, tuple[int, int, int]]) -> str:
+    """WolfMonitor's frame moved and drawn active; the terminal's inactive."""
+    width, height, pixels = ppm(image)
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * 3
+        return tuple(pixels[i:i + 3])
+
+    mfx = r.x0 + r.mx + MONITOR_DRAG[0] - FRAME_OFFSET[0]
+    mfy = r.y0 + r.my + MONITOR_DRAG[1] - FRAME_OFFSET[1]
+    tfx = r.x0 + r.tx + DRAG[0] - FRAME_OFFSET[0]
+    tfy = r.y0 + r.ty + DRAG[1] - FRAME_OFFSET[1]
+    if at(mfx + 2, mfy + 2) != colours["ACTIVE"]:
+        raise ValueError(f"WolfMonitor's title bar is {at(mfx + 2, mfy + 2)}, not active")
+    if at(tfx + 2, tfy + 2) != colours["INACTIVE"]:
+        raise ValueError(f"WolfTerminal's title bar is {at(tfx + 2, tfy + 2)}, not inactive")
+    # Where WolfMonitor's title bar was is background now.
+    old = (r.x0 + r.mx + 40, r.y0 + r.my - FRAME_OFFSET[1] + 2)
+    if at(*old) != BACKGROUND:
+        raise ValueError(f"WolfMonitor's old title bar still shows {at(*old)}")
+    return "screendump: WolfMonitor moved by its title bar and focused, WolfTerminal's frame inactive"
 
 
 def check_screen(image: bytes, r: Ready) -> str:
@@ -378,6 +435,28 @@ def main() -> int:
             # The last repaint is shown before the marker is printed.
             qmp.execute("screendump", filename=str(shot))
             print("PASS: " + check_screen(shot.read_bytes(), r))
+            # Alt-Tab to WolfMonitor, drag it by its title bar, check the
+            # frames on screen, then Alt-Tab back to the terminal.
+            colours = frame_colours(FRAME_SOURCE.read_text())
+            start = len(output)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=3\r\n", deadline, start=start)
+            print("PASS: Alt-Tab focused WolfMonitor")
+            px, py = r.centre[0] + DRAG[0], r.centre[1] + DRAG[1]
+            tx, ty = monitor_title(r)
+            qmp.send(*rel(tx - px, ty - py))
+            qmp.send(button(True))
+            qmp.send(*rel(*MONITOR_DRAG))
+            qmp.send(button(False))
+            moved = f"WOLFOS_DESKTOP_MOVED window=3 x={r.mx + MONITOR_DRAG[0]} y={r.my + MONITOR_DRAG[1]}\r\n"
+            wait_for(proc, output, moved.encode(), deadline, start=start)
+            print("PASS: a title bar drag moved WolfMonitor")
+            qmp.execute("screendump", filename=str(shot))
+            print("PASS: " + check_frames(shot.read_bytes(), r, colours))
+            start = len(output)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=start)
+            print("PASS: Alt-Tab returned to WolfTerminal")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

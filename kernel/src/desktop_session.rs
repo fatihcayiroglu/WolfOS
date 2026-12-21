@@ -34,12 +34,18 @@ struct Buffers {
     screen: [u32; desk::SCREEN_PIXELS],
     status: [u32; desk::STATUS_PIXELS],
     terminal: [u32; desk::TERMINAL_PIXELS],
+    terminal_frame: [u32; desk::TERMINAL_FRAME_PIXELS],
+    monitor: [u32; desk::MONITOR_PIXELS],
+    monitor_frame: [u32; desk::MONITOR_FRAME_PIXELS],
 }
 
 static mut BUFFERS: Buffers = Buffers {
     screen: [0; desk::SCREEN_PIXELS],
     status: [0; desk::STATUS_PIXELS],
     terminal: [0; desk::TERMINAL_PIXELS],
+    terminal_frame: [0; desk::TERMINAL_FRAME_PIXELS],
+    monitor: [0; desk::MONITOR_PIXELS],
+    monitor_frame: [0; desk::MONITOR_FRAME_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -252,7 +258,14 @@ pub fn run(boot: Boot) -> ! {
     }
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
-    let mut desk = match Desk::open(width, height, &mut buffers.status, &mut buffers.terminal) {
+    let windows = desk::Buffers {
+        status: &mut buffers.status,
+        terminal: &mut buffers.terminal,
+        terminal_frame: &mut buffers.terminal_frame,
+        monitor: &mut buffers.monitor,
+        monitor_frame: &mut buffers.monitor_frame,
+    };
+    let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
         Err(error) => {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
@@ -290,8 +303,9 @@ pub fn run(boot: Boot) -> ! {
         }
     }
     let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
+    let (mx, my, _, _) = desk.window(desk::MONITOR_ID).unwrap_or((0, 0, 0, 0));
     serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
+        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
         width,
         height,
         shown.x0,
@@ -310,7 +324,7 @@ pub fn run(boot: Boot) -> ! {
     let mut keyboard = true;
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
-    let mut terminal = desk.window(desk::TERMINAL_ID);
+    let mut placed = desk::APPS.map(|app| desk.window(app));
     loop {
         match next(&mut keyboard, &mut pointer) {
             Input::Key(byte) => {
@@ -345,11 +359,15 @@ pub fn run(boot: Boot) -> ! {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
         }
         // A drag is reported once, when its button is let go.
-        let now = desk.window(desk::TERMINAL_ID);
-        if held == 0 && now != terminal {
-            terminal = now;
-            if let Some((x, y, _, _)) = now {
-                serial::write_fmt(format_args!("WOLFOS_DESKTOP_MOVED window={} x={x} y={y}\n", desk::TERMINAL_ID));
+        if held == 0 {
+            for (app, before) in desk::APPS.into_iter().zip(placed.iter_mut()) {
+                let now = desk.window(app);
+                if now != *before {
+                    *before = now;
+                    if let Some((x, y, _, _)) = now {
+                        serial::write_fmt(format_args!("WOLFOS_DESKTOP_MOVED window={app} x={x} y={y}\n"));
+                    }
+                }
             }
         }
     }
