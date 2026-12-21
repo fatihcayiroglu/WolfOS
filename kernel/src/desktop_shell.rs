@@ -4,8 +4,8 @@
 //! Enter as `\r`, Backspace as DEL, escape sequences for the other keys);
 //! it edits one line, echoes what the terminal must show, and on Enter runs
 //! the line. Commands are the same exact names the COM1 console accepts
-//! (`shell_command`), plus `layout tr` and `layout us`. Anything it cannot
-//! do itself (halting, power, a layout change) comes back as an [`Action`]
+//! (`shell_command`), plus `layout tr`, `layout us` and the `font` diagnostic.
+//! Anything it cannot do itself (halting, power, a layout change) comes back as an [`Action`]
 //! for the kernel; the machine's figures come from a [`Facts`] snapshot the
 //! kernel reads at that moment.
 //!
@@ -27,7 +27,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"font", b"halt", b"poweroff", b"reboot",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -520,6 +520,18 @@ impl Shell {
     fn run(&self, facts: Facts, reply: &mut Reply) {
         let line = trim(&self.line[..self.len]);
         match line {
+            b"font" if !self.overflow => {
+                reply.ran = Some("font");
+                reply.put(concat!(
+                    "ΩЖяπ€ → ✓\r\n",
+                    "Greek: Ελληνικά\r\n",
+                    "Cyrillic: Привет, Україна\r\n",
+                    "Latin: İstanbul, français, Español\r\n",
+                    "Unsupported glyphs: 漢 😀\r\n",
+                ).as_bytes());
+                reply.put(b"One scalar per cell; no wide cells or shaping yet.\r\n");
+                return;
+            }
             b"layout tr" if !self.overflow => {
                 reply.ran = Some("layout_tr");
                 reply.action = Action::Layout(KeyLayout::TurkishQ);
@@ -539,7 +551,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | layout us\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | layout us | font\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nno user programs, files or network yet.\r\n",
@@ -729,6 +741,18 @@ mod tests {
         });
         assert_eq!(reads, 1);
         assert!(text(&reply).contains("  online: 4\r\n"));
+    }
+
+    #[test]
+    fn font_diagnostic_is_utf8_and_has_no_system_action() {
+        let mut shell = Shell::new();
+        let reply = shell.input(b"fo\t\r", facts);
+        assert_eq!((reply.ran, reply.action), (Some("font"), Action::None));
+        assert!(text(&reply).contains("ΩЖяπ€ → ✓\r\n"));
+        assert!(text(&reply).contains("Ελληνικά"));
+        assert!(text(&reply).contains("Привет, Україна"));
+        assert!(text(&reply).contains("Unsupported glyphs: 漢 😀"));
+        assert!(!reply.truncated());
     }
 
     #[test]

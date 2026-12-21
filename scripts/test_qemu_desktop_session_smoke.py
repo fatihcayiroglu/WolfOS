@@ -7,7 +7,7 @@ from qemu_desktop_session_smoke import (
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 "
               "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
-INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=70 keyboard_eois=70 keyboard_dropped=0 keyboard_lost=0 "
+INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_dropped=0 keyboard_lost=0 "
               "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
 SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
 
@@ -20,6 +20,8 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None)
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=help",
         "WOLFOS_DESKTOP_COMMAND name=pci",
+        "WOLFOS_DESKTOP_COMMAND name=clear",
+        "WOLFOS_DESKTOP_COMMAND name=font",
         "WOLFOS_DESKTOP_FOCUS window=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
@@ -41,6 +43,22 @@ def image(width=1024, height=768, paint=None):
     x, y = 112 + 400 + DRAG[0], 84 + 300 + DRAG[1]
     put(x, y, ARROW_OUTLINE)
     put(x + 1, y + 2, ARROW_FILL)
+    # Independent sample fixture: each row spells the five expected glyphs.
+    # The sixth pixel of every cell remains black.
+    samples = (
+        ("01110","10001","10001","10001","01010","01010","11011"),
+        ("10101","10101","01110","00100","01110","10101","10101"),
+        ("00000","00000","00000","01111","10001","01111","01001"),
+        ("00000","00000","00000","11111","01010","01010","01010"),
+        ("00111","01000","11110","01000","11110","01000","00111"),
+    )
+    for c, glyph in enumerate(samples):
+        for row in range(10):
+            bits = glyph[row] if row < len(glyph) else "00000"
+            for col, bit in enumerate(bits + "0"):
+                put(112 + 100 + DRAG[0] + c * 6 + col,
+                    84 + 116 + DRAG[1] + 10 + row,
+                    (170, 170, 170) if bit == "1" else (0, 0, 0))
     if paint:
         paint(put)
     return b"P6\n# WolfOS test\n%d %d\n255\n" % (width, height) + bytes(pixels)
@@ -72,6 +90,8 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             "WOLFOS_DESKTOP_COMMAND name=help",
             "WOLFOS_DESKTOP_COMMAND name=help",
             "WOLFOS_DESKTOP_COMMAND name=pci",
+            "WOLFOS_DESKTOP_COMMAND name=clear",
+            "WOLFOS_DESKTOP_COMMAND name=font",
             "WOLFOS_DESKTOP_FOCUS window=1",
             "WOLFOS_DESKTOP_FOCUS window=2",
             "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
@@ -85,7 +105,7 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
         for unexpected in ("WOLFOS_DESKTOP_COMMAND name=help", "WOLFOS_DESKTOP_COMMAND name=unknown"):
             with self.assertRaises(ValueError):
                 validate(log(events=events[:2] + [unexpected] + events[2:]), SHUTDOWN, 0)
-        moved_elsewhere = events[:7] + ["WOLFOS_DESKTOP_MOVED window=2 x=61 y=100"] + events[8:]
+        moved_elsewhere = events[:9] + ["WOLFOS_DESKTOP_MOVED window=2 x=61 y=100"] + events[10:]
         with self.assertRaises(ValueError):
             validate(log(events=moved_elsewhere), SHUTDOWN, 0)
 
@@ -98,8 +118,8 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
                 validate(log(tail=[flag]), SHUTDOWN, 0)
 
     def test_input_counts_must_balance(self):
-        for old, new in (("keyboard_eois=70", "keyboard_eois=69"),
-                         ("keyboard_irqs=70 keyboard_eois=70", "keyboard_irqs=20 keyboard_eois=20"),
+        for old, new in (("keyboard_eois=92", "keyboard_eois=91"),
+                         ("keyboard_irqs=92 keyboard_eois=92", "keyboard_irqs=20 keyboard_eois=20"),
                          ("keyboard_dropped=0", "keyboard_dropped=1"),
                          ("mouse_eois=33", "mouse_eois=32"),
                          ("mouse_irqs=33 mouse_eois=33", "mouse_irqs=12 mouse_eois=12"),
@@ -135,6 +155,11 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             check_screen(border, r)
         with self.assertRaises(ValueError):
             check_screen(image(width=640, height=480), r)
+        bad_font = image(paint=lambda put: put(112 + 100 + DRAG[0] + 1,
+                                               84 + 116 + DRAG[1] + 10,
+                                               (0, 0, 0)))
+        with self.assertRaisesRegex(ValueError, "Unicode sample pixel mismatch"):
+            check_screen(bad_font, r)
 
     def test_ppm_parsing(self):
         width, height, pixels = ppm(b"P6 2 1 255\n" + bytes(6))
