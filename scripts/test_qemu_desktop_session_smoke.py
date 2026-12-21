@@ -67,6 +67,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={README} crc=ok",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -442,6 +443,12 @@ class TaskbarEvidenceTests(unittest.TestCase):
                 validate(log().replace(good, bad, 1), SHUTDOWN, 0)
         with self.assertRaisesRegex(ValueError, "exactly once"):
             seeded_size("", "docs/readme.txt")
+
+    def test_the_delete_must_commit(self):
+        for bad in ("generation_advanced=0", "files=4 generation_advanced=1"):
+            text = log().replace("files=3 generation_advanced=1", bad if "files" in bad else "files=3 " + bad, 1)
+            with self.assertRaises(ValueError, msg=bad):
+                validate(text, SHUTDOWN, 0)
 
 
 if __name__ == "__main__":

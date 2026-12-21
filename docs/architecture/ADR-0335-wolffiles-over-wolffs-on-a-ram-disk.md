@@ -27,12 +27,19 @@ and WolfFS itself is another session's work.
   1 KiB viewer is refused, never cut), Backspace closes the file or goes up
   a folder, Escape closes the file. Folders come first, then files by
   name, with sizes. Closing it brings it back at the root.
+- Delete asks on its first press (the last row says what will go) and
+  deletes on the second, in one WolfFS transaction (`remove`); any other
+  key takes the question back; a folder must be empty. X cuts the
+  selected entry and V moves it into the folder shown, keeping its name,
+  in one transaction (`rename`); a folder never moves into itself. Every
+  refusal is shown in words on the last row.
 - The session prints one `WOLFOS_DESKTOP_FILES volume=wolffs storage=ram
   generation=G files=F free_kib=K` line before READY, and
   `WOLFOS_DESKTOP_FILE_OPENED path=P bytes=N crc=ok` for each file read.
   The QEMU desktop-session smoke opens WolfFiles from the taskbar and
   reads docs/readme.txt, its size checked against the seeded contents in
-  the Rust source.
+  the Rust source, then deletes hello.txt
+  (`WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1`).
 - The browser state and the volume (about 10 KB) live in a static, set up
   by an out-of-line function, so the boot stack keeps its budget.
 
@@ -41,8 +48,8 @@ and WolfFS itself is another session's work.
 - Nothing written to the RAM disk survives a reboot; WolfFiles says so in
   docs/readme.txt. A persistent volume needs a block device driver in the
   normal boot, which is separate work.
-- WolfFiles only reads; creating, renaming and deleting files from the
-  desktop come later, through the same WolfFS calls.
+- Creating files and renaming in place (which needs text entry) come
+  later, through the same WolfFS calls.
 - WolfFS code is not changed here; the other session's ownership stands.
 - Evidence is host tests and QEMU only; nothing here is validated on
   physical hardware.

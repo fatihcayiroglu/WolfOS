@@ -91,8 +91,10 @@ pub enum Event {
     Changed,
     /// A file was read and checked: its size.
     Opened(usize),
-    /// A file could not be read.
+    /// A file could not be read, or a change was refused.
     Failed(Error),
+    /// A WolfFS transaction deleted or moved an entry.
+    Committed,
 }
 
 const UP: u16 = 0x52;
@@ -101,6 +103,47 @@ const ENTER: u16 = 0x28;
 const KEYPAD_ENTER: u16 = 0x58;
 const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
+const DELETE: u16 = 0x4c;
+const KEY_X: u16 = 0x1b;
+const KEY_V: u16 = 0x19;
+
+/// A path held between WolfFS calls.
+#[derive(Clone, Copy)]
+struct Held {
+    bytes: [u8; PATH_BYTES],
+    len: usize,
+}
+
+impl Held {
+    fn of(path: &str) -> Self {
+        let mut bytes = [0u8; PATH_BYTES];
+        let len = path.len().min(PATH_BYTES);
+        bytes[..len].copy_from_slice(&path.as_bytes()[..len]);
+        Self { bytes, len }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+
+    /// The last name on the path.
+    fn name(&self) -> &str {
+        self.as_str().rsplit('/').next().unwrap_or("")
+    }
+}
+
+/// What the last line of the window says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    None,
+    /// Delete was pressed once on this entry; again deletes it.
+    ConfirmDelete,
+    Deleted,
+    /// X was pressed: V in another folder moves the entry there.
+    Cut,
+    Moved,
+    Refused(Error),
+}
 
 pub struct Files<'a> {
     disk: RamDisk<'a>,
@@ -114,6 +157,11 @@ pub struct Files<'a> {
     view: [u8; VIEW_BYTES],
     /// The length of the file shown, if one is.
     viewing: Option<usize>,
+    /// The entry Delete was pressed on once, awaiting a second press.
+    confirm: Option<Held>,
+    /// The entry X cut, to be moved by V.
+    cut: Option<Held>,
+    note: Note,
 }
 
 impl<'a> Files<'a> {
@@ -129,6 +177,9 @@ impl<'a> Files<'a> {
             selected: 0,
             view: [0; VIEW_BYTES],
             viewing: None,
+            confirm: None,
+            cut: None,
+            note: Note::None,
         };
         if let Err(error) = files.seed() {
             files.volume = None;
@@ -163,6 +214,84 @@ impl<'a> Files<'a> {
         self.dir = 0;
         self.selected = 0;
         self.viewing = None;
+        self.confirm = None;
+        self.cut = None;
+        self.note = Note::None;
+    }
+
+    /// What the window's last line says.
+    #[cfg(test)]
+    pub const fn note(&self) -> Note {
+        self.note
+    }
+
+    /// The path of the selected entry, if there is one.
+    fn selected_path(&self) -> Option<Held> {
+        let volume = self.volume.as_ref()?;
+        let entry = self.selected_entry()?;
+        let mut path = [0u8; PATH_BYTES];
+        Some(Held::of(volume.path(&entry, &mut path)?))
+    }
+
+    /// Delete pressed: the first press on an entry asks, the second
+    /// deletes it in one WolfFS transaction (a folder only when empty).
+    fn delete(&mut self) -> Event {
+        let Some(target) = self.selected_path() else { return Event::None };
+        match self.confirm.take() {
+            Some(asked) if asked.as_str() == target.as_str() => {
+                let volume = self.volume.as_mut().unwrap();
+                match volume.remove(&mut self.disk, &mut self.scratch, target.as_str()) {
+                    Ok(()) => {
+                        let mut list = [None; MAX_LIST];
+                        let n = self.listing(&mut list);
+                        self.selected = self.selected.min(n.saturating_sub(1));
+                        if self.cut.is_some_and(|cut| cut.as_str() == target.as_str()) {
+                            self.cut = None;
+                        }
+                        self.note = Note::Deleted;
+                        Event::Committed
+                    }
+                    Err(error) => self.refused(error),
+                }
+            }
+            _ => {
+                self.confirm = Some(target);
+                self.note = Note::ConfirmDelete;
+                Event::Changed
+            }
+        }
+    }
+
+    /// V pressed: move the entry X cut into the folder shown, keeping its
+    /// name, in one WolfFS transaction.
+    fn paste(&mut self) -> Event {
+        let Some(cut) = self.cut else { return Event::None };
+        let mut here = [0u8; PATH_BYTES];
+        let folder = Held::of(self.path(&mut here));
+        let mut to = [0u8; PATH_BYTES];
+        let mut n = 0;
+        for part in [folder.as_str(), if folder.len == 0 { "" } else { "/" }, cut.name()] {
+            let Some(room) = to.get_mut(n..n + part.len()) else {
+                return self.refused(Error::TooDeep);
+            };
+            room.copy_from_slice(part.as_bytes());
+            n += part.len();
+        }
+        let to = core::str::from_utf8(&to[..n]).unwrap_or("");
+        let volume = self.volume.as_mut().unwrap();
+        match volume.rename(&mut self.disk, &mut self.scratch, cut.as_str(), to) {
+            Ok(()) => {
+                self.cut = None;
+                self.note = Note::Moved;
+                Event::Committed
+            }
+            Err(error) => self.refused(error),
+        }
+    }
+
+    fn refused(&mut self, error: Error) -> Event {
+        self.note = Note::Refused(error);
+        Event::Failed(error)
     }
 
     /// Why there is no volume, if there is none.
@@ -231,7 +360,21 @@ impl<'a> Files<'a> {
         }
         let mut list = [None; MAX_LIST];
         let count = self.listing(&mut list);
+        // Any other key than a second Delete takes back the question.
+        if usage != DELETE && self.confirm.take().is_some() {
+            self.note = Note::None;
+        }
         match usage {
+            DELETE if self.viewing.is_none() => self.delete(),
+            KEY_X if self.viewing.is_none() => match self.selected_path() {
+                Some(path) => {
+                    self.cut = Some(path);
+                    self.note = Note::Cut;
+                    Event::Changed
+                }
+                None => Event::None,
+            },
+            KEY_V if self.viewing.is_none() => self.paste(),
             UP | DOWN if self.viewing.is_none() && count > 0 => {
                 self.selected = if usage == UP {
                     (self.selected + count - 1) % count
@@ -309,7 +452,8 @@ impl<'a> Files<'a> {
         w.put(b" files, ")?;
         w.number(free * BLOCK as u64 / 1024)?;
         w.put(b" KiB free")?;
-        let room = rows.saturating_sub(2);
+        // The last row is kept for the note.
+        let room = rows.saturating_sub(3);
         if let Some(text) = self.viewed() {
             // The file's lines, each cut to the window, as many as fit.
             for line in text.split(|&b| b == b'\n').take(room) {
@@ -349,7 +493,33 @@ impl<'a> Files<'a> {
                 w.put(b"\x1b[m")?;
             }
         }
+        self.note_text(&mut w, rows, cols)?;
         Some(w.n)
+    }
+
+    /// The note, alone on the last row.
+    fn note_text(&self, w: &mut Writer<'_>, rows: usize, cols: usize) -> Option<()> {
+        let (lead, held, tail): (&[u8], Option<Held>, &[u8]) = match self.note {
+            Note::None => return Some(()),
+            Note::ConfirmDelete => (b" Delete ", self.confirm, b"? Press Delete again."),
+            Note::Deleted => (b" Deleted.", None, b""),
+            Note::Cut => (b" Cut ", self.cut, b": open a folder, press V."),
+            Note::Moved => (b" Moved.", None, b""),
+            Note::Refused(Error::NotEmpty) => (b" Not done: the folder is not empty.", None, b""),
+            Note::Refused(Error::IntoItself) => (b" Not done: a folder can't move into itself.", None, b""),
+            Note::Refused(Error::AlreadyExists) => (b" Not done: that name is taken there.", None, b""),
+            Note::Refused(error) => (b" Not done: ", None, error_name(error)),
+        };
+        w.put(b"\x1b[")?;
+        w.number(rows as u64)?;
+        w.put(b";1H\x1b[2K\x1b[7m")?;
+        let mut left = cols;
+        for part in [lead, held.as_ref().map_or(&b""[..], |h| h.name().as_bytes()), tail] {
+            let take = part.len().min(left);
+            w.fit(&part[..take], take)?;
+            left -= take;
+        }
+        w.put(b"\x1b[m")
     }
 }
 
@@ -362,6 +532,10 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::Corrupt => b"corrupt",
         Error::NotFound => b"not_found",
         Error::BufferTooSmall => b"too_large",
+        Error::NotEmpty => b"not_empty",
+        Error::IntoItself => b"into_itself",
+        Error::AlreadyExists => b"exists",
+        Error::TooDeep => b"too_deep",
         _ => b"error",
     }
 }
@@ -488,6 +662,81 @@ mod tests {
         // Too small a buffer is refused, not cut.
         let mut out = [0u8; 40];
         assert_eq!(files.text(50, 16, &mut out), None);
+    }
+
+    fn note_row(files: &Files<'_>) -> String {
+        let shown = text(files);
+        shown.rsplit("\x1b[16;1H\x1b[2K\x1b[7m").next().unwrap_or("").trim_end_matches("\x1b[m").to_string()
+    }
+
+    #[test]
+    fn delete_asks_once_then_commits_through_wolffs() {
+        let mut files = started();
+        let (generation, count, free) = files.summary().unwrap();
+        files.key(UP, true);
+        // First press asks; another key takes the question back.
+        assert_eq!(files.key(DELETE, true), Event::Changed);
+        assert_eq!(files.note(), Note::ConfirmDelete);
+        assert_eq!(note_row(&files), " Delete hello.txt? Press Delete again.");
+        assert_eq!(files.key(DOWN, true), Event::Changed);
+        assert_eq!(files.note(), Note::None);
+        files.key(UP, true);
+        assert_eq!(files.key(DELETE, true), Event::Changed);
+        assert_eq!(files.key(DELETE, true), Event::Committed);
+        assert_eq!(names(&files), ["docs/", "notes/"]);
+        let (after, left, more) = files.summary().unwrap();
+        assert!(after > generation);
+        assert_eq!(left, count - 1);
+        assert!(more > free);
+        assert_eq!(note_row(&files), " Deleted.");
+        // A folder with files in it is refused and stays.
+        files.key(UP, true);
+        files.key(UP, true);
+        files.key(DELETE, true);
+        assert_eq!(files.key(DELETE, true), Event::Failed(Error::NotEmpty));
+        assert_eq!(note_row(&files), " Not done: the folder is not empty.");
+        assert_eq!(names(&files), ["docs/", "notes/"]);
+        assert_eq!(files.summary().unwrap().0, after);
+    }
+
+    #[test]
+    fn cut_and_paste_move_entries_between_folders() {
+        let mut files = started();
+        // hello.txt into notes.
+        files.key(UP, true);
+        assert_eq!(files.key(KEY_X, true), Event::Changed);
+        assert_eq!(note_row(&files), " Cut hello.txt: open a folder, press V.");
+        files.key(UP, true);
+        files.key(ENTER, true);
+        let mut path = [0u8; PATH_BYTES];
+        assert_eq!(files.path(&mut path), "notes");
+        assert_eq!(files.key(KEY_V, true), Event::Committed);
+        assert_eq!(names(&files), ["hello.txt", "today.txt"]);
+        assert_eq!(note_row(&files), " Moved.");
+        // V with nothing cut does nothing.
+        assert_eq!(files.key(KEY_V, true), Event::None);
+        // A folder can't move into itself; the refusal says so.
+        files.key(BACKSPACE, true);
+        files.key(UP, true);
+        assert_eq!(files.key(KEY_X, true), Event::Changed);
+        assert_eq!(files.key(ENTER, true), Event::Changed);
+        assert_eq!(files.path(&mut path), "docs");
+        assert_eq!(files.key(KEY_V, true), Event::Failed(Error::IntoItself));
+        assert_eq!(note_row(&files), " Not done: a folder can't move into itself.");
+        // Moved back to the root, the file reads as before.
+        files.key(BACKSPACE, true);
+        files.key(DOWN, true);
+        files.key(ENTER, true);
+        files.key(KEY_X, true);
+        files.key(BACKSPACE, true);
+        assert_eq!(files.key(KEY_V, true), Event::Committed);
+        assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
+        // The selection stayed on notes/, where Backspace left it.
+        files.key(DOWN, true);
+        assert_eq!(files.key(ENTER, true), Event::Opened(19));
+        // Nothing changes while a file is shown.
+        assert_eq!(files.key(DELETE, true), Event::None);
+        assert_eq!(files.key(KEY_X, true), Event::None);
     }
 
     #[test]

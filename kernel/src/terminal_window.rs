@@ -1152,7 +1152,9 @@ pub mod desk {
                             self.opened = (self.opened.0 + 1, bytes);
                             self.show_files()?;
                         }
-                        wolf_files::Event::Changed | wolf_files::Event::Failed(_) => self.show_files()?,
+                        wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => {
+                            self.show_files()?
+                        }
                     }
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
@@ -1723,6 +1725,11 @@ pub mod desk {
         /// one's size.
         pub const fn files_opened(&self) -> (u64, usize) {
             self.opened
+        }
+
+        /// WolfFiles' volume: generation, file count and free blocks.
+        pub fn files_summary(&self) -> Option<(u64, usize, u64)> {
+            self.files.summary()
         }
 
         /// The path WolfFiles shows: a folder, or the file read.
@@ -2743,6 +2750,18 @@ pub mod desk {
             assert_eq!(desk.files_path(&mut path), "docs/readme.txt");
             assert!(files_row(&desk, 2).starts_with(" WolfOS: an independent operating system"));
             assert_eq!(row(&desk, 1), "wolf:~$");
+            // Back at the root, Delete twice deletes hello.txt from WolfFS.
+            let before = desk.files_summary().unwrap();
+            press(&mut desk, 0x2a, &mut b.screen);
+            press(&mut desk, 0x2a, &mut b.screen);
+            press(&mut desk, 0x52, &mut b.screen);
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Delete hello.txt? Press Delete again."));
+            assert_eq!(desk.files_summary(), Some(before));
+            press(&mut desk, 0x4c, &mut b.screen);
+            let after = desk.files_summary().unwrap();
+            assert!(after.0 > before.0 && after.1 == before.1 - 1, "{before:?} {after:?}");
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Deleted."));
             // Closed and launched again, it starts at the root.
             frame_button(&mut desk, FILES_ID, CLOSE, &mut b.screen);
             assert_eq!(desk.state(FILES_ID), State::Closed);

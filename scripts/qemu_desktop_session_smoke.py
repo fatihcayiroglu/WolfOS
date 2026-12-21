@@ -36,7 +36,9 @@ mouse, never writing to serial:
    (ADR-0334); WolfFiles' taskbar button opens it on its WolfFS volume
    (formatted, seeded and mounted at boot on a RAM disk: one FILES line
    before READY), Enter Down Enter reads docs/readme.txt, size and CRC
-   checked by WolfFS; Alt-Tab returns to the terminal (ADR-0335);
+   checked by WolfFS; Backspace twice, Up and Delete twice delete
+   hello.txt in a WolfFS transaction; Alt-Tab returns to the terminal
+   (ADR-0335);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -303,6 +305,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={readme} crc=ok",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -755,6 +758,10 @@ def main() -> int:
             qmp.keys("ret", "down", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt ", deadline, start=begin)
             print("PASS: WolfFiles read docs/readme.txt from WolfFS, CRC checked")
+            begin = len(output)
+            qmp.keys("backspace", "backspace", "up", "delete", "delete")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
+            print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
             begin = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)

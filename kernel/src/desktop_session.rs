@@ -391,6 +391,7 @@ pub fn run(boot: Boot) -> ! {
     let mut focus = desk.focused();
     let mut launcher = desk.launcher_open();
     let mut opened = desk.files_opened();
+    let mut volume = desk.files_summary();
     // Where each application's window is: its corner only, so a resize
     // that keeps the corner is not reported as a move.
     let corner = |desk: &Desk<'_>, app| desk.window(app).map(|(x, y, _, _)| (x, y));
@@ -446,6 +447,17 @@ pub fn run(boot: Boot) -> ! {
                 desk.files_path(&mut path),
                 opened.1
             ));
+        }
+        // A WolfFS transaction from WolfFiles: a delete or a move.
+        if desk.files_summary() != volume {
+            let before = volume.map_or(0, |(generation, _, _)| generation);
+            volume = desk.files_summary();
+            if let Some((generation, files, _)) = volume {
+                serial::write_fmt(format_args!(
+                    "WOLFOS_DESKTOP_FILES_CHANGED files={files} generation_advanced={}\n",
+                    u8::from(generation > before)
+                ));
+            }
         }
         if desk.launcher_open() != launcher {
             launcher = desk.launcher_open();
