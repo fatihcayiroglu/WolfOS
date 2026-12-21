@@ -33,7 +33,12 @@ mouse, never writing to serial:
 8. a tap of Left GUI opens the launcher; Down Down Enter launches
    WolfSettings from it; the taskbar's Wolf button opens it again (a
    screendump must show the menu and the lit button); Escape closes it;
-   Alt-Tab returns to the terminal (ADR-0334);
+   (ADR-0334); WolfFiles' taskbar button opens it on its WolfFS volume
+   (formatted, seeded and mounted at boot on a RAM disk: one FILES line
+   before READY), Enter Down Enter reads docs/readme.txt, size and CRC
+   checked by WolfFS; Backspace twice, Up and Delete twice delete
+   hello.txt in a WolfFS transaction; Alt-Tab returns to the terminal
+   (ADR-0335);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -109,8 +114,47 @@ TERMINAL_BG = (0, 0, 0)
 # right end; the menu, 22x6 cells, right above it with its right edge at
 # the button's; the selected entry in inverse video (palette entry 7).
 START_W = 52
-LAUNCHER_SIZE = (22 * 6, 6 * 10)
+LAUNCHER_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "launcher.rs"
+
+
+def launcher_entries(source: str) -> int:
+    """How many entries the launcher menu has, read from the Rust source."""
+    found = re.findall(r"^pub const ENTRIES: \[\(&\[u8\], Entry\); (\d+)\] = \[", source, re.MULTILINE)
+    if len(found) != 1:
+        raise ValueError("launcher entries not published exactly once")
+    return int(found[0])
+
+
+# A heading row, then one row per entry.
+LAUNCHER_SIZE = (22 * 6, (1 + launcher_entries(LAUNCHER_SOURCE.read_text())) * 10)
 SELECTED = (0xAA, 0xAA, 0xAA)
+
+
+WOLF_FILES_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "wolf_files.rs"
+FILES_LINE = re.compile(r"^WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=(\d+) files=(\d+) free_kib=(\d+)$")
+
+
+def seeded_size(source: str, path: str) -> int:
+    """The size of a file WolfFiles seeds, read from the Rust source."""
+    found = re.findall(r'\(\s*"' + re.escape(path) + r'",\s*Some\(b"((?:[^"\\]|\\.)*)"\)', source)
+    if len(found) != 1:
+        raise ValueError(f"{path} not seeded exactly once")
+    return len(found[0].encode().decode("unicode_escape").encode("latin-1"))
+
+
+def check_files_line(rows: list[str], ready_at: int) -> tuple[int, int, int]:
+    """The one WolfFS volume line, before READY: generation, files, free KiB."""
+    lines = [(i, row) for i, row in enumerate(rows) if row.startswith("WOLFOS_DESKTOP_FILES ")]
+    if len(lines) != 1:
+        raise ValueError(f"expected one WOLFOS_DESKTOP_FILES line, got {len(lines)}")
+    at, row = lines[0]
+    match = FILES_LINE.match(row)
+    if not match or at > ready_at:
+        raise ValueError(f"bad or late WolfFS volume line: {row}")
+    generation, files, free = (int(v) for v in match.groups())
+    if generation < 2 or files != 4 or not 0 < free < 256:
+        raise ValueError(f"unexpected WolfFS volume: {row}")
+    return generation, files, free
 
 
 def start_point(r: "Ready") -> tuple[int, int]:
@@ -226,6 +270,8 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     at = next(i for i, row in enumerate(rows) if row.startswith("WOLFOS_DESKTOP_READY"))
     if not boot < at:
         raise ValueError("desktop shown before WOLFOS_BOOT_OK")
+    check_files_line(rows, at)
+    readme = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
     marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
     expected = [
         "WOLFOS_DESKTOP_COMMAND name=mem",
@@ -268,6 +314,10 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_LAUNCHER state=open",
         "WOLFOS_DESKTOP_FOCUS window=4",
         "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=7",
+        "WOLFOS_DESKTOP_WINDOW app=7 state=open",
+        f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={readme} crc=ok",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -714,6 +764,16 @@ def main() -> int:
             qmp.keys("esc")
             wait_for(proc, output, b"WOLFOS_DESKTOP_LAUNCHER state=closed\r\n", deadline, start=begin)
             print("PASS: Escape closed the launcher")
+            click(taskbar_point(r, 3), b"WOLFOS_DESKTOP_WINDOW app=7 state=open\r\n")
+            print("PASS: the taskbar launched WolfFiles")
+            begin = len(output)
+            qmp.keys("ret", "down", "ret")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt ", deadline, start=begin)
+            print("PASS: WolfFiles read docs/readme.txt from WolfFS, CRC checked")
+            begin = len(output)
+            qmp.keys("backspace", "backspace", "up", "delete", "delete")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
+            print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
             begin = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)

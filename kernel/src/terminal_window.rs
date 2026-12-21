@@ -31,6 +31,9 @@ mod wolf_settings;
 #[path = "launcher.rs"]
 mod launcher;
 #[cfg(test)]
+#[path = "wolf_files.rs"]
+mod wolf_files;
+#[cfg(test)]
 use taskbar::window_frame;
 
 #[cfg(not(test))]
@@ -38,7 +41,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_settings};
+use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_files, wolf_settings};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -612,6 +615,7 @@ pub mod desk {
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
+    use super::wolf_files::{self, Files};
     use super::wolf_settings::{Change, Settings};
 
     /// The desktop never grows past this; a larger screen shows it centred.
@@ -630,10 +634,11 @@ pub mod desk {
     pub const TASKBAR_ID: u32 = 5;
     /// The launcher's menu, above the taskbar's Wolf button.
     pub const LAUNCHER_ID: u32 = 6;
+    pub const FILES_ID: u32 = 7;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// The applications, in Alt-Tab and taskbar order.
-    pub const APPS: [u32; 3] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID];
+    pub const APPS: [u32; 4] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID];
 
     /// WolfTerminal's grid when it opens.
     pub const COLS: usize = 100;
@@ -658,6 +663,12 @@ pub mod desk {
     pub const LAUNCHER_PIXELS: usize = LauncherWindow::PIXELS;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
     pub const SETTINGS_FRAME_PIXELS: usize = (SETTINGS_FRAME.0 * SETTINGS_FRAME.1) as usize;
+    pub const FILES_COLS: usize = 50;
+    pub const FILES_ROWS: usize = 16;
+    pub type FilesWindow = TerminalWindow<FILES_COLS, FILES_ROWS>;
+    pub const FILES_PIXELS: usize = FilesWindow::PIXELS;
+    const FILES_FRAME: (u32, u32) = window_frame::outer(FilesWindow::WIDTH, FilesWindow::HEIGHT);
+    pub const FILES_FRAME_PIXELS: usize = (FILES_FRAME.0 * FILES_FRAME.1) as usize;
     pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
@@ -735,6 +746,10 @@ pub mod desk {
         /// boot stack (in a static built with `Term::closed`) and the desk
         /// opens it in place.
         pub terminal_window: &'a mut Term,
+        pub files: &'a mut [u32],
+        pub files_frame: &'a mut [u32],
+        /// WolfFiles' volume and browser, started by the caller.
+        pub wolf_files: &'a mut Files<'static>,
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -757,11 +772,15 @@ pub mod desk {
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 11>,
+        desktop: Compositor<'a, 13>,
         status: Status,
         term: &'a mut Term,
         monitor: Monitor,
         settings_window: SettingsWindow,
+        files_window: FilesWindow,
+        files: &'a mut Files<'static>,
+        /// Files read in WolfFiles so far, and the last one's size.
+        opened: (u64, usize),
         settings: Settings,
         launcher_window: LauncherWindow,
         menu: Menu,
@@ -773,9 +792,9 @@ pub mod desk {
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
         /// Which applications are running, in `APPS` order.
-        running: [bool; 3],
+        running: [bool; 4],
         /// What the taskbar shows now, to redraw it only on a change.
-        shown: Option<([State; 3], bool)>,
+        shown: Option<([State; 4], bool)>,
         /// What a launcher entry chosen by the pointer asked for, until
         /// the session takes it.
         pending: (Option<&'static str>, Action),
@@ -820,6 +839,7 @@ pub mod desk {
         match app {
             MONITOR_ID => MONITOR_FRAME,
             SETTINGS_ID => SETTINGS_FRAME,
+            FILES_ID => FILES_FRAME,
             _ => TERMINAL_FRAME,
         }
     }
@@ -844,6 +864,7 @@ pub mod desk {
         match app {
             MONITOR_ID => b"WolfMonitor",
             SETTINGS_ID => b"WolfSettings",
+            FILES_ID => b"WolfFiles",
             _ => b"WolfTerminal",
         }
     }
@@ -882,6 +903,9 @@ pub mod desk {
                 taskbar: bar,
                 launcher: menu_pixels,
                 terminal_window,
+                files,
+                files_frame,
+                wolf_files,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -889,13 +913,14 @@ pub mod desk {
                 (TERMINAL_ID, &mut *terminal_frame),
                 (MONITOR_ID, &mut *monitor_frame),
                 (SETTINGS_ID, &mut *settings_frame),
+                (FILES_ID, &mut *files_frame),
             ] {
                 let (w, h) = frame_size(app);
                 draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
             taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
-            let mut desktop = Compositor::<11>::new(width, height, BACKGROUND)?;
+            let mut desktop = Compositor::<13>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -911,6 +936,13 @@ pub mod desk {
                 SettingsWindow::open(&mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings, Layout::Us)?;
             desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
             desktop.set_hidden(SETTINGS_ID, true)?;
+            // WolfFiles starts closed too, at the left of the work area.
+            let (fw, fh) = FILES_FRAME;
+            let (fx, fy) = (MARGIN as i32, (BELOW_STATUS + work - fh - MARGIN) as i32);
+            desktop.add_editable(FILES_ID + FRAME, fx, fy, fw, fh, files_frame, true)?;
+            let files_window = FilesWindow::open(&mut desktop, FILES_ID, fx + OFFSET.0, fy + OFFSET.1, files, Layout::Us)?;
+            desktop.set_hidden(FILES_ID + FRAME, true)?;
+            desktop.set_hidden(FILES_ID, true)?;
             // The launcher starts closed, right above the Wolf button.
             let by = (height - taskbar::HEIGHT) as i32;
             let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
@@ -941,13 +973,16 @@ pub mod desk {
                 term,
                 monitor,
                 settings_window,
+                files_window,
+                files: wolf_files,
+                opened: (0, 0),
                 settings: Settings::new(),
                 launcher_window,
                 menu: Menu::new(),
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
-                running: [true, true, false],
+                running: [true, true, false, false],
                 shown: None,
                 pending: (None, Action::None),
                 facts: Facts::default(),
@@ -1109,6 +1144,19 @@ pub mod desk {
                         Choice::Dismissed => self.close_launcher(true)?,
                     }
                 }
+                Some(Delivery::Key { id: FILES_ID, code, down }) => {
+                    let _ = delivery.and_then(|d| self.files_window.deliver(d));
+                    match self.files.key(code as u16, down) {
+                        wolf_files::Event::None => {}
+                        wolf_files::Event::Opened(bytes) => {
+                            self.opened = (self.opened.0 + 1, bytes);
+                            self.show_files()?;
+                        }
+                        wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => {
+                            self.show_files()?
+                        }
+                    }
+                }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
                     match self.settings.key(code as u16, down, self.speed) {
@@ -1188,6 +1236,7 @@ pub mod desk {
                     match app {
                         MONITOR_ID => drop(self.monitor.deliver(up)),
                         SETTINGS_ID => drop(self.settings_window.deliver(up)),
+                        FILES_ID => drop(self.files_window.deliver(up)),
                         _ => drop(self.term.deliver(up)),
                     }
                 }
@@ -1249,6 +1298,10 @@ pub mod desk {
                     self.settings = Settings::new();
                     self.show_settings()?;
                 }
+                FILES_ID => {
+                    self.files.home();
+                    self.show_files()?;
+                }
                 _ => {}
             }
             Ok(())
@@ -1264,6 +1317,7 @@ pub mod desk {
                         self.term.write(&mut self.desktop, reply.as_bytes())?;
                     }
                     MONITOR_ID => self.show_monitor()?,
+                    FILES_ID => self.show_files()?,
                     _ => self.show_settings()?,
                 }
             }
@@ -1479,7 +1533,7 @@ pub mod desk {
             if self.shown == Some((states, open)) {
                 return Ok(());
             }
-            let buttons = [0, 1, 2].map(|i| (title(APPS[i]), states[i]));
+            let buttons: [(&[u8], State); APPS.len()] = core::array::from_fn(|i| (title(APPS[i]), states[i]));
             let width = self.width;
             self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
                 taskbar::draw(pixels, width, pitch, &buttons)?;
@@ -1659,6 +1713,30 @@ pub mod desk {
         }
 
         /// WolfSettings' text for the values in use.
+        /// WolfFiles' listing or the file it shows.
+        fn show_files(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; 2048];
+            let n = self.files.text(FILES_COLS, FILES_ROWS, &mut text).ok_or(Error::InvalidImage)?;
+            self.files_window.write(&mut self.desktop, &text[..n])?;
+            Ok(())
+        }
+
+        /// How many files WolfFiles has read and checked, and the last
+        /// one's size.
+        pub const fn files_opened(&self) -> (u64, usize) {
+            self.opened
+        }
+
+        /// WolfFiles' volume: generation, file count and free blocks.
+        pub fn files_summary(&self) -> Option<(u64, usize, u64)> {
+            self.files.summary()
+        }
+
+        /// The path WolfFiles shows: a folder, or the file read.
+        pub fn files_path<'o>(&self, out: &'o mut [u8; wolf_files::PATH_BYTES]) -> &'o str {
+            self.files.path(out)
+        }
+
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
             self.settings.text(layout_name(self.layout), self.speed, &mut |bytes| text.put(bytes));
@@ -1744,6 +1822,9 @@ pub mod desk {
             taskbar: Vec<u32>,
             launcher: Vec<u32>,
             terminal_window: Box<Term>,
+            files: Vec<u32>,
+            files_frame: Vec<u32>,
+            wolf_files: Box<Files<'static>>,
         }
 
         fn bufs() -> Bufs {
@@ -1759,6 +1840,9 @@ pub mod desk {
                 taskbar: vec![0; TASKBAR_PIXELS],
                 launcher: vec![0; LAUNCHER_PIXELS],
                 terminal_window: Box::new(Term::closed(Layout::TurkishQ)),
+                files: vec![0; FILES_PIXELS],
+                files_frame: vec![0; FILES_FRAME_PIXELS],
+                wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
             }
         }
 
@@ -1779,6 +1863,9 @@ pub mod desk {
                         taskbar: &mut $b.taskbar,
                         launcher: &mut $b.launcher,
                         terminal_window: &mut $b.terminal_window,
+                        files: &mut $b.files,
+                        files_frame: &mut $b.files_frame,
+                        wolf_files: &mut $b.wolf_files,
                     },
                 )
             };
@@ -2061,7 +2148,19 @@ pub mod desk {
             assert_eq!(
                 order,
                 // The hidden launcher sits below the focused terminal.
-                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
+                [
+                    STATUS_ID,
+                    MONITOR_ID + FRAME,
+                    MONITOR_ID,
+                    SETTINGS_ID + FRAME,
+                    SETTINGS_ID,
+                    FILES_ID + FRAME,
+                    FILES_ID,
+                    LAUNCHER_ID,
+                    TERMINAL_ID + FRAME,
+                    TERMINAL_ID,
+                    TASKBAR_ID
+                ]
             );
             for app in APPS {
                 let (cx, cy, cw, ch) = desk.window(app).unwrap();
@@ -2182,7 +2281,19 @@ pub mod desk {
             let order: Vec<u32> = desk.order().collect();
             assert_eq!(
                 order,
-                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
+                [
+                    STATUS_ID,
+                    SETTINGS_ID + FRAME,
+                    SETTINGS_ID,
+                    FILES_ID + FRAME,
+                    FILES_ID,
+                    LAUNCHER_ID,
+                    TERMINAL_ID + FRAME,
+                    TERMINAL_ID,
+                    MONITOR_ID + FRAME,
+                    MONITOR_ID,
+                    TASKBAR_ID
+                ]
             );
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
@@ -2201,8 +2312,9 @@ pub mod desk {
         const CLOSE: i32 = 1 + 2 + 6;
         const MINIMIZE: i32 = CLOSE + 14;
 
+        /// WolfTerminal, WolfMonitor and WolfSettings, as the taskbar shows them.
         fn states(desk: &Desk<'_>) -> [State; 3] {
-            APPS.map(|app| desk.state(app))
+            [TERMINAL_ID, MONITOR_ID, SETTINGS_ID].map(|app| desk.state(app))
         }
 
         fn set_row(desk: &Desk<'_>, row: usize) -> String {
@@ -2598,15 +2710,74 @@ pub mod desk {
             assert_eq!(desk.focused(), None);
             // Restart and Power off become the kernel's actions, taken once.
             wolf_button(&mut desk, &mut b.screen);
-            click(&mut desk, lx + 20, ly + 4 * CELL_H as i32 + 4, &mut b.screen);
+            click(&mut desk, lx + 20, ly + 5 * CELL_H as i32 + 4, &mut b.screen);
             assert_eq!(desk.take_action(), (Some("reboot"), Action::Reboot));
             assert_eq!(desk.take_action(), (None, Action::None));
             press(&mut desk, LEFT_GUI, &mut b.screen);
-            for _ in 0..4 {
+            for _ in 0..5 {
                 press(&mut desk, DOWN_KEY, &mut b.screen);
             }
             let out = press(&mut desk, ENTER_KEY, &mut b.screen);
             assert_eq!((out.ran, out.action), (Some("poweroff"), Action::Poweroff));
+        }
+
+        fn files_row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.files_window.terminal().row_text(row))
+        }
+
+        #[test]
+        fn wolffiles_browses_wolffs_and_reads_checked_files() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.state(FILES_ID), State::Closed);
+            // Its taskbar button, the fourth, launches it.
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            assert_eq!(desk.state(FILES_ID), State::Focused);
+            assert_eq!(files_row(&desk, 0), " /");
+            assert!(files_row(&desk, 1).starts_with(" WolfFS gen "), "{}", files_row(&desk, 1));
+            assert!(files_row(&desk, 2).starts_with(" > docs/"));
+            assert!(files_row(&desk, 4).starts_with("   hello.txt"));
+            // Keys reach WolfFiles, not the shell: into docs, onto readme.txt.
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            assert_eq!(files_row(&desk, 0), " /docs");
+            assert_eq!(desk.files_opened(), (0, 0));
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            let readme = wolf_files::SEED[2].1.unwrap();
+            assert_eq!(desk.files_opened(), (1, readme.len()));
+            let mut path = [0u8; wolf_files::PATH_BYTES];
+            assert_eq!(desk.files_path(&mut path), "docs/readme.txt");
+            assert!(files_row(&desk, 2).starts_with(" WolfOS: an independent operating system"));
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // Back at the root, Delete twice deletes hello.txt from WolfFS.
+            let before = desk.files_summary().unwrap();
+            press(&mut desk, 0x2a, &mut b.screen);
+            press(&mut desk, 0x2a, &mut b.screen);
+            press(&mut desk, 0x52, &mut b.screen);
+            press(&mut desk, 0x4c, &mut b.screen);
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Delete hello.txt? Press Delete again."));
+            assert_eq!(desk.files_summary(), Some(before));
+            press(&mut desk, 0x4c, &mut b.screen);
+            let after = desk.files_summary().unwrap();
+            assert!(after.0 > before.0 && after.1 == before.1 - 1, "{before:?} {after:?}");
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("Deleted."));
+            // Closed and launched again, it starts at the root.
+            frame_button(&mut desk, FILES_ID, CLOSE, &mut b.screen);
+            assert_eq!(desk.state(FILES_ID), State::Closed);
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..3 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.state(FILES_ID), State::Focused);
+            assert_eq!(files_row(&desk, 0), " /");
+            // Alt-Tab includes it.
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            alt_tab(&mut desk, &mut b.screen);
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(desk.focused(), Some(FILES_ID));
         }
 
         #[test]

@@ -13,10 +13,11 @@ pub enum Entry {
 }
 
 /// The menu's entries, top to bottom, with their labels.
-pub const ENTRIES: [(&[u8], Entry); 5] = [
+pub const ENTRIES: [(&[u8], Entry); 6] = [
     (b"WolfTerminal", Entry::App(0)),
     (b"WolfMonitor", Entry::App(1)),
     (b"WolfSettings", Entry::App(2)),
+    (b"WolfFiles", Entry::App(3)),
     (b"Restart", Entry::Restart),
     (b"Power off", Entry::PowerOff),
 ];
@@ -146,10 +147,11 @@ mod tests {
     fn clicks_choose_the_entry_on_their_row() {
         let mut menu = Menu::new();
         assert_eq!(menu.click(0), Choice::None, "the heading");
-        assert_eq!(menu.click(4), Choice::Chosen(Entry::Restart));
-        assert_eq!(menu.selected(), 3);
+        assert_eq!(menu.click(4), Choice::Chosen(Entry::App(3)));
+        assert_eq!(menu.click(5), Choice::Chosen(Entry::Restart));
+        assert_eq!(menu.selected(), 4);
         assert_eq!(menu.click(ROWS), Choice::None);
-        assert_eq!(menu.selected(), 3);
+        assert_eq!(menu.selected(), 4);
         assert_eq!(menu.click(1), Choice::Chosen(Entry::App(0)));
     }
 

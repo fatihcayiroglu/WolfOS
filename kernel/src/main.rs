@@ -268,6 +268,9 @@ mod launcher;
 mod taskbar;
 #[cfg(any(test, wolfos_desktop))]
 mod wolf_settings;
+// WolfFiles over a WolfFS volume on a RAM disk (ADR-0335).
+#[cfg(any(test, wolfos_desktop))]
+mod wolf_files;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
 #[cfg(any(test, wolfos_desktop))]

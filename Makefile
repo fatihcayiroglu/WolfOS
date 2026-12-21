@@ -1271,7 +1271,7 @@ test:
 	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
-	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell:: --skip taskbar:: --skip wolf_settings:: --skip launcher::
+	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell:: --skip taskbar:: --skip wolf_settings:: --skip launcher:: --skip wolf_files::
 	rustc --edition=2024 --test kernel/src/window_frame.rs -o $(OUT)/window_frame_tests
 	$(OUT)/window_frame_tests --skip terminal_render::
 	rustc --edition=2024 --test kernel/src/taskbar.rs -o $(OUT)/taskbar_tests
@@ -1280,6 +1280,8 @@ test:
 	$(OUT)/wolf_settings_tests
 	rustc --edition=2024 --test kernel/src/launcher.rs -o $(OUT)/launcher_tests
 	$(OUT)/launcher_tests
+	rustc --edition=2024 --test kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
+	$(OUT)/wolf_files_tests --skip wolffs::
 	rustc --edition=2024 --test kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests
 	rustc --edition=2024 --test kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
