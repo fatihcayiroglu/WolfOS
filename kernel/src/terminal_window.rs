@@ -77,14 +77,39 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         pixels: &'a mut [u32],
         layout: Layout,
     ) -> Result<Self, Error> {
-        Self::open_grid(desktop, id, x, y, pixels, layout, COLS, ROWS)
+        if pixels.len() < Self::PIXELS {
+            return Err(Error::InvalidImage);
+        }
+        // Opaque from the start: the background colour, then the first frame.
+        pixels[..Self::PIXELS].fill(PALETTE[usize::from(DEFAULT_BG)]);
+        desktop.add_editable(id, x, y, Self::WIDTH, Self::HEIGHT, pixels, true)?;
+        let mut window = Self {
+            id,
+            term: Terminal::new(),
+            renderer: Renderer::default(),
+            keys: Keymap::new(layout),
+        };
+        window.redraw(desktop)?;
+        Ok(window)
     }
 
-    /// Like [`open`](Self::open), using a `cols` x `rows` part of the
-    /// grid from the start; the buffer still holds the whole grid, so the
-    /// window can later grow to it. `InvalidImage` for a size the
-    /// terminal can't take.
-    pub fn open_grid<'a, const N: usize>(
+    /// A window on no desktop yet, built at compile time: a large one can
+    /// sit in a static and be opened there with
+    /// [`open_in_place`](Self::open_in_place), never passing through the
+    /// stack, which is 128 KiB at boot.
+    #[cfg(any(test, wolfos_desktop))]
+    pub const fn closed(layout: Layout) -> Self {
+        Self { id: 0, term: Terminal::new(), renderer: Renderer::new(), keys: Keymap::new(layout) }
+    }
+
+    /// Like [`open`](Self::open), in place and using a `cols` x `rows`
+    /// part of the grid from the start; the buffer still holds the whole
+    /// grid, so the window can later grow to it. The terminal starts
+    /// afresh. `InvalidImage` for a size the terminal can't take.
+    #[cfg(any(test, wolfos_desktop))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_in_place<'a, const N: usize>(
+        &mut self,
         desktop: &mut Compositor<'a, N>,
         id: u32,
         x: i32,
@@ -93,27 +118,21 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         layout: Layout,
         cols: usize,
         rows: usize,
-    ) -> Result<Self, Error> {
-        if pixels.len() < Self::PIXELS {
-            return Err(Error::InvalidImage);
-        }
-        let mut term = Terminal::new();
-        if !term.resize(cols, rows) {
+    ) -> Result<(), Error> {
+        if pixels.len() < Self::PIXELS || !(2..=COLS).contains(&cols) || !(2..=ROWS).contains(&rows) {
             return Err(Error::InvalidImage);
         }
         let (width, height) = ((cols * CELL_W) as u32, (rows * CELL_H) as u32);
         let size = width as usize * height as usize;
-        // Opaque from the start: the background colour, then the first frame.
         pixels[..size].fill(PALETTE[usize::from(DEFAULT_BG)]);
         desktop.add_editable(id, x, y, width, height, pixels, true)?;
-        let mut window = Self {
-            id,
-            term,
-            renderer: Renderer::default(),
-            keys: Keymap::new(layout),
-        };
-        window.redraw(desktop)?;
-        Ok(window)
+        self.id = id;
+        self.term.reset();
+        let sized = self.term.resize(cols, rows);
+        debug_assert!(sized, "checked above");
+        self.renderer = Renderer::default();
+        self.keys = Keymap::new(layout);
+        self.redraw(desktop)
     }
 
     #[cfg(test)]
@@ -712,6 +731,10 @@ pub mod desk {
         pub settings_frame: &'a mut [u32],
         pub taskbar: &'a mut [u32],
         pub launcher: &'a mut [u32],
+        /// WolfTerminal's window, tens of KiB: the caller keeps it off the
+        /// boot stack (in a static built with `Term::closed`) and the desk
+        /// opens it in place.
+        pub terminal_window: &'a mut Term,
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -736,7 +759,7 @@ pub mod desk {
     pub struct Desk<'a> {
         desktop: Compositor<'a, 11>,
         status: Status,
-        term: Term,
+        term: &'a mut Term,
         monitor: Monitor,
         settings_window: SettingsWindow,
         settings: Settings,
@@ -841,6 +864,9 @@ pub mod desk {
         /// The status bar at the top, the terminal centred below it and
         /// the monitor at the right, each application in its frame, the
         /// terminal on top and focused. Nothing is composed yet.
+        // Out of line: its temporaries are large, and inlined into the
+        // session they would stay on the boot stack for good.
+        #[inline(never)]
         pub fn open(width: u32, height: u32, buffers: Buffers<'a>) -> Result<Self, DeskError> {
             if size(width.into(), height.into()) != Some((width, height)) {
                 return Err(DeskError::Screen);
@@ -855,6 +881,7 @@ pub mod desk {
                 settings_frame,
                 taskbar: bar,
                 launcher: menu_pixels,
+                terminal_window,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -894,7 +921,7 @@ pub mod desk {
             let tx = ((width - tw) / 2) as i32;
             let ty = (BELOW_STATUS + (work - th) / 2) as i32;
             desktop.add_editable(TERMINAL_ID + FRAME, tx, ty, tw, th, terminal_frame, true)?;
-            let term = Term::open_grid(
+            terminal_window.open_in_place(
                 &mut desktop,
                 TERMINAL_ID,
                 tx + OFFSET.0,
@@ -904,6 +931,7 @@ pub mod desk {
                 COLS,
                 ROWS,
             )?;
+            let term = terminal_window;
             desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
             desktop.focus(TERMINAL_ID)?;
             desktop.raise(TASKBAR_ID)?;
@@ -1715,6 +1743,7 @@ pub mod desk {
             settings_frame: Vec<u32>,
             taskbar: Vec<u32>,
             launcher: Vec<u32>,
+            terminal_window: Box<Term>,
         }
 
         fn bufs() -> Bufs {
@@ -1729,6 +1758,7 @@ pub mod desk {
                 settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
                 taskbar: vec![0; TASKBAR_PIXELS],
                 launcher: vec![0; LAUNCHER_PIXELS],
+                terminal_window: Box::new(Term::closed(Layout::TurkishQ)),
             }
         }
 
@@ -1748,6 +1778,7 @@ pub mod desk {
                         settings_frame: &mut $b.settings_frame,
                         taskbar: &mut $b.taskbar,
                         launcher: &mut $b.launcher,
+                        terminal_window: &mut $b.terminal_window,
                     },
                 )
             };
@@ -2319,11 +2350,12 @@ pub mod desk {
 
         #[test]
         fn the_desk_fits_comfortably_on_the_kernel_stack() {
-            // The session keeps the desk on the 128 KiB boot stack; the
-            // largest terminal grid must leave most of it free.
+            // The session keeps the desk on the 128 KiB boot stack.
+            // WolfTerminal's window, tens of KiB at the largest grid, lives
+            // in the caller's static instead (`Buffers::terminal_window`).
             let size = core::mem::size_of::<Desk<'static>>();
-            eprintln!("Desk is {size} bytes");
-            assert!(size <= 48 * 1024, "{size}");
+            assert!(core::mem::size_of::<Term>() > 24 * 1024);
+            assert!(size <= 16 * 1024, "{size}");
         }
 
         #[test]

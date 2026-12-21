@@ -158,7 +158,7 @@ impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
 impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 64);
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         let () = Self::VALID;
         let cursor = Cursor {
             row: 0,
@@ -187,12 +187,41 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         }
     }
 
-    fn all_rows(rows: usize) -> u64 {
+    const fn all_rows(rows: usize) -> u64 {
         if rows == 64 {
             u64::MAX
         } else {
             (1u64 << rows) - 1
         }
+    }
+
+    /// RIS (`ESC c`): everything as `new` leaves it, in place, keeping the
+    /// grid in use. In place, because a whole new terminal would be built
+    /// on the stack first, and the desktop's is tens of KiB.
+    pub fn reset(&mut self) {
+        let rows = self.rows;
+        for line in self.cells.iter_mut() {
+            line.fill(BLANK);
+        }
+        let cursor = Cursor {
+            row: 0,
+            col: 0,
+            pen: BLANK,
+            pending_wrap: false,
+        };
+        self.cursor = cursor;
+        self.saved = cursor;
+        (self.top, self.bottom) = (0, rows - 1);
+        self.cursor_visible = true;
+        self.application_cursor = false;
+        self.state = State::Ground;
+        self.params = [0; MAX_PARAMS];
+        self.count = 0;
+        self.private = false;
+        self.utf8_left = 0;
+        self.utf8_value = 0;
+        self.utf8_len = 0;
+        self.dirty = Self::all_rows(rows);
     }
 
     /// Columns and rows in use.
@@ -458,11 +487,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
                 self.cursor.col = 0;
                 self.line_feed();
             }
-            b'c' => {
-                let (cols, rows) = self.size();
-                *self = Self::new();
-                self.resize(cols, rows);
-            }
+            b'c' => self.reset(),
             // An intermediate byte: wait for the final one, then drop both.
             0x20..=0x2f => self.state = State::EscapeIgnore,
             _ => {}
@@ -972,6 +997,30 @@ mod tests {
         assert!(!t.application_cursor());
         t.feed(b"\x1bc");
         assert_eq!((rows(&t)[1].as_str(), t.cursor()), ("          ", (0, 0)));
+    }
+
+    #[test]
+    fn reset_in_place_leaves_what_a_new_terminal_has_at_the_same_size() {
+        let mut t = T::new();
+        assert!(t.resize(8, 3));
+        t.feed("\x1b[2;3r\x1b[31;44mab\x1b7\x1b[?25l\x1b[?1h\x1b[5;9".as_bytes());
+        t.feed(&[0xe2, 0x82]);
+        t.feed(b"\x1bc");
+        let mut fresh = T::new();
+        assert!(fresh.resize(8, 3));
+        assert_eq!(t.size(), fresh.size());
+        assert_eq!(t.cells, fresh.cells);
+        assert_eq!((t.cursor, t.saved), (fresh.cursor, fresh.saved));
+        assert_eq!((t.top, t.bottom), (fresh.top, fresh.bottom));
+        assert_eq!((t.cursor_visible, t.application_cursor), (true, false));
+        assert!(matches!(t.state, State::Ground));
+        assert_eq!((t.params, t.count, t.private), (fresh.params, fresh.count, fresh.private));
+        assert_eq!((t.utf8_left, t.utf8_value, t.utf8_len), (0, 0, 0));
+        assert_eq!(t.take_dirty(), fresh.take_dirty());
+        // And it reads on as a new one does.
+        t.feed(b"a\x1b[2Cx");
+        fresh.feed(b"a\x1b[2Cx");
+        assert_eq!(rows(&t), rows(&fresh));
     }
 
     #[test]

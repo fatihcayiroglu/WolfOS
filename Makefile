@@ -391,6 +391,9 @@ ps2-graphics-edit-smoke:
 .PHONY: desktop-session-smoke
 desktop-session-smoke:
 	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_kernel_stack_frames.py
+	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
+	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 
 .PHONY: ps2-desktop-terminal-smoke

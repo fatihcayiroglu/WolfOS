@@ -42,6 +42,7 @@ struct Buffers {
     settings_frame: [u32; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [u32; desk::TASKBAR_PIXELS],
     launcher: [u32; desk::LAUNCHER_PIXELS],
+    terminal_window: desk::Term,
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -55,6 +56,7 @@ static mut BUFFERS: Buffers = Buffers {
     settings_frame: [0; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [0; desk::TASKBAR_PIXELS],
     launcher: [0; desk::LAUNCHER_PIXELS],
+    terminal_window: desk::Term::closed(crate::hid_keymap::Layout::TurkishQ),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -293,6 +295,7 @@ pub fn run(boot: Boot) -> ! {
         settings_frame: &mut buffers.settings_frame,
         taskbar: &mut buffers.taskbar,
         launcher: &mut buffers.launcher,
+        terminal_window: &mut buffers.terminal_window,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,

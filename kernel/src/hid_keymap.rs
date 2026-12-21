@@ -255,7 +255,7 @@ fn circumflex(c: char) -> Option<char> {
 }
 
 impl Keymap {
-    pub fn new(layout: Layout) -> Self {
+    pub const fn new(layout: Layout) -> Self {
         Self {
             layout,
             held: 0,

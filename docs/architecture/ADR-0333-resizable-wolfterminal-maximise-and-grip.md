@@ -50,8 +50,17 @@ window's size, so the terminal always opened and stayed at 100x40 cells.
 ## Consequences
 
 - WolfTerminal's pixel and frame buffers grow to the largest grid
-  (about 1.7 MB each, static). The desk grows to about 33 KB on the
-  128 KiB boot stack; a host test keeps it under 48 KB.
+  (about 1.7 MB each, static).
+- The largest grid makes WolfTerminal's window about 28 KB. Built or
+  copied on the 128 KiB boot stack it overflowed into the guard page (a
+  double fault before the desktop showed, caught by the first QEMU run).
+  So the window is built at compile time in the session's static
+  (`TerminalWindow::closed`, a const constructor) and opened there in place
+  (`open_in_place`); the desk only borrows it and stays about 7 KB (a host
+  test keeps it under 16 KB). `ESC c` resets the terminal in place instead
+  of building a new one. `scripts/kernel_stack_frames.py` reads the normal
+  kernel's disassembly and fails the desktop-session step when any
+  function needs more than a 32 KiB stack frame.
 - Text is not reflowed on resize; a line cut by a narrower grid stays cut.
 - Window frames other than WolfTerminal's are unchanged.
 - Evidence is host tests and QEMU only; nothing here is validated on
