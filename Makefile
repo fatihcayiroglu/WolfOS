@@ -1283,7 +1283,7 @@ test:
 	rustc --edition=2024 --test kernel/src/wolf_files.rs -o $(OUT)/wolf_files_tests
 	$(OUT)/wolf_files_tests --skip wolffs::
 	rustc --edition=2024 --test kernel/src/wolf_editor.rs -o $(OUT)/wolf_editor_tests
-	$(OUT)/wolf_editor_tests
+	$(OUT)/wolf_editor_tests --skip unicode_width::
 	rustc --edition=2024 --test kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests
 	rustc --edition=2024 --test kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests

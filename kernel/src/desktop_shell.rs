@@ -531,7 +531,7 @@ impl Shell {
                     "Latin: İstanbul, français, Español\r\n",
                     "Unsupported glyphs: 漢 😀\r\n",
                 ).as_bytes());
-                reply.put(b"One scalar per cell; no wide cells or shaping yet.\r\n");
+                reply.put(b"Wide characters take two cells; no CJK glyphs or shaping yet.\r\n");
                 return;
             }
             b"layout tr" if !self.overflow => {

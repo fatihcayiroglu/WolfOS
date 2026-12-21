@@ -9,6 +9,14 @@
 //! over the path and the text, and the caller writes them in one WolfFS
 //! transaction. Pure: no devices, no allocation.
 
+#[cfg(test)]
+#[path = "unicode_width.rs"]
+mod unicode_width;
+#[cfg(not(test))]
+use crate::unicode_width;
+
+use unicode_width::is_combining;
+
 /// The most text one file can hold in the editor.
 pub const TEXT_BYTES: usize = 8192;
 /// The clipboard's size.
@@ -533,15 +541,20 @@ impl Editor {
                 let mut shown = 0;
                 let mut at = start;
                 let mut inverse = false;
-                while at < end && shown < cols {
+                while at < end {
                     let next = self.next(at);
+                    // A wide character that would not fit ends the row.
+                    let width = chars(&self.text[at..next]);
+                    if shown + width > cols {
+                        break;
+                    }
                     let selected = selection.is_some_and(|(s, e)| at >= s && at < e);
                     if selected != inverse {
                         w.put(if selected { b"\x1b[7m" } else { b"\x1b[m" })?;
                         inverse = selected;
                     }
                     w.put(&self.text[at..next])?;
-                    shown += 1;
+                    shown += width;
                     at = next;
                 }
                 if inverse {
@@ -587,15 +600,11 @@ impl Default for Editor {
     }
 }
 
-/// Cells `bytes` take in the terminal: one per character, none for a
-/// combining mark, which joins the character before it.
+/// Cells `bytes` take in the terminal: none for a combining mark, which
+/// joins the character before it, two for a wide character, one for the
+/// rest (`unicode_width`, as the terminal counts them).
 fn chars(bytes: &[u8]) -> usize {
-    core::str::from_utf8(bytes).map_or(0, |text| text.chars().filter(|&c| !is_combining(c)).count())
-}
-
-/// Combining marks, as the terminal takes them (no cell of their own).
-const fn is_combining(ch: char) -> bool {
-    matches!(ch as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+    core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
 }
 
 struct Writer<'o> {
@@ -878,5 +887,24 @@ mod tests {
         assert_eq!(text(&e), "!x");
         typed(&mut e, &[END, b"a\xcc\x88", b"\x7f"]);
         assert_eq!(text(&e), "!x");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns_and_never_split_at_the_edge() {
+        let mut e = editor("漢字x");
+        typed(&mut e, &[END]);
+        let mut out = [0u8; 4096];
+        let n = e.render(20, 4, &mut out).unwrap();
+        // Two wide characters and x: the cursor is in column 6.
+        assert!(core::str::from_utf8(&out[..n]).unwrap().ends_with("\x1b[2;6H\x1b[?25h"));
+        // Five columns hold 漢字x, four only 漢字, three only 漢.
+        let n = e.render(5, 4, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("\x1b[2;1H漢字x"));
+        let n = e.render(4, 4, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[2;1H漢字\x1b[") && !shown.contains("漢字x"), "{shown:?}");
+        let n = e.render(3, 4, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[2;1H漢\x1b[") && !shown.contains("字"), "{shown:?}");
     }
 }

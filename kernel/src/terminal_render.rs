@@ -484,7 +484,8 @@ pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
 
 fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor: bool) {
     let (fg, bg) = colours(cell, cursor);
-    let rows = unicode_glyph(cell.ch());
+    // A wide character's second cell is drawn blank, in its colours.
+    let rows = if cell.ch() == terminal::WIDE_TAIL { [0; GLYPH_ROWS] } else { unicode_glyph(cell.ch()) };
     let underline = cell.attrs() & UNDERLINE != 0;
     for y in 0..CELL_H {
         let line = (row * CELL_H + y) * target.pitch + col * CELL_W;
@@ -724,10 +725,16 @@ mod tests {
             }
             assert_eq!(read_cell(&pixels, 0, col, PALETTE[7]), expected);
         }
+        // Wide characters take two cells: no glyph yet, then a blank. In
+        // the last of the 8 columns 😀 has no room: it wraps, the column
+        // left blank.
         assert_eq!(term.cell(0, 5).ch(), '漢');
-        assert_eq!(term.cell(0, 6).ch(), '😀');
+        assert_eq!(term.cell(0, 7).ch(), ' ');
+        assert_eq!(term.cell(1, 0).ch(), '😀');
         assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
-        assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), [0; CELL_H]);
+        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 1, 1, PALETTE[7]), [0; CELL_H]);
     }
 
     #[test]
