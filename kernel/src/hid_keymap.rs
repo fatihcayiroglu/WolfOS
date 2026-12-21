@@ -273,10 +273,12 @@ impl Keymap {
     }
 
     /// Whether a dead key is waiting for the next key.
+    #[cfg(test)]
     pub fn dead_key(&self) -> bool {
         self.dead
     }
 
+    #[cfg(test)]
     pub fn layout(&self) -> Layout {
         self.layout
     }
@@ -287,10 +289,12 @@ impl Keymap {
         self.pending = None;
     }
 
+    #[cfg(test)]
     pub fn caps_lock(&self) -> bool {
         self.caps_lock
     }
 
+    #[cfg(test)]
     pub fn num_lock(&self) -> bool {
         self.num_lock
     }

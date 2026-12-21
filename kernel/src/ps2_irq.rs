@@ -1,5 +1,6 @@
-//! Isolated real IRQ1 i8042 → bounded SPSC queue acceptance path for QEMU.
-//! PIC IRQ0 and all slave IRQs stay masked. Handler never renders/decodes,
+//! Real IRQ1 (and, for the desktop, IRQ12) i8042 → bounded SPSC queues.
+//! PIC IRQ0 stays masked, and every slave IRQ but the desktop's IRQ12.
+//! Handlers never render/decode,
 //! logs, allocates, locks, changes device config or calls shell commands.
 //! Experimental BSP-only legacy PC; not a production PS/2/USB driver.
 
@@ -27,10 +28,23 @@ const SLAVE_DATA: u16 = 0xa1;
 // The adversarial QEMU flavor alone uses eight slots to force backpressure.
 #[cfg(feature = "ps2-graphics-overflow-smoke")]
 static SCANCODES: ScancodeQueue<8> = ScancodeQueue::new();
-#[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+#[cfg(not(any(feature = "ps2-graphics-overflow-smoke", wolfos_desktop)))]
 static SCANCODES: ScancodeQueue<64> = ScancodeQueue::new();
+// The desktop composes whole windows between reads, so it keeps more.
+#[cfg(wolfos_desktop)]
+static SCANCODES: ScancodeQueue<256> = ScancodeQueue::new();
 static IRQS: AtomicUsize = AtomicUsize::new(0);
 static EOIS: AtomicUsize = AtomicUsize::new(0);
+
+/// The mouse's IRQ12 arrives through the slave PIC, remapped at 0x28.
+#[cfg(wolfos_desktop)]
+pub const AUX_VECTOR: u8 = 0x2c;
+#[cfg(wolfos_desktop)]
+static AUX: ScancodeQueue<512> = ScancodeQueue::new();
+#[cfg(wolfos_desktop)]
+static AUX_IRQS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(wolfos_desktop)]
+static AUX_EOIS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
 #[inline]
@@ -42,8 +56,29 @@ fn outb(port: u16, value: u8) {
 #[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
 fn wait_io() { outb(0x80, 0); }
 
+/// The desktop drains bytes from either port into that port's queue, so
+/// a mouse byte found by the keyboard's IRQ is kept, not thrown away.
+#[cfg(wolfos_desktop)]
+fn drain_either() {
+    use crate::ps2_keyboard::{Port, read_either_checked};
+    match read_either_checked() {
+        Ok(Some((Port::Keyboard, scan))) => {
+            SCANCODES.push(scan);
+        }
+        Ok(Some((Port::Aux, byte))) => {
+            AUX.push(byte);
+        }
+        Ok(None) => {}
+        Err(Port::Keyboard) => SCANCODES.poison(),
+        Err(Port::Aux) => AUX.poison(),
+    }
+}
+
 pub extern "x86-interrupt" fn irq1(_frame: InterruptStackFrame) {
     IRQS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(wolfos_desktop)]
+    drain_either();
+    #[cfg(not(wolfos_desktop))]
     match crate::ps2_keyboard::read_scancode_checked() {
         Ok(Some(scan)) => {
             // Losing even a break code can corrupt modifier state. The queue
@@ -81,9 +116,32 @@ fn serial_fail_and_halt() -> ! {
     crate::halt_forever();
 }
 
+/// The mouse's IRQ12: the slave PIC's line 4, acknowledged on both PICs.
+#[cfg(wolfos_desktop)]
+pub extern "x86-interrupt" fn irq12(_frame: InterruptStackFrame) {
+    AUX_IRQS.fetch_add(1, Ordering::Relaxed);
+    drain_either();
+    outb(SLAVE_COMMAND, 0x20);
+    outb(MASTER_COMMAND, 0x20);
+    AUX_EOIS.fetch_add(1, Ordering::Release);
+}
+
 /// Called once on BSP after its IDT already contains our IRQ1 vector.
 #[cfg(not(feature = "ps2-graphics-ioapic-smoke"))]
 pub fn start() {
+    // Master IRQ1 only (bit 1 cleared); the slave stays fully masked.
+    program_pics(0xfd, 0xff);
+}
+
+/// As `start`, and the mouse too: master IRQ1 and the IRQ2 cascade,
+/// slave IRQ12. The IDT must already hold `AUX_VECTOR`.
+#[cfg(wolfos_desktop)]
+pub fn start_with_aux() {
+    program_pics(0xf9, 0xef);
+}
+
+#[cfg(not(feature = "ps2-graphics-ioapic-smoke"))]
+fn program_pics(master_mask: u8, slave_mask: u8) {
     x86_64::instructions::interrupts::disable();
     // Reinitialize legacy PICs while masked. Use existing QEMU timer-smoke
     // remap (master 0x20, slave 0x28) but unmask IRQ1 ONLY.
@@ -97,14 +155,32 @@ pub fn start() {
     outb(SLAVE_DATA, 0x02); wait_io();
     outb(MASTER_DATA, 0x01); wait_io();
     outb(SLAVE_DATA, 0x01); wait_io();
-    outb(SLAVE_DATA, 0xff);
-    outb(MASTER_DATA, 0xfd); // master IRQ1 only (bit 1 cleared)
+    outb(SLAVE_DATA, slave_mask);
+    outb(MASTER_DATA, master_mask);
     x86_64::instructions::interrupts::enable();
 }
 
 /// Read by foreground only; no PS/2 0x60/0x64 polling outside the handler.
 pub fn take() -> Result<Option<u8>, ()> {
     SCANCODES.pop()
+}
+
+/// The mouse's bytes, as `take` gives the keyboard's.
+#[cfg(wolfos_desktop)]
+pub fn take_aux() -> Result<Option<u8>, ()> {
+    AUX.pop()
+}
+
+/// IRQ12 count, its acknowledgements, bytes the full queue refused and
+/// whether a lost byte stopped the mouse.
+#[cfg(wolfos_desktop)]
+pub fn aux_evidence() -> (usize, usize, usize, bool) {
+    (
+        AUX_IRQS.load(Ordering::Acquire),
+        AUX_EOIS.load(Ordering::Acquire),
+        AUX.dropped(),
+        AUX.poisoned(),
+    )
 }
 
 pub fn evidence() -> (usize, usize, usize, bool) {

@@ -185,6 +185,7 @@ impl Set1 {
     }
 
     /// Forget a half-received sequence, as after lost input.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.state = State::Ready;
     }

@@ -221,7 +221,7 @@ use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, MpRequest,
 mod serial;
 mod framebuffer_text;
 mod framebuffer_console;
-#[cfg(any(test, feature = "serial-shell", feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
+#[cfg(any(test, feature = "serial-shell", feature = "ps2-graphics-demo", feature = "xhci-smoke", wolfos_desktop))]
 mod shell_command;
 // WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
 mod boot_image_check;
@@ -237,9 +237,9 @@ mod recovery_data;
 mod wolffs;
 // The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
 mod vfs_data;
-#[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke"))]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 // The live desktop flavor uses only the IRQ path's checked byte read.
-#[cfg_attr(not(feature = "ps2-graphics-demo"), allow(dead_code, unused_imports))]
+#[cfg_attr(not(any(feature = "ps2-graphics-demo", wolfos_desktop)), allow(dead_code, unused_imports))]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_graphics_demo;
@@ -247,10 +247,20 @@ mod ps2_graphics_demo;
 mod graphical_diagnostics;
 #[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod graphical_line_editor;
-#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_scancode_queue;
-#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_irq;
+// PS/2 mouse packets and the i8042 auxiliary-port setup (ADR-0328).
+#[cfg(any(test, wolfos_desktop))]
+mod ps2_mouse;
+// The normal boot's desktop and the pieces only it uses (ADR-0328).
+#[cfg(wolfos_desktop)]
+mod desktop_session;
+#[cfg(any(test, wolfos_desktop))]
+mod desktop_shell;
+#[cfg(any(test, wolfos_desktop))]
+mod desktop_cursor;
 #[cfg(feature = "serial-shell")]
 mod serial_shell;
 mod cpu;
@@ -623,14 +633,19 @@ mod driver_boot_admission;
 mod display_mode_policy;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_scale;
-// WolfTerminal core; host-tested, no caller yet.
-#[allow(dead_code)]
+// WolfTerminal core and its renderer: the desktop's terminal window, and
+// the terminal flavors. Those flavors use only part of it, so the old
+// module-wide allowance stays for them alone (ADR-0328).
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal;
-#[allow(dead_code)]
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_render;
 // Keyboard encoding for the terminal: key presses to the bytes a program
-// reads. Host-tested; used once the terminal has a live keyboard.
-#[allow(dead_code)]
+// reads.
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
@@ -745,24 +760,28 @@ mod qemu_vbe_mode_rollback_contract;
 mod qemu_vbe_mode_rollback_smoke;
 #[cfg(any(test, feature = "qemu-stdvga-software-queue-smoke"))]
 mod gpu_sw_queue_contract;
-// WolfGFX software reference rasterizer; host-tested, no caller yet.
+// WolfGFX software reference rasterizer, under the compositor.
 mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-raster-smoke")]
 mod gfx_raster_smoke;
-// WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
+// WolfDisplay reference compositor over gfx_raster.
 mod compositor;
-// WolfDesktop input routing over the compositor; host-tested, no caller yet.
-#[allow(dead_code)]
+// WolfDesktop input routing over the compositor.
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod desktop_input;
-// Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
-#[allow(dead_code)]
+// Keyboard layouts (US, Turkish Q) from HID usages.
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod hid_keymap;
 // PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
-// layouts as USB; host-tested, no caller yet.
-#[allow(dead_code)]
+// layouts as USB.
+#[cfg(any(wolfos_desktop, feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod ps2_set1_hid;
-// WolfTerminal as an editable desktop window; host-tested, no caller yet.
-#[allow(dead_code)]
+// WolfTerminal as an editable desktop window, and the desktop around it.
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_window;
 #[cfg(feature = "qemu-stdvga-compositor-smoke")]
 mod compositor_smoke;
@@ -2079,6 +2098,30 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "ps2-graphics-demo")]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 
+    // The normal boot ends in the desktop, typed on the PS/2 keyboard and
+    // pointed at with the PS/2 mouse (ADR-0328). The FADT and \_S5 are read
+    // once here, so `poweroff` and `reboot` never walk ACPI tables later.
+    #[cfg(wolfos_desktop)]
+    {
+        let power = match acpi_walk::power_plan(acpi_info, hhdm.offset, entries) {
+            Ok(plan) => Some(plan),
+            Err(reason) => {
+                serial::write_fmt(format_args!("WOLFOS_ACPI_POWER_UNAVAILABLE reason={reason}\n"));
+                None
+            }
+        };
+        desktop_session::run(desktop_session::Boot {
+            framebuffer: fb.address().cast::<u8>(),
+            width: fb.width,
+            height: fb.height,
+            pitch: fb.pitch,
+            shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+            cpus: mp.cpus().len(),
+            pci: pci_summary,
+            power,
+        });
+    }
+
     #[cfg(feature = "serial-shell")]
     {
         // Read the FADT and \_S5 once at boot, so `poweroff` and `reboot`
@@ -2141,7 +2184,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "smoke-exit")]
     serial::qemu_exit_success();
 
-    #[cfg(not(feature = "smoke-exit"))]
+    #[cfg(not(any(feature = "smoke-exit", wolfos_desktop)))]
     halt_forever()
 }
 

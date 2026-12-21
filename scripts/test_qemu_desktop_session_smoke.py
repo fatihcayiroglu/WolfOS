@@ -1,0 +1,138 @@
+"""Strict evidence tests for the normal boot's desktop session smoke."""
+import unittest
+
+from qemu_desktop_session_smoke import (
+    ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, STATUS_Y, check_screen, plan, ppm, ready, validate,
+)
+
+READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 "
+              "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
+INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=30 keyboard_eois=30 keyboard_dropped=0 keyboard_lost=0 "
+              "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
+SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
+
+
+def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None):
+    rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_BOOT_OK", ready_line]
+    rows += events if events is not None else [
+        "WOLFOS_DESKTOP_COMMAND name=mem",
+        "WOLFOS_DESKTOP_FOCUS window=1",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
+        "WOLFOS_DESKTOP_COMMAND name=poweroff",
+    ]
+    rows.append(input_line)
+    rows += tail if tail is not None else ["WOLFOS_ACPI_POWEROFF pm1a_before=0x0001 sci_en=1 os_enabled=1 pm1a_write=0x2001"]
+    return "\r\n".join(rows) + "\r\n"
+
+
+def image(width=1024, height=768, paint=None):
+    pixels = bytearray(bytes(BACKGROUND) * (width * height))
+
+    def put(x, y, rgb):
+        i = (y * width + x) * 3
+        pixels[i:i + 3] = bytes(rgb)
+
+    # The arrow at the dragged pointer: centre (400, 300) + DRAG.
+    x, y = 112 + 400 + DRAG[0], 84 + 300 + DRAG[1]
+    put(x, y, ARROW_OUTLINE)
+    put(x + 1, y + 2, ARROW_FILL)
+    if paint:
+        paint(put)
+    return b"P6\n# WolfOS test\n%d %d\n255\n" % (width, height) + bytes(pixels)
+
+
+class DesktopSessionEvidenceTests(unittest.TestCase):
+    def test_realistic_success(self):
+        summary = validate(log(), SHUTDOWN, 0)
+        self.assertIn("terminal dragged to 60,100", summary)
+
+    def test_ready_line_is_parsed_and_strict(self):
+        r = ready(log())
+        self.assertEqual((r.width, r.height, r.x0, r.y0, r.tx, r.ty), (800, 600, 112, 84, 100, 116))
+        for bad in (READY_LINE.replace("pointer=ps2-irq12", "pointer=none"),
+                    READY_LINE.replace("layout=tr-q", "layout=us"),
+                    READY_LINE.replace("focus=terminal", "focus=none"),
+                    READY_LINE + " extra=1"):
+            with self.assertRaises(ValueError):
+                validate(log(ready_line=bad), SHUTDOWN, 0)
+
+    def test_the_plan_clicks_the_bar_then_the_terminal(self):
+        r = ready(log())
+        self.assertEqual(plan(r), [("status", 0, STATUS_Y - 300), ("terminal", 0, 300 - STATUS_Y)])
+
+    def test_every_event_is_required_in_order(self):
+        events = [
+            "WOLFOS_DESKTOP_COMMAND name=mem",
+            "WOLFOS_DESKTOP_FOCUS window=1",
+            "WOLFOS_DESKTOP_FOCUS window=2",
+            "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
+            "WOLFOS_DESKTOP_COMMAND name=poweroff",
+        ]
+        for n in range(len(events)):
+            with self.assertRaises(ValueError):
+                validate(log(events=events[:n] + events[n + 1:]), SHUTDOWN, 0)
+        with self.assertRaises(ValueError):
+            validate(log(events=[events[1], events[0]] + events[2:]), SHUTDOWN, 0)
+        moved_elsewhere = events[:3] + ["WOLFOS_DESKTOP_MOVED window=2 x=61 y=100"] + events[4:]
+        with self.assertRaises(ValueError):
+            validate(log(events=moved_elsewhere), SHUTDOWN, 0)
+
+    def test_failure_lines_fail(self):
+        for flag in ("WOLFOS_PANIC: boom", "WOLFOS_DESKTOP_INPUT_LOST device=mouse",
+                     "WOLFOS_DESKTOP_ERROR stage=key reason=screen",
+                     "WOLFOS_DESKTOP_POWEROFF_FAIL reason=no_fadt",
+                     "WOLFOS_DESKTOP_POINTER_UNAVAILABLE reason=no_mouse_reply"):
+            with self.assertRaises(ValueError):
+                validate(log(tail=[flag]), SHUTDOWN, 0)
+
+    def test_input_counts_must_balance(self):
+        for old, new in (("keyboard_eois=30", "keyboard_eois=29"),
+                         ("keyboard_irqs=30 keyboard_eois=30", "keyboard_irqs=20 keyboard_eois=20"),
+                         ("keyboard_dropped=0", "keyboard_dropped=1"),
+                         ("mouse_eois=33", "mouse_eois=32"),
+                         ("mouse_irqs=33 mouse_eois=33", "mouse_irqs=12 mouse_eois=12"),
+                         ("mouse_lost=0", "mouse_lost=1"),
+                         ("mouse_resync=0", "mouse_resync=2"),
+                         ("mouse_overflow=0", "mouse_overflow=1")):
+            with self.assertRaises(ValueError, msg=new):
+                validate(log(input_line=INPUT_LINE.replace(old, new)), SHUTDOWN, 0)
+
+    def test_qemu_must_stop_by_guest_shutdown(self):
+        with self.assertRaises(ValueError):
+            validate(log(), [], 0)
+        with self.assertRaises(ValueError):
+            validate(log(), [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-reset"}}], 0)
+        with self.assertRaises(ValueError):
+            validate(log(), SHUTDOWN + [{"event": "RESET"}], 0)
+        with self.assertRaises(ValueError):
+            validate(log(), SHUTDOWN, 1)
+        with self.assertRaises(ValueError):
+            validate(log(tail=[]), SHUTDOWN, 0)
+
+    def test_screendump_checks(self):
+        r = ready(log())
+        self.assertIn("arrow at 360,284", check_screen(image(), r))
+        no_arrow = image(paint=lambda put: put(112 + 360, 84 + 284, BACKGROUND))
+        with self.assertRaises(ValueError):
+            check_screen(no_arrow, r)
+        corner = image(paint=lambda put: put(112 + 100 + 599, 84 + 116 + 399, (0, 0, 0)))
+        with self.assertRaises(ValueError):
+            check_screen(corner, r)
+        border = image(paint=lambda put: put(0, 0, (0, 0, 0)))
+        with self.assertRaises(ValueError):
+            check_screen(border, r)
+        with self.assertRaises(ValueError):
+            check_screen(image(width=640, height=480), r)
+
+    def test_ppm_parsing(self):
+        width, height, pixels = ppm(b"P6 2 1 255\n" + bytes(6))
+        self.assertEqual((width, height, len(pixels)), (2, 1, 6))
+        with self.assertRaises(ValueError):
+            ppm(b"P6 2 1 65535\n" + bytes(12))
+        with self.assertRaises(ValueError):
+            ppm(b"P6 2 1 255\n" + bytes(5))
+
+
+if __name__ == "__main__":
+    unittest.main()

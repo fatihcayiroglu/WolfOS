@@ -24,6 +24,16 @@ fn nm_symbol(output: &str, name: &str) -> u64 {
 }
 
 fn main() {
+    // The normal flavor, built without features, ends its boot in the
+    // desktop; every feature flavor keeps its own ending.
+    println!("cargo::rustc-check-cfg=cfg(wolfos_desktop)");
+    let flavor = env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy();
+        name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT"
+    });
+    if !flavor {
+        println!("cargo::rustc-cfg=wolfos_desktop");
+    }
     if env::var_os("CARGO_FEATURE_AP_RING3_ELF_SMOKE").is_some() {
         // Separate, independently linked secondary-CPU Ring3 guest.
         // Do not silently reuse the BSP's multi-syscall hello workload.

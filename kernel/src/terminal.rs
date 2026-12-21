@@ -156,6 +156,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     /// A row's characters as ISO-8859-9 bytes.
+    #[cfg(test)]
     pub fn row_text(&self, row: usize) -> [u8; COLS] {
         let mut text = [0u8; COLS];
         for (out, cell) in text.iter_mut().zip(self.cells[row].iter()) {

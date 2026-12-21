@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""The normal WolfOS boot's desktop, used through QEMU's PS/2 keyboard and
+mouse (ADR-0328).
+
+The normal ISO (no features) ends its boot in the desktop. Over QMP this
+script presses real i8042 keys and moves and clicks the emulated PS/2
+mouse, never writing to serial:
+
+1. types `mem` and Enter: the shell must run `mem`;
+2. clicks the status bar, then the terminal: focus must move to the bar
+   and back;
+3. holds Left GUI and drags the terminal 40 pixels left and 16 up: the
+   kernel must report the window at its new corner;
+4. takes a QMP screendump: the arrow must be drawn at the pointer, the
+   terminal's old corner must show the desktop background, and the
+   framebuffer around the desktop too;
+5. types `poweroff` and Enter: the input counts must balance (every IRQ
+   acknowledged, nothing dropped or lost) and QEMU must stop with one
+   guest-shutdown.
+
+This is emulator evidence only: QEMU's i8042, PS/2 mouse and std VGA.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+TIMEOUT = 90.0
+FORBIDDEN = (
+    "WOLFOS_PANIC",
+    "WOLFOS_DESKTOP_UNAVAILABLE",
+    "WOLFOS_DESKTOP_POINTER_UNAVAILABLE",
+    "WOLFOS_DESKTOP_INPUT_LOST",
+    "WOLFOS_DESKTOP_ERROR",
+    "WOLFOS_DESKTOP_POWEROFF_FAIL",
+)
+READY = re.compile(
+    r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) "
+    r"keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal"
+)
+INPUT = re.compile(
+    r"WOLFOS_DESKTOP_INPUT keyboard_irqs=(\d+) keyboard_eois=(\d+) keyboard_dropped=(\d+) "
+    r"keyboard_lost=([01]) mouse_irqs=(\d+) mouse_eois=(\d+) mouse_dropped=(\d+) mouse_lost=([01]) "
+    r"mouse_resync=(\d+) mouse_overflow=(\d+)"
+)
+# The desktop's colours and the arrow, as kernel/src/terminal_window.rs and
+# kernel/src/desktop_cursor.rs define them (0xAARRGGBB without alpha).
+BACKGROUND = (0x1B, 0x24, 0x33)
+ARROW_OUTLINE = (0x00, 0x00, 0x00)
+ARROW_FILL = (0xFF, 0xFF, 0xFF)
+# The status bar is 2 rows of 10-pixel cells, 4 pixels from the top.
+STATUS_Y = 14
+DRAG = (-40, -16)
+
+
+class Ready:
+    def __init__(self, match: re.Match):
+        values = [int(v) for v in match.groups()]
+        self.width, self.height, self.x0, self.y0, self.tx, self.ty = values
+
+    @property
+    def centre(self) -> tuple[int, int]:
+        return self.width // 2, self.height // 2
+
+
+def ready(output: str) -> Ready:
+    rows = [r for r in output.splitlines() if r.startswith("WOLFOS_DESKTOP_READY")]
+    if len(rows) != 1:
+        raise ValueError(f"expected one READY line, got {len(rows)}")
+    match = READY.fullmatch(rows[0].rstrip("\r"))
+    if not match:
+        raise ValueError(f"READY line malformed: {rows[0]!r}")
+    return Ready(match)
+
+
+def plan(r: Ready) -> list[tuple[str, int, int]]:
+    """Pointer targets: the status bar, the terminal, then the drag."""
+    cx, cy = r.centre
+    if not (r.ty + 20 <= cy < r.ty + 380):
+        raise ValueError("the pointer does not start on the terminal")
+    return [("status", 0, STATUS_Y - cy), ("terminal", 0, cy - STATUS_Y)]
+
+
+def validate(output: str, events: list[dict], returncode: int) -> str:
+    """Check the serial log and the QMP events of one run."""
+    for flag in FORBIDDEN:
+        if flag in output:
+            raise ValueError(f"unexpected {flag}")
+    rows = [row.rstrip("\r") for row in output.splitlines()]
+    if rows.count("WOLFOS_BOOT_OK") != 1:
+        raise ValueError("expected one WOLFOS_BOOT_OK")
+    r = ready(output)
+    boot = rows.index("WOLFOS_BOOT_OK")
+    at = next(i for i, row in enumerate(rows) if row.startswith("WOLFOS_DESKTOP_READY"))
+    if not boot < at:
+        raise ValueError("desktop shown before WOLFOS_BOOT_OK")
+    marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
+    expected = [
+        "WOLFOS_DESKTOP_COMMAND name=mem",
+        "WOLFOS_DESKTOP_FOCUS window=1",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
+        "WOLFOS_DESKTOP_COMMAND name=poweroff",
+    ]
+    inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
+    others = [m for m in marks if not m.startswith("WOLFOS_DESKTOP_INPUT ")]
+    if others != expected:
+        raise ValueError(f"desktop events {others} != {expected}")
+    if len(inputs) != 1 or marks[-1] != inputs[0]:
+        raise ValueError("expected one input count line, last")
+    match = INPUT.fullmatch(inputs[0])
+    if not match:
+        raise ValueError(f"input counts malformed: {inputs[0]!r}")
+    kirq, keoi, kdrop, klost, mirq, meoi, mdrop, mlost, resync, overflow = (int(v) for v in match.groups())
+    # mem, Enter, poweroff, Enter, Left GUI: 14 keys, a make and a break
+    # each, so at least 28 keyboard IRQs.
+    if kirq != keoi or kirq < 28 or kdrop or klost:
+        raise ValueError(f"keyboard counts {kirq}/{keoi} dropped={kdrop} lost={klost}")
+    # At least two clicks and three moves, three bytes a packet.
+    if mirq != meoi or mirq < 3 * 7 or mdrop or mlost or resync or overflow:
+        raise ValueError(f"mouse counts {mirq}/{meoi} dropped={mdrop} lost={mlost} resync={resync} overflow={overflow}")
+    if not any(row.startswith("WOLFOS_ACPI_POWEROFF ") for row in rows):
+        raise ValueError("no PM1 write for poweroff")
+    shutdowns = [e for e in events if e.get("event") == "SHUTDOWN"]
+    if len(shutdowns) != 1:
+        raise ValueError(f"expected one QMP SHUTDOWN, got {len(shutdowns)}")
+    data = shutdowns[0].get("data", {})
+    if data.get("guest") is not True or data.get("reason") != "guest-shutdown":
+        raise ValueError(f"VM stopped for another reason: {data}")
+    if any(e.get("event") in ("RESET", "GUEST_PANICKED") for e in events):
+        raise ValueError("VM reset or panicked")
+    if returncode != 0:
+        raise ValueError(f"QEMU exited with {returncode}")
+    return (f"desktop {r.width}x{r.height}: mem ran, focus moved by clicks, terminal dragged to "
+            f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
+
+
+def ppm(data: bytes) -> tuple[int, int, bytes]:
+    """Parse a binary P6 image with maxval 255."""
+    fields: list[bytes] = []
+    i = 0
+    while len(fields) < 4:
+        while data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            i = data.index(b"\n", i) + 1
+            continue
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        fields.append(data[i:j])
+        i = j
+    if fields[0] != b"P6" or fields[3] != b"255":
+        raise ValueError("not a P6 image with maxval 255")
+    width, height = int(fields[1]), int(fields[2])
+    pixels = data[i + 1:]
+    if len(pixels) != width * height * 3:
+        raise ValueError("image size does not match its header")
+    return width, height, pixels
+
+
+def check_screen(image: bytes, r: Ready) -> str:
+    """The arrow at the pointer, the background where the terminal was."""
+    width, height, pixels = ppm(image)
+    if width < r.x0 + r.width or height < r.y0 + r.height:
+        raise ValueError("screendump smaller than the desktop")
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * 3
+        return tuple(pixels[i:i + 3])
+
+    cx, cy = r.centre
+    px, py = cx + DRAG[0], cy + DRAG[1]
+    tip = at(r.x0 + px, r.y0 + py)
+    fill = at(r.x0 + px + 1, r.y0 + py + 2)
+    if tip != ARROW_OUTLINE or fill != ARROW_FILL:
+        raise ValueError(f"no arrow at the pointer: tip={tip} fill={fill}")
+    # The terminal's old bottom-right corner is uncovered by the drag.
+    old = at(r.x0 + r.tx + 599, r.y0 + r.ty + 399)
+    if old != BACKGROUND:
+        raise ValueError(f"old terminal corner shows {old}")
+    if at(r.x0, r.y0 + r.height - 1) != BACKGROUND:
+        raise ValueError("desktop corner is not the background")
+    if r.x0 > 0 and at(0, 0) != BACKGROUND:
+        raise ValueError("framebuffer around the desktop is not the background")
+    return f"screendump {width}x{height}: arrow at {px},{py}, old terminal corner cleared"
+
+
+class Qmp:
+    def __init__(self, path: Path, deadline: float):
+        while True:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self.sock.connect(str(path))
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                self.sock.close()
+                if time.monotonic() > deadline:
+                    raise TimeoutError("QMP socket never appeared")
+                time.sleep(0.05)
+        self.sock.settimeout(10)
+        self.stream = self.sock.makefile("rwb")
+        self.events: list[dict] = []
+        json.loads(self.stream.readline())
+        self.execute("qmp_capabilities")
+
+    def execute(self, command: str, **arguments) -> object:
+        message = {"execute": command}
+        if arguments:
+            message["arguments"] = arguments
+        self.stream.write(json.dumps(message).encode() + b"\n")
+        self.stream.flush()
+        while True:
+            line = self.stream.readline()
+            if not line:
+                raise RuntimeError(f"QMP closed during {command}")
+            reply = json.loads(line)
+            if "event" in reply:
+                self.events.append(reply)
+            elif "error" in reply:
+                raise RuntimeError(f"QMP {command}: {reply['error']}")
+            elif "return" in reply:
+                return reply["return"]
+
+    def drain(self) -> None:
+        """Collect events until QEMU closes the socket."""
+        self.sock.settimeout(15)
+        try:
+            while line := self.stream.readline():
+                reply = json.loads(line)
+                if "event" in reply:
+                    self.events.append(reply)
+        except (OSError, ValueError):
+            pass
+
+    def keys(self, *names: str) -> None:
+        for name in names:
+            self.execute("send-key", keys=[{"type": "qcode", "data": name}])
+
+    def send(self, *events: dict) -> None:
+        self.execute("input-send-event", events=list(events))
+
+
+def key(name: str, down: bool) -> dict:
+    return {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": name}}}
+
+
+def button(down: bool) -> dict:
+    return {"type": "btn", "data": {"down": down, "button": "left"}}
+
+
+def rel(dx: int, dy: int) -> list[dict]:
+    return [{"type": "rel", "data": {"axis": "x", "value": dx}},
+            {"type": "rel", "data": {"axis": "y", "value": dy}}]
+
+
+def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline: float) -> None:
+    while marker not in output:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"missing {marker!r}; tail={bytes(output[-1500:])!r}")
+        ready_fds, _, _ = select.select([proc.stdout], [], [], min(remaining, 0.2))
+        if ready_fds:
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError(f"QEMU serial EOF before {marker!r}")
+            output.extend(chunk)
+        elif proc.poll() is not None:
+            raise RuntimeError(f"QEMU exited {proc.returncode} before {marker!r}")
+        text = bytes(output)
+        if any(flag.encode() in text for flag in FORBIDDEN):
+            raise RuntimeError("failure line on serial")
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_file():
+        print("Usage: qemu_desktop_session_smoke.py NORMAL_ISO")
+        return 2
+    with tempfile.TemporaryDirectory(prefix="wolfos-desktop-session-") as tmp:
+        qmp_path = Path(tmp) / "qmp.sock"
+        shot = Path(tmp) / "screen.ppm"
+        cmd = ["qemu-system-x86_64", "-M", "q35", "-m", "512M", "-smp", "2", "-vga", "std",
+               "-cdrom", str(Path(sys.argv[1]).resolve()), "-boot", "d",
+               "-serial", "stdio", "-monitor", "none", "-display", "none", "-no-reboot",
+               "-action", "panic=shutdown", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, bufsize=0)
+        except FileNotFoundError:
+            print("missing qemu-system-x86_64")
+            return 2
+        deadline = time.monotonic() + TIMEOUT
+        output = bytearray()
+        qmp = None
+        try:
+            qmp = Qmp(qmp_path, deadline)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
+            wait_for(proc, output, b"focus=terminal\r\n", deadline)
+            r = ready(bytes(output).decode(errors="replace"))
+            qmp.keys("m", "e", "m", "ret")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=mem\r\n", deadline)
+            print("PASS: typed mem on the PS/2 keyboard and the shell ran it")
+            for (name, dx, dy), window in zip(plan(r), (1, 2)):
+                qmp.send(*rel(dx, dy))
+                qmp.send(button(True))
+                qmp.send(button(False))
+                wait_for(proc, output, f"WOLFOS_DESKTOP_FOCUS window={window}\r\n".encode(), deadline)
+                print(f"PASS: a click on the {name} took the focus")
+            # Left GUI's make must reach the desktop before the press: the
+            # two ports feed separate queues, so give the keyboard a moment.
+            qmp.send(key("meta_l", True))
+            time.sleep(0.3)
+            qmp.send(button(True))
+            qmp.send(*rel(*DRAG))
+            qmp.send(button(False))
+            time.sleep(0.3)
+            qmp.send(key("meta_l", False))
+            moved = f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}\r\n"
+            wait_for(proc, output, moved.encode(), deadline)
+            print("PASS: Left GUI and a drag moved the terminal")
+            # The last repaint is shown before the marker is printed.
+            qmp.execute("screendump", filename=str(shot))
+            print("PASS: " + check_screen(shot.read_bytes(), r))
+            qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
+            qmp.drain()
+            proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+            output.extend(proc.stdout.read())
+        except (RuntimeError, TimeoutError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            print(f"FAIL: {exc}")
+            print(bytes(output[-4000:]).decode(errors="replace"))
+            return 1
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        text = bytes(output).decode(errors="replace")
+        print(text)
+        for event in qmp.events:
+            print(f"QMP {json.dumps(event, sort_keys=True)}")
+        try:
+            print("PASS: " + validate(text, qmp.events, proc.returncode))
+        except ValueError as exc:
+            print(f"FAIL: {exc}")
+            print(proc.stderr.read().decode(errors="replace"))
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
