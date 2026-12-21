@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from display_driver_evidence import validate_display_evidence
+from pmm_audit_evidence import validate_pmm_audit
 from acpi_fadt_evidence import validate_fadt_evidence
 from hhdm_stack_alias_evidence import validate_hhdm_stack_alias_evidence
 from driver_admission_evidence import validate_admission_evidence
@@ -102,6 +103,10 @@ def main() -> int:
         if missing:
             print(f"FAIL: missing boot markers: {missing}")
             print(run.stderr.decode(errors="replace"))
+            return 1
+        pmm_problem = validate_pmm_audit(output)
+        if pmm_problem is not None:
+            print(f"FAIL: allocator bitmap audit: {pmm_problem}")
             return 1
         fadt_problem = validate_fadt_evidence(output)
         if fadt_problem is not None:

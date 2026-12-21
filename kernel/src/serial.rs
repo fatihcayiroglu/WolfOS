@@ -18,6 +18,12 @@ unsafe fn port_in(port: u16) -> u8 {
 }
 
 /// Read at most one waiting COM1 byte. BSP polling only: no IRQ, DMA or heap.
+#[cfg(any(
+    feature = "serial-shell",
+    feature = "nvme-boot-volume-smoke",
+    feature = "qemu-virtio-gpu-display-info-smoke",
+    feature = "user-surface-writer-display-smoke",
+))]
 pub fn read_byte_nonblocking() -> Option<u8> {
     // SAFETY: COM1 line-status register advertises a ready receiver byte.
     if unsafe { port_in(COM1 + 5) } & 1 == 0 {

@@ -38,12 +38,114 @@ pub fn first_clear_bit(bitmap: &[u8], start: usize, end: usize) -> Option<usize>
     None
 }
 
+/// A read-only reconciliation of the allocator's actual bitmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitmapAudit {
+    pub marked_frames: usize,
+    pub free_frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditError {
+    InvalidLayout,
+    MetadataClear,
+    TailSet,
+    CountMismatch,
+}
+
+/// Validate bitmap extent, metadata reservations, zero padding bits and
+/// the number of allocated frames. Does not read or change any RAM frame
+/// represented by the bitmap. The caller must hold the allocator lock
+/// throughout the scan so counters and bits belong to one snapshot.
+pub fn audit_bitmap(
+    bitmap: &[u8],
+    total: usize,
+    metadata_first: usize,
+    metadata_frames: usize,
+    allocated: usize,
+) -> Result<BitmapAudit, AuditError> {
+    let bytes = total.checked_add(7).ok_or(AuditError::InvalidLayout)? / 8;
+    let metadata_end = metadata_first.checked_add(metadata_frames)
+        .ok_or(AuditError::InvalidLayout)?;
+    let expected = metadata_frames.checked_add(allocated)
+        .ok_or(AuditError::InvalidLayout)?;
+    if total == 0 || metadata_frames == 0 || metadata_end > total
+        || expected > total || bitmap.len() != bytes
+        || bitmap.len().checked_mul(8).is_none()
+    {
+        return Err(AuditError::InvalidLayout);
+    }
+    // Initialization zeroes every bitmap byte. No allocator operation is
+    // allowed to set non-frame bits in the last partial byte.
+    let tail = total % 8;
+    if tail != 0 && bitmap[bytes - 1] & (u8::MAX << tail) != 0 {
+        return Err(AuditError::TailSet);
+    }
+    // Bounds were validated above, so None really means no clear metadata
+    // bit (not an invalid scan range).
+    if first_clear_bit(bitmap, metadata_first, metadata_end).is_some() {
+        return Err(AuditError::MetadataClear);
+    }
+    let marked_frames = bitmap.iter().map(|byte| byte.count_ones() as usize).sum::<usize>();
+    if marked_frames != expected {
+        return Err(AuditError::CountMismatch);
+    }
+    Ok(BitmapAudit { marked_frames, free_frames: total - marked_frames })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::first_clear_bit;
+    use super::{first_clear_bit, audit_bitmap, AuditError, BitmapAudit};
 
     fn clear(bitmap: &mut [u8], frame: usize) {
         bitmap[frame / 8] &= !(1 << (frame % 8));
+    }
+
+    #[test]
+    fn reconciles_real_bits_and_nonzero_metadata_offset() {
+        // Frames 3..6 are metadata; 0 and 9 are allocated.
+        let bits = [0b0011_1001, 0b0000_0010];
+        assert_eq!(audit_bitmap(&bits, 10, 3, 3, 2),
+                   Ok(BitmapAudit { marked_frames: 5, free_frames: 5 }));
+        // Same number of bits, but one is a free metadata frame.
+        assert_eq!(audit_bitmap(&[0b0011_0101, 2], 10, 3, 3, 2),
+                   Err(AuditError::MetadataClear));
+        assert_eq!(audit_bitmap(&bits, 10, 3, 3, 1), Err(AuditError::CountMismatch));
+        assert_eq!(audit_bitmap(&bits, 10, 3, 3, 3), Err(AuditError::CountMismatch));
+        assert_eq!(audit_bitmap(&[bits[0], bits[1] | 4], 10, 3, 3, 2),
+                   Err(AuditError::TailSet));
+        assert_eq!(audit_bitmap(&[0xff], 8, 0, 1, 7),
+                   Ok(BitmapAudit { marked_frames: 8, free_frames: 0 }));
+    }
+
+    #[test]
+    fn rejects_layout_and_counter_overflows_before_access() {
+        for (total, first, meta, allocated) in [
+            (0, 0, 1, 0), (9, 0, 0, 0), (8, 8, 1, 0),
+            (8, usize::MAX, 1, 0), (8, 0, 1, usize::MAX),
+            (8, 0, 2, 7), (usize::MAX, 0, 1, 0),
+        ] {
+            assert_eq!(audit_bitmap(&[0xff], total, first, meta, allocated),
+                       Err(AuditError::InvalidLayout));
+        }
+        assert_eq!(audit_bitmap(&[0xff, 0], 8, 0, 1, 0), Err(AuditError::InvalidLayout));
+        assert_eq!(audit_bitmap(&[], 8, 0, 1, 0), Err(AuditError::InvalidLayout));
+    }
+
+    #[test]
+    fn reconciles_sixty_five_gib_bitmap_without_touching_managed_ram() {
+        const FRAMES: usize = 65 * 1024 * 1024 * 1024 / 4096 + 1;
+        const META: usize = ((FRAMES + 7) / 8 + 4095) / 4096;
+        let mut bits = vec![0u8; (FRAMES + 7) / 8];
+        for index in 7..7 + META {
+            bits[index / 8] |= 1 << (index % 8);
+        }
+        let last = FRAMES - 1;
+        bits[last / 8] |= 1 << (last % 8);
+        assert_eq!(audit_bitmap(&bits, FRAMES, 7, META, 1),
+                   Ok(BitmapAudit { marked_frames: META + 1, free_frames: FRAMES - META - 1 }));
+        clear(&mut bits, 7);
+        assert_eq!(audit_bitmap(&bits, FRAMES, 7, META, 1), Err(AuditError::MetadataClear));
     }
 
     #[test]

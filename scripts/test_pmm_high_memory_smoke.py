@@ -19,6 +19,9 @@ def valid_output(total_frames: int) -> str:
         "WOLFOS_PMM_TEST_OK iterations=10000 unique=128\n"
         "WOLFOS_PMM_DYNAMIC_OK\n"
         "WOLFOS_PMM_HIGH_FRAME_OK phys=0x1000000000\n"
+        f"WOLFOS_PMM_AUDIT_OK total_frames={total_frames} metadata_frames={metadata_frames} "
+        f"allocated_frames=5 free_frames={total_frames - metadata_frames - 5} "
+        f"marked_frames={metadata_frames + 5} bitmap_bytes={bitmap_bytes}\n"
         "WOLFOS_BOOT_OK\n"
     )
 

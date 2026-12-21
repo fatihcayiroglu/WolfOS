@@ -34,7 +34,9 @@ DEFAULT_CONFIGS = ("default", "qemu-iommu-smoke", "qemu-amdvi-smoke",
                    "user-surface-fault-recovery-smoke",
                    "serial-shell", "ps2-graphics-demo", "xhci-smoke",
                    "apic-timer-smoke", "tlb-shootdown-hardware-smoke",
-                   "hpet-ap-timer-smoke", "virtio-net-smoke")
+                   "hpet-ap-timer-smoke", "virtio-net-smoke",
+                   "pmm-high-memory-smoke", "framebuffer-console-smoke",
+                   "apic-preempt-smoke", "timer-smoke")
 OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER",
              "RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS")
 

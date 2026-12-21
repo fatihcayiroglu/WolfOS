@@ -149,7 +149,7 @@ fn task_rsp_ptr(id: usize) -> *mut usize {
 }
 fn stack_bottom(id: usize) -> usize {
     // SAFETY: valid index < CONTEXT_TASKS. Only a raw address is formed.
-    let raw = unsafe { core::ptr::addr_of_mut!((*DISPATCHER.0.get()).tcbs[id].stack) };
+    let raw = unsafe { core::ptr::addr_of_mut!((*DISPATCHER.0.get()).tcbs[id].stack.0) };
     raw.cast::<u8>() as usize
 }
 

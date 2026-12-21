@@ -9,6 +9,8 @@ import sys
 import tempfile
 from typing import NamedTuple
 
+from pmm_audit_evidence import validate_pmm_audit
+
 PAGE_SIZE = 4096
 MIN_FRAMES_ABOVE_64_GIB = (64 * 1024**3) // PAGE_SIZE
 PMM_PATTERN = re.compile(
@@ -80,6 +82,12 @@ def validate_high_memory_output(output: str) -> PmmStats:
     high_frame = int(HIGH_FRAME_PATTERN.fullmatch(lines[positions[-2]]).group(1), 16)
     if high_frame < 64 * 1024**3 or high_frame >= 1 << 64 or high_frame % PAGE_SIZE:
         raise ValueError(f"PMM returned invalid >64-GiB frame address 0x{high_frame:x}")
+    audit_error = validate_pmm_audit(output)
+    if audit_error is not None:
+        raise ValueError(f"high-memory bitmap audit: {audit_error}")
+    audit_index = next(i for i, line in enumerate(lines) if line.startswith("WOLFOS_PMM_AUDIT_OK "))
+    if audit_index <= positions[-2]:
+        raise ValueError("high-memory bitmap audit precedes high-frame allocation")
     return stats
 
 

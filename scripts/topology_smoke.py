@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 
+from pmm_audit_evidence import validate_pmm_audit
+
 EXPECTED_CPUS = 4
 # Every AP stack gets its guard page removed from the live kernel mapping
 # before any AP starts (ADR-0138). The HHDM alias is reported as unguarded.
@@ -71,6 +73,10 @@ def main() -> int:
             return 2
         output = log.read_text(errors="replace") if log.exists() else ""
         print(output)
+        pmm_problem = validate_pmm_audit(output)
+        if pmm_problem is not None:
+            print(f"FAIL: SMP allocator bitmap audit: {pmm_problem}")
+            return 1
         match = re.search(r"WOLFOS_ACPI_MADT_OK enabled_cpus=(\d+) lapic=(\d+) x2apic=(\d+)", output)
         if not match:
             print("FAIL: missing ACPI MADT summary")

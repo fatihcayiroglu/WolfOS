@@ -116,7 +116,7 @@ fn bottom(index: usize) -> Option<usize> {
     // SAFETY: index is checked above and the static backing allocation
     // stays live. We form a raw pointer without creating an aliasing Rust
     // reference or dereferencing the stack's bytes.
-    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[index]) };
+    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[index].0) };
     Some(ptr.cast::<u8>() as usize)
 }
 
