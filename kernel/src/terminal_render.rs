@@ -513,7 +513,9 @@ pub mod scene {
         b"\x1b[?25h_",
     ];
 
-    pub const FNV: u64 = 0x1fd1_db4b_1995_69d5;
+    // ADR-0331: the € in row 3, column 11 (zero-based) is now an actual
+    // glyph, not the old question-mark fallback. No other pixel changed.
+    pub const FNV: u64 = 0x44bc_aefd_fc4d_3a35;
     pub const FRAMES: u32 = 9;
     pub const CELLS: u32 = 1280;
 
@@ -884,6 +886,36 @@ mod tests {
         // Nothing was drawn and the dirty rows are still pending.
         assert!(pixels.iter().all(|p| *p == CANARY));
         assert_eq!(term.take_dirty(), 0b111);
+    }
+
+    #[test]
+    fn published_image_changes_only_the_euro_glyph() {
+        let mut pixels = vec![0u32; scene::PIXELS];
+        scene::render(&mut pixels).unwrap();
+        let euro = [7, 8, 30, 8, 30, 8, 7, 0, 0, 0];
+        let old_placeholder = [14, 17, 1, 2, 4, 0, 4, 0, 0, 0];
+        let (foreground, background) = (0xffaa_aaaau32, 0xff00_0000u32);
+        let mut changed = 0;
+        // This particular rendered cell remains outside the later
+        // scroll/erase region. Independently check its full 6x10 pixels,
+        // then undo just this intentional difference in the final image.
+        for y in 0..CELL_H {
+            for x in 0..CELL_W {
+                let i = (3 * CELL_H + y) * scene::WIDTH + 11 * CELL_W + x;
+                let mask = 0x10 >> x;
+                let new = if euro[y] & mask != 0 { foreground } else { background };
+                let old = if old_placeholder[y] & mask != 0 { foreground } else { background };
+                assert_eq!(pixels[i], new, "euro pixel {x},{y}");
+                if new != old {
+                    changed += 1;
+                }
+                pixels[i] = old;
+            }
+        }
+        assert_eq!(changed, 18);
+        // With just the old fallback restored, the entire screen must
+        // match the original, pre-Unicode golden image bit for bit.
+        assert_eq!(scene::fnv(&pixels), 0x1fd1_db4b_1995_69d5);
     }
 
     #[test]

@@ -32,6 +32,12 @@ of both supported and currently unsupported glyphs.
 Host tests check scalar preservation, split UTF-8, invalid scalar ranges,
 packed colour/attribute round trips, editing and scrolling, glyph coverage
 and exact pixels. Existing terminal images and dirty rows remain gated.
+The published 40x12 session's golden FNV changes only because its euro
+glyph is no longer a question mark. An independent reference rendering
+reproduces both fingerprints; 18 changed pixels lie inside row 3,
+column 11 (zero-based). A regression test checks all 60 pixels of that
+cell and restores the prior placeholder to require the original full-image
+FNV. Frame and cell counts are unchanged.
 The normal desktop QEMU acceptance step types clear and font via PS/2,
 then validates the foreground and background pixels of five sample glyphs
 in its final screenshot, in addition to all previous input, focus, drag
