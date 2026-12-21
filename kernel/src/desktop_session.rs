@@ -352,6 +352,7 @@ pub fn run(boot: Boot) -> ! {
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
     let mut speed = desk.speed();
+    let mut grid = (desk.grid(), desk.maximized());
     loop {
         match next(&mut keyboard, &mut pointer) {
             Input::Key(byte) => {
@@ -401,6 +402,17 @@ pub fn run(boot: Boot) -> ! {
         if desk.speed() != speed {
             speed = desk.speed();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_SPEED value={speed}\n"));
+        }
+        // A maximise, a restore or a grip drag, once the button is up:
+        // WolfTerminal's new grid, before the move that may come with it.
+        if held == 0 && (desk.grid(), desk.maximized()) != grid {
+            grid = (desk.grid(), desk.maximized());
+            let ((cols, rows), maximized) = grid;
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_RESIZE window={} cols={cols} rows={rows} maximized={}\n",
+                desk::TERMINAL_ID,
+                u8::from(maximized),
+            ));
         }
         // A drag is reported once, when its button is let go.
         if held == 0 {

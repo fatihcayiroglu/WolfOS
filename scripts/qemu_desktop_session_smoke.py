@@ -26,7 +26,11 @@ mouse, never writing to serial:
    and its button focused); Right, Down Right and Left switch the layout
    to US and the pointer speed to 2x and back; its close button closes it;
    WolfMonitor's taskbar button focuses, minimises and restores it;
-7. types `poweroff` and Enter: the input counts must balance (every IRQ
+7. WolfTerminal's maximise button fills the work area (a screendump must
+   show its frame active at the work area's corner, its content reaching
+   the bottom-right and the taskbar still on top); pressed again it goes
+   back; a drag on its grip strip shrinks it to 80x34 (ADR-0333);
+8. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
 
@@ -84,6 +88,27 @@ TASKBAR_BUTTON = (4, 116)
 # The close button's middle, from a frame's right edge and top.
 CLOSE_FROM_RIGHT = 9
 CLOSE_Y = 6
+# Resizable frames (ADR-0333): maximise left of close, a 5-pixel grip
+# strip along the bottom; the work area starts 32 pixels down.
+MAXIMIZE_FROM_RIGHT = CLOSE_FROM_RIGHT + 14
+GRIP = 5
+BELOW_STATUS = 32
+CELL = (6, 10)
+TERMINAL_GRID = (100, 40)
+MAX_GRID = (133, 52)
+# A grip drag of 120 left and 55 up: 20 columns and 5.5 rows fewer.
+GRIP_DRAG = (-120, -55)
+GRIP_GRID = (80, 34)
+# The terminal's background: WolfTerminal's palette entry 0.
+TERMINAL_BG = (0, 0, 0)
+
+
+def maximized_grid(r: "Ready") -> tuple[int, int]:
+    """The grid a maximised terminal takes on this desktop."""
+    work = r.height - BELOW_STATUS - TASKBAR_H
+    cols = min(MAX_GRID[0], (r.width - 2 * FRAME_OFFSET[0]) // CELL[0])
+    rows = min(MAX_GRID[1], (work - FRAME_OFFSET[1] - GRIP) // CELL[1])
+    return cols, rows
 
 
 def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
@@ -208,6 +233,11 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=3",
         "WOLFOS_DESKTOP_WINDOW app=3 state=open",
         "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=1".format(*maximized_grid(r)),
+        f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}",
+        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*TERMINAL_GRID),
+        f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
+        "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*GRIP_GRID),
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
@@ -298,6 +328,29 @@ def check_frames(image: bytes, r: Ready, colours: dict[str, tuple[int, int, int]
     if at(*old) != BACKGROUND:
         raise ValueError(f"WolfMonitor's old title bar still shows {at(*old)}")
     return "screendump: WolfMonitor moved by its title bar and focused, WolfTerminal's frame inactive"
+
+
+def check_maximized(image: bytes, r: Ready, colours: dict, bar: tuple[int, int, int]) -> str:
+    """WolfTerminal maximised: its active frame at the work area's corner,
+    its content out to the far corner, the taskbar still below it."""
+    width, height, pixels = ppm(image)
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * 3
+        return tuple(pixels[i:i + 3])
+
+    cols, rows = maximized_grid(r)
+    if at(r.x0 + 2, r.y0 + BELOW_STATUS + 2) != colours["ACTIVE"]:
+        raise ValueError(f"no active title bar at the work area's corner: {at(r.x0 + 2, r.y0 + BELOW_STATUS + 2)}")
+    cx = r.x0 + FRAME_OFFSET[0] + cols * CELL[0] - 1
+    cy = r.y0 + BELOW_STATUS + FRAME_OFFSET[1] + rows * CELL[1] - 1
+    if at(cx, cy) != TERMINAL_BG:
+        raise ValueError(f"the maximised terminal does not reach {cx},{cy}: {at(cx, cy)}")
+    if at(cx, cy + GRIP + 1) == TERMINAL_BG:
+        raise ValueError("the terminal reaches past its grip strip")
+    if at(r.x0, r.y0 + r.height - 1) != bar:
+        raise ValueError("the taskbar is not on top of the maximised terminal")
+    return f"screendump: WolfTerminal maximised to {cols}x{rows}, the taskbar still on top"
 
 
 def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
@@ -563,6 +616,30 @@ def main() -> int:
             begin = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)
+            # Maximise WolfTerminal, look at it, put it back, then shrink
+            # it by its grip strip.
+            frame = (r.tx + DRAG[0] - FRAME_OFFSET[0], r.ty + DRAG[1] - FRAME_OFFSET[1])
+            outer = (TERMINAL_GRID[0] * CELL[0] + 2 * FRAME_OFFSET[0],
+                     TERMINAL_GRID[1] * CELL[1] + FRAME_OFFSET[1] + GRIP)
+            click((frame[0] + outer[0] - MAXIMIZE_FROM_RIGHT, frame[1] + CLOSE_Y),
+                  f"WOLFOS_DESKTOP_MOVED window=2 x={FRAME_OFFSET[0]} y={BELOW_STATUS + FRAME_OFFSET[1]}\r\n".encode())
+            print("PASS: the maximise button filled the work area with WolfTerminal")
+            qmp.execute("screendump", filename=str(shot))
+            print("PASS: " + check_maximized(shot.read_bytes(), r, colours, taskbar_colour(TASKBAR_SOURCE.read_text())))
+            maximised_width = maximized_grid(r)[0] * CELL[0] + 2 * FRAME_OFFSET[0]
+            click((maximised_width - MAXIMIZE_FROM_RIGHT, BELOW_STATUS + CLOSE_Y),
+                  f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}\r\n".encode())
+            print("PASS: the maximise button put WolfTerminal back")
+            grip = (frame[0] + outer[0] - 3, frame[1] + outer[1] - 2)
+            begin = len(output)
+            qmp.send(*rel(grip[0] - pointer[0], grip[1] - pointer[1]))
+            qmp.send(button(True))
+            qmp.send(*rel(*GRIP_DRAG))
+            qmp.send(button(False))
+            pointer = (grip[0] + GRIP_DRAG[0], grip[1] + GRIP_DRAG[1])
+            resized = "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0\r\n".format(*GRIP_GRID)
+            wait_for(proc, output, resized.encode(), deadline, start=begin)
+            print("PASS: a grip drag resized WolfTerminal to {}x{}".format(*GRIP_GRID))
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

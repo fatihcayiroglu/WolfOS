@@ -74,15 +74,38 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         pixels: &'a mut [u32],
         layout: Layout,
     ) -> Result<Self, Error> {
+        Self::open_grid(desktop, id, x, y, pixels, layout, COLS, ROWS)
+    }
+
+    /// Like [`open`](Self::open), using a `cols` x `rows` part of the
+    /// grid from the start; the buffer still holds the whole grid, so the
+    /// window can later grow to it. `InvalidImage` for a size the
+    /// terminal can't take.
+    pub fn open_grid<'a, const N: usize>(
+        desktop: &mut Compositor<'a, N>,
+        id: u32,
+        x: i32,
+        y: i32,
+        pixels: &'a mut [u32],
+        layout: Layout,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Self, Error> {
         if pixels.len() < Self::PIXELS {
             return Err(Error::InvalidImage);
         }
+        let mut term = Terminal::new();
+        if !term.resize(cols, rows) {
+            return Err(Error::InvalidImage);
+        }
+        let (width, height) = ((cols * CELL_W) as u32, (rows * CELL_H) as u32);
+        let size = width as usize * height as usize;
         // Opaque from the start: the background colour, then the first frame.
-        pixels[..Self::PIXELS].fill(PALETTE[usize::from(DEFAULT_BG)]);
-        desktop.add_editable(id, x, y, Self::WIDTH, Self::HEIGHT, pixels, true)?;
+        pixels[..size].fill(PALETTE[usize::from(DEFAULT_BG)]);
+        desktop.add_editable(id, x, y, width, height, pixels, true)?;
         let mut window = Self {
             id,
-            term: Terminal::new(),
+            term,
             renderer: Renderer::default(),
             keys: Keymap::new(layout),
         };
@@ -116,11 +139,12 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
 
     /// Draw the rows that changed into the window and mark them for repaint.
     fn redraw<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<(), Error> {
+        let (w, h) = self.pixel_size();
         let (term, renderer) = (&mut self.term, &mut self.renderer);
         desktop.edit(self.id, |pixels, width| {
             let mut target = Target {
-                width: Self::WIDTH as usize,
-                height: Self::HEIGHT as usize,
+                width: w as usize,
+                height: h as usize,
                 pitch: width as usize,
                 pixels,
             };
@@ -135,11 +159,52 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             Some(gfx_raster::Rect {
                 x: 0,
                 y: first * CELL_H as u32,
-                width: Self::WIDTH,
+                width: w,
                 height: (last - first + 1) * CELL_H as u32,
             })
         })?;
         Ok(())
+    }
+
+    /// The window's size in pixels: its grid in use, which `resize` changes.
+    pub fn pixel_size(&self) -> (u32, u32) {
+        let (cols, rows) = self.term.size();
+        ((cols * CELL_W) as u32, (rows * CELL_H) as u32)
+    }
+
+    /// Columns and rows in use.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn grid(&self) -> (usize, usize) {
+        self.term.size()
+    }
+
+    /// Use a `cols` x `rows` grid, at most `COLS` x `ROWS`: the window
+    /// takes the new size and is drawn again in full. False, with nothing
+    /// changed, for a size the terminal can't take.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn resize<const N: usize>(
+        &mut self,
+        desktop: &mut Compositor<'_, N>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<bool, Error> {
+        if self.term.size() == (cols, rows) {
+            return Ok(true);
+        }
+        let before = self.term.size();
+        if !self.term.resize(cols, rows) {
+            return Ok(false);
+        }
+        let (w, h) = self.pixel_size();
+        if let Err(error) = desktop.resize(self.id, w, h, |pixels, _| {
+            pixels.fill(PALETTE[usize::from(DEFAULT_BG)]);
+        }) {
+            self.term.resize(before.0, before.1);
+            return Err(error);
+        }
+        self.renderer = Renderer::default();
+        self.redraw(desktop)?;
+        Ok(true)
     }
 
     /// A delivery from the desktop. Key presses for this window come back
@@ -516,7 +581,7 @@ pub mod scene {
 /// what changed comes back as one rectangle for scanout.
 #[cfg(any(test, wolfos_desktop))]
 pub mod desk {
-    use super::TerminalWindow;
+    use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
     use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
@@ -545,9 +610,17 @@ pub mod desk {
     /// The applications, in Alt-Tab and taskbar order.
     pub const APPS: [u32; 3] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID];
 
+    /// WolfTerminal's grid when it opens.
     pub const COLS: usize = 100;
     pub const ROWS: usize = 40;
-    pub type Term = TerminalWindow<COLS, ROWS>;
+    /// The largest grid: the whole work area of the largest desktop.
+    pub const MAX_COLS: usize = ((MAX_WIDTH - 2 * window_frame::BORDER) as usize) / CELL_W;
+    pub const MAX_ROWS: usize =
+        ((MAX_HEIGHT - BELOW_STATUS - taskbar::HEIGHT - window_frame::TITLE_H - window_frame::GRIP) as usize) / CELL_H;
+    /// The smallest grid a resize leaves.
+    pub const MIN_COLS: usize = 20;
+    pub const MIN_ROWS: usize = 5;
+    pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub type Status = TerminalWindow<COLS, 2>;
     pub const MONITOR_COLS: usize = 34;
     pub const MONITOR_ROWS: usize = 8;
@@ -562,9 +635,11 @@ pub mod desk {
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
     pub const MONITOR_PIXELS: usize = Monitor::PIXELS;
-    const TERMINAL_FRAME: (u32, u32) = window_frame::outer(Term::WIDTH, Term::HEIGHT);
+    /// The terminal's frame when it opens.
+    const TERMINAL_FRAME: (u32, u32) = window_frame::outer_resizable((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32);
+    const TERMINAL_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(Term::WIDTH, Term::HEIGHT);
     const MONITOR_FRAME: (u32, u32) = window_frame::outer(Monitor::WIDTH, Monitor::HEIGHT);
-    pub const TERMINAL_FRAME_PIXELS: usize = (TERMINAL_FRAME.0 * TERMINAL_FRAME.1) as usize;
+    pub const TERMINAL_FRAME_PIXELS: usize = (TERMINAL_FRAME_MAX.0 * TERMINAL_FRAME_MAX.1) as usize;
     pub const MONITOR_FRAME_PIXELS: usize = (MONITOR_FRAME.0 * MONITOR_FRAME.1) as usize;
     /// Left GUI: held while dragging moves a window by its content.
     const MOVE_KEY: u32 = 0xe3;
@@ -630,12 +705,23 @@ pub mod desk {
         pub taskbar: &'a mut [u32],
     }
 
-    /// A window being moved by its title bar.
+    /// A window being moved by its title bar, or resized by its grip.
     #[derive(Clone, Copy, Debug)]
     struct Drag {
         app: u32,
-        /// Pointer minus the frame's corner when the press came.
+        /// Moving: pointer minus the frame's top-left corner when the
+        /// press came. Resizing: pointer minus its bottom-right corner.
         grab: (i32, i32),
+        resize: bool,
+    }
+
+    /// Where a maximised window goes back to: its frame's corner and grid.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Restore {
+        x: i32,
+        y: i32,
+        cols: usize,
+        rows: usize,
     }
 
     pub struct Desk<'a> {
@@ -662,6 +748,8 @@ pub mod desk {
         /// The Tab release that belongs to an Alt-Tab, kept from the window.
         swallow_tab: bool,
         drag: Option<Drag>,
+        /// Set while WolfTerminal is maximised.
+        restore: Option<Restore>,
         /// The application whose frame is drawn as active.
         active: Option<u32>,
         commands: u64,
@@ -691,6 +779,22 @@ pub mod desk {
             MONITOR_ID => MONITOR_FRAME,
             SETTINGS_ID => SETTINGS_FRAME,
             _ => TERMINAL_FRAME,
+        }
+    }
+
+    /// Whether an application's window can be maximised and resized:
+    /// WolfTerminal's grid can change; WolfMonitor and WolfSettings lay
+    /// out fixed text.
+    const fn resizable(app: u32) -> bool {
+        app == TERMINAL_ID
+    }
+
+    /// Draw an application's frame, `width` x `height`.
+    fn draw_frame(pixels: &mut [u32], width: u32, height: u32, pitch: u32, app: u32, focused: bool) -> Option<()> {
+        if resizable(app) {
+            window_frame::draw_resizable(pixels, width, height, pitch, title(app), focused)
+        } else {
+            window_frame::draw(pixels, width, height, pitch, title(app), focused)
         }
     }
 
@@ -740,7 +844,7 @@ pub mod desk {
                 (SETTINGS_ID, &mut *settings_frame),
             ] {
                 let (w, h) = frame_size(app);
-                window_frame::draw(pixels, w, h, w, title(app), false).ok_or(Error::InvalidImage)?;
+                draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
             let mut desktop = Compositor::<10>::new(width, height, BACKGROUND)?;
@@ -763,7 +867,16 @@ pub mod desk {
             let tx = ((width - tw) / 2) as i32;
             let ty = (BELOW_STATUS + (work - th) / 2) as i32;
             desktop.add_editable(TERMINAL_ID + FRAME, tx, ty, tw, th, terminal_frame, true)?;
-            let term = Term::open(&mut desktop, TERMINAL_ID, tx + OFFSET.0, ty + OFFSET.1, terminal, Layout::TurkishQ)?;
+            let term = Term::open_grid(
+                &mut desktop,
+                TERMINAL_ID,
+                tx + OFFSET.0,
+                ty + OFFSET.1,
+                terminal,
+                Layout::TurkishQ,
+                COLS,
+                ROWS,
+            )?;
             let by = (height - taskbar::HEIGHT) as i32;
             desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
             desktop.focus(TERMINAL_ID)?;
@@ -787,6 +900,7 @@ pub mod desk {
                 alt: false,
                 swallow_tab: false,
                 drag: None,
+                restore: None,
                 active: None,
                 commands: 0,
             })
@@ -821,7 +935,7 @@ pub mod desk {
         }
 
         #[cfg(test)]
-        pub fn terminal(&self) -> &super::terminal::Terminal<COLS, ROWS> {
+        pub fn terminal(&self) -> &super::terminal::Terminal<MAX_COLS, MAX_ROWS> {
             self.term.terminal()
         }
 
@@ -1045,6 +1159,11 @@ pub mod desk {
             match app {
                 TERMINAL_ID => {
                     self.shell = Shell::new();
+                    // Launched again, it comes back at its first size.
+                    if let Some(restore) = self.restore.take() {
+                        self.place(TERMINAL_ID, restore.x, restore.y)?;
+                    }
+                    self.resize_terminal(COLS, ROWS)?;
                     self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
                 }
                 SETTINGS_ID => {
@@ -1091,6 +1210,75 @@ pub mod desk {
             Ok(())
         }
 
+        /// The largest grid WolfTerminal can take on this screen: the
+        /// work area between the status bar and the taskbar.
+        fn fit(&self) -> (usize, usize) {
+            let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
+            let (w, h) = window_frame::inner_resizable(self.width, work);
+            ((w as usize / CELL_W).min(MAX_COLS), (h as usize / CELL_H).min(MAX_ROWS))
+        }
+
+        /// WolfTerminal's grid now.
+        pub fn grid(&self) -> (usize, usize) {
+            self.term.grid()
+        }
+
+        /// Whether WolfTerminal is maximised.
+        pub fn maximized(&self) -> bool {
+            self.restore.is_some()
+        }
+
+        /// Give WolfTerminal a `cols` x `rows` grid, kept between the
+        /// smallest grid and the largest that fits the screen; its frame
+        /// grows or shrinks around it. Returns whether the size changed.
+        fn resize_terminal(&mut self, cols: usize, rows: usize) -> Result<bool, DeskError> {
+            let (max_cols, max_rows) = self.fit();
+            let (cols, rows) = (cols.clamp(MIN_COLS, max_cols), rows.clamp(MIN_ROWS, max_rows));
+            if self.term.grid() == (cols, rows) {
+                return Ok(false);
+            }
+            let (w, h) = window_frame::outer_resizable((cols * CELL_W) as u32, (rows * CELL_H) as u32);
+            let focused = self.active == Some(TERMINAL_ID);
+            let mut drawn = None;
+            self.desktop.resize(TERMINAL_ID + FRAME, w, h, |pixels, pitch| {
+                drawn = draw_frame(pixels, w, h, pitch, TERMINAL_ID, focused);
+            })?;
+            drawn.ok_or(Error::InvalidImage)?;
+            if !self.term.resize(&mut self.desktop, cols, rows)? {
+                return Err(Error::InvalidImage.into());
+            }
+            Ok(true)
+        }
+
+        /// Maximise WolfTerminal over the work area, or put it back where
+        /// and as large as it was.
+        fn toggle_maximize(&mut self) -> Result<(), DeskError> {
+            if let Some(restore) = self.restore.take() {
+                self.resize_terminal(restore.cols, restore.rows)?;
+                self.place(TERMINAL_ID, restore.x, restore.y)?;
+            } else {
+                let (x, y, _, _) = self.desktop.bounds(TERMINAL_ID + FRAME)?;
+                let (cols, rows) = self.term.grid();
+                self.restore = Some(Restore { x, y, cols, rows });
+                self.place(TERMINAL_ID, 0, BELOW_STATUS as i32)?;
+                let (cols, rows) = self.fit();
+                self.resize_terminal(cols, rows)?;
+            }
+            self.focus_app(TERMINAL_ID)
+        }
+
+        /// Follow a grip drag: the frame's bottom-right corner stays under
+        /// the pointer, the grid snapping to whole cells.
+        fn drag_resize(&mut self, drag: Drag) -> Result<(), DeskError> {
+            let (px, py) = self.router.pointer();
+            let (fx, fy, _, _) = self.desktop.bounds(drag.app + FRAME)?;
+            let w = (px - drag.grab.0 - fx).max(0) as u32;
+            let h = (py - drag.grab.1 - fy).max(0) as u32;
+            let (cw, ch) = window_frame::inner_resizable(w, h);
+            self.resize_terminal(cw as usize / CELL_W, ch as usize / CELL_H)?;
+            Ok(())
+        }
+
         /// Keep every frame around its content after the router moved
         /// the content alone (a Left GUI drag).
         fn follow(&mut self) -> Result<(), DeskError> {
@@ -1120,9 +1308,9 @@ pub mod desk {
             }
             for app in APPS {
                 let focused = now == Some(app);
-                let (w, h) = frame_size(app);
+                let (_, _, w, h) = self.desktop.bounds(app + FRAME)?;
                 self.desktop.edit(app + FRAME, |pixels, pitch| {
-                    window_frame::draw(pixels, w, h, pitch, title(app), focused)?;
+                    draw_frame(pixels, w, h, pitch, app, focused)?;
                     Some(Rect { x: 0, y: 0, width: w, height: h })
                 })?;
             }
@@ -1163,9 +1351,13 @@ pub mod desk {
             let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
                 self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
-                if let Some(drag) = self.drag {
-                    let (px, py) = self.router.pointer();
-                    self.place(drag.app, px - drag.grab.0, py - drag.grab.1)?;
+                match self.drag {
+                    Some(drag) if drag.resize => self.drag_resize(drag)?,
+                    Some(drag) => {
+                        let (px, py) = self.router.pointer();
+                        self.place(drag.app, px - drag.grab.0, py - drag.grab.1)?;
+                    }
+                    None => {}
                 }
             }
             let changed = *held ^ buttons;
@@ -1212,11 +1404,24 @@ pub mod desk {
             let Some(app) = id.checked_sub(FRAME).filter(|app| APPS.contains(app)) else {
                 return Ok(false);
             };
-            match window_frame::part(px - wx, py - wy, ww, wh) {
+            let part = if resizable(app) {
+                window_frame::part_resizable(px - wx, py - wy, ww, wh)
+            } else {
+                window_frame::part(px - wx, py - wy, ww, wh)
+            };
+            match part {
                 Some(Part::Minimize) => self.hide(app)?,
+                Some(Part::Maximize) => self.toggle_maximize()?,
                 Some(Part::Close) => self.close(app)?,
                 Some(Part::Title) => {
-                    self.drag = Some(Drag { app, grab: (px - wx, py - wy) });
+                    self.drag = Some(Drag { app, grab: (px - wx, py - wy), resize: false });
+                    self.focus_app(app)?;
+                }
+                Some(Part::Resize) => {
+                    // A resized window is no longer maximised.
+                    self.restore = None;
+                    let corner = (wx + ww as i32, wy + wh as i32);
+                    self.drag = Some(Drag { app, grab: (px - corner.0, py - corner.1), resize: true });
                     self.focus_app(app)?;
                 }
                 Some(Part::Border) | None => self.focus_app(app)?,
@@ -1594,7 +1799,8 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             let (x0, y0, w, h) = desk.window(TERMINAL_ID).unwrap();
-            assert_eq!((w, h), (Term::WIDTH, Term::HEIGHT));
+            // The terminal opens at its first grid, not its largest.
+            assert_eq!((w, h), ((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32));
             assert_eq!(desk.window(99), None);
             let mut held = 0;
             // Without Left GUI a press only focuses; nothing moves.
@@ -1678,7 +1884,9 @@ pub mod desk {
                 let (cx, cy, cw, ch) = desk.window(app).unwrap();
                 let (fx, fy, fw, fh) = desk.window(app + FRAME).unwrap();
                 assert_eq!((fx + OFFSET.0, fy + OFFSET.1), (cx, cy));
-                assert_eq!(window_frame::outer(cw, ch), (fw, fh));
+                // WolfTerminal's frame carries the resize strip below.
+                let outer = if resizable(app) { window_frame::outer_resizable } else { window_frame::outer };
+                assert_eq!(outer(cw, ch), (fw, fh));
                 assert_eq!(app_of(app + FRAME), Some(app));
             }
             assert_eq!(app_of(STATUS_ID), None);
@@ -1929,6 +2137,143 @@ pub mod desk {
             assert_eq!(desk.focused(), Some(TERMINAL_ID));
             desk.key(0x33, true, facts, &mut b.screen).unwrap();
             assert_eq!(row(&desk, 1), "wolf:~$ ;");
+        }
+
+        const MAXIMIZE: i32 = CLOSE + 14;
+        const TERMINAL_MINIMIZE: i32 = CLOSE + 28;
+
+        /// Press on WolfTerminal's grip strip and drag by (`dx`, `dy`).
+        fn grip_drag(desk: &mut Desk<'_>, steps: &[(i32, i32)], screen: &mut [u32]) {
+            let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            let mut held = 0;
+            to(desk, fx + fw as i32 - 3, fy + fh as i32 - 2, &mut held, screen);
+            desk.pointer(0, 0, 1, &mut held, screen).unwrap();
+            for &(dx, dy) in steps {
+                desk.pointer(dx, dy, 1, &mut held, screen).unwrap();
+            }
+            desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+        }
+
+        /// Frame and content stay together and sized for the grid.
+        fn assert_terminal_framed(desk: &Desk<'_>) {
+            let (cols, rows) = desk.grid();
+            let (cx, cy, cw, ch) = desk.window(TERMINAL_ID).unwrap();
+            let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert_eq!((cw, ch), ((cols * CELL_W) as u32, (rows * CELL_H) as u32));
+            assert_eq!((fx + OFFSET.0, fy + OFFSET.1), (cx, cy));
+            assert_eq!(window_frame::outer_resizable(cw, ch), (fw, fh));
+            assert_eq!(desk.terminal().size(), (cols, rows));
+        }
+
+        #[test]
+        fn the_desk_fits_comfortably_on_the_kernel_stack() {
+            // The session keeps the desk on the 128 KiB boot stack; the
+            // largest terminal grid must leave most of it free.
+            let size = core::mem::size_of::<Desk<'static>>();
+            eprintln!("Desk is {size} bytes");
+            assert!(size <= 48 * 1024, "{size}");
+        }
+
+        #[test]
+        fn maximise_fills_the_work_area_and_puts_the_terminal_back() {
+            assert_eq!((MAX_COLS, MAX_ROWS), (133, 52));
+            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40))] {
+                let mut b = bufs();
+                let mut desk = open!(w, h, b).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                let before = desk.window(TERMINAL_ID + FRAME).unwrap();
+                assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+                frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+                assert_eq!((desk.grid(), desk.maximized()), (fit, true));
+                assert_terminal_framed(&desk);
+                let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+                assert_eq!((fx, fy), (0, BELOW_STATUS as i32));
+                assert!(fw <= w && fy as u32 + fh <= h - taskbar::HEIGHT, "{fw}x{fh}");
+                assert_eq!(desk.focused(), Some(TERMINAL_ID));
+                // The whole bigger window is on screen, drawn and in use.
+                let (cx, cy, cw, ch) = desk.window(TERMINAL_ID).unwrap();
+                let corner = (cy as u32 + ch - 1) * w + cx as u32 + cw - 1;
+                assert_eq!(b.screen[corner as usize], super::super::PALETTE[usize::from(super::super::DEFAULT_BG)]);
+                for _ in 0..fit.1 {
+                    type_line(&mut desk, b"\r", &mut b.screen);
+                }
+                assert_eq!(row(&desk, fit.1 - 1), "wolf:~$");
+                // The taskbar stays on top of it.
+                assert_eq!(desk.order().last(), Some(TASKBAR_ID));
+                // Pressed again, it goes back where and as large as it was.
+                frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+                assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+                assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), before);
+                assert_terminal_framed(&desk);
+                assert_eq!(row(&desk, ROWS - 1), "wolf:~$");
+                // Its minimise button sits left of maximise.
+                frame_button(&mut desk, TERMINAL_ID, TERMINAL_MINIMIZE, &mut b.screen);
+                assert_eq!(desk.state(TERMINAL_ID), State::Minimized);
+            }
+        }
+
+        #[test]
+        fn the_grip_resizes_in_whole_cells_within_the_screen() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (fx, fy, _, _) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            // 120 pixels narrower is 20 columns; 55 shorter is 6 rows (5.5).
+            grip_drag(&mut desk, &[(-60, -30), (-60, -25)], &mut b.screen);
+            assert_eq!(desk.grid(), (80, 34));
+            assert_terminal_framed(&desk);
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap().0, fx);
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap().1, fy);
+            // Where the terminal no longer reaches shows the desktop.
+            let (cx, cy, _, _) = desk.window(TERMINAL_ID).unwrap();
+            let gone = ((cy + 395) as u32 * 800 + (cx + 590) as u32) as usize;
+            assert_eq!(b.screen[gone], BACKGROUND);
+            // The shell keeps working in the new grid: at 30 columns a
+            // line of 40 wraps after its 22nd letter.
+            grip_drag(&mut desk, &[(-300, 0)], &mut b.screen);
+            assert_eq!(desk.grid(), (30, 34));
+            type_line(&mut desk, &[b'a'; 40], &mut b.screen);
+            let prompt = (0..34).map(|r| row(&desk, r)).position(|r| r.starts_with("wolf:~$ aaa")).unwrap();
+            assert_eq!(row(&desk, prompt), format!("wolf:~$ {}", "a".repeat(22)));
+            assert_eq!(row(&desk, prompt + 1), "a".repeat(18));
+            // Never smaller than the smallest grid, never larger than fits.
+            grip_drag(&mut desk, &[(-700, -500)], &mut b.screen);
+            assert_eq!(desk.grid(), (MIN_COLS, MIN_ROWS));
+            grip_drag(&mut desk, &[(900, 900)], &mut b.screen);
+            let (cols, rows) = desk.grid();
+            assert!(cols <= MAX_COLS && rows <= MAX_ROWS);
+            assert_terminal_framed(&desk);
+            // After the release, motion resizes nothing.
+            let grid = desk.grid();
+            let mut held = 0;
+            desk.pointer(-40, -40, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.grid(), grid);
+            // A grip drag on a maximised terminal ends the maximised state.
+            frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+            assert!(desk.maximized());
+            grip_drag(&mut desk, &[(-60, -100)], &mut b.screen);
+            assert!(!desk.maximized());
+            assert_eq!(desk.grid(), (123, 42));
+        }
+
+        #[test]
+        fn closing_the_terminal_brings_it_back_at_its_first_size() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let before = desk.window(TERMINAL_ID + FRAME).unwrap();
+            frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+            frame_button(&mut desk, TERMINAL_ID, CLOSE, &mut b.screen);
+            assert_eq!(desk.state(TERMINAL_ID), State::Closed);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), before);
+            assert_terminal_framed(&desk);
+            assert!(row(&desk, 0).starts_with("WolfOS desktop terminal."));
+            // The frames of fixed-size applications have no maximise button:
+            // the same place on WolfMonitor's frame is its minimise button.
+            frame_button(&mut desk, MONITOR_ID, MAXIMIZE, &mut b.screen);
+            assert_eq!(desk.state(MONITOR_ID), State::Minimized);
         }
 
         #[test]
