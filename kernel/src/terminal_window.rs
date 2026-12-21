@@ -34,6 +34,9 @@ mod launcher;
 #[path = "wolf_files.rs"]
 mod wolf_files;
 #[cfg(test)]
+#[path = "wolf_editor.rs"]
+mod wolf_editor;
+#[cfg(test)]
 use taskbar::window_frame;
 
 #[cfg(not(test))]
@@ -41,7 +44,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_files, wolf_settings};
+use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_editor, wolf_files, wolf_settings};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -615,6 +618,7 @@ pub mod desk {
     use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
+    use super::wolf_editor::{self, Editor};
     use super::wolf_files::{self, Files};
     use super::wolf_settings::{Change, Settings};
 
@@ -635,10 +639,11 @@ pub mod desk {
     /// The launcher's menu, above the taskbar's Wolf button.
     pub const LAUNCHER_ID: u32 = 6;
     pub const FILES_ID: u32 = 7;
+    pub const EDITOR_ID: u32 = 8;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// The applications, in Alt-Tab and taskbar order.
-    pub const APPS: [u32; 4] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID];
+    pub const APPS: [u32; 5] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID];
 
     /// WolfTerminal's grid when it opens.
     pub const COLS: usize = 100;
@@ -669,6 +674,14 @@ pub mod desk {
     pub const FILES_PIXELS: usize = FilesWindow::PIXELS;
     const FILES_FRAME: (u32, u32) = window_frame::outer(FilesWindow::WIDTH, FilesWindow::HEIGHT);
     pub const FILES_FRAME_PIXELS: usize = (FILES_FRAME.0 * FILES_FRAME.1) as usize;
+    pub const EDITOR_COLS: usize = 72;
+    pub const EDITOR_ROWS: usize = 24;
+    pub type EditorWindow = TerminalWindow<EDITOR_COLS, EDITOR_ROWS>;
+    pub const EDITOR_PIXELS: usize = EditorWindow::PIXELS;
+    const EDITOR_FRAME: (u32, u32) = window_frame::outer(EditorWindow::WIDTH, EditorWindow::HEIGHT);
+    pub const EDITOR_FRAME_PIXELS: usize = (EDITOR_FRAME.0 * EDITOR_FRAME.1) as usize;
+    /// WolfEditor's text drawn as terminal output, at most.
+    const EDITOR_TEXT: usize = 8192;
     pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
@@ -750,6 +763,13 @@ pub mod desk {
         pub files_frame: &'a mut [u32],
         /// WolfFiles' volume and browser, started by the caller.
         pub wolf_files: &'a mut Files<'static>,
+        pub editor: &'a mut [u32],
+        pub editor_frame: &'a mut [u32],
+        /// WolfEditor's window and text, each kept off the boot stack by
+        /// the caller (statics built with `EditorWindow::closed` and
+        /// `Editor::new`).
+        pub editor_window: &'a mut EditorWindow,
+        pub wolf_editor: &'a mut Editor,
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -781,6 +801,10 @@ pub mod desk {
         files: &'a mut Files<'static>,
         /// Files read in WolfFiles so far, and the last one's size.
         opened: (u64, usize),
+        editor_window: &'a mut EditorWindow,
+        editor: &'a mut Editor,
+        /// Files WolfEditor saved so far, and the last one's size.
+        saves: (u64, usize),
         settings: Settings,
         launcher_window: LauncherWindow,
         menu: Menu,
@@ -792,9 +816,9 @@ pub mod desk {
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
         /// Which applications are running, in `APPS` order.
-        running: [bool; 4],
+        running: [bool; APPS.len()],
         /// What the taskbar shows now, to redraw it only on a change.
-        shown: Option<([State; 4], bool)>,
+        shown: Option<([State; APPS.len()], bool)>,
         /// What a launcher entry chosen by the pointer asked for, until
         /// the session takes it.
         pending: (Option<&'static str>, Action),
@@ -840,6 +864,7 @@ pub mod desk {
             MONITOR_ID => MONITOR_FRAME,
             SETTINGS_ID => SETTINGS_FRAME,
             FILES_ID => FILES_FRAME,
+            EDITOR_ID => EDITOR_FRAME,
             _ => TERMINAL_FRAME,
         }
     }
@@ -865,6 +890,7 @@ pub mod desk {
             MONITOR_ID => b"WolfMonitor",
             SETTINGS_ID => b"WolfSettings",
             FILES_ID => b"WolfFiles",
+            EDITOR_ID => b"WolfEditor",
             _ => b"WolfTerminal",
         }
     }
@@ -879,6 +905,22 @@ pub mod desk {
             KeyLayout::TurkishQ => b"Turkish Q",
             KeyLayout::Us => b"US",
         }
+    }
+
+    /// `untitled.txt`, then `untitled2.txt` and on; its length in `out`.
+    fn untitled(n: u32, out: &mut [u8; 24]) -> usize {
+        let mut len = 0;
+        let mut put = |bytes: &[u8]| {
+            out[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+        };
+        put(b"untitled");
+        if n > 1 {
+            let digits = [b'0' + (n / 10) as u8 % 10, b'0' + (n % 10) as u8];
+            put(if n >= 10 { &digits } else { &digits[1..] });
+        }
+        put(b".txt");
+        len
     }
 
     impl<'a> Desk<'a> {
@@ -906,6 +948,10 @@ pub mod desk {
                 files,
                 files_frame,
                 wolf_files,
+                editor,
+                editor_frame,
+                editor_window,
+                wolf_editor,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -914,6 +960,7 @@ pub mod desk {
                 (MONITOR_ID, &mut *monitor_frame),
                 (SETTINGS_ID, &mut *settings_frame),
                 (FILES_ID, &mut *files_frame),
+                (EDITOR_ID, &mut *editor_frame),
             ] {
                 let (w, h) = frame_size(app);
                 draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
@@ -943,6 +990,22 @@ pub mod desk {
             let files_window = FilesWindow::open(&mut desktop, FILES_ID, fx + OFFSET.0, fy + OFFSET.1, files, Layout::Us)?;
             desktop.set_hidden(FILES_ID + FRAME, true)?;
             desktop.set_hidden(FILES_ID, true)?;
+            // WolfEditor starts closed, near the top of the work area.
+            let (dw, dh) = EDITOR_FRAME;
+            let (dx, dy) = (((width - dw) / 2) as i32, (BELOW_STATUS + MARGIN) as i32);
+            desktop.add_editable(EDITOR_ID + FRAME, dx, dy, dw, dh, editor_frame, true)?;
+            editor_window.open_in_place(
+                &mut desktop,
+                EDITOR_ID,
+                dx + OFFSET.0,
+                dy + OFFSET.1,
+                editor,
+                Layout::TurkishQ,
+                EDITOR_COLS,
+                EDITOR_ROWS,
+            )?;
+            desktop.set_hidden(EDITOR_ID + FRAME, true)?;
+            desktop.set_hidden(EDITOR_ID, true)?;
             // The launcher starts closed, right above the Wolf button.
             let by = (height - taskbar::HEIGHT) as i32;
             let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
@@ -976,13 +1039,16 @@ pub mod desk {
                 files_window,
                 files: wolf_files,
                 opened: (0, 0),
+                editor_window,
+                editor: wolf_editor,
+                saves: (0, 0),
                 settings: Settings::new(),
                 launcher_window,
                 menu: Menu::new(),
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
-                running: [true, true, false, false],
+                running: [true, true, false, false, false],
                 shown: None,
                 pending: (None, Action::None),
                 facts: Facts::default(),
@@ -1145,8 +1211,10 @@ pub mod desk {
                     }
                 }
                 Some(Delivery::Key { id: FILES_ID, code, down }) => {
-                    let _ = delivery.and_then(|d| self.files_window.deliver(d));
-                    match self.files.key(code as u16, down) {
+                    // Commands go by key; prompts take the typed text.
+                    let typed = delivery.and_then(|d| self.files_window.deliver(d));
+                    let typed = typed.as_ref().map_or(&b""[..], super::Encoded::as_bytes);
+                    match self.files.key(code as u16, down, typed) {
                         wolf_files::Event::None => {}
                         wolf_files::Event::Opened(bytes) => {
                             self.opened = (self.opened.0 + 1, bytes);
@@ -1154,6 +1222,20 @@ pub mod desk {
                         }
                         wolf_files::Event::Changed | wolf_files::Event::Failed(_) | wolf_files::Event::Committed => {
                             self.show_files()?
+                        }
+                        wolf_files::Event::Edit => {
+                            self.show_files()?;
+                            self.edit_file()?;
+                        }
+                    }
+                }
+                Some(Delivery::Key { id: EDITOR_ID, .. }) => {
+                    if let Some(bytes) = delivery.and_then(|d| self.editor_window.deliver(d)) {
+                        match self.editor.input(bytes.as_bytes()) {
+                            wolf_editor::Request::None => {}
+                            wolf_editor::Request::Changed => self.show_editor()?,
+                            wolf_editor::Request::Save => self.save_editor()?,
+                            wolf_editor::Request::Close => self.close(EDITOR_ID)?,
                         }
                     }
                 }
@@ -1214,6 +1296,8 @@ pub mod desk {
             self.term.keymap().set_layout(keys);
             self.monitor.keymap().set_layout(keys);
             self.settings_window.keymap().set_layout(keys);
+            self.files_window.keymap().set_layout(keys);
+            self.editor_window.keymap().set_layout(keys);
             self.show_status()?;
             self.show_settings()
         }
@@ -1237,6 +1321,7 @@ pub mod desk {
                         MONITOR_ID => drop(self.monitor.deliver(up)),
                         SETTINGS_ID => drop(self.settings_window.deliver(up)),
                         FILES_ID => drop(self.files_window.deliver(up)),
+                        EDITOR_ID => drop(self.editor_window.deliver(up)),
                         _ => drop(self.term.deliver(up)),
                     }
                 }
@@ -1302,9 +1387,83 @@ pub mod desk {
                     self.files.home();
                     self.show_files()?;
                 }
+                EDITOR_ID => {
+                    self.editor.clear();
+                    self.show_editor()?;
+                }
                 _ => {}
             }
             Ok(())
+        }
+
+        /// The title bar's close button. WolfEditor with unsaved changes
+        /// asks first, as Escape does: a second press closes.
+        fn close_button(&mut self, app: u32) -> Result<(), DeskError> {
+            if app != EDITOR_ID {
+                return self.close(app);
+            }
+            match self.editor.input(b"\x1b") {
+                wolf_editor::Request::Close => self.close(app),
+                _ => {
+                    self.focus_app(app)?;
+                    self.show_editor()
+                }
+            }
+        }
+
+        /// Open the file WolfFiles chose in WolfEditor, read through WolfFS.
+        /// With unsaved changes in WolfEditor, it stays as it is and says so.
+        fn edit_file(&mut self) -> Result<(), DeskError> {
+            let running = self.running[slot(EDITOR_ID)];
+            if running && self.editor.dirty() {
+                self.editor.busy();
+            } else if let Some(path) = self.files.edit_path() {
+                let mut held = [0u8; wolf_files::PATH_BYTES];
+                let n = path.len().min(held.len());
+                held[..n].copy_from_slice(&path.as_bytes()[..n]);
+                let path = core::str::from_utf8(&held[..n]).unwrap_or("");
+                let files = &mut *self.files;
+                self.editor.load(path, |buf| files.read_file(path, buf).ok());
+            }
+            if !running {
+                self.running[slot(EDITOR_ID)] = true;
+            }
+            self.show_editor()?;
+            self.show(EDITOR_ID)
+        }
+
+        /// Ctrl+S in WolfEditor: write the whole text to its file in one
+        /// WolfFS transaction. A text with no file yet goes to the first
+        /// free `untitled` name at the volume's root.
+        fn save_editor(&mut self) -> Result<(), DeskError> {
+            if self.editor.path().is_empty() {
+                let mut name = [0u8; 24];
+                let free = (1..100u32).find_map(|n| {
+                    let len = untitled(n, &mut name);
+                    let path = core::str::from_utf8(&name[..len]).ok()?;
+                    (!self.files.exists(path)).then_some(len)
+                });
+                match free {
+                    Some(len) => {
+                        let path = core::str::from_utf8(&name[..len]).unwrap_or("");
+                        self.editor.set_path(path);
+                    }
+                    None => {
+                        self.editor.unnamed();
+                        return self.show_editor();
+                    }
+                }
+            }
+            let (editor, files) = (&mut *self.editor, &mut *self.files);
+            match files.write_file(editor.path(), editor.text()) {
+                Ok(()) => {
+                    editor.saved();
+                    self.saves = (self.saves.0 + 1, self.editor.text().len());
+                    self.show_files()?;
+                }
+                Err(_) => editor.save_failed(),
+            }
+            self.show_editor()
         }
 
         /// Launch a closed application, or bring back a hidden one.
@@ -1318,6 +1477,7 @@ pub mod desk {
                     }
                     MONITOR_ID => self.show_monitor()?,
                     FILES_ID => self.show_files()?,
+                    EDITOR_ID => self.show_editor()?,
                     _ => self.show_settings()?,
                 }
             }
@@ -1642,7 +1802,7 @@ pub mod desk {
             match part {
                 Some(Part::Minimize) => self.hide(app)?,
                 Some(Part::Maximize) => self.toggle_maximize()?,
-                Some(Part::Close) => self.close(app)?,
+                Some(Part::Close) => self.close_button(app)?,
                 Some(Part::Title) => {
                     self.drag = Some(Drag { app, grab: (px - wx, py - wy), resize: false });
                     self.focus_app(app)?;
@@ -1719,6 +1879,26 @@ pub mod desk {
             let n = self.files.text(FILES_COLS, FILES_ROWS, &mut text).ok_or(Error::InvalidImage)?;
             self.files_window.write(&mut self.desktop, &text[..n])?;
             Ok(())
+        }
+
+        /// WolfEditor's text and note, drawn again. Out of line: its
+        /// buffer is large.
+        #[inline(never)]
+        fn show_editor(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; EDITOR_TEXT];
+            let n = self.editor.render(EDITOR_COLS, EDITOR_ROWS, &mut text).ok_or(Error::InvalidImage)?;
+            self.editor_window.write(&mut self.desktop, &text[..n])?;
+            Ok(())
+        }
+
+        /// Files WolfEditor saved so far, and the last one's size.
+        pub const fn editor_saves(&self) -> (u64, usize) {
+            self.saves
+        }
+
+        /// The file WolfEditor edits, empty for a new text.
+        pub fn editor_path(&self) -> &str {
+            self.editor.path()
         }
 
         /// How many files WolfFiles has read and checked, and the last
@@ -1825,6 +2005,10 @@ pub mod desk {
             files: Vec<u32>,
             files_frame: Vec<u32>,
             wolf_files: Box<Files<'static>>,
+            editor: Vec<u32>,
+            editor_frame: Vec<u32>,
+            editor_window: Box<EditorWindow>,
+            wolf_editor: Box<Editor>,
         }
 
         fn bufs() -> Bufs {
@@ -1843,6 +2027,10 @@ pub mod desk {
                 files: vec![0; FILES_PIXELS],
                 files_frame: vec![0; FILES_FRAME_PIXELS],
                 wolf_files: Box::new(Files::start(Box::leak(vec![0u8; wolf_files::RAM_BYTES].into_boxed_slice()))),
+                editor: vec![0; EDITOR_PIXELS],
+                editor_frame: vec![0; EDITOR_FRAME_PIXELS],
+                editor_window: Box::new(EditorWindow::closed(Layout::TurkishQ)),
+                wolf_editor: Box::new(Editor::new()),
             }
         }
 
@@ -1866,6 +2054,10 @@ pub mod desk {
                         files: &mut $b.files,
                         files_frame: &mut $b.files_frame,
                         wolf_files: &mut $b.wolf_files,
+                        editor: &mut $b.editor,
+                        editor_frame: &mut $b.editor_frame,
+                        editor_window: &mut $b.editor_window,
+                        wolf_editor: &mut $b.wolf_editor,
                     },
                 )
             };
@@ -2156,6 +2348,8 @@ pub mod desk {
                     SETTINGS_ID,
                     FILES_ID + FRAME,
                     FILES_ID,
+                    EDITOR_ID + FRAME,
+                    EDITOR_ID,
                     LAUNCHER_ID,
                     TERMINAL_ID + FRAME,
                     TERMINAL_ID,
@@ -2287,6 +2481,8 @@ pub mod desk {
                     SETTINGS_ID,
                     FILES_ID + FRAME,
                     FILES_ID,
+                    EDITOR_ID + FRAME,
+                    EDITOR_ID,
                     LAUNCHER_ID,
                     TERMINAL_ID + FRAME,
                     TERMINAL_ID,
@@ -2709,12 +2905,15 @@ pub mod desk {
             click(&mut desk, 5, 300, &mut b.screen);
             assert_eq!(desk.focused(), None);
             // Restart and Power off become the kernel's actions, taken once.
+            // Their rows: after the heading, where the menu lists them.
+            let place = |entry| launcher::ENTRIES.iter().position(|e| e.1 == entry).unwrap();
+            let restart = 1 + place(Entry::Restart) as i32;
             wolf_button(&mut desk, &mut b.screen);
-            click(&mut desk, lx + 20, ly + 5 * CELL_H as i32 + 4, &mut b.screen);
+            click(&mut desk, lx + 20, ly + restart * CELL_H as i32 + 4, &mut b.screen);
             assert_eq!(desk.take_action(), (Some("reboot"), Action::Reboot));
             assert_eq!(desk.take_action(), (None, Action::None));
             press(&mut desk, LEFT_GUI, &mut b.screen);
-            for _ in 0..5 {
+            for _ in 0..place(Entry::PowerOff) {
                 press(&mut desk, DOWN_KEY, &mut b.screen);
             }
             let out = press(&mut desk, ENTER_KEY, &mut b.screen);
@@ -2778,6 +2977,135 @@ pub mod desk {
             alt_tab(&mut desk, &mut b.screen);
             alt_tab(&mut desk, &mut b.screen);
             assert_eq!(desk.focused(), Some(FILES_ID));
+        }
+
+        fn editor_row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.editor_window.terminal().row_text(row))
+        }
+
+        /// A key pressed with Left Ctrl held.
+        fn ctrl(desk: &mut Desk<'_>, usage: u16, screen: &mut [u32]) {
+            desk.key(0xe0, true, facts, screen).unwrap();
+            press(desk, usage, screen);
+            desk.key(0xe0, false, facts, screen).unwrap();
+        }
+
+        fn read(desk: &mut Desk<'_>, path: &str) -> Vec<u8> {
+            let mut out = vec![0u8; 8192];
+            let n = desk.files.read_file(path, &mut out).unwrap();
+            out.truncate(n);
+            out
+        }
+
+        const KEY_E: u16 = 0x08;
+        const KEY_S: u16 = 0x16;
+        const ESCAPE_KEY: u16 = 0x29;
+
+        #[test]
+        fn wolfeditor_opens_from_wolffiles_and_saves_through_wolffs() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            // docs/readme.txt, then E: WolfEditor opens it, focused.
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, KEY_E, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Focused);
+            assert_eq!(desk.editor_path(), "docs/readme.txt");
+            assert!(editor_row(&desk, 0).starts_with(" docs/readme.txt"), "{}", editor_row(&desk, 0));
+            assert!(editor_row(&desk, 1).starts_with("WolfOS: an independent"));
+            // Typing goes to the editor: the text and its title change.
+            press(&mut desk, usage(b'x'), &mut b.screen);
+            assert!(editor_row(&desk, 0).starts_with(" docs/readme.txt *"));
+            assert!(editor_row(&desk, 1).starts_with("xWolfOS:"));
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // Ctrl+S writes the whole text in one WolfFS transaction.
+            let before = desk.files_summary().unwrap();
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            let readme = wolf_files::SEED[2].1.unwrap();
+            assert_eq!(desk.editor_saves(), (1, readme.len() + 1));
+            let after = desk.files_summary().unwrap();
+            assert!(after.0 > before.0 && after.1 == before.1, "{before:?} {after:?}");
+            let mut saved = b"x".to_vec();
+            saved.extend_from_slice(readme);
+            assert_eq!(read(&mut desk, "docs/readme.txt"), saved);
+            assert!(editor_row(&desk, EDITOR_ROWS - 1).contains("Saved."));
+            // Unsaved again: Escape asks, the close button asks too, then
+            // the second press closes without writing.
+            press(&mut desk, usage(b'y'), &mut b.screen);
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Focused);
+            assert!(editor_row(&desk, EDITOR_ROWS - 1).contains("Unsaved changes"));
+            frame_button(&mut desk, EDITOR_ID, CLOSE, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            assert_eq!(read(&mut desk, "docs/readme.txt"), saved);
+            assert_eq!(desk.editor_saves().0, 1);
+            assert_eq!(desk.focused(), Some(FILES_ID));
+        }
+
+        #[test]
+        fn wolfeditor_keeps_unsaved_text_and_names_new_files() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            press(&mut desk, KEY_E, &mut b.screen);
+            assert_eq!(desk.editor_path(), "docs/keys.txt");
+            press(&mut desk, usage(b'z'), &mut b.screen);
+            // Another file asked for while this one is unsaved: it stays.
+            alt_tab(&mut desk, &mut b.screen);
+            while desk.focused() != Some(FILES_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, KEY_E, &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            assert_eq!(desk.editor_path(), "docs/keys.txt");
+            assert!(editor_row(&desk, EDITOR_ROWS - 1).contains("Save (Ctrl+S) or close this file first."));
+            assert!(editor_row(&desk, 1).starts_with("zAlt-Tab"));
+            // Escape twice drops the change; the file is as it was.
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            assert_eq!(read(&mut desk, "docs/keys.txt"), wolf_files::SEED[3].1.unwrap());
+            // Launched alone it starts empty; Ctrl+S names the new file.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Focused);
+            assert!(editor_row(&desk, 0).starts_with(" (no file)"), "{}", editor_row(&desk, 0));
+            for c in *b"hi" {
+                press(&mut desk, usage(c), &mut b.screen);
+            }
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(desk.editor_path(), "untitled.txt");
+            assert_eq!(read(&mut desk, "untitled.txt"), "hı".as_bytes(), "Turkish Q types a dotless i");
+            // A second new text takes the next free name.
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            press(&mut desk, usage(b'a'), &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(desk.editor_path(), "untitled2.txt");
+            assert_eq!(desk.editor_saves().0, 2);
+        }
+
+        #[test]
+        fn untitled_names_count_up() {
+            let mut out = [0u8; 24];
+            for (n, name) in [(1, "untitled.txt"), (2, "untitled2.txt"), (10, "untitled10.txt"), (99, "untitled99.txt")] {
+                let len = untitled(n, &mut out);
+                assert_eq!(&out[..len], name.as_bytes());
+            }
         }
 
         #[test]

@@ -220,12 +220,24 @@ pub struct Files<'a> {
 impl<'a> Files<'a> {
     /// Format the RAM disk with WolfFS, mount it and write `SEED`, each
     /// step a WolfFS transaction. A failure leaves WolfFiles showing why.
+    /// The kernel starts its static in place instead.
+    #[cfg(test)]
     pub fn start(bytes: &'a mut [u8]) -> Self {
-        let mut files = Self {
-            disk: RamDisk::new(bytes),
+        let mut files = Self::closed();
+        files.start_in_place(bytes);
+        files
+    }
+
+    /// WolfFiles with no disk yet, built at compile time: it is tens of
+    /// KiB, so the kernel keeps it in a static and starts it there with
+    /// [`start_in_place`](Self::start_in_place), never passing it through
+    /// the stack.
+    pub const fn closed() -> Self {
+        Self {
+            disk: RamDisk { bytes: &mut [] },
             scratch: [0; BLOCK],
             volume: None,
-            error: None,
+            error: Some(Error::NotFormatted),
             dir: 0,
             selected: 0,
             view: [0; VIEW_BYTES],
@@ -239,12 +251,23 @@ impl<'a> Files<'a> {
             by_size: false,
             edit: None,
             copy: [0; COPY_BYTES],
-        };
-        if let Err(error) = files.seed() {
-            files.volume = None;
-            files.error = Some(error);
         }
-        files
+    }
+
+    /// [`start`](Self::start), in place: whatever was shown is dropped.
+    pub fn start_in_place(&mut self, bytes: &'a mut [u8]) {
+        self.disk = RamDisk::new(bytes);
+        self.volume = None;
+        self.error = None;
+        self.home();
+        self.cut = None;
+        self.copying = false;
+        self.by_size = false;
+        self.edit = None;
+        if let Err(error) = self.seed() {
+            self.volume = None;
+            self.error = Some(error);
+        }
     }
 
     fn seed(&mut self) -> Result<(), Error> {
@@ -296,6 +319,11 @@ impl<'a> Files<'a> {
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.write(&mut self.disk, &mut self.scratch, path, data)
+    }
+
+    /// Whether `path` names a file or folder on the volume.
+    pub fn exists(&self, path: &str) -> bool {
+        self.volume.as_ref().is_some_and(|volume| volume.find(path).is_some())
     }
 
     /// The volume's size in KiB.
@@ -1205,5 +1233,25 @@ mod tests {
         disk.read(3, &mut block).unwrap();
         assert!(block.iter().all(|&b| b == 7));
         assert_eq!(disk.flush(), Ok(()));
+    }
+
+    #[test]
+    fn a_closed_browser_starts_in_place_and_again_afresh() {
+        let mut files = Box::new(Files::closed());
+        assert_eq!(files.summary(), None);
+        assert_eq!(files.error(), Some(Error::NotFormatted));
+        assert!(!files.exists("docs"));
+        files.start_in_place(Box::leak(vec![0u8; RAM_BYTES].into_boxed_slice()));
+        assert_eq!(files.error(), None);
+        assert_eq!(files.summary().map(|(_, n, _)| n), Some(4));
+        assert!(files.exists("docs") && files.exists("docs/readme.txt"));
+        assert!(!files.exists("docs/missing.txt"));
+        // Into docs; started again on a new disk, it is back at the root
+        // of a fresh volume.
+        assert_eq!(files.key(ENTER, true, b"\r"), Event::Changed);
+        files.start_in_place(Box::leak(vec![0u8; RAM_BYTES].into_boxed_slice()));
+        let mut path = [0u8; PATH_BYTES];
+        assert_eq!(files.path(&mut path), "");
+        assert_eq!(files.summary().map(|(_, n, _)| n), Some(4));
     }
 }

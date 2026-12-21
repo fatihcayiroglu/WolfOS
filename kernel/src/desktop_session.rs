@@ -17,6 +17,7 @@ use crate::desktop_shell::{Action, Facts, KeyLayout};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
+use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
 use crate::{acpi_walk, ps2_irq, ps2_mouse, serial};
 
@@ -48,19 +49,27 @@ struct Buffers {
     files_frame: [u32; desk::FILES_FRAME_PIXELS],
     /// WolfFiles' RAM disk, holding a WolfFS volume (ADR-0335).
     ram_disk: [u8; wolf_files::RAM_BYTES],
+    editor: [u32; desk::EDITOR_PIXELS],
+    editor_frame: [u32; desk::EDITOR_FRAME_PIXELS],
+    /// WolfEditor's window and text (ADR-0336), opened in place.
+    editor_window: desk::EditorWindow,
+    wolf_editor: Editor,
 }
 
-/// WolfFiles, started on the RAM disk once the desktop opens.
-static mut WOLF_FILES: core::mem::MaybeUninit<Files<'static>> = core::mem::MaybeUninit::uninit();
+/// WolfFiles, started on the RAM disk once the desktop opens. Built at
+/// compile time and started in place: it is tens of KiB.
+static mut WOLF_FILES: Files<'static> = Files::closed();
 
-/// Format, seed and mount WolfFiles' volume. Out of line: building the
-/// browser and WolfFS's transactions take tens of KiB of stack that must
-/// not stay under the session for good.
+/// Format, seed and mount WolfFiles' volume. Out of line: WolfFS's
+/// transactions take KiB of stack that must not stay under the session
+/// for good.
 #[inline(never)]
 fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
     // SAFETY: boot CPU only, called once from `run`; nothing else refers
     // to WOLF_FILES.
-    unsafe { &mut *(&raw mut WOLF_FILES) }.write(Files::start(ram))
+    let files = unsafe { &mut *(&raw mut WOLF_FILES) };
+    files.start_in_place(ram);
+    files
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -78,6 +87,10 @@ static mut BUFFERS: Buffers = Buffers {
     files: [0; desk::FILES_PIXELS],
     files_frame: [0; desk::FILES_FRAME_PIXELS],
     ram_disk: [0; wolf_files::RAM_BYTES],
+    editor: [0; desk::EDITOR_PIXELS],
+    editor_frame: [0; desk::EDITOR_FRAME_PIXELS],
+    editor_window: desk::EditorWindow::closed(crate::hid_keymap::Layout::TurkishQ),
+    wolf_editor: Editor::new(),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -331,6 +344,10 @@ pub fn run(boot: Boot) -> ! {
         files: &mut buffers.files,
         files_frame: &mut buffers.files_frame,
         wolf_files,
+        editor: &mut buffers.editor,
+        editor_frame: &mut buffers.editor_frame,
+        editor_window: &mut buffers.editor_window,
+        wolf_editor: &mut buffers.wolf_editor,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
@@ -391,6 +408,7 @@ pub fn run(boot: Boot) -> ! {
     let mut focus = desk.focused();
     let mut launcher = desk.launcher_open();
     let mut opened = desk.files_opened();
+    let mut saves = desk.editor_saves();
     let mut volume = desk.files_summary();
     // Where each application's window is: its corner only, so a resize
     // that keeps the corner is not reported as a move.
@@ -448,7 +466,17 @@ pub fn run(boot: Boot) -> ! {
                 opened.1
             ));
         }
-        // A WolfFS transaction from WolfFiles: a delete or a move.
+        // WolfEditor wrote a file: the save comes before the volume's
+        // change it made.
+        if desk.editor_saves() != saves {
+            saves = desk.editor_saves();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_EDITOR_SAVED path={} bytes={}\n",
+                desk.editor_path(),
+                saves.1
+            ));
+        }
+        // A WolfFS transaction from WolfFiles or WolfEditor.
         if desk.files_summary() != volume {
             let before = volume.map_or(0, |(generation, _, _)| generation);
             volume = desk.files_summary();

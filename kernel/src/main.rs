@@ -271,6 +271,9 @@ mod wolf_settings;
 // WolfFiles over a WolfFS volume on a RAM disk (ADR-0335).
 #[cfg(any(test, wolfos_desktop))]
 mod wolf_files;
+// WolfEditor, opened from WolfFiles or the launcher (ADR-0336).
+#[cfg(any(test, wolfos_desktop))]
+mod wolf_editor;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
 #[cfg(any(test, wolfos_desktop))]

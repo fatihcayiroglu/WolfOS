@@ -48,6 +48,8 @@ pub enum Note {
     CannotOpen,
     /// The editor has no file to save to.
     NoPath,
+    /// Another file was asked for while this one has unsaved changes.
+    Unsaved,
 }
 
 #[derive(Clone, Copy)]
@@ -130,20 +132,33 @@ impl Editor {
         }
     }
 
-    /// Edit `text`, saved to `path`. The clipboard stays. Refused (and
-    /// nothing changed) when the text is not UTF-8 or too large.
-    pub fn open(&mut self, path: &str, text: &[u8]) -> bool {
-        if text.len() > TEXT_BYTES || core::str::from_utf8(text).is_err() {
-            self.note = Note::CannotOpen;
-            return false;
+    /// Edit a file, saved back to `path`: `read` fills the editor's own
+    /// buffer, so no copy of the file passes through the caller's stack,
+    /// and returns the file's length, or `None` if it can't be read or
+    /// doesn't fit. The clipboard stays. Refused when the text is not
+    /// UTF-8; on a refusal the editor is left empty, with no file.
+    pub fn load(&mut self, path: &str, read: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        let fits = Bytes::<PATH_BYTES>::of(path.as_bytes()).is_some();
+        let len = if fits { read(&mut self.text) } else { None };
+        match len {
+            Some(len) if len <= TEXT_BYTES && core::str::from_utf8(&self.text[..len]).is_ok() => {
+                self.clear();
+                self.len = len;
+                self.path = Bytes::of(path.as_bytes()).unwrap_or(Bytes::EMPTY);
+                true
+            }
+            _ => {
+                self.clear();
+                self.note = Note::CannotOpen;
+                false
+            }
         }
-        let Some(path) = Bytes::of(path.as_bytes()) else {
-            self.note = Note::CannotOpen;
-            return false;
-        };
-        self.text[..text.len()].copy_from_slice(text);
-        self.len = text.len();
-        self.path = path;
+    }
+
+    /// An empty text with no file and no history; the clipboard stays.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.path = Bytes::EMPTY;
         self.cursor = 0;
         self.anchor = None;
         self.done = 0;
@@ -151,7 +166,28 @@ impl Editor {
         self.dirty = false;
         self.note = Note::None;
         self.top = 0;
-        true
+    }
+
+    /// Save to `path` from now on (a new file named by the caller).
+    /// False, with nothing changed, if the path is too long.
+    pub fn set_path(&mut self, path: &str) -> bool {
+        match Bytes::of(path.as_bytes()) {
+            Some(path) => {
+                self.path = path;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Saving was asked for with no file, and the caller named none.
+    pub fn unnamed(&mut self) {
+        self.note = Note::NoPath;
+    }
+
+    /// Say why a file can't be opened here: unsaved changes come first.
+    pub fn busy(&mut self) {
+        self.note = Note::Unsaved;
     }
 
     pub fn text(&self) -> &[u8] {
@@ -166,6 +202,7 @@ impl Editor {
         self.dirty
     }
 
+    #[cfg(test)]
     pub const fn note(&self) -> Note {
         self.note
     }
@@ -206,14 +243,9 @@ impl Editor {
                     Request::Close
                 }
             }
-            [CTRL_S] => {
-                if self.path.len == 0 {
-                    self.note = Note::NoPath;
-                    Request::Changed
-                } else {
-                    Request::Save
-                }
-            }
+            // With no file yet, the caller names one (`set_path`) or
+            // says it can't (`unnamed`).
+            [CTRL_S] => Request::Save,
             [CTRL_C] => {
                 self.copy();
                 Request::Changed
@@ -506,6 +538,7 @@ impl Editor {
             Note::NoUndo => b" That edit was too large to undo.",
             Note::CannotOpen => b" Not opened: not UTF-8 text, or too large.",
             Note::NoPath => b" No file to save to.",
+            Note::Unsaved => b" Save (Ctrl+S) or close this file first.",
         };
         if !note.is_empty() {
             w.put(b"\x1b[")?;
@@ -566,9 +599,17 @@ impl Writer<'_> {
 mod tests {
     use super::*;
 
+    /// Load `text` as the file at `path`.
+    fn open(e: &mut Editor, path: &str, text: &[u8]) -> bool {
+        e.load(path, |buf| {
+            buf.get_mut(..text.len())?.copy_from_slice(text);
+            Some(text.len())
+        })
+    }
+
     fn editor(text: &str) -> Box<Editor> {
         let mut e = Box::new(Editor::new());
-        assert!(e.open("notes/a.txt", text.as_bytes()));
+        assert!(open(&mut e, "notes/a.txt", text.as_bytes()));
         e
     }
 
@@ -694,18 +735,21 @@ mod tests {
         assert!(!e.dirty());
         assert_eq!(e.input(b"\x1b"), Request::Close);
         let mut blank = Box::new(Editor::new());
-        assert_eq!(blank.input(&[CTRL_S]), Request::Changed);
+        assert_eq!(blank.input(&[CTRL_S]), Request::Save);
+        assert_eq!(blank.path(), "");
+        blank.unnamed();
         assert_eq!(blank.note(), Note::NoPath);
     }
 
     #[test]
     fn opening_refuses_what_it_cannot_edit() {
         let mut e = editor("kept");
-        assert!(!e.open("x", &[0xff, 0xfe]));
+        assert!(!open(&mut e, "x", &[0xff, 0xfe]));
         assert_eq!(e.note(), Note::CannotOpen);
-        assert_eq!(text(&e), "kept");
-        assert!(!e.open("x", &vec![b'a'; TEXT_BYTES + 1]));
-        assert!(e.open("x", &vec![b'a'; TEXT_BYTES]));
+        // Nothing of the refused file, or of what was there, is edited.
+        assert_eq!((text(&e), e.path()), ("", ""));
+        assert!(!open(&mut e, "x", &vec![b'a'; TEXT_BYTES + 1]));
+        assert!(open(&mut e, "x", &vec![b'a'; TEXT_BYTES]));
         assert_eq!(e.input(b"b"), Request::Changed);
         assert_eq!(e.note(), Note::Full);
         assert_eq!(e.text().len(), TEXT_BYTES);
@@ -737,5 +781,53 @@ mod tests {
         assert!(shown.contains("\x1b[6;1H\x1b[7m Unsaved changes"), "{shown}");
         assert!(shown.contains(" *"));
         assert_eq!(e.render(20, 6, &mut out[..10]), None);
+    }
+
+    #[test]
+    fn load_fills_in_place_and_refuses_bad_text_leaving_it_empty() {
+        let mut e = Box::new(Editor::new());
+        assert!(e.load("docs/a.txt", |buf| {
+            buf[..6].copy_from_slice(b"\xc5\x9fi\xc5\x9f!");
+            Some(6)
+        }));
+        assert_eq!(text(&e), "şiş!");
+        assert_eq!(e.path(), "docs/a.txt");
+        assert!(!e.dirty());
+        // Not UTF-8: refused, and nothing of it stays.
+        assert!(!e.load("docs/b.bin", |buf| {
+            buf[..2].copy_from_slice(&[0xff, 0xfe]);
+            Some(2)
+        }));
+        assert_eq!(e.note(), Note::CannotOpen);
+        assert_eq!((e.text(), e.path()), (&b""[..], ""));
+        // Unreadable, or a path too long: refused before reading.
+        assert!(!e.load("docs/c.txt", |_| None));
+        let long = "x".repeat(PATH_BYTES + 1);
+        assert!(!e.load(&long, |_| panic!("not read")));
+    }
+
+    #[test]
+    fn a_new_text_takes_a_path_and_busy_says_save_first() {
+        let mut e = Box::new(Editor::new());
+        typed(&mut e, &[b"a", b"b"]);
+        assert!(e.dirty());
+        assert_eq!(e.input(&[CTRL_S]), Request::Save);
+        assert!(e.set_path("untitled.txt"));
+        assert!(!e.set_path(&"y".repeat(PATH_BYTES + 1)));
+        assert_eq!(e.path(), "untitled.txt");
+        e.saved();
+        assert!(!e.dirty());
+        typed(&mut e, &[b"c"]);
+        e.busy();
+        assert_eq!(e.note(), Note::Unsaved);
+        let mut out = [0u8; 4096];
+        let n = e.render(40, 6, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("Save (Ctrl+S) or close"));
+        // Clearing keeps the clipboard.
+        typed(&mut e, &[HOME, SHIFT_RIGHT, &[CTRL_C]]);
+        e.clear();
+        assert_eq!((e.text(), e.path(), e.dirty()), (&b""[..], "", false));
+        typed(&mut e, &[&[CTRL_V]]);
+        assert_eq!(text(&e), "a");
     }
 }
