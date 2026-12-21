@@ -32,54 +32,71 @@
 /// DTE quadword 2 bit 0, interrupt map valid (`DTE_IRQ_REMAP_ENABLE`,
 /// `AMDVI_IR_REMAP_ENABLE`). Clear means the unit forwards interrupts
 /// untranslated (QEMU `amdvi_int_remap_msi` copies the message).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_IV: u64 = 1;
 /// DTE quadword 2 bits 4:1, interrupt table length: `2^n` entries
 /// (`DTE_INTTABLEN_MASK`, `DTE_INTTABLEN_VALUE << 1`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_INTTABLEN_SHIFT: u32 = 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_INTTABLEN_MASK: u64 = 0xf << AMDVI_DTE2_INTTABLEN_SHIFT;
 /// DTE quadword 2 interrupt table root. Linux masks bits 51:6
 /// (`DTE_IRQ_PHYS_ADDR_MASK` = `GENMASK_ULL(51, 6)`) but QEMU reads
 /// only bits 50:6 (`AMDVI_IR_PHYS_ADDR_MASK` = `((1 << 45) - 1) << 6`),
 /// so WolfOS uses the bits both read and refuses a root above bit 50.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_IRT_ROOT_MASK: u64 = ((1u64 << 45) - 1) << 6;
 /// DTE quadword 2 bits 61:60, interrupt control
 /// (`DTE_IRQ_REMAP_INTCTL_MASK`, `AMDVI_IR_INTCTL_SHIFT`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_INTCTL_SHIFT: u32 = 60;
+#[cfg(test)]
 pub const AMDVI_DTE2_INTCTL_MASK: u64 = 3 << AMDVI_DTE2_INTCTL_SHIFT;
 /// Interrupt control "remap through the table"
 /// (`DTE_IRQ_REMAP_INTCTL`, `AMDVI_IR_INTCTL_REMAP`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_DTE2_INTCTL_REMAP: u64 = 2 << AMDVI_DTE2_INTCTL_SHIFT;
 /// Pass-through bits Linux places in quadword 2 (`DEV_ENTRY_INIT_PASS`
 /// 0xb8, `_EINT_PASS` 0xb9, `_NMI_PASS` 0xba, `_LINT0_PASS` 0xbe,
 /// `_LINT1_PASS` 0xbf). WolfOS never sets them.
+#[cfg(test)]
 pub const AMDVI_DTE2_PASS_BITS: u64 = (1 << 56) | (1 << 57) | (1 << 58) | (1 << 62) | (1 << 63);
 /// Bits QEMU refuses in quadword 2 (`AMDVI_DTE_UPPER_QUAD_RESERVED`).
+#[cfg(test)]
 pub const AMDVI_DTE2_QEMU_RESERVED: u64 = 0x08f0_0000_0000_0000;
 /// Interrupt table root alignment (`DTE_INTTAB_ALIGNMENT`; QEMU's mask
 /// only needs 64, Linux allocates at 128, so WolfOS requires 128).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRT_ALIGNMENT: u64 = 128;
 /// Largest table length field WolfOS encodes: Linux v6.12 states that
 /// AMD IOMMU hardware supports only 512 IRTEs (`DTE_INTTABLEN_VALUE`
 /// 9, `MAX_IRQS_PER_TABLE`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRT_MAX_LEN_FIELD: u8 = 9;
 /// Bytes per legacy IRTE (`union irte` is one `u32`; QEMU's
 /// `amdvi_get_irte` reads at `index << 2`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRTE_BYTES: u64 = 4;
 
 /// Legacy IRTE fields (`union irte` in both sources): valid bit 0,
 /// no-fault bit 1, interrupt type bits 4:2, request EOI bit 5,
 /// destination mode bit 6, bit 7 (Linux reserved, QEMU guest mode),
 /// destination bits 15:8, vector bits 23:16, reserved bits 31:24.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRTE_VALID: u32 = 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRTE_DEST_SHIFT: u32 = 8;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRTE_VECTOR_SHIFT: u32 = 16;
 /// Every IRTE bit WolfOS ever sets: valid, destination, vector. Fixed
 /// delivery (type 0), no suppress-fault, no request EOI, physical
 /// destination mode, bit 7 and bits 31:24 clear.
+#[cfg(test)]
 pub const AMDVI_IRTE_WOLFOS_BITS: u32 = AMDVI_IRTE_VALID | (0xff << 8) | (0xff << 16);
 
 /// MSI data bits 10:0 select the IRTE (`AMDVI_IRTE_OFFSET` 0x7ff;
 /// Linux `fill_msi_msg` sets the data to the index).
+#[cfg(test)]
 pub const AMDVI_MSI_INDEX_MASK: u32 = 0x7ff;
 /// MSI address Linux programs (`X86_MSI_BASE_ADDRESS_LOW`, high 0):
 /// the start of the window QEMU accepts (`AMDVI_INT_ADDR_FIRST`),
@@ -100,6 +117,7 @@ pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS
 /// keeps those bits zero, so it uses indices below 256 only.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_MSI_FIXED_INDEX_LIMIT: u32 = 256;
 
 /// IRTEs in the shared blocking table (ADR-0179): the length-field-9
@@ -107,10 +125,12 @@ pub const AMDVI_MSI_FIXED_INDEX_LIMIT: u32 = 256;
 /// arbitrated MSI can select: data bits 10:8 are the delivery mode, so
 /// such an MSI's index is at most 0x1ff, and QEMU 8.2.2 reads the IRTE
 /// at `(data & 0x7ff) << 2` without checking IntTabLen.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_BLOCKING_IRT_ENTRIES: usize = 512;
 
 /// The table is exactly 512 IRTEs, every one zero (RemapEn=0, Linux
 /// `irte_deactivate`), so every MSI that selects it is target-aborted.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn amdvi_blocking_irt_ok(entries: &[u32]) -> bool {
     entries.len() == AMDVI_BLOCKING_IRT_ENTRIES && entries.iter().all(|&entry| entry == AMDVI_IRTE_BLOCKED)
 }
@@ -119,15 +139,18 @@ pub fn amdvi_blocking_irt_ok(entries: &[u32]) -> bool {
 /// (`CMD_INV_IRT` 0x05 via `CMD_SET_TYPE` at `data[1]` bit 28,
 /// `AMDVI_CMD_INVAL_INTR_TABLE`). Device id in bits 15:0
 /// (`build_inv_irt`); QEMU refuses bits 59:16 or quadword 1 nonzero.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_CMD_INVALIDATE_INTERRUPT_TABLE: u64 = 0x5 << 60;
 
 /// Control register guest virtual APIC enable (`CONTROL_GA_EN` 17,
 /// `AMDVI_MMIO_CONTROL_GAEN`). Set selects 128-bit IRTEs; the legacy
 /// encodings here are only valid while it reads clear.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_CONTROL_GA_ENABLE: u64 = 1 << 17;
 
 /// Why an encoding was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub enum AmdViIrEncodingError {
     /// Table root zero, unaligned or above bit 50.
     InvalidAddress,
@@ -140,11 +163,13 @@ pub enum AmdViIrEncodingError {
 }
 
 /// Entries described by a table length field.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_irt_entries(len_field: u8) -> u32 {
     1u32 << (len_field as u32 & 0xf)
 }
 
 /// Bytes a table of `2^len_field` legacy IRTEs occupies.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_irt_bytes(len_field: u8) -> u64 {
     amdvi_irt_entries(len_field) as u64 * AMDVI_IRTE_BYTES
 }
@@ -154,6 +179,7 @@ pub const fn amdvi_irt_bytes(len_field: u8) -> u64 {
 /// IV = 1, every pass-through bit clear (Linux `set_dte_irq_entry`
 /// composition; QEMU `amdvi_get_irte` / `__amdvi_int_remap_msi`
 /// decoding).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_dte_interrupt_quad(table: u64, len_field: u8) -> Result<u64, AmdViIrEncodingError> {
     if len_field > AMDVI_IRT_MAX_LEN_FIELD {
         return Err(AmdViIrEncodingError::InvalidSize);
@@ -170,6 +196,7 @@ pub const fn amdvi_dte_interrupt_quad(table: u64, len_field: u8) -> Result<u64, 
 /// The fields of a DTE quadword 2 that WolfOS wrote, decoded for
 /// readback: `Some((table, len_field))` only when the value is exactly
 /// what [`amdvi_dte_interrupt_quad`] produces for them.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_dte_interrupt_readback(quad: u64) -> Option<(u64, u8)> {
     let table = quad & AMDVI_DTE2_IRT_ROOT_MASK;
     let len_field = ((quad & AMDVI_DTE2_INTTABLEN_MASK) >> AMDVI_DTE2_INTTABLEN_SHIFT) as u8;
@@ -183,6 +210,7 @@ pub const fn amdvi_dte_interrupt_readback(quad: u64) -> Option<(u64, u8)> {
 /// xAPIC id `destination` in physical mode (Linux `irte_prepare` +
 /// `irte_activate` with dest mode physical; QEMU
 /// `amdvi_int_remap_legacy` accepts it).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_irte(vector: u8, destination: u8) -> Result<u32, AmdViIrEncodingError> {
     if vector < 0x20 || vector == 0xff {
         return Err(AmdViIrEncodingError::InvalidVector);
@@ -194,11 +222,13 @@ pub const fn amdvi_irte(vector: u8, destination: u8) -> Result<u32, AmdViIrEncod
 
 /// An IRTE that remaps nothing: valid clear (Linux `irte_deactivate`;
 /// QEMU target-aborts the request).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_IRTE_BLOCKED: u32 = 0;
 
 /// MSI address and data that select IRTE `index` of a table of
 /// `2^len_field` entries (Linux `fill_msi_msg`). The index must lie in
 /// the table and below 256, so data bits 10:8 read as fixed delivery.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_remappable_msi(index: u32, len_field: u8) -> Result<(u64, u32), AmdViIrEncodingError> {
     if len_field > AMDVI_IRT_MAX_LEN_FIELD {
         return Err(AmdViIrEncodingError::InvalidSize);
@@ -210,6 +240,7 @@ pub const fn amdvi_remappable_msi(index: u32, len_field: u8) -> Result<(u64, u32
 }
 
 /// INVALIDATE_INTERRUPT_TABLE for `device_id` (Linux `build_inv_irt`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_cmd_invalidate_interrupt_table(device_id: u16) -> [u64; 2] {
     [AMDVI_CMD_INVALIDATE_INTERRUPT_TABLE | device_id as u64, 0]
 }

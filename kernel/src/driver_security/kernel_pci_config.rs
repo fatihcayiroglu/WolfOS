@@ -34,12 +34,20 @@ const MAX_WINDOWS: usize = 32;
 pub(crate) struct KernelPciConfig<'a> {
     hhdm: u64,
     entries: &'a [&'a Entry],
-    mcfg: &'a McfgSummary,
+    /// Approved ECAM allocations. Without them only segment 0's first
+    /// 256 bytes are reachable, and every extended read is refused.
+    mcfg: Option<&'a McfgSummary>,
     rollback: Cell<bool>,
 }
 
 impl<'a> KernelPciConfig<'a> {
     pub(crate) fn new(hhdm: u64, entries: &'a [&'a Entry], mcfg: &'a McfgSummary) -> Self {
+        Self::with_optional_ecam(hhdm, entries, Some(mcfg))
+    }
+
+    /// A reader for a boot without an approved MCFG (ADR-0327): legacy
+    /// segment-0 reads still work and everything else reads absent.
+    pub(crate) fn with_optional_ecam(hhdm: u64, entries: &'a [&'a Entry], mcfg: Option<&'a McfgSummary>) -> Self {
         Self { hhdm, entries, mcfg, rollback: Cell::new(false) }
     }
 
@@ -54,10 +62,18 @@ impl PciConfigRead for KernelPciConfig<'_> {
     type Port = MappedFunction;
 
     fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-        // Legacy mechanism #1 reaches segment 0 only; anything else
-        // reads as absent, which the audit refuses.
-        if segment != 0 || device >= 32 || function >= 8 || offset & 3 != 0 {
+        if device >= 32 || function >= 8 || offset & 3 != 0 {
             return u32::MAX;
+        }
+        // Legacy mechanism #1 reaches segment 0 only. Any other segment
+        // is read through its own approved ECAM window (ADR-0327); a
+        // window that cannot be opened reads as absent, which every
+        // audit refuses, and one that cannot be closed stops all reads.
+        if segment != 0 {
+            use super::pcie_acs::ExtConfigRead;
+            return self
+                .with_port(segment, bus, device, function, |window| window.read_u32(u16::from(offset)))
+                .unwrap_or(u32::MAX);
         }
         pci::legacy_read_u32(PciAddress { bus, device, function }, offset)
     }
@@ -73,8 +89,9 @@ impl PciConfigRead for KernelPciConfig<'_> {
         if self.rollback.get() {
             return None;
         }
+        let mcfg = self.mcfg?;
         match ecam_window::with_function(
-            self.hhdm, self.entries, self.mcfg, segment, bus, device, function, check,
+            self.hhdm, self.entries, mcfg, segment, bus, device, function, check,
         ) {
             Ok(result) => Some(result),
             Err(EcamError::Rollback) => {

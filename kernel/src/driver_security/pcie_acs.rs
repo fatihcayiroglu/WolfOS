@@ -64,11 +64,14 @@ const MAX_LEGACY_CAPS: usize = 48;
 const MAX_EXT_CAPS: usize = ((CFG_SPACE_EXP_SIZE - CFG_SPACE_SIZE) / 4) as usize;
 
 pub(super) const ACS_SV: u16 = 0x0001;
+#[cfg(test)]
 pub(super) const ACS_TB: u16 = 0x0002;
 pub(super) const ACS_RR: u16 = 0x0004;
 pub(super) const ACS_CR: u16 = 0x0008;
 pub(super) const ACS_UF: u16 = 0x0010;
+#[cfg(test)]
 pub(super) const ACS_EC: u16 = 0x0020;
+#[cfg(test)]
 pub(super) const ACS_DT: u16 = 0x0040;
 
 /// Controls a port above an isolated endpoint must have enabled.
@@ -188,6 +191,7 @@ pub(crate) enum SlotPresence {
 /// QEMU 8.2.2 `pcie_cap_slot_init` sets the flag for its root port).
 /// Uses only the first 256 bytes. Reads only; never writes Slot Control
 /// or clears a Slot Status bit.
+#[cfg(test)]
 pub(crate) fn slot_presence<C: ExtConfigRead>(cfg: &C) -> Result<SlotPresence, AcsRefusal> {
     let (pointer, role) = express_capability(cfg)?;
     slot_presence_at(cfg, pointer, role)
@@ -286,6 +290,7 @@ pub(crate) fn slot_evidence<C: ExtConfigRead>(cfg: &C) -> Result<SlotEvidence, A
 /// Where a port's slot registers are (ADR-0302): the offset of its PCI
 /// Express capability and its Slot Capabilities, or `None` when the port
 /// has no slot. Uses only the first 256 bytes; reads only.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(crate) fn slot_capability<C: ExtConfigRead>(cfg: &C) -> Result<Option<(u16, u32)>, AcsRefusal> {
     let (pointer, role) = express_capability(cfg)?;
     if slot_presence_at(cfg, pointer, role)? == SlotPresence::NoSlot {
@@ -479,6 +484,7 @@ impl PathOrder {
 
 /// Check a path given root-port first, every hop with [`audit_hop`]
 /// and the whole with [`PathOrder`].
+#[cfg(test)]
 pub(super) fn audit_path<C: ExtConfigRead>(path: &[&C]) -> Result<(), AcsRefusal> {
     let mut order = PathOrder::default();
     for hop in path {

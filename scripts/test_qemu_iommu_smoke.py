@@ -101,6 +101,11 @@ ISOLATION_SUMMARY = (
     "WOLFOS_DMA_ISOLATION_MAP backend=intel_vtd functions=4 named=4 catch_all=0 unclaimed=0 "
     "refused=0 group_complete=0 unit_unverified=0 translating=0 ir=0 attached=0 permits=0 dma=0"
 )
+READINESS_LINE = (
+    "WOLFOS_DMA_READINESS functions=4 quiesced=2 bus_master=1 interrupts_unmasked=1 pending=0 "
+    "unreadable=0 phantom=0 aliases_unreadable=0 groups_complete=0 groups_isolating=0 "
+    "groups_refused=0 dma=0"
+)
 COMPLETE_SERIAL = f"""\
 WOLFOS_ACPI_MCFG_REGION segment=0 buses=0-255 base=0xb0000000 mapped=0
 WOLFOS_ACPI_MCFG_OK regions=1 host_bridge_window=0xb0000000 mapped=0 ecam=0
@@ -111,6 +116,7 @@ WOLFOS_ECAM_PROBE bdf=0000:00:00.0 id=0x29c08086 class_rev=0x06000000 legacy_id=
 {smoke.DETECT}
 {ISOLATION_LINES}
 {ISOLATION_SUMMARY}
+{READINESS_LINE}
 {ENDPOINT_LINE}
 {READBACK_LINE}
 {PRESENCE_LINE}
@@ -197,6 +203,25 @@ class TestIommuSmoke(unittest.TestCase):
         ]
         for serial in broken:
             self.assertFalse(smoke.validate_isolation_map(serial))
+
+    def test_dma_readiness_must_measure_each_mapped_function_once(self):
+        self.assertTrue(smoke.validate_dma_readiness(COMPLETE_SERIAL))
+        broken = [
+            COMPLETE_SERIAL.replace(READINESS_LINE + "\n", ""),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE + "\n" + READINESS_LINE),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE.replace("functions=4", "functions=5")),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE.replace("quiesced=2", "quiesced=3")),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE.replace("phantom=0", "phantom=5")),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE.replace(
+                "groups_complete=0 groups_isolating=0", "groups_complete=1 groups_isolating=1")),
+            COMPLETE_SERIAL.replace(READINESS_LINE, READINESS_LINE.replace("dma=0", "dma=1")),
+            COMPLETE_SERIAL.replace(f"{ISOLATION_SUMMARY}\n{READINESS_LINE}", f"{READINESS_LINE}\n{ISOLATION_SUMMARY}"),
+            COMPLETE_SERIAL + "WOLFOS_DMA_READINESS_ERROR rollback dma=0\n",
+            COMPLETE_SERIAL + ("WOLFOS_DMA_GROUP_READINESS segment=0 unit=0xfed90000 lead=00:02.0 members=1 "
+                               "hardware=refused reason=member_can_master dma=0\n"),
+        ]
+        for serial in broken:
+            self.assertFalse(smoke.validate_dma_readiness(serial))
 
     def test_complete_proof_passes(self):
         self.assertEqual(self.run_with_serial(COMPLETE_SERIAL), 0)

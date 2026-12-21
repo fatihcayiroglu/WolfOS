@@ -2,39 +2,64 @@
 //! translation-table preparation. No production path maps or accesses IOMMU
 //! registers, and no table is published.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
+use core::sync::atomic::{AtomicBool, AtomicU64};
+use core::sync::atomic::{Ordering, fence};
 use core::{marker::PhantomData, ptr::NonNull};
-use crate::dma_protection::{
-    DetachTarget, DmaPermissions as PolicyPermissions, DomainIdReleased, InvalidationKind,
-    InvalidationRequest, IommuFamily, PciDevice,
-};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
+use crate::dma_protection::{DetachTarget, DmaPermissions as PolicyPermissions, InvalidationKind, InvalidationRequest, IommuFamily, PciDevice};
+#[cfg(any(test, feature = "nvme-iommu-smoke", feature = "qemu-iommu-smoke"))]
+use crate::dma_protection::DomainIdReleased;
 
 const PAGE_SIZE: u64 = 4096;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const ENTRY_PRESENT: u64 = 1;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const ENTRY_READ: u64 = 1;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const ENTRY_WRITE: u64 = 2;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const SL_PERMISSIONS: u64 = ENTRY_READ | ENTRY_WRITE;
 const VTD_MIN_REGISTER_WINDOW: u64 = 0x1000;
 const AMDVI_MIN_REGISTER_WINDOW: u64 = 0x2040;
 const MMIO_PAGE_SIZE: usize = PAGE_SIZE as usize;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_BYTES: usize = 32;
+#[cfg(test)]
 const AMDVI_DTES_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_DTE_BYTES;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_BYTES: usize = 16;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMANDS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_COMMAND_BYTES;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_BUFFER_LENGTH_SHIFT: u32 = 56;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_INVALIDATE_DEVICE_TABLE: u64 = 0x2 << 60;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_COMPLETION_WAIT: u64 = 0x1 << 60;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_COMMAND_INVALIDATE_IOMMU_PAGES: u64 = 0x3 << 60;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_INVALIDATE_SIZE: u64 = 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_INVALIDATE_PDE: u64 = 1 << 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_EVENT_BYTES: usize = 16;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_EVENTS_PER_PAGE: usize = MMIO_PAGE_SIZE / AMDVI_EVENT_BYTES;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_EVENT_LOG_LENGTH_SHIFT: u32 = 56;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_VALID: u64 = 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_TRANSLATION_VALID: u64 = 1 << 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_MODE_4_LEVEL: u64 = 4 << 9;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_READ: u64 = 1 << 61;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// Device-table entry word 0 that blocks a device (ADR-0156): V=1 and
 /// TV=1 with paging mode 0 and IR=IW=0, so the IOMMU translates nothing
@@ -43,6 +68,7 @@ const AMDVI_DTE_WRITE: u64 = 1 << 62;
 /// 8.2.2 `amdvi_page_walk` (TV=1, mode 0: permissions from IR/IW only).
 /// V=0 is never used to detach: QEMU 8.2.2 `amdvi_do_translate` passes a
 /// V=0 device through untranslated with read and write allowed.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 
 /// Word 2 (interrupt remapping) of a device-table entry this OS
@@ -50,6 +76,7 @@ const AMDVI_DTE_BLOCKED: u64 = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID;
 /// IV=1, IntCtl=remap, a 128-byte aligned table root inside
 /// `physical_width`, a length field of at most 9, every pass-through
 /// and reserved bit clear).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_interrupt_word_ok(word2: u64, physical_width: u8) -> bool {
     word2 == 0
         || crate::amdvi_ir::amdvi_dte_interrupt_readback(word2)
@@ -59,6 +86,7 @@ fn amdvi_interrupt_word_ok(word2: u64, physical_width: u8) -> bool {
 /// The four words are exactly the blocking entry: V|TV in word 0, no
 /// domain id, word 3 zero, and word 2 either zero or an interrupt
 /// table this OS wrote.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_blocked_words(entry: &[u64], physical_width: u8) -> bool {
     entry.len() == 4
         && entry[0] == AMDVI_DTE_BLOCKED
@@ -71,6 +99,7 @@ fn amdvi_blocked_words(entry: &[u64], physical_width: u8) -> bool {
 /// mode 4, a table-page root inside `physical_width`, at least one of
 /// IR/IW and no other word-0 bit; a non-zero domain id alone in word 1;
 /// word 2 zero or an interrupt table this OS wrote; word 3 zero.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool {
     let word0 = entry[0];
     let flags = AMDVI_DTE_VALID | AMDVI_DTE_TRANSLATION_VALID | AMDVI_DTE_MODE_4_LEVEL;
@@ -89,40 +118,57 @@ fn amdvi_installed_translation_words(entry: &[u64], physical_width: u8) -> bool 
 pub const VTD_REG_VERSION: u64 = 0x0000;
 pub const VTD_REG_CAP: u64 = 0x0008;
 pub const VTD_REG_ECAP: u64 = 0x0010;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
 pub const VTD_REG_GCMD: u64 = 0x0018;
 pub const VTD_REG_GSTS: u64 = 0x001c;
 pub const VTD_REG_RTADDR: u64 = 0x0020;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_REG_CCMD: u64 = 0x0028;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
 pub const VTD_REG_FSTS: u64 = 0x0034;
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_DEVICE_TABLE_BASE: u64 = 0x0000;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_COMMAND_BUFFER_BASE: u64 = 0x0008;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_EVENT_LOG_BASE: u64 = 0x0010;
 pub const AMDVI_REG_CONTROL: u64 = 0x0018;
+#[cfg(test)]
 pub const AMDVI_REG_EXCLUSION_BASE: u64 = 0x0020;
+#[cfg(test)]
 pub const AMDVI_REG_EXCLUSION_LIMIT: u64 = 0x0028;
 pub const AMDVI_REG_EXTENDED_FEATURES: u64 = 0x0030;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_COMMAND_BUFFER_HEAD: u64 = 0x2000;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_COMMAND_BUFFER_TAIL: u64 = 0x2008;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_EVENT_LOG_HEAD: u64 = 0x2010;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_REG_EVENT_LOG_TAIL: u64 = 0x2018;
 pub const AMDVI_REG_STATUS: u64 = 0x2020;
 /// Control register EventLogEn (AMD IOMMU specification 48882, 3.4.6).
 pub const AMDVI_CONTROL_EVENT_LOG_ENABLE: u64 = 1 << 2;
 /// Control register CmdBufEn (AMD IOMMU specification 48882, 3.4.6).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
 /// The only CONTROL bits beyond IommuEn a runtime enable may set
 /// via `extra_control_bits`: command-buffer and event-log enable,
 /// each requiring its buffer published by the caller first.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_EXTRA_CONTROL_BITS_MASK: u64 =
     AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE;
 /// Status register EventOverflow; any lost event invalidates a proof.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_STATUS_EVENT_OVERFLOW: u64 = 1;
 /// Status register EventLogRun.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_STATUS_EVENT_LOG_RUNNING: u64 = 1 << 3;
 /// Status register CmdBufRun (AMD IOMMU specification 48882,
 /// STATUS register; same encoding the AMD-Vi QEMU smoke has
 /// poll-verified against QEMU hardware since its introduction).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const AMDVI_STATUS_COMMAND_BUFFER_RUNNING: u64 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,17 +177,29 @@ pub enum IommuError {
     InvalidPhysicalAddressWidth,
     InvalidRegisterVersion,
     UnsupportedGuestWidth,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     InvalidDevice,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     InvalidDomain,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     InvalidPage,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     InvalidPermissions,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     TableFull,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     EntryAlreadyPresent,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     MappingMismatch,
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     InvalidEventRecord,
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     InvalidEventTail,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     ForeignTable,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     CorruptTable,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     DeviceMismatch,
     InvalidMmioMapping,
     RegisterOutOfRange,
@@ -150,36 +208,47 @@ pub enum IommuError {
     /// A runtime enable producer found the unit already enabled in
     /// its fresh before-snapshot (firmware or a prior OS write), so
     /// no OS transition can be claimed for it.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     UnitAlreadyEnabled,
     /// The bounded enable poll exhausted its budget without the
     /// hardware readback showing the unit enabled.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     EnableTimeout,
     /// Caller supplied a zero poll budget for a runtime enable.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     InvalidPollBudget,
     /// Caller asked a runtime enable to set CONTROL bits outside
     /// the allowlisted enable-class mask.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     InvalidControlBits,
     /// AMD-Vi base registers did not read back equal to the
     /// published words (at publish time or at enable re-check), or
     /// a bases token is stale for its owner/generation.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     BasesVerificationFailed,
     /// Another [`AmdViUnitOwner`] currently holds the unit (claims
     /// never wait), or an owner's global record no longer names it.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     UnitBusy,
     /// The unit's owner was dropped while published frames may
     /// still be visible to it; it can never be claimed again.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     UnitOwnershipPoisoned,
     /// A publication generation or owner epoch reached its limit;
     /// the counter is now terminal and never wraps.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     PublicationGenerationExhausted,
     /// Shutdown readbacks did not show the unit stopped with its
     /// original registers restored; frames must stay pinned.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     ShutdownNotVerified,
     /// ECAP does not report both queued invalidation and interrupt
     /// remapping, so no remapping table can be published.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     InterruptRemappingUnsupported,
     /// The invalidation queue reported an error (FSTS.IQE) or its
     /// head did not reach the submitted tail.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     InvalidationQueueError,
 }
 
@@ -217,10 +286,12 @@ impl FirmwareIommuBackend {
 pub const VTD_GSTS_TRANSLATION_ENABLED: u32 = 1 << 31;
 /// VT-d Global Status RTPS: a root-table pointer has been set.
 /// (Same bit the VT-d QEMU smoke polls after setting RTADDR.)
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GSTS_ROOT_TABLE_SET: u32 = 1 << 30;
 /// VT-d Global Command TE: written to request translation enable;
 /// the matching GSTS TE bit is the readback. (Same encoding the
 /// VT-d QEMU smoke writes after publishing the root table.)
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_TRANSLATION_ENABLE: u32 = 1 << 31;
 /// AMD-Vi Control IommuEn: firmware left the unit switched on.
 pub const AMDVI_CONTROL_IOMMU_ENABLE: u64 = 1;
@@ -493,6 +564,9 @@ impl IommuDetection {
 /// accesses the mapping concurrently.
 pub struct IommuMmioWindow<'a> {
     virtual_base: NonNull<u8>,
+    /// Read back only by the QEMU translation proofs' register identity
+    /// checks; detection keeps the declared unit base itself.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     physical_base: u64,
     mapped_bytes: usize,
     _exclusive_mapping: PhantomData<&'a mut [u8]>,
@@ -527,16 +601,19 @@ impl<'a> IommuMmioWindow<'a> {
         }
         Ok(Self {
             virtual_base,
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
             physical_base,
             mapped_bytes,
             _exclusive_mapping: PhantomData,
         })
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     pub const fn physical_base(&self) -> u64 {
         self.physical_base
     }
 
+    #[cfg(test)]
     pub const fn mapped_bytes(&self) -> usize {
         self.mapped_bytes
     }
@@ -579,6 +656,7 @@ impl<'a> IommuMmioWindow<'a> {
         Ok(u64::from_le(value))
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
     pub fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
         let register = self.register_ptr::<u32>(offset)?;
         fence(Ordering::SeqCst);
@@ -588,6 +666,7 @@ impl<'a> IommuMmioWindow<'a> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
     pub fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError> {
         let register = self.register_ptr::<u64>(offset)?;
         fence(Ordering::SeqCst);
@@ -684,6 +763,7 @@ impl VtdCapabilities {
 /// must count units this OS enabled by performing the enable
 /// operation and observing the transition in readbacks like this.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdUnitState {
     pub register_base: u64,
     pub segment: u16,
@@ -695,6 +775,7 @@ pub struct VtdUnitState {
     pub root_table_set: bool,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdUnitState {
     pub fn from_snapshot(
         register_base: u64,
@@ -736,6 +817,7 @@ impl VtdUnitState {
 /// equality with `DeclaredUnits` and fresh reads bracketing its
 /// own writes — stale or cherry-picked snapshot pairs are
 /// indistinguishable to this pure counter.
+#[cfg(test)]
 pub fn count_vtd_os_enabled(
     before: &[VtdUnitState],
     after: &[VtdUnitState],
@@ -792,6 +874,7 @@ pub fn count_vtd_os_enabled(
 /// equality with `DeclaredUnits` and fresh reads bracketing its
 /// own writes — stale or cherry-picked snapshot pairs are
 /// indistinguishable to this pure counter.
+#[cfg(test)]
 pub fn count_amdvi_os_enabled(
     before: &[AmdViUnitState],
     after: &[AmdViUnitState],
@@ -841,23 +924,29 @@ pub fn count_amdvi_os_enabled(
 /// accessor to a declared unit's identity: an accessor over a
 /// different aperture must never enable — or be counted as — the
 /// declared unit.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub trait IommuUnitRegisters {
     fn register_base(&self) -> u64;
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn read32(&mut self, offset: u64) -> Result<u32, IommuError>;
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError>;
     fn read64(&mut self, offset: u64) -> Result<u64, IommuError>;
     fn write64(&mut self, offset: u64, value: u64) -> Result<(), IommuError>;
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl IommuUnitRegisters for IommuMmioWindow<'_> {
     fn register_base(&self) -> u64 {
         self.physical_base()
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
         IommuMmioWindow::read32(self, offset)
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
         IommuMmioWindow::write32(self, offset, value)
     }
@@ -875,15 +964,18 @@ impl IommuUnitRegisters for IommuMmioWindow<'_> {
 /// helpers receive `&mut &mut R`. This impl lets those call sites
 /// pass the iterated reference directly; identity and bound
 /// semantics are exactly the underlying accessor's.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl<R: IommuUnitRegisters + ?Sized> IommuUnitRegisters for &mut R {
     fn register_base(&self) -> u64 {
         (**self).register_base()
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn read32(&mut self, offset: u64) -> Result<u32, IommuError> {
         (**self).read32(offset)
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn write32(&mut self, offset: u64, value: u32) -> Result<(), IommuError> {
         (**self).write32(offset, value)
     }
@@ -897,6 +989,7 @@ impl<R: IommuUnitRegisters + ?Sized> IommuUnitRegisters for &mut R {
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn check_unit_identity<R: IommuUnitRegisters>(
     regs: &R,
     unit: DeclaredUnit,
@@ -907,6 +1000,7 @@ fn check_unit_identity<R: IommuUnitRegisters>(
     Ok(())
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn snapshot_vtd<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -925,6 +1019,7 @@ fn snapshot_vtd<R: IommuUnitRegisters>(
 /// other live bit from the same read sequence instead of
 /// re-reading racily, and publication checks can verify the
 /// engines are quiescent from that same sequence.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn snapshot_amdvi<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -959,6 +1054,7 @@ fn snapshot_amdvi<R: IommuUnitRegisters>(
 /// calls this before writing bases and again after the write
 /// readbacks, so a unit that starts translating or running an
 /// engine mid-publish fails closed instead of minting a token.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_require_publish_quiescent<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -982,6 +1078,7 @@ fn amdvi_require_publish_quiescent<R: IommuUnitRegisters>(
     Ok(())
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn poll_vtd_enabled<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1010,6 +1107,7 @@ fn poll_vtd_enabled<R: IommuUnitRegisters>(
     Err(IommuError::EnableTimeout)
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn poll_amdvi_enabled<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1122,6 +1220,7 @@ fn enable_amdvi_unit_os<R: IommuUnitRegisters>(
 /// all of those operations require `&mut AmdViUnitOwner`, the
 /// owner is unique per unit (see [`claim_amdvi_unit`]), and the
 /// gated callers hold that exclusive borrow across this call.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
     regs: &mut R,
     unit: DeclaredUnit,
@@ -1165,6 +1264,7 @@ fn enable_amdvi_unit_os_gated<R: IommuUnitRegisters>(
 /// marks an unclaimed slot (validated register bases are never
 /// zero). AMD-Vi and VT-d keep separate tables, so a token of one
 /// family can never be checked against the other's state.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 struct UnitOwnershipTable {
     bases: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
     /// Publication generation per slot. Monotonic and never wraps:
@@ -1192,6 +1292,7 @@ struct UnitOwnershipTable {
     ir_generations: [AtomicU64; MAX_DETECTED_IOMMU_UNITS],
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl UnitOwnershipTable {
     const fn new() -> Self {
         Self {
@@ -1300,20 +1401,24 @@ impl UnitOwnershipTable {
         advance_ownership_counter(&self.generations[slot]);
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn ir_generation(&self, slot: usize) -> u64 {
         self.ir_generations[slot].load(Ordering::SeqCst)
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn mint_ir_generation(&self, slot: usize) -> Result<u64, IommuError> {
         mint_ownership_counter(&self.ir_generations[slot])
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     fn advance_ir_generation(&self, slot: usize) {
         advance_ownership_counter(&self.ir_generations[slot]);
     }
 
     /// An interrupt-remapping binding recorded at evidence time is
     /// still in force: same live owner, IR generation unchanged.
+    #[cfg(test)]
     fn ir_binding_current(&self, binding: &UnitBinding) -> bool {
         binding.slot < MAX_DETECTED_IOMMU_UNITS
             && self.owned[binding.slot].load(Ordering::SeqCst)
@@ -1323,6 +1428,7 @@ impl UnitOwnershipTable {
     }
 
     /// A binding recorded at enable time is still in force.
+    #[cfg(test)]
     fn binding_current(&self, binding: &UnitBinding) -> bool {
         binding.slot < MAX_DETECTED_IOMMU_UNITS
             && self.owned[binding.slot].load(Ordering::SeqCst)
@@ -1344,12 +1450,15 @@ impl UnitOwnershipTable {
     }
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 static AMDVI_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 static VTD_OWNERSHIP: UnitOwnershipTable = UnitOwnershipTable::new();
 
 /// Highest generation or owner epoch that may be minted.
 /// `u64::MAX` is reserved as the terminal value: once a counter
 /// reaches it, no token for that unit can ever be valid again.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 const OWNERSHIP_COUNTER_LIMIT: u64 = u64::MAX - 1;
 
 /// Mint the next value of a monotonic counter without wrapping.
@@ -1359,6 +1468,7 @@ const OWNERSHIP_COUNTER_LIMIT: u64 = u64::MAX - 1;
 /// token at the limit dies too). The counter therefore never
 /// returns to a value it has left: a token can match only while
 /// the counter still holds exactly the value it was minted at.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn mint_ownership_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
     let mut current = counter.load(Ordering::SeqCst);
     loop {
@@ -1380,6 +1490,7 @@ fn mint_ownership_counter(counter: &AtomicU64) -> Result<u64, IommuError> {
 
 /// Advance a monotonic counter by one, saturating at the terminal
 /// `u64::MAX` (never wrapping back to a previously minted value).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn advance_ownership_counter(counter: &AtomicU64) {
     let mut current = counter.load(Ordering::SeqCst);
     while current != u64::MAX {
@@ -1415,6 +1526,7 @@ fn advance_ownership_counter(counter: &AtomicU64) {
 /// retained by the caller, and the unit can never be claimed (and
 /// so never re-published or re-enabled) again.
 #[derive(Debug)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViUnitOwner {
     slot: usize,
     register_base: u64,
@@ -1423,6 +1535,7 @@ pub struct AmdViUnitOwner {
     bases_may_be_live: bool,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViUnitOwner {
     /// Register base of the owned unit.
     pub const fn register_base(&self) -> u64 {
@@ -1431,11 +1544,13 @@ impl AmdViUnitOwner {
 
     /// True once this owner attempted a publication (successful or
     /// not) and no verified shutdown has since been recorded.
+    #[cfg(test)]
     pub const fn bases_may_be_live(&self) -> bool {
         self.bases_may_be_live
     }
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl Drop for AmdViUnitOwner {
     fn drop(&mut self) {
         AMDVI_OWNERSHIP.release(self.slot, self.bases_may_be_live);
@@ -1451,7 +1566,7 @@ impl Drop for AmdViUnitOwner {
 /// publication generation, so no token minted before the claim
 /// is ever valid under the new owner. Performs no register
 /// access.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError> {
     let (slot, epoch) = AMDVI_OWNERSHIP.claim(unit.register_base)?;
     Ok(AmdViUnitOwner {
@@ -1465,6 +1580,7 @@ pub fn claim_amdvi_unit(unit: DeclaredUnit) -> Result<AmdViUnitOwner, IommuError
 
 /// The owner must name this exact declared unit and accessor.
 /// Zero register accesses.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_owner_binds<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     regs: &R,
@@ -1482,6 +1598,7 @@ fn amdvi_owner_binds<R: IommuUnitRegisters>(
 /// Defensive check that the global ownership record still names
 /// this owner (it always does while the owner exists; a mismatch
 /// means the state was corrupted and refuses fail-closed).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
     if !AMDVI_OWNERSHIP.owner_is_live(owner.slot, owner.register_base, owner.epoch) {
         return Err(IommuError::UnitBusy);
@@ -1491,6 +1608,7 @@ fn amdvi_owner_is_live(owner: &AmdViUnitOwner) -> Result<(), IommuError> {
 
 /// The token must have been minted for this owner's unit, under
 /// this owner's epoch, at the unit's current generation.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 fn amdvi_token_binds(
     owner: &AmdViUnitOwner,
     token: &AmdViBasesVerified,
@@ -1514,7 +1632,7 @@ fn amdvi_token_binds(
 /// in-flight publish or gated enable for the same unit: when this
 /// returns, no enable using an earlier token is running or can
 /// start. Idempotent. Performs no register access.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
     AMDVI_OWNERSHIP.advance_generation(owner.slot);
 }
@@ -1532,6 +1650,7 @@ pub fn revoke_amdvi_bases_verified(owner: &mut AmdViUnitOwner) {
 /// writes on any mismatch). A token alone is not a proof of
 /// hardware isolation: it attests base publication only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViBasesVerified {
     register_base: u64,
     segment: u16,
@@ -1562,7 +1681,7 @@ pub struct AmdViBasesVerified {
 /// generation refuses with `PublicationGenerationExhausted`
 /// before any base write and leaves the unit permanently
 /// unpublishable.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -1614,7 +1733,7 @@ pub fn publish_and_verify_amdvi_bases<R: IommuUnitRegisters>(
 /// Because the owner is borrowed exclusively for the whole call,
 /// no publish or revoke for the unit can run between those checks
 /// and the write.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -1649,6 +1768,7 @@ pub fn enable_amdvi_unit_os_after_bases_verified<R: IommuUnitRegisters>(
 /// Register values a verified AMD-Vi shutdown must read back.
 /// `control` must have IommuEn and every enable-class bit clear.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViShutdownTarget {
     pub control: u64,
     pub device_table_base: u64,
@@ -1662,12 +1782,14 @@ pub struct AmdViShutdownTarget {
 /// constructor is [`verify_amdvi_unit_shutdown`]; callers release
 /// pinned table/ring frames only on this proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViShutdownVerified {
     register_base: u64,
     segment: u16,
     owner_epoch: u64,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViShutdownVerified {
     /// Register base of the unit whose shutdown was verified.
     pub const fn register_base(self) -> u64 {
@@ -1686,7 +1808,7 @@ impl AmdViShutdownVerified {
 /// stops recording live frames (so its drop no longer poisons the
 /// unit), and the sealed proof is returned. On failure nothing is
 /// changed: frames must stay pinned.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
     owner: &mut AmdViUnitOwner,
     regs: &mut R,
@@ -1741,11 +1863,14 @@ pub fn verify_amdvi_unit_shutdown<R: IommuUnitRegisters>(
 /// VT-d Global Command SRTP: one-shot request to latch RTADDR as
 /// the root-table pointer; GSTS RTPS is the readback. (Same
 /// encoding the VT-d QEMU smoke has used since ADR-0116.)
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_SET_ROOT_TABLE: u32 = 1 << 30;
 /// VT-d Context Command ICC: set to start a context-cache
 /// invalidation; hardware clears it on completion.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_CCMD_INVALIDATE: u64 = 1 << 63;
 /// VT-d Context Command CIRG = global invalidation request.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_CCMD_GLOBAL: u64 = 1 << 61;
 /// VT-d Context Command CAIG field (bits 60:59): the granularity the
 /// unit actually invalidated at. Global is 01b. Cross-checked against
@@ -1753,7 +1878,9 @@ pub const VTD_CCMD_GLOBAL: u64 = 1 << 61;
 /// VTD_CCMD_GLOBAL_INVL_A) and FreeBSD 14.1 `intel_reg.h`
 /// (DMAR_CCMD_CAIG, DMAR_CCMD_CAIG_GLOB), both in the project
 /// reference set (ADR-0156).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_CCMD_ACTUAL_MASK: u64 = 0b11 << 59;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_CCMD_ACTUAL_GLOBAL: u64 = 0b01 << 59;
 /// Device-selective CIRG (11b at 62:61) with the source id at 31:16,
 /// the function mask at 33:32 (left 0) and the domain id at 15:0, and
@@ -1764,12 +1891,16 @@ pub const VTD_CCMD_ACTUAL_GLOBAL: u64 = 0b01 << 59;
 /// DMA_CCMD_FM, DMA_CCMD_DID) and FreeBSD 14.1 `intel_reg.h`
 /// (DMAR_CCMD_CIRG_DEV, DMAR_CCMD_SID, DMAR_CCMD_DID, DMAR_CCMD_CAIG_*),
 /// all in the project reference set (ADR-0173).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_CCMD_DEVICE: u64 = 0b11 << 61;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_CCMD_ACTUAL_DOMAIN: u64 = 0b10 << 59;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_CCMD_ACTUAL_DEVICE: u64 = 0b11 << 59;
 
 /// The CCMD value requesting device-selective invalidation of
 /// `device`'s context entry in `domain_id`.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_ccmd_device(device: PciFunction, domain_id: u16) -> u64 {
     VTD_CCMD_INVALIDATE
         | VTD_CCMD_DEVICE
@@ -1779,16 +1910,20 @@ pub const fn vtd_ccmd_device(device: PciFunction, domain_id: u16) -> u64 {
 
 /// The PCI source id (requester id) of `device`: bus 15:8, device
 /// 7:3, function 2:0.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_source_id(device: PciFunction) -> u16 {
     ((device.bus as u16) << 8) | (((device.device & 0x1f) as u16) << 3) | ((device.function & 0x7) as u16)
 }
 
 /// What CCMD.CAIG says the unit invalidated; `None` for 00b (no
 /// invalidation performed).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_ccmd_actual(value: u64) -> Option<VtdContextCacheGranularity> {
     match value & VTD_CCMD_ACTUAL_MASK {
         VTD_CCMD_ACTUAL_DEVICE => Some(VtdContextCacheGranularity::Device),
+        #[cfg(any(test, feature = "qemu-iommu-smoke"))]
         VTD_CCMD_ACTUAL_DOMAIN => Some(VtdContextCacheGranularity::Domain),
+        #[cfg(any(test, feature = "qemu-iommu-smoke"))]
         VTD_CCMD_ACTUAL_GLOBAL => Some(VtdContextCacheGranularity::Global),
         _ => None,
     }
@@ -1807,6 +1942,7 @@ pub const fn vtd_ccmd_actual(value: u64) -> Option<VtdContextCacheGranularity> {
 /// root table may still be live (published, no verified shutdown)
 /// it also poisons the unit so it can never be claimed again.
 #[derive(Debug)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdUnitOwner {
     slot: usize,
     register_base: u64,
@@ -1820,8 +1956,10 @@ pub struct VtdUnitOwner {
     queue_tail: u16,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdUnitOwner {
     /// Register base of the owned unit.
+    #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
@@ -1834,6 +1972,7 @@ impl VtdUnitOwner {
 
     /// True once this owner started interrupt-remapping setup and no
     /// verified IR shutdown has since been recorded.
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn ir_may_be_live(&self) -> bool {
         self.ir_may_be_live
     }
@@ -1845,6 +1984,7 @@ impl VtdUnitOwner {
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl Drop for VtdUnitOwner {
     fn drop(&mut self) {
         VTD_OWNERSHIP.release(self.slot, self.root_may_be_live || self.ir_may_be_live);
@@ -1853,7 +1993,7 @@ impl Drop for VtdUnitOwner {
 
 /// Claim exclusive ownership of a VT-d `unit` (same rules as
 /// [`claim_amdvi_unit`], separate table). No register access.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
     let (slot, epoch) = VTD_OWNERSHIP.claim(unit.register_base)?;
     Ok(VtdUnitOwner {
@@ -1870,15 +2010,18 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 #[path = "vtd_ir_runtime.rs"]
 mod vtd_ir_runtime;
 #[allow(unused_imports)]
-pub use vtd_ir_runtime::{
-    VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, VtdIrteInstalled,
-    VTD_IR_TABLE_ENTRIES, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping,
-    install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, OsRemappedInterrupts,
-    vtd_interrupt_remapping_evidence, VtdDomainAttached, attach_vtd_domain_queued,
-    detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir,
-    flush_vtd_domain_iotlb_queued,
-};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
+#[allow(unused_imports)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, VtdDomainAttached, attach_vtd_domain_queued};
+#[allow(unused_imports)]
+pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
+#[allow(unused_imports)]
+#[cfg(test)]
+pub use vtd_ir_runtime::{OsRemappedInterrupts, vtd_interrupt_remapping_evidence};
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_owner_binds<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     regs: &R,
@@ -1893,6 +2036,7 @@ fn vtd_owner_binds<R: IommuUnitRegisters>(
     vtd_owner_is_live(owner)
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_owner_is_live(owner: &VtdUnitOwner) -> Result<(), IommuError> {
     if !VTD_OWNERSHIP.owner_is_live(owner.slot, owner.register_base, owner.epoch) {
         return Err(IommuError::UnitBusy);
@@ -1900,6 +2044,7 @@ fn vtd_owner_is_live(owner: &VtdUnitOwner) -> Result<(), IommuError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_token_binds(owner: &VtdUnitOwner, token: &VtdRootTableVerified) -> Result<(), IommuError> {
     if token.register_base != owner.register_base || token.segment != owner.segment {
         return Err(IommuError::DeviceMismatch);
@@ -1914,7 +2059,7 @@ fn vtd_token_binds(owner: &VtdUnitOwner, token: &VtdRootTableVerified) -> Result
 /// Invalidate every outstanding [`VtdRootTableVerified`] for the
 /// owned unit (saturating generation advance). Idempotent; no
 /// register access.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn revoke_vtd_root_table_verified(owner: &mut VtdUnitOwner) {
     VTD_OWNERSHIP.advance_generation(owner.slot);
 }
@@ -1922,30 +2067,41 @@ pub fn revoke_vtd_root_table_verified(owner: &mut VtdUnitOwner) {
 /// VT-d Global Status QIES: queued invalidation is enabled. While it
 /// is set, register-based invalidation must not be used, so the
 /// register-based domain flush below refuses the unit.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GSTS_QUEUED_INVALIDATION: u32 = 1 << 26;
 /// VT-d Capability ND (bits 2:0): the unit supports
 /// `2^(4 + 2*ND)` domain ids; 7 is reserved.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_CAP_ND_MASK: u64 = 0b111;
 /// VT-d Extended Capability IRO (bits 17:8): offset of the IOTLB
 /// register set in 16-byte units. IVA is the first quadword, the
 /// IOTLB invalidate register the second.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_ECAP_IRO_SHIFT: u32 = 8;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_ECAP_IRO_MASK: u64 = 0x3ff;
 /// Smallest IOTLB-register offset accepted: an IRO that would place
 /// the IOTLB register over the architected VERSION..FSTS block is a
 /// corrupt capability, not a register.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_MIN_OFFSET: u64 = 0x48;
 /// IOTLB register IVT (bit 63): set to start an invalidation,
 /// hardware clears it on completion.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_INVALIDATE: u64 = 1 << 63;
 /// IOTLB register IIRG (bits 61:60) = 10b, domain-selective.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_DOMAIN_REQUEST: u64 = 2 << 60;
 /// IOTLB register IAIG (bits 58:57): actual granularity reported by
 /// hardware on completion. 00b means the request was not performed.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_ACTUAL_MASK: u64 = 3 << 57;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_ACTUAL_GLOBAL: u64 = 1 << 57;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_ACTUAL_DOMAIN: u64 = 2 << 57;
 /// IOTLB register DID (bits 47:32).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_DID_SHIFT: u32 = 32;
 /// Capability DWD (bit 54) and DRD (bit 55): the unit can drain pending
 /// DMA writes / reads as part of an IOTLB invalidation. Bit positions
@@ -1953,19 +2109,24 @@ const VTD_IOTLB_DID_SHIFT: u32 = 32;
 /// _READ), Linux v6.12 `drivers/iommu/intel/iommu.h` (cap_write_drain /
 /// cap_read_drain) and FreeBSD 14.1 `sys/x86/iommu/intel_reg.h`
 /// (DMAR_CAP_DWD / DRD).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_CAP_DRAIN_WRITE: u64 = 1 << 54;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_CAP_DRAIN_READ: u64 = 1 << 55;
 /// IOTLB register DW (bit 48) and DR (bit 49): drain pending DMA writes
 /// / reads before reporting the invalidation complete. Linux v6.12
 /// (DMA_TLB_WRITE_DRAIN / READ_DRAIN) and FreeBSD 14.1 (DMAR_IOTLB_DW /
 /// DR) agree. Set only when the matching capability bit is set (ADR-0155).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_DRAIN_WRITE: u64 = 1 << 48;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const VTD_IOTLB_DRAIN_READ: u64 = 1 << 49;
 
 /// Which pending DMA the unit drained as part of an IOTLB invalidation
 /// (ADR-0155). Each is true only when the unit advertises the drain and
 /// the producer requested it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdDmaDrain {
     pub reads: bool,
     pub writes: bool,
@@ -1975,6 +2136,7 @@ pub struct VtdDmaDrain {
 /// domain-selective IOTLB invalidation. Global is a valid
 /// escalation: it covers the requested domain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub enum VtdIotlbGranularity {
     Domain,
     Global,
@@ -1985,9 +2147,12 @@ pub enum VtdIotlbGranularity {
 /// global invalidation the unit reported instead. Each covers the
 /// detached device's entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub enum VtdContextCacheGranularity {
     Device,
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     Domain,
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     Global,
 }
 
@@ -2006,6 +2171,8 @@ pub enum VtdContextCacheGranularity {
 /// constructor is [`flush_vtd_domain_iotlb`].
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdDomainIotlbFlushed {
     request: InvalidationRequest,
     register_base: u64,
@@ -2016,6 +2183,7 @@ pub struct VtdDomainIotlbFlushed {
     queued: bool,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdDomainIotlbFlushed {
     pub const fn request(&self) -> InvalidationRequest {
         self.request
@@ -2030,6 +2198,7 @@ impl VtdDomainIotlbFlushed {
     }
 
     /// Pending DMA the unit drained before completing (ADR-0155).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn drain(&self) -> VtdDmaDrain {
         self.drain
     }
@@ -2059,6 +2228,7 @@ impl VtdDomainIotlbFlushed {
 /// GSTS must show the unit translating with a root table and
 /// register-based invalidation available: TES and RTPS set, QIES
 /// clear.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_require_register_invalidation(gsts: u32) -> Result<(), IommuError> {
     if gsts == u32::MAX {
         return Err(IommuError::UnresponsiveRegisters);
@@ -2088,7 +2258,7 @@ fn vtd_require_register_invalidation(gsts: u32) -> Result<(), IommuError> {
 /// 61:60, IAIG 58:57, DID 47:32 (cross-checked against QEMU 8.2.2
 /// `intel_iommu_internal.h`, kept in the project reference set).
 /// Draining (DR/DW) is not requested; see ADR-0140.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -2124,6 +2294,7 @@ pub fn flush_vtd_domain_iotlb<R: IommuUnitRegisters>(
 /// (ADR-0141), a root token bound to the owner, and a root and context
 /// table that route the request's device and domain to the applied
 /// tables (ADR-0154).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_flush_preflight(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -2173,6 +2344,7 @@ fn vtd_flush_preflight(
 /// write: CAP.ND bounds the domain id, ECAP.IRO places the IOTLB
 /// register past the architectural minimum, and no IOTLB invalidation
 /// is already in flight. Returns CAP and the IOTLB register offset.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_iotlb_ready<R: IommuUnitRegisters>(
     regs: &mut R,
     domain_id: u16,
@@ -2191,6 +2363,7 @@ fn vtd_iotlb_ready<R: IommuUnitRegisters>(
 
 /// Read CAP and refuse a reserved CAP.ND or a domain id beyond the
 /// number of domains it reports. Returns CAP.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_cap_bounds_domain<R: IommuUnitRegisters>(regs: &mut R, domain_id: u16) -> Result<u64, IommuError> {
     let cap = regs.read64(VTD_REG_CAP)?;
     let nd = cap & VTD_CAP_ND_MASK;
@@ -2206,6 +2379,7 @@ fn vtd_cap_bounds_domain<R: IommuUnitRegisters>(regs: &mut R, domain_id: u16) ->
 /// Issue one domain-selective IOTLB invalidation (with the DR/DW drain
 /// CAP allows, ADR-0155) and poll it to completion. Refuses a poll
 /// timeout and an actual granularity other than domain or global.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_domain_iotlb_issue<R: IommuUnitRegisters>(
     regs: &mut R,
     cap: u64,
@@ -2259,6 +2433,8 @@ fn vtd_domain_iotlb_issue<R: IommuUnitRegisters>(
 /// accepts it, for exactly the retirement it names.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdDomainDetached {
     target: DetachTarget,
     register_base: u64,
@@ -2270,10 +2446,12 @@ pub struct VtdDomainDetached {
     queued: bool,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdDomainDetached {
     /// The context-cache invalidation's granularity: what CCMD.CAIG
     /// reported for the register path, the descriptor submitted for
     /// the queued one (ADR-0173).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn context_cache(&self) -> VtdContextCacheGranularity {
         self.context_cache
     }
@@ -2286,10 +2464,12 @@ impl VtdDomainDetached {
         self.register_base
     }
 
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn granularity(&self) -> VtdIotlbGranularity {
         self.granularity
     }
 
+    #[cfg(test)]
     pub const fn drain(&self) -> VtdDmaDrain {
         self.drain
     }
@@ -2316,6 +2496,7 @@ impl VtdDomainDetached {
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn function_of(device: PciDevice) -> PciFunction {
     PciFunction {
         segment: device.segment,
@@ -2345,8 +2526,8 @@ fn function_of(device: PciDevice) -> PciFunction {
 /// the source id at 31:16 and the domain id at 15:0 ([`vtd_ccmd_device`],
 /// ADR-0173), CAIG at 60:59; the IOTLB command is the one
 /// [`flush_vtd_domain_iotlb`] uses.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub fn detach_vtd_domain<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -2415,6 +2596,7 @@ pub fn detach_vtd_domain<R: IommuUnitRegisters>(
 /// context table on the verified path whose entry routes the device to
 /// the target id and `second_level_root` (ADR-0156).
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_detach_preflight(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -2460,6 +2642,7 @@ fn vtd_detach_preflight(
 /// invalidation completed. Fields are private; the only
 /// constructor is [`publish_and_verify_vtd_root_table`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdRootTableVerified {
     register_base: u64,
     segment: u16,
@@ -2468,11 +2651,14 @@ pub struct VtdRootTableVerified {
     root_table_address: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdRootTableVerified {
+    #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
 
+    #[cfg(test)]
     pub const fn root_table_address(&self) -> u64 {
         self.root_table_address
     }
@@ -2484,6 +2670,7 @@ impl VtdRootTableVerified {
 /// the plain one-command GCMD writes below exactly
 /// state-preserving without depending on a persistent-bit mask
 /// that has not yet been verified against the specification.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_require_idle(gsts: u32) -> Result<(), IommuError> {
     if gsts == u32::MAX {
         return Err(IommuError::UnresponsiveRegisters);
@@ -2499,6 +2686,7 @@ fn vtd_require_idle(gsts: u32) -> Result<(), IommuError> {
 
 /// GSTS must show a published root table and nothing else: RTPS
 /// set, TE clear, every other status bit clear.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_require_root_only(gsts: u32) -> Result<(), IommuError> {
     if gsts == u32::MAX {
         return Err(IommuError::UnresponsiveRegisters);
@@ -2532,7 +2720,7 @@ fn vtd_require_root_only(gsts: u32) -> Result<(), IommuError> {
 /// 12 RTADDR bits are written as zero (no translation-table-mode
 /// selection is encoded). IOTLB invalidation for mappings stays
 /// with the caller's domain invalidation flow.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
     owner: &mut VtdUnitOwner,
     regs: &mut R,
@@ -2610,6 +2798,7 @@ pub fn publish_and_verify_vtd_root_table<R: IommuUnitRegisters>(
 /// write: owner still live, token minted for this owner at the
 /// current generation, RTADDR still reads the token's table, and
 /// GSTS shows only RTPS. Returns the fresh before-snapshot.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 fn vtd_recheck_root<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     token: &VtdRootTableVerified,
@@ -2639,7 +2828,7 @@ fn vtd_recheck_root<R: IommuUnitRegisters>(
 /// transition. GSTS showing only RTPS means TE is the only
 /// persistent command bit in play, so writing TE alone preserves
 /// state exactly.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn enable_vtd_unit_os_after_root_verified<R: IommuUnitRegisters>(
     owner: &mut VtdUnitOwner,
     regs: &mut R,
@@ -2665,13 +2854,16 @@ pub fn enable_vtd_unit_os_after_root_verified<R: IommuUnitRegisters>(
 /// untranslated, so bus mastering must already be off before the
 /// caller disables translation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdShutdownVerified {
     register_base: u64,
     segment: u16,
     owner_epoch: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl VtdShutdownVerified {
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
@@ -2688,7 +2880,7 @@ impl VtdShutdownVerified {
 /// when this owner verified its interrupt remapping down (ADR-0166);
 /// an owner still marked IR-live is refused before any access.
 /// Writes nothing.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub fn verify_vtd_unit_shutdown<R: IommuUnitRegisters>(
     owner: &mut VtdUnitOwner,
     regs: &mut R,
@@ -2730,12 +2922,14 @@ pub fn verify_vtd_unit_shutdown<R: IommuUnitRegisters>(
 /// owner slot, owner epoch and publication generation that were
 /// current when the unit was enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 struct UnitBinding {
     slot: usize,
     epoch: u64,
     generation: u64,
 }
 
+#[cfg(test)]
 const UNBOUND_UNIT: UnitBinding = UnitBinding {
     slot: 0,
     epoch: u64::MAX,
@@ -2757,6 +2951,7 @@ const UNBOUND_UNIT: UnitBinding = UnitBinding {
 /// this module. Validators consume this token, never
 /// caller-argued counts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub struct OsEnabledUnits {
     enabled: u32,
     declared: u32,
@@ -2781,6 +2976,7 @@ pub struct OsEnabledUnits {
     fixture_current: Option<bool>,
 }
 
+#[cfg(test)]
 impl OsEnabledUnits {
     /// Units this OS enabled and verified by readback transition.
     pub const fn enabled(self) -> u32 {
@@ -2870,7 +3066,6 @@ impl OsEnabledUnits {
     /// validator's tests), which cannot own real units. Not compiled
     /// into any kernel build. Its currency is fixed: current unless
     /// `stale` is set. Producer-minted results never use this path.
-    #[cfg(test)]
     pub fn test_fixture(
         family: FirmwareIommuBackend,
         enabled: u32,
@@ -2914,6 +3109,7 @@ impl OsEnabledUnits {
 /// conflicting repeats (detection not-ready). Completeness is
 /// derived here from `DeclaredUnits` itself, never from a
 /// caller-supplied slice: a subset cannot be passed.
+#[cfg(test)]
 fn materialize_declared(
     declared: &DeclaredUnits,
     storage: &mut [DeclaredUnit; MAX_DETECTED_IOMMU_UNITS],
@@ -2929,6 +3125,7 @@ fn materialize_declared(
     Ok(count)
 }
 
+#[cfg(test)]
 fn check_declared_set<R: IommuUnitRegisters>(
     units: &[&mut R],
     declared: &[DeclaredUnit],
@@ -3015,7 +3212,7 @@ pub fn enable_vtd_units_os<R: IommuUnitRegisters>(
 /// unit's owner epoch and root generation, so it goes stale as
 /// soon as any unit's token is revoked, its shutdown verified or
 /// its owner dropped.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn enable_vtd_units_os_verified<R: IommuUnitRegisters>(
     units: &mut [&mut R],
     owners: &mut [&mut VtdUnitOwner],
@@ -3026,6 +3223,7 @@ pub fn enable_vtd_units_os_verified<R: IommuUnitRegisters>(
     enable_vtd_units_os_core(units, Some((&*owners, roots)), declared, max_polls)
 }
 
+#[cfg(test)]
 fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
     units: &mut [&mut R],
     gate: Option<(&[&mut VtdUnitOwner], &[VtdRootTableVerified])>,
@@ -3165,7 +3363,7 @@ fn enable_vtd_units_os_core<R: IommuUnitRegisters>(
 /// only — STATUS running bits are not part of it; wiring that
 /// relies on running buffers must check them (the QEMU smoke
 /// does).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
     units: &mut [&mut R],
     owners: &mut [&mut AmdViUnitOwner],
@@ -3307,6 +3505,7 @@ pub fn enable_amdvi_units_os<R: IommuUnitRegisters>(
 /// Validated AMD-Vi unit metadata plus a register snapshot. `extended_features`
 /// is preserved verbatim; unknown feature bits are never treated as support.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub struct AmdViCapabilities {
     pub register_base: u64,
     pub segment: u16,
@@ -3315,6 +3514,7 @@ pub struct AmdViCapabilities {
     pub extended_features: u64,
 }
 
+#[cfg(test)]
 impl AmdViCapabilities {
     pub fn from_snapshot(
         register_base: u64,
@@ -3342,6 +3542,7 @@ impl AmdViCapabilities {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct PciFunction {
     pub segment: u16,
     pub bus: u8,
@@ -3352,6 +3553,7 @@ pub struct PciFunction {
 /// One ordinary, non-PASID AMD-Vi memory fault from a single event record.
 /// The event log's IOMMU supplies the segment, which is outside the record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 pub struct AmdViDmaFault {
     pub requester: PciFunction,
     pub domain_id: u16,
@@ -3361,7 +3563,9 @@ pub struct AmdViDmaFault {
     pub permission_denied: Option<bool>,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 impl AmdViDmaFault {
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub fn from_event(segment: u16, bytes: &[u8; 16]) -> Result<Self, IommuError> {
         // AMD IOMMU specification 48882, section 2.5.3, figure 56.
         const IO_PAGE_FAULT: u32 = 2;
@@ -3402,6 +3606,7 @@ impl AmdViDmaFault {
 
     /// Require all fields to agree within one decoded record. An absent page
     /// does not carry architectural evidence of permission or access type.
+    #[cfg(test)]
     pub fn proves_permission_denial(
         self,
         requester: PciFunction,
@@ -3418,6 +3623,7 @@ impl AmdViDmaFault {
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl PciFunction {
     fn validate(self) -> Result<(), IommuError> {
         if self.device >= 32 || self.function >= 8 {
@@ -3432,16 +3638,19 @@ impl PciFunction {
 /// the frame behind it with `frames_identified` and a
 /// [`TableFrameOracle`] (ADR-0169). Pinning stays the caller's.
 #[repr(C, align(4096))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct IommuTablePage {
     entries: [u64; 512],
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl IommuTablePage {
     pub const fn zeroed() -> Self {
         Self { entries: [0; 512] }
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl Default for IommuTablePage {
     fn default() -> Self {
         Self::zeroed()
@@ -3458,7 +3667,9 @@ impl Default for IommuTablePage {
 /// passed back to `release`, and the returned physical address must be
 /// the frame behind it. `release` must refuse a frame it does not
 /// currently hold as allocated, so a second release of one frame fails.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub unsafe trait TablePageSource {
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
     fn allocate(&mut self) -> Option<(NonNull<IommuTablePage>, u64)>;
     fn release(&mut self, physical: u64) -> bool;
 }
@@ -3471,12 +3682,14 @@ pub unsafe trait TablePageSource {
 /// without that receipt keeps the frames out of the allocator for
 /// good: a frame the IOMMU might still reach is never reused.
 #[must_use = "table frames are pinned until released with the domain's receipt"]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct PinnedTableFrames<const N: usize> {
     pages: [NonNull<IommuTablePage>; N],
     physical: [u64; N],
     target: DetachTarget,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl<const N: usize> PinnedTableFrames<N> {
     /// Take `N` zeroed pages from `source` for the domain `target`
     /// names. All or nothing: on a short or inconsistent source the
@@ -3525,11 +3738,13 @@ impl<const N: usize> PinnedTableFrames<N> {
         &self.physical
     }
 
+    #[cfg(test)]
     pub const fn target(&self) -> DetachTarget {
         self.target
     }
 
     /// The pages' own (virtual) addresses, in the order of `physical`.
+    #[cfg(test)]
     pub fn page_addresses(&self) -> [u64; N] {
         self.pages.map(|page| page.as_ptr() as u64)
     }
@@ -3566,21 +3781,26 @@ impl<const N: usize> PinnedTableFrames<N> {
 
 /// The pages of a [`PinnedTableFrames`] set on loan, with the frames
 /// behind them and the domain they are pinned for (ADR-0171).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct PinnedPages<'s, const N: usize> {
     pages: [&'s mut IommuTablePage; N],
     physical: [u64; N],
     target: DetachTarget,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl<'s, const N: usize> PinnedPages<'s, N> {
+    #[cfg(test)]
     pub const fn physical(&self) -> &[u64; N] {
         &self.physical
     }
 
+    #[cfg(test)]
     pub const fn target(&self) -> DetachTarget {
         self.target
     }
 
+    #[cfg(test)]
     pub fn pages(&mut self) -> &mut [&'s mut IommuTablePage; N] {
         &mut self.pages
     }
@@ -3597,6 +3817,7 @@ impl<'s, const N: usize> PinnedPages<'s, N> {
 /// covered entry at V=0 either (`clear_dte_entry` writes V|TV).
 /// Interrupt routing counts over a whole device table (ADR-0179).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViInterruptAudit {
     /// Entries on the shared all-invalid table.
     pub blocking: usize,
@@ -3606,6 +3827,7 @@ pub struct AmdViInterruptAudit {
     pub untranslated: usize,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViDeviceTable<'a> {
     pages: &'a mut [IommuTablePage],
     physical_pages: &'a [u64],
@@ -3613,6 +3835,7 @@ pub struct AmdViDeviceTable<'a> {
     physical_width: u8,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl<'a> AmdViDeviceTable<'a> {
     pub fn new(
         pages: &'a mut [IommuTablePage],
@@ -3674,6 +3897,7 @@ impl<'a> AmdViDeviceTable<'a> {
 
     /// Whether this page object is the frame its physical address
     /// names, per `oracle` (ADR-0169).
+    #[cfg(test)]
     pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
         self.pages
             .iter()
@@ -4073,10 +4297,12 @@ impl<'a> AmdViDeviceTable<'a> {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 struct AmdViCommand {
     words: [u64; 2],
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViCommand {
     const fn zeroed() -> Self {
         Self { words: [0; 2] }
@@ -4085,11 +4311,14 @@ impl AmdViCommand {
 
 /// One page of 16-byte AMD-Vi command descriptors.
 #[repr(C, align(4096))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViCommandPage {
     entries: [AmdViCommand; AMDVI_COMMANDS_PER_PAGE],
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViCommandPage {
+    #[cfg(test)]
     pub const fn zeroed() -> Self {
         Self {
             entries: [AmdViCommand::zeroed(); AMDVI_COMMANDS_PER_PAGE],
@@ -4100,6 +4329,7 @@ impl AmdViCommandPage {
 /// Bounded producer for an AMD-Vi command ring. Construct only for memory
 /// owned by this ring while it is not active. The caller must read the real
 /// hardware head, submit the returned tail, and separately verify completion.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViCommandBuffer<'a> {
     page: &'a mut AmdViCommandPage,
     physical_address: u64,
@@ -4108,6 +4338,7 @@ pub struct AmdViCommandBuffer<'a> {
     tail: u16,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl<'a> AmdViCommandBuffer<'a> {
     pub fn new(
         page: &'a mut AmdViCommandPage,
@@ -4128,6 +4359,7 @@ impl<'a> AmdViCommandBuffer<'a> {
         })
     }
 
+    #[cfg(test)]
     pub const fn physical_address(&self) -> u64 {
         self.physical_address
     }
@@ -4187,6 +4419,7 @@ impl<'a> AmdViCommandBuffer<'a> {
     /// completion wait before the backing frame is reused. This flushes only
     /// the IOMMU's own caches: a device with ATS enabled in its DTE also
     /// needs INVALIDATE_IOTLB_PAGES, so revocation proofs require ATS off.
+    #[cfg(test)]
     pub fn invalidate_iommu_page(
         &mut self,
         domain_id: u16,
@@ -4275,13 +4508,17 @@ impl<'a> AmdViCommandBuffer<'a> {
 /// Memory word an AMD-Vi COMPLETION_WAIT stores into. The IOMMU writes
 /// it, so it is interior-mutable and read only with volatile loads.
 #[repr(C, align(8))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViCompletionWord(core::cell::UnsafeCell<u64>);
 
 // SAFETY: the word is only accessed with volatile loads and stores; the
 // producer that arms it is serialized by the exclusive unit owner.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 unsafe impl Sync for AmdViCompletionWord {}
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViCompletionWord {
+    #[cfg(test)]
     pub const fn new() -> Self {
         Self(core::cell::UnsafeCell::new(0))
     }
@@ -4304,6 +4541,7 @@ impl AmdViCompletionWord {
 }
 
 /// Value the domain invalidation's completion wait stores ("WOLFINVD").
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DOMAIN_INVALIDATION_MARKER: u64 = 0x5752_4f4c_4649_4e56;
 
 /// Sealed proof that this OS issued INVALIDATE_IOMMU_PAGES for every
@@ -4319,6 +4557,7 @@ const AMDVI_DOMAIN_INVALIDATION_MARKER: u64 = 0x5752_4f4c_4649_4e56;
 /// production constructor is [`invalidate_amdvi_domain`] (ADR-0152).
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct AmdViDomainInvalidated {
     request: InvalidationRequest,
     register_base: u64,
@@ -4326,6 +4565,7 @@ pub struct AmdViDomainInvalidated {
     generation: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl AmdViDomainInvalidated {
     pub const fn request(&self) -> InvalidationRequest {
         self.request
@@ -4366,8 +4606,8 @@ impl AmdViDomainInvalidated {
 /// word is cleared before submission and only a store to it ends the
 /// wait (a wrong address times out). Command encodings are the existing
 /// [`AmdViCommandBuffer`] ones, which the QEMU smoke already exercises.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -4473,6 +4713,7 @@ pub fn invalidate_amdvi_domain<R: IommuUnitRegisters>(
 }
 
 /// Value the detach's completion wait stores ("WOLFDETA").
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
 
 /// Sealed proof that this OS detached one retired domain's device on the
@@ -4485,6 +4726,7 @@ const AMDVI_DOMAIN_DETACH_MARKER: u64 = 0x5752_4f4c_4644_4554;
 /// `Copy`; the only production constructor is [`detach_amdvi_domain`].
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct AmdViDomainDetached {
     target: DetachTarget,
     register_base: u64,
@@ -4492,6 +4734,7 @@ pub struct AmdViDomainDetached {
     generation: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl AmdViDomainDetached {
     pub const fn target(&self) -> DetachTarget {
         self.target
@@ -4519,8 +4762,8 @@ impl AmdViDomainDetached {
 /// writes the blocking entry and submits the three commands. Any
 /// refusal after the entry was written leaves the device blocked and
 /// returns no evidence, so the id stays leased.
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -4621,11 +4864,14 @@ pub fn detach_amdvi_domain<R: IommuUnitRegisters>(
 
 /// One page of 16-byte AMD-Vi event-log records written by the IOMMU.
 #[repr(C, align(4096))]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViEventPage {
     entries: [[u8; AMDVI_EVENT_BYTES]; AMDVI_EVENTS_PER_PAGE],
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl AmdViEventPage {
+    #[cfg(test)]
     pub const fn zeroed() -> Self {
         Self {
             entries: [[0; AMDVI_EVENT_BYTES]; AMDVI_EVENTS_PER_PAGE],
@@ -4635,6 +4881,7 @@ impl AmdViEventPage {
 
 /// One record drained from the AMD-Vi event log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub enum AmdViEvent {
     /// An ordinary I/O page fault that the decoder fully understands.
     DmaFault(AmdViDmaFault),
@@ -4652,6 +4899,7 @@ pub enum AmdViEvent {
 /// may write it by DMA; every access goes through a raw pointer. An overflow
 /// in the status register means records were lost and no proof may rely on
 /// what remains.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViEventLog<'a> {
     page: NonNull<AmdViEventPage>,
     physical_address: u64,
@@ -4660,6 +4908,7 @@ pub struct AmdViEventLog<'a> {
     _page: PhantomData<&'a mut AmdViEventPage>,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 impl<'a> AmdViEventLog<'a> {
     pub fn new(
         page: &'a mut AmdViEventPage,
@@ -4689,6 +4938,7 @@ impl<'a> AmdViEventLog<'a> {
         })
     }
 
+    #[cfg(test)]
     pub const fn physical_address(&self) -> u64 {
         self.physical_address
     }
@@ -4778,17 +5028,21 @@ impl<'a> AmdViEventLog<'a> {
 /// DMA fault only in this form, never as a caller's bare report.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 pub struct AmdViLoggedFault {
     fault: AmdViDmaFault,
     register_base: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 impl AmdViLoggedFault {
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub const fn fault(&self) -> AmdViDmaFault {
         self.fault
     }
 
     /// Register base of the unit whose event log held the record.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
@@ -4802,6 +5056,7 @@ impl AmdViLoggedFault {
 
 /// What one [`drain_amdvi_dma_faults`] call consumed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub struct AmdViFaultDrain {
     /// Ordinary DMA faults handed to the sink.
     pub faults: usize,
@@ -4824,7 +5079,7 @@ pub struct AmdViFaultDrain {
 /// the live event-log base register both equal the token's). Reads
 /// STATUS and the event-log tail, consumes records, then writes the new
 /// head back. Does not clear the overflow bit.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub fn drain_amdvi_dma_faults<R: IommuUnitRegisters>(
     owner: &AmdViUnitOwner,
     bases: &AmdViBasesVerified,
@@ -4880,6 +5135,7 @@ pub fn drain_amdvi_dma_faults<R: IommuUnitRegisters>(
 /// [`drain_vtd_dma_faults`]; not `Clone` or `Copy`.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub struct VtdLoggedFault {
     requester: PciFunction,
     address: u64,
@@ -4888,6 +5144,7 @@ pub struct VtdLoggedFault {
     register_base: u64,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl VtdLoggedFault {
     pub const fn requester(&self) -> PciFunction {
         self.requester
@@ -4907,6 +5164,7 @@ impl VtdLoggedFault {
         self.reason
     }
 
+    #[cfg(test)]
     pub const fn register_base(&self) -> u64 {
         self.register_base
     }
@@ -4921,11 +5179,14 @@ impl VtdLoggedFault {
 /// A DMA fault record from either IOMMU family, as the driver supervisor
 /// takes it (ADR-0181, ADR-0182).
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub enum LoggedDmaFault {
     AmdVi(AmdViLoggedFault),
     Vtd(VtdLoggedFault),
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl LoggedDmaFault {
     pub const fn family(&self) -> IommuFamily {
         match self {
@@ -4957,12 +5218,15 @@ impl LoggedDmaFault {
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 impl From<AmdViLoggedFault> for LoggedDmaFault {
     fn from(fault: AmdViLoggedFault) -> Self {
         Self::AmdVi(fault)
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl From<VtdLoggedFault> for LoggedDmaFault {
     fn from(fault: VtdLoggedFault) -> Self {
         Self::Vtd(fault)
@@ -4971,6 +5235,7 @@ impl From<VtdLoggedFault> for LoggedDmaFault {
 
 /// What one [`drain_vtd_dma_faults`] call consumed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub struct VtdFaultDrain {
     /// Records handed to the sink.
     pub faults: usize,
@@ -4989,17 +5254,26 @@ pub struct VtdFaultDrain {
 // (cap_fault_reg_offset, cap_num_fault_regs, DMA_FSTS_*, DMA_FRCD_F,
 // dma_frcd_type, dma_frcd_fault_reason, dma_frcd_source_id,
 // dma_frcd_pasid_present, dma_frcd_page_addr).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FSTS_PFO: u32 = 1;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FSTS_PPF: u32 = 1 << 1;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FSTS_FRI_SHIFT: u32 = 8;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FRCD_FAULT: u64 = 1 << 63;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FRCD_READ: u64 = 1 << 62;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FRCD_PASID_PRESENT: u64 = 1 << 31;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FRCD_REASON_SHIFT: u32 = 32;
 /// Linux clears F with a 32-bit write of bit 31 at record + 12.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_FRCD_CLEAR_FAULT_DWORD: u32 = 1 << 31;
 
 /// Fault-recording register offset and count from CAP (FRO, NFR).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 fn vtd_fault_recording(cap: u64) -> Result<(u64, usize), IommuError> {
     let offset = ((cap >> 24) & 0x3ff) * 16;
     let count = ((cap >> 40) & 0xff) as usize + 1;
@@ -5017,7 +5291,7 @@ fn vtd_fault_recording(cap: u64) -> Result<(u64, usize), IommuError> {
 /// this OS's tables. Starts at FSTS.FRI and wraps through the CAP.NFR
 /// records; reads each record before clearing its F bit; clears FSTS.PFO
 /// after the drain when it was set.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub fn drain_vtd_dma_faults<R: IommuUnitRegisters>(
     owner: &VtdUnitOwner,
     root: &VtdRootTableVerified,
@@ -5101,12 +5375,14 @@ pub fn drain_vtd_dma_faults<R: IommuUnitRegisters>(
 /// address `p` only when it lives at exactly the direct-map offset
 /// plus `p` and the allocator holds `p`. Then the frame the IOMMU
 /// walks is the memory this OS reads and writes.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub trait TableFrameOracle {
     /// Whether the page object at `virtual_address` is the frame at
     /// `physical`, and that frame is held for it.
     fn backs(&self, virtual_address: u64, physical: u64) -> bool;
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 fn frame_identified(
     oracle: &impl TableFrameOracle,
     page: &IommuTablePage,
@@ -5115,6 +5391,7 @@ fn frame_identified(
     oracle.backs(page as *const IommuTablePage as u64, physical)
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
     if !(32..=52).contains(&width) {
         return Err(IommuError::InvalidPhysicalAddressWidth);
@@ -5132,6 +5409,7 @@ fn validate_table_page(address: u64, width: u8) -> Result<(), IommuError> {
 
 /// Intel VT-d legacy-format root-entry page. Its low quadword holds the
 /// context-table pointer and its high quadword is reserved.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdRootTable<'a> {
     page: &'a mut IommuTablePage,
     physical_address: u64,
@@ -5139,6 +5417,7 @@ pub struct VtdRootTable<'a> {
     physical_width: u8,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl<'a> VtdRootTable<'a> {
     pub fn new(
         page: &'a mut IommuTablePage,
@@ -5161,6 +5440,7 @@ impl<'a> VtdRootTable<'a> {
 
     /// Whether this page object is the frame its physical address
     /// names, per `oracle` (ADR-0169).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
         frame_identified(oracle, self.page, self.physical_address)
     }
@@ -5204,6 +5484,7 @@ impl<'a> VtdRootTable<'a> {
 }
 
 /// Per-bus Intel VT-d context-entry page, bound to one PCI segment.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct VtdContextTable<'a> {
     page: &'a mut IommuTablePage,
     physical_address: u64,
@@ -5211,6 +5492,7 @@ pub struct VtdContextTable<'a> {
     physical_width: u8,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl<'a> VtdContextTable<'a> {
     pub fn new(
         page: &'a mut IommuTablePage,
@@ -5233,6 +5515,7 @@ impl<'a> VtdContextTable<'a> {
 
     /// Whether this page object is the frame its physical address
     /// names, per `oracle` (ADR-0169).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
         frame_identified(oracle, self.page, self.physical_address)
     }
@@ -5337,6 +5620,7 @@ impl<'a> VtdContextTable<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct DmaPermissions {
     pub device_read: bool,
     pub device_write: bool,
@@ -5344,26 +5628,38 @@ pub struct DmaPermissions {
 
 /// Hardware encoding of a four-level DMA page-table hierarchy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub enum DmaTableFormat {
     /// Intel VT-d second-level tables: bit 0 read, bit 1 write.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     VtdSecondLevel,
     /// AMD-Vi I/O page tables for DTE mode 4 (48-bit IOVA): bit 0 present,
     /// bits 11:9 next level, bit 61 IR, bit 62 IW (spec 48882, 2.2.3).
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     AmdViMode4,
 }
 
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_PTE_PRESENT: u64 = 1;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_PTE_NEXT_LEVEL_SHIFT: u32 = 9;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_PTE_READ: u64 = 1 << 61;
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 const AMDVI_PTE_WRITE: u64 = 1 << 62;
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl DmaTableFormat {
     /// Directory entry in the table at `depth` (0 = root) pointing at the
     /// next table. AMD-Vi ANDs permissions along the walk, so directories
     /// grant both and the leaf restricts.
     fn directory(self, address: u64, depth: usize) -> u64 {
+        // A four-level hierarchy: a directory sits at depth 0 to 2.
+        debug_assert!(depth < 3, "directory below the last table level");
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::VtdSecondLevel => address | SL_PERMISSIONS,
+            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
             Self::AmdViMode4 => {
                 address
                     | AMDVI_PTE_PRESENT
@@ -5376,7 +5672,9 @@ impl DmaTableFormat {
 
     fn leaf_flags(self, permissions: DmaPermissions) -> u64 {
         let (read, write, present) = match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE, 0),
+            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
             Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE, AMDVI_PTE_PRESENT),
         };
         let access = (u64::from(permissions.device_read) * read)
@@ -5386,14 +5684,19 @@ impl DmaTableFormat {
 
     fn leaf_present(self, leaf: u64) -> bool {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::VtdSecondLevel => leaf & SL_PERMISSIONS != 0,
+            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
             Self::AmdViMode4 => leaf & AMDVI_PTE_PRESENT != 0,
         }
     }
 
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     fn leaf_allows(self, leaf: u64, access: DmaAccess) -> bool {
         let (read, write) = match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE),
+            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
             Self::AmdViMode4 => (AMDVI_PTE_READ, AMDVI_PTE_WRITE),
         };
         match access {
@@ -5404,6 +5707,7 @@ impl DmaTableFormat {
 }
 
 /// The PCI function a ledger request names, in backend terms.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 fn request_function(request: InvalidationRequest) -> PciFunction {
     let device = request.device();
     PciFunction {
@@ -5420,12 +5724,14 @@ fn request_function(request: InvalidationRequest) -> PciFunction {
 /// follow the table change it is meant to make visible. Not `Clone`.
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct DmaTablesApplied {
     request: InvalidationRequest,
     root: u64,
     format: DmaTableFormat,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl DmaTablesApplied {
     pub const fn request(&self) -> InvalidationRequest {
         self.request
@@ -5454,10 +5760,12 @@ impl DmaTablesApplied {
 /// Most table pages one [`DmaPageTables`] may own, so that
 /// [`DmaPageTables::installed_exactly`] can keep its reach bitmap on
 /// the stack.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub const MAX_DMA_TABLE_PAGES: usize = 4096;
 
 /// Device-bound four-level DMA page-table builder. Supplied frames are
 /// caller-owned, pinned 4-KiB pages; this builder never activates them.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub struct DmaPageTables<'a> {
     format: DmaTableFormat,
     device: PciFunction,
@@ -5465,14 +5773,17 @@ pub struct DmaPageTables<'a> {
     physical_pages: &'a [u64],
     used_pages: usize,
     physical_width: u8,
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     pinned_for: Option<DetachTarget>,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 impl<'a> DmaPageTables<'a> {
     /// Tables over a pinned set's pages (ADR-0171). They record the
     /// domain the set is pinned for; the frames cannot go back to their
     /// source while these tables borrow them. Whether that domain is the
     /// one being validated is the validator's check, not this one's.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     pub fn pinned<const N: usize>(
         format: DmaTableFormat,
         device: PciFunction,
@@ -5488,11 +5799,13 @@ impl<'a> DmaPageTables<'a> {
 
     /// The domain these tables' frames are pinned for, if they were
     /// built over a pinned set.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     pub const fn pinned_for(&self) -> Option<DetachTarget> {
         self.pinned_for
     }
 
     /// VT-d second-level tables.
+    #[cfg(test)]
     pub fn new(
         device: PciFunction,
         pages: &'a mut [&'a mut IommuTablePage],
@@ -5539,10 +5852,12 @@ impl<'a> DmaPageTables<'a> {
             physical_pages,
             used_pages: 1,
             physical_width,
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             pinned_for: None,
         })
     }
 
+    #[cfg(test)]
     pub const fn device(&self) -> PciFunction {
         self.device
     }
@@ -5551,6 +5866,7 @@ impl<'a> DmaPageTables<'a> {
     /// validators must bind this to their backend: a VT-d context
     /// pointing at AMD-mode tables audits cleanly in AMD encoding
     /// but proves nothing about Intel translation, and vice versa.
+    #[cfg(test)]
     pub const fn format(&self) -> DmaTableFormat {
         self.format
     }
@@ -5561,6 +5877,7 @@ impl<'a> DmaPageTables<'a> {
 
     /// Whether every page object of the set, used or not, is the
     /// frame its physical address names, per `oracle` (ADR-0169).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     pub fn frames_identified(&self, oracle: &impl TableFrameOracle) -> bool {
         self.pages
             .iter()
@@ -5727,11 +6044,13 @@ impl<'a> DmaPageTables<'a> {
         if device != self.device {
             return Err(IommuError::DeviceMismatch);
         }
-        let family_matches = matches!(
-            (self.format, request.family()),
-            (DmaTableFormat::VtdSecondLevel, IommuFamily::IntelVtd)
-                | (DmaTableFormat::AmdViMode4, IommuFamily::AmdVi)
-        );
+        let family_matches = match (self.format, request.family()) {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+            (DmaTableFormat::VtdSecondLevel, IommuFamily::IntelVtd) => true,
+            #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
+            (DmaTableFormat::AmdViMode4, IommuFamily::AmdVi) => true,
+            _ => false,
+        };
         if !family_matches {
             return Err(IommuError::ForeignTable);
         }
@@ -5829,6 +6148,7 @@ impl<'a> DmaPageTables<'a> {
     /// bits or permissions, a subtree reached twice (which would map
     /// it at two IOVAs), a directory back to the root, or a page
     /// outside the set refuses. Claims must name distinct IOVAs.
+    #[cfg(test)]
     pub fn installed_exactly(
         &self,
         device: PciFunction,
@@ -5855,6 +6175,7 @@ impl<'a> DmaPageTables<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     fn audit_exact_level(
         &self,
         table: usize,
@@ -5904,6 +6225,7 @@ impl<'a> DmaPageTables<'a> {
 
     /// Walk the tables as the unit would: the physical address `device`
     /// reaches at `iova` with `access`, or None where it would fault.
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub fn translate(
         &self,
         device: PciFunction,
@@ -5936,6 +6258,7 @@ impl<'a> DmaPageTables<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 pub enum DmaAccess {
     DeviceRead,
     DeviceWrite,

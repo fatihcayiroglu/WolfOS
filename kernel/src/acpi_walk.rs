@@ -1800,6 +1800,10 @@ fn report_isolation_map(
         let claim = resolve_claim(backend, table.as_ref(), location);
         classify(location, claim, live_for_claim(detection, location, claim))
     };
+    // ADR-0327: the same walk measures each function's own readiness
+    // through a read-only reader; nothing it reads feeds a permit.
+    let config = crate::driver_security::kernel_pci_config::KernelPciConfig::with_optional_ecam(hhdm, memmap, approved_mcfg);
+    let mut readiness = Readiness::default();
     let mut tally = Tally::default();
     crate::pci::for_each_function(|address| {
         let location = PciLocation { segment: 0, bus: address.bus, device: address.device, function: address.function };
@@ -1808,6 +1812,7 @@ fn report_isolation_map(
         if tally.functions <= MAX_ISOLATION_LINES {
             write_isolation_entry(location, &entry);
         }
+        readiness.measure(&config, backend, table.as_ref(), location, entry.claim);
     });
     serial::write_fmt(format_args!(
         "WOLFOS_DMA_ISOLATION_MAP backend={} functions={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
@@ -1836,7 +1841,7 @@ fn report_isolation_map(
             "WOLFOS_DMA_SEGMENT_ISOLATION_MAP backend={} status=unavailable inventory_status=unavailable scope=conventional observed=0 classified=0 omitted=0 permits=0 dma=0\n",
             backend.name(),
         ));
-        return true;
+        return readiness.report(&config, tally.functions);
     };
     // Bound firmware group-resolution work independently from the ECAM
     // probe limit. Streaming avoids a large persistent BDF array.
@@ -1848,6 +1853,7 @@ fn report_isolation_map(
                 if map.classified.functions <= MAX_ISOLATION_LINES {
                     write_isolation_entry(location, &entry);
                 }
+                readiness.measure(&config, backend, table.as_ref(), location, entry.claim);
             }
         },
     ) else {
@@ -1860,6 +1866,7 @@ fn report_isolation_map(
         return false;
     }
     let status = map.status(inventory.status);
+    let total_functions = tally.functions.saturating_add(map.classified.functions);
     let tally = map.classified;
     serial::write_fmt(format_args!(
         "WOLFOS_DMA_SEGMENT_ISOLATION_MAP backend={} status={status} inventory_status={} scope=conventional regions={} completed={} observed={} classified={} omitted={} named={} catch_all={} unclaimed={} refused={} group_complete={} unit_unverified={} translating={} ir={} attached={} permits={} dma=0\n",
@@ -1872,5 +1879,113 @@ fn report_isolation_map(
         serial::write_line("WOLFOS_DMA_SEGMENT_ISOLATION_ERROR permits_dma_at_boot");
         return false;
     }
-    true
+    readiness.report(&config, total_functions)
+}
+
+/// Most complete-group lines one boot prints; the summary counts all.
+const MAX_GROUP_READINESS_LINES: u32 = 16;
+
+/// The boot DMA readiness pass (ADR-0327), fed by the isolation map's
+/// own walk so every function it classifies is measured exactly once.
+#[derive(Default)]
+struct Readiness {
+    tally: crate::driver_security::ReadinessTally,
+    /// A firmware group the claim called complete failed to resolve on
+    /// the second lookup: the tables disagree with themselves.
+    unresolved: bool,
+}
+
+impl Readiness {
+    fn measure(
+        &mut self,
+        config: &crate::driver_security::kernel_pci_config::KernelPciConfig<'_>,
+        backend: FirmwareIommuBackend,
+        table: Option<&Sdt<'_>>,
+        location: crate::driver_security::PciLocation,
+        claim: crate::driver_security::isolation_map::Claim,
+    ) {
+        use crate::acpi_tables::{dmar_isolation_group, dmar_units, ivrs_hardware_blocks, ivrs_isolation_group};
+        use crate::driver_security::{FirmwareGroupRef, audit_led_group, isolation_map::group_of};
+        self.tally.record_function(config, location);
+        let (complete, _) = group_of(claim);
+        let Some(table) = table.filter(|_| complete) else {
+            return;
+        };
+        let crate::driver_security::PciLocation { segment, bus, device, function } = location;
+        let group = match backend {
+            FirmwareIommuBackend::IntelVtd => match dmar_units(table)
+                .and_then(|units| dmar_isolation_group(units, segment, bus, device, function))
+            {
+                Ok(Some(group)) => audit_led_group(config, FirmwareGroupRef::Dmar(&group), location),
+                _ => {
+                    self.unresolved = true;
+                    return;
+                }
+            },
+            FirmwareIommuBackend::AmdVi => {
+                let requester = (u16::from(bus) << 8) | (u16::from(device) << 3) | u16::from(function);
+                match ivrs_hardware_blocks(table)
+                    .and_then(|blocks| ivrs_isolation_group(blocks, segment, requester))
+                {
+                    Ok(Some(group)) => audit_led_group(config, FirmwareGroupRef::Ivrs(&group), location),
+                    _ => {
+                        self.unresolved = true;
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let Some(group) = group else {
+            return;
+        };
+        self.tally.record_group(&group);
+        if self.tally.groups_complete <= MAX_GROUP_READINESS_LINES {
+            serial::write_fmt(format_args!(
+                "WOLFOS_DMA_GROUP_READINESS segment={} unit={:#x} lead={:02x}:{:02x}.{} members={} hardware={} reason={} dma=0\n",
+                group.segment,
+                group.register_base,
+                group.lead.bus,
+                group.lead.device,
+                group.lead.function,
+                group.members,
+                if group.refusal.is_none() { "isolating" } else { "refused" },
+                group.refusal.unwrap_or("none"),
+            ));
+        }
+    }
+
+    /// Print the summary. `false` stops the boot: an ECAM mapping that
+    /// did not come down, tables that disagree with themselves, or a
+    /// count that does not match the isolation map's own.
+    fn report(&self, config: &crate::driver_security::kernel_pci_config::KernelPciConfig<'_>, functions: u32) -> bool {
+        let tally = &self.tally;
+        if config.rolled_back() {
+            serial::write_line("WOLFOS_DMA_READINESS_ERROR rollback dma=0");
+            return false;
+        }
+        if self.unresolved {
+            serial::write_line("WOLFOS_DMA_READINESS_ERROR group_unresolved dma=0");
+            return false;
+        }
+        if !tally.consistent() || tally.functions != functions {
+            serial::write_line("WOLFOS_DMA_READINESS_ERROR inconsistent dma=0");
+            return false;
+        }
+        serial::write_fmt(format_args!(
+            "WOLFOS_DMA_READINESS functions={} quiesced={} bus_master={} interrupts_unmasked={} pending={} unreadable={} phantom={} aliases_unreadable={} groups_complete={} groups_isolating={} groups_refused={} dma=0\n",
+            tally.functions,
+            tally.quiesced,
+            tally.bus_master,
+            tally.interrupts_unmasked,
+            tally.pending,
+            tally.unreadable,
+            tally.phantom,
+            tally.aliases_unreadable,
+            tally.groups_complete,
+            tally.groups_isolating,
+            tally.groups_refused,
+        ));
+        true
+    }
 }

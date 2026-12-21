@@ -8,9 +8,9 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::acpi_tables::{TranslatedEndpoint, TranslationClaim};
-use crate::iommu_backend::{
-    AmdViDomainDetached, AmdViDomainInvalidated, VtdDomainDetached, VtdDomainIotlbFlushed,
-};
+use crate::iommu_backend::{AmdViDomainDetached, AmdViDomainInvalidated};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
+use crate::iommu_backend::{VtdDomainDetached, VtdDomainIotlbFlushed};
 
 const PAGE_SIZE: u64 = 4096;
 static NEXT_DOMAIN_INSTANCE: AtomicU64 = AtomicU64::new(1);
@@ -70,7 +70,10 @@ pub enum DmaAccess {
     DeviceWrite,
 }
 
+/// Only the domain's fault recorder tests build fault reports today: no
+/// hardware fault record is decoded into one yet (ADR-0327).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub enum DmaFaultReason {
     TranslationMiss,
     ReadPermission,
@@ -80,6 +83,7 @@ pub enum DmaFaultReason {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub struct DmaFaultObservation {
     pub iova: u64,
     pub access: DmaAccess,
@@ -125,6 +129,7 @@ pub enum IommuFamily {
 #[derive(Debug, Eq, PartialEq)]
 pub enum InvalidationEvidence {
     /// A completed VT-d domain IOTLB flush (ADR-0140).
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     Vtd(VtdDomainIotlbFlushed),
     /// A completed AMD-Vi domain INVALIDATE_IOMMU_PAGES plus
     /// COMPLETION_WAIT (ADR-0152).
@@ -134,6 +139,7 @@ pub enum InvalidationEvidence {
 impl InvalidationEvidence {
     const fn family(&self) -> IommuFamily {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(_) => IommuFamily::IntelVtd,
             Self::AmdVi(_) => IommuFamily::AmdVi,
         }
@@ -141,6 +147,7 @@ impl InvalidationEvidence {
 
     const fn request(&self) -> InvalidationRequest {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(evidence) => evidence.request(),
             Self::AmdVi(evidence) => evidence.request(),
         }
@@ -148,12 +155,14 @@ impl InvalidationEvidence {
 
     const fn register_base(&self) -> u64 {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(evidence) => evidence.register_base(),
             Self::AmdVi(evidence) => evidence.register_base(),
         }
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl From<VtdDomainIotlbFlushed> for InvalidationEvidence {
     fn from(evidence: VtdDomainIotlbFlushed) -> Self {
         Self::Vtd(evidence)
@@ -226,6 +235,7 @@ pub struct DomainIdReleased {
 }
 
 impl DomainIdReleased {
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     pub const fn target(&self) -> DetachTarget {
         self.target
     }
@@ -244,6 +254,7 @@ impl DomainIdReleased {
 pub enum DetachEvidence {
     /// VT-d: context entry cleared, global context-cache invalidation
     /// and domain-selective IOTLB flush completed.
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     Vtd(VtdDomainDetached),
     /// AMD-Vi: device-table entry set to block, INVALIDATE_DEVTAB_ENTRY
     /// and domain INVALIDATE_IOMMU_PAGES completed by COMPLETION_WAIT.
@@ -253,6 +264,7 @@ pub enum DetachEvidence {
 impl DetachEvidence {
     const fn family(&self) -> IommuFamily {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(_) => IommuFamily::IntelVtd,
             Self::AmdVi(_) => IommuFamily::AmdVi,
         }
@@ -260,6 +272,7 @@ impl DetachEvidence {
 
     const fn target(&self) -> DetachTarget {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(evidence) => evidence.target(),
             Self::AmdVi(evidence) => evidence.target(),
         }
@@ -267,12 +280,14 @@ impl DetachEvidence {
 
     const fn register_base(&self) -> u64 {
         match self {
+            #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
             Self::Vtd(evidence) => evidence.register_base(),
             Self::AmdVi(evidence) => evidence.register_base(),
         }
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 impl From<VtdDomainDetached> for DetachEvidence {
     fn from(evidence: VtdDomainDetached) -> Self {
         Self::Vtd(evidence)
@@ -372,10 +387,12 @@ pub struct DomainIdLease {
 }
 
 impl DomainIdLease {
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
     pub const fn domain_id(&self) -> u16 {
         self.domain_id
     }
 
+    #[cfg(test)]
     pub const fn unit_base(&self) -> u64 {
         self.unit_base
     }
@@ -402,6 +419,7 @@ pub struct RetiredDomainId {
 }
 
 impl RetiredDomainId {
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
     pub const fn domain_id(&self) -> u16 {
         self.domain_id
     }
@@ -491,6 +509,7 @@ impl<const N: usize> DomainIdAllocator<N> {
         }
     }
 
+    #[cfg(test)]
     pub fn leased(&self) -> usize {
         self.slots.iter().filter(|slot| **slot == DomainIdSlot::Leased).count()
     }
@@ -544,6 +563,7 @@ pub struct DmaDomain<const N: usize> {
     address_width: u8,
     mappings: [Option<Mapping>; N],
     next_generation: u64,
+    #[cfg(test)]
     quarantine_fault: Option<DmaFaultObservation>,
     invalidation_failed: bool,
 }
@@ -605,6 +625,7 @@ impl<const N: usize> DmaDomain<N> {
             address_width,
             mappings: [None; N],
             next_generation: 1,
+            #[cfg(test)]
             quarantine_fault: None,
             invalidation_failed: false,
         })
@@ -613,6 +634,7 @@ impl<const N: usize> DmaDomain<N> {
     /// Record a fault report for this exact device and permanently refuse
     /// further policy mappings. This is not a hardware isolation action:
     /// callers must still quiesce/reset the device and prove invalidation.
+    #[cfg(test)]
     pub fn record_fault(
         &mut self,
         device: PciDevice,
@@ -627,12 +649,19 @@ impl<const N: usize> DmaDomain<N> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub const fn quarantine_fault(&self) -> Option<DmaFaultObservation> {
         self.quarantine_fault
     }
 
     fn is_quarantined(&self) -> bool {
-        self.invalidation_failed || self.quarantine_fault.is_some()
+        // Only a recorded fault report or a failed invalidation
+        // quarantines; outside tests nothing records a report yet.
+        #[cfg(test)]
+        if self.quarantine_fault.is_some() {
+            return true;
+        }
+        self.invalidation_failed
     }
 
     fn max_address(&self) -> u64 {
@@ -841,6 +870,7 @@ impl<const N: usize> DmaDomain<N> {
 
     /// The device, unit, family, id and instance this domain is, as a
     /// detach of its retirement would name them (ADR-0158).
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
     pub const fn detach_target(&self) -> DetachTarget {
         DetachTarget {
             allocator: self.allocator,

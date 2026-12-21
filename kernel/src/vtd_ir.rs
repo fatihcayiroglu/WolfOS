@@ -22,34 +22,48 @@
 //! observed at run time.
 
 /// Interrupt Remapping Table Address register (`DMAR_IRTA_REG`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_REG_IRTA: u64 = 0xb8;
 /// Invalidation Queue Head (`DMAR_IQH_REG`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_REG_IQH: u64 = 0x80;
 /// Invalidation Queue Tail (`DMAR_IQT_REG`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_REG_IQT: u64 = 0x88;
 /// Invalidation Queue Address (`DMAR_IQA_REG`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_REG_IQA: u64 = 0x90;
 
 /// ECAP Queued Invalidation support (`VTD_ECAP_QI`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_ECAP_QI: u64 = 1 << 1;
 /// ECAP Interrupt Remapping support (`VTD_ECAP_IR`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_ECAP_IR: u64 = 1 << 3;
 /// ECAP Extended Interrupt Mode (x2APIC) support (`VTD_ECAP_EIM`).
+#[cfg(test)]
 pub const VTD_ECAP_EIM: u64 = 1 << 4;
 
 /// GCMD Translation Enable (`VTD_GCMD_TE`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_TE: u32 = 1 << 31;
 /// GCMD Set Root Table Pointer, one-shot (`VTD_GCMD_SRTP`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_SRTP: u32 = 1 << 30;
 /// GCMD Write Buffer Flush, one-shot (`VTD_GCMD_WBF`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_WBF: u32 = 1 << 27;
 /// GCMD Queued Invalidation Enable (`VTD_GCMD_QIE`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_QIE: u32 = 1 << 26;
 /// GCMD Interrupt Remapping Enable (`VTD_GCMD_IRE`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_IRE: u32 = 1 << 25;
 /// GCMD Set Interrupt Remap Table Pointer, one-shot (`VTD_GCMD_SIRTP`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_SIRTP: u32 = 1 << 24;
 /// GCMD Compatibility Format Interrupt (`VTD_GCMD_CFI`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_CFI: u32 = 1 << 23;
 
 /// GSTS Translation Enable Status (`VTD_GSTS_TES`).
@@ -57,6 +71,7 @@ pub const VTD_GSTS_TES: u32 = 1 << 31;
 /// GSTS Root Table Pointer Status (`VTD_GSTS_RTPS`).
 pub const VTD_GSTS_RTPS: u32 = 1 << 30;
 /// GSTS Queued Invalidation Enable Status (`VTD_GSTS_QIES`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GSTS_QIES: u32 = 1 << 26;
 /// GSTS Interrupt Remapping Enable Status (`VTD_GSTS_IRES`).
 pub const VTD_GSTS_IRES: u32 = 1 << 25;
@@ -70,46 +85,60 @@ pub const VTD_GSTS_CFIS: u32 = 1 << 23;
 /// `vtd_handle_gcmd_write`), so any of these left out of a write is
 /// a request to turn it off. Each sits at the same bit position as
 /// its GSTS status bit.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_GCMD_LEVEL_BITS: u32 = VTD_GCMD_TE | VTD_GCMD_QIE | VTD_GCMD_IRE | VTD_GCMD_CFI;
 /// GCMD bits that are one-shot commands: acted on whenever they are
 /// written as 1 (`if (val & VTD_GCMD_SRTP)` etc.). Their GSTS
 /// positions hold *status* (RTPS, WBFS, IRTPS) that must never be
 /// echoed back, or the write would re-latch a table pointer.
+#[cfg(test)]
 pub const VTD_GCMD_ONE_SHOT_BITS: u32 = VTD_GCMD_SRTP | VTD_GCMD_WBF | VTD_GCMD_SIRTP;
 
 /// IRTA Extended Interrupt Mode Enable (`VTD_IRTA_EIME`).
+#[cfg(test)]
 pub const VTD_IRTA_EIME: u64 = 1 << 11;
 /// IRTA size field (`VTD_IRTA_SIZE_MASK`): the table holds
 /// `2^(S + 1)` entries (`vtd_interrupt_remap_table_setup`).
 pub const VTD_IRTA_SIZE_MASK: u64 = 0xf;
 /// Bytes per IRTE (`union VTD_IR_TableEntry`: two `uint64_t`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_IRTE_BYTES: u64 = 16;
 
 /// IQA Descriptor Width bit: set selects 256-bit descriptors
 /// (`VTD_IQA_DW_MASK`). WolfOS uses 128-bit descriptors only.
+#[cfg(test)]
 pub const VTD_IQA_DW: u64 = 1 << 11;
 /// IQA Queue Size field (`VTD_IQA_QS`): `2^(QS + 8)` 128-bit entries.
 pub const VTD_IQA_QS_MASK: u64 = 0x7;
 /// Bytes per 128-bit invalidation descriptor.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_QI_DESCRIPTOR_BYTES: u64 = 16;
 
 /// Invalidation descriptor types (`VTD_INV_DESC_*`).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_CC: u64 = 0x1;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IOTLB: u64 = 0x2;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IEC: u64 = 0x4;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_WAIT: u64 = 0x5;
 /// IEC descriptor granularity: set = index-selective, clear = global
 /// (`vtd_iec_notify_all(s, !inv_desc->iec.granularity, ...)`).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_INV_DESC_IEC_INDEXED: u64 = 1 << 4;
 /// Wait descriptor Status Write (`VTD_INV_DESC_WAIT_SW`). QEMU 8.2.2
 /// asserts that SW and IF are never both set, so WolfOS sets SW only.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_WAIT_SW: u64 = 1 << 5;
 
 /// Context-cache descriptor granularity field (`VTD_INV_DESC_CC_G`),
 /// its global value (`VTD_INV_DESC_CC_GLOBAL`) and the reserved bits
 /// QEMU refuses in the low quadword (`VTD_INV_DESC_CC_RSVD`; the high
 /// quadword must be zero).
+#[cfg(test)]
 pub const VTD_INV_DESC_CC_G: u64 = 3 << 4;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const VTD_INV_DESC_CC_GLOBAL: u64 = 1 << 4;
 /// Device-selective granularity (`VTD_INV_DESC_CC_DEVICE`, 11b at 5:4),
 /// with the domain id at 31:16 (`VTD_INV_DESC_CC_DID`), the source id
@@ -117,35 +146,46 @@ pub const VTD_INV_DESC_CC_GLOBAL: u64 = 1 << 4;
 /// (`VTD_INV_DESC_CC_FM`). Cross-checked against Linux v6.12
 /// `QI_CC_DID`/`QI_CC_SID`/`QI_CC_FM`/`QI_CC_GRAN` and FreeBSD 14.1
 /// `DMAR_IQ_DESCR_CTX_DEV`/`_DID`/`_SRC`/`_FM` (ADR-0173).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_CC_DEVICE: u64 = 3 << 4;
+#[cfg(test)]
 pub const VTD_INV_DESC_CC_RSVD: u64 = 0xfffc_0000_0000_ffc0;
 
 /// IOTLB descriptor granularity field (`VTD_INV_DESC_IOTLB_G`) and
 /// its domain-selective value (`VTD_INV_DESC_IOTLB_DOMAIN`).
+#[cfg(test)]
 pub const VTD_INV_DESC_IOTLB_G: u64 = 3 << 4;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IOTLB_DOMAIN: u64 = 2 << 4;
 /// IOTLB descriptor domain id position (`VTD_INV_DESC_IOTLB_DID`:
 /// bits 31:16 of the low quadword).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IOTLB_DID_SHIFT: u32 = 16;
 /// IOTLB descriptor drain-reads and drain-writes bits. QEMU does not
 /// decode them but leaves them outside `VTD_INV_DESC_IOTLB_RSVD_LO`;
 /// the positions are Linux v6.12's `QI_IOTLB_DR` (bit 7) and
 /// `QI_IOTLB_DW` (bit 6) in `drivers/iommu/intel/iommu.h`.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IOTLB_DR: u64 = 1 << 7;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_INV_DESC_IOTLB_DW: u64 = 1 << 6;
 /// Reserved bits QEMU refuses in an IOTLB descriptor
 /// (`VTD_INV_DESC_IOTLB_RSVD_LO`, `VTD_INV_DESC_IOTLB_RSVD_HI`).
+#[cfg(test)]
 pub const VTD_INV_DESC_IOTLB_RSVD_LO: u64 = 0xffff_ffff_0000_f100;
+#[cfg(test)]
 pub const VTD_INV_DESC_IOTLB_RSVD_HI: u64 = 0xf80;
 
 /// Why an encoding was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub enum VtdIrEncodingError {
     /// Address zero, unaligned, or beyond the unit's address width.
     InvalidAddress,
     /// Table or queue size not representable.
     InvalidSize,
     /// Vector below 0x20 (exceptions) or 0xff (spurious).
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     InvalidVector,
     /// Index beyond the table, or a GCMD request mixing bit kinds.
     InvalidField,
@@ -154,6 +194,7 @@ pub enum VtdIrEncodingError {
 /// A GCMD value that changes exactly one level bit (set or clear)
 /// and keeps every other level bit as GSTS reports it, with no
 /// one-shot command. `bit` must be one of TE, QIE, IRE.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_gcmd_level(gsts: u32, bit: u32, on: bool) -> Result<u32, VtdIrEncodingError> {
     if bit != VTD_GCMD_TE && bit != VTD_GCMD_QIE && bit != VTD_GCMD_IRE {
         return Err(VtdIrEncodingError::InvalidField);
@@ -164,6 +205,7 @@ pub const fn vtd_gcmd_level(gsts: u32, bit: u32, on: bool) -> Result<u32, VtdIrE
 
 /// A GCMD value issuing exactly one one-shot command (SRTP, WBF or
 /// SIRTP) while keeping every level bit as GSTS reports it.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_gcmd_one_shot(gsts: u32, command: u32) -> Result<u32, VtdIrEncodingError> {
     if command != VTD_GCMD_SRTP && command != VTD_GCMD_WBF && command != VTD_GCMD_SIRTP {
         return Err(VtdIrEncodingError::InvalidField);
@@ -171,6 +213,7 @@ pub const fn vtd_gcmd_one_shot(gsts: u32, command: u32) -> Result<u32, VtdIrEnco
     Ok((gsts & VTD_GCMD_LEVEL_BITS) | command)
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 const fn address_ok(address: u64, alignment: u64, address_width: u8) -> bool {
     address != 0
         && address % alignment == 0
@@ -182,6 +225,7 @@ const fn address_ok(address: u64, alignment: u64, address_width: u8) -> bool {
 /// IRTA value for a table of `2^(size_field + 1)` entries at
 /// `table`, in xAPIC mode (EIME clear). The table must be aligned to
 /// its own size (at least 4 KiB) and inside the unit's address width.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_irta(table: u64, size_field: u8, address_width: u8) -> Result<u64, VtdIrEncodingError> {
     if size_field as u64 > VTD_IRTA_SIZE_MASK {
         return Err(VtdIrEncodingError::InvalidSize);
@@ -201,6 +245,7 @@ pub const fn vtd_irta_entries(size_field: u8) -> u64 {
 
 /// Delivery of a remapped interrupt. Only the modes WolfOS uses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub enum VtdIrDelivery {
     /// Fixed delivery to one physical xAPIC ID, edge triggered.
     FixedPhysicalEdge { apic_id: u8 },
@@ -208,28 +253,39 @@ pub enum VtdIrDelivery {
 
 /// Source-ID verification for an IRTE (`VTD_SVT_*`, `VTD_SQ_*`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub enum VtdIrSourceCheck {
     /// SVT=1, SQ=0: the requester ID must match all 16 bits.
     Exact { requester_id: u16 },
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_PRESENT: u64 = 1 << 0;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_VECTOR_SHIFT: u32 = 16;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_DEST_SHIFT: u32 = 32;
 /// xAPIC destination sits in bits 15:8 of the 32-bit Destination ID
 /// field when EIME is clear (`VTD_IR_APIC_DEST_MASK` 0xff00).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_XAPIC_DEST_SHIFT: u32 = IRTE_DEST_SHIFT + 8;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_SVT_SHIFT: u32 = 18;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_SQ_SHIFT: u32 = 16;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const IRTE_SVT_ALL: u64 = 0x1;
 /// Low-qword reserved fields QEMU faults on: bits 14:12 and 31:24.
+#[cfg(test)]
 const IRTE_LOW_RESERVED: u64 = (0x7 << 12) | (0xff << 24);
 /// High-qword reserved field: bits 63:20.
+#[cfg(test)]
 const IRTE_HIGH_RESERVED: u64 = !0xf_ffff;
 
 /// A present, remappable-format IRTE: fault reporting on (FPD
 /// clear), physical destination mode, no redirection hint, edge
 /// trigger, fixed delivery, IRTE mode 0 (remapped, not posted).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_irte(
     vector: u8,
     delivery: VtdIrDelivery,
@@ -250,6 +306,7 @@ pub const fn vtd_irte(
 /// Read back an IRTE and confirm it is exactly what [`vtd_irte`]
 /// would write for these parameters. Exact equality also proves the
 /// reserved fields are clear, because [`vtd_irte`] never sets them.
+#[cfg(test)]
 pub fn vtd_irte_matches(
     entry: [u64; 2],
     vector: u8,
@@ -260,6 +317,7 @@ pub fn vtd_irte_matches(
 }
 
 /// A non-present IRTE: an interrupt naming this index faults.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const VTD_IRTE_NOT_PRESENT: [u64; 2] = [0, 0];
 
 /// Remappable-format MSI address and data for `index` (`union
@@ -267,6 +325,7 @@ pub const VTD_IRTE_NOT_PRESENT: [u64; 2] = [0, 0];
 /// interrupt format 1 in bit 4, sub-handle valid in bit 3,
 /// index[15] in bit 2. With SHV set the data word is the sub-handle,
 /// which WolfOS keeps at 0, so the data word is 0.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
     (msi_address::remappable(index), 0)
 }
@@ -278,6 +337,7 @@ mod msi_address;
 /// IQA value for a 128-bit-descriptor queue of `2^(qs + 8)` entries
 /// at `queue`. The queue must be aligned to its size (at least
 /// 4 KiB) and inside the unit's address width.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_iqa(queue: u64, qs: u8, address_width: u8) -> Result<u64, VtdIrEncodingError> {
     if qs as u64 > VTD_IQA_QS_MASK {
         return Err(VtdIrEncodingError::InvalidSize);
@@ -296,6 +356,7 @@ pub const fn vtd_iqa_entries(qs: u8) -> u64 {
 
 /// IQT/IQH value naming descriptor slot `index` in a 128-bit queue
 /// of `entries` slots (`VTD_IQT_QT`: bits 18:4).
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_queue_offset(index: u64, entries: u64) -> Result<u64, VtdIrEncodingError> {
     if index >= entries || entries > 0x8000 {
         return Err(VtdIrEncodingError::InvalidField);
@@ -304,12 +365,14 @@ pub const fn vtd_queue_offset(index: u64, entries: u64) -> Result<u64, VtdIrEnco
 }
 
 /// Global interrupt-entry-cache invalidation descriptor.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_iec_global() -> [u64; 2] {
     [VTD_INV_DESC_IEC, 0]
 }
 
 /// Index-selective IEC invalidation of `2^mask_log2` entries
 /// starting at `index` (index in bits 47:32, mask in 31:27).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdIrEncodingError> {
     if mask_log2 > 16 || (mask_log2 < 16 && index as u64 % (1u64 << mask_log2) != 0) {
         return Err(VtdIrEncodingError::InvalidField);
@@ -321,6 +384,7 @@ pub const fn vtd_iec_indexed(index: u16, mask_log2: u8) -> Result<[u64; 2], VtdI
 }
 
 /// Global context-cache invalidation descriptor.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_cc_global() -> [u64; 2] {
     [VTD_INV_DESC_CC | VTD_INV_DESC_CC_GLOBAL, 0]
 }
@@ -329,6 +393,7 @@ pub const fn vtd_cc_global() -> [u64; 2] {
 /// `source_id` (bus << 8 | device << 3 | function; function mask 0)
 /// in `domain` (ADR-0173). Domain id 0 is refused: WolfOS never leases
 /// it.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_cc_device(domain: u16, source_id: u16) -> Result<[u64; 2], VtdIrEncodingError> {
     if domain == 0 {
         return Err(VtdIrEncodingError::InvalidField);
@@ -345,6 +410,7 @@ pub const fn vtd_cc_device(domain: u16, source_id: u16) -> Result<[u64; 2], VtdI
 /// Domain-selective IOTLB invalidation descriptor for `domain`,
 /// asking the unit to drain pending DMA reads and/or writes first.
 /// Domain id 0 is refused: WolfOS never leases it.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_iotlb_domain(
     domain: u16,
     drain_reads: bool,
@@ -367,6 +433,7 @@ pub const fn vtd_iotlb_domain(
 
 /// Invalidation wait descriptor that writes `data` to the 4-byte
 /// aligned `status` address when every earlier descriptor completed.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub const fn vtd_wait_status(status: u64, data: u32, address_width: u8) -> Result<[u64; 2], VtdIrEncodingError> {
     if !address_ok(status, 4, address_width) {
         return Err(VtdIrEncodingError::InvalidAddress);
