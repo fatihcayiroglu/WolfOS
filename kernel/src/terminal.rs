@@ -6,7 +6,12 @@
 //! keeps one Unicode scalar per cell, packed together with its colours and
 //! attributes into four bytes. Invalid or cut-short UTF-8 becomes U+FFFD.
 //! Each scalar occupies one cell; glyph availability is a renderer decision.
-//! Grapheme clusters, wide cells and bidirectional layout are not yet supported.
+//! A combining mark (U+0300 to U+036F and the other combining blocks) takes
+//! no cell: it joins the character before it, which becomes the precomposed
+//! letter where Unicode has one (e + U+0301 is é, g + U+0306 is ğ); with no
+//! such letter, the mark is dropped and the base stays as it was.
+//! Grapheme clusters beyond that, wide cells and bidirectional layout are
+//! not yet supported.
 //!
 //! Supported:
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
@@ -85,6 +90,42 @@ impl Cell {
 
 pub const BLANK: Cell = Cell::new(' ', DEFAULT_FG, DEFAULT_BG, 0);
 const _: () = assert!(core::mem::size_of::<Cell>() == 4);
+
+/// Whether a scalar is a combining mark, taking no cell of its own.
+pub const fn is_combining(ch: char) -> bool {
+    matches!(ch as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
+}
+
+/// Canonical compositions (Unicode NFC) of a letter and one mark, for the
+/// marks Latin, Turkish and Greek text use: each mark with pairs of base
+/// and composed letter.
+const COMPOSE: [(char, &str); 13] = [
+    ('\u{0300}', "aàeèiìoòuùyỳAÀEÈIÌOÒUÙYỲnǹNǸwẁWẀ"),
+    ('\u{0301}', "aáeéiíoóuúyýAÁEÉIÍOÓUÚYÝcćCĆnńNŃsśSŚgǵGǴzźZŹrŕRŔlĺLĹkḱKḰwẃWẂαάεέηήιίοόυύωώΑΆΕΈΗΉΙΊΟΌΥΎΩΏ"),
+    ('\u{0302}', "aâeêiîoôuûyŷAÂEÊIÎOÔUÛYŶcĉCĈsŝSŜgĝGĜzẑZẐhĥHĤjĵJĴwŵWŴ"),
+    ('\u{0303}', "aãeẽiĩoõuũyỹAÃEẼIĨOÕUŨYỸnñNÑ"),
+    ('\u{0308}', "aäeëiïoöuüyÿAÄEËIÏOÖUÜYŸtẗhḧHḦwẅWẄιϊυϋΙΪΥΫ"),
+    ('\u{030a}', "aåuůyẙAÅUŮwẘ"),
+    ('\u{0327}', "eȩEȨcçCÇnņNŅsşSŞgģGĢrŗRŖlļLĻtţTŢdḑDḐkķKĶhḩHḨ"),
+    ('\u{0306}', "aăeĕiĭoŏuŭAĂEĔIĬOŎUŬgğGĞ"),
+    ('\u{030c}', "aǎeěiǐoǒuǔAǍEĚIǏOǑUǓcčCČnňNŇsšSŠgǧGǦzžZŽrřRŘlľLĽtťTŤdďDĎkǩKǨhȟHȞjǰ"),
+    ('\u{0307}', "aȧeėoȯyẏAȦEĖIİOȮYẎcċCĊnṅNṄsṡSṠgġGĠzżZŻrṙRṘtṫTṪdḋDḊhḣHḢwẇWẆ"),
+    ('\u{0304}', "aāeēiīoōuūyȳAĀEĒIĪOŌUŪYȲgḡGḠ"),
+    ('\u{030b}', "oőuűOŐUŰ"),
+    ('\u{0328}', "aąeęiįoǫuųAĄEĘIĮOǪUŲ"),
+];
+
+/// The precomposed letter for `base` followed by `mark`, if Unicode has one.
+pub fn compose(base: char, mark: char) -> Option<char> {
+    let (_, pairs) = COMPOSE.iter().find(|(m, _)| *m == mark)?;
+    let mut chars = pairs.chars();
+    while let (Some(b), Some(c)) = (chars.next(), chars.next()) {
+        if b == base {
+            return Some(c);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -390,6 +431,9 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     fn print(&mut self, ch: char) {
+        if is_combining(ch) {
+            return self.combine(ch);
+        }
         if self.cursor.pending_wrap {
             self.cursor.col = 0;
             self.line_feed();
@@ -401,6 +445,19 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             self.cursor.col += 1;
         } else {
             self.cursor.pending_wrap = true;
+        }
+    }
+
+    /// A combining mark: join the character just written, if any.
+    fn combine(&mut self, mark: char) {
+        let Cursor { row, col, pending_wrap, .. } = self.cursor;
+        // After the last column the character just written is under the
+        // cursor; otherwise it is left of it.
+        let col = if pending_wrap { col } else { match col.checked_sub(1) { Some(c) => c, None => return } };
+        let cell = self.cells[row][col];
+        if let Some(composed) = compose(cell.ch(), mark) {
+            self.cells[row][col] = cell.with_char(composed);
+            self.touch(row);
         }
     }
 
@@ -1115,6 +1172,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn combining_marks_join_the_letter_before_them() {
+        let mut t = Terminal::<8, 2>::new();
+        // e + acute, g + breve, I + dot above, n + tilde, a + ring.
+        t.feed("e\u{301}g\u{306}I\u{307}n\u{303}a\u{30a}".as_bytes());
+        let row: String = (0..5).map(|c| t.cell(0, c).ch()).collect();
+        assert_eq!(row, "éğİñå");
+        assert_eq!(t.cursor(), (0, 5));
+        // A mark with no precomposed letter is dropped; so is one at the
+        // start of a line; neither takes a cell.
+        t.feed("x\u{301}\r\n\u{308}o\u{308}".as_bytes());
+        assert_eq!(t.cell(0, 5).ch(), 'x');
+        assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('ö', (1, 1)));
+        // In the last column, with the wrap pending, it joins that cell.
+        let mut t = Terminal::<3, 2>::new();
+        t.feed("abc\u{327}".as_bytes());
+        assert_eq!((t.cell(0, 2).ch(), t.cursor()), ('ç', (0, 2)));
+        t.feed(b"d");
+        assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('d', (1, 1)));
+    }
+
+    #[test]
+    fn compositions_follow_unicode() {
+        for (base, mark, composed) in [('s', '\u{327}', 'ş'), ('S', '\u{327}', 'Ş'), ('u', '\u{308}', 'ü'),
+                                       ('c', '\u{30c}', 'č'), ('ο', '\u{301}', 'ό'), ('o', '\u{30b}', 'ő')] {
+            assert_eq!(compose(base, mark), Some(composed));
+        }
+        assert_eq!(compose('q', '\u{301}'), None);
+        assert_eq!(compose('a', '\u{20d7}'), None);
+        assert!(is_combining('\u{301}') && is_combining('\u{20d7}') && !is_combining('é') && !is_combining('a'));
+        // Every pair is a base and one composed scalar.
+        for (mark, pairs) in COMPOSE {
+            assert!(is_combining(mark));
+            assert_eq!(pairs.chars().count() % 2, 0);
         }
     }
 }

@@ -408,7 +408,26 @@ impl Editor {
         self.dirty = true;
     }
 
+    /// The start of the letter before `at`: a character and the
+    /// combining marks after it go together.
     fn previous(&self, at: usize) -> usize {
+        let mut at = self.previous_scalar(at);
+        while at > 0 && self.scalar_at(at).is_some_and(is_combining) {
+            at = self.previous_scalar(at);
+        }
+        at
+    }
+
+    /// The end of the letter at `at`, its combining marks included.
+    fn next(&self, at: usize) -> usize {
+        let mut at = self.next_scalar(at);
+        while at < self.len && self.scalar_at(at).is_some_and(is_combining) {
+            at = self.next_scalar(at);
+        }
+        at
+    }
+
+    fn previous_scalar(&self, at: usize) -> usize {
         let mut at = at;
         while at > 0 {
             at -= 1;
@@ -419,7 +438,7 @@ impl Editor {
         at
     }
 
-    fn next(&self, at: usize) -> usize {
+    fn next_scalar(&self, at: usize) -> usize {
         let mut at = at;
         if at < self.len {
             at += 1;
@@ -428,6 +447,12 @@ impl Editor {
             }
         }
         at
+    }
+
+    /// The scalar starting at byte `at`.
+    fn scalar_at(&self, at: usize) -> Option<char> {
+        let end = self.next_scalar(at);
+        core::str::from_utf8(self.text.get(at..end)?).ok()?.chars().next()
     }
 
     fn line_start(&self, at: usize) -> usize {
@@ -562,9 +587,15 @@ impl Default for Editor {
     }
 }
 
-/// UTF-8 characters in `bytes`.
+/// Cells `bytes` take in the terminal: one per character, none for a
+/// combining mark, which joins the character before it.
 fn chars(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+    core::str::from_utf8(bytes).map_or(0, |text| text.chars().filter(|&c| !is_combining(c)).count())
+}
+
+/// Combining marks, as the terminal takes them (no cell of their own).
+const fn is_combining(ch: char) -> bool {
+    matches!(ch as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 
 struct Writer<'o> {
@@ -829,5 +860,23 @@ mod tests {
         assert_eq!((e.text(), e.path(), e.dirty()), (&b""[..], "", false));
         typed(&mut e, &[&[CTRL_V]]);
         assert_eq!(text(&e), "a");
+    }
+
+    #[test]
+    fn a_letter_and_its_combining_marks_move_and_delete_together() {
+        // "e" + U+0301, then "x": two letters, three scalars.
+        let mut e = editor("e\u{301}x");
+        typed(&mut e, &[RIGHT]);
+        typed(&mut e, &[b"!"]);
+        assert_eq!(text(&e), "e\u{301}!x");
+        // The cursor is in the terminal's second cell, not its third.
+        let mut out = [0u8; 4096];
+        let n = e.render(20, 4, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().ends_with("\x1b[2;3H\x1b[?25h"));
+        typed(&mut e, &[LEFT, LEFT]);
+        typed(&mut e, &[b"\x1b[3~"]);
+        assert_eq!(text(&e), "!x");
+        typed(&mut e, &[END, b"a\xcc\x88", b"\x7f"]);
+        assert_eq!(text(&e), "!x");
     }
 }
