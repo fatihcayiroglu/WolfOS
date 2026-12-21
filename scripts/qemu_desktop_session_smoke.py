@@ -30,7 +30,11 @@ mouse, never writing to serial:
    show its frame active at the work area's corner, its content reaching
    the bottom-right and the taskbar still on top); pressed again it goes
    back; a drag on its grip strip shrinks it to 80x34 (ADR-0333);
-8. types `poweroff` and Enter: the input counts must balance (every IRQ
+8. a tap of Left GUI opens the launcher; Down Down Enter launches
+   WolfSettings from it; the taskbar's Wolf button opens it again (a
+   screendump must show the menu and the lit button); Escape closes it;
+   Alt-Tab returns to the terminal (ADR-0334);
+9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
 
@@ -101,6 +105,23 @@ GRIP_DRAG = (-120, -55)
 GRIP_GRID = (80, 34)
 # The terminal's background: WolfTerminal's palette entry 0.
 TERMINAL_BG = (0, 0, 0)
+# The launcher (ADR-0334): the Wolf button, 52 wide, 4 from the bar's
+# right end; the menu, 22x6 cells, right above it with its right edge at
+# the button's; the selected entry in inverse video (palette entry 7).
+START_W = 52
+LAUNCHER_SIZE = (22 * 6, 6 * 10)
+SELECTED = (0xAA, 0xAA, 0xAA)
+
+
+def start_point(r: "Ready") -> tuple[int, int]:
+    """A point inside the taskbar's Wolf button, in desktop coordinates."""
+    return r.width - TASKBAR_BUTTON[0] - START_W + 10, r.height - TASKBAR_H // 2
+
+
+def launcher_corner(r: "Ready") -> tuple[int, int]:
+    """The launcher menu's top-left corner, in desktop coordinates."""
+    right = r.width - TASKBAR_BUTTON[0]
+    return right - LAUNCHER_SIZE[0], r.height - TASKBAR_H - LAUNCHER_SIZE[1]
 
 
 def maximized_grid(r: "Ready") -> tuple[int, int]:
@@ -238,6 +259,16 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*TERMINAL_GRID),
         f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
         "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0".format(*GRIP_GRID),
+        "WOLFOS_DESKTOP_FOCUS window=6",
+        "WOLFOS_DESKTOP_LAUNCHER state=open",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=6",
+        "WOLFOS_DESKTOP_LAUNCHER state=open",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
@@ -351,6 +382,32 @@ def check_maximized(image: bytes, r: Ready, colours: dict, bar: tuple[int, int, 
     if at(r.x0, r.y0 + r.height - 1) != bar:
         raise ValueError("the taskbar is not on top of the maximised terminal")
     return f"screendump: WolfTerminal maximised to {cols}x{rows}, the taskbar still on top"
+
+
+def check_launcher(image: bytes, r: Ready, lit: tuple[int, int, int]) -> str:
+    """The launcher open above the Wolf button, its first entry selected,
+    the button lit."""
+    width, height, pixels = ppm(image)
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * 3
+        return tuple(pixels[i:i + 3])
+
+    lx, ly = launcher_corner(r)
+    # Row 1 (the first entry, selected) is inverse: its far right cell is
+    # the selection's background; the heading row's is not.
+    sx, sy = r.x0 + lx + LAUNCHER_SIZE[0] - 3, r.y0 + ly + 10 + 5
+    if at(sx, sy) != SELECTED:
+        raise ValueError(f"no selected launcher entry at {sx},{sy}: {at(sx, sy)}")
+    if at(sx, sy - 10) == SELECTED:
+        raise ValueError("the launcher's heading is drawn selected")
+    if at(sx, sy + 10) == SELECTED:
+        raise ValueError("more than one launcher entry is selected")
+    bx = r.x0 + r.width - TASKBAR_BUTTON[0] - START_W + 2
+    by = r.y0 + r.height - TASKBAR_H // 2
+    if at(bx, by) != lit:
+        raise ValueError(f"the Wolf button is {at(bx, by)}, not lit")
+    return "screendump: the launcher open above the lit Wolf button, its first entry selected"
 
 
 def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
@@ -640,6 +697,26 @@ def main() -> int:
             resized = "WOLFOS_DESKTOP_RESIZE window=2 cols={} rows={} maximized=0\r\n".format(*GRIP_GRID)
             wait_for(proc, output, resized.encode(), deadline, start=begin)
             print("PASS: a grip drag resized WolfTerminal to {}x{}".format(*GRIP_GRID))
+            # The launcher: a Left GUI tap opens it, Enter launches from it,
+            # the Wolf button opens it again, Escape closes it.
+            begin = len(output)
+            qmp.keys("meta_l")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_LAUNCHER state=open\r\n", deadline, start=begin)
+            print("PASS: a Left GUI tap opened the launcher")
+            begin = len(output)
+            qmp.keys("down", "down", "ret")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n", deadline, start=begin)
+            print("PASS: the launcher launched WolfSettings")
+            click(start_point(r), b"WOLFOS_DESKTOP_LAUNCHER state=open\r\n")
+            qmp.execute("screendump", filename=str(shot))
+            print("PASS: " + check_launcher(shot.read_bytes(), r, focused_button_colour(TASKBAR_SOURCE.read_text())))
+            begin = len(output)
+            qmp.keys("esc")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_LAUNCHER state=closed\r\n", deadline, start=begin)
+            print("PASS: Escape closed the launcher")
+            begin = len(output)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

@@ -41,6 +41,7 @@ struct Buffers {
     settings: [u32; desk::SETTINGS_PIXELS],
     settings_frame: [u32; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [u32; desk::TASKBAR_PIXELS],
+    launcher: [u32; desk::LAUNCHER_PIXELS],
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -53,6 +54,7 @@ static mut BUFFERS: Buffers = Buffers {
     settings: [0; desk::SETTINGS_PIXELS],
     settings_frame: [0; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [0; desk::TASKBAR_PIXELS],
+    launcher: [0; desk::LAUNCHER_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -290,6 +292,7 @@ pub fn run(boot: Boot) -> ! {
         settings: &mut buffers.settings,
         settings_frame: &mut buffers.settings_frame,
         taskbar: &mut buffers.taskbar,
+        launcher: &mut buffers.launcher,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
@@ -348,6 +351,7 @@ pub fn run(boot: Boot) -> ! {
     let mut keyboard = true;
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
+    let mut launcher = desk.launcher_open();
     let mut placed = desk::APPS.map(|app| desk.window(app));
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
@@ -376,6 +380,12 @@ pub fn run(boot: Boot) -> ! {
                         shown.show_rect(screen, repaint);
                         let (x, y) = desk.pointer_at();
                         shown.move_arrow(screen, (x as u32, y as u32));
+                        // Restart or Power off chosen in the launcher.
+                        let (ran, action) = desk.take_action();
+                        if let Some(name) = ran {
+                            serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                        }
+                        act(action, &boot, &packets);
                     }
                     Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
                 }
@@ -385,6 +395,13 @@ pub fn run(boot: Boot) -> ! {
         if desk.focused() != focus {
             focus = desk.focused();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
+        }
+        if desk.launcher_open() != launcher {
+            launcher = desk.launcher_open();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_LAUNCHER state={}\n",
+                if launcher { "open" } else { "closed" }
+            ));
         }
         // Launches, minimises, closes and WolfSettings' changes. Focus
         // moves are FOCUS lines, so an open window is just open.

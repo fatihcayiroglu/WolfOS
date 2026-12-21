@@ -28,6 +28,9 @@ mod taskbar;
 #[path = "wolf_settings.rs"]
 mod wolf_settings;
 #[cfg(test)]
+#[path = "launcher.rs"]
+mod launcher;
+#[cfg(test)]
 use taskbar::window_frame;
 
 #[cfg(not(test))]
@@ -35,7 +38,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, taskbar, window_frame, wolf_settings};
+use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_settings};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -587,6 +590,7 @@ pub mod desk {
     use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
+    use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
     use super::wolf_settings::{Change, Settings};
@@ -605,6 +609,8 @@ pub mod desk {
     pub const MONITOR_ID: u32 = 3;
     pub const SETTINGS_ID: u32 = 4;
     pub const TASKBAR_ID: u32 = 5;
+    /// The launcher's menu, above the taskbar's Wolf button.
+    pub const LAUNCHER_ID: u32 = 6;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// The applications, in Alt-Tab and taskbar order.
@@ -629,6 +635,8 @@ pub mod desk {
     pub const SETTINGS_ROWS: usize = 7;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
+    pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
+    pub const LAUNCHER_PIXELS: usize = LauncherWindow::PIXELS;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
     pub const SETTINGS_FRAME_PIXELS: usize = (SETTINGS_FRAME.0 * SETTINGS_FRAME.1) as usize;
     pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
@@ -703,6 +711,7 @@ pub mod desk {
         pub settings: &'a mut [u32],
         pub settings_frame: &'a mut [u32],
         pub taskbar: &'a mut [u32],
+        pub launcher: &'a mut [u32],
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -725,18 +734,28 @@ pub mod desk {
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 10>,
+        desktop: Compositor<'a, 11>,
         status: Status,
         term: Term,
         monitor: Monitor,
         settings_window: SettingsWindow,
         settings: Settings,
+        launcher_window: LauncherWindow,
+        menu: Menu,
+        /// While the launcher is open: the window that had the focus.
+        launched_from: Option<Option<u32>>,
+        /// Left GUI is down and nothing else happened yet: its release
+        /// opens or closes the launcher.
+        gui_tap: bool,
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
         /// Which applications are running, in `APPS` order.
         running: [bool; 3],
         /// What the taskbar shows now, to redraw it only on a change.
-        shown: Option<[State; 3]>,
+        shown: Option<([State; 3], bool)>,
+        /// What a launcher entry chosen by the pointer asked for, until
+        /// the session takes it.
+        pending: (Option<&'static str>, Action),
         /// The machine as last read, for redraws that read nothing.
         facts: Facts,
         router: Router,
@@ -835,6 +854,7 @@ pub mod desk {
                 settings,
                 settings_frame,
                 taskbar: bar,
+                launcher: menu_pixels,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -847,7 +867,8 @@ pub mod desk {
                 draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
-            let mut desktop = Compositor::<10>::new(width, height, BACKGROUND)?;
+            taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
+            let mut desktop = Compositor::<11>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -863,6 +884,12 @@ pub mod desk {
                 SettingsWindow::open(&mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings, Layout::Us)?;
             desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
             desktop.set_hidden(SETTINGS_ID, true)?;
+            // The launcher starts closed, right above the Wolf button.
+            let by = (height - taskbar::HEIGHT) as i32;
+            let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
+            let ly = by - LauncherWindow::HEIGHT as i32;
+            let launcher_window = LauncherWindow::open(&mut desktop, LAUNCHER_ID, lx, ly, menu_pixels, Layout::Us)?;
+            desktop.set_hidden(LAUNCHER_ID, true)?;
             let (tw, th) = TERMINAL_FRAME;
             let tx = ((width - tw) / 2) as i32;
             let ty = (BELOW_STATUS + (work - th) / 2) as i32;
@@ -877,7 +904,6 @@ pub mod desk {
                 COLS,
                 ROWS,
             )?;
-            let by = (height - taskbar::HEIGHT) as i32;
             desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
             desktop.focus(TERMINAL_ID)?;
             desktop.raise(TASKBAR_ID)?;
@@ -888,9 +914,14 @@ pub mod desk {
                 monitor,
                 settings_window,
                 settings: Settings::new(),
+                launcher_window,
+                menu: Menu::new(),
+                launched_from: None,
+                gui_tap: false,
                 speed: 1,
                 running: [true, true, false],
                 shown: None,
+                pending: (None, Action::None),
                 facts: Facts::default(),
                 router: Router::new(MOVE_KEY),
                 shell: Shell::new(),
@@ -1012,6 +1043,14 @@ pub mod desk {
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
+            // A tap of Left GUI alone opens or closes the launcher; with a
+            // key or a press in between it was a modifier.
+            let tapped = u32::from(usage) == MOVE_KEY && !down && core::mem::take(&mut self.gui_tap);
+            if u32::from(usage) == MOVE_KEY && down {
+                self.gui_tap = true;
+            } else if down {
+                self.gui_tap = false;
+            }
             if usage == TAB && down && self.alt {
                 self.switch()?;
                 self.swallow_tab = true;
@@ -1032,6 +1071,15 @@ pub mod desk {
                     // The monitor runs no program; its keymap still follows
                     // the modifiers so it reads keys right once one does.
                     let _ = delivery.and_then(|d| self.monitor.deliver(d));
+                }
+                Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
+                    let _ = delivery.and_then(|d| self.launcher_window.deliver(d));
+                    match self.menu.key(code as u16, down) {
+                        Choice::None => {}
+                        Choice::Moved => self.show_launcher()?,
+                        Choice::Chosen(entry) => (ran, action) = self.choose(entry)?,
+                        Choice::Dismissed => self.close_launcher(true)?,
+                    }
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
@@ -1072,6 +1120,9 @@ pub mod desk {
                         }
                     }
                 }
+            }
+            if tapped {
+                self.toggle_launcher()?;
             }
             self.after()?;
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
@@ -1210,6 +1261,78 @@ pub mod desk {
             Ok(())
         }
 
+        /// Whether the launcher's menu is open.
+        pub fn launcher_open(&self) -> bool {
+            self.launched_from.is_some()
+        }
+
+        /// What a launcher entry chosen with the pointer asked for: the
+        /// command's name and the kernel's action. Taken once.
+        pub fn take_action(&mut self) -> (Option<&'static str>, Action) {
+            core::mem::replace(&mut self.pending, (None, Action::None))
+        }
+
+        /// Open the launcher on its first entry, above everything, with
+        /// the keyboard, remembering where the keyboard was.
+        fn open_launcher(&mut self) -> Result<(), DeskError> {
+            self.menu = Menu::new();
+            self.show_launcher()?;
+            let from = self.focused();
+            self.desktop.set_hidden(LAUNCHER_ID, false)?;
+            self.desktop.raise(LAUNCHER_ID)?;
+            self.desktop.focus(LAUNCHER_ID)?;
+            self.launched_from = Some(from);
+            Ok(())
+        }
+
+        /// Close the launcher. With `refocus`, the keyboard goes back
+        /// where it was, or to the topmost shown application.
+        fn close_launcher(&mut self, refocus: bool) -> Result<(), DeskError> {
+            let Some(from) = self.launched_from.take() else {
+                return Ok(());
+            };
+            self.desktop.set_hidden(LAUNCHER_ID, true)?;
+            if refocus {
+                let back = from.filter(|&id| id != LAUNCHER_ID && self.desktop.hidden(id) == Ok(false));
+                let top = || {
+                    self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last()
+                };
+                if let Some(id) = back.or_else(top) {
+                    self.desktop.focus(id)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn toggle_launcher(&mut self) -> Result<(), DeskError> {
+            if self.launcher_open() {
+                self.close_launcher(true)
+            } else {
+                self.open_launcher()
+            }
+        }
+
+        /// Do what a launcher entry says: launch or bring up an
+        /// application, or ask the kernel to restart or power off.
+        fn choose(&mut self, entry: Entry) -> Result<(Option<&'static str>, Action), DeskError> {
+            self.close_launcher(false)?;
+            Ok(match entry {
+                Entry::App(index) => {
+                    self.launch(APPS[index])?;
+                    (None, Action::None)
+                }
+                Entry::Restart => (Some("reboot"), Action::Reboot),
+                Entry::PowerOff => (Some("poweroff"), Action::Poweroff),
+            })
+        }
+
+        fn show_launcher(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; 256];
+            let n = self.menu.text(&mut text).ok_or(Error::InvalidImage)?;
+            self.launcher_window.write(&mut self.desktop, &text[..n])?;
+            Ok(())
+        }
+
         /// The largest grid WolfTerminal can take on this screen: the
         /// work area between the status bar and the taskbar.
         fn fit(&self) -> (usize, usize) {
@@ -1295,6 +1418,9 @@ pub mod desk {
         /// After any input: frames follow their windows and show the
         /// focus, and the taskbar shows every application's state.
         fn after(&mut self) -> Result<(), DeskError> {
+            if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
+                self.close_launcher(false)?;
+            }
             self.follow()?;
             self.frames()?;
             self.taskbar()
@@ -1321,7 +1447,8 @@ pub mod desk {
         /// Redraw the taskbar when an application's state changed.
         fn taskbar(&mut self) -> Result<(), DeskError> {
             let states = APPS.map(|app| self.state(app));
-            if self.shown == Some(states) {
+            let open = self.launcher_open();
+            if self.shown == Some((states, open)) {
                 return Ok(());
             }
             let buttons = [0, 1, 2].map(|i| (title(APPS[i]), states[i]));
@@ -1330,7 +1457,11 @@ pub mod desk {
                 taskbar::draw(pixels, width, pitch, &buttons)?;
                 Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
             })?;
-            self.shown = Some(states);
+            self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
+                taskbar::draw_start(pixels, width, pitch, open)?;
+                Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
+            })?;
+            self.shown = Some((states, open));
             Ok(())
         }
 
@@ -1367,6 +1498,9 @@ pub mod desk {
                     continue;
                 }
                 let down = buttons & (1 << button) != 0;
+                if down {
+                    self.gui_tap = false;
+                }
                 if button == 0 && down && *held == 0 && self.desk_press()? {
                     continue;
                 }
@@ -1392,9 +1526,23 @@ pub mod desk {
         fn desk_press(&mut self) -> Result<bool, DeskError> {
             let (px, py) = self.router.pointer();
             let Some(id) = self.desktop.hit(px, py) else {
+                self.close_launcher(true)?;
                 return Ok(false);
             };
             let (wx, wy, ww, wh) = self.desktop.bounds(id)?;
+            if id == LAUNCHER_ID {
+                let row = ((py - wy) / CELL_H as i32) as usize;
+                if let Choice::Chosen(entry) = self.menu.click(row) {
+                    self.pending = self.choose(entry)?;
+                }
+                return Ok(true);
+            }
+            if id == TASKBAR_ID && taskbar::on_start(px - wx, py - wy, ww) {
+                self.toggle_launcher()?;
+                return Ok(true);
+            }
+            // A press anywhere else closes the launcher first.
+            self.close_launcher(true)?;
             if id == TASKBAR_ID {
                 if let Some(index) = taskbar::button_at(px - wx, py - wy, APPS.len()) {
                     self.activate(APPS[index])?;
@@ -1432,7 +1580,7 @@ pub mod desk {
         fn show_status(&mut self) -> Result<(), DeskError> {
             let facts = self.facts;
             let facts = &facts;
-            let mut line = Line::<160>::new();
+            let mut line = Line::<256>::new();
             line.put(b"\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
             line.put(match self.layout {
                 KeyLayout::TurkishQ => b"tr-q",
@@ -1446,7 +1594,7 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
-            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, the taskbar opens apps");
+            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher");
             self.status.write(&mut self.desktop, line.as_bytes())?;
             Ok(())
         }
@@ -1566,6 +1714,7 @@ pub mod desk {
             settings: Vec<u32>,
             settings_frame: Vec<u32>,
             taskbar: Vec<u32>,
+            launcher: Vec<u32>,
         }
 
         fn bufs() -> Bufs {
@@ -1579,6 +1728,7 @@ pub mod desk {
                 settings: vec![0; SETTINGS_PIXELS],
                 settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
                 taskbar: vec![0; TASKBAR_PIXELS],
+                launcher: vec![0; LAUNCHER_PIXELS],
             }
         }
 
@@ -1597,6 +1747,7 @@ pub mod desk {
                         settings: &mut $b.settings,
                         settings_frame: &mut $b.settings_frame,
                         taskbar: &mut $b.taskbar,
+                        launcher: &mut $b.launcher,
                     },
                 )
             };
@@ -1878,7 +2029,8 @@ pub mod desk {
             let order: Vec<u32> = desk.order().collect();
             assert_eq!(
                 order,
-                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
+                // The hidden launcher sits below the focused terminal.
+                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
             );
             for app in APPS {
                 let (cx, cy, cw, ch) = desk.window(app).unwrap();
@@ -1999,7 +2151,7 @@ pub mod desk {
             let order: Vec<u32> = desk.order().collect();
             assert_eq!(
                 order,
-                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
+                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
             );
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
@@ -2274,6 +2426,155 @@ pub mod desk {
             // the same place on WolfMonitor's frame is its minimise button.
             frame_button(&mut desk, MONITOR_ID, MAXIMIZE, &mut b.screen);
             assert_eq!(desk.state(MONITOR_ID), State::Minimized);
+        }
+
+        const LEFT_GUI: u16 = 0xe3;
+        const ESCAPE: u16 = 0x29;
+        const DOWN_KEY: u16 = 0x51;
+        const ENTER_KEY: u16 = 0x28;
+
+        /// Press and release a key; what the press did.
+        fn press(desk: &mut Desk<'_>, usage: u16, screen: &mut [u32]) -> Outcome {
+            let out = desk.key(usage, true, facts, screen).unwrap();
+            let release = desk.key(usage, false, facts, screen).unwrap();
+            assert_eq!((release.ran, release.action), (None, Action::None));
+            out
+        }
+
+        fn launcher_row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.launcher_window.terminal().row_text(row))
+        }
+
+        fn wolf_button(desk: &mut Desk<'_>, screen: &mut [u32]) {
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            click(desk, (taskbar::start_x(bw) + 10) as i32, by + 10, screen);
+        }
+
+        #[test]
+        fn a_left_gui_tap_opens_the_launcher_and_enter_launches() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+            // The status bar says how to open it.
+            let hint = String::from_utf8_lossy(&desk.status().row_text(1)).to_string();
+            assert!(hint.contains("Wolf or Left GUI opens the launcher"), "{hint}");
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(desk.launcher_open());
+            assert_eq!(desk.focused(), Some(LAUNCHER_ID));
+            // Above the Wolf button, on top, its first entry selected.
+            let (lx, ly, lw, lh) = desk.window(LAUNCHER_ID).unwrap();
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            assert_eq!((lx + lw as i32, ly + lh as i32), ((taskbar::start_x(bw) + taskbar::START_W) as i32, by));
+            assert_eq!(desk.order().last(), Some(LAUNCHER_ID));
+            assert!(launcher_row(&desk, 0).contains("Wolf"));
+            assert_eq!(launcher_row(&desk, 1), " > WolfTerminal");
+            assert_eq!(b.screen[(ly as usize + 15) * 800 + lx as usize + 30], super::super::PALETTE[7]);
+            // Keys go to the menu, not the shell.
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            assert_eq!(launcher_row(&desk, 3), " > WolfSettings");
+            let out = press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!((out.ran, out.action), (None, Action::None));
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.state(SETTINGS_ID), State::Focused);
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // Escape closes it and gives the keyboard back.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(desk.launcher_open());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            assert_eq!(desk.window(LAUNCHER_ID).map(|_| desk.desktop.hidden(LAUNCHER_ID)), Some(Ok(true)));
+            // A second tap closes it too; reopened, it starts on its first entry.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert_eq!(launcher_row(&desk, 1), " > WolfTerminal");
+            // Alt-Tab away closes it.
+            alt_tab(&mut desk, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert!(APPS.contains(&desk.focused().unwrap()));
+        }
+
+        #[test]
+        fn left_gui_used_as_a_modifier_does_not_open_the_launcher() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // Left GUI with a drag moves the terminal; its release opens nothing.
+            let (x0, y0, _, _) = desk.window(TERMINAL_ID).unwrap();
+            desk.key(LEFT_GUI, true, facts, &mut b.screen).unwrap();
+            let mut held = 0;
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(-20, 10, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            desk.key(LEFT_GUI, false, facts, &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.window(TERMINAL_ID).unwrap().0, x0 - 20);
+            assert_eq!(desk.window(TERMINAL_ID).unwrap().1, y0 + 10);
+            // Left GUI with another key held in between opens nothing either.
+            desk.key(LEFT_GUI, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x04, &mut b.screen);
+            desk.key(LEFT_GUI, false, facts, &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+        }
+
+        #[test]
+        fn the_wolf_button_and_clicks_drive_the_launcher() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            wolf_button(&mut desk, &mut b.screen);
+            assert!(desk.launcher_open());
+            // The button is lit while the menu is open.
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            let lit = b.screen[(by as usize + 10) * 800 + taskbar::start_x(bw) as usize + 2];
+            assert_eq!(lit, taskbar::button_colour(State::Focused));
+            wolf_button(&mut desk, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            let unlit = b.screen[(by as usize + 10) * 800 + taskbar::start_x(bw) as usize + 2];
+            assert_eq!(unlit, taskbar::button_colour(State::Open));
+            // A click on an entry chooses it: WolfMonitor comes up.
+            wolf_button(&mut desk, &mut b.screen);
+            let (lx, ly, _, _) = desk.window(LAUNCHER_ID).unwrap();
+            click(&mut desk, lx + 20, ly + 2 * CELL_H as i32 + 4, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(MONITOR_ID));
+            assert_eq!(desk.take_action(), (None, Action::None));
+            // A click on the heading chooses nothing and keeps it open.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, lx + 20, ly + 3, &mut b.screen);
+            assert!(desk.launcher_open());
+            // A click elsewhere closes it; the click still lands there.
+            let (tx, ty, _, _) = desk.window(TERMINAL_ID).unwrap();
+            click(&mut desk, tx + 30, ty + 30, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            // On the empty desktop it closes too, and that click leaves no
+            // window focused, as it does with the launcher closed.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, 5, 300, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), None);
+            click(&mut desk, tx + 30, ty + 30, &mut b.screen);
+            click(&mut desk, 5, 300, &mut b.screen);
+            assert_eq!(desk.focused(), None);
+            // Restart and Power off become the kernel's actions, taken once.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, lx + 20, ly + 4 * CELL_H as i32 + 4, &mut b.screen);
+            assert_eq!(desk.take_action(), (Some("reboot"), Action::Reboot));
+            assert_eq!(desk.take_action(), (None, Action::None));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            let out = press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!((out.ran, out.action), (Some("poweroff"), Action::Poweroff));
         }
 
         #[test]

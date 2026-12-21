@@ -1,6 +1,7 @@
 //! The desktop's taskbar (ADR-0332): a bar along the bottom of the screen
 //! with one button per application, which also launches the ones that are
-//! closed. Pure: no devices, no allocation.
+//! closed, and the Wolf button at its right end, which opens the launcher
+//! (ADR-0334). Pure: no devices, no allocation.
 
 #[cfg(test)]
 #[path = "window_frame.rs"]
@@ -64,9 +65,42 @@ const fn button_x(index: usize) -> u32 {
     GAP + index as u32 * (BUTTON_W + GAP)
 }
 
-/// How many buttons fit on a bar `width` wide.
+/// How many buttons fit on a bar `width` wide, left of the Wolf button.
 pub const fn capacity(width: u32) -> usize {
-    (width.saturating_sub(GAP) / (BUTTON_W + GAP)) as usize
+    (start_x(width).saturating_sub(GAP) / (BUTTON_W + GAP)) as usize
+}
+
+/// Width of the Wolf button.
+pub const START_W: u32 = 52;
+
+/// The Wolf button's left edge on a bar `width` wide.
+pub const fn start_x(width: u32) -> u32 {
+    width.saturating_sub(GAP + START_W)
+}
+
+/// Whether bar coordinates (`x`, `y`) are on the Wolf button.
+pub fn on_start(x: i32, y: i32, width: u32) -> bool {
+    let x0 = start_x(width) as i32;
+    (x0..x0 + START_W as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
+}
+
+/// Draw the Wolf button on a bar `width` wide, lit while the launcher is
+/// open. Returns `None` if the buffer is too small for the bar.
+pub fn draw_start(pixels: &mut [u32], width: u32, pitch: u32, open: bool) -> Option<()> {
+    if pitch < width || width < START_W + 2 * GAP {
+        return None;
+    }
+    if pixels.len() < (pitch * (HEIGHT - 1) + width) as usize {
+        return None;
+    }
+    let c = colours(if open { State::Focused } else { State::Open });
+    let x0 = start_x(width);
+    for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
+        let line = (y * pitch + x0) as usize;
+        pixels[line..line + START_W as usize].fill(c.button);
+    }
+    text(pixels, pitch, x0 + (START_W - 4 * 6) / 2, TEXT_Y, b"Wolf", 4, c.text);
+    Some(())
 }
 
 /// The button under bar coordinates (`x`, `y`), among `count` buttons.
@@ -131,6 +165,37 @@ pub fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wolf_button_sits_at_the_right_end_clear_of_the_others() {
+        for width in [640u32, 800] {
+            let x0 = start_x(width);
+            assert_eq!(x0 + START_W + GAP, width);
+            assert!(button_x(capacity(width) - 1) + BUTTON_W + GAP <= x0, "{width}");
+            assert!(on_start(x0 as i32, 0, width));
+            assert!(on_start((x0 + START_W) as i32 - 1, HEIGHT as i32 - 1, width));
+            assert!(!on_start(x0 as i32 - 1, 5, width));
+            assert!(!on_start((x0 + START_W) as i32, 5, width));
+            assert!(!on_start(x0 as i32 + 5, HEIGHT as i32, width));
+            assert!(!on_start(x0 as i32 + 5, -1, width));
+            assert_eq!(button_at(x0 as i32 + 5, 5, capacity(width)), None);
+        }
+        let mut p = vec![0u32; (W * HEIGHT) as usize];
+        draw(&mut p, W, W, &[]).unwrap();
+        draw_start(&mut p, W, W, false).unwrap();
+        let mid = (10 * W + start_x(W) + 2) as usize;
+        assert_eq!(p[mid], button_colour(State::Open));
+        draw_start(&mut p, W, W, true).unwrap();
+        assert_eq!(p[mid], button_colour(State::Focused));
+        // "Wolf" is written inside the button.
+        let lit = (BUTTON_Y..BUTTON_Y + BUTTON_H)
+            .flat_map(|y| (start_x(W)..W).map(move |x| (x, y)))
+            .filter(|&(x, y)| p[(y * W + x) as usize] == 0xffff_ffff)
+            .count();
+        assert!(lit > 20, "{lit}");
+        assert_eq!(draw_start(&mut p[..10], W, W, true), None);
+        assert_eq!(draw_start(&mut p, W, W - 1, true), None);
+    }
 
     const W: u32 = 640;
 

@@ -5,6 +5,7 @@ from qemu_desktop_session_smoke import (
     ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, TASKBAR_SOURCE,
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
+    check_launcher, launcher_corner, start_point, SELECTED,
     plan, ppm, ready, taskbar_point, validate,
 )
 
@@ -49,6 +50,16 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None)
         "WOLFOS_DESKTOP_RESIZE window=2 cols=100 rows=40 maximized=0",
         "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
         "WOLFOS_DESKTOP_RESIZE window=2 cols=80 rows=34 maximized=0",
+        "WOLFOS_DESKTOP_FOCUS window=6",
+        "WOLFOS_DESKTOP_LAUNCHER state=open",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=6",
+        "WOLFOS_DESKTOP_LAUNCHER state=open",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -357,6 +368,48 @@ class TaskbarEvidenceTests(unittest.TestCase):
                                (shot(below=True), "past its grip"), (shot(taskbar=False), "taskbar")):
             with self.assertRaisesRegex(ValueError, reason):
                 check_maximized(broken, r, colours, bar)
+
+    def test_launcher_events_are_required(self):
+        text = log()
+        for line in ("WOLFOS_DESKTOP_LAUNCHER state=open", "WOLFOS_DESKTOP_LAUNCHER state=closed"):
+            with self.assertRaises(ValueError, msg=line):
+                validate(text.replace(line + "\r\n", "", 1), SHUTDOWN, 0)
+        # Launched from the menu: the window opens after the menu closes.
+        swapped = text.replace("WOLFOS_DESKTOP_LAUNCHER state=closed\r\nWOLFOS_DESKTOP_WINDOW app=4 state=open",
+                               "WOLFOS_DESKTOP_WINDOW app=4 state=open\r\nWOLFOS_DESKTOP_LAUNCHER state=closed", 1)
+        self.assertNotEqual(swapped, text)
+        with self.assertRaises(ValueError):
+            validate(swapped, SHUTDOWN, 0)
+
+    def test_launcher_geometry(self):
+        r = ready(log())
+        self.assertEqual(start_point(r), (800 - 4 - 52 + 10, 590))
+        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 60))
+
+    def test_launcher_on_screen(self):
+        r = ready(log())
+        lit = focused_button_colour(TASKBAR_SOURCE.read_text())
+        lx, ly = launcher_corner(r)
+        sel = (112 + lx + 132 - 3, 84 + ly + 15)
+        button = (112 + 800 - 4 - 52 + 2, 84 + 590)
+
+        def shot(selected=True, heading=False, second=False, button_lit=True):
+            def paint(put):
+                if selected:
+                    put(*sel, SELECTED)
+                if heading:
+                    put(sel[0], sel[1] - 10, SELECTED)
+                if second:
+                    put(sel[0], sel[1] + 10, SELECTED)
+                if button_lit:
+                    put(*button, lit)
+            return image(paint=paint)
+
+        self.assertIn("launcher open", check_launcher(shot(), r, lit))
+        for broken, reason in ((shot(selected=False), "no selected"), (shot(heading=True), "heading"),
+                               (shot(second=True), "more than one"), (shot(button_lit=False), "not lit")):
+            with self.assertRaisesRegex(ValueError, reason):
+                check_launcher(broken, r, lit)
 
 
 if __name__ == "__main__":
