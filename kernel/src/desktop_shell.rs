@@ -23,6 +23,12 @@ use shell_command::Command;
 pub const LINE: usize = 64;
 /// Most bytes one call can ask the terminal to show.
 pub const OUTPUT: usize = 1024;
+/// Bounded, volatile command history, newest first when recalled.
+const HISTORY: usize = 16;
+const COMPLETIONS: &[&[u8]] = &[
+    b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
+    b"layout tr", b"layout us", b"halt", b"poweroff", b"reboot",
+];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
 pub const BANNER: &[u8] = b"\x1b[1mWolfOS\x1b[m desktop terminal. Type \x1b[1mhelp\x1b[m for commands.\r\n";
@@ -122,21 +128,45 @@ impl Reply {
     }
 }
 
+/// A saved line owns its storage; edits to a recalled line cannot mutate it.
+#[derive(Clone, Copy)]
+struct SavedLine {
+    bytes: [u8; LINE],
+    len: usize,
+    cursor: usize,
+}
+
+impl SavedLine {
+    const EMPTY: Self = Self { bytes: [0; LINE], len: 0, cursor: 0 };
+}
+
 /// The shell's line and state.
 pub struct Shell {
     line: [u8; LINE],
     len: usize,
-    /// The line outgrew `LINE`; it runs as too long, never truncated.
+    cursor: usize,
+    /// The line outgrew LINE; it runs as too long, never truncated.
     overflow: bool,
-    /// Inside an escape sequence the terminal sent for a non-text key.
+    /// A malformed UTF-8 input cannot be silently discarded into a command.
+    invalid: bool,
+    pending: [u8; 4],
+    pending_len: usize,
+    pending_need: usize,
     escape: Escape,
+    escape_params: [u8; 5],
+    escape_len: usize,
+    history: [SavedLine; HISTORY],
+    history_count: usize,
+    history_next: usize,
+    /// Zero is the editable draft, one is newest history, and so on.
+    history_pos: usize,
+    draft: SavedLine,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Escape {
     No,
     Started,
-    /// Inside a CSI or SS3 sequence, waiting for its final byte.
     Sequence,
 }
 
@@ -148,7 +178,13 @@ impl Default for Shell {
 
 impl Shell {
     pub const fn new() -> Self {
-        Self { line: [0; LINE], len: 0, overflow: false, escape: Escape::No }
+        Self {
+            line: [0; LINE], len: 0, cursor: 0, overflow: false, invalid: false,
+            pending: [0; 4], pending_len: 0, pending_need: 0,
+            escape: Escape::No, escape_params: [0; 5], escape_len: 0,
+            history: [SavedLine::EMPTY; HISTORY], history_count: 0,
+            history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
+        }
     }
 
     /// The banner and the first prompt.
@@ -170,75 +206,315 @@ impl Shell {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
         for &byte in bytes {
+            // Cancellation also recovers from incomplete key sequences and
+            // incomplete UTF-8. No partial command may run after cancellation.
+            if byte == 0x03 {
+                self.move_to(self.len, &mut reply);
+                reply.put(b"^C\r\n");
+                reply.put(PROMPT);
+                self.reset_line();
+                continue;
+            }
             match self.escape {
                 Escape::Started => {
-                    self.escape = if byte == b'[' || byte == b'O' { Escape::Sequence } else { Escape::No };
+                    self.escape = match byte {
+                        b'[' | b'O' => { self.escape_len = 0; Escape::Sequence }
+                        0x1b => Escape::Started,
+                        _ => Escape::No,
+                    };
                     continue;
                 }
                 Escape::Sequence => {
-                    if (0x40..=0x7e).contains(&byte) {
+                    if byte == 0x1b {
+                        self.escape = Escape::Started;
+                    } else if (0x40..=0x7e).contains(&byte) {
                         self.escape = Escape::No;
+                        self.edit_key(byte, &mut reply);
+                    } else if self.escape_len < self.escape_params.len() {
+                        self.escape_params[self.escape_len] = byte;
+                        self.escape_len += 1;
+                    } else {
+                        // Drain an overlong sequence, without interpreting it.
+                        self.escape_len = self.escape_params.len() + 1;
                     }
                     continue;
                 }
                 Escape::No => {}
             }
+            if self.pending_need != 0 {
+                if byte & 0xc0 == 0x80 {
+                    self.pending[self.pending_len] = byte;
+                    self.pending_len += 1;
+                    if self.pending_len == self.pending_need {
+                        let pending = self.pending;
+                        let n = self.pending_len;
+                        self.pending_need = 0;
+                        self.pending_len = 0;
+                        if core::str::from_utf8(&pending[..n]).is_ok() {
+                            self.insert(&pending[..n], &mut reply);
+                        } else {
+                            self.invalid = true;
+                        }
+                    }
+                    continue;
+                }
+                self.pending_need = 0;
+                self.pending_len = 0;
+                self.invalid = true;
+            }
             match byte {
                 0x1b => self.escape = Escape::Started,
                 b'\r' | b'\n' => {
+                    self.move_to(self.len, &mut reply);
                     reply.put(b"\r\n");
-                    let read = facts.take().map(|facts| facts());
-                    self.run(read.unwrap_or_default(), &mut reply);
-                    self.len = 0;
-                    self.overflow = false;
+                    // Neither a truncated nor malformed line is executable.
+                    if self.invalid && !self.overflow {
+                        reply.ran = Some("unknown");
+                        reply.put(b"invalid UTF-8 input\r\n");
+                    } else {
+                        let read = facts.take().map(|facts| facts());
+                        self.run(read.unwrap_or_default(), &mut reply);
+                    }
+                    if !self.overflow && !self.invalid {
+                        self.remember();
+                    }
+                    self.reset_line();
                     if reply.action != Action::Halt {
                         reply.put(PROMPT);
                     }
-                    // A command ends the call: what follows Enter is the
-                    // next line, typed after the command's output.
                     break;
-                }
-                0x7f | 0x08 => {
-                    if self.overflow {
-                        continue;
-                    }
-                    // Remove one whole UTF-8 character.
-                    let mut cut = self.len;
-                    while cut > 0 {
-                        cut -= 1;
-                        if self.line[cut] & 0xc0 != 0x80 {
-                            break;
-                        }
-                    }
-                    if cut != self.len {
-                        self.len = cut;
-                        reply.put(b"\x08 \x08");
-                    }
-                }
-                0x03 => {
-                    reply.put(b"^C\r\n");
-                    reply.put(PROMPT);
-                    self.len = 0;
-                    self.overflow = false;
                 }
                 0x0c => {
                     reply.put(b"\x1b[2J\x1b[H");
-                    reply.put(PROMPT);
-                    reply.put(&self.line[..self.len]);
+                    self.redraw(&mut reply, false);
                 }
-                0x20..=0xff if byte != 0x7f => {
-                    if self.len < LINE && !self.overflow {
-                        self.line[self.len] = byte;
-                        self.len += 1;
-                        reply.put(&[byte]);
-                    } else {
-                        self.overflow = true;
-                    }
+                _ if self.overflow || self.invalid => {}
+                0x7f | 0x08 => self.backspace(&mut reply),
+                0x01 => self.move_to(0, &mut reply), // Ctrl-A
+                0x05 => self.move_to(self.len, &mut reply), // Ctrl-E
+                0x10 => self.recall(true, &mut reply), // Ctrl-P
+                0x0e => self.recall(false, &mut reply), // Ctrl-N
+                0x0b => { // Ctrl-K: delete to end
+                    self.len = self.cursor;
+                    self.redraw(&mut reply, true);
                 }
+                0x15 => { // Ctrl-U: delete to beginning
+                    self.line.copy_within(self.cursor..self.len, 0);
+                    self.len -= self.cursor;
+                    self.cursor = 0;
+                    self.redraw(&mut reply, true);
+                }
+                b'\t' => self.complete(&mut reply),
+                0x20..=0x7e => self.insert(&[byte], &mut reply),
+                0xc2..=0xf4 => {
+                    self.pending[0] = byte;
+                    self.pending_len = 1;
+                    self.pending_need = match byte {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                }
+                0x80..=0xff => self.invalid = true,
                 _ => {}
             }
         }
         reply
+    }
+
+    fn reset_line(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        self.overflow = false;
+        self.invalid = false;
+        self.pending_len = 0;
+        self.pending_need = 0;
+        self.escape = Escape::No;
+        self.escape_len = 0;
+        self.history_pos = 0;
+        self.draft = SavedLine::EMPTY;
+    }
+
+    fn snapshot(&self) -> SavedLine {
+        SavedLine { bytes: self.line, len: self.len, cursor: self.cursor }
+    }
+
+    fn restore(&mut self, saved: SavedLine, reply: &mut Reply) {
+        self.line = saved.bytes;
+        self.len = saved.len;
+        self.cursor = saved.cursor;
+        self.redraw(reply, true);
+    }
+
+    fn remember(&mut self) {
+        let line = trim(&self.line[..self.len]);
+        // Never put shutdown commands into history. Their exact names still
+        // work when explicitly typed, but cannot be accidentally recalled.
+        if line.is_empty() || matches!(line, b"halt" | b"poweroff" | b"reboot") {
+            return;
+        }
+        let mut saved = SavedLine::EMPTY;
+        saved.len = line.len();
+        saved.cursor = saved.len;
+        saved.bytes[..saved.len].copy_from_slice(line);
+        if self.history_count != 0 {
+            let last = &self.history[(self.history_next + HISTORY - 1) % HISTORY];
+            if last.bytes[..last.len] == saved.bytes[..saved.len] {
+                return;
+            }
+        }
+        self.history[self.history_next] = saved;
+        self.history_next = (self.history_next + 1) % HISTORY;
+        self.history_count = (self.history_count + 1).min(HISTORY);
+    }
+
+    fn recall(&mut self, older: bool, reply: &mut Reply) {
+        if older {
+            if self.history_pos == self.history_count {
+                return;
+            }
+            if self.history_pos == 0 {
+                self.draft = self.snapshot();
+            }
+            self.history_pos += 1;
+        } else {
+            if self.history_pos == 0 {
+                return;
+            }
+            self.history_pos -= 1;
+        }
+        let saved = if self.history_pos == 0 {
+            self.draft
+        } else {
+            self.history[(self.history_next + HISTORY - self.history_pos) % HISTORY]
+        };
+        self.restore(saved, reply);
+    }
+
+    fn edit_key(&mut self, final_byte: u8, reply: &mut Reply) {
+        if self.overflow || self.invalid || self.escape_len > self.escape_params.len() {
+            return;
+        }
+        match (&self.escape_params[..self.escape_len], final_byte) {
+            (b"", b'A') => self.recall(true, reply),
+            (b"", b'B') => self.recall(false, reply),
+            (b"", b'C') => self.move_to(self.next_boundary(), reply),
+            (b"", b'D') => self.move_to(self.previous_boundary(), reply),
+            (b"", b'H') | (b"1" | b"7", b'~') => self.move_to(0, reply),
+            (b"", b'F') | (b"4" | b"8", b'~') => self.move_to(self.len, reply),
+            (b"3", b'~') if self.cursor < self.len => {
+                let end = self.next_boundary();
+                self.line.copy_within(end..self.len, self.cursor);
+                self.len -= end - self.cursor;
+                self.redraw(reply, true);
+            }
+            _ => {}
+        }
+    }
+
+    fn previous_boundary(&self) -> usize {
+        let mut cut = self.cursor;
+        while cut > 0 {
+            cut -= 1;
+            if self.line[cut] & 0xc0 != 0x80 {
+                break;
+            }
+        }
+        cut
+    }
+
+    fn next_boundary(&self) -> usize {
+        let mut end = self.cursor;
+        if end < self.len {
+            end += 1;
+            while end < self.len && self.line[end] & 0xc0 == 0x80 {
+                end += 1;
+            }
+        }
+        end
+    }
+
+    fn cells(bytes: &[u8]) -> usize {
+        // WolfTerminal prints each UTF-8 code point in one cell (including
+        // its fallback glyph). All editing positions are code point boundaries.
+        bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+    }
+
+    fn shift_cursor(reply: &mut Reply, count: usize, direction: &[u8]) {
+        if count != 0 {
+            reply.put(b"\x1b[");
+            reply.number(count as u64);
+            reply.put(direction);
+        }
+    }
+
+    fn move_to(&mut self, pos: usize, reply: &mut Reply) {
+        if pos < self.cursor {
+            Self::shift_cursor(reply, Self::cells(&self.line[pos..self.cursor]), b"D");
+        } else if pos > self.cursor {
+            Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..pos]), b"C");
+        }
+        self.cursor = pos;
+    }
+
+    fn redraw(&self, reply: &mut Reply, erase_tail: bool) {
+        reply.put(b"\r");
+        reply.put(PROMPT);
+        reply.put(&self.line[..self.len]);
+        if erase_tail {
+            reply.put(b"\x1b[K");
+        }
+        Self::shift_cursor(reply, Self::cells(&self.line[self.cursor..self.len]), b"D");
+    }
+
+    fn insert(&mut self, bytes: &[u8], reply: &mut Reply) {
+        if self.overflow || self.invalid {
+            return;
+        }
+        if bytes.len() > LINE - self.len {
+            self.overflow = true;
+            return;
+        }
+        let append = self.cursor == self.len;
+        self.line.copy_within(self.cursor..self.len, self.cursor + bytes.len());
+        self.line[self.cursor..self.cursor + bytes.len()].copy_from_slice(bytes);
+        self.cursor += bytes.len();
+        self.len += bytes.len();
+        if append {
+            reply.put(bytes);
+        } else {
+            self.redraw(reply, true);
+        }
+    }
+
+    fn backspace(&mut self, reply: &mut Reply) {
+        if self.cursor == 0 {
+            return;
+        }
+        let at_end = self.cursor == self.len;
+        let cut = self.previous_boundary();
+        self.line.copy_within(self.cursor..self.len, cut);
+        self.len -= self.cursor - cut;
+        self.cursor = cut;
+        if at_end {
+            reply.put(b"\x08 \x08");
+        } else {
+            self.redraw(reply, true);
+        }
+    }
+
+    fn complete(&mut self, reply: &mut Reply) {
+        if self.cursor != self.len || self.len == 0 {
+            return;
+        }
+        // Only unique matches extend the line. Tab never runs a command.
+        let prefix = self.snapshot();
+        let mut matches = COMPLETIONS.iter().copied()
+            .filter(|candidate| candidate.starts_with(&prefix.bytes[..prefix.len]));
+        let Some(candidate) = matches.next() else { return };
+        if matches.next().is_none() {
+            self.insert(&candidate[self.len..], reply);
+        }
     }
 
     fn run(&self, facts: Facts, reply: &mut Reply) {
@@ -263,7 +539,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | layout us\r\n  halt poweroff reboot\r\n  keys: Backspace, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | layout us\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nno user programs, files or network yet.\r\n",
@@ -575,6 +851,203 @@ mod tests {
         let reply = shell.input(b"cpu\rpci", facts);
         assert_eq!(reply.ran, Some("cpu"));
         assert_eq!(shell.line(), b"");
+    }
+
+    #[test]
+    fn middle_insert_delete_and_enter_preserve_the_command() {
+        let mut shell = Shell::new();
+        shell.input(b"cpx", facts);
+        assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
+        let deleted = shell.input(b"\x1b[3~", facts);
+        assert!(deleted.as_bytes().ends_with(b"cp\x1b[K"));
+        assert_eq!(shell.line(), b"cp");
+        shell.input(b"u", facts);
+        assert_eq!(shell.line(), b"cpu");
+        assert_eq!(shell.input(b"\r", facts).ran, Some("cpu"));
+    }
+
+    #[test]
+    fn utf8_cursor_moves_in_cells_not_bytes() {
+        let mut shell = Shell::new();
+        shell.input("aşİz".as_bytes(), facts);
+        assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
+        assert_eq!(shell.input(b"\x1b[D", facts).as_bytes(), b"\x1b[1D");
+        assert_eq!(shell.cursor, 3);
+        shell.input(b"\x1b[3~", facts);
+        assert_eq!(shell.line(), "aşz".as_bytes());
+        assert_eq!(shell.cursor, 3);
+        let reply = shell.input(b"x", facts);
+        assert!(reply.as_bytes().ends_with("aşxz\x1b[K\x1b[1D".as_bytes()));
+        shell.input(b"\x7f", facts);
+        shell.input(b"\x7f", facts);
+        assert_eq!(shell.line(), b"az");
+        assert_eq!(shell.cursor, 1);
+    }
+
+    #[test]
+    fn home_end_control_edits_and_boundaries() {
+        let mut shell = Shell::new();
+        shell.input(b"ab", facts);
+        assert_eq!(shell.input(b"\x1b[H", facts).as_bytes(), b"\x1b[2D");
+        assert!(shell.input(b"\x1b[D\x7f", facts).as_bytes().is_empty());
+        shell.input(b"c", facts);
+        assert_eq!(shell.line(), b"cab");
+        shell.input(b"\x05", facts);
+        assert_eq!(shell.cursor, 3);
+        assert!(shell.input(b"\x1b[C\x1b[3~", facts).as_bytes().is_empty());
+        shell.input(b"\x01\x1b[C\x0b", facts);
+        assert_eq!(shell.line(), b"c");
+        shell.input(b"abc", facts);
+        shell.input(b"\x1b[D\x1b[D\x15", facts);
+        assert_eq!(shell.line(), b"bc");
+        assert_eq!(shell.cursor, 0);
+        shell.input(b"\x1bOF", facts);
+        assert_eq!(shell.cursor, 2);
+    }
+
+    #[test]
+    fn enter_from_middle_moves_to_end_and_runs_exact_text() {
+        let mut shell = Shell::new();
+        shell.input(b"mem\x1b[H", facts);
+        let reply = shell.input(b"\r", facts);
+        assert!(reply.as_bytes().starts_with(b"\x1b[3C\r\n"));
+        assert_eq!(reply.ran, Some("mem"));
+    }
+
+    #[test]
+    fn clear_redraws_and_keeps_the_editing_cursor() {
+        let mut shell = Shell::new();
+        shell.input(b"cpu\x1b[D", facts);
+        let reply = shell.input(b"\x0c", facts);
+        assert!(reply.as_bytes().starts_with(b"\x1b[2J\x1b[H"));
+        assert!(reply.as_bytes().ends_with(b"cpu\x1b[1D"));
+        assert_eq!(shell.cursor, 2);
+    }
+
+    #[test]
+    fn history_navigation_and_draft_restore_never_execute() {
+        let mut shell = Shell::new();
+        shell.input(b"mem\r", facts);
+        shell.input(b"cpu\r", facts);
+        shell.input(b"pci\x1b[D", facts);
+        let reply = shell.input(b"\x1b[A", || panic!("history must not read facts"));
+        assert_eq!(reply.ran, None);
+        assert_eq!(reply.action, Action::None);
+        assert_eq!(shell.line(), b"cpu");
+        shell.input(b"\x1b[A", facts);
+        assert_eq!(shell.line(), b"mem");
+        assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
+        shell.input(b"\x1b[B\x1b[B", facts);
+        assert_eq!(shell.line(), b"pci");
+        assert_eq!(shell.cursor, 2);
+        assert_eq!(shell.input(b"\r", facts).ran, Some("pci"));
+    }
+
+    #[test]
+    fn editing_a_recalled_command_does_not_change_the_record() {
+        let mut shell = Shell::new();
+        shell.input(b"cpu\r", facts);
+        shell.input(b"\x10\x7f", facts);
+        assert_eq!(shell.line(), b"cp");
+        shell.input(b"\x0e\x10", facts);
+        assert_eq!(shell.line(), b"cpu");
+    }
+
+    #[test]
+    fn history_is_bounded_deduplicated_and_excludes_shutdown_commands() {
+        let mut shell = Shell::new();
+        for n in 0..HISTORY + 3 {
+            shell.input(format!("cmd{n}\r").as_bytes(), facts);
+        }
+        assert_eq!(shell.history_count, HISTORY);
+        for n in (3..HISTORY + 3).rev() {
+            shell.input(b"\x1b[A", facts);
+            assert_eq!(shell.line(), format!("cmd{n}").as_bytes());
+        }
+        assert!(shell.input(b"\x1b[A", facts).as_bytes().is_empty());
+        shell.input(b"\x03", facts);
+        shell.input(format!("cmd{}\r", HISTORY + 2).as_bytes(), facts);
+        let next = shell.history_next;
+        shell.input(b"  reboot \r", facts);
+        shell.input(b"halt\r", facts);
+        shell.input(b"poweroff\r", facts);
+        shell.input(b"  \r", facts);
+        assert_eq!(shell.history_next, next);
+        shell.input(b"\x1b[A", facts);
+        assert_eq!(shell.line(), format!("cmd{}", HISTORY + 2).as_bytes());
+    }
+
+    #[test]
+    fn tab_completes_only_a_unique_prefix_and_never_executes() {
+        let mut shell = Shell::new();
+        shell.input(b"p", facts);
+        assert_eq!(shell.input(b"\t", facts).as_bytes(), b"");
+        shell.input(b"o", facts);
+        let reply = shell.input(b"\t", || panic!("completion must not read facts"));
+        assert_eq!(reply.action, Action::None);
+        assert_eq!(reply.ran, None);
+        assert_eq!(shell.line(), b"poweroff");
+        shell.input(b"\x03lay", facts);
+        assert!(shell.input(b"\t", facts).as_bytes().is_empty());
+        shell.input(b"out t\t", facts);
+        assert_eq!(shell.line(), b"layout tr");
+        assert_eq!(shell.input(b"\r", facts).action, Action::Layout(KeyLayout::TurkishQ));
+    }
+
+    #[test]
+    fn malformed_and_partial_utf8_never_turn_into_power_commands() {
+        for sequence in [b"poweroff\xff\r".as_slice(), b"reboot\xc2\r", b"halt\xe0\x80\x80\r"] {
+            let mut shell = Shell::new();
+            let reply = shell.input(sequence, || panic!("invalid input may not run"));
+            assert_eq!(reply.action, Action::None);
+            assert_eq!(reply.ran, Some("unknown"));
+            assert!(text(&reply).contains("invalid UTF-8"));
+            assert_eq!(shell.history_count, 0);
+            assert_eq!(shell.input(b"cpu\r", facts).ran, Some("cpu"));
+        }
+    }
+
+    #[test]
+    fn utf8_is_committed_atomically_at_capacity() {
+        let mut shell = Shell::new();
+        shell.input(&[b'x'; LINE - 1], facts);
+        assert!(shell.input(&[0xc5], facts).as_bytes().is_empty());
+        assert!(shell.input(&[0x9f], facts).as_bytes().is_empty());
+        assert_eq!(shell.line().len(), LINE - 1);
+        assert_eq!(shell.input(b"\r", facts).ran, Some("too_long"));
+        assert_eq!(shell.history_count, 0);
+        shell.input(&[b'x'; LINE - 2], facts);
+        shell.input("ş".as_bytes(), facts);
+        assert_eq!(shell.line().len(), LINE);
+        assert!(!shell.overflow);
+        shell.input(b"\x7f", facts);
+        assert_eq!(shell.line().len(), LINE - 2);
+    }
+
+    #[test]
+    fn overlong_line_cannot_be_recovered_into_a_power_command_by_editing() {
+        let mut shell = Shell::new();
+        shell.input(b"reboot", facts);
+        shell.input(&[b' '; LINE], facts);
+        shell.input(b"\x1b[H\x0b\x1b[A\x7f", facts);
+        let reply = shell.input(b"\r", facts);
+        assert_eq!((reply.ran, reply.action), (Some("too_long"), Action::None));
+        shell.input(b"\x1b[", facts);
+        shell.input(b"\x03", facts);
+        assert_eq!(shell.input(b"cpu\r", facts).ran, Some("cpu"));
+    }
+
+    #[test]
+    fn fragmented_and_overlong_escape_sequences_are_bounded() {
+        let mut shell = Shell::new();
+        shell.input(b"cpu", facts);
+        shell.input(b"\x1b", facts);
+        shell.input(b"[", facts);
+        assert_eq!(shell.input(b"D", facts).as_bytes(), b"\x1b[1D");
+        shell.input(b"\x1b[11111111111111D", facts);
+        assert_eq!(shell.cursor, 2);
+        shell.input(b"\x1b[F", facts);
+        assert_eq!(shell.cursor, 3);
     }
 
     #[test]

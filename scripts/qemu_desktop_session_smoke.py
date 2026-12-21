@@ -6,7 +6,9 @@ The normal ISO (no features) ends its boot in the desktop. Over QMP this
 script presses real i8042 keys and moves and clicks the emulated PS/2
 mouse, never writing to serial:
 
-1. types `mem` and Enter: the shell must run `mem`;
+1. types `mem`; edits a mistyped `cpu` using Left and Delete; completes
+   `help` with Tab; recalls it with Up; restores a typed `pci` draft
+   with Up then Down; each must run the exact expected command;
 2. clicks the status bar, then the terminal: focus must move to the bar
    and back;
 3. holds Left GUI and drags the terminal 40 pixels left and 16 up: the
@@ -105,6 +107,10 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
     expected = [
         "WOLFOS_DESKTOP_COMMAND name=mem",
+        "WOLFOS_DESKTOP_COMMAND name=cpu",
+        "WOLFOS_DESKTOP_COMMAND name=help",
+        "WOLFOS_DESKTOP_COMMAND name=help",
+        "WOLFOS_DESKTOP_COMMAND name=pci",
         "WOLFOS_DESKTOP_FOCUS window=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
@@ -120,9 +126,9 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     if not match:
         raise ValueError(f"input counts malformed: {inputs[0]!r}")
     kirq, keoi, kdrop, klost, mirq, meoi, mdrop, mlost, resync, overflow = (int(v) for v in match.groups())
-    # mem, Enter, poweroff, Enter, Left GUI: 14 keys, a make and a break
-    # each, so at least 28 keyboard IRQs.
-    if kirq != keoi or kirq < 28 or kdrop or klost:
+    # The 32 keys (including Left GUI) each have a make and a break.
+    # Extended PS/2 keys may cost additional bytes, so 64 is a lower bound.
+    if kirq != keoi or kirq < 64 or kdrop or klost:
         raise ValueError(f"keyboard counts {kirq}/{keoi} dropped={kdrop} lost={klost}")
     # At least two clicks and three moves, three bytes a packet.
     if mirq != meoi or mirq < 3 * 7 or mdrop or mlost or resync or overflow:
@@ -139,7 +145,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         raise ValueError("VM reset or panicked")
     if returncode != 0:
         raise ValueError(f"QEMU exited with {returncode}")
-    return (f"desktop {r.width}x{r.height}: mem ran, focus moved by clicks, terminal dragged to "
+    return (f"desktop {r.width}x{r.height}: mem/editing/completion/history ran, focus moved by clicks, terminal dragged to "
             f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
 
 
@@ -262,8 +268,8 @@ def rel(dx: int, dy: int) -> list[dict]:
             {"type": "rel", "data": {"axis": "y", "value": dy}}]
 
 
-def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline: float) -> None:
-    while marker not in output:
+def wait_for(proc: subprocess.Popen, output: bytearray, marker: bytes, deadline: float, start: int = 0) -> None:
+    while output.find(marker, start) < 0:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"missing {marker!r}; tail={bytes(output[-1500:])!r}")
@@ -308,6 +314,21 @@ def main() -> int:
             qmp.keys("m", "e", "m", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=mem\r\n", deadline)
             print("PASS: typed mem on the PS/2 keyboard and the shell ran it")
+            # Each command has to appear after its own input. In particular,
+            # the second help marker cannot reuse the first help's evidence.
+            for names, command in [
+                (("c", "p", "x", "left", "delete", "u", "ret"), "cpu"),
+                (("h", "tab", "ret"), "help"),
+                (("up", "ret"), "help"),
+                # The normal desktop uses Turkish Q, where the physical
+                # US apostrophe key emits dotted ASCII i.
+                (("p", "c", "apostrophe", "up", "down", "ret"), "pci"),
+            ]:
+                start = len(output)
+                qmp.keys(*names)
+                marker = f"WOLFOS_DESKTOP_COMMAND name={command}\r\n".encode()
+                wait_for(proc, output, marker, deadline, start=start)
+                print(f"PASS: PS/2 {' '.join(names)} ran {command}")
             for (name, dx, dy), window in zip(plan(r), (1, 2)):
                 qmp.send(*rel(dx, dy))
                 qmp.send(button(True))
