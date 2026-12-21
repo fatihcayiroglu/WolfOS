@@ -995,6 +995,21 @@ mod tests {
     }
 
     #[test]
+    fn help_and_halt_prefix_is_ambiguous_and_never_executes() {
+        let mut shell = Shell::new();
+        shell.input(b"h", facts);
+        let ambiguous = shell.input(b"\t", || panic!("completion must not read facts"));
+        assert_eq!(ambiguous.as_bytes(), b"");
+        assert_eq!((ambiguous.ran, ambiguous.action), (None, Action::None));
+        assert_eq!(shell.line(), b"h");
+        shell.input(b"e", facts);
+        let unique = shell.input(b"\t", || panic!("completion must not read facts"));
+        assert_eq!((unique.ran, unique.action), (None, Action::None));
+        assert_eq!(shell.line(), b"help");
+        assert_eq!(shell.input(b"\r", facts).ran, Some("help"));
+    }
+
+    #[test]
     fn malformed_and_partial_utf8_never_turn_into_power_commands() {
         for sequence in [b"poweroff\xff\r".as_slice(), b"reboot\xc2\r", b"halt\xe0\x80\x80\r"] {
             let mut shell = Shell::new();

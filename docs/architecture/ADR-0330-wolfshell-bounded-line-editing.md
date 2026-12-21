@@ -29,7 +29,8 @@ keyboard driver or the rendering layer.
   duplicates, empty, invalid, overlong, and shutdown commands are not added.
   History is not persisted or sent to the serial console.
 - Tab extends only a unique, nonempty command prefix at the end of the line.
-  It never executes a command. Ambiguous completions do nothing.
+  It never executes a command. Ambiguous completions do nothing: `h`
+  matches both `help` and `halt`, while `he` uniquely completes `help`.
 - Split UTF-8 input is committed atomically; malformed sequences fail closed,
   never turning accidental or invalid bytes into a valid command. A line that
   exceeds capacity remains non-executable until Enter or Ctrl-C resets it.
@@ -41,7 +42,7 @@ keyboard driver or the rendering layer.
 Host tests exercise cursor/erase output, UTF-8 capacity and corruption,
 history wrap/dedup/draft restoration, unsupported escape sequences and
 nonexecution of partial or invalid commands. The existing desktop P0 smoke
-adds real QMP-driven PS/2 key sequences for editing, completion, recall and
+adds real QMP-driven PS/2 key sequences for editing, ambiguous and unique completion, recall and
 draft restoration; the exact ordered serial command markers are required,
 along with all prior mouse, screenshot, IRQ and guest shutdown checks.
 The evidence validator has negative tests for missing, extra and reordered

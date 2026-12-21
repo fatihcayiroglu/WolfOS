@@ -7,7 +7,7 @@ script presses real i8042 keys and moves and clicks the emulated PS/2
 mouse, never writing to serial:
 
 1. types `mem`; edits a mistyped `cpu` using Left and Delete; completes
-   `help` with Tab; recalls it with Up; restores a typed `pci` draft
+   `help` with Tab after rejecting ambiguous `h`; recalls it with Up; restores a typed `pci` draft
    with Up then Down; each must run the exact expected command;
 2. clicks the status bar, then the terminal: focus must move to the bar
    and back;
@@ -126,9 +126,9 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     if not match:
         raise ValueError(f"input counts malformed: {inputs[0]!r}")
     kirq, keoi, kdrop, klost, mirq, meoi, mdrop, mlost, resync, overflow = (int(v) for v in match.groups())
-    # The 32 keys (including Left GUI) each have a make and a break.
-    # Extended PS/2 keys may cost additional bytes, so 64 is a lower bound.
-    if kirq != keoi or kirq < 64 or kdrop or klost:
+    # The 34 keys (including Left GUI) each have a make and a break.
+    # Extended PS/2 keys may cost additional bytes, so 68 is a lower bound.
+    if kirq != keoi or kirq < 68 or kdrop or klost:
         raise ValueError(f"keyboard counts {kirq}/{keoi} dropped={kdrop} lost={klost}")
     # At least two clicks and three moves, three bytes a packet.
     if mirq != meoi or mirq < 3 * 7 or mdrop or mlost or resync or overflow:
@@ -318,7 +318,9 @@ def main() -> int:
             # the second help marker cannot reuse the first help's evidence.
             for names, command in [
                 (("c", "p", "x", "left", "delete", "u", "ret"), "cpu"),
-                (("h", "tab", "ret"), "help"),
+                # h matches help AND halt: first Tab must do nothing.
+                # After e, the unique he prefix completes to help.
+                (("h", "tab", "e", "tab", "ret"), "help"),
                 (("up", "ret"), "help"),
                 # The normal desktop uses Turkish Q, where the physical
                 # US apostrophe key emits dotted ASCII i.
