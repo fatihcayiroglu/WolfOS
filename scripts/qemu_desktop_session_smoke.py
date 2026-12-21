@@ -114,7 +114,19 @@ TERMINAL_BG = (0, 0, 0)
 # right end; the menu, 22x6 cells, right above it with its right edge at
 # the button's; the selected entry in inverse video (palette entry 7).
 START_W = 52
-LAUNCHER_SIZE = (22 * 6, 6 * 10)
+LAUNCHER_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "launcher.rs"
+
+
+def launcher_entries(source: str) -> int:
+    """How many entries the launcher menu has, read from the Rust source."""
+    found = re.findall(r"^pub const ENTRIES: \[\(&\[u8\], Entry\); (\d+)\] = \[", source, re.MULTILINE)
+    if len(found) != 1:
+        raise ValueError("launcher entries not published exactly once")
+    return int(found[0])
+
+
+# A heading row, then one row per entry.
+LAUNCHER_SIZE = (22 * 6, (1 + launcher_entries(LAUNCHER_SOURCE.read_text())) * 10)
 SELECTED = (0xAA, 0xAA, 0xAA)
 
 

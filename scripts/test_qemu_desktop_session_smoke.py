@@ -6,7 +6,7 @@ from qemu_desktop_session_smoke import (
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
     check_launcher, launcher_corner, start_point, SELECTED,
-    check_files_line, seeded_size, WOLF_FILES_SOURCE,
+    check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE,
     plan, ppm, ready, taskbar_point, validate,
 )
 
@@ -393,7 +393,12 @@ class TaskbarEvidenceTests(unittest.TestCase):
     def test_launcher_geometry(self):
         r = ready(log())
         self.assertEqual(start_point(r), (800 - 4 - 52 + 10, 590))
-        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 60))
+        # Heading, then WolfTerminal, WolfMonitor, WolfSettings, WolfFiles,
+        # Restart and Power off.
+        self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 6)
+        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 70))
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            launcher_entries("")
 
     def test_launcher_on_screen(self):
         r = ready(log())
