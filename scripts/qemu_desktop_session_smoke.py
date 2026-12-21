@@ -91,6 +91,15 @@ def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
     return TASKBAR_BUTTON[0] + index * TASKBAR_BUTTON[1] + 20, r.height - TASKBAR_H // 2
 
 
+def taskbar_colour(source: str) -> tuple[int, int, int]:
+    """The taskbar's own colour, read from the Rust source."""
+    found = re.findall(r"^const BAR: u32 = 0x([0-9a-f_]+);", source, re.MULTILINE)
+    if len(found) != 1:
+        raise ValueError("taskbar colour not published exactly once")
+    value = int(found[0].replace("_", ""), 16)
+    return (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
+
+
 def focused_button_colour(source: str) -> tuple[int, int, int]:
     """The focused taskbar button's colour, read from the Rust source."""
     found = re.findall(r"State::Focused => Colours \{ button: 0x([0-9a-f_]+),", source)
@@ -291,8 +300,9 @@ def check_frames(image: bytes, r: Ready, colours: dict[str, tuple[int, int, int]
     return "screendump: WolfMonitor moved by its title bar and focused, WolfTerminal's frame inactive"
 
 
-def check_screen(image: bytes, r: Ready) -> str:
-    """The arrow at the pointer, the background where the terminal was."""
+def check_screen(image: bytes, r: Ready, bar: tuple[int, int, int]) -> str:
+    """The arrow at the pointer, the background where the terminal was,
+    the taskbar along the desktop's bottom edge."""
     width, height, pixels = ppm(image)
     if width < r.x0 + r.width or height < r.y0 + r.height:
         raise ValueError("screendump smaller than the desktop")
@@ -311,8 +321,12 @@ def check_screen(image: bytes, r: Ready) -> str:
     old = at(r.x0 + r.tx + 599, r.y0 + r.ty + 399)
     if old != BACKGROUND:
         raise ValueError(f"old terminal corner shows {old}")
-    if at(r.x0, r.y0 + r.height - 1) != BACKGROUND:
-        raise ValueError("desktop corner is not the background")
+    # The taskbar covers the bottom edge (ADR-0332); the background starts
+    # right above it.
+    if at(r.x0, r.y0 + r.height - 1) != bar:
+        raise ValueError(f"no taskbar at the desktop's bottom-left corner: {at(r.x0, r.y0 + r.height - 1)}")
+    if at(r.x0, r.y0 + r.height - 1 - TASKBAR_H) != BACKGROUND:
+        raise ValueError("desktop corner above the taskbar is not the background")
     if r.x0 > 0 and at(0, 0) != BACKGROUND:
         raise ValueError("framebuffer around the desktop is not the background")
     # After clear, the prompt and font command are on row zero. The next
@@ -491,7 +505,7 @@ def main() -> int:
             print("PASS: Left GUI and a drag moved the terminal")
             # The last repaint is shown before the marker is printed.
             qmp.execute("screendump", filename=str(shot))
-            print("PASS: " + check_screen(shot.read_bytes(), r))
+            print("PASS: " + check_screen(shot.read_bytes(), r, taskbar_colour(TASKBAR_SOURCE.read_text())))
             # Alt-Tab to WolfMonitor, drag it by its title bar, check the
             # frames on screen, then Alt-Tab back to the terminal.
             colours = frame_colours(FRAME_SOURCE.read_text())

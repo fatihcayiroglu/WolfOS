@@ -4,6 +4,7 @@ import unittest
 from qemu_desktop_session_smoke import (
     ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, TASKBAR_SOURCE,
     check_frames, check_screen, check_settings, focused_button_colour, frame_colours, monitor_title,
+    taskbar_colour,
     plan, ppm, ready, taskbar_point, validate,
 )
 
@@ -177,23 +178,41 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
 
     def test_screendump_checks(self):
         r = ready(log())
-        self.assertIn("arrow at 360,284", check_screen(image(), r))
-        no_arrow = image(paint=lambda put: put(112 + 360, 84 + 284, BACKGROUND))
+        bar = taskbar_colour(TASKBAR_SOURCE.read_text())
+        self.assertEqual(bar, (0x10, 0x14, 0x1C))
+
+        def with_bar(paint=None, **size):
+            def both(put):
+                put(112, 84 + 599, bar)
+                if paint:
+                    paint(put)
+            return image(paint=both, **size)
+
+        self.assertIn("arrow at 360,284", check_screen(with_bar(), r, bar))
+        no_arrow = with_bar(paint=lambda put: put(112 + 360, 84 + 284, BACKGROUND))
         with self.assertRaises(ValueError):
-            check_screen(no_arrow, r)
-        corner = image(paint=lambda put: put(112 + 100 + 599, 84 + 116 + 399, (0, 0, 0)))
+            check_screen(no_arrow, r, bar)
+        corner = with_bar(paint=lambda put: put(112 + 100 + 599, 84 + 116 + 399, (0, 0, 0)))
         with self.assertRaises(ValueError):
-            check_screen(corner, r)
-        border = image(paint=lambda put: put(0, 0, (0, 0, 0)))
+            check_screen(corner, r, bar)
+        border = with_bar(paint=lambda put: put(0, 0, (0, 0, 0)))
         with self.assertRaises(ValueError):
-            check_screen(border, r)
+            check_screen(border, r, bar)
         with self.assertRaises(ValueError):
-            check_screen(image(width=640, height=480), r)
-        bad_font = image(paint=lambda put: put(112 + 100 + DRAG[0] + 1,
-                                               84 + 116 + DRAG[1] + 10,
-                                               (0, 0, 0)))
+            check_screen(with_bar(width=640, height=480), r, bar)
+        bad_font = with_bar(paint=lambda put: put(112 + 100 + DRAG[0] + 1,
+                                                  84 + 116 + DRAG[1] + 10,
+                                                  (0, 0, 0)))
         with self.assertRaisesRegex(ValueError, "Unicode sample pixel mismatch"):
-            check_screen(bad_font, r)
+            check_screen(bad_font, r, bar)
+        # No taskbar at the bottom edge, or the background missing above it.
+        with self.assertRaisesRegex(ValueError, "no taskbar"):
+            check_screen(image(), r, bar)
+        above = with_bar(paint=lambda put: put(112, 84 + 599 - 20, bar))
+        with self.assertRaisesRegex(ValueError, "above the taskbar"):
+            check_screen(above, r, bar)
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            taskbar_colour("const BAR: u32 = 0xff00_0000;\nconst BAR: u32 = 0xff00_0001;\n")
 
     def test_ppm_parsing(self):
         width, height, pixels = ppm(b"P6 2 1 255\n" + bytes(6))
