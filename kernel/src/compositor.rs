@@ -368,6 +368,47 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    /// Give an editable window a new size, keeping its top-left corner.
+    /// `draw` gets the image at the new size (`width` pixels per row) and
+    /// draws all of it. The buffer the window was added with must hold the
+    /// new size; an opaque window that `draw` left translucent anywhere is
+    /// blended from then on. The old and new areas are both repainted.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn resize(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        draw: impl FnOnce(&mut [u32], u32),
+    ) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        let size = width as usize * height as usize;
+        let Some(pixels) = window.pixels.editable() else {
+            return Err(Error::NotEditable);
+        };
+        if width == 0
+            || height == 0
+            || width > MAX_PIXELS / 2
+            || height > MAX_PIXELS / 2
+            || pixels.len() < size
+        {
+            return Err(Error::InvalidImage);
+        }
+        draw(&mut pixels[..size], width);
+        let translucent = pixels[..size].iter().any(|p| p >> 24 != 0xff);
+        let old = Area::of(window);
+        window.width = width;
+        window.height = height;
+        if translucent {
+            window.opaque = false;
+        }
+        let new = Area::of(window);
+        self.damage(old);
+        self.damage(new);
+        Ok(())
+    }
+
     /// A window's top-left corner and size.
     pub fn bounds(&self, id: u32) -> Result<(i32, i32, u32, u32), Error> {
         let window = self.window(self.find(id)?);
@@ -820,6 +861,50 @@ mod tests {
         let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
         let repaint = c.compose(&mut target).unwrap().unwrap();
         assert_eq!((repaint.windows_drawn, repaint.windows_skipped), (1, 0));
+    }
+
+    #[test]
+    fn resizing_redraws_the_old_and_new_areas_and_checks_the_buffer() {
+        let red = vec![0xffff_0000u32; 16 * 16];
+        let mut green = vec![0u32; 24 * 20];
+        green[..8 * 8].fill(0xff00_ff00);
+        let mut c = Compositor::<4>::new(32, 32, 0xff00_0000).unwrap();
+        c.add(1, 0, 0, 16, 16, &red, true).unwrap();
+        c.add_editable(2, 4, 4, 8, 8, &mut green, true).unwrap();
+        let mut screen = vec![0u32; 32 * 32];
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        c.compose(&mut target).unwrap();
+        // Growing: the new size draws with its own row pitch.
+        c.resize(2, 20, 12, |pixels, width| {
+            assert_eq!((pixels.len(), width), (20 * 12, 20));
+            pixels.fill(0xff00_00ff);
+        })
+        .unwrap();
+        assert_eq!(c.bounds(2), Ok((4, 4, 20, 12)));
+        assert_eq!(c.hit(22, 14), Some(2));
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        let repaint = c.compose(&mut target).unwrap().unwrap();
+        assert_eq!((repaint.area.x, repaint.area.y, repaint.area.width, repaint.area.height), (4, 4, 20, 12));
+        assert_eq!(screen[15 * 32 + 23], 0xff00_00ff);
+        // Shrinking repaints what the window no longer covers.
+        c.resize(2, 6, 6, |pixels, _| pixels.fill(0xff00_ff00)).unwrap();
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        let repaint = c.compose(&mut target).unwrap().unwrap();
+        assert_eq!((repaint.area.width, repaint.area.height), (20, 12));
+        assert_eq!(screen[15 * 32 + 23], 0xff00_0000);
+        assert_eq!(screen[14 * 32 + 14], 0xffff_0000);
+        assert_eq!(screen[5 * 32 + 5], 0xff00_ff00);
+        // Larger than the buffer, empty, unknown or shared: refused, unchanged.
+        assert_eq!(c.resize(2, 25, 20, |_, _| unreachable!()), Err(Error::InvalidImage));
+        assert_eq!(c.resize(2, 0, 4, |_, _| unreachable!()), Err(Error::InvalidImage));
+        assert_eq!(c.resize(9, 4, 4, |_, _| unreachable!()), Err(Error::UnknownId));
+        assert_eq!(c.resize(1, 4, 4, |_, _| unreachable!()), Err(Error::NotEditable));
+        assert_eq!(c.bounds(2), Ok((4, 4, 6, 6)));
+        // Left translucent, it is blended, not copied.
+        c.resize(2, 6, 6, |pixels, _| pixels.fill(0)).unwrap();
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        c.compose(&mut target).unwrap();
+        assert_eq!(screen[5 * 32 + 5], 0xffff_0000);
     }
 
     #[test]

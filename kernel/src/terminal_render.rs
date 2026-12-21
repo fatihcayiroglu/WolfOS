@@ -415,9 +415,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    #[cfg(any(test, feature = "qemu-stdvga-terminal-smoke"))]
-    pub fn new() -> Self {
-        Self::default()
+    /// Nothing drawn yet; usable in a constant.
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-stdvga-terminal-smoke"))]
+    pub const fn new() -> Self {
+        Self { drawn_cursor: None }
     }
 
     /// Draw every row that changed since the last frame.
@@ -426,7 +427,8 @@ impl Renderer {
         term: &mut Terminal<COLS, ROWS>,
         target: &mut Target<'_>,
     ) -> Result<Frame, Error> {
-        check::<COLS, ROWS>(target)?;
+        let (cols, rows_used) = term.size();
+        check(cols, rows_used, target)?;
         let cursor = term.cursor_visible().then(|| term.cursor());
         let mut rows = term.take_dirty();
         for (row, _) in [self.drawn_cursor, cursor].into_iter().flatten() {
@@ -435,8 +437,8 @@ impl Renderer {
             }
         }
         let mut frame = Frame { rows, cells: 0 };
-        for row in (0..ROWS).filter(|row| rows & (1 << row) != 0) {
-            for col in 0..COLS {
+        for row in (0..rows_used).filter(|row| rows & (1 << row) != 0) {
+            for col in 0..cols {
                 let inverted = cursor == Some((row, col));
                 draw_cell(target, row, col, term.cell(row, col), inverted);
                 frame.cells += 1;
@@ -447,7 +449,7 @@ impl Renderer {
     }
 }
 
-fn check<const COLS: usize, const ROWS: usize>(target: &Target<'_>) -> Result<(), Error> {
+fn check(cols: usize, rows: usize, target: &Target<'_>) -> Result<(), Error> {
     let needed = target
         .pitch
         .checked_mul(target.height)
@@ -455,7 +457,7 @@ fn check<const COLS: usize, const ROWS: usize>(target: &Target<'_>) -> Result<()
     if target.pitch < target.width || target.pixels.len() < needed {
         return Err(Error::InvalidTarget);
     }
-    if COLS * CELL_W > target.width || ROWS * CELL_H > target.height {
+    if cols * CELL_W > target.width || rows * CELL_H > target.height {
         return Err(Error::TooSmall);
     }
     Ok(())
@@ -588,10 +590,14 @@ mod tests {
 
     /// The glyph read back from the pixels of one cell.
     fn read_cell(pixels: &[u32], row: usize, col: usize, fg: u32) -> [u8; CELL_H] {
+        read_cell_pitch(pixels, PITCH, row, col, fg)
+    }
+
+    fn read_cell_pitch(pixels: &[u32], pitch: usize, row: usize, col: usize, fg: u32) -> [u8; CELL_H] {
         let mut out = [0u8; CELL_H];
         for (y, bits) in out.iter_mut().enumerate() {
             for x in 0..CELL_W {
-                if pixels[(row * CELL_H + y) * PITCH + col * CELL_W + x] == fg {
+                if pixels[(row * CELL_H + y) * pitch + col * CELL_W + x] == fg {
                     *bits |= 0x20 >> x;
                 }
             }
@@ -716,6 +722,28 @@ mod tests {
         assert_eq!(term.cell(0, 6).ch(), '😀');
         assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
         assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), expected(b'?'));
+    }
+
+    #[test]
+    fn a_resized_terminal_draws_only_its_grid_and_fits_a_smaller_target() {
+        let mut term = Terminal::<COLS, ROWS>::new();
+        term.feed(b"abcdefgh\x1b[?25l");
+        assert!(term.resize(3, 2));
+        // Exactly the smaller grid's pixels, untouched beyond them.
+        let (w, h) = (3 * CELL_W, 2 * CELL_H);
+        let mut pixels = vec![CANARY; w * h + 1];
+        let mut small = Target { width: w, height: h, pitch: w, pixels: &mut pixels };
+        let mut r = Renderer::new();
+        let frame = r.frame(&mut term, &mut small).unwrap();
+        assert_eq!(frame, Frame { rows: 0b11, cells: 6 });
+        assert!(pixels[..w * h].iter().all(|p| *p != CANARY));
+        assert_eq!(pixels[w * h], CANARY);
+        assert_eq!(read_cell_pitch(&pixels, w, 0, 2, PALETTE[7]), expected(b'c'));
+        assert_eq!(read_cell_pitch(&pixels, w, 1, 0, PALETTE[7]), [0; CELL_H]);
+        // Grown back past the target, it no longer fits.
+        assert!(term.resize(COLS, ROWS));
+        let mut small = Target { width: w, height: h, pitch: w, pixels: &mut pixels };
+        assert_eq!(r.frame(&mut term, &mut small).unwrap_err(), Error::TooSmall);
     }
 
     #[test]

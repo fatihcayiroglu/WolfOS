@@ -28,6 +28,9 @@ mod taskbar;
 #[path = "wolf_settings.rs"]
 mod wolf_settings;
 #[cfg(test)]
+#[path = "launcher.rs"]
+mod launcher;
+#[cfg(test)]
 use taskbar::window_frame;
 
 #[cfg(not(test))]
@@ -35,7 +38,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, taskbar, window_frame, wolf_settings};
+use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_settings};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -90,6 +93,48 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         Ok(window)
     }
 
+    /// A window on no desktop yet, built at compile time: a large one can
+    /// sit in a static and be opened there with
+    /// [`open_in_place`](Self::open_in_place), never passing through the
+    /// stack, which is 128 KiB at boot.
+    #[cfg(any(test, wolfos_desktop))]
+    pub const fn closed(layout: Layout) -> Self {
+        Self { id: 0, term: Terminal::new(), renderer: Renderer::new(), keys: Keymap::new(layout) }
+    }
+
+    /// Like [`open`](Self::open), in place and using a `cols` x `rows`
+    /// part of the grid from the start; the buffer still holds the whole
+    /// grid, so the window can later grow to it. The terminal starts
+    /// afresh. `InvalidImage` for a size the terminal can't take.
+    #[cfg(any(test, wolfos_desktop))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_in_place<'a, const N: usize>(
+        &mut self,
+        desktop: &mut Compositor<'a, N>,
+        id: u32,
+        x: i32,
+        y: i32,
+        pixels: &'a mut [u32],
+        layout: Layout,
+        cols: usize,
+        rows: usize,
+    ) -> Result<(), Error> {
+        if pixels.len() < Self::PIXELS || !(2..=COLS).contains(&cols) || !(2..=ROWS).contains(&rows) {
+            return Err(Error::InvalidImage);
+        }
+        let (width, height) = ((cols * CELL_W) as u32, (rows * CELL_H) as u32);
+        let size = width as usize * height as usize;
+        pixels[..size].fill(PALETTE[usize::from(DEFAULT_BG)]);
+        desktop.add_editable(id, x, y, width, height, pixels, true)?;
+        self.id = id;
+        self.term.reset();
+        let sized = self.term.resize(cols, rows);
+        debug_assert!(sized, "checked above");
+        self.renderer = Renderer::default();
+        self.keys = Keymap::new(layout);
+        self.redraw(desktop)
+    }
+
     #[cfg(test)]
     pub fn id(&self) -> u32 {
         self.id
@@ -116,11 +161,12 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
 
     /// Draw the rows that changed into the window and mark them for repaint.
     fn redraw<const N: usize>(&mut self, desktop: &mut Compositor<'_, N>) -> Result<(), Error> {
+        let (w, h) = self.pixel_size();
         let (term, renderer) = (&mut self.term, &mut self.renderer);
         desktop.edit(self.id, |pixels, width| {
             let mut target = Target {
-                width: Self::WIDTH as usize,
-                height: Self::HEIGHT as usize,
+                width: w as usize,
+                height: h as usize,
                 pitch: width as usize,
                 pixels,
             };
@@ -135,11 +181,52 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
             Some(gfx_raster::Rect {
                 x: 0,
                 y: first * CELL_H as u32,
-                width: Self::WIDTH,
+                width: w,
                 height: (last - first + 1) * CELL_H as u32,
             })
         })?;
         Ok(())
+    }
+
+    /// The window's size in pixels: its grid in use, which `resize` changes.
+    pub fn pixel_size(&self) -> (u32, u32) {
+        let (cols, rows) = self.term.size();
+        ((cols * CELL_W) as u32, (rows * CELL_H) as u32)
+    }
+
+    /// Columns and rows in use.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn grid(&self) -> (usize, usize) {
+        self.term.size()
+    }
+
+    /// Use a `cols` x `rows` grid, at most `COLS` x `ROWS`: the window
+    /// takes the new size and is drawn again in full. False, with nothing
+    /// changed, for a size the terminal can't take.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn resize<const N: usize>(
+        &mut self,
+        desktop: &mut Compositor<'_, N>,
+        cols: usize,
+        rows: usize,
+    ) -> Result<bool, Error> {
+        if self.term.size() == (cols, rows) {
+            return Ok(true);
+        }
+        let before = self.term.size();
+        if !self.term.resize(cols, rows) {
+            return Ok(false);
+        }
+        let (w, h) = self.pixel_size();
+        if let Err(error) = desktop.resize(self.id, w, h, |pixels, _| {
+            pixels.fill(PALETTE[usize::from(DEFAULT_BG)]);
+        }) {
+            self.term.resize(before.0, before.1);
+            return Err(error);
+        }
+        self.renderer = Renderer::default();
+        self.redraw(desktop)?;
+        Ok(true)
     }
 
     /// A delivery from the desktop. Key presses for this window come back
@@ -516,12 +603,13 @@ pub mod scene {
 /// what changed comes back as one rectangle for scanout.
 #[cfg(any(test, wolfos_desktop))]
 pub mod desk {
-    use super::TerminalWindow;
+    use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
     use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
+    use super::launcher::{self, Choice, Entry, Menu};
     use super::taskbar::{self, State};
     use super::window_frame::{self, OFFSET, Part};
     use super::wolf_settings::{Change, Settings};
@@ -540,14 +628,24 @@ pub mod desk {
     pub const MONITOR_ID: u32 = 3;
     pub const SETTINGS_ID: u32 = 4;
     pub const TASKBAR_ID: u32 = 5;
+    /// The launcher's menu, above the taskbar's Wolf button.
+    pub const LAUNCHER_ID: u32 = 6;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
     /// The applications, in Alt-Tab and taskbar order.
     pub const APPS: [u32; 3] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID];
 
+    /// WolfTerminal's grid when it opens.
     pub const COLS: usize = 100;
     pub const ROWS: usize = 40;
-    pub type Term = TerminalWindow<COLS, ROWS>;
+    /// The largest grid: the whole work area of the largest desktop.
+    pub const MAX_COLS: usize = ((MAX_WIDTH - 2 * window_frame::BORDER) as usize) / CELL_W;
+    pub const MAX_ROWS: usize =
+        ((MAX_HEIGHT - BELOW_STATUS - taskbar::HEIGHT - window_frame::TITLE_H - window_frame::GRIP) as usize) / CELL_H;
+    /// The smallest grid a resize leaves.
+    pub const MIN_COLS: usize = 20;
+    pub const MIN_ROWS: usize = 5;
+    pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub type Status = TerminalWindow<COLS, 2>;
     pub const MONITOR_COLS: usize = 34;
     pub const MONITOR_ROWS: usize = 8;
@@ -556,15 +654,19 @@ pub mod desk {
     pub const SETTINGS_ROWS: usize = 7;
     pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
     pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
+    pub type LauncherWindow = TerminalWindow<{ launcher::COLS }, { launcher::ROWS }>;
+    pub const LAUNCHER_PIXELS: usize = LauncherWindow::PIXELS;
     const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
     pub const SETTINGS_FRAME_PIXELS: usize = (SETTINGS_FRAME.0 * SETTINGS_FRAME.1) as usize;
     pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
     pub const MONITOR_PIXELS: usize = Monitor::PIXELS;
-    const TERMINAL_FRAME: (u32, u32) = window_frame::outer(Term::WIDTH, Term::HEIGHT);
+    /// The terminal's frame when it opens.
+    const TERMINAL_FRAME: (u32, u32) = window_frame::outer_resizable((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32);
+    const TERMINAL_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(Term::WIDTH, Term::HEIGHT);
     const MONITOR_FRAME: (u32, u32) = window_frame::outer(Monitor::WIDTH, Monitor::HEIGHT);
-    pub const TERMINAL_FRAME_PIXELS: usize = (TERMINAL_FRAME.0 * TERMINAL_FRAME.1) as usize;
+    pub const TERMINAL_FRAME_PIXELS: usize = (TERMINAL_FRAME_MAX.0 * TERMINAL_FRAME_MAX.1) as usize;
     pub const MONITOR_FRAME_PIXELS: usize = (MONITOR_FRAME.0 * MONITOR_FRAME.1) as usize;
     /// Left GUI: held while dragging moves a window by its content.
     const MOVE_KEY: u32 = 0xe3;
@@ -628,29 +730,55 @@ pub mod desk {
         pub settings: &'a mut [u32],
         pub settings_frame: &'a mut [u32],
         pub taskbar: &'a mut [u32],
+        pub launcher: &'a mut [u32],
+        /// WolfTerminal's window, tens of KiB: the caller keeps it off the
+        /// boot stack (in a static built with `Term::closed`) and the desk
+        /// opens it in place.
+        pub terminal_window: &'a mut Term,
     }
 
-    /// A window being moved by its title bar.
+    /// A window being moved by its title bar, or resized by its grip.
     #[derive(Clone, Copy, Debug)]
     struct Drag {
         app: u32,
-        /// Pointer minus the frame's corner when the press came.
+        /// Moving: pointer minus the frame's top-left corner when the
+        /// press came. Resizing: pointer minus its bottom-right corner.
         grab: (i32, i32),
+        resize: bool,
+    }
+
+    /// Where a maximised window goes back to: its frame's corner and grid.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Restore {
+        x: i32,
+        y: i32,
+        cols: usize,
+        rows: usize,
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 10>,
+        desktop: Compositor<'a, 11>,
         status: Status,
-        term: Term,
+        term: &'a mut Term,
         monitor: Monitor,
         settings_window: SettingsWindow,
         settings: Settings,
+        launcher_window: LauncherWindow,
+        menu: Menu,
+        /// While the launcher is open: the window that had the focus.
+        launched_from: Option<Option<u32>>,
+        /// Left GUI is down and nothing else happened yet: its release
+        /// opens or closes the launcher.
+        gui_tap: bool,
         /// Pointer motion is multiplied by this (WolfSettings).
         speed: u8,
         /// Which applications are running, in `APPS` order.
         running: [bool; 3],
         /// What the taskbar shows now, to redraw it only on a change.
-        shown: Option<[State; 3]>,
+        shown: Option<([State; 3], bool)>,
+        /// What a launcher entry chosen by the pointer asked for, until
+        /// the session takes it.
+        pending: (Option<&'static str>, Action),
         /// The machine as last read, for redraws that read nothing.
         facts: Facts,
         router: Router,
@@ -662,6 +790,8 @@ pub mod desk {
         /// The Tab release that belongs to an Alt-Tab, kept from the window.
         swallow_tab: bool,
         drag: Option<Drag>,
+        /// Set while WolfTerminal is maximised.
+        restore: Option<Restore>,
         /// The application whose frame is drawn as active.
         active: Option<u32>,
         commands: u64,
@@ -694,6 +824,22 @@ pub mod desk {
         }
     }
 
+    /// Whether an application's window can be maximised and resized:
+    /// WolfTerminal's grid can change; WolfMonitor and WolfSettings lay
+    /// out fixed text.
+    const fn resizable(app: u32) -> bool {
+        app == TERMINAL_ID
+    }
+
+    /// Draw an application's frame, `width` x `height`.
+    fn draw_frame(pixels: &mut [u32], width: u32, height: u32, pitch: u32, app: u32, focused: bool) -> Option<()> {
+        if resizable(app) {
+            window_frame::draw_resizable(pixels, width, height, pitch, title(app), focused)
+        } else {
+            window_frame::draw(pixels, width, height, pitch, title(app), focused)
+        }
+    }
+
     const fn title(app: u32) -> &'static [u8] {
         match app {
             MONITOR_ID => b"WolfMonitor",
@@ -718,6 +864,9 @@ pub mod desk {
         /// The status bar at the top, the terminal centred below it and
         /// the monitor at the right, each application in its frame, the
         /// terminal on top and focused. Nothing is composed yet.
+        // Out of line: its temporaries are large, and inlined into the
+        // session they would stay on the boot stack for good.
+        #[inline(never)]
         pub fn open(width: u32, height: u32, buffers: Buffers<'a>) -> Result<Self, DeskError> {
             if size(width.into(), height.into()) != Some((width, height)) {
                 return Err(DeskError::Screen);
@@ -731,6 +880,8 @@ pub mod desk {
                 settings,
                 settings_frame,
                 taskbar: bar,
+                launcher: menu_pixels,
+                terminal_window,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -740,10 +891,11 @@ pub mod desk {
                 (SETTINGS_ID, &mut *settings_frame),
             ] {
                 let (w, h) = frame_size(app);
-                window_frame::draw(pixels, w, h, w, title(app), false).ok_or(Error::InvalidImage)?;
+                draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
-            let mut desktop = Compositor::<10>::new(width, height, BACKGROUND)?;
+            taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
+            let mut desktop = Compositor::<11>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
@@ -759,12 +911,27 @@ pub mod desk {
                 SettingsWindow::open(&mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings, Layout::Us)?;
             desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
             desktop.set_hidden(SETTINGS_ID, true)?;
+            // The launcher starts closed, right above the Wolf button.
+            let by = (height - taskbar::HEIGHT) as i32;
+            let lx = (taskbar::start_x(width) + taskbar::START_W) as i32 - LauncherWindow::WIDTH as i32;
+            let ly = by - LauncherWindow::HEIGHT as i32;
+            let launcher_window = LauncherWindow::open(&mut desktop, LAUNCHER_ID, lx, ly, menu_pixels, Layout::Us)?;
+            desktop.set_hidden(LAUNCHER_ID, true)?;
             let (tw, th) = TERMINAL_FRAME;
             let tx = ((width - tw) / 2) as i32;
             let ty = (BELOW_STATUS + (work - th) / 2) as i32;
             desktop.add_editable(TERMINAL_ID + FRAME, tx, ty, tw, th, terminal_frame, true)?;
-            let term = Term::open(&mut desktop, TERMINAL_ID, tx + OFFSET.0, ty + OFFSET.1, terminal, Layout::TurkishQ)?;
-            let by = (height - taskbar::HEIGHT) as i32;
+            terminal_window.open_in_place(
+                &mut desktop,
+                TERMINAL_ID,
+                tx + OFFSET.0,
+                ty + OFFSET.1,
+                terminal,
+                Layout::TurkishQ,
+                COLS,
+                ROWS,
+            )?;
+            let term = terminal_window;
             desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
             desktop.focus(TERMINAL_ID)?;
             desktop.raise(TASKBAR_ID)?;
@@ -775,9 +942,14 @@ pub mod desk {
                 monitor,
                 settings_window,
                 settings: Settings::new(),
+                launcher_window,
+                menu: Menu::new(),
+                launched_from: None,
+                gui_tap: false,
                 speed: 1,
                 running: [true, true, false],
                 shown: None,
+                pending: (None, Action::None),
                 facts: Facts::default(),
                 router: Router::new(MOVE_KEY),
                 shell: Shell::new(),
@@ -787,6 +959,7 @@ pub mod desk {
                 alt: false,
                 swallow_tab: false,
                 drag: None,
+                restore: None,
                 active: None,
                 commands: 0,
             })
@@ -821,7 +994,7 @@ pub mod desk {
         }
 
         #[cfg(test)]
-        pub fn terminal(&self) -> &super::terminal::Terminal<COLS, ROWS> {
+        pub fn terminal(&self) -> &super::terminal::Terminal<MAX_COLS, MAX_ROWS> {
             self.term.terminal()
         }
 
@@ -898,6 +1071,14 @@ pub mod desk {
             if usage == LEFT_ALT || usage == RIGHT_ALT {
                 self.alt = down;
             }
+            // A tap of Left GUI alone opens or closes the launcher; with a
+            // key or a press in between it was a modifier.
+            let tapped = u32::from(usage) == MOVE_KEY && !down && core::mem::take(&mut self.gui_tap);
+            if u32::from(usage) == MOVE_KEY && down {
+                self.gui_tap = true;
+            } else if down {
+                self.gui_tap = false;
+            }
             if usage == TAB && down && self.alt {
                 self.switch()?;
                 self.swallow_tab = true;
@@ -918,6 +1099,15 @@ pub mod desk {
                     // The monitor runs no program; its keymap still follows
                     // the modifiers so it reads keys right once one does.
                     let _ = delivery.and_then(|d| self.monitor.deliver(d));
+                }
+                Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
+                    let _ = delivery.and_then(|d| self.launcher_window.deliver(d));
+                    match self.menu.key(code as u16, down) {
+                        Choice::None => {}
+                        Choice::Moved => self.show_launcher()?,
+                        Choice::Chosen(entry) => (ran, action) = self.choose(entry)?,
+                        Choice::Dismissed => self.close_launcher(true)?,
+                    }
                 }
                 Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.settings_window.deliver(d));
@@ -958,6 +1148,9 @@ pub mod desk {
                         }
                     }
                 }
+            }
+            if tapped {
+                self.toggle_launcher()?;
             }
             self.after()?;
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
@@ -1045,6 +1238,11 @@ pub mod desk {
             match app {
                 TERMINAL_ID => {
                     self.shell = Shell::new();
+                    // Launched again, it comes back at its first size.
+                    if let Some(restore) = self.restore.take() {
+                        self.place(TERMINAL_ID, restore.x, restore.y)?;
+                    }
+                    self.resize_terminal(COLS, ROWS)?;
                     self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
                 }
                 SETTINGS_ID => {
@@ -1091,6 +1289,147 @@ pub mod desk {
             Ok(())
         }
 
+        /// Whether the launcher's menu is open.
+        pub fn launcher_open(&self) -> bool {
+            self.launched_from.is_some()
+        }
+
+        /// What a launcher entry chosen with the pointer asked for: the
+        /// command's name and the kernel's action. Taken once.
+        pub fn take_action(&mut self) -> (Option<&'static str>, Action) {
+            core::mem::replace(&mut self.pending, (None, Action::None))
+        }
+
+        /// Open the launcher on its first entry, above everything, with
+        /// the keyboard, remembering where the keyboard was.
+        fn open_launcher(&mut self) -> Result<(), DeskError> {
+            self.menu = Menu::new();
+            self.show_launcher()?;
+            let from = self.focused();
+            self.desktop.set_hidden(LAUNCHER_ID, false)?;
+            self.desktop.raise(LAUNCHER_ID)?;
+            self.desktop.focus(LAUNCHER_ID)?;
+            self.launched_from = Some(from);
+            Ok(())
+        }
+
+        /// Close the launcher. With `refocus`, the keyboard goes back
+        /// where it was, or to the topmost shown application.
+        fn close_launcher(&mut self, refocus: bool) -> Result<(), DeskError> {
+            let Some(from) = self.launched_from.take() else {
+                return Ok(());
+            };
+            self.desktop.set_hidden(LAUNCHER_ID, true)?;
+            if refocus {
+                let back = from.filter(|&id| id != LAUNCHER_ID && self.desktop.hidden(id) == Ok(false));
+                let top = || {
+                    self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last()
+                };
+                if let Some(id) = back.or_else(top) {
+                    self.desktop.focus(id)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn toggle_launcher(&mut self) -> Result<(), DeskError> {
+            if self.launcher_open() {
+                self.close_launcher(true)
+            } else {
+                self.open_launcher()
+            }
+        }
+
+        /// Do what a launcher entry says: launch or bring up an
+        /// application, or ask the kernel to restart or power off.
+        fn choose(&mut self, entry: Entry) -> Result<(Option<&'static str>, Action), DeskError> {
+            self.close_launcher(false)?;
+            Ok(match entry {
+                Entry::App(index) => {
+                    self.launch(APPS[index])?;
+                    (None, Action::None)
+                }
+                Entry::Restart => (Some("reboot"), Action::Reboot),
+                Entry::PowerOff => (Some("poweroff"), Action::Poweroff),
+            })
+        }
+
+        fn show_launcher(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; 256];
+            let n = self.menu.text(&mut text).ok_or(Error::InvalidImage)?;
+            self.launcher_window.write(&mut self.desktop, &text[..n])?;
+            Ok(())
+        }
+
+        /// The largest grid WolfTerminal can take on this screen: the
+        /// work area between the status bar and the taskbar.
+        fn fit(&self) -> (usize, usize) {
+            let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
+            let (w, h) = window_frame::inner_resizable(self.width, work);
+            ((w as usize / CELL_W).min(MAX_COLS), (h as usize / CELL_H).min(MAX_ROWS))
+        }
+
+        /// WolfTerminal's grid now.
+        pub fn grid(&self) -> (usize, usize) {
+            self.term.grid()
+        }
+
+        /// Whether WolfTerminal is maximised.
+        pub fn maximized(&self) -> bool {
+            self.restore.is_some()
+        }
+
+        /// Give WolfTerminal a `cols` x `rows` grid, kept between the
+        /// smallest grid and the largest that fits the screen; its frame
+        /// grows or shrinks around it. Returns whether the size changed.
+        fn resize_terminal(&mut self, cols: usize, rows: usize) -> Result<bool, DeskError> {
+            let (max_cols, max_rows) = self.fit();
+            let (cols, rows) = (cols.clamp(MIN_COLS, max_cols), rows.clamp(MIN_ROWS, max_rows));
+            if self.term.grid() == (cols, rows) {
+                return Ok(false);
+            }
+            let (w, h) = window_frame::outer_resizable((cols * CELL_W) as u32, (rows * CELL_H) as u32);
+            let focused = self.active == Some(TERMINAL_ID);
+            let mut drawn = None;
+            self.desktop.resize(TERMINAL_ID + FRAME, w, h, |pixels, pitch| {
+                drawn = draw_frame(pixels, w, h, pitch, TERMINAL_ID, focused);
+            })?;
+            drawn.ok_or(Error::InvalidImage)?;
+            if !self.term.resize(&mut self.desktop, cols, rows)? {
+                return Err(Error::InvalidImage.into());
+            }
+            Ok(true)
+        }
+
+        /// Maximise WolfTerminal over the work area, or put it back where
+        /// and as large as it was.
+        fn toggle_maximize(&mut self) -> Result<(), DeskError> {
+            if let Some(restore) = self.restore.take() {
+                self.resize_terminal(restore.cols, restore.rows)?;
+                self.place(TERMINAL_ID, restore.x, restore.y)?;
+            } else {
+                let (x, y, _, _) = self.desktop.bounds(TERMINAL_ID + FRAME)?;
+                let (cols, rows) = self.term.grid();
+                self.restore = Some(Restore { x, y, cols, rows });
+                self.place(TERMINAL_ID, 0, BELOW_STATUS as i32)?;
+                let (cols, rows) = self.fit();
+                self.resize_terminal(cols, rows)?;
+            }
+            self.focus_app(TERMINAL_ID)
+        }
+
+        /// Follow a grip drag: the frame's bottom-right corner stays under
+        /// the pointer, the grid snapping to whole cells.
+        fn drag_resize(&mut self, drag: Drag) -> Result<(), DeskError> {
+            let (px, py) = self.router.pointer();
+            let (fx, fy, _, _) = self.desktop.bounds(drag.app + FRAME)?;
+            let w = (px - drag.grab.0 - fx).max(0) as u32;
+            let h = (py - drag.grab.1 - fy).max(0) as u32;
+            let (cw, ch) = window_frame::inner_resizable(w, h);
+            self.resize_terminal(cw as usize / CELL_W, ch as usize / CELL_H)?;
+            Ok(())
+        }
+
         /// Keep every frame around its content after the router moved
         /// the content alone (a Left GUI drag).
         fn follow(&mut self) -> Result<(), DeskError> {
@@ -1107,6 +1446,9 @@ pub mod desk {
         /// After any input: frames follow their windows and show the
         /// focus, and the taskbar shows every application's state.
         fn after(&mut self) -> Result<(), DeskError> {
+            if self.launcher_open() && self.focused() != Some(LAUNCHER_ID) {
+                self.close_launcher(false)?;
+            }
             self.follow()?;
             self.frames()?;
             self.taskbar()
@@ -1120,9 +1462,9 @@ pub mod desk {
             }
             for app in APPS {
                 let focused = now == Some(app);
-                let (w, h) = frame_size(app);
+                let (_, _, w, h) = self.desktop.bounds(app + FRAME)?;
                 self.desktop.edit(app + FRAME, |pixels, pitch| {
-                    window_frame::draw(pixels, w, h, pitch, title(app), focused)?;
+                    draw_frame(pixels, w, h, pitch, app, focused)?;
                     Some(Rect { x: 0, y: 0, width: w, height: h })
                 })?;
             }
@@ -1133,7 +1475,8 @@ pub mod desk {
         /// Redraw the taskbar when an application's state changed.
         fn taskbar(&mut self) -> Result<(), DeskError> {
             let states = APPS.map(|app| self.state(app));
-            if self.shown == Some(states) {
+            let open = self.launcher_open();
+            if self.shown == Some((states, open)) {
                 return Ok(());
             }
             let buttons = [0, 1, 2].map(|i| (title(APPS[i]), states[i]));
@@ -1142,7 +1485,11 @@ pub mod desk {
                 taskbar::draw(pixels, width, pitch, &buttons)?;
                 Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
             })?;
-            self.shown = Some(states);
+            self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
+                taskbar::draw_start(pixels, width, pitch, open)?;
+                Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
+            })?;
+            self.shown = Some((states, open));
             Ok(())
         }
 
@@ -1163,9 +1510,13 @@ pub mod desk {
             let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
                 self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
-                if let Some(drag) = self.drag {
-                    let (px, py) = self.router.pointer();
-                    self.place(drag.app, px - drag.grab.0, py - drag.grab.1)?;
+                match self.drag {
+                    Some(drag) if drag.resize => self.drag_resize(drag)?,
+                    Some(drag) => {
+                        let (px, py) = self.router.pointer();
+                        self.place(drag.app, px - drag.grab.0, py - drag.grab.1)?;
+                    }
+                    None => {}
                 }
             }
             let changed = *held ^ buttons;
@@ -1175,6 +1526,9 @@ pub mod desk {
                     continue;
                 }
                 let down = buttons & (1 << button) != 0;
+                if down {
+                    self.gui_tap = false;
+                }
                 if button == 0 && down && *held == 0 && self.desk_press()? {
                     continue;
                 }
@@ -1200,9 +1554,23 @@ pub mod desk {
         fn desk_press(&mut self) -> Result<bool, DeskError> {
             let (px, py) = self.router.pointer();
             let Some(id) = self.desktop.hit(px, py) else {
+                self.close_launcher(true)?;
                 return Ok(false);
             };
             let (wx, wy, ww, wh) = self.desktop.bounds(id)?;
+            if id == LAUNCHER_ID {
+                let row = ((py - wy) / CELL_H as i32) as usize;
+                if let Choice::Chosen(entry) = self.menu.click(row) {
+                    self.pending = self.choose(entry)?;
+                }
+                return Ok(true);
+            }
+            if id == TASKBAR_ID && taskbar::on_start(px - wx, py - wy, ww) {
+                self.toggle_launcher()?;
+                return Ok(true);
+            }
+            // A press anywhere else closes the launcher first.
+            self.close_launcher(true)?;
             if id == TASKBAR_ID {
                 if let Some(index) = taskbar::button_at(px - wx, py - wy, APPS.len()) {
                     self.activate(APPS[index])?;
@@ -1212,11 +1580,24 @@ pub mod desk {
             let Some(app) = id.checked_sub(FRAME).filter(|app| APPS.contains(app)) else {
                 return Ok(false);
             };
-            match window_frame::part(px - wx, py - wy, ww, wh) {
+            let part = if resizable(app) {
+                window_frame::part_resizable(px - wx, py - wy, ww, wh)
+            } else {
+                window_frame::part(px - wx, py - wy, ww, wh)
+            };
+            match part {
                 Some(Part::Minimize) => self.hide(app)?,
+                Some(Part::Maximize) => self.toggle_maximize()?,
                 Some(Part::Close) => self.close(app)?,
                 Some(Part::Title) => {
-                    self.drag = Some(Drag { app, grab: (px - wx, py - wy) });
+                    self.drag = Some(Drag { app, grab: (px - wx, py - wy), resize: false });
+                    self.focus_app(app)?;
+                }
+                Some(Part::Resize) => {
+                    // A resized window is no longer maximised.
+                    self.restore = None;
+                    let corner = (wx + ww as i32, wy + wh as i32);
+                    self.drag = Some(Drag { app, grab: (px - corner.0, py - corner.1), resize: true });
                     self.focus_app(app)?;
                 }
                 Some(Part::Border) | None => self.focus_app(app)?,
@@ -1227,7 +1608,7 @@ pub mod desk {
         fn show_status(&mut self) -> Result<(), DeskError> {
             let facts = self.facts;
             let facts = &facts;
-            let mut line = Line::<160>::new();
+            let mut line = Line::<256>::new();
             line.put(b"\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
             line.put(match self.layout {
                 KeyLayout::TurkishQ => b"tr-q",
@@ -1241,7 +1622,7 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
-            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, the taskbar opens apps");
+            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher");
             self.status.write(&mut self.desktop, line.as_bytes())?;
             Ok(())
         }
@@ -1361,6 +1742,8 @@ pub mod desk {
             settings: Vec<u32>,
             settings_frame: Vec<u32>,
             taskbar: Vec<u32>,
+            launcher: Vec<u32>,
+            terminal_window: Box<Term>,
         }
 
         fn bufs() -> Bufs {
@@ -1374,6 +1757,8 @@ pub mod desk {
                 settings: vec![0; SETTINGS_PIXELS],
                 settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
                 taskbar: vec![0; TASKBAR_PIXELS],
+                launcher: vec![0; LAUNCHER_PIXELS],
+                terminal_window: Box::new(Term::closed(Layout::TurkishQ)),
             }
         }
 
@@ -1392,6 +1777,8 @@ pub mod desk {
                         settings: &mut $b.settings,
                         settings_frame: &mut $b.settings_frame,
                         taskbar: &mut $b.taskbar,
+                        launcher: &mut $b.launcher,
+                        terminal_window: &mut $b.terminal_window,
                     },
                 )
             };
@@ -1594,7 +1981,8 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             let (x0, y0, w, h) = desk.window(TERMINAL_ID).unwrap();
-            assert_eq!((w, h), (Term::WIDTH, Term::HEIGHT));
+            // The terminal opens at its first grid, not its largest.
+            assert_eq!((w, h), ((COLS * CELL_W) as u32, (ROWS * CELL_H) as u32));
             assert_eq!(desk.window(99), None);
             let mut held = 0;
             // Without Left GUI a press only focuses; nothing moves.
@@ -1672,13 +2060,16 @@ pub mod desk {
             let order: Vec<u32> = desk.order().collect();
             assert_eq!(
                 order,
-                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
+                // The hidden launcher sits below the focused terminal.
+                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
             );
             for app in APPS {
                 let (cx, cy, cw, ch) = desk.window(app).unwrap();
                 let (fx, fy, fw, fh) = desk.window(app + FRAME).unwrap();
                 assert_eq!((fx + OFFSET.0, fy + OFFSET.1), (cx, cy));
-                assert_eq!(window_frame::outer(cw, ch), (fw, fh));
+                // WolfTerminal's frame carries the resize strip below.
+                let outer = if resizable(app) { window_frame::outer_resizable } else { window_frame::outer };
+                assert_eq!(outer(cw, ch), (fw, fh));
                 assert_eq!(app_of(app + FRAME), Some(app));
             }
             assert_eq!(app_of(STATUS_ID), None);
@@ -1791,7 +2182,7 @@ pub mod desk {
             let order: Vec<u32> = desk.order().collect();
             assert_eq!(
                 order,
-                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
+                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, LAUNCHER_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
             );
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
@@ -1929,6 +2320,293 @@ pub mod desk {
             assert_eq!(desk.focused(), Some(TERMINAL_ID));
             desk.key(0x33, true, facts, &mut b.screen).unwrap();
             assert_eq!(row(&desk, 1), "wolf:~$ ;");
+        }
+
+        const MAXIMIZE: i32 = CLOSE + 14;
+        const TERMINAL_MINIMIZE: i32 = CLOSE + 28;
+
+        /// Press on WolfTerminal's grip strip and drag by (`dx`, `dy`).
+        fn grip_drag(desk: &mut Desk<'_>, steps: &[(i32, i32)], screen: &mut [u32]) {
+            let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            let mut held = 0;
+            to(desk, fx + fw as i32 - 3, fy + fh as i32 - 2, &mut held, screen);
+            desk.pointer(0, 0, 1, &mut held, screen).unwrap();
+            for &(dx, dy) in steps {
+                desk.pointer(dx, dy, 1, &mut held, screen).unwrap();
+            }
+            desk.pointer(0, 0, 0, &mut held, screen).unwrap();
+        }
+
+        /// Frame and content stay together and sized for the grid.
+        fn assert_terminal_framed(desk: &Desk<'_>) {
+            let (cols, rows) = desk.grid();
+            let (cx, cy, cw, ch) = desk.window(TERMINAL_ID).unwrap();
+            let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            assert_eq!((cw, ch), ((cols * CELL_W) as u32, (rows * CELL_H) as u32));
+            assert_eq!((fx + OFFSET.0, fy + OFFSET.1), (cx, cy));
+            assert_eq!(window_frame::outer_resizable(cw, ch), (fw, fh));
+            assert_eq!(desk.terminal().size(), (cols, rows));
+        }
+
+        #[test]
+        fn the_desk_fits_comfortably_on_the_kernel_stack() {
+            // The session keeps the desk on the 128 KiB boot stack.
+            // WolfTerminal's window, tens of KiB at the largest grid, lives
+            // in the caller's static instead (`Buffers::terminal_window`).
+            let size = core::mem::size_of::<Desk<'static>>();
+            assert!(core::mem::size_of::<Term>() > 24 * 1024);
+            assert!(size <= 16 * 1024, "{size}");
+        }
+
+        #[test]
+        fn maximise_fills_the_work_area_and_puts_the_terminal_back() {
+            assert_eq!((MAX_COLS, MAX_ROWS), (133, 52));
+            for (w, h, fit) in [(800, 600, (133, 52)), (640, 480, (106, 40))] {
+                let mut b = bufs();
+                let mut desk = open!(w, h, b).unwrap();
+                desk.start(facts(), &mut b.screen).unwrap();
+                let before = desk.window(TERMINAL_ID + FRAME).unwrap();
+                assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+                frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+                assert_eq!((desk.grid(), desk.maximized()), (fit, true));
+                assert_terminal_framed(&desk);
+                let (fx, fy, fw, fh) = desk.window(TERMINAL_ID + FRAME).unwrap();
+                assert_eq!((fx, fy), (0, BELOW_STATUS as i32));
+                assert!(fw <= w && fy as u32 + fh <= h - taskbar::HEIGHT, "{fw}x{fh}");
+                assert_eq!(desk.focused(), Some(TERMINAL_ID));
+                // The whole bigger window is on screen, drawn and in use.
+                let (cx, cy, cw, ch) = desk.window(TERMINAL_ID).unwrap();
+                let corner = (cy as u32 + ch - 1) * w + cx as u32 + cw - 1;
+                assert_eq!(b.screen[corner as usize], super::super::PALETTE[usize::from(super::super::DEFAULT_BG)]);
+                for _ in 0..fit.1 {
+                    type_line(&mut desk, b"\r", &mut b.screen);
+                }
+                assert_eq!(row(&desk, fit.1 - 1), "wolf:~$");
+                // The taskbar stays on top of it.
+                assert_eq!(desk.order().last(), Some(TASKBAR_ID));
+                // Pressed again, it goes back where and as large as it was.
+                frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+                assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+                assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), before);
+                assert_terminal_framed(&desk);
+                assert_eq!(row(&desk, ROWS - 1), "wolf:~$");
+                // Its minimise button sits left of maximise.
+                frame_button(&mut desk, TERMINAL_ID, TERMINAL_MINIMIZE, &mut b.screen);
+                assert_eq!(desk.state(TERMINAL_ID), State::Minimized);
+            }
+        }
+
+        #[test]
+        fn the_grip_resizes_in_whole_cells_within_the_screen() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (fx, fy, _, _) = desk.window(TERMINAL_ID + FRAME).unwrap();
+            // 120 pixels narrower is 20 columns; 55 shorter is 6 rows (5.5).
+            grip_drag(&mut desk, &[(-60, -30), (-60, -25)], &mut b.screen);
+            assert_eq!(desk.grid(), (80, 34));
+            assert_terminal_framed(&desk);
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap().0, fx);
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap().1, fy);
+            // Where the terminal no longer reaches shows the desktop.
+            let (cx, cy, _, _) = desk.window(TERMINAL_ID).unwrap();
+            let gone = ((cy + 395) as u32 * 800 + (cx + 590) as u32) as usize;
+            assert_eq!(b.screen[gone], BACKGROUND);
+            // The shell keeps working in the new grid: at 30 columns a
+            // line of 40 wraps after its 22nd letter.
+            grip_drag(&mut desk, &[(-300, 0)], &mut b.screen);
+            assert_eq!(desk.grid(), (30, 34));
+            type_line(&mut desk, &[b'a'; 40], &mut b.screen);
+            let prompt = (0..34).map(|r| row(&desk, r)).position(|r| r.starts_with("wolf:~$ aaa")).unwrap();
+            assert_eq!(row(&desk, prompt), format!("wolf:~$ {}", "a".repeat(22)));
+            assert_eq!(row(&desk, prompt + 1), "a".repeat(18));
+            // Never smaller than the smallest grid, never larger than fits.
+            grip_drag(&mut desk, &[(-700, -500)], &mut b.screen);
+            assert_eq!(desk.grid(), (MIN_COLS, MIN_ROWS));
+            grip_drag(&mut desk, &[(900, 900)], &mut b.screen);
+            let (cols, rows) = desk.grid();
+            assert!(cols <= MAX_COLS && rows <= MAX_ROWS);
+            assert_terminal_framed(&desk);
+            // After the release, motion resizes nothing.
+            let grid = desk.grid();
+            let mut held = 0;
+            desk.pointer(-40, -40, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.grid(), grid);
+            // A grip drag on a maximised terminal ends the maximised state.
+            frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+            assert!(desk.maximized());
+            grip_drag(&mut desk, &[(-60, -100)], &mut b.screen);
+            assert!(!desk.maximized());
+            assert_eq!(desk.grid(), (123, 42));
+        }
+
+        #[test]
+        fn closing_the_terminal_brings_it_back_at_its_first_size() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let before = desk.window(TERMINAL_ID + FRAME).unwrap();
+            frame_button(&mut desk, TERMINAL_ID, MAXIMIZE, &mut b.screen);
+            frame_button(&mut desk, TERMINAL_ID, CLOSE, &mut b.screen);
+            assert_eq!(desk.state(TERMINAL_ID), State::Closed);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!((desk.grid(), desk.maximized()), ((COLS, ROWS), false));
+            assert_eq!(desk.window(TERMINAL_ID + FRAME).unwrap(), before);
+            assert_terminal_framed(&desk);
+            assert!(row(&desk, 0).starts_with("WolfOS desktop terminal."));
+            // The frames of fixed-size applications have no maximise button:
+            // the same place on WolfMonitor's frame is its minimise button.
+            frame_button(&mut desk, MONITOR_ID, MAXIMIZE, &mut b.screen);
+            assert_eq!(desk.state(MONITOR_ID), State::Minimized);
+        }
+
+        const LEFT_GUI: u16 = 0xe3;
+        const ESCAPE: u16 = 0x29;
+        const DOWN_KEY: u16 = 0x51;
+        const ENTER_KEY: u16 = 0x28;
+
+        /// Press and release a key; what the press did.
+        fn press(desk: &mut Desk<'_>, usage: u16, screen: &mut [u32]) -> Outcome {
+            let out = desk.key(usage, true, facts, screen).unwrap();
+            let release = desk.key(usage, false, facts, screen).unwrap();
+            assert_eq!((release.ran, release.action), (None, Action::None));
+            out
+        }
+
+        fn launcher_row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.launcher_window.terminal().row_text(row))
+        }
+
+        fn wolf_button(desk: &mut Desk<'_>, screen: &mut [u32]) {
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            click(desk, (taskbar::start_x(bw) + 10) as i32, by + 10, screen);
+        }
+
+        #[test]
+        fn a_left_gui_tap_opens_the_launcher_and_enter_launches() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+            // The status bar says how to open it.
+            let hint = String::from_utf8_lossy(&desk.status().row_text(1)).to_string();
+            assert!(hint.contains("Wolf or Left GUI opens the launcher"), "{hint}");
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(desk.launcher_open());
+            assert_eq!(desk.focused(), Some(LAUNCHER_ID));
+            // Above the Wolf button, on top, its first entry selected.
+            let (lx, ly, lw, lh) = desk.window(LAUNCHER_ID).unwrap();
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            assert_eq!((lx + lw as i32, ly + lh as i32), ((taskbar::start_x(bw) + taskbar::START_W) as i32, by));
+            assert_eq!(desk.order().last(), Some(LAUNCHER_ID));
+            assert!(launcher_row(&desk, 0).contains("Wolf"));
+            assert_eq!(launcher_row(&desk, 1), " > WolfTerminal");
+            assert_eq!(b.screen[(ly as usize + 15) * 800 + lx as usize + 30], super::super::PALETTE[7]);
+            // Keys go to the menu, not the shell.
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            assert_eq!(launcher_row(&desk, 3), " > WolfSettings");
+            let out = press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!((out.ran, out.action), (None, Action::None));
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.state(SETTINGS_ID), State::Focused);
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // Escape closes it and gives the keyboard back.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(desk.launcher_open());
+            press(&mut desk, ESCAPE, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            assert_eq!(desk.window(LAUNCHER_ID).map(|_| desk.desktop.hidden(LAUNCHER_ID)), Some(Ok(true)));
+            // A second tap closes it too; reopened, it starts on its first entry.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert_eq!(launcher_row(&desk, 1), " > WolfTerminal");
+            // Alt-Tab away closes it.
+            alt_tab(&mut desk, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert!(APPS.contains(&desk.focused().unwrap()));
+        }
+
+        #[test]
+        fn left_gui_used_as_a_modifier_does_not_open_the_launcher() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // Left GUI with a drag moves the terminal; its release opens nothing.
+            let (x0, y0, _, _) = desk.window(TERMINAL_ID).unwrap();
+            desk.key(LEFT_GUI, true, facts, &mut b.screen).unwrap();
+            let mut held = 0;
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(-20, 10, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            desk.key(LEFT_GUI, false, facts, &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.window(TERMINAL_ID).unwrap().0, x0 - 20);
+            assert_eq!(desk.window(TERMINAL_ID).unwrap().1, y0 + 10);
+            // Left GUI with another key held in between opens nothing either.
+            desk.key(LEFT_GUI, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x04, &mut b.screen);
+            desk.key(LEFT_GUI, false, facts, &mut b.screen).unwrap();
+            assert!(!desk.launcher_open());
+        }
+
+        #[test]
+        fn the_wolf_button_and_clicks_drive_the_launcher() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            wolf_button(&mut desk, &mut b.screen);
+            assert!(desk.launcher_open());
+            // The button is lit while the menu is open.
+            let (_, by, bw, _) = desk.window(TASKBAR_ID).unwrap();
+            let lit = b.screen[(by as usize + 10) * 800 + taskbar::start_x(bw) as usize + 2];
+            assert_eq!(lit, taskbar::button_colour(State::Focused));
+            wolf_button(&mut desk, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            let unlit = b.screen[(by as usize + 10) * 800 + taskbar::start_x(bw) as usize + 2];
+            assert_eq!(unlit, taskbar::button_colour(State::Open));
+            // A click on an entry chooses it: WolfMonitor comes up.
+            wolf_button(&mut desk, &mut b.screen);
+            let (lx, ly, _, _) = desk.window(LAUNCHER_ID).unwrap();
+            click(&mut desk, lx + 20, ly + 2 * CELL_H as i32 + 4, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(MONITOR_ID));
+            assert_eq!(desk.take_action(), (None, Action::None));
+            // A click on the heading chooses nothing and keeps it open.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, lx + 20, ly + 3, &mut b.screen);
+            assert!(desk.launcher_open());
+            // A click elsewhere closes it; the click still lands there.
+            let (tx, ty, _, _) = desk.window(TERMINAL_ID).unwrap();
+            click(&mut desk, tx + 30, ty + 30, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            // On the empty desktop it closes too, and that click leaves no
+            // window focused, as it does with the launcher closed.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, 5, 300, &mut b.screen);
+            assert!(!desk.launcher_open());
+            assert_eq!(desk.focused(), None);
+            click(&mut desk, tx + 30, ty + 30, &mut b.screen);
+            click(&mut desk, 5, 300, &mut b.screen);
+            assert_eq!(desk.focused(), None);
+            // Restart and Power off become the kernel's actions, taken once.
+            wolf_button(&mut desk, &mut b.screen);
+            click(&mut desk, lx + 20, ly + 4 * CELL_H as i32 + 4, &mut b.screen);
+            assert_eq!(desk.take_action(), (Some("reboot"), Action::Reboot));
+            assert_eq!(desk.take_action(), (None, Action::None));
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            let out = press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!((out.ran, out.action), (Some("poweroff"), Action::Poweroff));
         }
 
         #[test]

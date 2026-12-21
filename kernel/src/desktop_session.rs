@@ -41,6 +41,8 @@ struct Buffers {
     settings: [u32; desk::SETTINGS_PIXELS],
     settings_frame: [u32; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [u32; desk::TASKBAR_PIXELS],
+    launcher: [u32; desk::LAUNCHER_PIXELS],
+    terminal_window: desk::Term,
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -53,6 +55,8 @@ static mut BUFFERS: Buffers = Buffers {
     settings: [0; desk::SETTINGS_PIXELS],
     settings_frame: [0; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [0; desk::TASKBAR_PIXELS],
+    launcher: [0; desk::LAUNCHER_PIXELS],
+    terminal_window: desk::Term::closed(crate::hid_keymap::Layout::TurkishQ),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -290,6 +294,8 @@ pub fn run(boot: Boot) -> ! {
         settings: &mut buffers.settings,
         settings_frame: &mut buffers.settings_frame,
         taskbar: &mut buffers.taskbar,
+        launcher: &mut buffers.launcher,
+        terminal_window: &mut buffers.terminal_window,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
@@ -348,10 +354,15 @@ pub fn run(boot: Boot) -> ! {
     let mut keyboard = true;
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
-    let mut placed = desk::APPS.map(|app| desk.window(app));
+    let mut launcher = desk.launcher_open();
+    // Where each application's window is: its corner only, so a resize
+    // that keeps the corner is not reported as a move.
+    let corner = |desk: &Desk<'_>, app| desk.window(app).map(|(x, y, _, _)| (x, y));
+    let mut placed = desk::APPS.map(|app| corner(&desk, app));
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
     let mut speed = desk.speed();
+    let mut grid = (desk.grid(), desk.maximized());
     loop {
         match next(&mut keyboard, &mut pointer) {
             Input::Key(byte) => {
@@ -375,6 +386,12 @@ pub fn run(boot: Boot) -> ! {
                         shown.show_rect(screen, repaint);
                         let (x, y) = desk.pointer_at();
                         shown.move_arrow(screen, (x as u32, y as u32));
+                        // Restart or Power off chosen in the launcher.
+                        let (ran, action) = desk.take_action();
+                        if let Some(name) = ran {
+                            serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                        }
+                        act(action, &boot, &packets);
                     }
                     Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
                 }
@@ -384,6 +401,13 @@ pub fn run(boot: Boot) -> ! {
         if desk.focused() != focus {
             focus = desk.focused();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
+        }
+        if desk.launcher_open() != launcher {
+            launcher = desk.launcher_open();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_LAUNCHER state={}\n",
+                if launcher { "open" } else { "closed" }
+            ));
         }
         // Launches, minimises, closes and WolfSettings' changes. Focus
         // moves are FOCUS lines, so an open window is just open.
@@ -402,13 +426,24 @@ pub fn run(boot: Boot) -> ! {
             speed = desk.speed();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_SPEED value={speed}\n"));
         }
+        // A maximise, a restore or a grip drag, once the button is up:
+        // WolfTerminal's new grid, before the move that may come with it.
+        if held == 0 && (desk.grid(), desk.maximized()) != grid {
+            grid = (desk.grid(), desk.maximized());
+            let ((cols, rows), maximized) = grid;
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_RESIZE window={} cols={cols} rows={rows} maximized={}\n",
+                desk::TERMINAL_ID,
+                u8::from(maximized),
+            ));
+        }
         // A drag is reported once, when its button is let go.
         if held == 0 {
             for (app, before) in desk::APPS.into_iter().zip(placed.iter_mut()) {
-                let now = desk.window(app);
+                let now = corner(&desk, app);
                 if now != *before {
                     *before = now;
-                    if let Some((x, y, _, _)) = now {
+                    if let Some((x, y)) = now {
                         serial::write_fmt(format_args!("WOLFOS_DESKTOP_MOVED window={app} x={x} y={y}\n"));
                     }
                 }

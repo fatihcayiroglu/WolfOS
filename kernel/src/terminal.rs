@@ -108,6 +108,9 @@ struct Cursor {
 
 pub struct Terminal<const COLS: usize, const ROWS: usize> {
     cells: [[Cell; COLS]; ROWS],
+    /// The grid in use: at most `COLS` x `ROWS`, changed by `resize`.
+    cols: usize,
+    rows: usize,
     cursor: Cursor,
     saved: Cursor,
     /// Scroll region, inclusive.
@@ -155,7 +158,7 @@ impl<const COLS: usize, const ROWS: usize> Default for Terminal<COLS, ROWS> {
 impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     const VALID: () = assert!(COLS >= 2 && COLS <= 1024 && ROWS >= 2 && ROWS <= 64);
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         let () = Self::VALID;
         let cursor = Cursor {
             row: 0,
@@ -165,6 +168,8 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         };
         Self {
             cells: [[BLANK; COLS]; ROWS],
+            cols: COLS,
+            rows: ROWS,
             cursor,
             saved: cursor,
             top: 0,
@@ -178,16 +183,84 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             utf8_left: 0,
             utf8_value: 0,
             utf8_len: 0,
-            dirty: Self::all_rows(),
+            dirty: Self::all_rows(ROWS),
         }
     }
 
-    fn all_rows() -> u64 {
-        if ROWS == 64 {
+    const fn all_rows(rows: usize) -> u64 {
+        if rows == 64 {
             u64::MAX
         } else {
-            (1u64 << ROWS) - 1
+            (1u64 << rows) - 1
         }
+    }
+
+    /// RIS (`ESC c`): everything as `new` leaves it, in place, keeping the
+    /// grid in use. In place, because a whole new terminal would be built
+    /// on the stack first, and the desktop's is tens of KiB.
+    pub fn reset(&mut self) {
+        let rows = self.rows;
+        for line in self.cells.iter_mut() {
+            line.fill(BLANK);
+        }
+        let cursor = Cursor {
+            row: 0,
+            col: 0,
+            pen: BLANK,
+            pending_wrap: false,
+        };
+        self.cursor = cursor;
+        self.saved = cursor;
+        (self.top, self.bottom) = (0, rows - 1);
+        self.cursor_visible = true;
+        self.application_cursor = false;
+        self.state = State::Ground;
+        self.params = [0; MAX_PARAMS];
+        self.count = 0;
+        self.private = false;
+        self.utf8_left = 0;
+        self.utf8_value = 0;
+        self.utf8_len = 0;
+        self.dirty = Self::all_rows(rows);
+    }
+
+    /// Columns and rows in use.
+    pub fn size(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    /// Use a `cols` x `rows` grid, at least 2 x 2 and at most the
+    /// terminal's capacity; false (and nothing changed) otherwise. Text
+    /// keeps its place from the top left without reflowing; when the grid
+    /// loses rows below the cursor's, the rows above it scroll off so the
+    /// cursor's line stays in view. Cells outside the grid are blanked, so
+    /// growing again shows blanks, the scroll region becomes the whole
+    /// grid and every row is redrawn.
+    pub fn resize(&mut self, cols: usize, rows: usize) -> bool {
+        if !(2..=COLS).contains(&cols) || !(2..=ROWS).contains(&rows) {
+            return false;
+        }
+        if self.cursor.row >= rows {
+            let lost = self.cursor.row + 1 - rows;
+            self.cells.copy_within(lost..self.rows, 0);
+            self.cursor.row -= lost;
+            self.saved.row = self.saved.row.saturating_sub(lost);
+        }
+        // Everything outside both the old and the new grid is blank.
+        let (keep_cols, keep_rows) = (cols.min(self.cols), rows.min(self.rows));
+        for (r, line) in self.cells.iter_mut().enumerate() {
+            let from = if r < keep_rows { keep_cols } else { 0 };
+            line[from..].fill(BLANK);
+        }
+        (self.cols, self.rows) = (cols, rows);
+        (self.top, self.bottom) = (0, rows - 1);
+        for cursor in [&mut self.cursor, &mut self.saved] {
+            cursor.row = cursor.row.min(rows - 1);
+            cursor.col = cursor.col.min(cols - 1);
+            cursor.pending_wrap = false;
+        }
+        self.dirty = Self::all_rows(rows);
+        true
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Cell {
@@ -324,7 +397,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         let Cursor { row, col, pen, .. } = self.cursor;
         self.cells[row][col] = pen.with_char(ch);
         self.touch(row);
-        if col + 1 < COLS {
+        if col + 1 < self.cols {
             self.cursor.col += 1;
         } else {
             self.cursor.pending_wrap = true;
@@ -339,7 +412,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             }
             0x09 => {
                 let next = (self.cursor.col / TAB_STOP + 1) * TAB_STOP;
-                self.cursor.col = next.min(COLS - 1);
+                self.cursor.col = next.min(self.cols - 1);
                 self.cursor.pending_wrap = false;
             }
             0x0a..=0x0c => self.line_feed(),
@@ -356,7 +429,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         self.cursor.pending_wrap = false;
         if self.cursor.row == self.bottom {
             self.scroll_up(1);
-        } else if self.cursor.row + 1 < ROWS {
+        } else if self.cursor.row + 1 < self.rows {
             self.cursor.row += 1;
         }
     }
@@ -387,7 +460,9 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     fn shift_rows(&mut self, from: usize, to: usize, n: usize, up: bool) {
         let span = to - from + 1;
         let n = n.min(span);
-        let blank = [self.blank(); COLS];
+        // Cells outside the grid stay plain blanks.
+        let mut blank = [BLANK; COLS];
+        blank[..self.cols].fill(self.blank());
         if n == span {
             self.cells[from..=to].fill(blank);
         } else if up {
@@ -412,7 +487,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
                 self.cursor.col = 0;
                 self.line_feed();
             }
-            b'c' => *self = Self::new(),
+            b'c' => self.reset(),
             // An intermediate byte: wait for the final one, then drop both.
             0x20..=0x2f => self.state = State::EscapeIgnore,
             _ => {}
@@ -421,8 +496,8 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     fn restore(&mut self) {
         self.cursor = self.saved;
-        self.cursor.row = self.cursor.row.min(ROWS - 1);
-        self.cursor.col = self.cursor.col.min(COLS - 1);
+        self.cursor.row = self.cursor.row.min(self.rows - 1);
+        self.cursor.col = self.cursor.col.min(self.cols - 1);
     }
 
     fn csi(&mut self, byte: u8, ignore: bool) {
@@ -495,61 +570,62 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
                 self.cursor.row = (row + n).min(if row <= self.bottom {
                     self.bottom
                 } else {
-                    ROWS - 1
+                    self.rows - 1
                 })
             }
-            b'C' => self.cursor.col = (col + n).min(COLS - 1),
+            b'C' => self.cursor.col = (col + n).min(self.cols - 1),
             b'D' => self.cursor.col = col.saturating_sub(n),
             b'E' | b'F' => {
                 self.cursor.col = 0;
                 self.cursor.row = if last == b'E' {
-                    (row + n).min(ROWS - 1)
+                    (row + n).min(self.rows - 1)
                 } else {
                     row.saturating_sub(n)
                 };
             }
-            b'G' => self.cursor.col = (n - 1).min(COLS - 1),
-            b'd' => self.cursor.row = (n - 1).min(ROWS - 1),
+            b'G' => self.cursor.col = (n - 1).min(self.cols - 1),
+            b'd' => self.cursor.row = (n - 1).min(self.rows - 1),
             b'H' | b'f' => {
-                self.cursor.row = (n - 1).min(ROWS - 1);
-                self.cursor.col = (self.param(1, 1) - 1).min(COLS - 1);
+                self.cursor.row = (n - 1).min(self.rows - 1);
+                self.cursor.col = (self.param(1, 1) - 1).min(self.cols - 1);
             }
             b'J' => match self.raw(0) {
                 0 => {
-                    self.erase(row, col, COLS);
-                    for r in row + 1..ROWS {
-                        self.erase(r, 0, COLS);
+                    self.erase(row, col, self.cols);
+                    for r in row + 1..self.rows {
+                        self.erase(r, 0, self.cols);
                     }
                 }
                 1 => {
                     for r in 0..row {
-                        self.erase(r, 0, COLS);
+                        self.erase(r, 0, self.cols);
                     }
                     self.erase(row, 0, col + 1);
                 }
                 2 | 3 => {
-                    for r in 0..ROWS {
-                        self.erase(r, 0, COLS);
+                    for r in 0..self.rows {
+                        self.erase(r, 0, self.cols);
                     }
                 }
                 _ => {}
             },
             b'K' => match self.raw(0) {
-                0 => self.erase(row, col, COLS),
+                0 => self.erase(row, col, self.cols),
                 1 => self.erase(row, 0, col + 1),
-                2 => self.erase(row, 0, COLS),
+                2 => self.erase(row, 0, self.cols),
                 _ => {}
             },
-            b'X' => self.erase(row, col, (col + n).min(COLS)),
+            b'X' => self.erase(row, col, (col + n).min(self.cols)),
             b'P' | b'@' => {
                 let blank = self.blank();
+                let cols = self.cols;
                 let line = &mut self.cells[row];
-                let n = n.min(COLS - col);
+                let n = n.min(cols - col);
                 if last == b'P' {
-                    line.copy_within(col + n.., col);
-                    line[COLS - n..].fill(blank);
+                    line.copy_within(col + n..cols, col);
+                    line[cols - n..cols].fill(blank);
                 } else {
-                    line.copy_within(col..COLS - n, col + n);
+                    line.copy_within(col..cols - n, col + n);
                     line[col..col + n].fill(blank);
                 }
                 self.touch(row);
@@ -562,7 +638,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             }
             b'r' => {
                 let top = self.param(0, 1) - 1;
-                let bottom = (self.param(1, ROWS as u16) - 1).min(ROWS - 1);
+                let bottom = (self.param(1, self.rows as u16) - 1).min(self.rows - 1);
                 if top < bottom {
                     (self.top, self.bottom) = (top, bottom);
                     self.cursor.row = 0;
@@ -645,6 +721,52 @@ mod tests {
         // A tab at the last column stays there.
         t.feed(b"\tYZ");
         assert_eq!(rows(&t)[..2], ["01234567XY", "Z         "]);
+    }
+
+    #[test]
+    fn resizing_keeps_text_in_place_and_the_cursor_line_in_view() {
+        let mut t = term("0123456789\r\nab\r\ncd\r\nef");
+        assert_eq!(t.size(), (10, 4));
+        t.take_dirty();
+        // Narrower and shorter: rows above the cursor's scroll off.
+        assert!(t.resize(4, 2));
+        assert_eq!(t.size(), (4, 2));
+        assert_eq!(t.cursor(), (1, 2));
+        assert_eq!(t.take_dirty(), 0b11);
+        assert_eq!(rows(&t), ["cd        ", "ef        ", "          ", "          "]);
+        // Text now wraps and scrolls inside the smaller grid.
+        t.feed(b"gh");
+        assert_eq!(t.cursor(), (1, 3), "pending wrap at the new last column");
+        t.feed(b"i");
+        assert_eq!(rows(&t)[..2], ["efgh      ", "i         "]);
+        // Cursor moves and erases stop at the grid's edge.
+        t.feed(b"\x1b[9;9H");
+        assert_eq!(t.cursor(), (1, 3));
+        t.feed(b"\x1b[2J");
+        assert_eq!(rows(&t)[..2], ["          ", "          "]);
+        // Growing shows blanks, not what was cut off.
+        t.feed(b"\x1b[1;1HWXYZ");
+        assert!(t.resize(10, 4));
+        assert_eq!(rows(&t), ["WXYZ      ", "          ", "          ", "          "]);
+        assert_eq!(t.take_dirty(), 0b1111);
+        // Insert and delete characters stay inside the grid.
+        assert!(t.resize(6, 3));
+        t.feed(b"\x1b[1;2H\x1b[2@");
+        assert_eq!(rows(&t)[0], "W  XYZ    ");
+        t.feed(b"\x1b[3P");
+        assert_eq!(rows(&t)[0], "WYZ       ");
+        // A reset keeps the size; out-of-range sizes are refused.
+        t.feed(b"\x1bc");
+        assert_eq!(t.size(), (6, 3));
+        for (cols, rows) in [(1, 3), (6, 1), (11, 3), (6, 5), (0, 0)] {
+            assert!(!t.resize(cols, rows), "{cols}x{rows}");
+            assert_eq!(t.size(), (6, 3));
+        }
+        // The scroll region becomes the whole new grid.
+        let mut t = term("\x1b[2;3r");
+        assert!(t.resize(10, 3));
+        t.feed(b"a\r\nb\r\nc\r\nd");
+        assert_eq!(rows(&t)[..3], ["b         ", "c         ", "d         "]);
     }
 
     #[test]
@@ -878,6 +1000,30 @@ mod tests {
     }
 
     #[test]
+    fn reset_in_place_leaves_what_a_new_terminal_has_at_the_same_size() {
+        let mut t = T::new();
+        assert!(t.resize(8, 3));
+        t.feed("\x1b[2;3r\x1b[31;44mab\x1b7\x1b[?25l\x1b[?1h\x1b[5;9".as_bytes());
+        t.feed(&[0xe2, 0x82]);
+        t.feed(b"\x1bc");
+        let mut fresh = T::new();
+        assert!(fresh.resize(8, 3));
+        assert_eq!(t.size(), fresh.size());
+        assert_eq!(t.cells, fresh.cells);
+        assert_eq!((t.cursor, t.saved), (fresh.cursor, fresh.saved));
+        assert_eq!((t.top, t.bottom), (fresh.top, fresh.bottom));
+        assert_eq!((t.cursor_visible, t.application_cursor), (true, false));
+        assert!(matches!(t.state, State::Ground));
+        assert_eq!((t.params, t.count, t.private), (fresh.params, fresh.count, fresh.private));
+        assert_eq!((t.utf8_left, t.utf8_value, t.utf8_len), (0, 0, 0));
+        assert_eq!(t.take_dirty(), fresh.take_dirty());
+        // And it reads on as a new one does.
+        t.feed(b"a\x1b[2Cx");
+        fresh.feed(b"a\x1b[2Cx");
+        assert_eq!(rows(&t), rows(&fresh));
+    }
+
+    #[test]
     fn only_changed_rows_are_reported() {
         let mut t = T::new();
         assert_eq!(t.take_dirty(), 0b1111);
@@ -927,5 +1073,48 @@ mod tests {
         }
         let (r, c) = big.cursor();
         assert!(r < 25 && c < 80);
+    }
+
+    #[test]
+    fn random_bytes_and_resizes_stay_inside_the_grid() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Whole sequences, so coloured blanks, scrolls and edits happen often.
+        let tokens: [&[u8]; 18] = [
+            b"ab", b"\xc3\xa9", b"\r\n", b"\n", b"\x08", b"\t", b"\x1b[44m", b"\x1b[0m",
+            b"\x1b[S", b"\x1b[T", b"\x1b[2L", b"\x1b[M", b"\x1b[2@", b"\x1b[P", b"\x1b[K",
+            b"\x1b[2;3r", b"\x1b[9;9H", b"\x1bc",
+        ];
+        for _ in 0..200 {
+            let mut t = Terminal::<12, 6>::new();
+            for _ in 0..400 {
+                let n = next();
+                if n % 23 == 0 {
+                    let (cols, rows) = ((n >> 8) as usize % 14, (n >> 16) as usize % 8);
+                    let before = t.size();
+                    let ok = t.resize(cols, rows);
+                    assert_eq!(ok, (2..=12).contains(&cols) && (2..=6).contains(&rows));
+                    assert_eq!(t.size(), if ok { (cols, rows) } else { before });
+                } else {
+                    t.feed(tokens[(n >> 8) as usize % tokens.len()]);
+                }
+                let (cols, rows) = t.size();
+                let (r, c) = t.cursor();
+                assert!(r < rows && c < cols, "cursor {r},{c} in {cols}x{rows}");
+                assert!(t.top < t.bottom && t.bottom < rows);
+                for row in 0..6 {
+                    for col in 0..12 {
+                        if row >= rows || col >= cols {
+                            assert_eq!(t.cell(row, col), BLANK, "{row},{col} outside {cols}x{rows}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
