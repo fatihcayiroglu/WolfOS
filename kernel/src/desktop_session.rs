@@ -409,6 +409,7 @@ pub fn run(boot: Boot) -> ! {
     let mut launcher = desk.launcher_open();
     let mut opened = desk.files_opened();
     let mut saves = desk.editor_saves();
+    let mut stored = desk.settings_saves();
     let mut volume = desk.files_summary();
     // Where each application's window is: its corner only, so a resize
     // that keeps the corner is not reported as a move.
@@ -510,6 +511,15 @@ pub fn run(boot: Boot) -> ! {
         if desk.speed() != speed {
             speed = desk.speed();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_SPEED value={speed}\n"));
+        }
+        // WolfSettings wrote the values in use to WolfFS.
+        if desk.settings_saves() != stored {
+            stored = desk.settings_saves();
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_SETTINGS_SAVED file={} layout={} speed={speed}\n",
+                crate::wolf_settings::FILE,
+                layout_name(layout)
+            ));
         }
         // A maximise, a restore or a grip drag, once the button is up:
         // WolfTerminal's new grid, before the move that may come with it.

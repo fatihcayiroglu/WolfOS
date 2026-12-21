@@ -620,7 +620,7 @@ pub mod desk {
     use super::window_frame::{self, OFFSET, Part};
     use super::wolf_editor::{self, Editor};
     use super::wolf_files::{self, Files};
-    use super::wolf_settings::{Change, Settings};
+    use super::wolf_settings::{self, Change, Settings};
 
     /// The desktop never grows past this; a larger screen shows it centred.
     pub const MAX_WIDTH: u32 = 800;
@@ -805,6 +805,10 @@ pub mod desk {
         editor: &'a mut Editor,
         /// Files WolfEditor saved so far, and the last one's size.
         saves: (u64, usize),
+        /// Whether the last settings change was written to WolfFS.
+        stored: Option<bool>,
+        /// Settings written to WolfFS so far.
+        settings_saves: u64,
         settings: Settings,
         launcher_window: LauncherWindow,
         menu: Menu,
@@ -1042,6 +1046,8 @@ pub mod desk {
                 editor_window,
                 editor: wolf_editor,
                 saves: (0, 0),
+                stored: None,
+                settings_saves: 0,
                 settings: Settings::new(),
                 launcher_window,
                 menu: Menu::new(),
@@ -1133,6 +1139,8 @@ pub mod desk {
             self.show_status()?;
             self.show_monitor()?;
             self.show_settings()?;
+            // Settings kept from before, if WolfFS holds them.
+            self.apply_stored()?;
             self.frames()?;
             self.taskbar()?;
             let (x, y) = ((self.width / 2) as i32, (self.height / 2) as i32);
@@ -1244,13 +1252,16 @@ pub mod desk {
                     match self.settings.key(code as u16, down, self.speed) {
                         Change::None => {}
                         Change::Selection => self.show_settings()?,
-                        Change::Layout => self.set_layout(match self.layout {
-                            KeyLayout::TurkishQ => KeyLayout::Us,
-                            KeyLayout::Us => KeyLayout::TurkishQ,
-                        })?,
+                        Change::Layout => {
+                            self.set_layout(match self.layout {
+                                KeyLayout::TurkishQ => KeyLayout::Us,
+                                KeyLayout::Us => KeyLayout::TurkishQ,
+                            })?;
+                            self.store_settings()?;
+                        }
                         Change::Speed(speed) => {
                             self.speed = speed;
-                            self.show_settings()?;
+                            self.store_settings()?;
                         }
                     }
                 }
@@ -1275,6 +1286,7 @@ pub mod desk {
                         }
                         if let Action::Layout(layout) = action {
                             self.set_layout(layout)?;
+                            self.store_settings()?;
                         }
                     }
                 }
@@ -1460,6 +1472,10 @@ pub mod desk {
                     editor.saved();
                     self.saves = (self.saves.0 + 1, self.editor.text().len());
                     self.show_files()?;
+                    // The settings file, edited by hand: use what it says.
+                    if self.editor.path() == wolf_settings::FILE {
+                        self.apply_stored()?;
+                    }
                 }
                 Err(_) => editor.save_failed(),
             }
@@ -1881,6 +1897,43 @@ pub mod desk {
             Ok(())
         }
 
+        /// Write the layout and pointer speed in use to WolfFS, in one
+        /// transaction, and say on WolfSettings' last row how it went.
+        fn store_settings(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; wolf_settings::FILE_BYTES];
+            let n = wolf_settings::store(self.layout == KeyLayout::Us, self.speed, &mut text);
+            let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
+            self.stored = Some(written);
+            self.settings_saves += u64::from(written);
+            self.show_settings()?;
+            self.show_files()
+        }
+
+        /// Use the settings kept in WolfFS, if the file is there: each
+        /// value it holds that the desktop offers. Nothing is written back.
+        fn apply_stored(&mut self) -> Result<(), DeskError> {
+            let mut text = [0u8; 4 * wolf_settings::FILE_BYTES];
+            let Ok(n) = self.files.read_file(wolf_settings::FILE, &mut text) else {
+                return Ok(());
+            };
+            let stored = wolf_settings::load(&text[..n]);
+            if let Some(us) = stored.us {
+                let layout = if us { KeyLayout::Us } else { KeyLayout::TurkishQ };
+                if layout != self.layout {
+                    self.set_layout(layout)?;
+                }
+            }
+            if let Some(speed) = stored.speed {
+                self.speed = speed;
+            }
+            self.show_settings()
+        }
+
+        /// Settings written to WolfFS so far.
+        pub const fn settings_saves(&self) -> u64 {
+            self.settings_saves
+        }
+
         /// WolfEditor's text and note, drawn again. Out of line: its
         /// buffer is large.
         #[inline(never)]
@@ -1920,6 +1973,8 @@ pub mod desk {
         fn show_settings(&mut self) -> Result<(), DeskError> {
             let mut text = Line::<512>::new();
             self.settings.text(layout_name(self.layout), self.speed, &mut |bytes| text.put(bytes));
+            text.put(b"\r\n");
+            text.put(wolf_settings::stored_note(self.stored));
             self.settings_window.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }
@@ -2628,6 +2683,65 @@ pub mod desk {
             assert_eq!(desk.focused(), Some(TERMINAL_ID));
             desk.key(0x33, true, facts, &mut b.screen).unwrap();
             assert_eq!(row(&desk, 1), "wolf:~$ ;");
+        }
+
+        #[test]
+        fn wolfsettings_keeps_its_values_in_wolffs() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            assert!(set_row(&desk, 6).contains("Kept in WolfFS: settings.conf"), "{}", set_row(&desk, 6));
+            assert!(!desk.files.exists(wolf_settings::FILE));
+            // Each change is written at once, in one transaction.
+            let before = desk.files_summary().unwrap();
+            press(&mut desk, 0x4f, &mut b.screen);
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=1\n");
+            assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
+            assert!(set_row(&desk, 6).contains("Saved to WolfFS: settings.conf"));
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, 0x4f, &mut b.screen);
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=2\n");
+            assert_eq!(desk.settings_saves(), 2);
+            // Edited by hand in WolfEditor and saved, the file is used.
+            // WolfFiles from the launcher (the pointer moves twice as far).
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..3 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.focused(), Some(FILES_ID));
+            for _ in 0..3 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, KEY_E, &mut b.screen);
+            assert_eq!(desk.editor_path(), "settings.conf");
+            press(&mut desk, DOWN_KEY, &mut b.screen);
+            press(&mut desk, 0x4d, &mut b.screen);
+            press(&mut desk, 0x2a, &mut b.screen);
+            press(&mut desk, 0x20, &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=us\nspeed=3\n");
+            assert_eq!(desk.speed(), 3);
+            assert!(set_row(&desk, 3).contains("Pointer speed    3x"));
+            // Applying it wrote nothing back.
+            assert_eq!(desk.settings_saves(), 2);
+        }
+
+        #[test]
+        fn the_desktop_starts_with_the_settings_wolffs_holds() {
+            let mut b = bufs();
+            b.wolf_files.write_file(wolf_settings::FILE, b"layout=us\nspeed=3\n").unwrap();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!((desk.layout(), desk.speed()), (KeyLayout::Us, 3));
+            assert_eq!(desk.settings_saves(), 0);
+            // A file it can't read changes nothing.
+            let mut b = bufs();
+            b.wolf_files.write_file(wolf_settings::FILE, b"layout=qwertz\nspeed=7\n").unwrap();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!((desk.layout(), desk.speed()), (KeyLayout::TurkishQ, 1));
         }
 
         const MAXIMIZE: i32 = CLOSE + 14;

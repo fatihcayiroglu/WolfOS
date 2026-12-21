@@ -40,9 +40,15 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_FOCUS window=4",
         "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_LAYOUT name=us",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_POINTER_SPEED value=2",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=2",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_POINTER_SPEED value=1",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=4 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=3",
@@ -68,11 +74,11 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={README} crc=ok",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=8",
         "WOLFOS_DESKTOP_WINDOW app=8 state=open",
         f"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt bytes={TODAY + 5}",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
@@ -457,10 +463,19 @@ class TaskbarEvidenceTests(unittest.TestCase):
             seeded_size("", "docs/readme.txt")
 
     def test_the_delete_must_commit(self):
-        for bad in ("generation_advanced=0", "files=4 generation_advanced=1"):
-            text = log().replace("files=3 generation_advanced=1", bad if "files" in bad else "files=3 " + bad, 1)
+        delete = "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1"
+        for bad in (delete.replace("advanced=1", "advanced=0"), delete.replace("files=4", "files=5")):
+            text = log().replace(delete, bad, 1)
             with self.assertRaises(ValueError, msg=bad):
                 validate(text, SHUTDOWN, 0)
+
+    def test_every_settings_change_must_be_written(self):
+        saved = "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=2"
+        written = "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1"
+        for good, bad in ((saved, saved.replace("speed=2", "speed=1")), (saved, saved.replace("layout=us", "layout=tr-q")),
+                          (saved + "\r\n", ""), (written + "\r\n", ""), (written, written.replace("files=5", "files=4"))):
+            with self.assertRaises(ValueError, msg=bad):
+                validate(log().replace(good, bad, 1), SHUTDOWN, 0)
 
 
     def test_the_editor_save_must_match_what_was_typed(self):
@@ -473,7 +488,7 @@ class TaskbarEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 validate(text, SHUTDOWN, 0)
         # The save's own WolfFS transaction is required too.
-        text = log().replace("bytes={}\r\nWOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1".format(TODAY + 5),
+        text = log().replace("bytes={}\r\nWOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1".format(TODAY + 5),
                              "bytes={}".format(TODAY + 5), 1)
         with self.assertRaises(ValueError):
             validate(text, SHUTDOWN, 0)

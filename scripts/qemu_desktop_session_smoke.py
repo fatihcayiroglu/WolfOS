@@ -24,7 +24,8 @@ mouse, never writing to serial:
    WolfMonitor was; Alt-Tab returns to the terminal;
 6. the taskbar launches WolfSettings (a screendump must show it active
    and its button focused); Right, Down Right and Left switch the layout
-   to US and the pointer speed to 2x and back; its close button closes it;
+   to US and the pointer speed to 2x and back, each change written to
+   settings.conf on the WolfFS volume (ADR-0336); its close button closes it;
    WolfMonitor's taskbar button focuses, minimises and restores it;
 7. WolfTerminal's maximise button fills the work area (a screendump must
    show its frame active at the work area's corner, its content reaching
@@ -36,8 +37,8 @@ mouse, never writing to serial:
    (ADR-0334); WolfFiles' taskbar button opens it on its WolfFS volume
    (formatted, seeded and mounted at boot on a RAM disk: one FILES line
    before READY), Enter Down Enter reads docs/readme.txt, size and CRC
-   checked by WolfFS; Backspace twice, Up and Delete twice delete
-   hello.txt in a WolfFS transaction (ADR-0335); Enter on notes/ and E
+   checked by WolfFS; Backspace twice, Down twice and Delete twice delete
+   hello.txt in a WolfFS transaction (ADR-0335); Up, Enter on notes/ and E
    open notes/today.txt in WolfEditor, `wolf ` typed and Ctrl+S save it
    whole in one WolfFS transaction, Escape closes it (ADR-0336); Alt-Tab
    returns to the terminal;
@@ -296,9 +297,15 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_FOCUS window=4",
         "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_LAYOUT name=us",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_POINTER_SPEED value=2",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=2",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_POINTER_SPEED value=1",
+        "WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed=1",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=4 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=3",
@@ -324,11 +331,11 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={readme} crc=ok",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=8",
         "WOLFOS_DESKTOP_WINDOW app=8 state=open",
         f"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt bytes={today + len(EDITED)}",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
@@ -719,13 +726,16 @@ def main() -> int:
             qmp.execute("screendump", filename=str(shot))
             print("PASS: " + check_settings(shot.read_bytes(), r, colours,
                                             focused_button_colour(TASKBAR_SOURCE.read_text())))
-            for keys, marker in [(("right",), b"WOLFOS_DESKTOP_LAYOUT name=us\r\n"),
-                                 (("down", "right"), b"WOLFOS_DESKTOP_POINTER_SPEED value=2\r\n"),
-                                 (("left",), b"WOLFOS_DESKTOP_POINTER_SPEED value=1\r\n")]:
+            for keys, marker, speed in [(("right",), b"WOLFOS_DESKTOP_LAYOUT name=us\r\n", 1),
+                                        (("down", "right"), b"WOLFOS_DESKTOP_POINTER_SPEED value=2\r\n", 2),
+                                        (("left",), b"WOLFOS_DESKTOP_POINTER_SPEED value=1\r\n", 1)]:
                 begin = len(output)
                 qmp.keys(*keys)
                 wait_for(proc, output, marker, deadline, start=begin)
-            print("PASS: WolfSettings switched the layout to US and the pointer speed to 2x and back")
+                saved = f"WOLFOS_DESKTOP_SETTINGS_SAVED file=settings.conf layout=us speed={speed}\r\n"
+                wait_for(proc, output, saved.encode(), deadline, start=begin)
+            print("PASS: WolfSettings switched the layout to US and the pointer speed to 2x and back, "
+                  "each change written to WolfFS")
             close = (r.sx - FRAME_OFFSET[0] + 242 - CLOSE_FROM_RIGHT, r.sy - FRAME_OFFSET[1] + CLOSE_Y)
             click(close, b"WOLFOS_DESKTOP_WINDOW app=4 state=closed\r\n")
             print("PASS: the close button closed WolfSettings")
@@ -784,18 +794,20 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt ", deadline, start=begin)
             print("PASS: WolfFiles read docs/readme.txt from WolfFS, CRC checked")
             begin = len(output)
-            qmp.keys("backspace", "backspace", "up", "delete", "delete")
-            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
+            # At the root: docs/, notes/, hello.txt, settings.conf.
+            qmp.keys("backspace", "backspace", "down", "down", "delete", "delete")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
             print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
             begin = len(output)
-            qmp.keys("ret", "e")
+            # The selection is on settings.conf now: Up to notes/.
+            qmp.keys("up", "ret", "e")
             wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=open\r\n", deadline, start=begin)
             print("PASS: E in WolfFiles opened notes/today.txt in WolfEditor")
             begin = len(output)
             qmp.keys(*EDITED)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "ctrl"}, {"type": "qcode", "data": "s"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt ", deadline, start=begin)
-            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
             print("PASS: Ctrl+S saved WolfEditor's text through WolfFS")
             begin = len(output)
             qmp.keys("esc")
