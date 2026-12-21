@@ -1,0 +1,833 @@
+//! WolfEditor (ADR-0336): a text editor for the desktop.
+//!
+//! It edits UTF-8 text in a fixed buffer, driven by the bytes the
+//! terminal's key encoding gives (so every keyboard layout types into it):
+//! printable text, Enter, Backspace, Delete, the arrows, Home and End, with
+//! Shift to select; Ctrl+C, Ctrl+X and Ctrl+V for its clipboard, Ctrl+Z and
+//! Ctrl+Y to undo and redo, Ctrl+S to save, Escape to close. Closing with
+//! unsaved changes asks first. Saving is the caller's: WolfEditor hands
+//! over the path and the text, and the caller writes them in one WolfFS
+//! transaction. Pure: no devices, no allocation.
+
+/// The most text one file can hold in the editor.
+pub const TEXT_BYTES: usize = 8192;
+/// The clipboard's size.
+pub const CLIP_BYTES: usize = 1024;
+/// Edits kept for undo, and the most bytes one edit may remove or insert
+/// and still be undone.
+pub const UNDO: usize = 16;
+pub const UNDO_BYTES: usize = 256;
+/// The longest path the editor keeps.
+pub const PATH_BYTES: usize = 263;
+
+/// What the caller must do after an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    None,
+    /// Draw the editor again.
+    Changed,
+    /// Write `text()` to `path()`; then call `saved` or `save_failed`.
+    Save,
+    /// Close the editor.
+    Close,
+}
+
+/// What the last row says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    None,
+    Saved,
+    SaveFailed,
+    /// Escape with unsaved changes: Escape again closes without saving.
+    ConfirmClose,
+    /// The text is full; the input was refused.
+    Full,
+    /// The edit was too large to undo; history was cleared.
+    NoUndo,
+    /// The file is not UTF-8 or too large to edit.
+    CannotOpen,
+    /// The editor has no file to save to.
+    NoPath,
+    /// Another file was asked for while this one has unsaved changes.
+    Unsaved,
+}
+
+#[derive(Clone, Copy)]
+struct Bytes<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Bytes<N> {
+    const EMPTY: Self = Self { bytes: [0; N], len: 0 };
+
+    fn of(data: &[u8]) -> Option<Self> {
+        let mut out = Self::EMPTY;
+        out.bytes.get_mut(..data.len())?.copy_from_slice(data);
+        out.len = data.len();
+        Some(out)
+    }
+
+    fn get(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// One edit: at `at`, `removed` was replaced by `inserted`.
+#[derive(Clone, Copy)]
+struct Edit {
+    at: usize,
+    removed: Bytes<UNDO_BYTES>,
+    inserted: Bytes<UNDO_BYTES>,
+    /// The cursor before the edit.
+    cursor: usize,
+}
+
+impl Edit {
+    const EMPTY: Self = Self { at: 0, removed: Bytes::EMPTY, inserted: Bytes::EMPTY, cursor: 0 };
+}
+
+pub struct Editor {
+    text: [u8; TEXT_BYTES],
+    len: usize,
+    /// Byte offset, always on a character boundary.
+    cursor: usize,
+    /// Where a Shift selection started, if one is active.
+    anchor: Option<usize>,
+    clip: Bytes<CLIP_BYTES>,
+    /// Undo history: `done` edits, of which the last `undone` were undone.
+    history: [Edit; UNDO],
+    done: usize,
+    undone: usize,
+    path: Bytes<PATH_BYTES>,
+    dirty: bool,
+    note: Note,
+    /// The first line shown.
+    top: usize,
+}
+
+const CTRL_C: u8 = 0x03;
+const CTRL_S: u8 = 0x13;
+const CTRL_V: u8 = 0x16;
+const CTRL_X: u8 = 0x18;
+const CTRL_Y: u8 = 0x19;
+const CTRL_Z: u8 = 0x1a;
+
+impl Editor {
+    /// An empty editor, usable in a static.
+    pub const fn new() -> Self {
+        Self {
+            text: [0; TEXT_BYTES],
+            len: 0,
+            cursor: 0,
+            anchor: None,
+            clip: Bytes::EMPTY,
+            history: [Edit::EMPTY; UNDO],
+            done: 0,
+            undone: 0,
+            path: Bytes::EMPTY,
+            dirty: false,
+            note: Note::None,
+            top: 0,
+        }
+    }
+
+    /// Edit a file, saved back to `path`: `read` fills the editor's own
+    /// buffer, so no copy of the file passes through the caller's stack,
+    /// and returns the file's length, or `None` if it can't be read or
+    /// doesn't fit. The clipboard stays. Refused when the text is not
+    /// UTF-8; on a refusal the editor is left empty, with no file.
+    pub fn load(&mut self, path: &str, read: impl FnOnce(&mut [u8]) -> Option<usize>) -> bool {
+        let fits = Bytes::<PATH_BYTES>::of(path.as_bytes()).is_some();
+        let len = if fits { read(&mut self.text) } else { None };
+        match len {
+            Some(len) if len <= TEXT_BYTES && core::str::from_utf8(&self.text[..len]).is_ok() => {
+                self.clear();
+                self.len = len;
+                self.path = Bytes::of(path.as_bytes()).unwrap_or(Bytes::EMPTY);
+                true
+            }
+            _ => {
+                self.clear();
+                self.note = Note::CannotOpen;
+                false
+            }
+        }
+    }
+
+    /// An empty text with no file and no history; the clipboard stays.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.path = Bytes::EMPTY;
+        self.cursor = 0;
+        self.anchor = None;
+        self.done = 0;
+        self.undone = 0;
+        self.dirty = false;
+        self.note = Note::None;
+        self.top = 0;
+    }
+
+    /// Save to `path` from now on (a new file named by the caller).
+    /// False, with nothing changed, if the path is too long.
+    pub fn set_path(&mut self, path: &str) -> bool {
+        match Bytes::of(path.as_bytes()) {
+            Some(path) => {
+                self.path = path;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Saving was asked for with no file, and the caller named none.
+    pub fn unnamed(&mut self) {
+        self.note = Note::NoPath;
+    }
+
+    /// Say why a file can't be opened here: unsaved changes come first.
+    pub fn busy(&mut self) {
+        self.note = Note::Unsaved;
+    }
+
+    pub fn text(&self) -> &[u8] {
+        &self.text[..self.len]
+    }
+
+    pub fn path(&self) -> &str {
+        core::str::from_utf8(self.path.get()).unwrap_or("")
+    }
+
+    pub const fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    #[cfg(test)]
+    pub const fn note(&self) -> Note {
+        self.note
+    }
+
+    /// The caller wrote the text.
+    pub fn saved(&mut self) {
+        self.dirty = false;
+        self.note = Note::Saved;
+    }
+
+    /// The caller could not write the text; it stays unsaved.
+    pub fn save_failed(&mut self) {
+        self.note = Note::SaveFailed;
+    }
+
+    /// The selected bytes, start to end, if a selection is active.
+    fn selection(&self) -> Option<(usize, usize)> {
+        let anchor = self.anchor?;
+        (anchor != self.cursor).then(|| (anchor.min(self.cursor), anchor.max(self.cursor)))
+    }
+
+    /// The bytes of one key, as the terminal encodes it.
+    pub fn input(&mut self, bytes: &[u8]) -> Request {
+        if bytes.is_empty() {
+            return Request::None;
+        }
+        // Escape twice in a row closes without saving.
+        let confirming = self.note == Note::ConfirmClose;
+        if bytes != b"\x1b" && confirming {
+            self.note = Note::None;
+        }
+        match bytes {
+            b"\x1b" => {
+                if self.dirty && !confirming {
+                    self.note = Note::ConfirmClose;
+                    Request::Changed
+                } else {
+                    Request::Close
+                }
+            }
+            // With no file yet, the caller names one (`set_path`) or
+            // says it can't (`unnamed`).
+            [CTRL_S] => Request::Save,
+            [CTRL_C] => {
+                self.copy();
+                Request::Changed
+            }
+            [CTRL_X] => {
+                if self.copy() {
+                    self.replace_selection(b"");
+                }
+                Request::Changed
+            }
+            [CTRL_V] => {
+                let clip = self.clip;
+                self.replace_selection(clip.get());
+                Request::Changed
+            }
+            [CTRL_Z] => {
+                self.undo();
+                Request::Changed
+            }
+            [CTRL_Y] => {
+                self.redo();
+                Request::Changed
+            }
+            b"\r" => {
+                self.replace_selection(b"\n");
+                Request::Changed
+            }
+            [0x7f] | [0x08] => {
+                if self.selection().is_none() {
+                    self.anchor = None;
+                    let start = self.previous(self.cursor);
+                    if start < self.cursor {
+                        self.anchor = Some(start);
+                    }
+                }
+                self.replace_selection(b"");
+                Request::Changed
+            }
+            b"\x1b[3~" => {
+                if self.selection().is_none() {
+                    let end = self.next(self.cursor);
+                    self.anchor = (end > self.cursor).then_some(end);
+                }
+                self.replace_selection(b"");
+                Request::Changed
+            }
+            [0x1b, b'[', rest @ ..] | [0x1b, b'O', rest @ ..] => self.movement(rest),
+            _ if bytes[0] >= 0x20 && bytes[0] != 0x7f && core::str::from_utf8(bytes).is_ok() => {
+                self.replace_selection(bytes);
+                Request::Changed
+            }
+            _ => Request::None,
+        }
+    }
+
+    /// Arrows, Home and End, with Shift (`1;2`) extending the selection.
+    fn movement(&mut self, rest: &[u8]) -> Request {
+        let (shift, key) = match rest {
+            [b'1', b';', b'2', key] => (true, *key),
+            [key] => (false, *key),
+            _ => return Request::None,
+        };
+        let to = match key {
+            b'D' => self.previous(self.cursor),
+            b'C' => self.next(self.cursor),
+            b'A' => self.vertical(false),
+            b'B' => self.vertical(true),
+            b'H' => self.line_start(self.cursor),
+            b'F' => self.line_end(self.cursor),
+            _ => return Request::None,
+        };
+        if shift {
+            self.anchor.get_or_insert(self.cursor);
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = to;
+        Request::Changed
+    }
+
+    fn copy(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else { return false };
+        match Bytes::of(&self.text[start..end]) {
+            Some(clip) => {
+                self.clip = clip;
+                true
+            }
+            None => {
+                self.note = Note::Full;
+                false
+            }
+        }
+    }
+
+    /// Replace the selection (or nothing, at the cursor) with `with`.
+    fn replace_selection(&mut self, with: &[u8]) {
+        let (start, end) = self.selection().unwrap_or((self.cursor, self.cursor));
+        self.anchor = None;
+        if start == end && with.is_empty() {
+            return;
+        }
+        if self.len - (end - start) + with.len() > TEXT_BYTES {
+            self.note = Note::Full;
+            return;
+        }
+        let before = self.cursor;
+        let removed = Bytes::<UNDO_BYTES>::of(&self.text[start..end]);
+        let inserted = Bytes::<UNDO_BYTES>::of(with);
+        self.splice(start, end, with);
+        self.cursor = start + with.len();
+        self.dirty = true;
+        self.undone = 0;
+        match (removed, inserted) {
+            (Some(removed), Some(inserted)) => self.remember(Edit { at: start, removed, inserted, cursor: before }),
+            _ => {
+                self.done = 0;
+                self.note = Note::NoUndo;
+            }
+        }
+    }
+
+    fn splice(&mut self, start: usize, end: usize, with: &[u8]) {
+        let tail = self.len - end;
+        let new_end = start + with.len();
+        self.text.copy_within(end..self.len, new_end);
+        self.text[start..new_end].copy_from_slice(with);
+        self.len = new_end + tail;
+    }
+
+    fn remember(&mut self, edit: Edit) {
+        if self.done == UNDO {
+            self.history.copy_within(1.., 0);
+            self.done -= 1;
+        }
+        self.history[self.done] = edit;
+        self.done += 1;
+    }
+
+    fn undo(&mut self) {
+        if self.undone == self.done {
+            return;
+        }
+        self.undone += 1;
+        let edit = self.history[self.done - self.undone];
+        self.splice(edit.at, edit.at + edit.inserted.len, edit.removed.get());
+        self.cursor = edit.cursor;
+        self.anchor = None;
+        self.dirty = true;
+    }
+
+    fn redo(&mut self) {
+        if self.undone == 0 {
+            return;
+        }
+        let edit = self.history[self.done - self.undone];
+        self.undone -= 1;
+        self.splice(edit.at, edit.at + edit.removed.len, edit.inserted.get());
+        self.cursor = edit.at + edit.inserted.len;
+        self.anchor = None;
+        self.dirty = true;
+    }
+
+    fn previous(&self, at: usize) -> usize {
+        let mut at = at;
+        while at > 0 {
+            at -= 1;
+            if self.text[at] & 0xc0 != 0x80 {
+                break;
+            }
+        }
+        at
+    }
+
+    fn next(&self, at: usize) -> usize {
+        let mut at = at;
+        if at < self.len {
+            at += 1;
+            while at < self.len && self.text[at] & 0xc0 == 0x80 {
+                at += 1;
+            }
+        }
+        at
+    }
+
+    fn line_start(&self, at: usize) -> usize {
+        self.text[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+    }
+
+    fn line_end(&self, at: usize) -> usize {
+        self.text[at..self.len].iter().position(|&b| b == b'\n').map_or(self.len, |i| at + i)
+    }
+
+    /// Characters from the line's start to `at`.
+    fn column(&self, at: usize) -> usize {
+        chars(&self.text[self.line_start(at)..at])
+    }
+
+    /// Up or down one line, keeping the column where the line allows.
+    fn vertical(&self, down: bool) -> usize {
+        let column = self.column(self.cursor);
+        let start = self.line_start(self.cursor);
+        let target = if down {
+            let end = self.line_end(self.cursor);
+            if end == self.len {
+                return self.cursor;
+            }
+            end + 1
+        } else {
+            if start == 0 {
+                return self.cursor;
+            }
+            self.line_start(start - 1)
+        };
+        let end = self.line_end(target);
+        let mut at = target;
+        for _ in 0..column {
+            if at >= end {
+                break;
+            }
+            at = self.next(at);
+        }
+        at
+    }
+
+    /// The window's text: a title row, the lines from the first one shown,
+    /// each cut at the window's width, the selection in inverse video, a
+    /// note row, and the cursor left where the next character goes.
+    /// `cols` x `rows` is the window's grid. Returns the bytes written, or
+    /// `None` if `out` is too small.
+    pub fn render(&mut self, cols: usize, rows: usize, out: &mut [u8]) -> Option<usize> {
+        let body = rows.saturating_sub(2).max(1);
+        let line = self.text[..self.cursor].iter().filter(|&&b| b == b'\n').count();
+        if line < self.top {
+            self.top = line;
+        } else if line >= self.top + body {
+            self.top = line + 1 - body;
+        }
+        let mut w = Writer { out, n: 0 };
+        w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[7m ")?;
+        let mut used = 1;
+        for part in [self.path().as_bytes(), if self.path.len == 0 { b"(no file)" } else { b"" }, if self.dirty { b" *" } else { b"" }] {
+            let take = part.len().min(cols.saturating_sub(used));
+            w.put(&part[..take])?;
+            used += take;
+        }
+        for _ in used..cols {
+            w.put(b" ")?;
+        }
+        w.put(b"\x1b[m")?;
+        let selection = self.selection();
+        let (mut cursor_row, mut cursor_col) = (2, 1);
+        let mut start = 0;
+        for (index, text) in self.text[..self.len].split(|&b| b == b'\n').enumerate() {
+            let end = start + text.len();
+            if index >= self.top && index < self.top + body {
+                let row = 2 + index - self.top;
+                w.put(b"\x1b[")?;
+                w.number(row)?;
+                w.put(b";1H")?;
+                let mut shown = 0;
+                let mut at = start;
+                let mut inverse = false;
+                while at < end && shown < cols {
+                    let next = self.next(at);
+                    let selected = selection.is_some_and(|(s, e)| at >= s && at < e);
+                    if selected != inverse {
+                        w.put(if selected { b"\x1b[7m" } else { b"\x1b[m" })?;
+                        inverse = selected;
+                    }
+                    w.put(&self.text[at..next])?;
+                    shown += 1;
+                    at = next;
+                }
+                if inverse {
+                    w.put(b"\x1b[m")?;
+                }
+                if (start..=end).contains(&self.cursor) {
+                    cursor_row = row;
+                    cursor_col = (self.column(self.cursor) + 1).min(cols);
+                }
+            }
+            start = end + 1;
+        }
+        let note: &[u8] = match self.note {
+            Note::None => b"",
+            Note::Saved => b" Saved.",
+            Note::SaveFailed => b" Not saved: WolfFS refused the write.",
+            Note::ConfirmClose => b" Unsaved changes: Ctrl+S saves, Escape again closes.",
+            Note::Full => b" Not done: the text is full.",
+            Note::NoUndo => b" That edit was too large to undo.",
+            Note::CannotOpen => b" Not opened: not UTF-8 text, or too large.",
+            Note::NoPath => b" No file to save to.",
+            Note::Unsaved => b" Save (Ctrl+S) or close this file first.",
+        };
+        if !note.is_empty() {
+            w.put(b"\x1b[")?;
+            w.number(rows)?;
+            w.put(b";1H\x1b[7m")?;
+            w.put(&note[..note.len().min(cols)])?;
+            w.put(b"\x1b[m")?;
+        }
+        w.put(b"\x1b[")?;
+        w.number(cursor_row)?;
+        w.put(b";")?;
+        w.number(cursor_col)?;
+        w.put(b"H\x1b[?25h")?;
+        Some(w.n)
+    }
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// UTF-8 characters in `bytes`.
+fn chars(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+}
+
+struct Writer<'o> {
+    out: &'o mut [u8],
+    n: usize,
+}
+
+impl Writer<'_> {
+    fn put(&mut self, bytes: &[u8]) -> Option<()> {
+        self.out.get_mut(self.n..self.n + bytes.len())?.copy_from_slice(bytes);
+        self.n += bytes.len();
+        Some(())
+    }
+
+    fn number(&mut self, value: usize) -> Option<()> {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        let mut value = value;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.put(&digits[at..])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Load `text` as the file at `path`.
+    fn open(e: &mut Editor, path: &str, text: &[u8]) -> bool {
+        e.load(path, |buf| {
+            buf.get_mut(..text.len())?.copy_from_slice(text);
+            Some(text.len())
+        })
+    }
+
+    fn editor(text: &str) -> Box<Editor> {
+        let mut e = Box::new(Editor::new());
+        assert!(open(&mut e, "notes/a.txt", text.as_bytes()));
+        e
+    }
+
+    fn typed(e: &mut Editor, keys: &[&[u8]]) {
+        for key in keys {
+            e.input(key);
+        }
+    }
+
+    fn text(e: &Editor) -> &str {
+        core::str::from_utf8(e.text()).unwrap()
+    }
+
+    const LEFT: &[u8] = b"\x1b[D";
+    const RIGHT: &[u8] = b"\x1b[C";
+    const UP: &[u8] = b"\x1b[A";
+    const DOWN: &[u8] = b"\x1b[B";
+    const HOME: &[u8] = b"\x1b[H";
+    const END: &[u8] = b"\x1b[F";
+    const SHIFT_RIGHT: &[u8] = b"\x1b[1;2C";
+    const SHIFT_LEFT: &[u8] = b"\x1b[1;2D";
+
+    #[test]
+    fn typing_moving_and_deleting_keep_utf8_whole() {
+        let mut e = editor("");
+        typed(&mut e, &[b"a", "ğ".as_bytes(), "€".as_bytes(), b"b"]);
+        assert_eq!(text(&e), "ağ€b");
+        assert!(e.dirty());
+        typed(&mut e, &[LEFT, LEFT, &[0x7f]]);
+        assert_eq!(text(&e), "a€b");
+        typed(&mut e, &[b"\x1b[3~"]);
+        assert_eq!(text(&e), "ab");
+        typed(&mut e, &[b"\r", b"x"]);
+        assert_eq!(text(&e), "a\nxb");
+        typed(&mut e, &[HOME, b"[", END, b"]"]);
+        assert_eq!(text(&e), "a\n[xb]");
+        // Backspace and Delete at the ends do nothing.
+        typed(&mut e, &[UP, HOME, &[0x7f]]);
+        assert_eq!(text(&e), "a\n[xb]");
+        typed(&mut e, &[DOWN, END, b"\x1b[3~"]);
+        assert_eq!(text(&e), "a\n[xb]");
+        // Control bytes and unknown sequences are not text.
+        assert_eq!(e.input(&[0x01]), Request::None);
+        assert_eq!(e.input(b"\x1b[5~"), Request::None);
+        assert_eq!(e.input(&[0xff]), Request::None);
+        assert_eq!(text(&e), "a\n[xb]");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column_where_lines_allow() {
+        let mut e = editor("héllo\nab\nworld");
+        typed(&mut e, &[RIGHT, RIGHT, RIGHT, RIGHT, DOWN]);
+        assert_eq!(e.cursor, "héllo\nab".len());
+        typed(&mut e, &[DOWN]);
+        assert_eq!(e.cursor, "héllo\nab\nwo".len());
+        typed(&mut e, &[UP, UP]);
+        assert_eq!(e.cursor, "hé".len());
+        typed(&mut e, &[UP]);
+        assert_eq!(e.cursor, "hé".len());
+    }
+
+    #[test]
+    fn selection_copy_cut_and_paste() {
+        let mut e = editor("one two");
+        typed(&mut e, &[SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_RIGHT, &[CTRL_C], END, &[CTRL_V]]);
+        assert_eq!(text(&e), "one twoone");
+        typed(&mut e, &[HOME, SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_RIGHT, SHIFT_RIGHT, &[CTRL_X]]);
+        assert_eq!(text(&e), "twoone");
+        // Typing over a selection replaces it; a backwards one works too.
+        typed(&mut e, &[END, SHIFT_LEFT, SHIFT_LEFT, SHIFT_LEFT, b"!"]);
+        assert_eq!(text(&e), "two!");
+        typed(&mut e, &[HOME, &[CTRL_V]]);
+        assert_eq!(text(&e), "one two!");
+        // Copy with nothing selected keeps the clipboard.
+        typed(&mut e, &[&[CTRL_C], END, &[CTRL_V]]);
+        assert_eq!(text(&e), "one two!one ");
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_history() {
+        let mut e = editor("ab");
+        typed(&mut e, &[END, b"c", b"d", &[0x7f]]);
+        assert_eq!(text(&e), "abc");
+        typed(&mut e, &[&[CTRL_Z]]);
+        assert_eq!(text(&e), "abcd");
+        typed(&mut e, &[&[CTRL_Z], &[CTRL_Z]]);
+        assert_eq!(text(&e), "ab");
+        assert_eq!(e.cursor, 2);
+        typed(&mut e, &[&[CTRL_Z]]);
+        assert_eq!(text(&e), "ab");
+        typed(&mut e, &[&[CTRL_Y], &[CTRL_Y]]);
+        assert_eq!(text(&e), "abcd");
+        // A new edit drops what was undone.
+        typed(&mut e, &[&[CTRL_Z], b"x", &[CTRL_Y]]);
+        assert_eq!(text(&e), "abcx");
+        // Only the last UNDO edits are kept.
+        let mut e = editor("");
+        for _ in 0..UNDO + 4 {
+            e.input(b"z");
+        }
+        for _ in 0..UNDO + 4 {
+            e.input(&[CTRL_Z]);
+        }
+        assert_eq!(e.text().len(), 4);
+    }
+
+    #[test]
+    fn saving_and_closing_ask_when_they_should() {
+        let mut e = editor("text");
+        assert_eq!(e.input(b"\x1b"), Request::Close, "nothing to lose");
+        e.input(b"!");
+        assert_eq!(e.input(b"\x1b"), Request::Changed);
+        assert_eq!(e.note(), Note::ConfirmClose);
+        assert_eq!(e.input(b"x"), Request::Changed, "another key takes it back");
+        assert_eq!(e.note(), Note::None);
+        e.input(b"\x1b");
+        assert_eq!(e.input(b"\x1b"), Request::Close);
+        assert_eq!(e.input(&[CTRL_S]), Request::Save);
+        e.save_failed();
+        assert!(e.dirty());
+        assert_eq!(e.note(), Note::SaveFailed);
+        e.saved();
+        assert!(!e.dirty());
+        assert_eq!(e.input(b"\x1b"), Request::Close);
+        let mut blank = Box::new(Editor::new());
+        assert_eq!(blank.input(&[CTRL_S]), Request::Save);
+        assert_eq!(blank.path(), "");
+        blank.unnamed();
+        assert_eq!(blank.note(), Note::NoPath);
+    }
+
+    #[test]
+    fn opening_refuses_what_it_cannot_edit() {
+        let mut e = editor("kept");
+        assert!(!open(&mut e, "x", &[0xff, 0xfe]));
+        assert_eq!(e.note(), Note::CannotOpen);
+        // Nothing of the refused file, or of what was there, is edited.
+        assert_eq!((text(&e), e.path()), ("", ""));
+        assert!(!open(&mut e, "x", &vec![b'a'; TEXT_BYTES + 1]));
+        assert!(open(&mut e, "x", &vec![b'a'; TEXT_BYTES]));
+        assert_eq!(e.input(b"b"), Request::Changed);
+        assert_eq!(e.note(), Note::Full);
+        assert_eq!(e.text().len(), TEXT_BYTES);
+    }
+
+    #[test]
+    fn the_window_shows_the_lines_the_selection_and_the_cursor() {
+        let mut e = editor("first\nsecond line\nthird");
+        typed(&mut e, &[DOWN, SHIFT_RIGHT, SHIFT_RIGHT]);
+        let mut out = [0u8; 2048];
+        let n = e.render(20, 6, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.starts_with("\x1b[?25l\x1b[H\x1b[2J\x1b[7m notes/a.txt"), "{shown}");
+        assert!(shown.contains("\x1b[2;1Hfirst"));
+        assert!(shown.contains("\x1b[3;1H\x1b[7mse\x1b[mcond line"), "{shown}");
+        assert!(shown.ends_with("\x1b[3;3H\x1b[?25h"), "{shown}");
+        // A long document scrolls to keep the cursor in view.
+        let mut e = editor("1\n2\n3\n4\n5\n6\n7\n8");
+        typed(&mut e, &[DOWN, DOWN, DOWN, DOWN, DOWN, DOWN]);
+        let n = e.render(20, 6, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[2;1H4") && shown.contains("\x1b[5;1H7"), "{shown}");
+        assert!(shown.ends_with("\x1b[5;1H\x1b[?25h"), "{shown}");
+        e.input(b"\x1b");
+        e.input(b"x");
+        e.input(b"\x1b");
+        let n = e.render(60, 6, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[6;1H\x1b[7m Unsaved changes"), "{shown}");
+        assert!(shown.contains(" *"));
+        assert_eq!(e.render(20, 6, &mut out[..10]), None);
+    }
+
+    #[test]
+    fn load_fills_in_place_and_refuses_bad_text_leaving_it_empty() {
+        let mut e = Box::new(Editor::new());
+        assert!(e.load("docs/a.txt", |buf| {
+            buf[..6].copy_from_slice(b"\xc5\x9fi\xc5\x9f!");
+            Some(6)
+        }));
+        assert_eq!(text(&e), "şiş!");
+        assert_eq!(e.path(), "docs/a.txt");
+        assert!(!e.dirty());
+        // Not UTF-8: refused, and nothing of it stays.
+        assert!(!e.load("docs/b.bin", |buf| {
+            buf[..2].copy_from_slice(&[0xff, 0xfe]);
+            Some(2)
+        }));
+        assert_eq!(e.note(), Note::CannotOpen);
+        assert_eq!((e.text(), e.path()), (&b""[..], ""));
+        // Unreadable, or a path too long: refused before reading.
+        assert!(!e.load("docs/c.txt", |_| None));
+        let long = "x".repeat(PATH_BYTES + 1);
+        assert!(!e.load(&long, |_| panic!("not read")));
+    }
+
+    #[test]
+    fn a_new_text_takes_a_path_and_busy_says_save_first() {
+        let mut e = Box::new(Editor::new());
+        typed(&mut e, &[b"a", b"b"]);
+        assert!(e.dirty());
+        assert_eq!(e.input(&[CTRL_S]), Request::Save);
+        assert!(e.set_path("untitled.txt"));
+        assert!(!e.set_path(&"y".repeat(PATH_BYTES + 1)));
+        assert_eq!(e.path(), "untitled.txt");
+        e.saved();
+        assert!(!e.dirty());
+        typed(&mut e, &[b"c"]);
+        e.busy();
+        assert_eq!(e.note(), Note::Unsaved);
+        let mut out = [0u8; 4096];
+        let n = e.render(40, 6, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("Save (Ctrl+S) or close"));
+        // Clearing keeps the clipboard.
+        typed(&mut e, &[HOME, SHIFT_RIGHT, &[CTRL_C]]);
+        e.clear();
+        assert_eq!((e.text(), e.path(), e.dirty()), (&b""[..], "", false));
+        typed(&mut e, &[&[CTRL_V]]);
+        assert_eq!(text(&e), "a");
+    }
+}

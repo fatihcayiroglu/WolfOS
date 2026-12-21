@@ -1,7 +1,9 @@
 //! WolfSettings (ADR-0332): the desktop's settings application. A short
 //! list of settings, chosen with Up and Down and changed with Left, Right,
-//! Enter or Space; the desktop applies each change at once. Pure: it keeps
-//! the selection and turns keys into changes and the screen into text.
+//! Enter or Space; the desktop applies each change at once and keeps the
+//! values in a file, `FILE`, on its WolfFS volume. Pure: it keeps the
+//! selection and turns keys into changes, the screen into text, and the
+//! values into the file's text and back.
 
 /// HID usages the settings read.
 const RIGHT: u16 = 0x4f;
@@ -34,6 +36,66 @@ pub enum Change {
     Layout,
     /// Use this pointer speed.
     Speed(u8),
+}
+
+/// The file the desktop keeps its settings in, at the volume's root.
+pub const FILE: &str = "settings.conf";
+/// The most bytes that file holds when written here.
+pub const FILE_BYTES: usize = 64;
+
+/// Settings read back from `FILE`: each one only if its line was there
+/// and its value one the desktop offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stored {
+    /// The US layout (`layout=us`) or Turkish Q (`layout=tr-q`).
+    pub us: Option<bool>,
+    pub speed: Option<u8>,
+}
+
+/// The file's text for these values: `layout=` and `speed=` lines.
+pub fn store(us: bool, speed: u8, out: &mut [u8; FILE_BYTES]) -> usize {
+    let mut n = 0;
+    for part in [
+        &b"layout="[..],
+        if us { b"us" } else { b"tr-q" },
+        b"\nspeed=",
+        &[b'0' + speed % 10],
+        b"\n",
+    ] {
+        out[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    n
+}
+
+/// Read the file's text: unknown lines, unknown values and anything that
+/// is not `name=value` are skipped, so a damaged file changes nothing.
+pub fn load(text: &[u8]) -> Stored {
+    let mut stored = Stored::default();
+    for line in text.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(at) = line.iter().position(|&b| b == b'=') else { continue };
+        let (name, value) = (line[..at].trim_ascii(), line[at + 1..].trim_ascii());
+        match (name, value) {
+            (b"layout", b"us") => stored.us = Some(true),
+            (b"layout", b"tr-q") => stored.us = Some(false),
+            (b"speed", [digit]) if SPEEDS.contains(&digit.wrapping_sub(b'0')) => {
+                stored.speed = Some(digit - b'0');
+            }
+            _ => {}
+        }
+    }
+    stored
+}
+
+/// The window's last row: where the values are kept, or that they could
+/// not be written.
+pub const fn stored_note(written: Option<bool>) -> &'static [u8] {
+    match written {
+        None => b" Kept in WolfFS: settings.conf",
+        Some(true) => b" Saved to WolfFS: settings.conf",
+        Some(false) => b" Not saved: WolfFS refused it",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -154,5 +216,29 @@ mod tests {
         assert!(t.contains("\x1b[7m> Pointer speed    2x \x1b[m"));
         // It starts by clearing the window, so a redraw replaces it.
         assert!(t.starts_with("\x1b[H\x1b[2J"));
+    }
+
+    #[test]
+    fn values_go_to_the_file_and_come_back() {
+        let mut out = [0u8; FILE_BYTES];
+        for us in [false, true] {
+            for speed in SPEEDS {
+                let n = store(us, speed, &mut out);
+                assert_eq!(load(&out[..n]), Stored { us: Some(us), speed: Some(speed) });
+            }
+        }
+        let n = store(true, 2, &mut out);
+        assert_eq!(&out[..n], b"layout=us\nspeed=2\n");
+        // Written by hand: spaces, CRLF and other lines are fine.
+        assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { us: Some(false), speed: Some(3) });
+    }
+
+    #[test]
+    fn a_damaged_file_changes_nothing_it_cannot_read() {
+        assert_eq!(load(b""), Stored::default());
+        assert_eq!(load(b"layout=dvorak\nspeed=9\nspeed=22\nspeed\n=us\n\xff\xfe"), Stored::default());
+        assert_eq!(load(b"speed=2"), Stored { us: None, speed: Some(2) });
+        assert_ne!(stored_note(Some(true)), stored_note(Some(false)));
+        assert!(stored_note(None).ends_with(FILE.as_bytes()));
     }
 }
