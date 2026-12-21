@@ -17,6 +17,7 @@ use crate::desktop_shell::{Action, Facts, KeyLayout};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
+use crate::wolf_files::{self, Files};
 use crate::{acpi_walk, ps2_irq, ps2_mouse, serial};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -43,6 +44,23 @@ struct Buffers {
     taskbar: [u32; desk::TASKBAR_PIXELS],
     launcher: [u32; desk::LAUNCHER_PIXELS],
     terminal_window: desk::Term,
+    files: [u32; desk::FILES_PIXELS],
+    files_frame: [u32; desk::FILES_FRAME_PIXELS],
+    /// WolfFiles' RAM disk, holding a WolfFS volume (ADR-0335).
+    ram_disk: [u8; wolf_files::RAM_BYTES],
+}
+
+/// WolfFiles, started on the RAM disk once the desktop opens.
+static mut WOLF_FILES: core::mem::MaybeUninit<Files<'static>> = core::mem::MaybeUninit::uninit();
+
+/// Format, seed and mount WolfFiles' volume. Out of line: building the
+/// browser and WolfFS's transactions take tens of KiB of stack that must
+/// not stay under the session for good.
+#[inline(never)]
+fn start_files(ram: &'static mut [u8]) -> &'static mut Files<'static> {
+    // SAFETY: boot CPU only, called once from `run`; nothing else refers
+    // to WOLF_FILES.
+    unsafe { &mut *(&raw mut WOLF_FILES) }.write(Files::start(ram))
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -57,6 +75,9 @@ static mut BUFFERS: Buffers = Buffers {
     taskbar: [0; desk::TASKBAR_PIXELS],
     launcher: [0; desk::LAUNCHER_PIXELS],
     terminal_window: desk::Term::closed(crate::hid_keymap::Layout::TurkishQ),
+    files: [0; desk::FILES_PIXELS],
+    files_frame: [0; desk::FILES_FRAME_PIXELS],
+    ram_disk: [0; wolf_files::RAM_BYTES],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -285,6 +306,17 @@ pub fn run(boot: Boot) -> ! {
     }
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
+    let wolf_files = start_files(&mut buffers.ram_disk);
+    match wolf_files.summary() {
+        Some((generation, files, free)) => serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation={generation} files={files} free_kib={}\n",
+            free * wolf_files::BLOCK as u64 / 1024
+        )),
+        None => serial::write_fmt(format_args!(
+            "WOLFOS_DESKTOP_FILES volume=none reason={}\n",
+            core::str::from_utf8(wolf_files::error_name(wolf_files.error().unwrap_or(crate::wolffs::Error::NotFormatted))).unwrap_or("error")
+        )),
+    }
     let windows = desk::Buffers {
         status: &mut buffers.status,
         terminal: &mut buffers.terminal,
@@ -296,6 +328,9 @@ pub fn run(boot: Boot) -> ! {
         taskbar: &mut buffers.taskbar,
         launcher: &mut buffers.launcher,
         terminal_window: &mut buffers.terminal_window,
+        files: &mut buffers.files,
+        files_frame: &mut buffers.files_frame,
+        wolf_files,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
@@ -355,6 +390,7 @@ pub fn run(boot: Boot) -> ! {
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
     let mut launcher = desk.launcher_open();
+    let mut opened = desk.files_opened();
     let mut placed = desk::APPS.map(|app| desk.window(app));
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
@@ -398,6 +434,15 @@ pub fn run(boot: Boot) -> ! {
         if desk.focused() != focus {
             focus = desk.focused();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
+        }
+        if desk.files_opened() != opened {
+            opened = desk.files_opened();
+            let mut path = [0u8; wolf_files::PATH_BYTES];
+            serial::write_fmt(format_args!(
+                "WOLFOS_DESKTOP_FILE_OPENED path={} bytes={} crc=ok\n",
+                desk.files_path(&mut path),
+                opened.1
+            ));
         }
         if desk.launcher_open() != launcher {
             launcher = desk.launcher_open();

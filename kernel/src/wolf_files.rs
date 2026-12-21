@@ -13,7 +13,8 @@ pub mod wolffs;
 
 #[cfg(not(test))]
 use crate::wolffs;
-use wolffs::{Disk, Entry, Error, IoError, NAME_BYTES, PATH_BYTES, Volume};
+pub use wolffs::PATH_BYTES;
+use wolffs::{Disk, Entry, Error, IoError, NAME_BYTES, Volume};
 
 /// Bytes per RAM disk block.
 pub const BLOCK: usize = 512;
@@ -154,6 +155,14 @@ impl<'a> Files<'a> {
     #[cfg(test)]
     fn disk_bytes(&mut self) -> &mut [u8] {
         self.disk.bytes
+    }
+
+    /// Back to the root, first entry selected, no file shown: how
+    /// WolfFiles opens after it was closed.
+    pub fn home(&mut self) {
+        self.dir = 0;
+        self.selected = 0;
+        self.viewing = None;
     }
 
     /// Why there is no volume, if there is none.

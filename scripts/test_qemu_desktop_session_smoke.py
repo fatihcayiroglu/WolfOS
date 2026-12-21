@@ -6,6 +6,7 @@ from qemu_desktop_session_smoke import (
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
     check_launcher, launcher_corner, start_point, SELECTED,
+    check_files_line, seeded_size, WOLF_FILES_SOURCE,
     plan, ppm, ready, taskbar_point, validate,
 )
 
@@ -16,8 +17,12 @@ INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_d
 SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutdown"}}]
 
 
-def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None):
-    rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_BOOT_OK", ready_line]
+FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=240"
+README = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
+
+
+def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
+    rows = ["WOLFOS_PMM_AUDIT_OK total_frames=1", "WOLFOS_BOOT_OK"] + ([files_line] if files_line else []) + [ready_line]
     rows += events if events is not None else [
         "WOLFOS_DESKTOP_COMMAND name=mem",
         "WOLFOS_DESKTOP_COMMAND name=cpu",
@@ -59,6 +64,9 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None)
         "WOLFOS_DESKTOP_LAUNCHER state=open",
         "WOLFOS_DESKTOP_FOCUS window=4",
         "WOLFOS_DESKTOP_LAUNCHER state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=7",
+        "WOLFOS_DESKTOP_WINDOW app=7 state=open",
+        f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={README} crc=ok",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -410,6 +418,30 @@ class TaskbarEvidenceTests(unittest.TestCase):
                                (shot(second=True), "more than one"), (shot(button_lit=False), "not lit")):
             with self.assertRaisesRegex(ValueError, reason):
                 check_launcher(broken, r, lit)
+
+    def test_the_wolffs_volume_line_is_required_before_ready(self):
+        self.assertIn("poweroff", validate(log(), SHUTDOWN, 0))
+        for bad in (None, FILES_LINE.replace("files=4", "files=3"), FILES_LINE.replace("generation=8", "generation=1"),
+                    FILES_LINE.replace("storage=ram", "storage=disk"), FILES_LINE.replace("free_kib=240", "free_kib=0"),
+                    "WOLFOS_DESKTOP_FILES volume=none reason=geometry"):
+            with self.assertRaises(ValueError, msg=bad):
+                validate(log(files_line=bad), SHUTDOWN, 0)
+        # Twice, or after READY, is refused too.
+        twice = log().replace(FILES_LINE, FILES_LINE + "\r\n" + FILES_LINE, 1)
+        with self.assertRaises(ValueError):
+            validate(twice, SHUTDOWN, 0)
+        rows = log().split("\r\n")
+        ready_at = next(i for i, row in enumerate(rows) if row.startswith("WOLFOS_DESKTOP_READY"))
+        with self.assertRaises(ValueError):
+            check_files_line(rows, ready_at - 2)
+
+    def test_the_file_read_must_match_the_seeded_size(self):
+        self.assertGreater(README, 100)
+        for good, bad in ((f"bytes={README} ", f"bytes={README + 1} "), ("path=docs/readme.txt", "path=docs/keys.txt")):
+            with self.assertRaises(ValueError, msg=bad):
+                validate(log().replace(good, bad, 1), SHUTDOWN, 0)
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            seeded_size("", "docs/readme.txt")
 
 
 if __name__ == "__main__":
