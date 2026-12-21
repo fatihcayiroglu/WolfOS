@@ -29,9 +29,11 @@
 //! those stages refuses on its own as well.
 
 use super::driver_release::{DriverReleaseStore, RECORD_BYTES, ReleaseAnchor};
+#[cfg(test)]
+use super::DriverInitTransaction;
 use super::{
     DeviceBinding, DiscoveredDevice, DmaProofBundle, DriverAdmission, DriverError,
-    DriverInitTransaction, DriverPackage, DriverSelection, HardwareResource, PciIdentity,
+    DriverPackage, DriverSelection, HardwareResource, PciIdentity,
     PciLocation, ResourceLease, ResourceLedger, TrustedDriver, TrustedSigningKey,
     VerifiedDriverPackage, admit_selected_driver, bound_dma_evidence, select_driver,
     trusted_registry, trusted_signing_keys, verify_driver_package_with_registries,
@@ -56,7 +58,7 @@ pub enum AdmissionStage {
 }
 
 impl AdmissionStage {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub const ALL: [Self; 8] = [
         Self::Registry,
         Self::Package,
@@ -181,17 +183,18 @@ pub struct AdmissionRequest<'a, 'q> {
 /// gate issued, its verified package, the leases it owns and an authorized
 /// initialization journal. The kernel has no driver loader that consumes an
 /// admission yet, so only tests read these today.
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Admission<'a> {
+    #[cfg(test)]
     candidate: Candidate,
     admission: DriverAdmission,
     package: VerifiedDriverPackage<'a>,
     leases: [Option<ResourceLease>; MAX_RESOURCES],
+    #[cfg(test)]
     transaction: DriverInitTransaction,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> Admission<'a> {
+    #[cfg(test)]
     pub const fn candidate(&self) -> Candidate {
         self.candidate
     }
@@ -205,10 +208,12 @@ impl<'a> Admission<'a> {
         &self.package
     }
 
+    #[cfg(test)]
     pub fn lease_count(&self) -> usize {
         self.leases.iter().flatten().count()
     }
 
+    #[cfg(test)]
     pub fn transaction(&mut self) -> &mut DriverInitTransaction {
         &mut self.transaction
     }
@@ -392,13 +397,14 @@ pub fn admit<'a, const N: usize>(
         // reported at the release stage; the error still says why.
         Err(error) => return roll_back(ledger, &leases, AdmissionStage::Release, error),
     };
-    let transaction = DriverInitTransaction::new(admission.evidence());
     Ok(Admission {
+        #[cfg(test)]
         candidate,
+        #[cfg(test)]
+        transaction: DriverInitTransaction::new(admission.evidence()),
         admission,
         package: verified,
         leases,
-        transaction,
     })
 }
 

@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 
 #[path = "driver_release.rs"]
 pub(crate) mod driver_release;
-#[allow(dead_code)]
+/// The native-driver lifecycle supervisor (restart policy, watchdog,
+/// fault attribution). No driver is ever bound in production, so only
+/// the host tests run it (ADR-0327).
+#[cfg(test)]
 #[path = "driver_lifecycle.rs"]
 pub(crate) mod driver_lifecycle;
 #[path = "driver_admission.rs"]
@@ -56,6 +59,7 @@ mod tpm_nv;
 mod tpm_crb;
 
 pub const SHA256_BYTES: usize = 32;
+#[cfg(test)]
 pub const MAX_INIT_STEPS: usize = 8;
 pub const CANONICAL_MANIFEST_BYTES: usize = 62;
 
@@ -308,7 +312,9 @@ pub enum DriverError {
     ResourceTableFull,
     InvalidResource,
     StaleLease,
+    #[cfg(test)]
     InvalidInitialization,
+    #[cfg(test)]
     RollbackCapacityExceeded,
 }
 
@@ -464,27 +470,32 @@ impl DriverAdmission {
         self.selected
     }
 
+    #[cfg(test)]
     pub(crate) const fn evidence(&self) -> AuthorizationEvidence {
         self.evidence
     }
 
     /// The domain id whose isolation the DMA proof established; the
     /// supervisor attaches only a domain with this id (ADR-0160).
+    #[cfg(test)]
     pub const fn dma_domain(&self) -> u16 {
         self.dma_domain
     }
 
     /// The unit whose translation the DMA proof covered (ADR-0161).
+    #[cfg(test)]
     pub const fn dma_unit(&self) -> u64 {
         self.dma_unit
     }
 
     /// The release anchor generation this admission was minted against.
+    #[cfg(test)]
     pub const fn release_generation(&self) -> u64 {
         self.release_generation
     }
 
     /// The identity tuple the device was bound with (ADR-0194).
+    #[cfg(test)]
     pub const fn hardware(&self) -> PciIdentity {
         self.hardware
     }
@@ -529,7 +540,6 @@ pub(crate) const HOST_TEST_IDENTITY: PciIdentity = PciIdentity::from_config_word
 /// identity. Authorization ties selection, package, release token, PCI
 /// location/BDF and DMA domain proof to this one binding, so evidence
 /// produced for one device/package cannot be replayed for another.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceBinding {
     hardware: PciIdentity,
@@ -601,7 +611,7 @@ impl DeviceBinding {
 /// and no loader is wired in. Unused by the kernel bin until that
 /// lifecycle exists, hence the staged-API dead-code allowance (same
 /// pattern as the display catalog).
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn authorize_selected_driver<const N: usize>(
     registry: &[TrustedDriver],
     binding: &DeviceBinding,
@@ -619,7 +629,6 @@ pub fn authorize_selected_driver<const N: usize>(
 /// Runs every gate of [`authorize_selected_driver`] and returns the
 /// sealed admission the driver supervisor needs to load or restart this
 /// driver on this device (ADR-0159).
-#[allow(dead_code)]
 pub(crate) fn admit_selected_driver<const N: usize>(
     registry: &[TrustedDriver],
     binding: &DeviceBinding,
@@ -967,7 +976,7 @@ impl DmaIsolationEvidence {
     }
 
     /// The function this evidence was measured for, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub const fn measured_for(self) -> Option<PciLocation> {
         self.subject
     }
@@ -1129,13 +1138,15 @@ pub struct DmaEvidenceReport {
 /// caller-chosen at all: they are derived at collect time from a live
 /// ledger DmaDomain claim, and authorization re-verifies them live.
 mod dma_proof {
-    use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
+    #[cfg(test)]
+    use super::{DriverError, ResourceLedger, ResourceLease};
+    use super::PciLocation;
+    #[cfg(test)]
     use super::dma_validator::{MappingAudit, TableAudit};
+    #[cfg(test)]
     use super::group_audit::AuditedGroup;
     #[cfg(test)]
     use super::iommu_backend::{OsEnabledUnits, OsRemappedInterrupts};
-    #[cfg(not(test))]
-    use crate::iommu_backend::{OsEnabledUnits, OsRemappedInterrupts};
 
     const fn complete(done: u32, required: u32) -> bool {
         done == required && required > 0
@@ -1161,6 +1172,7 @@ mod dma_proof {
                     Self::mint(done, required)
                 }
                 /// Refuses partial or zero coverage.
+                #[cfg(test)]
                 const fn mint(done: u32, required: u32) -> Result<Self, DriverError> {
                     if !complete(done, required) {
                         return Err(DriverError::IsolationUnavailable);
@@ -1198,6 +1210,7 @@ mod dma_proof {
     impl TablesValidated {
         /// Mint only from the table-structure audit `dma_validator`
         /// builds after its readbacks pass (ADR-0135).
+        #[cfg(test)]
         pub(super) const fn from_audit(audit: &TableAudit) -> Result<Self, DriverError> {
             Self::mint(audit.structures(), audit.structures())
         }
@@ -1206,6 +1219,7 @@ mod dma_proof {
     impl MappingsValidated {
         /// Mint only from the leaf-by-leaf mapping audit
         /// `dma_validator` builds (ADR-0135).
+        #[cfg(test)]
         pub(super) const fn from_audit(audit: &MappingAudit) -> Result<Self, DriverError> {
             Self::mint(audit.mappings(), audit.mappings())
         }
@@ -1214,6 +1228,7 @@ mod dma_proof {
     impl UnitEnableProof {
         /// Mint only from the sealed result of the OS unit-enable
         /// producer, while it is still in force.
+        #[cfg(test)]
         pub(super) fn from_units(units: &OsEnabledUnits) -> Result<Self, DriverError> {
             if !units.is_current() {
                 return Err(DriverError::IsolationUnavailable);
@@ -1225,6 +1240,7 @@ mod dma_proof {
     impl InterruptRemapProof {
         /// Mint only from sealed interrupt-remapping evidence, while
         /// it is still in force.
+        #[cfg(test)]
         pub(super) fn from_remap(remap: &OsRemappedInterrupts) -> Result<Self, DriverError> {
             if !remap.is_current() {
                 return Err(DriverError::IsolationUnavailable);
@@ -1247,6 +1263,7 @@ mod dma_proof {
     impl GroupIsolationProof {
         /// Mint only from a passed group audit: the segment and the
         /// member count come from the audit, not from the caller.
+        #[cfg(test)]
         pub(super) const fn from_audit(audit: &AuditedGroup) -> Result<Self, DriverError> {
             Self::mint(audit.segment(), audit.register_base(), audit.members(), audit.members())
         }
@@ -1262,6 +1279,7 @@ mod dma_proof {
             Self::mint(segment, register_base, isolated, checked)
         }
 
+        #[cfg(test)]
         const fn mint(
             segment: u16,
             register_base: u64,
@@ -1284,7 +1302,6 @@ mod dma_proof {
     /// owner, segment/domain from the claim, ledger instance and lease
     /// generation captured for stale/replay rejection at authorize
     /// time). Fields are private; `collect` is the only constructor.
-    #[allow(dead_code)]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DmaProofBundle {
         location: PciLocation,
@@ -1306,6 +1323,7 @@ mod dma_proof {
         /// Visible only within the `driver_security` subtree (the
         /// future hardware-validator home); no production caller
         /// exists yet, which is exactly why DMA stays denied.
+        #[cfg(test)]
         pub(super) fn collect<const N: usize>(
             ledger: &ResourceLedger<N>,
             domain_lease: ResourceLease,
@@ -1380,29 +1398,31 @@ pub(crate) use dma_proof::DmaProofBundle;
 
 /// In-subtree DMA validator: mints proof bundles from audit
 /// readbacks over live translation tables. Staged API — no
-/// production caller exists yet, so DMA stays denied.
-#[allow(dead_code)]
+/// production caller exists yet, so DMA stays denied, and only the host
+/// tests build it (ADR-0327).
+#[cfg(test)]
 #[path = "driver_security/dma_validator.rs"]
 mod dma_validator;
 
 /// Measured isolation-group audit feeding `dma_validator`
 /// (ADR-0120). Staged with it: no production caller, DMA denied.
-#[allow(dead_code)]
 #[path = "driver_security/group_audit.rs"]
 mod group_audit;
+#[cfg(not(test))]
+pub(crate) use group_audit::{FirmwareGroupRef, ReadinessTally, audit_led_group};
 /// Supervisor readback of a driver's configured registers through the
 /// function's own memory BAR (ADR-0192). No production caller: no
 /// driver loads without keys and DMA isolation evidence.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[path = "driver_security/register_readback.rs"]
 mod register_readback;
 #[cfg(feature = "qemu-iommu-smoke")]
 pub(crate) use register_readback::qemu_edu_readback;
-#[cfg(not(test))]
+#[cfg(feature = "qemu-iommu-smoke")]
 pub(crate) use register_readback::MmioRead32;
 /// Measured presence of a driver's PCI function (ADR-0194). No production
 /// caller: no driver loads without keys and DMA isolation evidence.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[path = "driver_security/function_presence.rs"]
 mod function_presence;
 #[cfg(feature = "qemu-iommu-smoke")]
@@ -1411,7 +1431,6 @@ pub(crate) use function_presence::{qemu_edu_presence, FunctionPresence};
 /// PCIe capability walk and ACS path policy (ADR-0126). Pure and
 /// read-only; no production caller and no ECAM reader yet, so the
 /// group audit still refuses every device behind a bridge.
-#[allow(dead_code)]
 #[path = "driver_security/pcie_acs.rs"]
 pub(crate) mod pcie_acs;
 
@@ -1497,8 +1516,11 @@ pub struct PciLocation {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HardwareResource {
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     Memory { base: u64, length: u64 },
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     IoPort { base: u16, length: u16 },
+    #[cfg(test)]
     Interrupt { vector: u8 },
     DmaDomain { segment: u16, domain: u16 },
     /// The owner holds this other PCI function of its isolation
@@ -1514,11 +1536,13 @@ pub enum HardwareResource {
 impl HardwareResource {
     fn validate(self) -> Result<(), DriverError> {
         match self {
+            #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
             Self::Memory { base, length } => {
                 if base == 0 || length == 0 || base.checked_add(length).is_none() {
                     return Err(DriverError::InvalidResource);
                 }
             }
+            #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
             Self::IoPort { base, length } => {
                 if base == 0
                     || length == 0
@@ -1527,23 +1551,28 @@ impl HardwareResource {
                     return Err(DriverError::InvalidResource);
                 }
             }
+            #[cfg(test)]
             Self::Interrupt { vector } if !(0x20..=0xfe).contains(&vector) => {
                 return Err(DriverError::InvalidResource);
             }
             Self::QuiescedFunction { device, function, .. } if device >= 32 || function >= 8 => {
                 return Err(DriverError::InvalidResource);
             }
-            Self::Interrupt { .. } | Self::DmaDomain { .. } | Self::QuiescedFunction { .. } => {}
+            #[cfg(test)]
+            Self::Interrupt { .. } => {}
+            Self::DmaDomain { .. } | Self::QuiescedFunction { .. } => {}
         }
         Ok(())
     }
 
     fn conflicts(self, other: Self) -> bool {
         match (self, other) {
+            #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
             (
                 Self::Memory { base: a, length: al },
                 Self::Memory { base: b, length: bl },
             ) => a < b.saturating_add(bl) && b < a.saturating_add(al),
+            #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
             (
                 Self::IoPort { base: a, length: al },
                 Self::IoPort { base: b, length: bl },
@@ -1551,6 +1580,7 @@ impl HardwareResource {
                 u32::from(a) < u32::from(b) + u32::from(bl)
                     && u32::from(b) < u32::from(a) + u32::from(al)
             }
+            #[cfg(test)]
             (Self::Interrupt { vector: a }, Self::Interrupt { vector: b }) => a == b,
             (
                 Self::DmaDomain { segment: a, domain: ad },
@@ -1596,6 +1626,7 @@ impl ResourceLease {
         self.generation
     }
 
+    #[cfg(test)]
     pub const fn ledger_id(&self) -> u64 {
         self.ledger_id
     }
@@ -1703,6 +1734,7 @@ impl<const N: usize> ResourceLedger<N> {
     }
 
     /// True while any live claim in this ledger belongs to `owner`.
+    #[cfg(test)]
     pub(crate) fn holds_any(&self, owner: PciLocation) -> bool {
         self.claims.iter().flatten().any(|claim| claim.owner == owner)
     }
@@ -1745,6 +1777,7 @@ impl<const N: usize> ResourceLedger<N> {
 
     /// True while `owner` holds a live `QuiescedFunction` claim for
     /// `peer` in this ledger.
+    #[cfg(test)]
     pub(crate) fn holds_quiesced(&self, owner: PciLocation, peer: PciLocation) -> bool {
         self.claims.iter().flatten().any(|claim| {
             claim.owner == owner
@@ -1776,6 +1809,7 @@ impl<const N: usize> ResourceLedger<N> {
     /// from the ledger claim itself. `None` for stale, foreign or
     /// non-memory leases. The register readback (ADR-0192) bounds its
     /// reads by this, never by a caller-supplied range.
+    #[cfg(any(test, feature = "pcie-hotplug-smoke"))]
     pub(crate) fn memory_of(&self, lease: ResourceLease) -> Option<(u64, u64)> {
         if lease.ledger_id != self.id {
             return None;
@@ -1816,6 +1850,7 @@ impl<const N: usize> ResourceLedger<N> {
     }
 
     /// This ledger's unique id, the one stamped into its leases.
+    #[cfg(test)]
     pub(crate) const fn id(&self) -> u64 {
         self.id
     }
@@ -1823,6 +1858,7 @@ impl<const N: usize> ResourceLedger<N> {
     /// The interrupt vector this live lease actually claims, read back
     /// from the ledger claim itself. `None` for stale, foreign or
     /// non-interrupt leases (ADR-0187).
+    #[cfg(test)]
     pub(crate) fn vector_of(&self, lease: ResourceLease) -> Option<u8> {
         if lease.ledger_id != self.id {
             return None;
@@ -1859,30 +1895,40 @@ impl<const N: usize> Default for ResourceLedger<N> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub enum InitStep {
+    #[cfg(test)]
     InterruptsMasked,
+    #[cfg(test)]
     DeviceQuiesced,
+    #[cfg(test)]
     RegistersConfigured,
+    #[cfg(test)]
     InterruptHandlerInstalled,
+    #[cfg(test)]
     DmaDomainAttached,
+    #[cfg(test)]
     BusMasterEnabled,
 }
 
 /// Transaction journal for future native drivers. Hardware actions must only
 /// be recorded after successful application; rollback is returned in strict
 /// reverse order and does not itself claim hardware cleanup succeeded.
+#[cfg(test)]
 pub struct DriverInitTransaction {
     applied: [Option<InitStep>; MAX_INIT_STEPS],
     length: usize,
     authorized: bool,
 }
 
+#[cfg(test)]
 pub struct RollbackPlan {
     actions: [Option<InitStep>; MAX_INIT_STEPS],
     length: usize,
     completed: usize,
 }
 
+#[cfg(test)]
 impl RollbackPlan {
     pub fn next_action(&self) -> Option<InitStep> {
         if self.completed < self.length {
@@ -1905,6 +1951,7 @@ impl RollbackPlan {
     }
 }
 
+#[cfg(test)]
 impl DriverInitTransaction {
     pub fn new(evidence: AuthorizationEvidence) -> Self {
         Self {

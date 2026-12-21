@@ -65,7 +65,7 @@ use super::pcie_acs::{
 #[cfg(test)]
 use super::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
 #[cfg(not(test))]
-use crate::iommu_backend::{FirmwareIommuBackend, OsEnabledUnits, PciFunction};
+use crate::iommu_backend::FirmwareIommuBackend;
 
 /// Members enumerated per group; equal to both firmware caps, so
 /// normalising a firmware group never truncates it.
@@ -91,7 +91,7 @@ const HEADER_TYPE_CARDBUS_BRIDGE: u32 = 2;
 /// 256 configuration bytes, and all ones for an absent function or
 /// a segment they cannot reach (which the audit treats as absent,
 /// and so refuses). No write method exists on purpose.
-pub(super) trait PciConfigRead {
+pub(crate) trait PciConfigRead {
     /// One function's whole 4 KiB configuration space, reachable
     /// only inside [`PciConfigRead::with_port`].
     type Port: ExtConfigRead;
@@ -119,11 +119,13 @@ pub(super) enum GroupAuditRefusal {
     /// The firmware claim does not enumerate the whole group.
     IncompleteClaim,
     /// Claim from the other backend, or for another segment.
+    #[cfg(test)]
     ClaimMismatch,
     /// The target is not one of the claim's members.
     TargetNotMember,
     /// The claiming unit is not covered by a current OS-enabled
     /// token of this backend.
+    #[cfg(test)]
     UnitNotOsEnabled,
     /// A member sits below a bridge (requester-ID aliasing or
     /// peer-to-peer outside the IOMMU cannot be excluded).
@@ -144,6 +146,27 @@ pub(super) enum GroupAuditRefusal {
     /// A member's capability list could not be walked to rule
     /// phantom functions out.
     CapabilityListMalformed,
+}
+
+impl GroupAuditRefusal {
+    /// The refusal as the boot report names it.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::IncompleteClaim => "incomplete_claim",
+            #[cfg(test)]
+            Self::ClaimMismatch => "claim_mismatch",
+            Self::TargetNotMember => "target_not_member",
+            #[cfg(test)]
+            Self::UnitNotOsEnabled => "unit_not_os_enabled",
+            Self::BehindBridge => "behind_bridge",
+            Self::MemberAbsent => "member_absent",
+            Self::MemberNotEndpoint => "member_not_endpoint",
+            Self::SiblingOutsideGroup => "sibling_outside_group",
+            Self::MemberCanMaster => "member_can_master",
+            Self::PhantomFunctionsEnabled => "phantom_functions",
+            Self::CapabilityListMalformed => "capability_list_malformed",
+        }
+    }
 }
 
 /// One function's first 256 bytes through legacy configuration
@@ -200,12 +223,14 @@ fn audit_requester_aliases(
 /// count. Only the audit constructs one, so the DMA proof's group
 /// gate cannot be minted from counts a caller argues for (ADR-0134).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
 pub(super) struct AuditedGroup {
     segment: u16,
     register_base: u64,
     members: u32,
 }
 
+#[cfg(test)]
 impl AuditedGroup {
     pub(super) const fn segment(&self) -> u16 {
         self.segment
@@ -321,8 +346,18 @@ impl FirmwareIsolationGroup {
         self.members().contains(&id)
     }
 
+    /// Whether `location` is the group's first member, so a pass over
+    /// every function audits each complete group exactly once.
+    fn led_by(&self, location: PciLocation) -> bool {
+        self.complete
+            && self.segment == location.segment
+            && self.members().first().copied()
+                == requester_id(location.bus, location.device, location.function)
+    }
+
     /// Every member other than `target`, as ledger locations in the
     /// claim's segment.
+    #[cfg(test)]
     pub(super) fn peers_of(&self, target: PciLocation) -> impl Iterator<Item = PciLocation> + '_ {
         let segment = self.segment;
         self.members()
@@ -566,6 +601,7 @@ fn audit_paths(
 
 /// Audit one firmware group for `target` and return the number of
 /// members verified isolated (the whole group, or a refusal).
+#[cfg(test)]
 pub(super) fn audit_group(
     group: &FirmwareIsolationGroup,
     family: FirmwareIommuBackend,
@@ -590,6 +626,29 @@ pub(super) fn audit_group(
         || !units.is_current()
     {
         return Err(GroupAuditRefusal::UnitNotOsEnabled);
+    }
+    audit_group_hardware(group, target_id, config)?;
+    let members = u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)?;
+    Ok(AuditedGroup { segment: group.segment, register_base: group.register_base, members })
+}
+
+/// The hardware half of [`audit_group`] (ADR-0327): every member is
+/// distinct, reached with no bridge in between, present, a type-0
+/// endpoint with no sibling outside the group, unable to master the bus
+/// unless it is `target_id`, and free of requester-ID aliases. It reads
+/// configuration space only and says nothing about the claiming unit,
+/// so a pass is a hardware measurement, never group evidence: only
+/// [`audit_group`], under a current OS-enabled token, mints that.
+pub(super) fn audit_group_hardware(
+    group: &FirmwareIsolationGroup,
+    target_id: u16,
+    config: &impl PciConfigRead,
+) -> Result<(), GroupAuditRefusal> {
+    if !group.complete || group.member_count == 0 {
+        return Err(GroupAuditRefusal::IncompleteClaim);
+    }
+    if !group.has_member(target_id) {
+        return Err(GroupAuditRefusal::TargetNotMember);
     }
     for (index, &id) in group.members().iter().enumerate() {
         if group.members()[..index].contains(&id) {
@@ -638,8 +697,7 @@ pub(super) fn audit_group(
         // the target is a requester ID the claim does not name.
         audit_requester_aliases(config, segment, bus, device, function)?;
     }
-    let members = u32::try_from(group.member_count).map_err(|_| GroupAuditRefusal::IncompleteClaim)?;
-    Ok(AuditedGroup { segment, register_base: group.register_base, members })
+    Ok(())
 }
 
 /// Bus Master Enable as one function's own command register reports
@@ -981,6 +1039,113 @@ pub(super) fn quiesce_state(
     }
 }
 
+/// A firmware isolation group as the boot walk resolved it, before
+/// normalisation (ADR-0327).
+#[derive(Clone, Copy)]
+pub(crate) enum FirmwareGroupRef<'a> {
+    Dmar(&'a DmarIsolationGroup),
+    Ivrs(&'a IvrsIsolationGroup),
+}
+
+/// The hardware audit of one complete firmware group at boot
+/// (ADR-0327). `refusal` is `None` when every member measured
+/// isolating; that is a measurement, not group evidence, since no unit
+/// is OS-enabled at boot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GroupReadiness {
+    pub segment: u16,
+    pub register_base: u64,
+    pub lead: PciLocation,
+    pub members: usize,
+    pub refusal: Option<&'static str>,
+}
+
+/// Audit the hardware of the complete group `location` leads: `None`
+/// when the group is incomplete or another member leads it, so a walk
+/// over every function audits each complete group once. Reads only.
+pub(crate) fn audit_led_group(
+    config: &impl PciConfigRead,
+    group: FirmwareGroupRef<'_>,
+    location: PciLocation,
+) -> Option<GroupReadiness> {
+    let group = match group {
+        FirmwareGroupRef::Dmar(group) => FirmwareIsolationGroup::from_dmar(group),
+        FirmwareGroupRef::Ivrs(group) => FirmwareIsolationGroup::from_ivrs(group),
+    };
+    if !group.led_by(location) {
+        return None;
+    }
+    let target = requester_id(location.bus, location.device, location.function)?;
+    Some(GroupReadiness {
+        segment: group.segment,
+        register_base: group.register_base,
+        lead: location,
+        members: group.member_count,
+        refusal: audit_group_hardware(&group, target, config).err().map(GroupAuditRefusal::name),
+    })
+}
+
+/// What the boot pass measured over every function it visited
+/// (ADR-0327): each function's quiet state and requester aliasing, and
+/// each complete firmware group's hardware audit. Nothing here grants
+/// DMA: production holds no OS-enabled unit, so no group evidence and
+/// no proof bundle can exist.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ReadinessTally {
+    pub functions: u32,
+    pub quiesced: u32,
+    pub bus_master: u32,
+    pub interrupts_unmasked: u32,
+    pub pending: u32,
+    pub unreadable: u32,
+    pub phantom: u32,
+    pub aliases_unreadable: u32,
+    pub groups_complete: u32,
+    pub groups_isolating: u32,
+    pub groups_refused: u32,
+}
+
+impl ReadinessTally {
+    /// Read one present function's quiet state and requester aliasing.
+    pub(crate) fn record_function(&mut self, config: &impl PciConfigRead, location: PciLocation) {
+        let PciLocation { segment, bus, device, function } = location;
+        self.functions = self.functions.saturating_add(1);
+        let slot = match quiesce_state(config, segment, bus, device, function) {
+            QuiesceState::Quiesced => &mut self.quiesced,
+            QuiesceState::BusMasterEnabled => &mut self.bus_master,
+            QuiesceState::InterruptsUnmasked => &mut self.interrupts_unmasked,
+            QuiesceState::TransactionsPending => &mut self.pending,
+            QuiesceState::Unreadable => &mut self.unreadable,
+        };
+        *slot = slot.saturating_add(1);
+        match audit_requester_aliases(config, segment, bus, device, function) {
+            Ok(()) => {}
+            Err(GroupAuditRefusal::PhantomFunctionsEnabled) => self.phantom = self.phantom.saturating_add(1),
+            Err(_) => self.aliases_unreadable = self.aliases_unreadable.saturating_add(1),
+        }
+    }
+
+    pub(crate) fn record_group(&mut self, group: &GroupReadiness) {
+        self.groups_complete = self.groups_complete.saturating_add(1);
+        let slot = if group.refusal.is_none() { &mut self.groups_isolating } else { &mut self.groups_refused };
+        *slot = slot.saturating_add(1);
+    }
+
+    /// Every function landed in exactly one quiet state, and every
+    /// audited group in exactly one outcome.
+    pub(crate) const fn consistent(&self) -> bool {
+        let quiet = self.quiesced as u64
+            + self.bus_master as u64
+            + self.interrupts_unmasked as u64
+            + self.pending as u64
+            + self.unreadable as u64;
+        quiet == self.functions as u64
+            && self.phantom as u64 + self.aliases_unreadable as u64 <= self.functions as u64
+            && self.groups_isolating as u64 + self.groups_refused as u64 == self.groups_complete as u64
+            && self.groups_complete <= self.functions
+    }
+}
+
 /// Whether removal of every function of device 0 on `bus` is proven
 /// (ADR-0239), not only function 0's (ADR-0315): a multi-function card
 /// is gone only when no function of it answers and the slot above says
@@ -1000,6 +1165,7 @@ pub(super) fn card_removed(config: &impl PciConfigRead, segment: u16, bus: u8, g
 /// the first. A function that answers with a malformed ID, or any read
 /// that proves nothing, makes the answer false. Interrupt sources are
 /// not required off: a slot that is powered off raises none. Reads only.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(super) fn slot_functions_quiet(config: &impl PciConfigRead, segment: u16, first_bus: u8, last_bus: u8) -> bool {
     if first_bus > last_bus {
         return false;
@@ -1025,6 +1191,7 @@ pub(super) fn slot_functions_quiet(config: &impl PciConfigRead, segment: u16, fi
     true
 }
 
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 fn function_quiet(config: &impl PciConfigRead, segment: u16, bus: u8, device: u8, function: u8) -> bool {
     let id = config.read_u32(segment, bus, device, function, CONFIG_ID);
     if id == u32::MAX && function != 0 {
@@ -1041,6 +1208,7 @@ fn function_quiet(config: &impl PciConfigRead, segment: u16, bus: u8, device: u8
 }
 
 /// A port's slot registers as [`slot_capability`] finds them.
+#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
 pub(super) fn port_slot_capability(
     config: &impl PciConfigRead,
     segment: u16,
@@ -2425,5 +2593,117 @@ mod tests {
             id_reads: core::cell::Cell::new(0),
         };
         assert_eq!(function_removal(&arriving, REMOVED, Some(&GRANT)), FunctionRemoval::FunctionAnswers);
+    }
+
+    fn location(bus: u8, device: u8, function: u8) -> PciLocation {
+        PciLocation { segment: SEGMENT, bus, device, function }
+    }
+
+    #[test]
+    fn boot_group_audit_runs_once_per_complete_group_from_its_first_member() {
+        use super::{audit_led_group, FirmwareGroupRef};
+        let config = FakeConfig::new(&clean());
+        let group = dmar(&[(0, 3, 0), PEER], DmarClaimKind::Endpoint, true);
+        let led = audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 3, 0))
+            .expect("the first member leads");
+        assert_eq!((led.segment, led.register_base, led.members, led.refusal), (SEGMENT, BASE, 2, None));
+        assert_eq!(led.lead, location(0, 3, 0));
+        // The peer does not lead, so the walk does not audit twice.
+        assert_eq!(audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 4, 0)), None);
+        // A function of another segment never leads.
+        let foreign = PciLocation { segment: SEGMENT + 1, ..location(0, 3, 0) };
+        assert_eq!(audit_led_group(&config, FirmwareGroupRef::Dmar(&group), foreign), None);
+        assert_eq!(config.writes.get(), 0);
+    }
+
+    #[test]
+    fn boot_group_audit_skips_every_incomplete_claim() {
+        use super::{audit_led_group, FirmwareGroupRef};
+        let config = FakeConfig::new(&clean());
+        for group in [
+            dmar(&[(0, 3, 0), PEER], DmarClaimKind::Endpoint, false),
+            dmar(&[(0, 3, 0), PEER], DmarClaimKind::IncludeAll, true),
+            dmar(&[], DmarClaimKind::Endpoint, true),
+        ] {
+            assert_eq!(audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 3, 0)), None);
+        }
+        let mut list = [u16::MAX; MAX_IVRS_GROUP_DEVICES];
+        list[..2].copy_from_slice(&[3 << 3, 4 << 3]);
+        let ivrs = |kind, complete| {
+            IvrsIsolationGroup::for_test(IvrsClaim::for_test(SEGMENT, BASE, kind), list, 2, complete)
+        };
+        let incomplete = ivrs(IvrsClaimKind::Specific, false);
+        assert_eq!(audit_led_group(&config, FirmwareGroupRef::Ivrs(&incomplete), location(0, 3, 0)), None);
+        let complete = ivrs(IvrsClaimKind::Specific, true);
+        let led = audit_led_group(&config, FirmwareGroupRef::Ivrs(&complete), location(0, 3, 0)).unwrap();
+        assert_eq!((led.members, led.refusal), (2, None));
+    }
+
+    #[test]
+    fn boot_group_audit_names_the_hardware_refusal_and_ignores_the_unit() {
+        use super::{audit_led_group, FirmwareGroupRef};
+        // A peer that masters the bus: the boot audit refuses exactly as
+        // the binding gate's hardware half would.
+        let mut functions = clean();
+        functions[1].command = 0x0004;
+        let config = FakeConfig::new(&functions);
+        let group = dmar(&[(0, 3, 0), PEER], DmarClaimKind::Endpoint, true);
+        let led = audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 3, 0)).unwrap();
+        assert_eq!(led.refusal, Some("member_can_master"));
+        // A member missing from the bus.
+        let config = FakeConfig::new(&clean()[..1]);
+        let led = audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 3, 0)).unwrap();
+        assert_eq!(led.refusal, Some("member_absent"));
+        // The same clean hardware passes the boot audit yet still fails
+        // the binding gate, which needs a current OS-enabled unit.
+        let config = FakeConfig::new(&clean());
+        assert_eq!(audit_led_group(&config, FirmwareGroupRef::Dmar(&group), location(0, 3, 0)).unwrap().refusal, None);
+        let stale = OsEnabledUnits::test_fixture(FirmwareIommuBackend::IntelVtd, 1, 1, &[(SEGMENT, BASE)], true);
+        assert_eq!(
+            audit_group(&FirmwareIsolationGroup::from_dmar(&group), FirmwareIommuBackend::IntelVtd, TARGET, &stale, &config)
+                .map(|a| a.members()),
+            Err(GroupAuditRefusal::UnitNotOsEnabled)
+        );
+        assert_eq!(config.writes.get(), 0);
+    }
+
+    #[test]
+    fn readiness_tally_counts_each_function_once_and_stays_consistent() {
+        use super::{GroupReadiness, ReadinessTally};
+        let mut quiet = FakeFunction::endpoint(SEGMENT, 0, 3, 0);
+        quiet.command = 0x0400;
+        let mut mastering = FakeFunction::endpoint(SEGMENT, 0, 4, 0);
+        mastering.command = 0x0406;
+        let mut unmasked = FakeFunction::endpoint(SEGMENT, 0, 5, 0);
+        unmasked.command = 0x0000;
+        let mut pending = FakeFunction::endpoint(SEGMENT, 0, 6, 0);
+        pending.express = Some((0, None));
+        pending.command = 0x0400;
+        pending.device_control = 0x0020_0200;
+        let config = FakeConfig::new(&[quiet, mastering, unmasked, pending]);
+        let mut tally = ReadinessTally::default();
+        for device in 3..=7 {
+            tally.record_function(&config, location(0, device, 0));
+        }
+        assert_eq!(
+            (tally.functions, tally.quiesced, tally.bus_master, tally.interrupts_unmasked, tally.pending, tally.unreadable),
+            (5, 1, 1, 1, 1, 1)
+        );
+        // The pending function also has Phantom Functions enabled; the
+        // absent one cannot be read for aliases at all.
+        assert_eq!((tally.phantom, tally.aliases_unreadable), (1, 1));
+        assert!(tally.consistent());
+        let group = |refusal| GroupReadiness { segment: SEGMENT, register_base: BASE, lead: location(0, 3, 0), members: 2, refusal };
+        tally.record_group(&group(None));
+        tally.record_group(&group(Some("behind_bridge")));
+        assert_eq!((tally.groups_complete, tally.groups_isolating, tally.groups_refused), (2, 1, 1));
+        assert!(tally.consistent());
+        let mut broken = tally;
+        broken.quiesced += 1;
+        assert!(!broken.consistent());
+        let mut broken = tally;
+        broken.groups_isolating += 1;
+        assert!(!broken.consistent());
+        assert_eq!(config.writes.get(), 0);
     }
 }

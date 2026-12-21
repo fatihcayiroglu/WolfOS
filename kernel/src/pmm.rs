@@ -45,6 +45,7 @@ impl From<MemoryMapError> for InitError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "smoke-exit"))]
 pub enum FreeError {
     NotInitialized,
     NotAligned,
@@ -111,11 +112,13 @@ impl FrameState {
         }
     }
 
+    #[cfg(any(test, feature = "smoke-exit"))]
     fn is_metadata_bit(&self, index: usize) -> bool {
         index >= self.metadata_first_bit
             && index - self.metadata_first_bit < self.metadata_frames
     }
 
+    #[cfg(any(test, feature = "smoke-exit"))]
     fn is_used(&self, index: usize) -> bool {
         debug_assert!(self.initialized && index < self.total);
         let index_byte = index / 8;
@@ -174,6 +177,7 @@ impl FrameState {
 
     /// Bit index of a managed frame, or `None` if `addr` is unaligned
     /// or outside every managed region.
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     fn frame_index(&self, addr: u64) -> Option<usize> {
         if addr % PAGE_SIZE as u64 != 0 { return None; }
         self.regions[..self.count].iter().find_map(|r| {
@@ -187,6 +191,7 @@ impl FrameState {
     /// `physical` (it sits at exactly this allocator's HHDM offset
     /// plus `physical`) and the frame is managed, not metadata, and
     /// currently allocated.
+    #[cfg(any(test, feature = "qemu-iommu-smoke"))]
     fn backs(&self, virtual_address: u64, physical: u64) -> bool {
         if !self.initialized
             || self.hhdm_offset.checked_add(physical) != Some(virtual_address)
@@ -197,6 +202,7 @@ impl FrameState {
             .is_some_and(|index| !self.is_metadata_bit(index) && self.is_used(index))
     }
 
+    #[cfg(any(test, feature = "smoke-exit"))]
     fn free(&mut self, addr: u64) -> Result<(), FreeError> {
         if !self.initialized { return Err(FreeError::NotInitialized); }
         if addr % PAGE_SIZE as u64 != 0 { return Err(FreeError::NotAligned); }
@@ -328,14 +334,17 @@ pub fn allocate_frame() -> Option<u64> {
     FRAMES.with(FrameState::allocate)
 }
 
+#[cfg(any(test, feature = "smoke-exit"))]
 pub fn free_frame(addr: u64) -> Result<(), FreeError> {
     FRAMES.with(|state| state.free(addr))
 }
 
 /// The allocator as the authority on which frame backs an IOMMU table
 /// page object (ADR-0169): see [`FrameState::backs`].
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub struct KernelFrames;
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl crate::iommu_backend::TableFrameOracle for KernelFrames {
     fn backs(&self, virtual_address: u64, physical: u64) -> bool {
         FRAMES.with(|state| state.backs(virtual_address, physical))
@@ -346,6 +355,7 @@ impl crate::iommu_backend::TableFrameOracle for KernelFrames {
 // reached at the HHDM offset Limine mapped all usable RAM at, so it is
 // valid, page-aligned and touched by nobody else until `free_frame`
 // takes it back; `free_frame` refuses unmanaged and already-free frames.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 unsafe impl crate::iommu_backend::TablePageSource for KernelFrames {
     fn allocate(
         &mut self,

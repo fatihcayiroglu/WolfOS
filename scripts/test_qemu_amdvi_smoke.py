@@ -94,8 +94,11 @@ class TestAmdViSmoke(unittest.TestCase):
     ISOLATION_MAP = ("WOLFOS_DMA_ISOLATION_MAP backend=amd_vi functions=1 named=1 catch_all=0 "
                      "unclaimed=0 refused=0 group_complete=0 unit_unverified=0 translating=0 "
                      "ir=0 attached=0 permits=0 dma=0")
+    READINESS = ("WOLFOS_DMA_READINESS functions=1 quiesced=0 bus_master=1 interrupts_unmasked=0 "
+                 "pending=0 unreadable=0 phantom=0 aliases_unreadable=0 groups_complete=0 "
+                 "groups_isolating=0 groups_refused=0 dma=0")
     COMPLETE = [smoke.IVRS_SPECIAL, smoke.IOAPIC_SOURCES,
-                ENDPOINT, UNIT, smoke.DETECT, ISOLATION_ENTRY, ISOLATION_MAP,
+                ENDPOINT, UNIT, smoke.DETECT, ISOLATION_ENTRY, ISOLATION_MAP, READINESS,
                 "WOLFOS_ACPI_IVRS_OK sample",
                 "WOLFOS_QEMU_AMDVI_REGS sample",
                 smoke.DEFAULT_DENY,
@@ -160,6 +163,34 @@ class TestAmdViSmoke(unittest.TestCase):
         ]:
             lines = [line.replace(old, new) for line in self.COMPLETE]
             self.assertFalse(smoke.validate_isolation_map("\n".join(lines)), old)
+
+    def test_dma_readiness_measures_every_mapped_function_once_and_permits_nothing(self):
+        self.assertTrue(smoke.validate_dma_readiness("\n".join(self.COMPLETE)))
+        # Any device state is a measurement; only the counts must agree.
+        quiet = self.READINESS.replace("quiesced=0 bus_master=1", "quiesced=1 bus_master=0")
+        self.assertTrue(smoke.validate_dma_readiness(
+            "\n".join(quiet if line == self.READINESS else line for line in self.COMPLETE)))
+        for old, new in [
+            ("functions=1 quiesced", "functions=2 quiesced"),
+            ("bus_master=1 interrupts", "bus_master=2 interrupts"),
+            ("unreadable=0 phantom", "unreadable=1 phantom"),
+            ("phantom=0 aliases_unreadable=0", "phantom=1 aliases_unreadable=1"),
+            ("groups_complete=0 groups_isolating=0", "groups_complete=1 groups_isolating=1"),
+            ("groups_refused=0 dma=0", "groups_refused=0 dma=1"),
+        ]:
+            lines = [line.replace(old, new) if line == self.READINESS else line for line in self.COMPLETE]
+            self.assertFalse(smoke.validate_dma_readiness("\n".join(lines)), old)
+        before_map = [line for line in self.COMPLETE if line != self.READINESS]
+        before_map.insert(before_map.index(self.ISOLATION_MAP), self.READINESS)
+        for broken in [
+            [line for line in self.COMPLETE if line != self.READINESS],
+            self.COMPLETE + [self.READINESS],
+            before_map,
+            self.COMPLETE + ["WOLFOS_DMA_READINESS_ERROR inconsistent dma=0"],
+            self.COMPLETE + ["WOLFOS_DMA_GROUP_READINESS segment=0 unit=0xfed80000 lead=00:03.0 members=1 "
+                             "hardware=isolating reason=none dma=0"],
+        ]:
+            self.assertFalse(smoke.validate_dma_readiness("\n".join(broken)))
 
     def test_complete_revocation_proof_passes(self):
         for prefix in smoke.REQUIRED_PREFIXES:

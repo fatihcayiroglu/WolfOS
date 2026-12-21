@@ -68,6 +68,44 @@ ISOLATION_MAP_FIELDS = re.compile(
 ISOLATION_LINES = 24
 
 
+def _map_functions(summary: re.Match) -> int:
+    """The isolation map summary's function count."""
+    return int(summary.group(1))
+
+
+READINESS = "WOLFOS_DMA_READINESS "
+READINESS_FIELDS = re.compile(
+    r"WOLFOS_DMA_READINESS functions=(\d+) quiesced=(\d+) bus_master=(\d+) interrupts_unmasked=(\d+) "
+    r"pending=(\d+) unreadable=(\d+) phantom=(\d+) aliases_unreadable=(\d+) groups_complete=(\d+) "
+    r"groups_isolating=(\d+) groups_refused=(\d+) dma=0"
+)
+
+
+def validate_dma_readiness(output: str) -> bool:
+    """ADR-0327: the isolation map's own walk measured every function it
+    classified once, read-only. Each function lands in exactly one quiet
+    state, and since QEMU's firmware tables enumerate no complete
+    isolation group, no group hardware audit runs and none is reported.
+    Whatever the device states, nothing permits DMA."""
+    lines = output.splitlines()
+    maps = [index for index, line in enumerate(lines) if line.startswith(ISOLATION_MAP)]
+    found = [index for index, line in enumerate(lines) if line.startswith(READINESS)]
+    if (len(maps) != 1 or len(found) != 1 or found[0] < maps[0]
+            or "WOLFOS_DMA_READINESS_ERROR" in output
+            or "WOLFOS_DMA_GROUP_READINESS" in output):
+        return False
+    summary = ISOLATION_MAP_FIELDS.fullmatch(lines[maps[0]])
+    fields = READINESS_FIELDS.fullmatch(lines[found[0]])
+    if summary is None or fields is None:
+        return False
+    (functions, quiesced, bus_master, unmasked, pending, unreadable, phantom, aliases_unreadable,
+     groups, isolating, refused) = (int(value) for value in fields.groups())
+    return (functions == _map_functions(summary)
+            and quiesced + bus_master + unmasked + pending + unreadable == functions
+            and phantom + aliases_unreadable <= functions
+            and (groups, isolating, refused) == (0, 0, 0))
+
+
 def validate_isolation_map(output: str) -> bool:
     """ADR-0319: after detection every PCI function is mapped through the
     IVRS to the detected unit or left unclaimed, none refused; the unit is
@@ -525,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             or not validate_detection(output)
             or not validate_endpoint_resolved(output)
             or not validate_isolation_map(output)
+            or not validate_dma_readiness(output)
             or any(marker not in output for marker in REQUIRED_PREFIXES)
             or STALE_HAZARD not in output
             or STALE_REJECT not in output

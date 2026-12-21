@@ -9,25 +9,33 @@
 //! the mapping has no WRITABLE bit, so a stray store faults. The mapping
 //! never outlives the read. Mirrors the ECAM window (ADR-0128).
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 use core::cell::{Cell, RefCell};
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 use core::ptr::read_volatile;
+#[cfg(any(feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 use limine::memmap::Entry;
-use x86_64::structures::paging::{
-    Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
-};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
+use x86_64::structures::paging::{Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate};
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 use x86_64::{PhysAddr, VirtAddr};
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 use crate::driver_security::MmioRead32;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 use crate::iommu_detect::{TableAllocator, aperture_is_not_ram, pat_uc_mapping_supported};
 
 /// Dedicated BAR slot; distinct from the detection, ECAM, TPM, smoke and
 /// LAPIC slots. An occupied slot refuses the read.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 pub const BAR_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0040_0000;
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 const PAGE_BYTES: u64 = 4096;
 
 /// Why a dword was not read. Every variant except
 /// [`BarWindowError::Rollback`] leaves the page tables as they were.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 pub enum BarWindowError {
     InterruptsEnabled,
     PatNotUncached,
@@ -50,6 +58,7 @@ pub enum BarWindowError {
 /// mapper over the live page tables while it calls this (the rules of
 /// `crate::paging::live_mapper`); this is not checked by the compiler. A
 /// caller that holds one uses [`read_u32_through`] instead.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, BarWindowError> {
     check(entries, physical)?;
     // SAFETY: interrupts are disabled (checked above) and only the BSP
@@ -67,6 +76,7 @@ pub fn read_u32(hhdm: u64, entries: &[&Entry], physical: u64) -> Result<u32, Bar
 /// CR3 or HHDM offset was already refused when `mapper` was built. The
 /// HHDM offset for the alias checks is the mapper's own, so the two cannot
 /// disagree.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub fn read_u32_through(
     mapper: &mut OffsetPageTable<'_>,
     entries: &[&Entry],
@@ -78,6 +88,7 @@ pub fn read_u32_through(
 }
 
 /// The refusals that come before any page-table access.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 fn check(entries: &[&Entry], physical: u64) -> Result<(), BarWindowError> {
     if x86_64::instructions::interrupts::are_enabled() {
         return Err(BarWindowError::InterruptsEnabled);
@@ -96,6 +107,7 @@ fn check(entries: &[&Entry], physical: u64) -> Result<(), BarWindowError> {
 }
 
 /// Map, read and unmap, after `check` passed.
+#[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
 fn read_mapped(mapper: &mut OffsetPageTable<'_>, hhdm: u64, physical: u64) -> Result<u32, BarWindowError> {
     let page_base = physical & !(PAGE_BYTES - 1);
     let offset = physical - page_base;
@@ -155,7 +167,7 @@ fn read_mapped(mapper: &mut OffsetPageTable<'_>, hhdm: u64, physical: u64) -> Re
 /// The kernel's [`MmioRead32`] for the register readback. A failed
 /// unmap stops every later read. The supervisor has no production
 /// caller yet (no driver loads), so only the QEMU smoke uses it.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub(crate) struct KernelMmioRead<'a, 'm> {
     hhdm: u64,
     entries: &'a [&'a Entry],
@@ -166,10 +178,11 @@ pub(crate) struct KernelMmioRead<'a, 'm> {
     reads: Cell<u32>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl<'a, 'm> KernelMmioRead<'a, 'm> {
     /// Each read goes through `read_u32`, so its caller obligation holds for
     /// as long as this reader is used: no mapper over the live page tables.
+    #[cfg(test)]
     pub(crate) fn new(hhdm: u64, entries: &'a [&'a Entry]) -> Self {
         Self { hhdm, entries, mapper: None, rollback: Cell::new(false), reads: Cell::new(0) }
     }
@@ -192,12 +205,15 @@ impl<'a, 'm> KernelMmioRead<'a, 'm> {
     }
 
     /// Dwords actually read from a device.
+    #[cfg(test)]
     pub(crate) fn reads(&self) -> u32 {
         self.reads.get()
     }
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl MmioRead32 for KernelMmioRead<'_, '_> {
+    #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "pcie-hotplug-smoke"))]
     fn read_u32(&self, physical: u64) -> Option<u32> {
         if self.rollback.get() {
             return None;
