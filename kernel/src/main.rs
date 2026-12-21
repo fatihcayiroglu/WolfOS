@@ -1229,17 +1229,16 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_ERROR: HHDM unavailable");
         halt_forever();
     };
-    match pmm::initialize(entries, hhdm.offset) {
-        Ok(stats) => serial::write_fmt(format_args!(
-            "WOLFOS_PMM_OK regions={} total_frames={} free_frames={} metadata_frames={} bitmap_bytes={}\n",
-            stats.usable_regions, stats.total_frames, stats.free_frames(),
-            stats.metadata_frames, stats.bitmap_bytes
-        )),
-        Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_PMM_ERROR {error:?}\n"));
-            halt_forever();
-        }
+    if let Err(error) = pmm::initialize(entries, hhdm.offset) {
+        serial::write_fmt(format_args!("WOLFOS_PMM_ERROR {error:?}\n"));
+        halt_forever();
     }
+    let stats = pmm::statistics();
+    serial::write_fmt(format_args!(
+        "WOLFOS_PMM_OK regions={} total_frames={} free_frames={} metadata_frames={} bitmap_bytes={}\n",
+        stats.usable_regions, stats.total_frames, stats.free_frames(),
+        stats.metadata_frames, stats.bitmap_bytes
+    ));
     // Every mandatory smoke flavor enables smoke-exit; normal/COM1 boots
     // must not stress-allocate 128 frames and run 10,000 allocator probes
     // before providing a useful interface. CI exercises this path exactly.
@@ -2037,6 +2036,19 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     if !xhci_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
         serial::write_line("WOLFOS_XHCI_TEST_FAILED");
         halt_forever();
+    }
+    // Independently reconcile the actual bitmap after boot allocations,
+    // before exposing the normal boot-success marker or diagnostic shell.
+    match pmm::audit_boot() {
+        Ok((stats, bitmap)) => serial::write_fmt(format_args!(
+            "WOLFOS_PMM_AUDIT_OK total_frames={} metadata_frames={} allocated_frames={} free_frames={} marked_frames={} bitmap_bytes={}\n",
+            stats.total_frames, stats.metadata_frames, stats.allocated_frames,
+            bitmap.free_frames, bitmap.marked_frames, stats.bitmap_bytes
+        )),
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_PMM_AUDIT_FAIL reason={error:?}\n"));
+            halt_forever();
+        }
     }
     #[cfg(not(feature = "smoke-exit"))]
     serial::write_line("WOLFOS_BOOT_SELFTESTS_SKIPPED mode=non_smoke");

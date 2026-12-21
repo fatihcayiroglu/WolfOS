@@ -19,7 +19,18 @@ use x86_64::{PhysAddr, VirtAddr};
 use crate::{lapic_mmio_layout, lapic_probe, pmm, serial};
 
 pub const XAPIC_TEST_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0000_2000;
-const PAGE_SIZE: u64 = 4096;
+const PAGE_SIZE: u64 = lapic_mmio_layout::XAPIC_PAGE_BYTES as u64;
+// The UC page and the two architectural volatile reads have the same
+// extent as the checked layout contract; reject drift at compile time.
+const _: () = {
+    use lapic_mmio_layout::*;
+    assert!(XAPIC_PAGE_BYTES == 4096);
+    assert!(XAPIC_REGISTER_BYTES == core::mem::size_of::<u32>());
+    assert!(XAPIC_ID_OFFSET % XAPIC_REGISTER_BYTES == 0);
+    assert!(XAPIC_VERSION_OFFSET % XAPIC_REGISTER_BYTES == 0);
+    assert!(XAPIC_ID_OFFSET + XAPIC_REGISTER_BYTES <= XAPIC_PAGE_BYTES);
+    assert!(XAPIC_VERSION_OFFSET + XAPIC_REGISTER_BYTES <= XAPIC_PAGE_BYTES);
+};
 
 struct TableAllocator;
 // SAFETY: PMM hands out unique, 4KiB-aligned usable RAM frames. Page table

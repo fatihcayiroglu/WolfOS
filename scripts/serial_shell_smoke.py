@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 
+from pmm_audit_evidence import validate_pmm_audit
+
 TIMEOUT = 40.0
 
 
@@ -104,6 +106,9 @@ def main() -> int:
     try:
         await_marker(proc, output, b"WOLFOS_BOOT_OK")
         await_marker(proc, output, b"WOLFOS_SHELL_READY")
+        pmm_problem = validate_pmm_audit(output.decode("ascii", errors="replace"))
+        if pmm_problem is not None:
+            raise RuntimeError(f"boot allocator bitmap audit: {pmm_problem}")
         await_marker(proc, output, b"WOLFOS_FB_TEXT_OK glyph_pixels=")
         await_marker(proc, output, b"WOLFOS_FB_CONSOLE_OK cols=")
         await_marker(proc, output, b"WOLFOS_BOOT_SELFTESTS_SKIPPED mode=non_smoke")

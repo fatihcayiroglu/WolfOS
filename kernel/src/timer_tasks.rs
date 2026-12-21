@@ -79,7 +79,7 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 fn stack_bottom(id: usize) -> usize {
     // SAFETY: index is validated by caller, raw pointer only.
-    let ptr = unsafe { core::ptr::addr_of_mut!((*STATE.0.get()).stacks[id]) };
+    let ptr = unsafe { core::ptr::addr_of_mut!((*STATE.0.get()).stacks[id].0) };
     ptr.cast::<u8>() as usize
 }
 

@@ -152,7 +152,7 @@ fn thread_rsp(cpu: usize, id: usize) -> *mut usize {
 }
 fn stack_base(cpu: usize, id: usize) -> usize {
     // SAFETY: indexes valid; no aliasing Rust reference is created.
-    let raw = unsafe { core::ptr::addr_of_mut!((*CPUS[cpu].0.get()).tasks[id].stack) };
+    let raw = unsafe { core::ptr::addr_of_mut!((*CPUS[cpu].0.get()).tasks[id].stack.0) };
     raw.cast::<u8>() as usize
 }
 

@@ -13,7 +13,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use limine::memmap::{Entry, MEMMAP_USABLE};
 
-use crate::pmm_bitmap_scan::first_clear_bit;
+use crate::pmm_bitmap_scan::{first_clear_bit, audit_bitmap, AuditError, BitmapAudit};
 use crate::pmm_layout::{
     bitmap_bytes_for_frames, metadata_pages_for_frames, physical_address,
     plan_memory_map, MemoryMapError, MemoryRegion as Region, MemoryRegionInput,
@@ -258,7 +258,7 @@ static FRAMES: LockedState = LockedState::new();
 /// Initialize from Limine's usable RAM ranges and its higher-half direct map.
 /// Bitmap backing pages are taken from a single usable region and reserved.
 /// The initial memory map must not overlap the kernel, bootloader or modules.
-pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<Statistics, InitError> {
+pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<(), InitError> {
     FRAMES.with(|state| {
         if state.initialized { return Err(InitError::AlreadyInitialized); }
         if hhdm_offset % PAGE_SIZE as u64 != 0 { return Err(InitError::InvalidHhdm); }
@@ -278,10 +278,21 @@ pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<Statistics, In
             .copied().find(|region| region.pages >= metadata_frames)
         else { return Err(InitError::NoContiguousMetadataRegion); };
 
-        let metadata_end = metadata_region.start
-            .checked_add((metadata_frames as u64) * PAGE_SIZE as u64)
+        let metadata_bytes = u64::try_from(metadata_frames).ok()
+            .and_then(|n| n.checked_mul(PAGE_SIZE as u64))
             .ok_or(InitError::InvalidMemoryMap)?;
-        let _ = metadata_end; // the region-size check already bounds the placement.
+        let metadata_end = metadata_region.start.checked_add(metadata_bytes)
+            .ok_or(InitError::InvalidMemoryMap)?;
+        let last_bit = metadata_region.first_bit.checked_add(metadata_frames - 1)
+            .ok_or(InitError::InvalidMemoryMap)?;
+        // Prove both selected frame indices resolve to the actual physical
+        // backing range, not a neighbouring or discontiguous region.
+        if plan.physical_address(metadata_region.first_bit) != Some(metadata_region.start)
+            || plan.physical_address(last_bit).and_then(|p| p.checked_add(PAGE_SIZE as u64))
+                != Some(metadata_end)
+        {
+            return Err(InitError::InvalidMemoryMap);
+        }
         let virtual_address = hhdm_offset
             .checked_add(metadata_region.start)
             .ok_or(InitError::InvalidHhdm)?;
@@ -309,7 +320,7 @@ pub fn initialize(entries: &[&Entry], hhdm_offset: u64) -> Result<Statistics, In
         for i in metadata_region.first_bit..(metadata_region.first_bit + metadata_frames) {
             state.mark(i, true);
         }
-        Ok(state.stats())
+        Ok(())
     })
 }
 
@@ -360,6 +371,46 @@ unsafe impl crate::iommu_backend::TablePageSource for KernelFrames {
 
 pub fn statistics() -> Statistics {
     FRAMES.with(|state| state.stats())
+}
+
+/// Reconcile the live bootstrap bitmap once, while the lock holds its
+/// counters and metadata reservation stable. No allocation or bitmap write.
+pub fn audit_boot() -> Result<(Statistics, BitmapAudit), AuditError> {
+    FRAMES.with(|state| {
+        let metadata_end = state.metadata_first_bit.checked_add(state.metadata_frames)
+            .ok_or(AuditError::InvalidLayout)?;
+        if !state.initialized || state.count == 0 || state.count > MAX_REGIONS
+            || state.total == 0 || state.next >= state.total || state.metadata_frames == 0
+            || metadata_end > state.total || state.bitmap_addr == 0
+            || bitmap_bytes_for_frames(state.total) != Some(state.bitmap_bytes)
+            || metadata_pages_for_frames(state.total) != Some(state.metadata_frames)
+            || state.physical_address(state.metadata_first_bit) != Some(state.metadata_phys)
+            || state.hhdm_offset.checked_add(state.metadata_phys)
+                != Some(state.bitmap_addr as u64)
+        {
+            return Err(AuditError::InvalidLayout);
+        }
+        let last_physical = state.metadata_phys.checked_add(
+            u64::try_from(state.metadata_frames - 1).ok()
+                .and_then(|n| n.checked_mul(PAGE_SIZE as u64))
+                .ok_or(AuditError::InvalidLayout)?
+        ).ok_or(AuditError::InvalidLayout)?;
+        if state.physical_address(metadata_end - 1) != Some(last_physical)
+            || state.bitmap_addr.checked_add(state.bitmap_bytes).is_none()
+            || state.bitmap_bytes > isize::MAX as usize
+        {
+            return Err(AuditError::InvalidLayout);
+        }
+        // SAFETY: initialize reserved this contiguous HHDM-backed bitmap
+        // within the validated usable region and the lock excludes all
+        // writers. Above checks verify its size and mapping arithmetic.
+        let bitmap = unsafe {
+            core::slice::from_raw_parts(state.bitmap_addr as *const u8, state.bitmap_bytes)
+        };
+        let report = audit_bitmap(bitmap, state.total, state.metadata_first_bit,
+                                  state.metadata_frames, state.used)?;
+        Ok((state.stats(), report))
+    })
 }
 
 /// Verify bitmap address reservation, unique pages, double-free guards and

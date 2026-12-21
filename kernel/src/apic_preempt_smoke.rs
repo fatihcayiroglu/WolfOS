@@ -187,7 +187,7 @@ static RECYCLE_TASK_EXIT_RSP: BspSlot = BspSlot(UnsafeCell::new(0));
 fn stack_bottom(id: usize) -> usize {
     // SAFETY: id is always 0 or 1, and no Rust reference to the stack is
     // created, only the stable static allocation's raw address.
-    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[id]) };
+    let ptr = unsafe { core::ptr::addr_of_mut!((*STACKS.0.get())[id].0) };
     ptr.cast::<u8>() as usize
 }
 
