@@ -37,8 +37,10 @@ mouse, never writing to serial:
    (formatted, seeded and mounted at boot on a RAM disk: one FILES line
    before READY), Enter Down Enter reads docs/readme.txt, size and CRC
    checked by WolfFS; Backspace twice, Up and Delete twice delete
-   hello.txt in a WolfFS transaction; Alt-Tab returns to the terminal
-   (ADR-0335);
+   hello.txt in a WolfFS transaction (ADR-0335); Enter on notes/ and E
+   open notes/today.txt in WolfEditor, `wolf ` typed and Ctrl+S save it
+   whole in one WolfFS transaction, Escape closes it (ADR-0336); Alt-Tab
+   returns to the terminal;
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -140,6 +142,10 @@ def seeded_size(source: str, path: str) -> int:
     if len(found) != 1:
         raise ValueError(f"{path} not seeded exactly once")
     return len(found[0].encode().decode("unicode_escape").encode("latin-1"))
+
+
+# What the smoke types into WolfEditor before saving notes/today.txt.
+EDITED = ("w", "o", "l", "f", "spc")
 
 
 def check_files_line(rows: list[str], ready_at: int) -> tuple[int, int, int]:
@@ -272,6 +278,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         raise ValueError("desktop shown before WOLFOS_BOOT_OK")
     check_files_line(rows, at)
     readme = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
+    today = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
     marks = [row for row in rows[at + 1:] if row.startswith("WOLFOS_DESKTOP_")]
     expected = [
         "WOLFOS_DESKTOP_COMMAND name=mem",
@@ -318,6 +325,12 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={readme} crc=ok",
         "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FOCUS window=8",
+        "WOLFOS_DESKTOP_WINDOW app=8 state=open",
+        f"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt bytes={today + len(EDITED)}",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FOCUS window=7",
+        "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -774,6 +787,20 @@ def main() -> int:
             qmp.keys("backspace", "backspace", "up", "delete", "delete")
             wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
             print("PASS: WolfFiles deleted hello.txt in a WolfFS transaction")
+            begin = len(output)
+            qmp.keys("ret", "e")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=open\r\n", deadline, start=begin)
+            print("PASS: E in WolfFiles opened notes/today.txt in WolfEditor")
+            begin = len(output)
+            qmp.keys(*EDITED)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "ctrl"}, {"type": "qcode", "data": "s"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=3 ", deadline, start=begin)
+            print("PASS: Ctrl+S saved WolfEditor's text through WolfFS")
+            begin = len(output)
+            qmp.keys("esc")
+            wait_for(proc, output, b"WOLFOS_DESKTOP_WINDOW app=8 state=closed\r\n", deadline, start=begin)
+            print("PASS: Escape closed the saved file in WolfEditor")
             begin = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)

@@ -3100,6 +3100,38 @@ pub mod desk {
         }
 
         #[test]
+        fn a_new_file_named_in_wolffiles_opens_in_wolfeditor() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            // F asks for a name, typed on WolfFiles' US layout.
+            press(&mut desk, 0x09, &mut b.screen);
+            for c in *b"todo" {
+                press(&mut desk, usage(c), &mut b.screen);
+            }
+            press(&mut desk, 0x37, &mut b.screen);
+            for c in *b"txt" {
+                press(&mut desk, usage(c), &mut b.screen);
+            }
+            assert!(files_row(&desk, FILES_ROWS - 1).contains("todo.txt"), "{}", files_row(&desk, FILES_ROWS - 1));
+            let before = desk.files_summary().unwrap();
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            // Created empty in one transaction, then opened to edit.
+            assert_eq!(desk.files_summary().unwrap().1, before.1 + 1);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            assert_eq!(desk.editor_path(), "todo.txt");
+            assert_eq!(read(&mut desk, "todo.txt"), b"");
+            // The editor types on the desktop's layout, Turkish Q.
+            for c in *b"wolf" {
+                press(&mut desk, usage(c), &mut b.screen);
+            }
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(read(&mut desk, "todo.txt"), b"wolf");
+            assert_eq!(desk.editor_saves(), (1, 4));
+        }
+
+        #[test]
         fn untitled_names_count_up() {
             let mut out = [0u8; 24];
             for (n, name) in [(1, "untitled.txt"), (2, "untitled2.txt"), (10, "untitled10.txt"), (99, "untitled99.txt")] {

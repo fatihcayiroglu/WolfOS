@@ -6,7 +6,7 @@ from qemu_desktop_session_smoke import (
     check_frames, check_maximized, check_screen, check_settings, focused_button_colour, frame_colours,
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
     check_launcher, launcher_corner, start_point, SELECTED,
-    check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE,
+    check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
     plan, ppm, ready, taskbar_point, validate,
 )
 
@@ -19,6 +19,7 @@ SHUTDOWN = [{"event": "SHUTDOWN", "data": {"guest": True, "reason": "guest-shutd
 
 FILES_LINE = "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation=8 files=4 free_kib=240"
 README = seeded_size(WOLF_FILES_SOURCE.read_text(), "docs/readme.txt")
+TODAY = seeded_size(WOLF_FILES_SOURCE.read_text(), "notes/today.txt")
 
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
@@ -68,6 +69,12 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_WINDOW app=7 state=open",
         f"WOLFOS_DESKTOP_FILE_OPENED path=docs/readme.txt bytes={README} crc=ok",
         "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FOCUS window=8",
+        "WOLFOS_DESKTOP_WINDOW app=8 state=open",
+        f"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt bytes={TODAY + 5}",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1",
+        "WOLFOS_DESKTOP_FOCUS window=7",
+        "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -394,9 +401,9 @@ class TaskbarEvidenceTests(unittest.TestCase):
         r = ready(log())
         self.assertEqual(start_point(r), (800 - 4 - 52 + 10, 590))
         # Heading, then WolfTerminal, WolfMonitor, WolfSettings, WolfFiles,
-        # Restart and Power off.
-        self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 6)
-        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 70))
+        # WolfEditor, Restart and Power off.
+        self.assertEqual(launcher_entries(LAUNCHER_SOURCE.read_text()), 7)
+        self.assertEqual(launcher_corner(r), (800 - 4 - 132, 600 - 20 - 80))
         with self.assertRaisesRegex(ValueError, "exactly once"):
             launcher_entries("")
 
@@ -454,6 +461,22 @@ class TaskbarEvidenceTests(unittest.TestCase):
             text = log().replace("files=3 generation_advanced=1", bad if "files" in bad else "files=3 " + bad, 1)
             with self.assertRaises(ValueError, msg=bad):
                 validate(text, SHUTDOWN, 0)
+
+
+    def test_the_editor_save_must_match_what_was_typed(self):
+        self.assertEqual(len(EDITED), 5)
+        good = f"WOLFOS_DESKTOP_EDITOR_SAVED path=notes/today.txt bytes={TODAY + 5}"
+        for bad in (good.replace(f"bytes={TODAY + 5}", f"bytes={TODAY}"),
+                    good.replace("notes/today.txt", "untitled.txt"), None):
+            text = log()
+            text = text.replace(good + "\r\n", "" if bad is None else bad + "\r\n", 1)
+            with self.assertRaises(ValueError, msg=bad):
+                validate(text, SHUTDOWN, 0)
+        # The save's own WolfFS transaction is required too.
+        text = log().replace("bytes={}\r\nWOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1".format(TODAY + 5),
+                             "bytes={}".format(TODAY + 5), 1)
+        with self.assertRaises(ValueError):
+            validate(text, SHUTDOWN, 0)
 
 
 if __name__ == "__main__":
