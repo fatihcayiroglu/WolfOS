@@ -364,6 +364,7 @@ pub fn statistics() -> Statistics {
 
 /// Verify bitmap address reservation, unique pages, double-free guards and
 /// 10,000 allocation/free cycles inside real QEMU boot.
+#[cfg(feature = "smoke-exit")]
 pub fn self_test() -> bool {
     let interrupt_state_before = x86_64::instructions::interrupts::are_enabled();
     let before = statistics();

@@ -2622,6 +2622,7 @@ fn command_name(command: Command) -> &'static str {
         Command::Cpu => "cpu",
         Command::Pci => "pci",
         Command::Memory => "mem",
+        Command::Status => "status",
         Command::Clear => "clear",
         Command::Halt => "halt",
         Command::Poweroff => "poweroff",
