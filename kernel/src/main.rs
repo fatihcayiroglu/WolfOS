@@ -760,11 +760,14 @@ mod qemu_vbe_mode_rollback_contract;
 mod qemu_vbe_mode_rollback_smoke;
 #[cfg(any(test, feature = "qemu-stdvga-software-queue-smoke"))]
 mod gpu_sw_queue_contract;
-// WolfGFX software reference rasterizer, under the compositor.
+// WolfGFX software reference rasterizer, under the compositor; compiled
+// for the desktop and the flavors that draw with it (ADR-0328).
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-raster-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-raster-smoke")]
 mod gfx_raster_smoke;
 // WolfDisplay reference compositor over gfx_raster.
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod compositor;
 // WolfDesktop input routing over the compositor.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]

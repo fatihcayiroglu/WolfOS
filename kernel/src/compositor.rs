@@ -48,6 +48,7 @@ pub enum Error {
 /// A window's image: lent for the compositor's lifetime, either read-only
 /// or handed over so its owner can change it through [`Compositor::edit`].
 enum Pixels<'a> {
+    #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
     Shared(&'a [u32]),
     Editable(&'a mut [u32]),
 }
@@ -55,8 +56,18 @@ enum Pixels<'a> {
 impl Pixels<'_> {
     fn get(&self) -> &[u32] {
         match self {
+            #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
             Pixels::Shared(pixels) => pixels,
             Pixels::Editable(pixels) => pixels,
+        }
+    }
+
+    /// The image, if its owner handed it over to be changed.
+    fn editable(&mut self) -> Option<&mut [u32]> {
+        match self {
+            #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+            Pixels::Shared(_) => None,
+            Pixels::Editable(pixels) => Some(pixels),
         }
     }
 }
@@ -211,12 +222,14 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// Window ids from bottom to top.
+    #[cfg(test)]
     pub fn order(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.count).map(|i| self.window(i).id)
     }
 
     /// Put a new window on top. `pixels` holds `width * height` packed
     /// premultiplied pixels; `opaque` says every alpha is 255.
+    #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
     pub fn add(
         &mut self,
         id: u32,
@@ -295,6 +308,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, id: u32) -> Result<(), Error> {
         let index = self.find(id)?;
         let area = Area::of(self.window(index));
@@ -370,7 +384,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         let index = self.find(id)?;
         let window = self.window_mut(index);
         let (width, height) = (window.width, window.height);
-        let Pixels::Editable(pixels) = &mut window.pixels else {
+        let Some(pixels) = window.pixels.editable() else {
             return Err(Error::NotEditable);
         };
         let size = width as usize * height as usize;
@@ -579,6 +593,7 @@ fn draw_window(
 
 /// A fixed desktop used as cross-platform evidence: the host tests and the
 /// emulator smoke both compose it and must both produce these numbers.
+#[cfg(any(test, feature = "qemu-stdvga-compositor-smoke"))]
 pub mod scene {
     use super::{Compositor, Error, Repaint, gfx_raster};
     use gfx_raster::Surface;

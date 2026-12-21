@@ -73,13 +73,18 @@ framebuffer: the only shell was the COM1 diagnostic one.
   into every kernel. Their module-wide `allow(dead_code)` no longer
   applies to the normal kernel; it remains only for those flavors, which
   use part of each module, exactly as before.
-- What only host tests use is `cfg(test)`; the scripted scenes are
-  compiled only for the flavors that play them; `ps2_keyboard`'s polling
+- `compositor` and `gfx_raster` are compiled only for the desktop and the
+  graphics flavors that draw with them. Inside them, depth testing,
+  culling, repeat wrapping, perspective and untextured draws, the scripted
+  scenes and shared (read-only) windows are compiled for the host tests
+  and the flavors that use them; the compositor's edit path asks the
+  image whether it is editable.
+- What only host tests use is `cfg(test)`; `ps2_keyboard`'s polling
   decoder is not compiled into the desktop build; the FADT 8042 query is
   compiled for tests and the desktop only.
-- Measured with forced `dead_code` over the audit's 27 configurations:
-  the normal kernel goes from 439 to 249 diagnostics and every other
-  configuration drops by 132. Visible warnings stay equal to main in all
+- The warning audit's 27 configurations show no new diagnostic. Forced
+  `dead_code` in the normal kernel goes from 428 to 192, and every other
+  configuration drops by 218. Visible warnings stay equal to main in all
   157 single-feature builds, and the normal kernel has none.
 
 ## Evidence
