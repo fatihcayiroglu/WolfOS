@@ -1,4 +1,4 @@
-# ADR-0336: WolfEditor, and file management in WolfFiles
+# ADR-0336: WolfEditor, file management in WolfFiles, settings in WolfFS
 
 ## Context
 
@@ -37,6 +37,16 @@ stays another session's work; only its public API is used.
   asks first and a second press closes without writing; asking for
   another file while one is unsaved leaves it open and says so. The
   desktop's keyboard layout reaches WolfEditor and WolfFiles too.
+- WolfSettings writes the layout and pointer speed to `settings.conf` at
+  the volume's root on every change, in one WolfFS transaction, and its
+  last row says whether it was written; the desktop starts with what the
+  file holds, and a `settings.conf` edited and saved in WolfEditor is
+  applied. Lines it can't read change nothing; applying the file writes
+  nothing back. The session prints `WOLFOS_DESKTOP_SETTINGS_SAVED`.
+- WolfMonitor is sampled after every input event: besides memory and
+  devices it shows the keyboard and mouse interrupts taken so far (the
+  PS/2 path's own counters), the WolfFS space used of the volume's size,
+  its file count and generation, and how many applications are open.
 - WolfFiles, WolfEditor's window and its text are statics built at
   compile time and started or opened in place, so nothing of them passes
   through the 128 KiB boot stack; the stack-frame check stays under its
@@ -46,11 +56,13 @@ stays another session's work; only its public API is used.
   smoke opens notes/today.txt from WolfFiles with E, types five
   characters, saves with Ctrl+S (the size checked against the seeded
   contents in the Rust source, and the transaction's new generation) and
-  closes it with Escape.
+  closes it with Escape; each of its three WolfSettings changes must be
+  followed by its `SETTINGS_SAVED` line and its WolfFS transaction.
 
 ## Consequences
 
-- The volume is still on a RAM disk: what is saved lasts until a reboot.
+- The volume is still on a RAM disk: what is saved, settings included,
+  lasts until a reboot, not across one.
   A persistent disk needs a block device the normal boot may use; the
   NVMe path does DMA, which stays denied in production until the IOMMU
   requirements are met, so this is separate work.
