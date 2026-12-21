@@ -260,6 +260,11 @@ mod desktop_session;
 // Window frames: title bars and borders for the desktop (ADR-0329).
 #[cfg(any(test, wolfos_desktop))]
 mod window_frame;
+// The desktop's taskbar and WolfSettings (ADR-0332).
+#[cfg(any(test, wolfos_desktop))]
+mod taskbar;
+#[cfg(any(test, wolfos_desktop))]
+mod wolf_settings;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
 #[cfg(any(test, wolfos_desktop))]

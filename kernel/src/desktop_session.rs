@@ -15,6 +15,7 @@
 use crate::desktop_cursor as cursor;
 use crate::desktop_shell::{Action, Facts, KeyLayout};
 use crate::ps2_set1_hid::Set1;
+use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::{acpi_walk, ps2_irq, ps2_mouse, serial};
 
@@ -37,6 +38,9 @@ struct Buffers {
     terminal_frame: [u32; desk::TERMINAL_FRAME_PIXELS],
     monitor: [u32; desk::MONITOR_PIXELS],
     monitor_frame: [u32; desk::MONITOR_FRAME_PIXELS],
+    settings: [u32; desk::SETTINGS_PIXELS],
+    settings_frame: [u32; desk::SETTINGS_FRAME_PIXELS],
+    taskbar: [u32; desk::TASKBAR_PIXELS],
 }
 
 static mut BUFFERS: Buffers = Buffers {
@@ -46,6 +50,9 @@ static mut BUFFERS: Buffers = Buffers {
     terminal_frame: [0; desk::TERMINAL_FRAME_PIXELS],
     monitor: [0; desk::MONITOR_PIXELS],
     monitor_frame: [0; desk::MONITOR_FRAME_PIXELS],
+    settings: [0; desk::SETTINGS_PIXELS],
+    settings_frame: [0; desk::SETTINGS_FRAME_PIXELS],
+    taskbar: [0; desk::TASKBAR_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -244,6 +251,22 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
     }
 }
 
+/// An application's place in its lifecycle, as the serial log names it.
+fn lifecycle(state: State) -> &'static str {
+    match state {
+        State::Closed => "closed",
+        State::Minimized => "minimized",
+        State::Open | State::Focused => "open",
+    }
+}
+
+fn layout_name(layout: KeyLayout) -> &'static str {
+    match layout {
+        KeyLayout::TurkishQ => "tr-q",
+        KeyLayout::Us => "us",
+    }
+}
+
 /// Show the desktop and run it; never returns.
 pub fn run(boot: Boot) -> ! {
     let Some((width, height)) = desk::size(boot.width, boot.height) else {
@@ -264,6 +287,9 @@ pub fn run(boot: Boot) -> ! {
         terminal_frame: &mut buffers.terminal_frame,
         monitor: &mut buffers.monitor,
         monitor_frame: &mut buffers.monitor_frame,
+        settings: &mut buffers.settings,
+        settings_frame: &mut buffers.settings_frame,
+        taskbar: &mut buffers.taskbar,
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
@@ -304,17 +330,15 @@ pub fn run(boot: Boot) -> ! {
     }
     let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
     let (mx, my, _, _) = desk.window(desk::MONITOR_ID).unwrap_or((0, 0, 0, 0));
+    let (sx, sy, _, _) = desk.window(desk::SETTINGS_ID).unwrap_or((0, 0, 0, 0));
     serial::write_fmt(format_args!(
-        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
+        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} monitor={mx},{my} settings={sx},{sy} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
         width,
         height,
         shown.x0,
         shown.y0,
         if shown.arrow { "ps2-irq12" } else { "none" },
-        match desk.layout() {
-            KeyLayout::TurkishQ => "tr-q",
-            KeyLayout::Us => "us",
-        },
+        layout_name(desk.layout()),
         if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
     ));
 
@@ -325,6 +349,9 @@ pub fn run(boot: Boot) -> ! {
     let mut pointer = shown.arrow;
     let mut focus = desk.focused();
     let mut placed = desk::APPS.map(|app| desk.window(app));
+    let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
+    let mut layout = desk.layout();
+    let mut speed = desk.speed();
     loop {
         match next(&mut keyboard, &mut pointer) {
             Input::Key(byte) => {
@@ -357,6 +384,23 @@ pub fn run(boot: Boot) -> ! {
         if desk.focused() != focus {
             focus = desk.focused();
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
+        }
+        // Launches, minimises, closes and WolfSettings' changes. Focus
+        // moves are FOCUS lines, so an open window is just open.
+        for (app, before) in desk::APPS.into_iter().zip(states.iter_mut()) {
+            let now = lifecycle(desk.state(app));
+            if now != *before {
+                *before = now;
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_WINDOW app={app} state={now}\n"));
+            }
+        }
+        if desk.layout() != layout {
+            layout = desk.layout();
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_LAYOUT name={}\n", layout_name(layout)));
+        }
+        if desk.speed() != speed {
+            speed = desk.speed();
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_SPEED value={speed}\n"));
         }
         // A drag is reported once, when its button is let go.
         if held == 0 {
