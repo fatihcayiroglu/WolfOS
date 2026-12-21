@@ -4,7 +4,7 @@
 //! Enter as `\r`, Backspace as DEL, escape sequences for the other keys);
 //! it edits one line, echoes what the terminal must show, and on Enter runs
 //! the line. Commands are the same exact names the COM1 console accepts
-//! (`shell_command`), plus `layout tr`, `layout us` and the `font` diagnostic.
+//! (`shell_command`), plus `layout tr`, `layout us`, `layout de` and the `font` diagnostic.
 //! Anything it cannot do itself (halting, power, a layout change) comes back as an [`Action`]
 //! for the kernel; the machine's figures come from a [`Facts`] snapshot the
 //! kernel reads at that moment.
@@ -27,7 +27,7 @@ pub const OUTPUT: usize = 1024;
 const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
-    b"layout tr", b"layout us", b"font", b"halt", b"poweroff", b"reboot",
+    b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -65,6 +65,8 @@ pub enum Action {
 pub enum KeyLayout {
     Us,
     TurkishQ,
+    /// German QWERTZ.
+    German,
 }
 
 /// The result of one call: bytes for the terminal, the command that ran
@@ -544,6 +546,12 @@ impl Shell {
                 reply.put(b"keyboard layout: US\r\n");
                 return;
             }
+            b"layout de" if !self.overflow => {
+                reply.ran = Some("layout_de");
+                reply.action = Action::Layout(KeyLayout::German);
+                reply.put(b"keyboard layout: German\r\n");
+                return;
+            }
             _ => {}
         }
         let command = if self.overflow { Command::TooLong } else { Command::parse(line) };
@@ -551,7 +559,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | layout us | font\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nno user programs, files or network yet.\r\n",
@@ -821,6 +829,9 @@ mod tests {
         assert_eq!((reply.ran, reply.action), (Some("layout_us"), Action::Layout(KeyLayout::Us)));
         let reply = typed(&mut shell, b"  layout tr \r");
         assert_eq!(reply.action, Action::Layout(KeyLayout::TurkishQ));
+        let reply = typed(&mut shell, b"layout de\r");
+        assert_eq!((reply.ran, reply.action), (Some("layout_de"), Action::Layout(KeyLayout::German)));
+        assert!(reply.as_bytes().windows(25).any(|w| w == b"keyboard layout: German\r\n"));
         for line in [b"layout\r".as_slice(), b"layout fr\r", b"Layout us\r"] {
             let mut shell = Shell::new();
             let reply = typed(&mut shell, line);

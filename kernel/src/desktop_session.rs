@@ -302,6 +302,7 @@ fn layout_name(layout: KeyLayout) -> &'static str {
     match layout {
         KeyLayout::TurkishQ => "tr-q",
         KeyLayout::Us => "us",
+        KeyLayout::German => "de",
     }
 }
 
