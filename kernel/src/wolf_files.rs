@@ -93,8 +93,11 @@ pub enum Event {
     Opened(usize),
     /// A file could not be read, or a change was refused.
     Failed(Error),
-    /// A WolfFS transaction deleted or moved an entry.
+    /// A WolfFS transaction created, renamed, copied, deleted or moved an
+    /// entry.
     Committed,
+    /// Open this file in WolfEditor (`edit_path` holds its path).
+    Edit,
 }
 
 const UP: u16 = 0x52;
@@ -106,6 +109,39 @@ const ESCAPE: u16 = 0x29;
 const DELETE: u16 = 0x4c;
 const KEY_X: u16 = 0x1b;
 const KEY_V: u16 = 0x19;
+const KEY_C: u16 = 0x06;
+const KEY_E: u16 = 0x08;
+const KEY_F: u16 = 0x09;
+const KEY_I: u16 = 0x0c;
+const KEY_N: u16 = 0x11;
+const KEY_S: u16 = 0x16;
+const F2: u16 = 0x3b;
+const F3: u16 = 0x3c;
+
+/// The most bytes a copied file may hold.
+pub const COPY_BYTES: usize = 8192;
+
+/// A line of text being typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    NewFolder,
+    NewFile,
+    Rename,
+    Search,
+}
+
+#[derive(Clone, Copy)]
+struct Prompt {
+    ask: Ask,
+    text: [u8; NAME_BYTES],
+    len: usize,
+}
+
+impl Prompt {
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len]).unwrap_or("")
+    }
+}
 
 /// A path held between WolfFS calls.
 #[derive(Clone, Copy)]
@@ -142,6 +178,13 @@ pub enum Note {
     /// X was pressed: V in another folder moves the entry there.
     Cut,
     Moved,
+    /// C was pressed: V copies the file into the folder shown.
+    Copied,
+    Pasted,
+    Created,
+    Renamed,
+    /// I was pressed on the selected entry.
+    Properties,
     Refused(Error),
 }
 
@@ -159,9 +202,19 @@ pub struct Files<'a> {
     viewing: Option<usize>,
     /// The entry Delete was pressed on once, awaiting a second press.
     confirm: Option<Held>,
-    /// The entry X cut, to be moved by V.
+    /// The entry X cut (or C copied, with `copying`), for V.
     cut: Option<Held>,
+    copying: bool,
     note: Note,
+    /// A name or search being typed.
+    prompt: Option<Prompt>,
+    /// Only entries whose names contain this are listed.
+    search: Option<Prompt>,
+    /// Files by size, largest first, instead of by name.
+    by_size: bool,
+    /// The file WolfEditor should open.
+    edit: Option<Held>,
+    copy: [u8; COPY_BYTES],
 }
 
 impl<'a> Files<'a> {
@@ -179,7 +232,13 @@ impl<'a> Files<'a> {
             viewing: None,
             confirm: None,
             cut: None,
+            copying: false,
             note: Note::None,
+            prompt: None,
+            search: None,
+            by_size: false,
+            edit: None,
+            copy: [0; COPY_BYTES],
         };
         if let Err(error) = files.seed() {
             files.volume = None;
@@ -216,7 +275,128 @@ impl<'a> Files<'a> {
         self.viewing = None;
         self.confirm = None;
         self.cut = None;
+        self.copying = false;
         self.note = Note::None;
+        self.prompt = None;
+        self.search = None;
+    }
+
+    /// The file WolfEditor should open, after `Event::Edit`.
+    pub fn edit_path(&self) -> Option<&str> {
+        self.edit.as_ref().map(Held::as_str)
+    }
+
+    /// Read a whole file for WolfEditor; its length.
+    pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Error> {
+        let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
+        volume.read(&mut self.disk, &mut self.scratch, path, out)
+    }
+
+    /// Write a whole file for WolfEditor, in one WolfFS transaction.
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.write(&mut self.disk, &mut self.scratch, path, data)
+    }
+
+    /// The volume's size in KiB.
+    pub fn capacity_kib(&self) -> u64 {
+        (self.disk.blocks() * BLOCK as u64) / 1024
+    }
+
+    /// `name` joined to the folder shown.
+    fn here(&self, name: &str) -> Option<Held> {
+        let mut path = [0u8; PATH_BYTES];
+        let folder = self.path(&mut path);
+        let mut out = [0u8; PATH_BYTES];
+        let mut n = 0;
+        for part in [folder, if folder.is_empty() { "" } else { "/" }, name] {
+            out.get_mut(n..n + part.len())?.copy_from_slice(part.as_bytes());
+            n += part.len();
+        }
+        Some(Held::of(core::str::from_utf8(&out[..n]).ok()?))
+    }
+
+    /// Enter on a prompt: create, rename or search, in one transaction
+    /// where WolfFS is changed.
+    fn answer(&mut self, prompt: Prompt) -> Event {
+        let name = prompt.as_str();
+        if prompt.ask == Ask::Search {
+            self.search = (!name.is_empty()).then_some(prompt);
+            self.selected = 0;
+            self.note = Note::None;
+            return Event::Changed;
+        }
+        if !wolffs::valid_name(name) {
+            return self.refused(Error::BadName);
+        }
+        let Some(path) = self.here(name) else { return self.refused(Error::TooDeep) };
+        let volume = self.volume.as_mut().unwrap();
+        let done = match prompt.ask {
+            Ask::NewFolder => volume.mkdir(&mut self.disk, &mut self.scratch, path.as_str()),
+            Ask::NewFile => {
+                if volume.find(path.as_str()).is_some() {
+                    Err(Error::AlreadyExists)
+                } else {
+                    volume.write(&mut self.disk, &mut self.scratch, path.as_str(), b"")
+                }
+            }
+            Ask::Rename => match self.selected_path() {
+                Some(from) => self.volume.as_mut().unwrap().rename(&mut self.disk, &mut self.scratch, from.as_str(), path.as_str()),
+                None => Err(Error::NotFound),
+            },
+            Ask::Search => unreachable!(),
+        };
+        if let Err(error) = done {
+            return self.refused(error);
+        }
+        // Select what was made or renamed.
+        let mut list = [None; MAX_LIST];
+        let n = self.listing(&mut list);
+        self.selected = list[..n].iter().position(|e| e.is_some_and(|e| e.name() == name)).unwrap_or(0);
+        self.note = if prompt.ask == Ask::Rename { Note::Renamed } else { Note::Created };
+        if prompt.ask == Ask::NewFile {
+            self.edit = Some(path);
+            return Event::Edit;
+        }
+        Event::Committed
+    }
+
+    /// Typed bytes while a prompt is open: printable ASCII but '/' adds,
+    /// Backspace takes back, Enter answers, Escape cancels.
+    fn prompt_input(&mut self, mut prompt: Prompt, usage: u16, typed: &[u8]) -> Event {
+        match (usage, typed) {
+            (ENTER | KEYPAD_ENTER, _) => {
+                self.prompt = None;
+                return self.answer(prompt);
+            }
+            (ESCAPE, _) => {
+                self.prompt = None;
+                return Event::Changed;
+            }
+            (BACKSPACE, _) => prompt.len = prompt.len.saturating_sub(1),
+            _ => {
+                for &b in typed {
+                    if (b' '..=b'~').contains(&b) && b != b'/' && prompt.len < NAME_BYTES {
+                        prompt.text[prompt.len] = b;
+                        prompt.len += 1;
+                    }
+                }
+            }
+        }
+        self.prompt = Some(prompt);
+        Event::Changed
+    }
+
+    fn ask(&mut self, ask: Ask) -> Event {
+        let mut prompt = Prompt { ask, text: [0; NAME_BYTES], len: 0 };
+        if ask == Ask::Rename {
+            let Some(entry) = self.selected_entry() else { return Event::None };
+            let name = entry.name().as_bytes();
+            prompt.text[..name.len()].copy_from_slice(name);
+            prompt.len = name.len();
+        }
+        self.prompt = Some(prompt);
+        Event::Changed
     }
 
     /// What the window's last line says.
@@ -279,6 +459,26 @@ impl<'a> Files<'a> {
         }
         let to = core::str::from_utf8(&to[..n]).unwrap_or("");
         let volume = self.volume.as_mut().unwrap();
+        if self.copying {
+            // A copy is a read, CRC checked, and a write, a new transaction;
+            // the source stays, and C can paste again elsewhere.
+            if volume.find(to).is_some() {
+                return self.refused(Error::AlreadyExists);
+            }
+            if volume.find(cut.as_str()).is_some_and(|e| e.is_dir()) {
+                return self.refused(Error::IsADirectory);
+            }
+            let done = volume
+                .read(&mut self.disk, &mut self.scratch, cut.as_str(), &mut self.copy)
+                .and_then(|len| volume.write(&mut self.disk, &mut self.scratch, to, &self.copy[..len]));
+            return match done {
+                Ok(()) => {
+                    self.note = Note::Pasted;
+                    Event::Committed
+                }
+                Err(error) => self.refused(error),
+            };
+        }
         match volume.rename(&mut self.disk, &mut self.scratch, cut.as_str(), to) {
             Ok(()) => {
                 self.cut = None;
@@ -311,16 +511,22 @@ impl<'a> Files<'a> {
         *out = [None; MAX_LIST];
         let Some(volume) = &self.volume else { return 0 };
         let mut n = 0;
+        let wanted = self.search.as_ref().map(Prompt::as_str);
         for entry in volume.children(self.dir) {
             if n == MAX_LIST {
                 break;
             }
+            if wanted.is_some_and(|w| !contains_ignoring_case(entry.name(), w)) {
+                continue;
+            }
             out[n] = Some(entry);
             n += 1;
         }
+        let by_size = self.by_size;
         out[..n].sort_unstable_by(|a, b| {
             let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
-            b.is_dir().cmp(&a.is_dir()).then_with(|| a.name().cmp(b.name()))
+            let size = if by_size { b.size.cmp(&a.size) } else { core::cmp::Ordering::Equal };
+            b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
         });
         n
     }
@@ -354,9 +560,12 @@ impl<'a> Files<'a> {
     /// One press or release of a HID usage: Up and Down move in the list;
     /// Enter opens a folder or reads a file; Backspace closes the file
     /// shown or goes up one folder; Escape closes the file.
-    pub fn key(&mut self, usage: u16, down: bool) -> Event {
+    pub fn key(&mut self, usage: u16, down: bool, typed: &[u8]) -> Event {
         if !down || self.volume.is_none() {
             return Event::None;
+        }
+        if let Some(prompt) = self.prompt {
+            return self.prompt_input(prompt, usage, typed);
         }
         let mut list = [None; MAX_LIST];
         let count = self.listing(&mut list);
@@ -369,12 +578,44 @@ impl<'a> Files<'a> {
             KEY_X if self.viewing.is_none() => match self.selected_path() {
                 Some(path) => {
                     self.cut = Some(path);
+                    self.copying = false;
                     self.note = Note::Cut;
                     Event::Changed
                 }
                 None => Event::None,
             },
             KEY_V if self.viewing.is_none() => self.paste(),
+            KEY_C if self.viewing.is_none() => match self.selected_entry() {
+                Some(entry) if !entry.is_dir() => {
+                    self.cut = self.selected_path();
+                    self.copying = true;
+                    self.note = Note::Copied;
+                    Event::Changed
+                }
+                Some(_) => self.refused(Error::IsADirectory),
+                None => Event::None,
+            },
+            KEY_N if self.viewing.is_none() => self.ask(Ask::NewFolder),
+            KEY_F if self.viewing.is_none() => self.ask(Ask::NewFile),
+            F2 if self.viewing.is_none() => self.ask(Ask::Rename),
+            F3 if self.viewing.is_none() => self.ask(Ask::Search),
+            KEY_S if self.viewing.is_none() => {
+                self.by_size = !self.by_size;
+                self.selected = 0;
+                Event::Changed
+            }
+            KEY_I if self.viewing.is_none() && self.selected_entry().is_some() => {
+                self.note = Note::Properties;
+                Event::Changed
+            }
+            KEY_E => match self.selected_entry() {
+                Some(entry) if !entry.is_dir() => {
+                    self.edit = self.selected_path();
+                    self.viewing = None;
+                    Event::Edit
+                }
+                _ => Event::None,
+            },
             UP | DOWN if self.viewing.is_none() && count > 0 => {
                 self.selected = if usage == UP {
                     (self.selected + count - 1) % count
@@ -392,6 +633,11 @@ impl<'a> Files<'a> {
                 Some(entry) => self.open(&entry),
                 None => Event::None,
             },
+            ESCAPE if self.viewing.is_none() && self.search.is_some() => {
+                self.search = None;
+                self.selected = 0;
+                Event::Changed
+            }
             BACKSPACE | ESCAPE if self.viewing.is_some() => {
                 self.viewing = None;
                 Event::Changed
@@ -451,7 +697,9 @@ impl<'a> Files<'a> {
         w.number(files as u64)?;
         w.put(b" files, ")?;
         w.number(free * BLOCK as u64 / 1024)?;
-        w.put(b" KiB free")?;
+        w.put(b" of ")?;
+        w.number(self.capacity_kib())?;
+        w.put(b" KiB free, RAM")?;
         // The last row is kept for the note.
         let room = rows.saturating_sub(3);
         if let Some(text) = self.viewed() {
@@ -499,8 +747,60 @@ impl<'a> Files<'a> {
 
     /// The note, alone on the last row.
     fn note_text(&self, w: &mut Writer<'_>, rows: usize, cols: usize) -> Option<()> {
+        if let Some(prompt) = &self.prompt {
+            w.put(b"\x1b[")?;
+            w.number(rows as u64)?;
+            w.put(b";1H\x1b[2K\x1b[7m")?;
+            let lead: &[u8] = match prompt.ask {
+                Ask::NewFolder => b" New folder: ",
+                Ask::NewFile => b" New file: ",
+                Ask::Rename => b" Rename to: ",
+                Ask::Search => b" Search: ",
+            };
+            w.put(lead)?;
+            let room = cols.saturating_sub(lead.len() + 1);
+            let text = &prompt.text[prompt.len.saturating_sub(room)..prompt.len];
+            w.fit(text, room)?;
+            return w.put(b"_\x1b[m");
+        }
+        if self.note == Note::Properties {
+            let entry = self.selected_entry()?;
+            w.put(b"\x1b[")?;
+            w.number(rows as u64)?;
+            w.put(b";1H\x1b[2K\x1b[7m ")?;
+            w.fit(entry.name().as_bytes(), cols / 3)?;
+            if entry.is_dir() {
+                w.put(b": folder")?;
+            } else {
+                w.put(b": ")?;
+                w.number(entry.size)?;
+                w.put(b" B, ")?;
+                w.number(entry.count)?;
+                w.put(b" blocks, CRC 0x")?;
+                w.hex(entry.crc)?;
+            }
+            return w.put(b"\x1b[m");
+        }
         let (lead, held, tail): (&[u8], Option<Held>, &[u8]) = match self.note {
-            Note::None => return Some(()),
+            Note::None => match &self.search {
+                // The search stays on the last row while it filters.
+                Some(search) => {
+                    w.put(b"\x1b[")?;
+                    w.number(rows as u64)?;
+                    w.put(b";1H\x1b[2K\x1b[7m Search: ")?;
+                    w.fit(search.as_str().as_bytes(), cols.saturating_sub(30))?;
+                    return w.put(b" (Escape clears)\x1b[m");
+                }
+                None => return Some(()),
+            },
+            Note::Properties => return Some(()),
+            Note::Copied => (b" Copied ", self.cut, b": open a folder, press V."),
+            Note::Pasted => (b" Copied.", None, b""),
+            Note::Created => (b" Created.", None, b""),
+            Note::Renamed => (b" Renamed.", None, b""),
+            Note::Refused(Error::BadName) => (b" Not done: names are 1 to 32 characters, no '/'.", None, b""),
+            Note::Refused(Error::IsADirectory) => (b" Not done: folders can't be copied yet.", None, b""),
+            Note::Refused(Error::BufferTooSmall) => (b" Not done: the file is larger than 8 KiB.", None, b""),
             Note::ConfirmDelete => (b" Delete ", self.confirm, b"? Press Delete again."),
             Note::Deleted => (b" Deleted.", None, b""),
             Note::Cut => (b" Cut ", self.cut, b": open a folder, press V."),
@@ -523,6 +823,12 @@ impl<'a> Files<'a> {
     }
 }
 
+/// Whether `name` contains `wanted`, ASCII letters matched in any case.
+fn contains_ignoring_case(name: &str, wanted: &str) -> bool {
+    let (name, wanted) = (name.as_bytes(), wanted.as_bytes());
+    wanted.is_empty() || name.windows(wanted.len()).any(|w| w.eq_ignore_ascii_case(wanted))
+}
+
 /// A short name for a WolfFS error, for the window and the serial log.
 pub const fn error_name(error: Error) -> &'static [u8] {
     match error {
@@ -536,6 +842,10 @@ pub const fn error_name(error: Error) -> &'static [u8] {
         Error::IntoItself => b"into_itself",
         Error::AlreadyExists => b"exists",
         Error::TooDeep => b"too_deep",
+        Error::BadName => b"bad_name",
+        Error::IsADirectory => b"is_a_folder",
+        Error::NoSpace => b"no_space",
+        Error::DirectoryFull => b"directory_full",
         _ => b"error",
     }
 }
@@ -572,6 +882,14 @@ impl Writer<'_> {
             }
         }
         self.put(&digits[at..])
+    }
+
+    fn hex(&mut self, value: u32) -> Option<()> {
+        for shift in (0..8).rev() {
+            let digit = ((value >> (shift * 4)) & 0xf) as u8;
+            self.put(&[if digit < 10 { b'0' + digit } else { b'a' + digit - 10 }])?;
+        }
+        Some(())
     }
 
     fn number_right(&mut self, value: u64, width: usize) -> Option<()> {
@@ -619,32 +937,32 @@ mod tests {
     #[test]
     fn keys_browse_folders_and_open_files_with_checked_contents() {
         let mut files = started();
-        assert_eq!(files.key(DOWN, false), Event::None);
-        assert_eq!(files.key(ENTER, true), Event::Changed);
+        assert_eq!(files.key(DOWN, false, b""), Event::None);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
         assert_eq!(names(&files), ["keys.txt", "readme.txt"]);
         let mut path = [0u8; PATH_BYTES];
         assert_eq!(files.path(&mut path), "docs");
-        assert_eq!(files.key(DOWN, true), Event::Changed);
+        assert_eq!(files.key(DOWN, true, b""), Event::Changed);
         let readme = SEED[2].1.unwrap();
-        assert_eq!(files.key(ENTER, true), Event::Opened(readme.len()));
+        assert_eq!(files.key(ENTER, true, b""), Event::Opened(readme.len()));
         assert_eq!(files.viewed(), Some(readme));
         assert_eq!(files.path(&mut path), "docs/readme.txt");
         let shown = text(&files);
         assert!(shown.contains(" /docs/readme.txt"), "{shown}");
         assert!(shown.contains("\r\n WolfOS: an independent operating system"), "{shown}");
         // Up and Down don't move while a file is shown; Backspace closes it.
-        assert_eq!(files.key(UP, true), Event::None);
-        assert_eq!(files.key(BACKSPACE, true), Event::Changed);
+        assert_eq!(files.key(UP, true, b""), Event::None);
+        assert_eq!(files.key(BACKSPACE, true, b""), Event::Changed);
         assert_eq!(files.viewed(), None);
         // Backspace again goes up, selecting the folder we left.
-        assert_eq!(files.key(BACKSPACE, true), Event::Changed);
+        assert_eq!(files.key(BACKSPACE, true, b""), Event::Changed);
         assert_eq!(files.path(&mut path), "");
         assert!(text(&files).contains("\x1b[7m > docs/"));
         // At the root, Backspace does nothing; Up wraps to the last entry.
-        assert_eq!(files.key(BACKSPACE, true), Event::None);
-        assert_eq!(files.key(UP, true), Event::Changed);
-        assert_eq!(files.key(ENTER, true), Event::Opened(19));
-        assert_eq!(files.key(ESCAPE, true), Event::Changed);
+        assert_eq!(files.key(BACKSPACE, true, b""), Event::None);
+        assert_eq!(files.key(UP, true, b""), Event::Changed);
+        assert_eq!(files.key(ENTER, true, b""), Event::Opened(19));
+        assert_eq!(files.key(ESCAPE, true, b""), Event::Changed);
     }
 
     #[test]
@@ -673,16 +991,16 @@ mod tests {
     fn delete_asks_once_then_commits_through_wolffs() {
         let mut files = started();
         let (generation, count, free) = files.summary().unwrap();
-        files.key(UP, true);
+        files.key(UP, true, b"");
         // First press asks; another key takes the question back.
-        assert_eq!(files.key(DELETE, true), Event::Changed);
+        assert_eq!(files.key(DELETE, true, b""), Event::Changed);
         assert_eq!(files.note(), Note::ConfirmDelete);
         assert_eq!(note_row(&files), " Delete hello.txt? Press Delete again.");
-        assert_eq!(files.key(DOWN, true), Event::Changed);
+        assert_eq!(files.key(DOWN, true, b""), Event::Changed);
         assert_eq!(files.note(), Note::None);
-        files.key(UP, true);
-        assert_eq!(files.key(DELETE, true), Event::Changed);
-        assert_eq!(files.key(DELETE, true), Event::Committed);
+        files.key(UP, true, b"");
+        assert_eq!(files.key(DELETE, true, b""), Event::Changed);
+        assert_eq!(files.key(DELETE, true, b""), Event::Committed);
         assert_eq!(names(&files), ["docs/", "notes/"]);
         let (after, left, more) = files.summary().unwrap();
         assert!(after > generation);
@@ -690,10 +1008,10 @@ mod tests {
         assert!(more > free);
         assert_eq!(note_row(&files), " Deleted.");
         // A folder with files in it is refused and stays.
-        files.key(UP, true);
-        files.key(UP, true);
-        files.key(DELETE, true);
-        assert_eq!(files.key(DELETE, true), Event::Failed(Error::NotEmpty));
+        files.key(UP, true, b"");
+        files.key(UP, true, b"");
+        files.key(DELETE, true, b"");
+        assert_eq!(files.key(DELETE, true, b""), Event::Failed(Error::NotEmpty));
         assert_eq!(note_row(&files), " Not done: the folder is not empty.");
         assert_eq!(names(&files), ["docs/", "notes/"]);
         assert_eq!(files.summary().unwrap().0, after);
@@ -703,40 +1021,150 @@ mod tests {
     fn cut_and_paste_move_entries_between_folders() {
         let mut files = started();
         // hello.txt into notes.
-        files.key(UP, true);
-        assert_eq!(files.key(KEY_X, true), Event::Changed);
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_X, true, b""), Event::Changed);
         assert_eq!(note_row(&files), " Cut hello.txt: open a folder, press V.");
-        files.key(UP, true);
-        files.key(ENTER, true);
+        files.key(UP, true, b"");
+        files.key(ENTER, true, b"");
         let mut path = [0u8; PATH_BYTES];
         assert_eq!(files.path(&mut path), "notes");
-        assert_eq!(files.key(KEY_V, true), Event::Committed);
+        assert_eq!(files.key(KEY_V, true, b""), Event::Committed);
         assert_eq!(names(&files), ["hello.txt", "today.txt"]);
         assert_eq!(note_row(&files), " Moved.");
         // V with nothing cut does nothing.
-        assert_eq!(files.key(KEY_V, true), Event::None);
+        assert_eq!(files.key(KEY_V, true, b""), Event::None);
         // A folder can't move into itself; the refusal says so.
-        files.key(BACKSPACE, true);
-        files.key(UP, true);
-        assert_eq!(files.key(KEY_X, true), Event::Changed);
-        assert_eq!(files.key(ENTER, true), Event::Changed);
+        files.key(BACKSPACE, true, b"");
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_X, true, b""), Event::Changed);
+        assert_eq!(files.key(ENTER, true, b""), Event::Changed);
         assert_eq!(files.path(&mut path), "docs");
-        assert_eq!(files.key(KEY_V, true), Event::Failed(Error::IntoItself));
+        assert_eq!(files.key(KEY_V, true, b""), Event::Failed(Error::IntoItself));
         assert_eq!(note_row(&files), " Not done: a folder can't move into itself.");
         // Moved back to the root, the file reads as before.
-        files.key(BACKSPACE, true);
-        files.key(DOWN, true);
-        files.key(ENTER, true);
-        files.key(KEY_X, true);
-        files.key(BACKSPACE, true);
-        assert_eq!(files.key(KEY_V, true), Event::Committed);
+        files.key(BACKSPACE, true, b"");
+        files.key(DOWN, true, b"");
+        files.key(ENTER, true, b"");
+        files.key(KEY_X, true, b"");
+        files.key(BACKSPACE, true, b"");
+        assert_eq!(files.key(KEY_V, true, b""), Event::Committed);
         assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
         // The selection stayed on notes/, where Backspace left it.
-        files.key(DOWN, true);
-        assert_eq!(files.key(ENTER, true), Event::Opened(19));
+        files.key(DOWN, true, b"");
+        assert_eq!(files.key(ENTER, true, b""), Event::Opened(19));
         // Nothing changes while a file is shown.
-        assert_eq!(files.key(DELETE, true), Event::None);
-        assert_eq!(files.key(KEY_X, true), Event::None);
+        assert_eq!(files.key(DELETE, true, b""), Event::None);
+        assert_eq!(files.key(KEY_X, true, b""), Event::None);
+    }
+
+    /// Type `text` into an open prompt, then Enter.
+    fn answer(files: &mut Files<'_>, text: &str) -> Event {
+        for b in text.bytes() {
+            files.key(0x04, true, &[b]);
+        }
+        files.key(ENTER, true, b"\r")
+    }
+
+    #[test]
+    fn new_folders_and_files_rename_and_bad_names() {
+        let mut files = started();
+        let generation = files.summary().unwrap().0;
+        assert_eq!(files.key(KEY_N, true, b"n"), Event::Changed);
+        assert!(note_row(&files).starts_with(" New folder: _"));
+        assert_eq!(answer(&mut files, "music"), Event::Committed);
+        assert_eq!(names(&files), ["docs/", "music/", "notes/", "hello.txt"]);
+        assert!(text(&files).contains("\x1b[7m > music/"));
+        assert!(files.summary().unwrap().0 > generation);
+        // A new file opens in WolfEditor.
+        files.key(KEY_F, true, b"f");
+        assert_eq!(answer(&mut files, "todo.txt"), Event::Edit);
+        assert_eq!(files.edit_path(), Some("todo.txt"));
+        assert_eq!(names(&files), ["docs/", "music/", "notes/", "hello.txt", "todo.txt"]);
+        assert_eq!(files.key(KEY_F, true, b"f"), Event::Changed);
+        assert_eq!(answer(&mut files, "todo.txt"), Event::Failed(Error::AlreadyExists));
+        // Rename starts from the current name; Backspace edits it.
+        assert_eq!(files.key(F2, true, b""), Event::Changed);
+        assert!(note_row(&files).starts_with(" Rename to: todo.txt_"), "{}", note_row(&files));
+        for _ in 0..4 {
+            files.key(BACKSPACE, true, &[0x7f]);
+        }
+        assert_eq!(answer(&mut files, ".md"), Event::Committed);
+        assert_eq!(names(&files), ["docs/", "music/", "notes/", "hello.txt", "todo.md"]);
+        // Slashes are not typed; an empty name is refused; Escape cancels.
+        files.key(KEY_N, true, b"n");
+        assert_eq!(answer(&mut files, "///"), Event::Failed(Error::BadName));
+        assert!(note_row(&files).contains("no '/'"));
+        files.key(KEY_N, true, b"n");
+        files.key(0x04, true, b"x");
+        assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
+        assert_eq!(names(&files).len(), 5);
+    }
+
+    #[test]
+    fn copy_keeps_the_source_and_refuses_clashes_and_folders() {
+        let mut files = started();
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_C, true, b"c"), Event::Changed);
+        assert!(note_row(&files).starts_with(" Copied hello.txt"));
+        files.key(UP, true, b"");
+        files.key(ENTER, true, b"\r");
+        assert_eq!(files.key(KEY_V, true, b"v"), Event::Committed);
+        assert_eq!(names(&files), ["hello.txt", "today.txt"]);
+        // Pasting again where it already is: refused.
+        assert_eq!(files.key(KEY_V, true, b"v"), Event::Failed(Error::AlreadyExists));
+        files.key(BACKSPACE, true, &[0x7f]);
+        assert_eq!(names(&files), ["docs/", "notes/", "hello.txt"]);
+        let mut out = [0u8; 64];
+        let n = files.read_file("notes/hello.txt", &mut out).unwrap();
+        assert_eq!(&out[..n], b"Hello from WolfFS.\n");
+        // Folders can't be copied.
+        files.key(UP, true, b"");
+        files.key(UP, true, b"");
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_C, true, b"c"), Event::Failed(Error::IsADirectory));
+    }
+
+    #[test]
+    fn properties_sorting_and_search() {
+        let mut files = started();
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_I, true, b"i"), Event::Changed);
+        let crc = files.volume.as_ref().unwrap().find("hello.txt").unwrap().crc;
+        assert_eq!(note_row(&files), format!(" hello.txt: 19 B, 1 blocks, CRC 0x{crc:08x}"));
+        files.key(DOWN, true, b"");
+        files.key(KEY_I, true, b"i");
+        assert_eq!(note_row(&files), " docs: folder");
+        // By size: folders still first, then the largest file.
+        files.key(ENTER, true, b"\r");
+        assert_eq!(names(&files), ["keys.txt", "readme.txt"]);
+        assert_eq!(files.key(KEY_S, true, b"s"), Event::Changed);
+        assert_eq!(names(&files), ["readme.txt", "keys.txt"]);
+        files.key(KEY_S, true, b"s");
+        // Search filters the folder shown, in any case; Escape clears it.
+        files.key(F3, true, b"");
+        assert_eq!(answer(&mut files, "READ"), Event::Changed);
+        assert_eq!(names(&files), ["readme.txt"]);
+        assert!(note_row(&files).starts_with(" Search: READ"));
+        assert_eq!(files.key(ESCAPE, true, b"\x1b"), Event::Changed);
+        assert_eq!(names(&files), ["keys.txt", "readme.txt"]);
+        assert!(text(&files).contains(&format!(" of {} KiB free, RAM", RAM_BYTES / 1024)), "{}", text(&files));
+    }
+
+    #[test]
+    fn e_opens_a_file_for_wolfeditor_which_saves_through_wolffs() {
+        let mut files = started();
+        files.key(UP, true, b"");
+        assert_eq!(files.key(KEY_E, true, b"e"), Event::Edit);
+        assert_eq!(files.edit_path(), Some("hello.txt"));
+        let generation = files.summary().unwrap().0;
+        files.write_file("hello.txt", "Merhaba, WolfFS: ğüşiöç\n".as_bytes()).unwrap();
+        assert!(files.summary().unwrap().0 > generation);
+        let mut out = [0u8; 64];
+        let n = files.read_file("hello.txt", &mut out).unwrap();
+        assert_eq!(core::str::from_utf8(&out[..n]).unwrap(), "Merhaba, WolfFS: ğüşiöç\n");
+        // Folders don't open in the editor.
+        files.key(DOWN, true, b"");
+        assert_eq!(files.key(KEY_E, true, b"e"), Event::None);
     }
 
     #[test]
@@ -745,8 +1173,8 @@ mod tests {
         // Flip one byte of hello.txt's contents on the disk itself.
         let entry = files.volume.as_ref().unwrap().find("hello.txt").unwrap();
         files.disk_bytes()[entry.first as usize * BLOCK] ^= 0x20;
-        files.key(UP, true);
-        assert_eq!(files.key(ENTER, true), Event::Failed(Error::Corrupt));
+        files.key(UP, true, b"");
+        assert_eq!(files.key(ENTER, true, b""), Event::Failed(Error::Corrupt));
         assert_eq!(files.viewed(), None);
     }
 
@@ -756,7 +1184,7 @@ mod tests {
         let mut files = Files::start(disk);
         assert!(files.error().is_some());
         assert_eq!(files.summary(), None);
-        assert_eq!(files.key(ENTER, true), Event::None);
+        assert_eq!(files.key(ENTER, true, b""), Event::None);
         let shown = text(&files);
         assert!(shown.contains("no volume: "), "{shown}");
     }
