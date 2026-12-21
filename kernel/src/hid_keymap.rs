@@ -2,7 +2,8 @@
 //! the device-independent key codes the desktop routes) into the keys and
 //! modifiers WolfTerminal encodes.
 //!
-//! - Layouts: US and Turkish Q. On Turkish Q, right Alt is AltGr.
+//! - Layouts: US, Turkish Q and German (QWERTZ, DIN 2137). On Turkish Q
+//!   and German, right Alt is AltGr.
 //! - Shift, Caps Lock and Num Lock are tracked here. Caps Lock only changes
 //!   letters, with Turkish casing on Turkish Q (i/İ, ı/I).
 //! - With Ctrl held, letter keys keep their US letter, so Ctrl+C is Ctrl+C
@@ -11,6 +12,10 @@
 //!   circumflex (â ê î ô û, Â Ê Î Ô Û). Space or `^` again types the `^`;
 //!   Backspace or Escape drops it; any other key types `^` and then
 //!   itself, the second one coming from [`Keymap::pending`].
+//! - On German, `^` (left of 1) is a dead circumflex, and the key left of
+//!   Backspace a dead acute (á é í ó ú ý) or, with Shift, a dead grave
+//!   (à è ì ò ù), in the same way, each typing its own sign when nothing
+//!   composes.
 //! - Other dead keys and AltGr symbols not listed in a table produce
 //!   nothing yet.
 //!
@@ -29,6 +34,7 @@ use terminal_keys::{Key, Mods};
 pub enum Layout {
     Us,
     TurkishQ,
+    German,
 }
 
 pub const CAPS_LOCK: u16 = 0x39;
@@ -159,6 +165,42 @@ fn turkish_q(usage: u16) -> Option<Entry> {
     }
 }
 
+/// German QWERTZ (DIN 2137 T1): Y and Z swapped, the umlauts and ß, and
+/// AltGr's symbols. The dead keys (0x35 and 0x2e) are handled by `dead`;
+/// with Shift, 0x35 types `°`.
+fn german(usage: u16) -> Option<Entry> {
+    match usage {
+        0x1c => l('z', 'Z'),
+        0x1d => l('y', 'Y'),
+        0x14 => la('q', 'Q', '@'),
+        0x08 => la('e', 'E', '€'),
+        0x10 => la('m', 'M', 'µ'),
+        0x1e => e('1', '!'),
+        0x1f => g('2', '"', '²'),
+        0x20 => g('3', '§', '³'),
+        0x21 => e('4', '$'),
+        0x22 => e('5', '%'),
+        0x23 => e('6', '&'),
+        0x24 => g('7', '/', '{'),
+        0x25 => g('8', '(', '['),
+        0x26 => g('9', ')', ']'),
+        0x27 => g('0', '=', '}'),
+        0x2d => g('ß', '?', '\\'),
+        0x2e => e('´', '`'),
+        0x2f => l('ü', 'Ü'),
+        0x30 => g('+', '*', '~'),
+        0x31 | 0x32 => e('#', '\''),
+        0x33 => l('ö', 'Ö'),
+        0x34 => l('ä', 'Ä'),
+        0x35 => e('^', '°'),
+        0x36 => e(',', ';'),
+        0x37 => e('.', ':'),
+        0x38 => e('-', '_'),
+        ISO => g('<', '>', '|'),
+        _ => us(usage),
+    }
+}
+
 fn special(usage: u16) -> Option<Key> {
     Some(match usage {
         0x28 | 0x58 => Key::Enter,
@@ -225,33 +267,77 @@ pub struct Keymap {
     held: u8,
     caps_lock: bool,
     num_lock: bool,
-    /// A dead circumflex waits for the next key.
-    dead: bool,
+    /// A dead key waits for the next key.
+    dead: Option<Accent>,
     /// A key that still has to be sent after the one `key` returned.
     pending: Option<(Key, Mods)>,
 }
 
 /// Turkish Q's dead circumflex: Shift+3.
 const DEAD_CIRCUMFLEX: u16 = 0x20;
+/// German's dead keys: `^` left of 1, and acute/grave left of Backspace.
+const GERMAN_CIRCUMFLEX: u16 = 0x35;
+const GERMAN_ACUTE: u16 = 0x2e;
 const SPACE: u16 = 0x2c;
 const BACKSPACE: u16 = 0x2a;
 const ESCAPE: u16 = 0x29;
 
-/// The letter with a circumflex, where Latin-5 has one.
-fn circumflex(c: char) -> Option<char> {
-    Some(match c {
-        'a' => 'â',
-        'e' => 'ê',
-        'i' => 'î',
-        'o' => 'ô',
-        'u' => 'û',
-        'A' => 'Â',
-        'E' => 'Ê',
-        'I' | 'İ' => 'Î',
-        'O' => 'Ô',
-        'U' => 'Û',
-        _ => return None,
-    })
+/// What a dead key puts on the next letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Circumflex,
+    Acute,
+    Grave,
+}
+
+impl Accent {
+    /// The sign typed when nothing composes.
+    const fn sign(self) -> char {
+        match self {
+            Self::Circumflex => '^',
+            Self::Acute => '´',
+            Self::Grave => '`',
+        }
+    }
+
+    /// The letter with this accent, where Latin-1 or Latin-5 has one.
+    fn compose(self, c: char) -> Option<char> {
+        Some(match (self, c) {
+            (Self::Circumflex, 'a') => 'â',
+            (Self::Circumflex, 'e') => 'ê',
+            (Self::Circumflex, 'i') => 'î',
+            (Self::Circumflex, 'o') => 'ô',
+            (Self::Circumflex, 'u') => 'û',
+            (Self::Circumflex, 'A') => 'Â',
+            (Self::Circumflex, 'E') => 'Ê',
+            (Self::Circumflex, 'I' | 'İ') => 'Î',
+            (Self::Circumflex, 'O') => 'Ô',
+            (Self::Circumflex, 'U') => 'Û',
+            (Self::Acute, 'a') => 'á',
+            (Self::Acute, 'e') => 'é',
+            (Self::Acute, 'i') => 'í',
+            (Self::Acute, 'o') => 'ó',
+            (Self::Acute, 'u') => 'ú',
+            (Self::Acute, 'y') => 'ý',
+            (Self::Acute, 'A') => 'Á',
+            (Self::Acute, 'E') => 'É',
+            (Self::Acute, 'I') => 'Í',
+            (Self::Acute, 'O') => 'Ó',
+            (Self::Acute, 'U') => 'Ú',
+            (Self::Acute, 'Y') => 'Ý',
+            (Self::Grave, 'a') => 'à',
+            (Self::Grave, 'e') => 'è',
+            (Self::Grave, 'i') => 'ì',
+            (Self::Grave, 'o') => 'ò',
+            (Self::Grave, 'u') => 'ù',
+            (Self::Grave, 'A') => 'À',
+            (Self::Grave, 'E') => 'È',
+            (Self::Grave, 'I') => 'Ì',
+            (Self::Grave, 'O') => 'Ò',
+            (Self::Grave, 'U') => 'Ù',
+            _ => return None,
+        })
+    }
 }
 
 impl Keymap {
@@ -261,7 +347,7 @@ impl Keymap {
             held: 0,
             caps_lock: false,
             num_lock: true,
-            dead: false,
+            dead: None,
             pending: None,
         }
     }
@@ -275,7 +361,7 @@ impl Keymap {
     /// Whether a dead key is waiting for the next key.
     #[cfg(test)]
     pub fn dead_key(&self) -> bool {
-        self.dead
+        self.dead.is_some()
     }
 
     #[cfg(test)]
@@ -285,7 +371,7 @@ impl Keymap {
 
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
-        self.dead = false;
+        self.dead = None;
         self.pending = None;
     }
 
@@ -304,7 +390,7 @@ impl Keymap {
     }
 
     fn altgr(&self) -> bool {
-        self.layout == Layout::TurkishQ && self.holds(RIGHT_ALT)
+        matches!(self.layout, Layout::TurkishQ | Layout::German) && self.holds(RIGHT_ALT)
     }
 
     /// The modifiers a key is sent with. AltGr is not Alt.
@@ -320,6 +406,7 @@ impl Keymap {
         match self.layout {
             Layout::Us => us(usage),
             Layout::TurkishQ => turkish_q(usage),
+            Layout::German => german(usage),
         }
     }
 
@@ -332,21 +419,17 @@ impl Keymap {
             return self.plain_key(usage, down);
         }
         let mods = self.mods();
-        let starts_dead = self.layout == Layout::TurkishQ
-            && usage == DEAD_CIRCUMFLEX
-            && mods.shift
-            && !mods.ctrl
-            && !self.altgr();
-        if !self.dead {
-            if starts_dead {
-                self.dead = true;
+        let starts_dead = self.dead_key_at(usage, mods);
+        let Some(waiting) = self.dead else {
+            if let Some(accent) = starts_dead {
+                self.dead = Some(accent);
                 return None;
             }
             return self.plain_key(usage, down);
-        }
-        self.dead = false;
-        let hat = (
-            Key::Char('^'),
+        };
+        self.dead = None;
+        let sign = (
+            Key::Char(waiting.sign()),
             Mods {
                 shift: false,
                 alt: false,
@@ -355,24 +438,40 @@ impl Keymap {
         );
         match usage {
             BACKSPACE | ESCAPE => return None,
-            SPACE if !mods.ctrl && !mods.alt => return Some(hat),
-            _ if starts_dead => {
-                self.pending = Some(hat);
-                return Some(hat);
-            }
+            SPACE if !mods.ctrl && !mods.alt => return Some(sign),
             _ => {}
+        }
+        if let Some(accent) = starts_dead {
+            // A second dead key: both signs, the second one owed.
+            self.pending = Some((Key::Char(accent.sign()), sign.1));
+            return Some(sign);
         }
         let key = self.plain_key(usage, down);
         if let Some((Key::Char(c), mods)) = key {
             if !mods.ctrl && !mods.alt {
-                if let Some(composed) = circumflex(c) {
+                if let Some(composed) = waiting.compose(c) {
                     return Some((Key::Char(composed), mods));
                 }
             }
         }
-        // Not a letter that takes a circumflex: the `^` comes first.
+        // Not a letter that takes this accent: the sign comes first.
         self.pending = key;
-        Some(hat)
+        Some(sign)
+    }
+
+    /// The accent a key starts as a dead key on this layout, with these
+    /// modifiers: never with Ctrl or AltGr.
+    fn dead_key_at(&self, usage: u16, mods: Mods) -> Option<Accent> {
+        if mods.ctrl || self.altgr() {
+            return None;
+        }
+        match (self.layout, usage, mods.shift) {
+            (Layout::TurkishQ, DEAD_CIRCUMFLEX, true) => Some(Accent::Circumflex),
+            (Layout::German, GERMAN_CIRCUMFLEX, false) => Some(Accent::Circumflex),
+            (Layout::German, GERMAN_ACUTE, false) => Some(Accent::Acute),
+            (Layout::German, GERMAN_ACUTE, true) => Some(Accent::Grave),
+            _ => None,
+        }
     }
 
     /// `key` without dead keys.
@@ -857,5 +956,74 @@ mod tests {
         map.key(LEFT_CTRL, false);
         map.key(LEFT_ALT, false);
         assert_eq!(map.mods(), Mods::default());
+    }
+
+    /// Press one key with AltGr held.
+    fn altgr(map: &mut Keymap, usage: u16) -> String {
+        map.key(RIGHT_ALT, true);
+        let out = press(map, usage, false);
+        map.key(RIGHT_ALT, false);
+        out
+    }
+
+    #[test]
+    fn german_qwertz_swaps_y_and_z_and_types_umlauts() {
+        let mut map = Keymap::new(Layout::German);
+        let mut text = String::new();
+        for (usage, shift) in [(0x1c, false), (0x1d, false), (0x1c, true), (0x2f, false), (0x33, false),
+                               (0x34, false), (0x2f, true), (0x33, true), (0x34, true), (0x2d, false), (0x2d, true),
+                               (0x1f, true), (0x20, true), (0x24, true), (0x27, true), (0x30, false), (0x30, true),
+                               (0x31, false), (0x32, true), (0x36, true), (0x37, true), (0x38, true), (0x35, true),
+                               (ISO, false), (ISO, true)] {
+            text.push_str(&press(&mut map, usage, shift));
+        }
+        assert_eq!(text, "zyZüöäÜÖÄß?\"§/=+*#';:_°<>");
+        // AltGr's symbols; AltGr is not Alt.
+        let mut sym = String::new();
+        for usage in [0x14, 0x08, 0x10, 0x1f, 0x20, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x30, ISO] {
+            sym.push_str(&altgr(&mut map, usage));
+        }
+        assert_eq!(sym, "@€µ²³{[]}\\~|");
+        // Caps Lock takes the umlauts too, but not ß.
+        press(&mut map, CAPS_LOCK, false);
+        assert_eq!(press(&mut map, 0x34, false) + &press(&mut map, 0x2d, false), "Äß");
+        // Ctrl keeps the US letter: Ctrl+Z is still Ctrl+Z under QWERTZ.
+        map.key(LEFT_CTRL, true);
+        assert_eq!(map.key(0x1d, true), Some((Key::Char('z'), Mods { shift: false, alt: false, ctrl: true })));
+    }
+
+    #[test]
+    fn german_dead_keys_compose_circumflex_acute_and_grave() {
+        let mut map = Keymap::new(Layout::German);
+        let mut text = String::new();
+        for (dead, shift, letter, letter_shift) in [
+            (0x35, false, A, false), (0x35, false, O, true),
+            (0x2e, false, E, false), (0x2e, false, 0x1d, false), (0x2e, false, A, true),
+            (0x2e, true, A, false), (0x2e, true, U, true),
+        ] {
+            assert_eq!(press(&mut map, dead, shift), "");
+            assert!(map.dead_key());
+            text.push_str(&press(&mut map, letter, letter_shift));
+            assert!(!map.dead_key());
+        }
+        assert_eq!(text, "âÔéýÁàÙ");
+        // Space types the sign; a letter that takes no accent comes after
+        // it; a second dead key types both signs; Escape drops it.
+        press(&mut map, 0x2e, false);
+        assert_eq!(press(&mut map, SPACE, false), "´");
+        press(&mut map, 0x2e, true);
+        assert_eq!(press(&mut map, B, false), "`b");
+        press(&mut map, 0x35, false);
+        assert_eq!(press(&mut map, 0x2e, false), "^´");
+        assert!(!map.dead_key());
+        press(&mut map, 0x35, false);
+        assert_eq!(press(&mut map, ESCAPE, false), "");
+        assert_eq!(press(&mut map, A, false), "a");
+        // Shift+^ is the degree sign, not a dead key; on Turkish Q, the
+        // German keys are not dead.
+        assert_eq!(press(&mut map, 0x35, true), "°");
+        map.set_layout(Layout::TurkishQ);
+        assert_eq!(press(&mut map, 0x2e, false), "-");
+        assert!(!map.dead_key());
     }
 }

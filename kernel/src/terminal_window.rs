@@ -906,10 +906,23 @@ pub mod desk {
         APPS.iter().position(|&a| a == app).expect("an application")
     }
 
+    /// The keyboard layouts WolfSettings offers, in its order, which is
+    /// also `wolf_settings::LAYOUTS`'s.
+    const LAYOUTS: [KeyLayout; 3] = [KeyLayout::TurkishQ, KeyLayout::Us, KeyLayout::German];
+
+    const fn layout_place(layout: KeyLayout) -> usize {
+        match layout {
+            KeyLayout::TurkishQ => 0,
+            KeyLayout::Us => 1,
+            KeyLayout::German => 2,
+        }
+    }
+
     const fn layout_name(layout: KeyLayout) -> &'static [u8] {
         match layout {
             KeyLayout::TurkishQ => b"Turkish Q",
             KeyLayout::Us => b"US",
+            KeyLayout::German => b"German",
         }
     }
 
@@ -1255,11 +1268,10 @@ pub mod desk {
                     match self.settings.key(code as u16, down, self.speed) {
                         Change::None => {}
                         Change::Selection => self.show_settings()?,
-                        Change::Layout => {
-                            self.set_layout(match self.layout {
-                                KeyLayout::TurkishQ => KeyLayout::Us,
-                                KeyLayout::Us => KeyLayout::TurkishQ,
-                            })?;
+                        Change::Layout(step) => {
+                            let n = LAYOUTS.len() as isize;
+                            let next = (layout_place(self.layout) as isize + isize::from(step)).rem_euclid(n);
+                            self.set_layout(LAYOUTS[next as usize])?;
                             self.store_settings()?;
                         }
                         Change::Speed(speed) => {
@@ -1307,6 +1319,7 @@ pub mod desk {
             let keys = match layout {
                 KeyLayout::Us => Layout::Us,
                 KeyLayout::TurkishQ => Layout::TurkishQ,
+                KeyLayout::German => Layout::German,
             };
             self.term.keymap().set_layout(keys);
             self.monitor.keymap().set_layout(keys);
@@ -1846,6 +1859,7 @@ pub mod desk {
             line.put(match self.layout {
                 KeyLayout::TurkishQ => b"tr-q",
                 KeyLayout::Us => b"us",
+                KeyLayout::German => b"de",
             });
             line.put(b"  cpus ");
             line.number(facts.cpus as u64);
@@ -1938,7 +1952,7 @@ pub mod desk {
         /// transaction, and say on WolfSettings' last row how it went.
         fn store_settings(&mut self) -> Result<(), DeskError> {
             let mut text = [0u8; wolf_settings::FILE_BYTES];
-            let n = wolf_settings::store(self.layout == KeyLayout::Us, self.speed, &mut text);
+            let n = wolf_settings::store(layout_place(self.layout), self.speed, &mut text);
             let written = self.files.write_file(wolf_settings::FILE, &text[..n]).is_ok();
             self.stored = Some(written);
             self.settings_saves += u64::from(written);
@@ -1954,8 +1968,8 @@ pub mod desk {
                 return Ok(());
             };
             let stored = wolf_settings::load(&text[..n]);
-            if let Some(us) = stored.us {
-                let layout = if us { KeyLayout::Us } else { KeyLayout::TurkishQ };
+            if let Some(place) = stored.layout {
+                let layout = LAYOUTS[place];
                 if layout != self.layout {
                     self.set_layout(layout)?;
                 }
@@ -2779,6 +2793,50 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             assert_eq!((desk.layout(), desk.speed()), (KeyLayout::TurkishQ, 1));
+        }
+
+        #[test]
+        fn wolfsettings_cycles_through_three_layouts_and_german_types_qwertz() {
+            for (place, layout) in LAYOUTS.iter().enumerate() {
+                assert_eq!(layout_place(*layout), place);
+                assert!(!wolf_settings::LAYOUTS[place].is_empty());
+            }
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            // Right: Turkish Q, US, German, and round again; Left goes back.
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                press(&mut desk, 0x4f, &mut b.screen);
+                seen.push(desk.layout());
+            }
+            assert_eq!(seen, [KeyLayout::Us, KeyLayout::German, KeyLayout::TurkishQ]);
+            press(&mut desk, 0x50, &mut b.screen);
+            assert_eq!(desk.layout(), KeyLayout::German);
+            assert!(set_row(&desk, 2).contains("Keyboard layout  German"));
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=de\nspeed=1\n");
+            let status = latin5(&desk.status().row_text(0));
+            assert!(status.contains("layout de"), "{status}");
+            // The terminal types QWERTZ: Y's key gives z, and the dead
+            // acute composes.
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            press(&mut desk, 0x1c, &mut b.screen);
+            press(&mut desk, 0x2e, &mut b.screen);
+            press(&mut desk, usage(b'e'), &mut b.screen);
+            press(&mut desk, 0x33, &mut b.screen);
+            assert_eq!(row(&desk, 1), "wolf:~$ zéö");
+            // `layout tr` in the terminal switches back and is kept too.
+            for _ in 0..3 {
+                press(&mut desk, 0x2a, &mut b.screen);
+            }
+            // On QWERTZ the y of `layout` is Z's key.
+            type_line(&mut desk, b"la", &mut b.screen);
+            press(&mut desk, 0x1d, &mut b.screen);
+            type_line(&mut desk, b"out tr\r", &mut b.screen);
+            assert_eq!(desk.layout(), KeyLayout::TurkishQ);
+            assert_eq!(read(&mut desk, "settings.conf"), b"layout=tr-q\nspeed=1\n");
         }
 
         const MAXIMIZE: i32 = CLOSE + 14;

@@ -656,6 +656,9 @@ mod display_scale;
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 #[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal;
+// Cell widths shared by the terminal and WolfEditor (ADR-0338).
+#[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+mod unicode_width;
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 #[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_render;

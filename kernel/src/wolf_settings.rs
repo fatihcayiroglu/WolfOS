@@ -32,8 +32,8 @@ pub enum Change {
     None,
     /// The selection moved; only the screen changes.
     Selection,
-    /// Switch to the other keyboard layout.
-    Layout,
+    /// Switch to the next keyboard layout (+1) or the one before (-1).
+    Layout(i8),
     /// Use this pointer speed.
     Speed(u8),
 }
@@ -43,21 +43,26 @@ pub const FILE: &str = "settings.conf";
 /// The most bytes that file holds when written here.
 pub const FILE_BYTES: usize = 64;
 
+/// The keyboard layouts' names in the file, in the order the desktop
+/// offers them: Turkish Q, US, German.
+pub const LAYOUTS: [&str; 3] = ["tr-q", "us", "de"];
+
 /// Settings read back from `FILE`: each one only if its line was there
 /// and its value one the desktop offers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stored {
-    /// The US layout (`layout=us`) or Turkish Q (`layout=tr-q`).
-    pub us: Option<bool>,
+    /// The layout's place in `LAYOUTS`.
+    pub layout: Option<usize>,
     pub speed: Option<u8>,
 }
 
 /// The file's text for these values: `layout=` and `speed=` lines.
-pub fn store(us: bool, speed: u8, out: &mut [u8; FILE_BYTES]) -> usize {
+/// `layout` is a place in `LAYOUTS`.
+pub fn store(layout: usize, speed: u8, out: &mut [u8; FILE_BYTES]) -> usize {
     let mut n = 0;
     for part in [
         &b"layout="[..],
-        if us { b"us" } else { b"tr-q" },
+        LAYOUTS[layout % LAYOUTS.len()].as_bytes(),
         b"\nspeed=",
         &[b'0' + speed % 10],
         b"\n",
@@ -77,8 +82,9 @@ pub fn load(text: &[u8]) -> Stored {
         let Some(at) = line.iter().position(|&b| b == b'=') else { continue };
         let (name, value) = (line[..at].trim_ascii(), line[at + 1..].trim_ascii());
         match (name, value) {
-            (b"layout", b"us") => stored.us = Some(true),
-            (b"layout", b"tr-q") => stored.us = Some(false),
+            (b"layout", _) if LAYOUTS.iter().any(|l| l.as_bytes() == value) => {
+                stored.layout = LAYOUTS.iter().position(|l| l.as_bytes() == value);
+            }
             (b"speed", [digit]) if SPEEDS.contains(&digit.wrapping_sub(b'0')) => {
                 stored.speed = Some(digit - b'0');
             }
@@ -131,7 +137,7 @@ impl Settings {
             _ => return Change::None,
         };
         match self.selected() {
-            Row::Layout => Change::Layout,
+            Row::Layout => Change::Layout(step as i8),
             Row::Speed => {
                 let at = SPEEDS.iter().position(|&s| s == speed).unwrap_or(0) as isize;
                 let next = (at + step).rem_euclid(SPEEDS.len() as isize) as usize;
@@ -190,8 +196,9 @@ mod tests {
     #[test]
     fn changes_follow_the_selected_row() {
         let mut s = Settings::new();
-        for key in [LEFT, RIGHT, ENTER, SPACE] {
-            assert_eq!(s.key(key, true, 1), Change::Layout);
+        assert_eq!(s.key(LEFT, true, 1), Change::Layout(-1));
+        for key in [RIGHT, ENTER, SPACE] {
+            assert_eq!(s.key(key, true, 1), Change::Layout(1));
         }
         s.key(DOWN, true, 1);
         assert_eq!(s.key(RIGHT, true, 1), Change::Speed(2));
@@ -221,23 +228,25 @@ mod tests {
     #[test]
     fn values_go_to_the_file_and_come_back() {
         let mut out = [0u8; FILE_BYTES];
-        for us in [false, true] {
+        for layout in 0..LAYOUTS.len() {
             for speed in SPEEDS {
-                let n = store(us, speed, &mut out);
-                assert_eq!(load(&out[..n]), Stored { us: Some(us), speed: Some(speed) });
+                let n = store(layout, speed, &mut out);
+                assert_eq!(load(&out[..n]), Stored { layout: Some(layout), speed: Some(speed) });
             }
         }
-        let n = store(true, 2, &mut out);
+        let n = store(1, 2, &mut out);
         assert_eq!(&out[..n], b"layout=us\nspeed=2\n");
+        let n = store(2, 3, &mut out);
+        assert_eq!(&out[..n], b"layout=de\nspeed=3\n");
         // Written by hand: spaces, CRLF and other lines are fine.
-        assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { us: Some(false), speed: Some(3) });
+        assert_eq!(load(b"# mine\r\n layout = tr-q \r\nspeed=3\r\n"), Stored { layout: Some(0), speed: Some(3) });
     }
 
     #[test]
     fn a_damaged_file_changes_nothing_it_cannot_read() {
         assert_eq!(load(b""), Stored::default());
         assert_eq!(load(b"layout=dvorak\nspeed=9\nspeed=22\nspeed\n=us\n\xff\xfe"), Stored::default());
-        assert_eq!(load(b"speed=2"), Stored { us: None, speed: Some(2) });
+        assert_eq!(load(b"speed=2"), Stored { layout: None, speed: Some(2) });
         assert_ne!(stored_note(Some(true)), stored_note(Some(false)));
         assert!(stored_note(None).ends_with(FILE.as_bytes()));
     }

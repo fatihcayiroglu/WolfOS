@@ -269,6 +269,11 @@ fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
     seven(match ch {
         // Greek: basic alphabet and final sigma. Lowercase eta, rho,
         // gamma, mu and others extend below the baseline where needed.
+        // Latin-1 signs a German keyboard types.
+        '§' => [14,16,14,17,14,1,14],
+        '´' => [2,4,0,0,0,0,0],
+        '²' => [12,2,4,8,14,0,0],
+        '³' => [12,2,12,2,12,0,0],
         'Γ' => [31,16,16,16,16,16,16],
         'Δ' => [4,10,10,17,17,17,31],
         'Θ' => [14,17,17,31,17,17,14],
@@ -290,7 +295,8 @@ fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
         'ι' => [0,0,0,4,4,4,6],
         'κ' => [0,0,0,18,20,24,20],
         'λ' => [8,8,4,4,10,10,17],
-        'μ' => return [0,0,0,17,17,17,30,16,16],
+        // The micro sign (German AltGr+M) is drawn as mu.
+        'μ' | 'µ' => return [0,0,0,17,17,17,30,16,16],
         'ν' => [0,0,0,17,17,10,4],
         'ξ' => return [14,8,4,14,16,16,14,2,12],
         'π' => [0,0,0,31,10,10,10],
@@ -478,7 +484,8 @@ pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
 
 fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor: bool) {
     let (fg, bg) = colours(cell, cursor);
-    let rows = unicode_glyph(cell.ch());
+    // A wide character's second cell is drawn blank, in its colours.
+    let rows = if cell.ch() == terminal::WIDE_TAIL { [0; GLYPH_ROWS] } else { unicode_glyph(cell.ch()) };
     let underline = cell.attrs() & UNDERLINE != 0;
     for y in 0..CELL_H {
         let line = (row * CELL_H + y) * target.pitch + col * CELL_W;
@@ -718,10 +725,16 @@ mod tests {
             }
             assert_eq!(read_cell(&pixels, 0, col, PALETTE[7]), expected);
         }
+        // Wide characters take two cells: no glyph yet, then a blank. In
+        // the last of the 8 columns 😀 has no room: it wraps, the column
+        // left blank.
         assert_eq!(term.cell(0, 5).ch(), '漢');
-        assert_eq!(term.cell(0, 6).ch(), '😀');
+        assert_eq!(term.cell(0, 7).ch(), ' ');
+        assert_eq!(term.cell(1, 0).ch(), '😀');
         assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
-        assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), [0; CELL_H]);
+        assert_eq!(read_cell(&pixels, 1, 0, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 1, 1, PALETTE[7]), [0; CELL_H]);
     }
 
     #[test]
@@ -970,5 +983,20 @@ mod tests {
             expect = (expect ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
         assert_eq!(f.0, expect);
+    }
+
+    #[test]
+    fn what_a_german_keyboard_types_has_its_own_glyph() {
+        let unknown = *glyph(b'?');
+        for c in "äöüÄÖÜß§°´²³µ€áéíóúýàèìòùâêîôûÁÉÍÓÚÝÀÈÌÒÙÂÊÎÔÛ^`~{}[]|\\@".chars() {
+            assert_ne!(unicode_glyph(c), unknown, "{c} has no glyph");
+        }
+        // Each new sign is its own shape.
+        let signs: Vec<_> = "§´²³".chars().map(unicode_glyph).collect();
+        for (i, a) in signs.iter().enumerate() {
+            assert!(signs[i + 1..].iter().all(|b| b != a));
+            assert_ne!(*a, [0; GLYPH_ROWS]);
+        }
+        assert_eq!(unicode_glyph('µ'), unicode_glyph('μ'));
     }
 }

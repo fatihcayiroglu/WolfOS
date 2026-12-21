@@ -9,6 +9,14 @@
 //! over the path and the text, and the caller writes them in one WolfFS
 //! transaction. Pure: no devices, no allocation.
 
+#[cfg(test)]
+#[path = "unicode_width.rs"]
+mod unicode_width;
+#[cfg(not(test))]
+use crate::unicode_width;
+
+use unicode_width::is_combining;
+
 /// The most text one file can hold in the editor.
 pub const TEXT_BYTES: usize = 8192;
 /// The clipboard's size.
@@ -408,7 +416,26 @@ impl Editor {
         self.dirty = true;
     }
 
+    /// The start of the letter before `at`: a character and the
+    /// combining marks after it go together.
     fn previous(&self, at: usize) -> usize {
+        let mut at = self.previous_scalar(at);
+        while at > 0 && self.scalar_at(at).is_some_and(is_combining) {
+            at = self.previous_scalar(at);
+        }
+        at
+    }
+
+    /// The end of the letter at `at`, its combining marks included.
+    fn next(&self, at: usize) -> usize {
+        let mut at = self.next_scalar(at);
+        while at < self.len && self.scalar_at(at).is_some_and(is_combining) {
+            at = self.next_scalar(at);
+        }
+        at
+    }
+
+    fn previous_scalar(&self, at: usize) -> usize {
         let mut at = at;
         while at > 0 {
             at -= 1;
@@ -419,7 +446,7 @@ impl Editor {
         at
     }
 
-    fn next(&self, at: usize) -> usize {
+    fn next_scalar(&self, at: usize) -> usize {
         let mut at = at;
         if at < self.len {
             at += 1;
@@ -428,6 +455,12 @@ impl Editor {
             }
         }
         at
+    }
+
+    /// The scalar starting at byte `at`.
+    fn scalar_at(&self, at: usize) -> Option<char> {
+        let end = self.next_scalar(at);
+        core::str::from_utf8(self.text.get(at..end)?).ok()?.chars().next()
     }
 
     fn line_start(&self, at: usize) -> usize {
@@ -508,15 +541,20 @@ impl Editor {
                 let mut shown = 0;
                 let mut at = start;
                 let mut inverse = false;
-                while at < end && shown < cols {
+                while at < end {
                     let next = self.next(at);
+                    // A wide character that would not fit ends the row.
+                    let width = chars(&self.text[at..next]);
+                    if shown + width > cols {
+                        break;
+                    }
                     let selected = selection.is_some_and(|(s, e)| at >= s && at < e);
                     if selected != inverse {
                         w.put(if selected { b"\x1b[7m" } else { b"\x1b[m" })?;
                         inverse = selected;
                     }
                     w.put(&self.text[at..next])?;
-                    shown += 1;
+                    shown += width;
                     at = next;
                 }
                 if inverse {
@@ -562,9 +600,11 @@ impl Default for Editor {
     }
 }
 
-/// UTF-8 characters in `bytes`.
+/// Cells `bytes` take in the terminal: none for a combining mark, which
+/// joins the character before it, two for a wide character, one for the
+/// rest (`unicode_width`, as the terminal counts them).
 fn chars(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+    core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
 }
 
 struct Writer<'o> {
@@ -829,5 +869,42 @@ mod tests {
         assert_eq!((e.text(), e.path(), e.dirty()), (&b""[..], "", false));
         typed(&mut e, &[&[CTRL_V]]);
         assert_eq!(text(&e), "a");
+    }
+
+    #[test]
+    fn a_letter_and_its_combining_marks_move_and_delete_together() {
+        // "e" + U+0301, then "x": two letters, three scalars.
+        let mut e = editor("e\u{301}x");
+        typed(&mut e, &[RIGHT]);
+        typed(&mut e, &[b"!"]);
+        assert_eq!(text(&e), "e\u{301}!x");
+        // The cursor is in the terminal's second cell, not its third.
+        let mut out = [0u8; 4096];
+        let n = e.render(20, 4, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().ends_with("\x1b[2;3H\x1b[?25h"));
+        typed(&mut e, &[LEFT, LEFT]);
+        typed(&mut e, &[b"\x1b[3~"]);
+        assert_eq!(text(&e), "!x");
+        typed(&mut e, &[END, b"a\xcc\x88", b"\x7f"]);
+        assert_eq!(text(&e), "!x");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns_and_never_split_at_the_edge() {
+        let mut e = editor("漢字x");
+        typed(&mut e, &[END]);
+        let mut out = [0u8; 4096];
+        let n = e.render(20, 4, &mut out).unwrap();
+        // Two wide characters and x: the cursor is in column 6.
+        assert!(core::str::from_utf8(&out[..n]).unwrap().ends_with("\x1b[2;6H\x1b[?25h"));
+        // Five columns hold 漢字x, four only 漢字, three only 漢.
+        let n = e.render(5, 4, &mut out).unwrap();
+        assert!(core::str::from_utf8(&out[..n]).unwrap().contains("\x1b[2;1H漢字x"));
+        let n = e.render(4, 4, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[2;1H漢字\x1b[") && !shown.contains("漢字x"), "{shown:?}");
+        let n = e.render(3, 4, &mut out).unwrap();
+        let shown = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(shown.contains("\x1b[2;1H漢\x1b[") && !shown.contains("字"), "{shown:?}");
     }
 }

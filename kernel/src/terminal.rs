@@ -6,7 +6,15 @@
 //! keeps one Unicode scalar per cell, packed together with its colours and
 //! attributes into four bytes. Invalid or cut-short UTF-8 becomes U+FFFD.
 //! Each scalar occupies one cell; glyph availability is a renderer decision.
-//! Grapheme clusters, wide cells and bidirectional layout are not yet supported.
+//! A combining mark (U+0300 to U+036F and the other combining blocks) takes
+//! no cell: it joins the character before it, which becomes the precomposed
+//! letter where Unicode has one (e + U+0301 is é, g + U+0306 is ğ); with no
+//! such letter, the mark is dropped and the base stays as it was.
+//! An East Asian wide or fullwidth character takes two cells: itself, then
+//! `WIDE_TAIL`; one that would start in the last column wraps first.
+//! Writing over or erasing either half blanks the other. Widths come from
+//! `unicode_width`. Grapheme clusters beyond that and bidirectional layout
+//! are not yet supported.
 //!
 //! Supported:
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
@@ -20,6 +28,16 @@
 //!
 //! Writing in the last column leaves the cursor there with a pending wrap,
 //! as xterm does: the next printable character wraps first.
+
+#[cfg(test)]
+#[path = "unicode_width.rs"]
+mod unicode_width;
+#[cfg(not(test))]
+use crate::unicode_width;
+
+/// The second cell of a wide character. Input never holds it: U+FFFF, a
+/// noncharacter, is printed as U+FFFD.
+pub const WIDE_TAIL: char = '\u{ffff}';
 
 pub const MAX_PARAMS: usize = 8;
 pub const PARAM_MAX: u16 = 9999;
@@ -85,6 +103,37 @@ impl Cell {
 
 pub const BLANK: Cell = Cell::new(' ', DEFAULT_FG, DEFAULT_BG, 0);
 const _: () = assert!(core::mem::size_of::<Cell>() == 4);
+
+/// Canonical compositions (Unicode NFC) of a letter and one mark, for the
+/// marks Latin, Turkish and Greek text use: each mark with pairs of base
+/// and composed letter.
+const COMPOSE: [(char, &str); 13] = [
+    ('\u{0300}', "aàeèiìoòuùyỳAÀEÈIÌOÒUÙYỲnǹNǸwẁWẀ"),
+    ('\u{0301}', "aáeéiíoóuúyýAÁEÉIÍOÓUÚYÝcćCĆnńNŃsśSŚgǵGǴzźZŹrŕRŔlĺLĹkḱKḰwẃWẂαάεέηήιίοόυύωώΑΆΕΈΗΉΙΊΟΌΥΎΩΏ"),
+    ('\u{0302}', "aâeêiîoôuûyŷAÂEÊIÎOÔUÛYŶcĉCĈsŝSŜgĝGĜzẑZẐhĥHĤjĵJĴwŵWŴ"),
+    ('\u{0303}', "aãeẽiĩoõuũyỹAÃEẼIĨOÕUŨYỸnñNÑ"),
+    ('\u{0308}', "aäeëiïoöuüyÿAÄEËIÏOÖUÜYŸtẗhḧHḦwẅWẄιϊυϋΙΪΥΫ"),
+    ('\u{030a}', "aåuůyẙAÅUŮwẘ"),
+    ('\u{0327}', "eȩEȨcçCÇnņNŅsşSŞgģGĢrŗRŖlļLĻtţTŢdḑDḐkķKĶhḩHḨ"),
+    ('\u{0306}', "aăeĕiĭoŏuŭAĂEĔIĬOŎUŬgğGĞ"),
+    ('\u{030c}', "aǎeěiǐoǒuǔAǍEĚIǏOǑUǓcčCČnňNŇsšSŠgǧGǦzžZŽrřRŘlľLĽtťTŤdďDĎkǩKǨhȟHȞjǰ"),
+    ('\u{0307}', "aȧeėoȯyẏAȦEĖIİOȮYẎcċCĊnṅNṄsṡSṠgġGĠzżZŻrṙRṘtṫTṪdḋDḊhḣHḢwẇWẆ"),
+    ('\u{0304}', "aāeēiīoōuūyȳAĀEĒIĪOŌUŪYȲgḡGḠ"),
+    ('\u{030b}', "oőuűOŐUŰ"),
+    ('\u{0328}', "aąeęiįoǫuųAĄEĘIĮOǪUŲ"),
+];
+
+/// The precomposed letter for `base` followed by `mark`, if Unicode has one.
+pub fn compose(base: char, mark: char) -> Option<char> {
+    let (_, pairs) = COMPOSE.iter().find(|(m, _)| *m == mark)?;
+    let mut chars = pairs.chars();
+    while let (Some(b), Some(c)) = (chars.next(), chars.next()) {
+        if b == base {
+            return Some(c);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -390,17 +439,86 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     fn print(&mut self, ch: char) {
+        let ch = if ch == WIDE_TAIL { '\u{fffd}' } else { ch };
+        let width = unicode_width::width(ch);
+        if width == 0 {
+            return self.combine(ch);
+        }
         if self.cursor.pending_wrap {
             self.cursor.col = 0;
             self.line_feed();
         }
+        // Every grid has two columns or more.
+        let wide = width == 2;
+        if wide && self.cursor.col + 1 == self.cols {
+            // No room for both halves: blank the last column and wrap.
+            let Cursor { row, col, pen, .. } = self.cursor;
+            self.unpair(row, col);
+            self.cells[row][col] = pen.with_char(' ');
+            self.touch(row);
+            self.cursor.col = 0;
+            self.line_feed();
+        }
         let Cursor { row, col, pen, .. } = self.cursor;
+        self.unpair(row, col);
         self.cells[row][col] = pen.with_char(ch);
-        self.touch(row);
-        if col + 1 < self.cols {
-            self.cursor.col += 1;
+        let used = if wide {
+            self.unpair(row, col + 1);
+            self.cells[row][col + 1] = pen.with_char(WIDE_TAIL);
+            2
         } else {
+            1
+        };
+        self.touch(row);
+        if col + used < self.cols {
+            self.cursor.col += used;
+        } else {
+            self.cursor.col = self.cols - 1;
             self.cursor.pending_wrap = true;
+        }
+    }
+
+    /// Before `col` is written: if it holds half of a wide character,
+    /// blank the other half, so no half is left alone.
+    fn unpair(&mut self, row: usize, col: usize) {
+        let line = &mut self.cells[row];
+        if line[col].ch() == WIDE_TAIL {
+            if col > 0 {
+                line[col - 1] = line[col - 1].with_char(' ');
+            }
+        } else if col + 1 < self.cols && line[col + 1].ch() == WIDE_TAIL {
+            line[col + 1] = line[col + 1].with_char(' ');
+        }
+    }
+
+    /// Blank any half of a wide character left alone on `row`, after an
+    /// erase or a shift cut a pair.
+    fn heal(&mut self, row: usize) {
+        let cols = self.cols;
+        let line = &mut self.cells[row];
+        for col in 0..cols {
+            let tail = line[col].ch() == WIDE_TAIL;
+            let led = col > 0 && unicode_width::is_wide(line[col - 1].ch());
+            let wide = unicode_width::is_wide(line[col].ch());
+            let followed = col + 1 < cols && line[col + 1].ch() == WIDE_TAIL;
+            if (tail && !led) || (wide && !followed) {
+                line[col] = line[col].with_char(' ');
+            }
+        }
+    }
+
+    /// A combining mark: join the character just written, if any.
+    fn combine(&mut self, mark: char) {
+        let Cursor { row, col, pending_wrap, .. } = self.cursor;
+        // After the last column the character just written is under the
+        // cursor; otherwise it is left of it.
+        let col = if pending_wrap { col } else { match col.checked_sub(1) { Some(c) => c, None => return } };
+        // The second half of a wide character: the mark joins the first.
+        let col = if self.cells[row][col].ch() == WIDE_TAIL { col.saturating_sub(1) } else { col };
+        let cell = self.cells[row][col];
+        if let Some(composed) = compose(cell.ch(), mark) {
+            self.cells[row][col] = cell.with_char(composed);
+            self.touch(row);
         }
     }
 
@@ -628,6 +746,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
                     line.copy_within(col..cols - n, col + n);
                     line[col..col + n].fill(blank);
                 }
+                self.heal(row);
                 self.touch(row);
             }
             b'S' => self.scroll_up(n),
@@ -655,6 +774,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     fn erase(&mut self, row: usize, from: usize, to: usize) {
         let blank = self.blank();
         self.cells[row][from..to].fill(blank);
+        self.heal(row);
         self.touch(row);
     }
 
@@ -878,10 +998,12 @@ mod tests {
     #[test]
     fn utf8_retains_scalars_and_legacy_projection() {
         let t = term("a\u{e9}b\u{20ac}c\u{1f600}d");
-        assert_eq!(t.row_text(0), *b"a\xe9b?c?d   ");
+        // The emoji is wide: its second cell projects to '?' too.
+        assert_eq!(t.row_text(0), *b"a\xe9b?c??d  ");
         assert_eq!(t.cell(0, 1).ch(), 'é');
         assert_eq!(t.cell(0, 3).ch(), '€');
         assert_eq!(t.cell(0, 5).ch(), '😀');
+        assert_eq!(t.cell(0, 6).ch(), WIDE_TAIL);
         // Invalid and stray bytes each count once.
         let mut t = T::new();
         t.feed(&[0x80, b'x', 0xc0, 0xff, 0xe2, 0x82, b'y']);
@@ -918,16 +1040,17 @@ mod tests {
         for byte in "ΩЖ漢😀\u{10ffff}".as_bytes() {
             t.feed(&[*byte]);
         }
-        for (col, ch) in "ΩЖ漢😀\u{10ffff}".chars().enumerate() {
+        // 漢 and 😀 are wide: each is followed by its second cell.
+        for (col, ch) in "ΩЖ漢\u{ffff}😀\u{ffff}\u{10ffff}".chars().enumerate() {
             assert_eq!(t.cell(0, col).ch(), ch);
         }
         t.feed(&[0xed, 0xa0, 0x80]); // surrogate
         t.feed(&[0xf4, 0x90, 0x80, 0x80]); // beyond the Unicode limit
         t.feed(&[0xe0, 0x80, 0x80]); // overlong
-        for col in 5..8 {
+        for col in 7..10 {
             assert_eq!(t.cell(0, col).ch(), '\u{fffd}');
         }
-        assert_eq!(t.cursor(), (0, 8));
+        assert_eq!(t.cursor(), (0, 9));
     }
 
     #[test]
@@ -1116,5 +1239,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn combining_marks_join_the_letter_before_them() {
+        let mut t = Terminal::<8, 2>::new();
+        // e + acute, g + breve, I + dot above, n + tilde, a + ring.
+        t.feed("e\u{301}g\u{306}I\u{307}n\u{303}a\u{30a}".as_bytes());
+        let row: String = (0..5).map(|c| t.cell(0, c).ch()).collect();
+        assert_eq!(row, "éğİñå");
+        assert_eq!(t.cursor(), (0, 5));
+        // A mark with no precomposed letter is dropped; so is one at the
+        // start of a line; neither takes a cell.
+        t.feed("x\u{301}\r\n\u{308}o\u{308}".as_bytes());
+        assert_eq!(t.cell(0, 5).ch(), 'x');
+        assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('ö', (1, 1)));
+        // In the last column, with the wrap pending, it joins that cell.
+        let mut t = Terminal::<3, 2>::new();
+        t.feed("abc\u{327}".as_bytes());
+        assert_eq!((t.cell(0, 2).ch(), t.cursor()), ('ç', (0, 2)));
+        t.feed(b"d");
+        assert_eq!((t.cell(1, 0).ch(), t.cursor()), ('d', (1, 1)));
+    }
+
+    #[test]
+    fn compositions_follow_unicode() {
+        for (base, mark, composed) in [('s', '\u{327}', 'ş'), ('S', '\u{327}', 'Ş'), ('u', '\u{308}', 'ü'),
+                                       ('c', '\u{30c}', 'č'), ('ο', '\u{301}', 'ό'), ('o', '\u{30b}', 'ő')] {
+            assert_eq!(compose(base, mark), Some(composed));
+        }
+        assert_eq!(compose('q', '\u{301}'), None);
+        assert_eq!(compose('a', '\u{20d7}'), None);
+        // Every mark takes no cell, and every pair is a base and one
+        // composed scalar.
+        for (mark, pairs) in COMPOSE {
+            assert_eq!(unicode_width::width(mark), 0);
+            assert_eq!(pairs.chars().count() % 2, 0);
+        }
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_and_never_leave_half() {
+        let mut t = T::new();
+        t.feed("a漢b".as_bytes());
+        assert_eq!((t.cell(0, 1).ch(), t.cell(0, 2).ch(), t.cell(0, 3).ch()), ('漢', WIDE_TAIL, 'b'));
+        assert_eq!(t.cursor(), (0, 4));
+        // Over its second half, or its first: the other half is blanked.
+        t.feed(b"\x1b[1;3Hx");
+        assert_eq!((t.cell(0, 1).ch(), t.cell(0, 2).ch()), (' ', 'x'));
+        t.feed("\x1b[1;5H字\x1b[1;5Hy".as_bytes());
+        assert_eq!((t.cell(0, 4).ch(), t.cell(0, 5).ch()), ('y', ' '));
+        // One that starts in the last column wraps first, its column blank.
+        let mut t = T::new();
+        t.feed("123456789字".as_bytes());
+        assert_eq!((t.cell(0, 9).ch(), t.cell(1, 0).ch(), t.cell(1, 1).ch()), (' ', '字', WIDE_TAIL));
+        assert_eq!(t.cursor(), (1, 2));
+        // Ending exactly at the last column leaves the wrap pending.
+        let mut t = T::new();
+        t.feed("12345678字".as_bytes());
+        assert_eq!((t.cell(0, 8).ch(), t.cell(0, 9).ch(), t.cursor()), ('字', WIDE_TAIL, (0, 9)));
+        t.feed(b"z");
+        assert_eq!(t.cell(1, 0).ch(), 'z');
+        // Erasing or deleting through half a pair blanks the other half.
+        let mut t = T::new();
+        t.feed("漢字ab\x1b[1;2H\x1b[1X".as_bytes());
+        assert_eq!((t.cell(0, 0).ch(), t.cell(0, 1).ch(), t.cell(0, 2).ch()), (' ', ' ', '字'));
+        t.feed(b"\x1b[1;3H\x1b[1P");
+        assert_eq!((t.cell(0, 2).ch(), t.cell(0, 3).ch()), (' ', 'a'));
+        // A mark after a wide character joins it; U+FFFF is never a tail.
+        let mut t = T::new();
+        t.feed("か\u{3099}\u{ffff}".as_bytes());
+        assert_eq!((t.cell(0, 0).ch(), t.cell(0, 1).ch(), t.cell(0, 2).ch()), ('か', WIDE_TAIL, '\u{fffd}'));
     }
 }
