@@ -1742,7 +1742,7 @@ fn isolation_claim(
     bus: u8,
     device: u8,
     function: u8,
-) -> crate::driver_security::isolation_map::Claim {
+) -> (crate::driver_security::isolation_map::Claim, IsolationGroup) {
     use crate::acpi_tables::{
         TableError as Resolution, TranslationClaim as Kind, dmar_isolation_group,
         dmar_translated_endpoint as dmar_endpoint, ivrs_isolation_group,
@@ -1750,12 +1750,12 @@ fn isolation_claim(
     };
     use crate::driver_security::isolation_map::Claim;
     let Some(table) = table else {
-        return Claim::Unclaimed;
+        return (Claim::Unclaimed, IsolationGroup::None);
     };
     match backend {
         FirmwareIommuBackend::IntelVtd => {
             let (Ok(units), Ok(again)) = (dmar_units(table), dmar_units(table)) else {
-                return Claim::Refused;
+                return (Claim::Refused, IsolationGroup::None);
             };
             match dmar_endpoint(units, segment, bus, device, function) {
                 Ok(endpoint) => {
@@ -1765,20 +1765,23 @@ fn isolation_claim(
                         .ok()
                         .flatten()
                         .filter(|group| group.claim().register_base() == endpoint.unit_base());
-                    Claim::Vtd {
-                        register_base: endpoint.unit_base(),
-                        endpoint: endpoint.claim() == Kind::DmarEndpoint,
-                        group_complete: group.is_some_and(|group| group.group_complete()),
-                        members: group.map_or(0, |group| group.member_count()),
-                    }
+                    (
+                        Claim::Vtd {
+                            register_base: endpoint.unit_base(),
+                            endpoint: endpoint.claim() == Kind::DmarEndpoint,
+                            group_complete: group.is_some_and(|group| group.group_complete()),
+                            members: group.map_or(0, |group| group.member_count()),
+                        },
+                        group.map_or(IsolationGroup::None, IsolationGroup::Dmar),
+                    )
                 }
-                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
-                Err(_) => Claim::Refused,
+                Err(Resolution::UnclaimedDevice) => (Claim::Unclaimed, IsolationGroup::None),
+                Err(_) => (Claim::Refused, IsolationGroup::None),
             }
         }
         FirmwareIommuBackend::AmdVi => {
             let (Ok(blocks), Ok(again)) = (ivrs_hardware_blocks(table), ivrs_hardware_blocks(table)) else {
-                return Claim::Refused;
+                return (Claim::Refused, IsolationGroup::None);
             };
             match ivrs_endpoint(blocks, segment, bus, device, function) {
                 Ok(endpoint) => {
@@ -1787,19 +1790,30 @@ fn isolation_claim(
                         .ok()
                         .flatten()
                         .filter(|group| group.claim().register_base() == endpoint.unit_base());
-                    Claim::AmdVi {
-                        register_base: endpoint.unit_base(),
-                        specific: endpoint.claim() == Kind::IvrsSpecific,
-                        group_complete: group.is_some_and(|group| group.group_complete()),
-                        members: group.map_or(0, |group| group.member_count()),
-                    }
+                    (
+                        Claim::AmdVi {
+                            register_base: endpoint.unit_base(),
+                            specific: endpoint.claim() == Kind::IvrsSpecific,
+                            group_complete: group.is_some_and(|group| group.group_complete()),
+                            members: group.map_or(0, |group| group.member_count()),
+                        },
+                        group.map_or(IsolationGroup::None, IsolationGroup::Ivrs),
+                    )
                 }
-                Err(Resolution::UnclaimedDevice) => Claim::Unclaimed,
-                Err(_) => Claim::Refused,
+                Err(Resolution::UnclaimedDevice) => (Claim::Unclaimed, IsolationGroup::None),
+                Err(_) => (Claim::Refused, IsolationGroup::None),
             }
         }
-        _ => Claim::Unclaimed,
+        _ => (Claim::Unclaimed, IsolationGroup::None),
     }
+}
+
+/// The firmware group of a function's claiming unit, kept for the
+/// readiness audit (ADR-0322).
+enum IsolationGroup {
+    Dmar(crate::acpi_tables::DmarIsolationGroup),
+    Ivrs(crate::acpi_tables::IvrsIsolationGroup),
+    None,
 }
 
 /// Map every PCI function on segment 0 to the remapping unit the selected
@@ -1818,6 +1832,7 @@ fn report_isolation_map(
 ) -> bool {
     use crate::driver_security::PciLocation;
     use crate::driver_security::isolation_map::{Live, Tally, classify, group_of};
+    use crate::driver_security::kernel_pci_config::{FirmwareGroup, KernelPciConfig, dma_readiness};
     use crate::iommu_backend::LiveUnitState;
     let backend = detection.backend();
     let physical = match backend {
@@ -1833,13 +1848,26 @@ fn report_isolation_map(
     }
     let mut tally = Tally::default();
     let mut segments = [None::<u16>; crate::pci_segments::MAX_SEGMENTS];
+    // ADR-0322: each function's quiet state, isolation path and requester
+    // aliasing, read through the kernel's read-only configuration reader.
+    let config = ecam.map(|summary| KernelPciConfig::new(hhdm, memmap, summary));
+    let mut readiness = ReadinessTally::default();
     let mut visit = |location: PciLocation| {
         if !segments.iter().flatten().any(|segment| *segment == location.segment)
             && let Some(slot) = segments.iter_mut().find(|slot| slot.is_none())
         {
             *slot = Some(location.segment);
         }
-        let claim = isolation_claim(backend, table.as_ref(), location.segment, location.bus, location.device, location.function);
+        let (claim, group) =
+            isolation_claim(backend, table.as_ref(), location.segment, location.bus, location.device, location.function);
+        let ready = config.as_ref().map(|config| {
+            dma_readiness(config, location, match &group {
+                IsolationGroup::Dmar(group) => FirmwareGroup::Dmar(group),
+                IsolationGroup::Ivrs(group) => FirmwareGroup::Ivrs(group),
+                IsolationGroup::None => FirmwareGroup::None,
+            })
+        });
+        readiness.record(ready.as_ref());
         let live = claim
             .register_base()
             .and_then(|base| detection.live_unit(location.segment, base))
@@ -1858,7 +1886,7 @@ fn report_isolation_map(
                 }
             }
             serial::write_fmt(format_args!(
-                "WOLFOS_DMA_ISOLATION bdf={:04x}:{:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} permits=0\n",
+                "WOLFOS_DMA_ISOLATION bdf={:04x}:{:02x}:{:02x}.{} claim={} unit={:#x} group_complete={} members={} unit_verified={} translating={} ir={} evidence={} first_missing={} quiesce={} bus_master={} path={} aliases={} permits=0\n",
                 location.segment,
                 location.bus,
                 location.device,
@@ -1872,6 +1900,10 @@ fn report_isolation_map(
                 u8::from(entry.interrupts_remapped),
                 core::str::from_utf8(&digits).unwrap_or("??????"),
                 entry.evidence.first_missing().unwrap_or("none"),
+                ready.map_or("not_read", |ready| ready.quiesce),
+                ready.map_or(0, |ready| u8::from(ready.bus_master)),
+                ready.map_or("not_read", |ready| ready.path),
+                ready.map_or("not_read", |ready| ready.aliases),
             ));
         }
         // No table is the kernel's at boot, so no function can be
@@ -1884,6 +1916,8 @@ fn report_isolation_map(
     // segment 0 through legacy access otherwise.
     match ecam {
         Some(summary) => {
+            // The reader's windows open one at a time; the scanner's are
+            // closed before each visit.
             let (regions, count) = segment_regions(summary);
             let mut reader = ecam_window::EcamWords { hhdm, entries: memmap, mcfg: summary };
             let result = crate::pci_segments::scan(&mut reader, &regions[..count], |function| {
@@ -1926,7 +1960,64 @@ fn report_isolation_map(
         tally.domain_attached,
         tally.permits,
     ));
+    if config.as_ref().is_some_and(|config| config.rolled_back()) {
+        serial::write_line("WOLFOS_DMA_READINESS_ERROR mapping_rollback dma=0");
+        return false;
+    }
+    serial::write_fmt(format_args!(
+        "WOLFOS_DMA_READINESS functions={} read={} quiesced={} bus_master={} interrupts_unmasked={} pending={} unreadable={} paths_isolating={} paths_refused={} paths_not_run={} phantom={} whole_groups={} dma=0\n",
+        tally.functions,
+        readiness.read,
+        readiness.quiesced,
+        readiness.bus_master,
+        readiness.interrupts,
+        readiness.pending,
+        readiness.unreadable,
+        readiness.isolating,
+        readiness.refused,
+        readiness.not_run,
+        readiness.phantom,
+        readiness.whole_groups,
+    ));
     true
+}
+
+/// Counts over every function's readiness audit (ADR-0322).
+#[derive(Default)]
+struct ReadinessTally {
+    read: u32,
+    quiesced: u32,
+    bus_master: u32,
+    interrupts: u32,
+    pending: u32,
+    unreadable: u32,
+    isolating: u32,
+    refused: u32,
+    not_run: u32,
+    phantom: u32,
+    whole_groups: u32,
+}
+
+impl ReadinessTally {
+    fn record(&mut self, ready: Option<&crate::driver_security::kernel_pci_config::Readiness>) {
+        let Some(ready) = ready else { return };
+        self.read += 1;
+        match ready.quiesce {
+            "quiesced" => self.quiesced += 1,
+            "bus_master" => {}
+            "interrupts" => self.interrupts += 1,
+            "pending" => self.pending += 1,
+            _ => self.unreadable += 1,
+        }
+        self.bus_master += u32::from(ready.bus_master);
+        match ready.path {
+            "isolating" => self.isolating += 1,
+            "not_run" => self.not_run += 1,
+            _ => self.refused += 1,
+        }
+        self.phantom += u32::from(ready.aliases == "phantom_functions");
+        self.whole_groups += u32::from(ready.whole_group);
+    }
 }
 
 /// The scanner's regions: every MCFG allocation, and how many there are.

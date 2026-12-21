@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 
 #[path = "driver_release.rs"]
 pub(crate) mod driver_release;
-#[allow(dead_code)]
 #[path = "driver_lifecycle.rs"]
 pub(crate) mod driver_lifecycle;
 #[path = "driver_admission.rs"]
@@ -26,19 +25,15 @@ mod dma_protection;
 #[cfg(test)]
 #[path = "acpi_tables.rs"]
 mod acpi_tables;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "iommu_backend.rs"]
 mod iommu_backend;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "vtd_ir.rs"]
 mod vtd_ir;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "amdvi_ir.rs"]
 mod amdvi_ir;
-#[allow(dead_code)]
 #[cfg(test)]
 #[path = "ioapic_rte.rs"]
 mod ioapic_rte;
@@ -526,7 +521,6 @@ pub(crate) const HOST_TEST_IDENTITY: PciIdentity = PciIdentity::from_config_word
 /// identity. Authorization ties selection, package, release token, PCI
 /// location/BDF and DMA domain proof to this one binding, so evidence
 /// produced for one device/package cannot be replayed for another.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceBinding {
     hardware: PciIdentity,
@@ -598,7 +592,6 @@ impl DeviceBinding {
 /// and no loader is wired in. Unused by the kernel bin until that
 /// lifecycle exists, hence the staged-API dead-code allowance (same
 /// pattern as the display catalog).
-#[allow(dead_code)]
 pub fn authorize_selected_driver<const N: usize>(
     registry: &[TrustedDriver],
     binding: &DeviceBinding,
@@ -616,7 +609,6 @@ pub fn authorize_selected_driver<const N: usize>(
 /// Runs every gate of [`authorize_selected_driver`] and returns the
 /// sealed admission the driver supervisor needs to load or restart this
 /// driver on this device (ADR-0159).
-#[allow(dead_code)]
 pub(crate) fn admit_selected_driver<const N: usize>(
     registry: &[TrustedDriver],
     binding: &DeviceBinding,
@@ -964,7 +956,6 @@ impl DmaIsolationEvidence {
     }
 
     /// The function this evidence was measured for, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn measured_for(self) -> Option<PciLocation> {
         self.subject
     }
@@ -1281,7 +1272,6 @@ mod dma_proof {
     /// owner, segment/domain from the claim, ledger instance and lease
     /// generation captured for stale/replay rejection at authorize
     /// time). Fields are private; `collect` is the only constructor.
-    #[allow(dead_code)]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DmaProofBundle {
         location: PciLocation,
@@ -1378,19 +1368,16 @@ pub(crate) use dma_proof::DmaProofBundle;
 /// In-subtree DMA validator: mints proof bundles from audit
 /// readbacks over live translation tables. Staged API — no
 /// production caller exists yet, so DMA stays denied.
-#[allow(dead_code)]
 #[path = "driver_security/dma_validator.rs"]
 mod dma_validator;
 
 /// Measured isolation-group audit feeding `dma_validator`
 /// (ADR-0120). Staged with it: no production caller, DMA denied.
-#[allow(dead_code)]
 #[path = "driver_security/group_audit.rs"]
 mod group_audit;
 /// Supervisor readback of a driver's configured registers through the
 /// function's own memory BAR (ADR-0192). No production caller: no
 /// driver loads without keys and DMA isolation evidence.
-#[allow(dead_code)]
 #[path = "driver_security/register_readback.rs"]
 mod register_readback;
 #[cfg(feature = "qemu-iommu-smoke")]
@@ -1399,7 +1386,6 @@ pub(crate) use register_readback::qemu_edu_readback;
 pub(crate) use register_readback::MmioRead32;
 /// Measured presence of a driver's PCI function (ADR-0194). No production
 /// caller: no driver loads without keys and DMA isolation evidence.
-#[allow(dead_code)]
 #[path = "driver_security/function_presence.rs"]
 mod function_presence;
 #[cfg(feature = "qemu-iommu-smoke")]
@@ -1408,7 +1394,6 @@ pub(crate) use function_presence::{qemu_edu_presence, FunctionPresence};
 /// PCIe capability walk and ACS path policy (ADR-0126). Pure and
 /// read-only; no production caller and no ECAM reader yet, so the
 /// group audit still refuses every device behind a bridge.
-#[allow(dead_code)]
 #[path = "driver_security/pcie_acs.rs"]
 pub(crate) mod pcie_acs;
 

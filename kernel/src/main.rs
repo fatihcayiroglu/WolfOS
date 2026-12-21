@@ -253,13 +253,9 @@ mod cpu_identity;
 mod pmm;
 mod pmm_bitmap_scan;
 mod pmm_layout;
-#[allow(dead_code)]
 mod dma_protection;
-#[allow(dead_code)]
 mod iommu_backend;
-#[allow(dead_code)]
 mod vtd_ir;
-#[allow(dead_code)]
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]

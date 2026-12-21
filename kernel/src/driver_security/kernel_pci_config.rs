@@ -16,8 +16,9 @@ use core::cell::Cell;
 use limine::memmap::Entry;
 
 use super::group_audit::{
-    audit_function_path, function_removal, phantom_state, port_slot_evidence, FunctionRemoval, PathRefusal,
-    PciConfigRead,
+    audit_function_path, audit_member_paths, audit_requester_aliases, function_removal, phantom_state,
+    port_slot_evidence, quiesce_state, bus_master_state, BusMasterState, FirmwareIsolationGroup, FunctionRemoval,
+    GroupAuditRefusal, PathRefusal, PciConfigRead, QuiesceState,
 };
 use super::pcie_acs::{AcsRefusal, LinkActivity, PhantomFunctions, SlotEvidence, SlotPresence};
 use super::{pci_capabilities, PciLocation};
@@ -54,10 +55,27 @@ impl PciConfigRead for KernelPciConfig<'_> {
     type Port = MappedFunction;
 
     fn read_u32(&self, segment: u16, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-        // Legacy mechanism #1 reaches segment 0 only; anything else
-        // reads as absent, which the audit refuses.
-        if segment != 0 || device >= 32 || function >= 8 || offset & 3 != 0 {
+        if device >= 32 || function >= 8 || offset & 3 != 0 {
             return u32::MAX;
+        }
+        // Legacy mechanism #1 reaches segment 0 only. Any other segment is
+        // read through its own ECAM window (ADR-0321); a window that cannot
+        // be opened reads as absent, which every audit refuses.
+        if segment != 0 {
+            use super::pcie_acs::ExtConfigRead;
+            if self.rollback.get() {
+                return u32::MAX;
+            }
+            return match ecam_window::with_function(self.hhdm, self.entries, self.mcfg, segment, bus, device, function, |window| {
+                window.read_u32(u16::from(offset))
+            }) {
+                Ok(value) => value,
+                Err(EcamError::Rollback) => {
+                    self.rollback.set(true);
+                    u32::MAX
+                }
+                Err(_) => u32::MAX,
+            };
         }
         pci::legacy_read_u32(PciAddress { bus, device, function }, offset)
     }
@@ -84,6 +102,84 @@ impl PciConfigRead for KernelPciConfig<'_> {
             Err(_) => None,
         }
     }
+}
+
+/// What one function's DMA readiness audit read at boot (ADR-0322), as
+/// labels for the boot report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Readiness {
+    /// Quiet state: `quiesced`, `bus_master`, `interrupts`, `pending` or
+    /// `unreadable`.
+    pub quiesce: &'static str,
+    /// Bus mastering reads enabled: the function can issue DMA now.
+    pub bus_master: bool,
+    /// The isolation path, from the function's complete firmware group or
+    /// the function alone, up through every port above it: `isolating`,
+    /// a refusal, or `not_run` on a segment other than 0, whose bridges
+    /// are not scanned at boot.
+    pub path: &'static str,
+    /// Requester aliasing: `ok`, `phantom_functions` or `unreadable`.
+    pub aliases: &'static str,
+    /// The firmware group was complete and audited whole.
+    pub whole_group: bool,
+}
+
+/// The firmware group a function's claiming unit enumerates, if any.
+#[derive(Clone, Copy)]
+pub(crate) enum FirmwareGroup<'a> {
+    Dmar(&'a crate::acpi_tables::DmarIsolationGroup),
+    Ivrs(&'a crate::acpi_tables::IvrsIsolationGroup),
+    None,
+}
+
+fn path_label(result: Result<(), PathRefusal>) -> &'static str {
+    match result {
+        Ok(()) => "isolating",
+        Err(PathRefusal::TooManyBridges) => "too_many_bridges",
+        Err(PathRefusal::TooDeep) => "too_deep",
+        Err(PathRefusal::CardBus) => "cardbus",
+        Err(PathRefusal::Malformed) => "malformed",
+        Err(PathRefusal::PortUnreachable) => "port_unreachable",
+        Err(PathRefusal::Port(_)) => "port_acs",
+        Err(PathRefusal::PeerOutsideGroup) => "peer_outside_group",
+    }
+}
+
+/// Read one function's DMA readiness without writing anything
+/// (ADR-0322): its quiet state, its isolation path and its requester
+/// aliasing. This measures the hardware the binding gate's group
+/// evidence would rest on; it is not that evidence, which only a group
+/// audit under OS-enabled units can mint, so DMA stays denied.
+pub(crate) fn dma_readiness(config: &KernelPciConfig<'_>, location: PciLocation, group: FirmwareGroup<'_>) -> Readiness {
+    let PciLocation { segment, bus, device, function } = location;
+    let quiesce = match quiesce_state(config, segment, bus, device, function) {
+        QuiesceState::Quiesced => "quiesced",
+        QuiesceState::BusMasterEnabled => "bus_master",
+        QuiesceState::InterruptsUnmasked => "interrupts",
+        QuiesceState::TransactionsPending => "pending",
+        QuiesceState::Unreadable => "unreadable",
+    };
+    let bus_master = matches!(bus_master_state(config, segment, bus, device, function), BusMasterState::Enabled);
+    let group = match group {
+        FirmwareGroup::Dmar(group) => Some(FirmwareIsolationGroup::from_dmar(group)),
+        FirmwareGroup::Ivrs(group) => Some(FirmwareIsolationGroup::from_ivrs(group)),
+        FirmwareGroup::None => None,
+    };
+    let whole_group = group.is_some_and(|group| group.is_complete());
+    let path = if segment != 0 {
+        "not_run"
+    } else {
+        path_label(match group {
+            Some(group) if group.is_complete() => audit_member_paths(&group, config),
+            _ => audit_function_path(segment, bus, device, function, config),
+        })
+    };
+    let aliases = match audit_requester_aliases(config, segment, bus, device, function) {
+        Ok(()) => "ok",
+        Err(GroupAuditRefusal::PhantomFunctionsEnabled) => "phantom_functions",
+        Err(_) => "unreadable",
+    };
+    Readiness { quiesce, bus_master, path, aliases, whole_group }
 }
 
 fn phantom_label(state: Result<PhantomFunctions, AcsRefusal>) -> &'static str {

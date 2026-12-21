@@ -181,7 +181,7 @@ pub(super) fn phantom_state(
 
 /// Refuse a member whose requests can use requester IDs other than
 /// its own. Read-only: Device Control is never written.
-fn audit_requester_aliases(
+pub(super) fn audit_requester_aliases(
     config: &impl PciConfigRead,
     segment: u16,
     bus: u8,
@@ -315,6 +315,11 @@ impl FirmwareIsolationGroup {
 
     fn members(&self) -> &[u16] {
         &self.members[..self.member_count]
+    }
+
+    /// The firmware enumerated the whole group.
+    pub(super) const fn is_complete(&self) -> bool {
+        self.complete
     }
 
     fn has_member(&self, id: u16) -> bool {
