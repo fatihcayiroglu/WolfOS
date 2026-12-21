@@ -63,14 +63,20 @@ pub struct Rect {
 pub enum Cull {
     None,
     /// Discard triangles that run clockwise on screen (y grows downwards).
+    /// Culling and depth testing serve 3D meshes: today the rasterizer
+    /// smoke and the host tests; the compositor draws flat quads.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     Clockwise,
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     CounterClockwise,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DepthTest {
     Off,
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     Less { write: bool },
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     LessEqual { write: bool },
 }
 
@@ -96,6 +102,7 @@ pub enum Blend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrap {
     Clamp,
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     Repeat,
 }
 
@@ -128,6 +135,7 @@ impl Texture<'_> {
         let pick = |t: i64, size: u32| {
             let texel = t.div_euclid(1 << UV_BITS);
             match self.wrap {
+                #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                 Wrap::Repeat => texel.rem_euclid(size as i64),
                 Wrap::Clamp => texel.clamp(0, size as i64 - 1),
             }
@@ -168,6 +176,8 @@ pub enum Error {
     InvalidSurface,
     ShortColor,
     ShortDepth,
+    /// A depth test without a depth buffer.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     MissingDepth,
     ScissorOutside,
     CoordinateRange,
@@ -176,6 +186,7 @@ pub enum Error {
     /// Fewer texture coordinates than vertices, or one out of range.
     UvRange,
     /// Fewer perspective weights than vertices, or a zero one.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     WRange,
 }
 
@@ -214,6 +225,7 @@ impl Surface<'_> {
         }
         match (&self.depth, state.depth) {
             (Some(depth), _) if depth.len() < needed => return Err(Error::ShortDepth),
+            #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
             (None, DepthTest::Less { .. } | DepthTest::LessEqual { .. }) => {
                 return Err(Error::MissingDepth);
             }
@@ -283,7 +295,9 @@ fn visit(
     let [mut a, mut b, c] = *triangle;
     let mut area = edge(&a, &b, c.x as i64, c.y as i64);
     match cull {
+        #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
         Cull::Clockwise if area > 0 => return,
+        #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
         Cull::CounterClockwise if area < 0 => return,
         _ => {}
     }
@@ -348,6 +362,7 @@ fn visit(
 
 /// Every pixel of one triangle, with interpolated depth and colour, before
 /// any depth test. For callers that do their own blending, and for tests.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 pub fn fragments(
     width: u32,
     height: u32,
@@ -383,6 +398,7 @@ pub fn fragments(
 
 /// Draw indexed triangles. Every index and vertex is checked before the
 /// first write, so a rejected mesh changes nothing.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 pub fn draw(
     surface: &mut Surface<'_>,
     state: &State,
@@ -443,6 +459,7 @@ pub fn draw_textured(
 /// same texel on every CPU. With equal `w` it is exactly `draw_textured`.
 /// The texel is multiplied by the vertex colour as there; colour and
 /// depth stay screen-space linear, as in `draw`.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
 pub fn draw_textured_perspective(
     surface: &mut Surface<'_>,
     state: &State,
@@ -516,11 +533,14 @@ fn raster(
                 let at = fragment.y as usize * pitch + fragment.x as usize;
                 let (pass, write) = match (state.depth, surface.depth.as_deref()) {
                     (DepthTest::Off, _) => (true, false),
+                    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                     (DepthTest::Less { write }, Some(depth)) => (fragment.z < depth[at], write),
+                    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                     (DepthTest::LessEqual { write }, Some(depth)) => {
                         (fragment.z <= depth[at], write)
                     }
                     // Checked before drawing.
+                    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
                     (_, None) => (false, false),
                 };
                 if !pass {
@@ -545,25 +565,37 @@ fn raster(
 
 /// A fixed scene used as cross-platform evidence: the host tests and the
 /// emulator smoke both render it and must both produce these checksums.
+#[cfg(any(test, feature = "qemu-stdvga-raster-smoke", feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 pub mod scene {
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     use super::{Blend, Cull, DepthTest, Error, Rect, State, Stats, Surface, Vertex};
 
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const WIDTH: u32 = 256;
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const HEIGHT: u32 = 160;
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const PIXELS: usize = (WIDTH * HEIGHT) as usize;
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const CLEAR_COLOR: u32 = 0xff10_1820;
     /// FNV-1a 64 of the colour buffer: row-major, little-endian pixels.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const COLOR_FNV: u64 = 0x73f2_d32d_4391_e05c;
     /// FNV-1a 64 of the depth buffer: row-major, little-endian values.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const DEPTH_FNV: u64 = 0x0cab_2ba4_4925_c7fd;
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const COVERED: u64 = 31_884;
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const WRITTEN: u64 = 26_596;
 
     /// Coordinates in 1/16 pixel, deliberately off the pixel grid.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     const fn v(x: i32, y: i32, z: u16, color: u32) -> Vertex {
         Vertex { x, y, z, color }
     }
 
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub const VERTICES: [Vertex; 12] = [
         // Gouraud triangle sloping away from the viewer.
         v(83, 77, 1_000, 0xffff_2010),
@@ -584,6 +616,7 @@ pub mod scene {
         v(3_000, 1_000, 100, 0xffff_ffff),
     ];
 
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     const PASSES: [(State, &[[u16; 3]]); 2] = [
         (
             State {
@@ -617,6 +650,7 @@ pub mod scene {
 
     /// Clear `color` and `depth` (each at least `PIXELS` long, pitch
     /// `WIDTH`) and draw the scene.
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub fn render(color: &mut [u32], depth: &mut [u16]) -> Result<Stats, Error> {
         if color.len() < PIXELS {
             return Err(Error::ShortColor);
@@ -657,6 +691,7 @@ pub mod scene {
         }
     }
 
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub fn color_fnv(color: &[u32]) -> u64 {
         let mut hash = Fnv::new();
         color
@@ -665,6 +700,7 @@ pub mod scene {
         hash.0
     }
 
+    #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
     pub fn depth_fnv(depth: &[u16]) -> u64 {
         let mut hash = Fnv::new();
         depth.iter().for_each(|z| hash.bytes(&z.to_le_bytes()));

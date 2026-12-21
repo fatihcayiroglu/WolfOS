@@ -386,6 +386,13 @@ ps2-graphics-edit-smoke:
 	$(MAKE) iso FLAVOR=ps2-graphics-edit
 	python3 scripts/ps2_graphics_smoke.py $(OUT)/wolfos-ps2-graphics-edit.iso --edit-mode
 
+# The normal boot's desktop: PS/2 keyboard and mouse over QMP, a
+# screendump, then poweroff (ADR-0328).
+.PHONY: desktop-session-smoke
+desktop-session-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: ps2-desktop-terminal-smoke
 ps2-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=ps2-desktop-terminal
@@ -1261,7 +1268,13 @@ test:
 	rustc --edition=2024 --test kernel/src/ps2_set1_hid.rs -o $(OUT)/ps2_set1_hid_tests
 	$(OUT)/ps2_set1_hid_tests --skip hid_keymap::
 	rustc --edition=2024 --test kernel/src/terminal_window.rs -o $(OUT)/terminal_window_tests
-	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render::
+	$(OUT)/terminal_window_tests --skip desktop_input:: --skip hid_keymap:: --skip terminal_render:: --skip desktop_shell::
+	rustc --edition=2024 --test kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
+	$(OUT)/desktop_shell_tests
+	rustc --edition=2024 --test kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
+	$(OUT)/desktop_cursor_tests
+	rustc --edition=2024 --test kernel/src/ps2_mouse.rs -o $(OUT)/ps2_mouse_tests
+	$(OUT)/ps2_mouse_tests
 	rustc --edition=2024 --test kernel/src/desktop_terminal_live.rs -o $(OUT)/desktop_terminal_live_tests
 	$(OUT)/desktop_terminal_live_tests --skip ps2_set1_hid:: --skip terminal_window:: --skip usb_boot_hid::
 	rustc --edition=2024 --test kernel/src/usb_boot_hid.rs -o $(OUT)/usb_boot_hid_tests
@@ -1317,6 +1330,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_session_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v

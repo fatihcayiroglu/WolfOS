@@ -1,0 +1,356 @@
+//! WolfDesktop on the normal boot (ADR-0328): after WOLFOS_BOOT_OK the
+//! kernel shows the desktop, a status bar and the WolfShell terminal
+//! window, in the boot framebuffer and takes the PS/2 keyboard (IRQ1) and,
+//! when the controller has one, the PS/2 mouse (IRQ12) as its input.
+//!
+//! Composition, routing, the shell and the arrow are the host-tested
+//! modules this file only connects: `terminal_window::desk`,
+//! `desktop_shell`, `ps2_set1_hid`, `ps2_mouse` and `desktop_cursor`. This
+//! file owns the framebuffer copy, the input loop and the shell's actions.
+//!
+//! Boot CPU only. Nothing here maps memory, starts a driver or touches
+//! DMA; the framebuffer is the one Limine mapped, written with volatile
+//! stores inside bounds checked once at the start.
+
+use crate::desktop_cursor as cursor;
+use crate::desktop_shell::{Action, Facts, KeyLayout};
+use crate::ps2_set1_hid::Set1;
+use crate::terminal_window::desk::{self, Desk, Outcome};
+use crate::{acpi_walk, ps2_irq, ps2_mouse, serial};
+
+/// What the shell's facts are read from, fixed at boot.
+pub struct Boot {
+    pub framebuffer: *mut u8,
+    pub width: u64,
+    pub height: u64,
+    pub pitch: u64,
+    pub shifts: (u8, u8, u8),
+    pub cpus: usize,
+    pub pci: crate::pci::PciSummary,
+    pub power: Option<acpi_walk::PowerPlan>,
+}
+
+struct Buffers {
+    screen: [u32; desk::SCREEN_PIXELS],
+    status: [u32; desk::STATUS_PIXELS],
+    terminal: [u32; desk::TERMINAL_PIXELS],
+}
+
+static mut BUFFERS: Buffers = Buffers {
+    screen: [0; desk::SCREEN_PIXELS],
+    status: [0; desk::STATUS_PIXELS],
+    terminal: [0; desk::TERMINAL_PIXELS],
+};
+
+/// The framebuffer region the desktop is shown in, checked once.
+struct Shown {
+    framebuffer: *mut u32,
+    stride: usize,
+    /// The desktop's corner on the screen, centred.
+    x0: usize,
+    y0: usize,
+    width: u32,
+    height: u32,
+    /// The arrow's tip, in desktop pixels.
+    pointer: (u32, u32),
+    /// Whether the arrow is drawn: only with a working mouse.
+    arrow: bool,
+}
+
+impl Shown {
+    /// Copy one area of the composed desktop out, the arrow over it.
+    fn show(&self, screen: &[u32], (x, y, width, height): cursor::Area) {
+        let (px, py) = self.pointer;
+        for row in y..y + height {
+            let line = (self.y0 + row as usize) * self.stride + self.x0;
+            for col in x..x + width {
+                let beneath = screen[(row * self.width + col) as usize];
+                let pixel = if self.arrow { cursor::shown(px, py, col, row, beneath) } else { beneath };
+                // SAFETY: `open` checked that the desktop at (x0, y0) lies
+                // inside the mapped, 4-byte aligned framebuffer, and every
+                // area shown lies inside the desktop.
+                unsafe { self.framebuffer.add(line + col as usize).write_volatile(pixel) };
+            }
+        }
+    }
+
+    fn show_rect(&self, screen: &[u32], rect: Option<crate::gfx_raster::Rect>) {
+        if let Some(r) = rect {
+            self.show(screen, (r.x, r.y, r.width, r.height));
+        }
+    }
+
+    fn arrow_area(&self) -> Option<cursor::Area> {
+        self.arrow.then(|| cursor::area(self.pointer.0, self.pointer.1, self.width, self.height)).flatten()
+    }
+
+    /// Put the arrow at `to`, repainting where it was and where it is.
+    fn move_arrow(&mut self, screen: &[u32], to: (u32, u32)) {
+        if !self.arrow || to == self.pointer {
+            return;
+        }
+        let before = self.arrow_area();
+        self.pointer = to;
+        let after = self.arrow_area();
+        match (before, after) {
+            (Some(a), Some(b)) if cursor::overlap(a, b) => self.show(screen, cursor::union(a, b)),
+            _ => {
+                for area in [before, after].into_iter().flatten() {
+                    self.show(screen, area);
+                }
+            }
+        }
+    }
+
+    /// Fill the framebuffer outside the desktop once.
+    fn surround(&self, fb_width: usize, fb_height: usize) {
+        for row in 0..fb_height {
+            for col in 0..fb_width {
+                let inside = (self.x0..self.x0 + self.width as usize).contains(&col)
+                    && (self.y0..self.y0 + self.height as usize).contains(&row);
+                if !inside {
+                    // SAFETY: inside the checked framebuffer, as in `show`.
+                    unsafe { self.framebuffer.add(row * self.stride + col).write_volatile(desk::BACKGROUND) };
+                }
+            }
+        }
+    }
+}
+
+fn facts(boot: &Boot) -> Facts {
+    let stats = crate::pmm::statistics();
+    Facts {
+        cpus: boot.cpus,
+        width: boot.width,
+        height: boot.height,
+        pci_devices: boot.pci.devices,
+        pci_displays: boot.pci.displays,
+        pci_networks: boot.pci.networks,
+        pci_storage: boot.pci.storage,
+        total_frames: stats.total_frames,
+        metadata_frames: stats.metadata_frames,
+        allocated_frames: stats.allocated_frames,
+        power_plan: boot.power.as_ref().is_some_and(|plan| plan.s5.is_some()),
+    }
+}
+
+/// Why the desktop can't be shown; the boot then halts as it always did.
+fn unavailable(reason: &str) -> ! {
+    serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={reason}\n"));
+    crate::halt_forever()
+}
+
+/// Whether to look for the mouse: the firmware's word on the 8042 when its
+/// FADT carries the flag, else a bounded probe.
+fn mouse(boot: &Boot) -> Result<(), &'static str> {
+    if boot.power.as_ref().and_then(|plan| plan.fadt.i8042()) == Some(false) {
+        return Err("no_8042");
+    }
+    ps2_mouse::enable()
+}
+
+enum Input {
+    Key(u8),
+    Mouse(u8),
+}
+
+/// The next byte from either port, sleeping until an IRQ brings one: the
+/// queues are checked with interrupts off, then `sti; hlt` together.
+fn next(keyboard: &mut bool, pointer: &mut bool) -> Input {
+    loop {
+        x86_64::instructions::interrupts::disable();
+        if *keyboard {
+            match ps2_irq::take() {
+                Ok(Some(byte)) => {
+                    x86_64::instructions::interrupts::enable();
+                    return Input::Key(byte);
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    *keyboard = false;
+                    serial::write_line("WOLFOS_DESKTOP_INPUT_LOST device=keyboard");
+                }
+            }
+        }
+        if *pointer {
+            match ps2_irq::take_aux() {
+                Ok(Some(byte)) => {
+                    x86_64::instructions::interrupts::enable();
+                    return Input::Mouse(byte);
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    *pointer = false;
+                    serial::write_line("WOLFOS_DESKTOP_INPUT_LOST device=mouse");
+                }
+            }
+        }
+        // With both stopped the desktop stays shown and the CPU sleeps.
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+}
+
+/// The input path's counts, said before the desktop stops or tries to.
+fn evidence(packets: &ps2_mouse::Packets) {
+    // Read both ports' counts with no handler running in between, so an
+    // IRQ that lands mid-read can't make its own count look unbalanced.
+    let ((irqs, eois, dropped, lost), (aux_irqs, aux_eois, aux_dropped, aux_lost)) =
+        x86_64::instructions::interrupts::without_interrupts(|| (ps2_irq::evidence(), ps2_irq::aux_evidence()));
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_INPUT keyboard_irqs={irqs} keyboard_eois={eois} keyboard_dropped={dropped} keyboard_lost={} mouse_irqs={aux_irqs} mouse_eois={aux_eois} mouse_dropped={aux_dropped} mouse_lost={} mouse_resync={} mouse_overflow={}\n",
+        u8::from(lost),
+        u8::from(aux_lost),
+        packets.dropped(),
+        packets.overflowed(),
+    ));
+}
+
+fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
+    if matches!(action, Action::Halt | Action::Poweroff | Action::Reboot) {
+        evidence(packets);
+    }
+    match action {
+        Action::None | Action::Layout(_) => {}
+        Action::Halt => {
+            serial::write_line("WOLFOS_DESKTOP_HALT");
+            crate::halt_forever();
+        }
+        Action::Poweroff => {
+            let reason = match boot.power.as_ref() {
+                Some(plan) => acpi_walk::enter_s5(plan),
+                None => "no_fadt",
+            };
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_POWEROFF_FAIL reason={reason}\n"));
+        }
+        Action::Reboot => {
+            let reason = match boot.power.as_ref() {
+                Some(plan) => acpi_walk::reset_through(&plan.fadt, |space, address, value| {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_ACPI_RESET revision={} space={} address={:#x} value={:#x}\n",
+                        plan.fadt.revision, space, address, value
+                    ));
+                    Ok(())
+                }),
+                None => "no_fadt",
+            };
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_REBOOT_FAIL reason={reason}\n"));
+        }
+    }
+}
+
+/// Show the desktop and run it; never returns.
+pub fn run(boot: Boot) -> ! {
+    let Some((width, height)) = desk::size(boot.width, boot.height) else {
+        unavailable("screen_too_small")
+    };
+    // The composed pixels are 0xAARRGGBB, written as they are.
+    if boot.shifts != (16, 8, 0) {
+        unavailable("pixel_format");
+    }
+    if boot.pitch % 4 != 0 || boot.pitch / 4 < boot.width || boot.framebuffer.is_null() || (boot.framebuffer as usize) % 4 != 0 {
+        unavailable("framebuffer");
+    }
+    // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
+    let buffers = unsafe { &mut *(&raw mut BUFFERS) };
+    let mut desk = match Desk::open(width, height, &mut buffers.status, &mut buffers.terminal) {
+        Ok(desk) => desk,
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
+            crate::halt_forever()
+        }
+    };
+    let screen = &mut buffers.screen[..(width * height) as usize];
+    let mut shown = Shown {
+        framebuffer: boot.framebuffer.cast::<u32>(),
+        stride: (boot.pitch / 4) as usize,
+        x0: ((boot.width - u64::from(width)) / 2) as usize,
+        y0: ((boot.height - u64::from(height)) / 2) as usize,
+        width,
+        height,
+        pointer: (width / 2, height / 2),
+        arrow: false,
+    };
+    // The mouse is set up while every PS/2 IRQ is still masked.
+    x86_64::instructions::interrupts::disable();
+    let found = mouse(&boot);
+    match found {
+        Ok(()) => ps2_irq::start_with_aux(),
+        Err(reason) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_UNAVAILABLE reason={reason}\n"));
+            ps2_irq::start();
+        }
+    }
+    shown.arrow = found.is_ok();
+    shown.surround(boot.width as usize, boot.height as usize);
+    match desk.start(facts(&boot), screen) {
+        Ok(area) => shown.show_rect(screen, area),
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_UNAVAILABLE reason={error}\n"));
+            crate::halt_forever()
+        }
+    }
+    let (tx, ty, _, _) = desk.window(desk::TERMINAL_ID).unwrap_or((0, 0, 0, 0));
+    serial::write_fmt(format_args!(
+        "WOLFOS_DESKTOP_READY width={} height={} at={},{} terminal={tx},{ty} keyboard=ps2-irq1 pointer={} layout={} focus={}\n",
+        width,
+        height,
+        shown.x0,
+        shown.y0,
+        if shown.arrow { "ps2-irq12" } else { "none" },
+        match desk.layout() {
+            KeyLayout::TurkishQ => "tr-q",
+            KeyLayout::Us => "us",
+        },
+        if desk.focused() == Some(desk::TERMINAL_ID) { "terminal" } else { "none" },
+    ));
+
+    let mut set1 = Set1::new();
+    let mut packets = ps2_mouse::Packets::new();
+    let mut held = 0u8;
+    let mut keyboard = true;
+    let mut pointer = shown.arrow;
+    let mut focus = desk.focused();
+    let mut terminal = desk.window(desk::TERMINAL_ID);
+    loop {
+        match next(&mut keyboard, &mut pointer) {
+            Input::Key(byte) => {
+                for event in set1.feed(byte).as_slice() {
+                    match desk.key(event.usage, event.down, || facts(&boot), screen) {
+                        Ok(Outcome { repaint, ran, action }) => {
+                            shown.show_rect(screen, repaint);
+                            if let Some(name) = ran {
+                                serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                            }
+                            act(action, &boot, &packets);
+                        }
+                        Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=key reason={error}\n")),
+                    }
+                }
+            }
+            Input::Mouse(byte) => {
+                let Some(motion) = packets.feed(byte) else { continue };
+                match desk.pointer(motion.dx, motion.dy, motion.buttons, &mut held, screen) {
+                    Ok(repaint) => {
+                        shown.show_rect(screen, repaint);
+                        let (x, y) = desk.pointer_at();
+                        shown.move_arrow(screen, (x as u32, y as u32));
+                    }
+                    Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
+                }
+            }
+        }
+        // Say what the pointer changed, for the QEMU acceptance step.
+        if desk.focused() != focus {
+            focus = desk.focused();
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_FOCUS window={}\n", focus.unwrap_or(0)));
+        }
+        // A drag is reported once, when its button is let go.
+        let now = desk.window(desk::TERMINAL_ID);
+        if held == 0 && now != terminal {
+            terminal = now;
+            if let Some((x, y, _, _)) = now {
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_MOVED window={} x={x} y={y}\n", desk::TERMINAL_ID));
+            }
+        }
+    }
+}

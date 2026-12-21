@@ -490,9 +490,12 @@ pub fn initialize() {
     }
     #[cfg(feature = "timer-smoke")]
     idt[crate::timer::TIMER_VECTOR].set_handler_fn(crate::timer::irq0);
-    // Only the dedicated QEMU BSP PS/2 IRQ experiment owns PIC IRQ1.
-    #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
+    // The PS/2 IRQ experiments and the normal boot's desktop own PIC IRQ1;
+    // the desktop owns IRQ12 for the mouse too.
+    #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
+    #[cfg(wolfos_desktop)]
+    idt[crate::ps2_irq::AUX_VECTOR].set_handler_fn(crate::ps2_irq::irq12);
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
     idt[crate::ps2_ioapic_route::SPURIOUS_VECTOR].set_handler_fn(crate::ps2_ioapic_route::spurious);

@@ -1235,7 +1235,7 @@ pub fn discover_qemu_amdvi(
 }
 
 /// Find and decode the one FADT the root table lists.
-#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell"))]
+#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 fn find_fadt(
     info: RsdpInfo,
     hhdm: u64,
@@ -1285,7 +1285,7 @@ fn find_fadt(
 
 /// What the kernel needs, read once from the FADT and DSDT, to power the
 /// machine off (S5) or reset it later without walking ACPI tables again.
-#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell"))]
+#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 #[derive(Clone, Copy, Debug)]
 pub struct PowerPlan {
     pub fadt: crate::acpi_power::Fadt,
@@ -1295,7 +1295,7 @@ pub struct PowerPlan {
 
 /// Read the FADT and `\_S5`, printing WOLFOS_ACPI_FADT_OK and
 /// WOLFOS_ACPI_S5_OK (or why `\_S5` is missing). Fails only without a FADT.
-#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell"))]
+#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn power_plan(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) -> Result<PowerPlan, &'static str> {
     use crate::acpi_power::{find_s5, ResetTarget};
 
@@ -1362,7 +1362,7 @@ pub fn power_off_smoke(info: RsdpInfo, hhdm: u64, memmap: &[&Entry]) {
 /// to the OS if firmware still owns it, then write SLP_TYP and SLP_EN to
 /// PM1a (and PM1b). Returns only if something stops it, with the reason; a
 /// working machine powers off.
-#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell"))]
+#[cfg(any(feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn enter_s5(plan: &PowerPlan) -> &'static str {
     use crate::acpi_power::{needs_acpi_enable, sleep_command, SCI_EN, SLP_EN};
     use x86_64::instructions::port::Port;
@@ -1428,7 +1428,7 @@ pub fn enter_s5(plan: &PowerPlan) -> &'static str {
 /// memory-space register is refused rather than mapped here. `announce`
 /// gets (space, address, value) right before the write and may refuse it.
 /// Returns only if the write did not reset the machine, with the reason.
-#[cfg(any(feature = "acpi-reset-smoke", feature = "serial-shell"))]
+#[cfg(any(feature = "acpi-reset-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn reset_through(
     fadt: &crate::acpi_power::Fadt,
     announce: impl FnOnce(u8, u64, u8) -> Result<(), &'static str>,

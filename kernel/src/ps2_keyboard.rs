@@ -1,7 +1,9 @@
 //! Bounded QEMU PS/2 set-1 keyboard input for an opt-in BSP polling demo.
 //! No IRQ registration, controller reprogramming, heap, DMA or device writes.
 //! This is NOT a production keyboard driver (USB/HID, layouts, hotplug absent).
+//! The normal boot's desktop uses only the checked read of either port.
 
+#[cfg(any(test, not(wolfos_desktop)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Character(u8),
@@ -9,8 +11,10 @@ pub enum Key {
     Backspace,
 }
 
+#[cfg(any(test, not(wolfos_desktop)))]
 const PAUSE_TAIL: [u8; 5] = [0x1d, 0x45, 0xe1, 0x9d, 0xc5];
 
+#[cfg(any(test, not(wolfos_desktop)))]
 pub struct Set1Decoder {
     left_shift: bool,
     right_shift: bool,
@@ -20,6 +24,7 @@ pub struct Set1Decoder {
     pause_offset: Option<usize>,
 }
 
+#[cfg(any(test, not(wolfos_desktop)))]
 impl Set1Decoder {
     pub const fn new() -> Self {
         Self {
@@ -127,6 +132,7 @@ impl Set1Decoder {
     }
 }
 
+#[cfg(any(test, not(wolfos_desktop)))]
 /// Classify a drained i8042 byte. AUX traffic is not keyboard input; a
 /// keyboard parity/timeout error is different: a make or break code may have
 /// been lost, so IRQ consumers must stop decoding the entire input session.
@@ -138,6 +144,29 @@ fn classify_scancode(status: u8, byte: u8) -> Result<Option<u8>, ()> {
         return Err(());
     }
     Ok(Some(byte))
+}
+
+/// Which i8042 port a byte came from.
+#[cfg(any(test, wolfos_desktop))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    Keyboard,
+    Aux,
+}
+
+/// Classify a drained byte for a consumer of both ports: each byte goes to
+/// its own port's session, and a parity or timeout error stops only that
+/// port's session, since one of its bytes may have been lost.
+#[cfg(any(test, wolfos_desktop))]
+fn classify_either(status: u8, byte: u8) -> Result<Option<(Port, u8)>, Port> {
+    if status & 0x01 == 0 {
+        return Ok(None);
+    }
+    let port = if status & 0x20 != 0 { Port::Aux } else { Port::Keyboard };
+    if status & 0xc0 != 0 {
+        return Err(port);
+    }
+    Ok(Some((port, byte)))
 }
 
 #[cfg(not(test))]
@@ -154,6 +183,7 @@ mod hardware {
     }
 
     /// Fetch at most one valid keyboard scan code from the 8042 output buffer.
+    #[cfg(not(wolfos_desktop))]
     /// Even error and AUX bytes are consumed to prevent stuck output-buffer
     /// status, but never interpreted as a key.
     pub fn read_scancode_checked() -> Result<Option<u8>, ()> {
@@ -167,19 +197,50 @@ mod hardware {
         super::classify_scancode(status, byte)
     }
 
+    /// Fetch at most one byte from either port, with the port it came
+    /// from; the mouse and the keyboard share the one output buffer.
+    #[cfg(wolfos_desktop)]
+    pub fn read_either_checked() -> Result<Option<(super::Port, u8)>, super::Port> {
+        // SAFETY: status port read is non-mutating.
+        let status = unsafe { read_port(0x64) };
+        if status & 0x01 == 0 {
+            return Ok(None);
+        }
+        // SAFETY: status indicated a buffered byte, which must be drained.
+        let byte = unsafe { read_port(0x60) };
+        super::classify_either(status, byte)
+    }
+
     // Preserve the original polling-demo interface; the IRQ path uses the
     // checked variant so corrupted keyboard bytes cannot be ignored.
+    #[cfg(not(wolfos_desktop))]
     pub fn read_scancode() -> Option<u8> {
         read_scancode_checked().ok().flatten()
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(wolfos_desktop)))]
 pub use hardware::{read_scancode, read_scancode_checked};
+#[cfg(all(not(test), wolfos_desktop))]
+pub use hardware::read_either_checked;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn either_port_bytes_go_to_their_own_session() {
+        assert_eq!(classify_either(0x00, 0x1e), Ok(None));
+        assert_eq!(classify_either(0x01, 0x1e), Ok(Some((Port::Keyboard, 0x1e))));
+        assert_eq!(classify_either(0x21, 0x09), Ok(Some((Port::Aux, 0x09))));
+        // Errors stop only the port the byte came from.
+        assert_eq!(classify_either(0x41, 0x1e), Err(Port::Keyboard));
+        assert_eq!(classify_either(0x81, 0x1e), Err(Port::Keyboard));
+        assert_eq!(classify_either(0x61, 0x09), Err(Port::Aux));
+        assert_eq!(classify_either(0xa1, 0x09), Err(Port::Aux));
+        // The keyboard-only reader still ignores mouse bytes.
+        assert_eq!(classify_scancode(0x21, 0x09), Ok(None));
+    }
 
     #[test]
     fn controller_error_classification_never_converts_corruption_to_keys() {

@@ -20,6 +20,8 @@ const ACPI_ENABLE: usize = 52;
 const PM1A_CNT_BLK: usize = 64;
 const PM1B_CNT_BLK: usize = 68;
 const PM1_CNT_LEN: usize = 89;
+/// IA-PC boot architecture flags, two bytes, defined from revision 3.
+const BOOT_ARCH: usize = 109;
 const FLAGS: usize = 112;
 const RESET_REG: usize = 116;
 const RESET_VALUE: usize = 128;
@@ -30,6 +32,11 @@ const GAS_LEN: usize = 12;
 
 /// FADT flag: the reset register is supported.
 pub const RESET_REG_SUP: u32 = 1 << 10;
+/// IA-PC boot architecture: an 8042 controller at ports 0x60 and 0x64.
+#[cfg(any(test, wolfos_desktop))]
+pub const BOOT_ARCH_8042: u16 = 1 << 1;
+/// The first FADT revision that defines `BOOT_ARCH_8042`.
+const BOOT_ARCH_8042_REVISION: u8 = 3;
 
 /// PM1 control register bits.
 pub const SCI_EN: u16 = 1 << 0;
@@ -101,6 +108,9 @@ pub struct Fadt {
     pub smi_cmd: u32,
     pub acpi_enable: u8,
     pub flags: u32,
+    /// IA-PC boot architecture flags, from a revision that defines the
+    /// 8042 bit; earlier tables say nothing either way.
+    pub boot_arch: Option<u16>,
     pub dsdt: u64,
     /// The reset register and the value to write, when the FADT has one
     /// and says it is supported.
@@ -167,12 +177,22 @@ pub fn parse_fadt(table: &[u8]) -> Result<Fadt, PowerError> {
         smi_cmd: u32_at(table, SMI_CMD).unwrap(),
         acpi_enable: table[ACPI_ENABLE],
         flags,
+        boot_arch: (table[8] >= BOOT_ARCH_8042_REVISION)
+            .then(|| u16::from_le_bytes([table[BOOT_ARCH], table[BOOT_ARCH + 1]])),
         dsdt,
         reset,
     })
 }
 
 impl Fadt {
+    /// Whether the firmware says an 8042 keyboard controller is present;
+    /// `None` when its FADT predates the flag. The desktop asks before it
+    /// looks for a PS/2 mouse.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn i8042(&self) -> Option<bool> {
+        self.boot_arch.map(|flags| flags & BOOT_ARCH_8042 != 0)
+    }
+
     /// Where and what to write to reset the machine.
     pub fn reset_target(&self) -> Result<(ResetTarget, u8), PowerError> {
         let (gas, value) = self.reset.ok_or(PowerError::NoResetRegister)?;
@@ -419,6 +439,27 @@ mod tests {
         assert_eq!(parse_fadt(&t).unwrap().pm1a_cnt, 0x604);
         t[PM1A_CNT_BLK..PM1A_CNT_BLK + 4].fill(0);
         assert_eq!(parse_fadt(&t), Err(PowerError::NoPm1a));
+    }
+
+    #[test]
+    fn the_8042_flag_is_read_only_where_it_is_defined() {
+        let mut t = qemu_fadt();
+        assert_eq!(parse_fadt(&t).unwrap().i8042(), Some(false));
+        t[BOOT_ARCH] = 0x02;
+        assert_eq!(parse_fadt(&t).unwrap().boot_arch, Some(0x0002));
+        assert_eq!(parse_fadt(&t).unwrap().i8042(), Some(true));
+        // Other boot flags don't count.
+        t[BOOT_ARCH] = 0x01;
+        t[BOOT_ARCH + 1] = 0x01;
+        assert_eq!(parse_fadt(&t).unwrap().i8042(), Some(false));
+        t[BOOT_ARCH] = 0x03;
+        t[8] = 3;
+        assert_eq!(parse_fadt(&t).unwrap().i8042(), Some(true));
+        // Revisions 1 and 2 don't define the bit: no answer either way.
+        for revision in [1, 2] {
+            t[8] = revision;
+            assert_eq!(parse_fadt(&t).unwrap().i8042(), None);
+        }
     }
 
     #[test]

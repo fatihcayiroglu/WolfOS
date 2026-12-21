@@ -211,6 +211,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    #[cfg(any(test, feature = "qemu-stdvga-terminal-smoke"))]
     pub fn new() -> Self {
         Self::default()
     }
@@ -285,6 +286,7 @@ fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor
 
 /// A fixed terminal session rendered frame by frame, published here so the
 /// emulator smoke and the host tests check the same image.
+#[cfg(any(test, feature = "qemu-stdvga-terminal-smoke"))]
 pub mod scene {
     use super::{CELL_H, CELL_W, Frame, Renderer, Target, Terminal};
 

@@ -18,11 +18,16 @@ mod hid_keymap;
 #[cfg(test)]
 #[path = "terminal_render.rs"]
 mod terminal_render;
+#[cfg(test)]
+#[path = "desktop_shell.rs"]
+mod desktop_shell;
 
 #[cfg(not(test))]
 use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
+#[cfg(all(not(test), wolfos_desktop))]
+use crate::desktop_shell;
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -77,10 +82,12 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         Ok(window)
     }
 
+    #[cfg(test)]
     pub fn id(&self) -> u32 {
         self.id
     }
 
+    #[cfg(test)]
     pub fn terminal(&self) -> &Terminal<COLS, ROWS> {
         &self.term
     }
@@ -154,6 +161,12 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
 /// window, a click away from the terminal and back, then a line typed on
 /// Turkish Q into a program that echoes it and answers. Every step is
 /// composed incrementally, the way a real desktop repaints.
+#[cfg(any(
+    test,
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke"
+))]
 pub mod scene {
     use super::TerminalWindow;
     use super::compositor::{Compositor, Error};
@@ -485,6 +498,594 @@ pub mod scene {
             return Err(SceneError::Read);
         }
         session.finish(screen)
+    }
+}
+
+/// The desktop the normal kernel shows after boot (ADR-0328): a status
+/// bar and the WolfShell terminal, both compositor windows, with keys
+/// routed by the desktop to the focused window and the terminal's bytes
+/// run by [`desktop_shell::Shell`]. Composed into a caller-owned screen;
+/// what changed comes back as one rectangle for scanout.
+#[cfg(any(test, wolfos_desktop))]
+pub mod desk {
+    use super::TerminalWindow;
+    use super::compositor::{Compositor, Error};
+    use super::desktop_input::{Event, RouteError, Router};
+    use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
+    use super::gfx_raster::{Rect, Surface};
+    use super::hid_keymap::Layout;
+
+    /// The desktop never grows past this; a larger screen shows it centred.
+    pub const MAX_WIDTH: u32 = 800;
+    pub const MAX_HEIGHT: u32 = 600;
+    /// Smallest screen the desktop fits on.
+    pub const MIN_WIDTH: u32 = 640;
+    pub const MIN_HEIGHT: u32 = 480;
+    pub const SCREEN_PIXELS: usize = (MAX_WIDTH * MAX_HEIGHT) as usize;
+    pub const BACKGROUND: u32 = 0xff1b_2433;
+
+    pub const STATUS_ID: u32 = 1;
+    pub const TERMINAL_ID: u32 = 2;
+    pub const COLS: usize = 100;
+    pub const ROWS: usize = 40;
+    pub type Term = TerminalWindow<COLS, ROWS>;
+    pub type Status = TerminalWindow<COLS, 2>;
+    pub const TERMINAL_PIXELS: usize = Term::PIXELS;
+    pub const STATUS_PIXELS: usize = Status::PIXELS;
+    /// Left GUI: held while dragging moves a window.
+    const MOVE_KEY: u32 = 0xe3;
+
+    #[derive(Debug)]
+    pub enum DeskError {
+        Compositor(Error),
+        Route(RouteError),
+        /// The screen is smaller than `MIN_WIDTH` x `MIN_HEIGHT`.
+        Screen,
+    }
+
+    impl core::fmt::Display for DeskError {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Compositor(error) => write!(f, "compositor_{error:?}"),
+                Self::Route(error) => write!(f, "route_{error:?}"),
+                Self::Screen => f.write_str("screen"),
+            }
+        }
+    }
+
+    impl From<Error> for DeskError {
+        fn from(error: Error) -> Self {
+            Self::Compositor(error)
+        }
+    }
+
+    impl From<RouteError> for DeskError {
+        fn from(error: RouteError) -> Self {
+            Self::Route(error)
+        }
+    }
+
+    /// What one input did.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Outcome {
+        /// The part of the screen that changed, to show.
+        pub repaint: Option<Rect>,
+        /// The command the shell ran, by name.
+        pub ran: Option<&'static str>,
+        /// What the kernel must do now.
+        pub action: Action,
+    }
+
+    pub struct Desk<'a> {
+        desktop: Compositor<'a, 4>,
+        status: Status,
+        term: Term,
+        router: Router,
+        shell: Shell,
+        width: u32,
+        height: u32,
+        layout: KeyLayout,
+    }
+
+    /// The desktop's size on a `width` x `height` screen.
+    pub const fn size(width: u64, height: u64) -> Option<(u32, u32)> {
+        if width < MIN_WIDTH as u64 || height < MIN_HEIGHT as u64 {
+            return None;
+        }
+        let w = if width > MAX_WIDTH as u64 { MAX_WIDTH } else { width as u32 };
+        let h = if height > MAX_HEIGHT as u64 { MAX_HEIGHT } else { height as u32 };
+        Some((w, h))
+    }
+
+    impl<'a> Desk<'a> {
+        /// The status bar at the top and the terminal centred below it,
+        /// the terminal focused. Nothing is composed yet.
+        pub fn open(
+            width: u32,
+            height: u32,
+            status: &'a mut [u32],
+            terminal: &'a mut [u32],
+        ) -> Result<Self, DeskError> {
+            if size(width.into(), height.into()) != Some((width, height)) {
+                return Err(DeskError::Screen);
+            }
+            let mut desktop = Compositor::<4>::new(width, height, BACKGROUND)?;
+            let sx = ((width - Status::WIDTH) / 2) as i32;
+            let status = Status::open(&mut desktop, STATUS_ID, sx, 4, status, Layout::Us)?;
+            let tx = ((width - Term::WIDTH) / 2) as i32;
+            let below = 4 + Status::HEIGHT + 8;
+            let ty = (below + (height - below - Term::HEIGHT) / 2) as i32;
+            let term = Term::open(&mut desktop, TERMINAL_ID, tx, ty, terminal, Layout::TurkishQ)?;
+            desktop.focus(TERMINAL_ID)?;
+            Ok(Self {
+                desktop,
+                status,
+                term,
+                router: Router::new(MOVE_KEY),
+                shell: Shell::new(),
+                width,
+                height,
+                layout: KeyLayout::TurkishQ,
+            })
+        }
+
+        /// Where the pointer's tip is.
+        pub fn pointer_at(&self) -> (i32, i32) {
+            self.router.pointer()
+        }
+
+        /// A window's corner and size, if it is open.
+        pub fn window(&self, id: u32) -> Option<(i32, i32, u32, u32)> {
+            self.desktop.bounds(id).ok()
+        }
+
+        #[cfg(test)]
+        pub fn terminal(&self) -> &super::terminal::Terminal<COLS, ROWS> {
+            self.term.terminal()
+        }
+
+        #[cfg(test)]
+        pub fn status(&self) -> &super::terminal::Terminal<COLS, 2> {
+            self.status.terminal()
+        }
+
+        /// The window keys go to.
+        pub fn focused(&self) -> Option<u32> {
+            self.desktop.focused()
+        }
+
+        pub const fn layout(&self) -> KeyLayout {
+            self.layout
+        }
+
+        /// Banner, prompt and status line, composed in full.
+        pub fn start(&mut self, facts: Facts, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            let reply = self.shell.start();
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            self.show_status(&facts)?;
+            let (x, y) = ((self.width / 2) as i32, (self.height / 2) as i32);
+            self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
+            self.desktop.damage_all();
+            self.compose(screen)
+        }
+
+        /// Repaint what changed into `screen` (`width` x `height`, no
+        /// padding) and say where.
+        pub fn compose(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            let pixels = (self.width * self.height) as usize;
+            let mut target = Surface {
+                width: self.width,
+                height: self.height,
+                pitch: self.width,
+                color: screen.get_mut(..pixels).ok_or(Error::InvalidImage)?,
+                depth: None,
+            };
+            Ok(self.desktop.compose(&mut target)?.map(|repaint| repaint.area))
+        }
+
+        /// One press or release of a USB HID keyboard usage. `facts` is
+        /// read only if a command runs.
+        pub fn key(
+            &mut self,
+            usage: u16,
+            down: bool,
+            facts: impl FnOnce() -> Facts,
+            screen: &mut [u32],
+        ) -> Result<Outcome, DeskError> {
+            let delivery = self.router.handle(
+                &mut self.desktop,
+                Event::Key { code: u32::from(usage), down },
+            )?;
+            let mut ran = None;
+            let mut action = Action::None;
+            if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
+                let mut seen = None;
+                let reply: Reply = self.shell.input(bytes.as_bytes(), || {
+                    let read = facts();
+                    seen = Some(read);
+                    read
+                });
+                self.term.write(&mut self.desktop, reply.as_bytes())?;
+                ran = reply.ran;
+                action = reply.action;
+                if let Action::Layout(layout) = action {
+                    self.layout = layout;
+                    self.term.keymap().set_layout(match layout {
+                        KeyLayout::Us => Layout::Us,
+                        KeyLayout::TurkishQ => Layout::TurkishQ,
+                    });
+                }
+                if let Some(read) = seen {
+                    self.show_status(&read)?;
+                }
+            }
+            Ok(Outcome { repaint: self.compose(screen)?, ran, action })
+        }
+
+        /// One relative pointer movement and the buttons now held: a press
+        /// on a window raises and focuses it, a drag with Left GUI held
+        /// moves it.
+        pub fn pointer(
+            &mut self,
+            dx: i32,
+            dy: i32,
+            buttons: u8,
+            held: &mut u8,
+            screen: &mut [u32],
+        ) -> Result<Option<Rect>, DeskError> {
+            if dx != 0 || dy != 0 {
+                self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
+            }
+            let changed = *held ^ buttons;
+            for button in 0..3u8 {
+                if changed & (1 << button) != 0 {
+                    let down = buttons & (1 << button) != 0;
+                    self.router.handle(&mut self.desktop, Event::Button { button, down })?;
+                }
+            }
+            *held = buttons;
+            self.compose(screen)
+        }
+
+        fn show_status(&mut self, facts: &Facts) -> Result<(), DeskError> {
+            let mut line = Line::new();
+            line.put(b"\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
+            line.put(match self.layout {
+                KeyLayout::TurkishQ => b"tr-q",
+                KeyLayout::Us => b"us",
+            });
+            line.put(b"  cpus ");
+            line.number(facts.cpus as u64);
+            line.put(b"  free ");
+            let usable = facts.total_frames.saturating_sub(facts.metadata_frames);
+            line.number(usable.saturating_sub(facts.allocated_frames) as u64 / 256);
+            line.put(b" MiB  display ");
+            line.number(facts.width);
+            line.put(b"x");
+            line.number(facts.height);
+            line.put(b"\r\n\x1b[2K Ctrl-C cancels a line, Ctrl-L clears, help lists the commands");
+            self.status.write(&mut self.desktop, line.as_bytes())?;
+            Ok(())
+        }
+    }
+
+    /// One status line, never longer than the bar.
+    struct Line {
+        bytes: [u8; 160],
+        len: usize,
+    }
+
+    impl Line {
+        const fn new() -> Self {
+            Self { bytes: [0; 160], len: 0 }
+        }
+
+        fn put(&mut self, bytes: &[u8]) {
+            let room = self.bytes.len() - self.len;
+            let take = bytes.len().min(room);
+            self.bytes[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+        }
+
+        fn number(&mut self, mut value: u64) {
+            let mut digits = [0u8; 20];
+            let mut at = digits.len();
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (value % 10) as u8;
+                value /= 10;
+                if value == 0 {
+                    break;
+                }
+            }
+            let digits = digits;
+            self.put(&digits[at..]);
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &self.bytes[..self.len]
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const SHIFT: u16 = 0xe1;
+
+        fn facts() -> Facts {
+            Facts {
+                cpus: 2,
+                width: 1024,
+                height: 768,
+                pci_devices: 6,
+                pci_displays: 1,
+                pci_networks: 1,
+                pci_storage: 1,
+                total_frames: 131_072,
+                metadata_frames: 4,
+                allocated_frames: 1_024,
+                power_plan: true,
+            }
+        }
+
+        struct Bufs {
+            screen: Vec<u32>,
+            status: Vec<u32>,
+            terminal: Vec<u32>,
+        }
+
+        fn bufs() -> Bufs {
+            Bufs {
+                screen: vec![0; SCREEN_PIXELS],
+                status: vec![0; STATUS_PIXELS],
+                terminal: vec![0; TERMINAL_PIXELS],
+            }
+        }
+
+        /// US-positioned HID usages for lower-case ASCII, space and Enter.
+        fn usage(c: u8) -> u16 {
+            match c {
+                b'a'..=b'z' => 0x04 + u16::from(c - b'a'),
+                b' ' => 0x2c,
+                b'\r' => 0x28,
+                _ => panic!("no usage for {c}"),
+            }
+        }
+
+        fn type_line(desk: &mut Desk<'_>, line: &[u8], screen: &mut [u32]) -> Outcome {
+            let mut last = None;
+            for &c in line {
+                desk.key(usage(c), true, facts, screen).unwrap();
+                last = Some(desk.key(usage(c), false, facts, screen).unwrap());
+                if c == b'\r' {
+                    // The press ran it; the release changes nothing.
+                }
+            }
+            last.unwrap()
+        }
+
+        fn row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.terminal().row_text(row))
+        }
+
+        /// The terminal keeps ISO-8859-9 cells; decode the six Turkish letters.
+        fn latin5(bytes: &[u8]) -> String {
+            bytes
+                .iter()
+                .map(|&b| match b {
+                    0xd0 => 'Ğ',
+                    0xdd => 'İ',
+                    0xde => 'Ş',
+                    0xf0 => 'ğ',
+                    0xfd => 'ı',
+                    0xfe => 'ş',
+                    other => char::from(other),
+                })
+                .collect::<String>()
+                .trim_end_matches(['\0', ' '])
+                .to_string()
+        }
+
+        fn rows(desk: &Desk<'_>) -> Vec<String> {
+            (0..ROWS).map(|r| row(desk, r)).collect()
+        }
+
+        #[test]
+        fn the_desktop_fits_small_screens_and_stops_growing() {
+            assert_eq!(size(639, 480), None);
+            assert_eq!(size(640, 479), None);
+            assert_eq!(size(640, 480), Some((640, 480)));
+            assert_eq!(size(1920, 1080), Some((800, 600)));
+            let mut b = bufs();
+            assert!(matches!(Desk::open(639, 480, &mut b.status, &mut b.terminal), Err(DeskError::Screen)));
+            assert!(matches!(Desk::open(900, 600, &mut b.status, &mut b.terminal), Err(DeskError::Screen)));
+            for (w, h) in [(640, 480), (800, 600)] {
+                let mut b = bufs();
+                let mut desk = Desk::open(w, h, &mut b.status, &mut b.terminal).unwrap();
+                let area = desk.start(facts(), &mut b.screen).unwrap().unwrap();
+                assert_eq!((area.x, area.y, area.width, area.height), (0, 0, w, h));
+                assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            }
+        }
+
+        #[test]
+        fn start_shows_the_banner_prompt_and_status() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(row(&desk, 0).starts_with("WolfOS desktop terminal."));
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
+            assert!(status.contains("WolfOS"), "{status}");
+            assert!(status.contains("layout tr-q"));
+            assert!(status.contains("cpus 2"));
+            assert!(status.contains("free 507 MiB"), "{status}");
+            assert!(status.contains("display 1024x768"));
+            // Every pixel of the desktop was painted.
+            assert!(b.screen[..800 * 600].iter().all(|&p| p >> 24 == 0xff));
+        }
+
+        #[test]
+        fn a_typed_command_runs_and_repaints_only_the_terminal() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let out = desk.key(usage(b'm'), true, facts, &mut b.screen).unwrap();
+            assert_eq!((out.ran, out.action), (None, Action::None));
+            let area = out.repaint.expect("the echo is shown");
+            assert!(area.width < 800 && area.height < 600);
+            assert_eq!(row(&desk, 1), "wolf:~$ m");
+            // A release changes nothing on screen.
+            let out = desk.key(usage(b'm'), false, facts, &mut b.screen).unwrap();
+            assert_eq!(out.repaint, None);
+            type_line(&mut desk, b"em\r", &mut b.screen);
+            let text = rows(&desk);
+            assert_eq!(text[1], "wolf:~$ mem");
+            assert_eq!(text[2], "memory (4 KiB frames)");
+            assert!(text.iter().any(|r| r == "  free: 130044 (507 MiB)"), "{text:?}");
+            assert!(text.iter().any(|r| r == "wolf:~$"));
+        }
+
+        #[test]
+        fn the_press_that_runs_a_command_reports_it() {
+            let mut b = bufs();
+            let mut desk = Desk::open(640, 480, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for c in b"help" {
+                desk.key(usage(*c), true, facts, &mut b.screen).unwrap();
+                desk.key(usage(*c), false, facts, &mut b.screen).unwrap();
+            }
+            let out = desk.key(0x28, true, facts, &mut b.screen).unwrap();
+            assert_eq!((out.ran, out.action), (Some("help"), Action::None));
+            assert!(out.repaint.is_some());
+        }
+
+        #[test]
+        fn layout_us_changes_the_keymap_and_the_status_bar() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // On Turkish Q the key at US ';' types 'ş'.
+            desk.key(0x33, true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ ş");
+            desk.key(0x2a, true, facts, &mut b.screen).unwrap();
+            let out = type_line(&mut desk, b"layout us\r", &mut b.screen);
+            let _ = out;
+            assert_eq!(desk.layout(), KeyLayout::Us);
+            let status = String::from_utf8_lossy(&desk.status().row_text(0)).to_string();
+            assert!(status.contains("layout us"), "{status}");
+            desk.key(0x33, true, facts, &mut b.screen).unwrap();
+            assert!(rows(&desk).iter().any(|r| r == "wolf:~$ ;"), "{:?}", rows(&desk));
+        }
+
+        #[test]
+        fn shifted_keys_and_power_actions_reach_the_kernel() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.key(SHIFT, true, facts, &mut b.screen).unwrap();
+            desk.key(usage(b'h'), true, facts, &mut b.screen).unwrap();
+            desk.key(SHIFT, false, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ H");
+            desk.key(0x2a, true, facts, &mut b.screen).unwrap();
+            for c in b"halt" {
+                desk.key(usage(*c), true, facts, &mut b.screen).unwrap();
+            }
+            let out = desk.key(0x28, true, facts, &mut b.screen).unwrap();
+            assert_eq!((out.ran, out.action), (Some("halt"), Action::Halt));
+        }
+
+        #[test]
+        fn the_status_bar_never_takes_the_keys() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            // A click on the status bar focuses it; its keys go nowhere.
+            let mut held = 0;
+            desk.pointer(-10_000, -10_000, 0, &mut held, &mut b.screen).unwrap();
+            desk.pointer(100 + 20, 4 + 3, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.focused(), Some(STATUS_ID));
+            let out = desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
+            assert_eq!(out.ran, None);
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // A click on the terminal gives it the keys back.
+            desk.pointer(200, 200, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ x");
+        }
+
+        #[test]
+        fn the_pointer_starts_centred_and_stays_on_the_screen() {
+            let mut b = bufs();
+            let mut desk = Desk::open(640, 480, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(desk.pointer_at(), (320, 240));
+            let mut held = 0;
+            // A bare move repaints nothing: the arrow is drawn when shown.
+            assert_eq!(desk.pointer(5, -7, 0, &mut held, &mut b.screen).unwrap(), None);
+            assert_eq!(desk.pointer_at(), (325, 233));
+            desk.pointer(10_000, 10_000, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.pointer_at(), (639, 479));
+            desk.pointer(-10_000, -10_000, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.pointer_at(), (0, 0));
+        }
+
+        #[test]
+        fn dragging_with_left_gui_moves_the_terminal_and_repaints_both_places() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (x0, y0, w, h) = desk.window(TERMINAL_ID).unwrap();
+            assert_eq!((w, h), (Term::WIDTH, Term::HEIGHT));
+            assert_eq!(desk.window(99), None);
+            let mut held = 0;
+            // Without Left GUI a press only focuses; nothing moves.
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(30, 20, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.window(TERMINAL_ID).unwrap(), (x0, y0, w, h));
+            // With it held the window follows the pointer.
+            desk.key(0xe3, true, facts, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            let area = desk.pointer(-40, -16, 1, &mut held, &mut b.screen).unwrap().expect("moved");
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            desk.key(0xe3, false, facts, &mut b.screen).unwrap();
+            assert_eq!(desk.window(TERMINAL_ID).unwrap(), (x0 - 40, y0 - 16, w, h));
+            // The repaint covers where it was and where it is.
+            assert!(area.x as i32 <= x0 - 40 && area.y as i32 <= y0 - 16);
+            assert!(area.x + area.width >= x0 as u32 + w && area.y + area.height >= y0 as u32 + h);
+            // The background shows where the window no longer is.
+            let right = (x0 as u32 + w - 1) as usize;
+            let bottom = (y0 as u32 + h - 1) as usize;
+            assert_eq!(b.screen[bottom * 800 + right], BACKGROUND);
+            // Keys still reach the moved terminal.
+            desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ x");
+        }
+
+        #[test]
+        fn errors_name_their_cause() {
+            let mut b = bufs();
+            let error = Desk::open(100, 100, &mut b.status, &mut b.terminal).err().unwrap();
+            assert_eq!(format!("{error}"), "screen");
+            assert_eq!(format!("{}", DeskError::from(Error::InvalidImage)), "compositor_InvalidImage");
+            assert_eq!(format!("{}", DeskError::from(RouteError::InvalidButton)), "route_InvalidButton");
+        }
+
+        #[test]
+        fn a_long_session_scrolls_instead_of_failing() {
+            let mut b = bufs();
+            let mut desk = Desk::open(800, 600, &mut b.status, &mut b.terminal).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for _ in 0..12 {
+                assert_eq!(type_line(&mut desk, b"status\r", &mut b.screen).ran, None);
+            }
+            assert_eq!(rows(&desk)[ROWS - 1], "wolf:~$");
+        }
     }
 }
 
