@@ -391,7 +391,10 @@ pub fn run(boot: Boot) -> ! {
     let mut focus = desk.focused();
     let mut launcher = desk.launcher_open();
     let mut opened = desk.files_opened();
-    let mut placed = desk::APPS.map(|app| desk.window(app));
+    // Where each application's window is: its corner only, so a resize
+    // that keeps the corner is not reported as a move.
+    let corner = |desk: &Desk<'_>, app| desk.window(app).map(|(x, y, _, _)| (x, y));
+    let mut placed = desk::APPS.map(|app| corner(&desk, app));
     let mut states = desk::APPS.map(|app| lifecycle(desk.state(app)));
     let mut layout = desk.layout();
     let mut speed = desk.speed();
@@ -482,10 +485,10 @@ pub fn run(boot: Boot) -> ! {
         // A drag is reported once, when its button is let go.
         if held == 0 {
             for (app, before) in desk::APPS.into_iter().zip(placed.iter_mut()) {
-                let now = desk.window(app);
+                let now = corner(&desk, app);
                 if now != *before {
                     *before = now;
-                    if let Some((x, y, _, _)) = now {
+                    if let Some((x, y)) = now {
                         serial::write_fmt(format_args!("WOLFOS_DESKTOP_MOVED window={app} x={x} y={y}\n"));
                     }
                 }
