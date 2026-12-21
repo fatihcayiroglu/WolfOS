@@ -5,7 +5,8 @@
 //!
 //! The font is WolfOS's own 5x9 bitmap set for printable ASCII (rows 0-6
 //! for capitals and x-height, rows 7-8 for descenders), drawn in a 6x10
-//! cell. Bold uses the bright colour, inverse swaps colours, underline
+//! cell. Unicode glyph selection extends this with native Greek, Cyrillic
+//! and selected symbols, leaving unsupported scalars intact in the grid. Bold uses the bright colour, inverse swaps colours, underline
 //! fills the cell's last row, and the cursor is an inverted block.
 
 #[cfg(test)]
@@ -182,6 +183,209 @@ pub fn glyph(ch: u8) -> &'static [u8; GLYPH_ROWS] {
     &GLYPHS[usize::from(index)]
 }
 
+/// Build a seven-row design with two blank descender rows.
+const fn seven(rows: [u8; 7]) -> [u8; GLYPH_ROWS] {
+    [rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6], 0, 0]
+}
+
+/// A compact, original WolfOS bitmap extension. Identical letter shapes
+/// reuse the existing ASCII design rather than changing the scalar stored
+/// by the terminal. Unsupported scripts use the existing question mark.
+fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
+    if let Some(byte) = terminal::latin5(ch as u32) {
+        let rows = glyph(byte);
+        // Some Latin-5 characters do not yet have a bitmap.
+        if byte == b'?' || rows != glyph(b'?') {
+            return *rows;
+        }
+    }
+
+    // Precomposed accents; the original Latin-5 bitmaps above take precedence.
+    // Every base here is an unaccented character, so recursion is one level.
+    let accent = match ch {
+        'Ά' => Some(('Α', [2, 4])), 'Έ' => Some(('Ε', [2, 4])),
+        'Ή' => Some(('Η', [2, 4])), 'Ί' => Some(('Ι', [2, 4])),
+        'Ό' => Some(('Ο', [2, 4])), 'Ύ' => Some(('Υ', [2, 4])),
+        'Ώ' => Some(('Ω', [2, 4])),
+        'ά' => Some(('α', [2, 4])), 'έ' => Some(('ε', [2, 4])),
+        'ή' => Some(('η', [2, 4])), 'ί' => Some(('ι', [2, 4])),
+        'ό' => Some(('ο', [2, 4])), 'ύ' => Some(('υ', [2, 4])),
+        'ώ' => Some(('ω', [2, 4])),
+        'Ϊ' => Some(('Ι', [10, 0])), 'Ϋ' => Some(('Υ', [10, 0])),
+        'ϊ' => Some(('ι', [10, 0])), 'ϋ' => Some(('υ', [10, 0])),
+        'ΐ' => Some(('ι', [4, 10])), 'ΰ' => Some(('υ', [4, 10])),
+        'À' => Some(('A', [8, 4])), 'Á' => Some(('A', [2, 4])),
+        'Ä' => Some(('A', [10, 0])), 'Ã' => Some(('A', [13, 22])),
+        'Å' => Some(('A', [4, 10])),
+        'È' => Some(('E', [8, 4])), 'É' => Some(('E', [2, 4])),
+        'Ë' => Some(('E', [10, 0])),
+        'Ì' => Some(('I', [8, 4])), 'Í' => Some(('I', [2, 4])),
+        'Ï' => Some(('I', [10, 0])),
+        'Ñ' => Some(('N', [13, 22])),
+        'Ò' => Some(('O', [8, 4])), 'Ó' => Some(('O', [2, 4])),
+        'Õ' => Some(('O', [13, 22])),
+        'Ù' => Some(('U', [8, 4])), 'Ú' => Some(('U', [2, 4])),
+        'Ý' => Some(('Y', [2, 4])), 'Ÿ' => Some(('Y', [10, 0])),
+        'à' => Some(('a', [8, 4])), 'á' => Some(('a', [2, 4])),
+        'ä' => Some(('a', [10, 0])), 'ã' => Some(('a', [13, 22])),
+        'å' => Some(('a', [4, 10])),
+        'è' => Some(('e', [8, 4])), 'ë' => Some(('e', [10, 0])),
+        'ì' => Some(('ı', [8, 4])), 'í' => Some(('ı', [2, 4])),
+        'ï' => Some(('ı', [10, 0])),
+        'ñ' => Some(('n', [13, 22])),
+        'ò' => Some(('o', [8, 4])), 'ó' => Some(('o', [2, 4])),
+        'õ' => Some(('o', [13, 22])),
+        'ù' => Some(('u', [8, 4])), 'ú' => Some(('u', [2, 4])),
+        'ý' => Some(('y', [2, 4])), 'ÿ' => Some(('y', [10, 0])),
+        _ => None,
+    };
+    if let Some((base, mark)) = accent {
+        let mut rows = unicode_glyph(base);
+        if rows[0] != 0 || rows[1] != 0 {
+            // Capitals use the full height; move their seven body rows
+            // down, retaining the existing fixed-width cell geometry.
+            rows.copy_within(..7, 2);
+        }
+        rows[..2].copy_from_slice(&mark);
+        return rows;
+    }
+
+    // Unaccented, visually equivalent shapes.
+    let alias = match ch {
+        'Α' | 'А' => b'A', 'Β' | 'В' => b'B', 'Ε' | 'Е' => b'E',
+        'Ζ' => b'Z', 'Η' | 'Н' => b'H', 'Ι' | 'І' => b'I',
+        'Κ' | 'К' => b'K', 'Μ' | 'М' => b'M', 'Ν' => b'N',
+        'Ο' | 'О' => b'O', 'Ρ' | 'Р' => b'P', 'Τ' | 'Т' => b'T',
+        'Υ' => b'Y', 'Χ' | 'Х' => b'X', 'С' => b'C',
+        'а' => b'a', 'е' => b'e', 'о' | 'ο' => b'o',
+        'р' | 'ρ' => b'p', 'с' => b'c', 'у' => b'y', 'х' | 'χ' => b'x',
+        'і' => b'i', 'Ѕ' => b'S', 'ѕ' => b's', 'Ј' => b'J', 'ј' => b'j',
+        _ => 0,
+    };
+    if alias != 0 {
+        return *glyph(alias);
+    }
+
+    seven(match ch {
+        // Greek: basic alphabet and final sigma. Lowercase eta, rho,
+        // gamma, mu and others extend below the baseline where needed.
+        'Γ' => [31,16,16,16,16,16,16],
+        'Δ' => [4,10,10,17,17,17,31],
+        'Θ' => [14,17,17,31,17,17,14],
+        'Λ' => [4,10,10,17,17,17,17],
+        'Ξ' => [31,0,0,14,0,0,31],
+        'Π' => [31,17,17,17,17,17,17],
+        'Σ' => [31,16,8,4,8,16,31],
+        'Φ' => [4,14,21,21,21,14,4],
+        'Ψ' => [21,21,21,14,4,4,4],
+        'Ω' => [14,17,17,17,10,10,27],
+        'α' => [0,0,0,13,18,18,13],
+        'β' => return [12,18,18,28,18,18,28,16,16],
+        'γ' => return [0,0,0,17,17,10,4,4,4],
+        'δ' => [15,8,4,14,17,17,14],
+        'ε' => [0,0,0,14,16,28,15],
+        'ζ' => return [31,2,4,8,16,16,14,2,12],
+        'η' => return [0,0,0,30,17,17,17,1,1],
+        'θ' => [14,17,17,31,17,17,14],
+        'ι' => [0,0,0,4,4,4,6],
+        'κ' => [0,0,0,18,20,24,20],
+        'λ' => [8,8,4,4,10,10,17],
+        'μ' => return [0,0,0,17,17,17,30,16,16],
+        'ν' => [0,0,0,17,17,10,4],
+        'ξ' => return [14,8,4,14,16,16,14,2,12],
+        'π' => [0,0,0,31,10,10,10],
+        'σ' => [0,0,0,15,18,18,12],
+        'ς' => return [0,0,0,14,16,16,14,2,12],
+        'τ' => [0,0,0,31,4,4,3],
+        'υ' => [0,0,0,17,17,17,14],
+        'φ' => return [4,4,4,14,21,21,14,4,4],
+        'ψ' => return [0,0,0,21,21,21,14,4,4],
+        'ω' => [0,0,0,21,21,21,10],
+        // Cyrillic: Russian alphabet plus Ukrainian/Belarusian letters.
+        'Б' => [31,16,16,30,17,17,30],
+        'Г' => [31,16,16,16,16,16,16],
+        'Д' => return [6,10,10,10,10,31,17,17,0],
+        'Ё' => [10,31,16,30,16,16,31],
+        'Ж' => [21,21,14,4,14,21,21],
+        'З' => [14,17,1,6,1,17,14],
+        'И' => [17,17,19,21,25,17,17],
+        'Й' => [10,4,17,19,21,25,17],
+        'Л' => [7,9,9,9,9,9,17],
+        'П' => [31,17,17,17,17,17,17],
+        'У' => [17,17,10,4,4,8,16],
+        'Ф' => [4,14,21,21,21,14,4],
+        'Ц' => return [18,18,18,18,18,18,31,1,1],
+        'Ч' => [17,17,17,15,1,1,1],
+        'Ш' => [21,21,21,21,21,21,31],
+        'Щ' => return [21,21,21,21,21,21,31,1,1],
+        'Ъ' => [24,8,8,14,9,9,14],
+        'Ы' => [17,17,17,29,21,21,29],
+        'Ь' => [16,16,16,30,17,17,30],
+        'Э' => [14,17,1,7,1,17,14],
+        'Ю' => [18,21,21,29,21,21,18],
+        'Я' => [15,17,17,15,5,9,17],
+        'б' => [3,12,16,30,17,17,14],
+        'в' => [0,0,0,30,17,30,31],
+        'г' => [0,0,0,31,16,16,16],
+        'д' => return [0,0,0,6,10,10,31,17,17],
+        'ё' => [10,0,14,17,31,16,14],
+        'ж' => [0,0,0,21,14,4,21],
+        'з' => [0,0,14,1,6,1,14],
+        'и' => [0,0,0,17,19,21,25],
+        'й' => [10,4,0,17,19,21,25],
+        'к' => [0,0,0,18,20,24,20],
+        'л' => [0,0,0,7,9,9,17],
+        'м' => [0,0,0,17,27,21,17],
+        'н' => [0,0,0,17,31,17,17],
+        'п' => [0,0,0,31,17,17,17],
+        'т' => [0,0,0,31,4,4,4],
+        'ф' => return [4,4,14,21,21,14,4,4,0],
+        'ц' => return [0,0,0,18,18,18,31,1,1],
+        'ч' => [0,0,0,17,17,15,1],
+        'ш' => [0,0,0,21,21,21,31],
+        'щ' => return [0,0,0,21,21,21,31,1,1],
+        'ъ' => [0,0,0,24,14,9,14],
+        'ы' => [0,0,0,17,29,21,29],
+        'ь' => [0,0,0,16,30,17,30],
+        'э' => [0,0,0,14,1,7,14],
+        'ю' => [0,0,0,18,21,29,18],
+        'я' => [0,0,0,15,17,15,9],
+        'Є' => [14,17,16,30,16,17,14],
+        'є' => [0,0,0,14,16,28,14],
+        'Ї' => [10,14,4,4,4,4,14],
+        'ї' => [10,0,12,4,4,4,14],
+        'Ґ' => [3,31,16,16,16,16,16],
+        'ґ' => [0,0,3,31,16,16,16],
+        'Ў' => [10,4,17,10,4,8,16],
+        'ў' => return [10,4,0,17,17,10,4,8,16],
+        // Selected symbols for ordinary diagnostics and terminal UIs.
+        'Æ' => [15,20,20,30,20,20,23],
+        'æ' => [0,0,0,15,5,31,23],
+        'Œ' => [15,20,20,23,20,20,15],
+        'œ' => [0,0,0,15,21,23,15],
+        'Ø' => [15,17,19,21,25,17,30],
+        'ø' => [0,0,0,15,21,19,30],
+        'Ð' => [14,9,9,29,9,9,14],
+        'ð' => [10,4,10,14,17,17,14],
+        'Þ' => [16,16,30,17,17,30,16],
+        'þ' => return [16,16,16,30,17,17,30,16,16],
+        'ß' => return [12,18,18,20,18,18,28,16,0],
+        '€' => [7,8,30,8,30,8,7],
+        '₺' => [8,8,14,24,10,10,12],
+        '°' => [6,9,9,6,0,0,0],
+        '±' => [0,4,31,4,0,31,0],
+        '×' => [0,17,10,4,10,17,0],
+        '÷' => [0,4,0,31,0,4,0],
+        '←' => [0,4,8,31,8,4,0],
+        '→' => [0,4,2,31,2,4,0],
+        '↑' => [4,14,21,4,4,4,0],
+        '↓' => [4,4,4,21,14,4,0],
+        '✓' => [0,0,1,2,20,8,0],
+        '…' => [0,0,0,0,0,0,21],
+        _ => return *glyph(b'?'),
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The buffer is smaller than its geometry, or the pitch is short.
@@ -259,12 +463,12 @@ fn check<const COLS: usize, const ROWS: usize>(target: &Target<'_>) -> Result<()
 
 /// Foreground and background for a cell.
 pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
-    let mut fg = cell.fg & 15;
-    if cell.attrs & BOLD != 0 && fg < 8 {
+    let mut fg = cell.fg();
+    if cell.attrs() & BOLD != 0 && fg < 8 {
         fg += 8;
     }
-    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], PALETTE[usize::from(cell.bg & 15)]);
-    if (cell.attrs & INVERSE != 0) != cursor {
+    let (mut fg, mut bg) = (PALETTE[usize::from(fg)], PALETTE[usize::from(cell.bg())]);
+    if (cell.attrs() & INVERSE != 0) != cursor {
         core::mem::swap(&mut fg, &mut bg);
     }
     (fg, bg)
@@ -272,8 +476,8 @@ pub fn colours(cell: Cell, cursor: bool) -> (u32, u32) {
 
 fn draw_cell(target: &mut Target<'_>, row: usize, col: usize, cell: Cell, cursor: bool) {
     let (fg, bg) = colours(cell, cursor);
-    let rows = glyph(cell.ch);
-    let underline = cell.attrs & UNDERLINE != 0;
+    let rows = unicode_glyph(cell.ch());
+    let underline = cell.attrs() & UNDERLINE != 0;
     for y in 0..CELL_H {
         let line = (row * CELL_H + y) * target.pitch + col * CELL_W;
         let bits = rows.get(y).copied().unwrap_or(0);
@@ -309,7 +513,9 @@ pub mod scene {
         b"\x1b[?25h_",
     ];
 
-    pub const FNV: u64 = 0x1fd1_db4b_1995_69d5;
+    // ADR-0331: the € in row 3, column 11 (zero-based) is now an actual
+    // glyph, not the old question-mark fallback. No other pixel changed.
+    pub const FNV: u64 = 0x44bc_aefd_fc4d_3a35;
     pub const FRAMES: u32 = 9;
     pub const CELLS: u32 = 1280;
 
@@ -466,6 +672,50 @@ mod tests {
         for byte in [0x80, 0x9f, 0xa1, 0xbd, 0xff] {
             assert_eq!(glyph(byte), glyph(b'?'), "{byte:#x}");
         }
+    }
+
+    #[test]
+    fn greek_and_cyrillic_alphabets_have_visible_glyphs() {
+        for ch in "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρσςτυφχψω\
+                   АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ\
+                   абвгдеёжзийклмнопрстуфхцчшщъыьэюяЄєІіЇїҐґЎў€₺←→↑↓✓\
+                   ΆΈΉΊΌΎΏάέήίόύώΪΫϊϋΐΰÀÁÄÃÅÈÉËÌÍÏÑÒÓÕÙÚÝŸàáäãåèëìíïñòóõùúýÿÆæŒœØøÐðÞþß".chars() {
+            let rows = unicode_glyph(ch);
+            assert_ne!(rows, *glyph(b'?'), "{ch} has no bitmap");
+            assert!(rows.iter().all(|&row| row < 32), "{ch} spills out of its cell");
+            assert!(rows.iter().any(|&row| row != 0));
+        }
+        assert_ne!(unicode_glyph('Ω'), unicode_glyph('Ж'));
+        assert_ne!(unicode_glyph('я'), unicode_glyph('π'));
+        for ch in ['漢', '😀', '\u{fffd}'] {
+            assert_eq!(unicode_glyph(ch), *glyph(b'?'));
+        }
+    }
+
+    #[test]
+    fn unicode_uses_real_pixels_and_preserves_unsupported_scalars() {
+        let mut term = Terminal::<COLS, ROWS>::new();
+        term.feed("ΩЖяπ€漢😀\x1b[?25l".as_bytes());
+        let mut pixels = buffer();
+        Renderer::new().frame(&mut term, &mut target(&mut pixels)).unwrap();
+        // Known bit patterns at their respective screen coordinates.
+        for (col, rows) in [
+            [14,17,17,17,10,10,27,0,0],
+            [21,21,14,4,14,21,21,0,0],
+            [0,0,0,15,17,15,9,0,0],
+            [0,0,0,31,10,10,10,0,0],
+            [7,8,30,8,30,8,7,0,0],
+        ].into_iter().enumerate() {
+            let mut expected = [0; CELL_H];
+            for (out, row) in expected.iter_mut().zip(rows) {
+                *out = row << 1;
+            }
+            assert_eq!(read_cell(&pixels, 0, col, PALETTE[7]), expected);
+        }
+        assert_eq!(term.cell(0, 5).ch(), '漢');
+        assert_eq!(term.cell(0, 6).ch(), '😀');
+        assert_eq!(read_cell(&pixels, 0, 5, PALETTE[7]), expected(b'?'));
+        assert_eq!(read_cell(&pixels, 0, 6, PALETTE[7]), expected(b'?'));
     }
 
     #[test]
@@ -636,6 +886,36 @@ mod tests {
         // Nothing was drawn and the dirty rows are still pending.
         assert!(pixels.iter().all(|p| *p == CANARY));
         assert_eq!(term.take_dirty(), 0b111);
+    }
+
+    #[test]
+    fn published_image_changes_only_the_euro_glyph() {
+        let mut pixels = vec![0u32; scene::PIXELS];
+        scene::render(&mut pixels).unwrap();
+        let euro = [7, 8, 30, 8, 30, 8, 7, 0, 0, 0];
+        let old_placeholder = [14, 17, 1, 2, 4, 0, 4, 0, 0, 0];
+        let (foreground, background) = (0xffaa_aaaau32, 0xff00_0000u32);
+        let mut changed = 0;
+        // This particular rendered cell remains outside the later
+        // scroll/erase region. Independently check its full 6x10 pixels,
+        // then undo just this intentional difference in the final image.
+        for y in 0..CELL_H {
+            for x in 0..CELL_W {
+                let i = (3 * CELL_H + y) * scene::WIDTH + 11 * CELL_W + x;
+                let mask = 0x10 >> x;
+                let new = if euro[y] & mask != 0 { foreground } else { background };
+                let old = if old_placeholder[y] & mask != 0 { foreground } else { background };
+                assert_eq!(pixels[i], new, "euro pixel {x},{y}");
+                if new != old {
+                    changed += 1;
+                }
+                pixels[i] = old;
+            }
+        }
+        assert_eq!(changed, 18);
+        // With just the old fallback restored, the entire screen must
+        // match the original, pre-Unicode golden image bit for bit.
+        assert_eq!(scene::fnv(&pixels), 0x1fd1_db4b_1995_69d5);
     }
 
     #[test]

@@ -3,9 +3,10 @@
 //! shell and line-oriented programs use.
 //!
 //! Pure and allocation-free; rendering and input live elsewhere. The grid
-//! keeps one byte per cell, in ISO-8859-9 (Latin-5, which covers Turkish):
-//! UTF-8 is decoded, and every code point Latin-5 lacks, and every invalid
-//! or cut-short sequence, is shown as `?`, one cell per code point.
+//! keeps one Unicode scalar per cell, packed together with its colours and
+//! attributes into four bytes. Invalid or cut-short UTF-8 becomes U+FFFD.
+//! Each scalar occupies one cell; glyph availability is a renderer decision.
+//! Grapheme clusters, wide cells and bidirectional layout are not yet supported.
 //!
 //! Supported:
 //! - C0: BS, HT, LF, VT, FF, CR, ESC (BEL and the rest are ignored).
@@ -31,21 +32,59 @@ pub const INVERSE: u8 = 4;
 pub const DEFAULT_FG: u8 = 7;
 pub const DEFAULT_BG: u8 = 0;
 
+/// 21 bits for the Unicode scalar, 4 + 4 for palette indices and 3
+/// for attributes. Keeping the original four-byte footprint matters for
+/// the 100x40 desktop grid on the guarded BSP stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cell {
-    pub ch: u8,
-    /// Palette indices 0..16.
-    pub fg: u8,
-    pub bg: u8,
-    pub attrs: u8,
+pub struct Cell(u32);
+
+const SCALAR_MASK: u32 = 0x1f_ffff;
+const FG_SHIFT: u32 = 21;
+const BG_SHIFT: u32 = 25;
+const ATTR_SHIFT: u32 = 29;
+
+impl Cell {
+    const fn new(ch: char, fg: u8, bg: u8, attrs: u8) -> Self {
+        Self((ch as u32) | ((fg as u32 & 15) << FG_SHIFT)
+            | ((bg as u32 & 15) << BG_SHIFT) | ((attrs as u32 & 7) << ATTR_SHIFT))
+    }
+
+    /// The actual decoded scalar, regardless of the available font.
+    pub fn ch(self) -> char {
+        char::from_u32(self.0 & SCALAR_MASK).unwrap_or('\u{fffd}')
+    }
+
+    pub const fn fg(self) -> u8 {
+        ((self.0 >> FG_SHIFT) & 15) as u8
+    }
+
+    pub const fn bg(self) -> u8 {
+        ((self.0 >> BG_SHIFT) & 15) as u8
+    }
+
+    pub const fn attrs(self) -> u8 {
+        (self.0 >> ATTR_SHIFT) as u8
+    }
+
+    fn with_char(self, ch: char) -> Self {
+        Self((self.0 & !SCALAR_MASK) | ch as u32)
+    }
+
+    fn with_fg(self, fg: u8) -> Self {
+        Self((self.0 & !(15 << FG_SHIFT)) | (u32::from(fg & 15) << FG_SHIFT))
+    }
+
+    fn with_bg(self, bg: u8) -> Self {
+        Self((self.0 & !(15 << BG_SHIFT)) | (u32::from(bg & 15) << BG_SHIFT))
+    }
+
+    fn with_attrs(self, attrs: u8) -> Self {
+        Self((self.0 & !(7 << ATTR_SHIFT)) | (u32::from(attrs & 7) << ATTR_SHIFT))
+    }
 }
 
-pub const BLANK: Cell = Cell {
-    ch: b' ',
-    fg: DEFAULT_FG,
-    bg: DEFAULT_BG,
-    attrs: 0,
-};
+pub const BLANK: Cell = Cell::new(' ', DEFAULT_FG, DEFAULT_BG, 0);
+const _: () = assert!(core::mem::size_of::<Cell>() == 4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -155,12 +194,13 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         self.cells[row][col]
     }
 
-    /// A row's characters as ISO-8859-9 bytes.
+    /// Lossy legacy Latin-5 projection for existing ASCII/Latin-5 fixtures.
+    /// Inspect `cell().ch()` to test the actual Unicode grid.
     #[cfg(test)]
     pub fn row_text(&self, row: usize) -> [u8; COLS] {
         let mut text = [0u8; COLS];
         for (out, cell) in text.iter_mut().zip(self.cells[row].iter()) {
-            *out = cell.ch;
+            *out = latin5(cell.ch() as u32).unwrap_or(b'?');
         }
         text
     }
@@ -232,7 +272,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     fn ground(&mut self, byte: u8) {
         if byte < 0x80 {
             self.abandon_code_point();
-            return self.print(byte);
+            return self.print(char::from(byte));
         }
         match byte {
             0x80..=0xbf if self.utf8_left > 0 => {
@@ -245,9 +285,9 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
                     let ch = if value < MIN[usize::from(self.utf8_len)] {
                         None
                     } else {
-                        latin5(value)
+                        char::from_u32(value)
                     };
-                    self.print(ch.unwrap_or(b'?'));
+                    self.print(ch.unwrap_or('\u{fffd}'));
                 }
             }
             0xc2..=0xdf => self.start_code_point(1, byte & 0x1f),
@@ -256,7 +296,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             // A stray continuation byte or one never valid in UTF-8.
             _ => {
                 self.abandon_code_point();
-                self.print(b'?');
+                self.print('\u{fffd}');
             }
         }
     }
@@ -272,17 +312,17 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     fn abandon_code_point(&mut self) {
         if self.utf8_left > 0 {
             self.utf8_left = 0;
-            self.print(b'?');
+            self.print('\u{fffd}');
         }
     }
 
-    fn print(&mut self, ch: u8) {
+    fn print(&mut self, ch: char) {
         if self.cursor.pending_wrap {
             self.cursor.col = 0;
             self.line_feed();
         }
         let Cursor { row, col, pen, .. } = self.cursor;
-        self.cells[row][col] = Cell { ch, ..pen };
+        self.cells[row][col] = pen.with_char(ch);
         self.touch(row);
         if col + 1 < COLS {
             self.cursor.col += 1;
@@ -332,10 +372,7 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
 
     fn blank(&self) -> Cell {
         // Erased cells take the pen's background, as in xterm.
-        Cell {
-            bg: self.cursor.pen.bg,
-            ..BLANK
-        }
+        BLANK.with_bg(self.cursor.pen.bg())
     }
 
     fn scroll_up(&mut self, n: usize) {
@@ -351,7 +388,9 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
         let span = to - from + 1;
         let n = n.min(span);
         let blank = [self.blank(); COLS];
-        if up {
+        if n == span {
+            self.cells[from..=to].fill(blank);
+        } else if up {
             self.cells.copy_within(from + n..=to, from);
             self.cells[to + 1 - n..=to].fill(blank);
         } else {
@@ -549,18 +588,18 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
             let p = if i < self.count { self.params[i] } else { 0 };
             match p {
                 0 => *pen = BLANK,
-                1 => pen.attrs |= BOLD,
-                4 => pen.attrs |= UNDERLINE,
-                7 => pen.attrs |= INVERSE,
-                22 => pen.attrs &= !BOLD,
-                24 => pen.attrs &= !UNDERLINE,
-                27 => pen.attrs &= !INVERSE,
-                30..=37 => pen.fg = (p - 30) as u8,
-                39 => pen.fg = DEFAULT_FG,
-                40..=47 => pen.bg = (p - 40) as u8,
-                49 => pen.bg = DEFAULT_BG,
-                90..=97 => pen.fg = (p - 90 + 8) as u8,
-                100..=107 => pen.bg = (p - 100 + 8) as u8,
+                1 => *pen = pen.with_attrs(pen.attrs() | BOLD),
+                4 => *pen = pen.with_attrs(pen.attrs() | UNDERLINE),
+                7 => *pen = pen.with_attrs(pen.attrs() | INVERSE),
+                22 => *pen = pen.with_attrs(pen.attrs() & !BOLD),
+                24 => *pen = pen.with_attrs(pen.attrs() & !UNDERLINE),
+                27 => *pen = pen.with_attrs(pen.attrs() & !INVERSE),
+                30..=37 => *pen = pen.with_fg((p - 30) as u8),
+                39 => *pen = pen.with_fg(DEFAULT_FG),
+                40..=47 => *pen = pen.with_bg((p - 40) as u8),
+                49 => *pen = pen.with_bg(DEFAULT_BG),
+                90..=97 => *pen = pen.with_fg((p - 90 + 8) as u8),
+                100..=107 => *pen = pen.with_bg((p - 100 + 8) as u8),
                 _ => {}
             }
         }
@@ -698,41 +737,29 @@ mod tests {
         let cell = |c| t.cell(0, c);
         assert_eq!(
             cell(0),
-            Cell {
-                ch: b'A',
-                fg: 1,
-                bg: 4,
-                attrs: BOLD
-            }
+            Cell::new('A', 1, 4, BOLD)
         );
         assert_eq!(
             cell(1),
-            Cell {
-                ch: b'B',
-                fg: 10,
-                bg: 11,
-                attrs: BOLD | INVERSE
-            }
+            Cell::new('B', 10, 11, BOLD | INVERSE)
         );
         assert_eq!(
             cell(2),
-            Cell {
-                ch: b'C',
-                fg: DEFAULT_FG,
-                bg: DEFAULT_BG,
-                attrs: 0
-            }
+            Cell::new('C', DEFAULT_FG, DEFAULT_BG, 0)
         );
-        assert_eq!(cell(3).attrs, UNDERLINE);
-        assert_eq!(cell(4), Cell { ch: b'E', ..BLANK });
+        assert_eq!(cell(3).attrs(), UNDERLINE);
+        assert_eq!(cell(4), BLANK.with_char('E'));
         // Erased cells take the pen's background only.
-        assert_eq!(cell(5), Cell { bg: 5, ..BLANK });
+        assert_eq!(cell(5), BLANK.with_bg(5));
     }
 
     #[test]
-    fn utf8_shows_one_replacement_per_code_point() {
+    fn utf8_retains_scalars_and_legacy_projection() {
         let t = term("a\u{e9}b\u{20ac}c\u{1f600}d");
         assert_eq!(t.row_text(0), *b"a\xe9b?c?d   ");
+        assert_eq!(t.cell(0, 1).ch(), 'é');
+        assert_eq!(t.cell(0, 3).ch(), '€');
+        assert_eq!(t.cell(0, 5).ch(), '😀');
         // Invalid and stray bytes each count once.
         let mut t = T::new();
         t.feed(&[0x80, b'x', 0xc0, 0xff, 0xe2, 0x82, b'y']);
@@ -740,13 +767,13 @@ mod tests {
     }
 
     #[test]
-    fn turkish_text_is_kept_in_latin5() {
+    fn turkish_text_and_legacy_latin5_projection() {
         let t = term("Işık ĞÜŞ");
         assert_eq!(t.row_text(0), *b"I\xfe\xfdk \xd0\xdc\xde  ");
         let t = term("İÖÇğüşöç");
         assert_eq!(t.row_text(0), *b"\xdd\xd6\xc7\xf0\xfc\xfe\xf6\xe7  ");
         // Latin-1 letters Latin-5 replaced, C1 controls, and code points far
-        // outside it each take one '?'.
+        // outside it each project to one '?', but retain the scalar.
         let t = term("\u{d0}\u{fd}\u{fe}\u{85}\u{a0}\u{a3}\u{2028}\u{10ffff}");
         assert_eq!(t.row_text(0), *b"????\xa0\xa3??  ");
         let mut t = T::new();
@@ -764,6 +791,58 @@ mod tests {
     }
 
     #[test]
+    fn split_utf8_and_invalid_scalar_boundaries() {
+        let mut t = T::new();
+        for byte in "ΩЖ漢😀\u{10ffff}".as_bytes() {
+            t.feed(&[*byte]);
+        }
+        for (col, ch) in "ΩЖ漢😀\u{10ffff}".chars().enumerate() {
+            assert_eq!(t.cell(0, col).ch(), ch);
+        }
+        t.feed(&[0xed, 0xa0, 0x80]); // surrogate
+        t.feed(&[0xf4, 0x90, 0x80, 0x80]); // beyond the Unicode limit
+        t.feed(&[0xe0, 0x80, 0x80]); // overlong
+        for col in 5..8 {
+            assert_eq!(t.cell(0, col).ch(), '\u{fffd}');
+        }
+        assert_eq!(t.cursor(), (0, 8));
+    }
+
+    #[test]
+    fn unicode_cells_follow_editing_scrolling_and_erase() {
+        let mut t = term("\x1b[1;31;44mΩЖ漢\x1b[2G\x1b[@");
+        assert_eq!(t.cell(0, 0), Cell::new('Ω', 1, 4, BOLD));
+        assert_eq!(t.cell(0, 1), BLANK.with_bg(4));
+        assert_eq!(t.cell(0, 2).ch(), 'Ж');
+        assert_eq!(t.cell(0, 3).ch(), '漢');
+        t.feed(b"\x1b[P\x1b[1T");
+        assert_eq!(t.cell(1, 1).ch(), 'Ж');
+        assert_eq!(t.cell(1, 2).ch(), '漢');
+        t.feed(b"\x1b[999T");
+        for row in 0..4 {
+            for col in 0..10 {
+                assert_eq!(t.cell(row, col), BLANK.with_bg(4));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_cell_preserves_all_bits_of_scalar_and_pen() {
+        assert_eq!(core::mem::size_of::<Cell>(), 4);
+        for ch in [' ', 'Ω', '😀', '\u{10ffff}'] {
+            for fg in 0..16 {
+                for bg in 0..16 {
+                    for attrs in 0..8 {
+                        let c = Cell::new(ch, fg, bg, attrs);
+                        assert_eq!((c.ch(), c.fg(), c.bg(), c.attrs()), (ch, fg, bg, attrs));
+                        assert_eq!(BLANK.with_char(ch).with_fg(fg).with_bg(bg).with_attrs(attrs), c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sequences_we_dont_implement_are_consumed_whole() {
         let t = term("a\x1b[>1cb\x1b(Dc\x1b[1:2md\x1b[1 qe\x1bZf\x1b]x");
         assert_eq!(rows(&t)[0], "abcdefx   ");
@@ -772,17 +851,17 @@ mod tests {
         assert_eq!(rows(&t)[0], "A B C     ");
         // Too many parameters drop the sequence.
         let t = term("\x1b[1;1;1;1;1;1;1;1;1;31mX");
-        assert_eq!(t.cell(0, 0).fg, DEFAULT_FG);
+        assert_eq!(t.cell(0, 0).fg(), DEFAULT_FG);
         let t = term("\x1b[1;1;1;1;1;1;1;31mX");
-        assert_eq!(t.cell(0, 0).fg, 1);
+        assert_eq!(t.cell(0, 0).fg(), 1);
     }
 
     #[test]
     fn save_restore_cursor_visibility_and_reset() {
         let mut t = term("\x1b[2;3H\x1b[31m\x1b7\x1b[H\x1b[mX\x1b8Y");
-        assert_eq!((t.cell(1, 2).ch, t.cell(1, 2).fg), (b'Y', 1));
+        assert_eq!((t.cell(1, 2).ch(), t.cell(1, 2).fg()), ('Y', 1));
         t.feed(b"\x1b[s\x1b[4;4H\x1b[uZ");
-        assert_eq!(t.cell(1, 3).ch, b'Z');
+        assert_eq!(t.cell(1, 3).ch(), 'Z');
         t.feed(b"\x1b[?25l");
         assert!(!t.cursor_visible());
         t.feed(b"\x1b[?25h\x1b[?1049h");
