@@ -22,15 +22,20 @@ mod terminal_render;
 #[path = "desktop_shell.rs"]
 mod desktop_shell;
 #[cfg(test)]
-#[path = "window_frame.rs"]
-mod window_frame;
+#[path = "taskbar.rs"]
+mod taskbar;
+#[cfg(test)]
+#[path = "wolf_settings.rs"]
+mod wolf_settings;
+#[cfg(test)]
+use taskbar::window_frame;
 
 #[cfg(not(test))]
 use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, window_frame};
+use crate::{desktop_shell, taskbar, window_frame, wolf_settings};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -517,7 +522,9 @@ pub mod desk {
     use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
-    use super::window_frame::{self, OFFSET};
+    use super::taskbar::{self, State};
+    use super::window_frame::{self, OFFSET, Part};
+    use super::wolf_settings::{Change, Settings};
 
     /// The desktop never grows past this; a larger screen shows it centred.
     pub const MAX_WIDTH: u32 = 800;
@@ -531,10 +538,12 @@ pub mod desk {
     pub const STATUS_ID: u32 = 1;
     pub const TERMINAL_ID: u32 = 2;
     pub const MONITOR_ID: u32 = 3;
+    pub const SETTINGS_ID: u32 = 4;
+    pub const TASKBAR_ID: u32 = 5;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
-    /// The application windows, in Alt-Tab order.
-    pub const APPS: [u32; 2] = [TERMINAL_ID, MONITOR_ID];
+    /// The applications, in Alt-Tab and taskbar order.
+    pub const APPS: [u32; 3] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID];
 
     pub const COLS: usize = 100;
     pub const ROWS: usize = 40;
@@ -543,6 +552,13 @@ pub mod desk {
     pub const MONITOR_COLS: usize = 34;
     pub const MONITOR_ROWS: usize = 8;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
+    pub const SETTINGS_COLS: usize = 40;
+    pub const SETTINGS_ROWS: usize = 7;
+    pub type SettingsWindow = TerminalWindow<SETTINGS_COLS, SETTINGS_ROWS>;
+    pub const SETTINGS_PIXELS: usize = SettingsWindow::PIXELS;
+    const SETTINGS_FRAME: (u32, u32) = window_frame::outer(SettingsWindow::WIDTH, SettingsWindow::HEIGHT);
+    pub const SETTINGS_FRAME_PIXELS: usize = (SETTINGS_FRAME.0 * SETTINGS_FRAME.1) as usize;
+    pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
     pub const MONITOR_PIXELS: usize = Monitor::PIXELS;
@@ -609,6 +625,9 @@ pub mod desk {
         pub terminal_frame: &'a mut [u32],
         pub monitor: &'a mut [u32],
         pub monitor_frame: &'a mut [u32],
+        pub settings: &'a mut [u32],
+        pub settings_frame: &'a mut [u32],
+        pub taskbar: &'a mut [u32],
     }
 
     /// A window being moved by its title bar.
@@ -620,10 +639,20 @@ pub mod desk {
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 8>,
+        desktop: Compositor<'a, 10>,
         status: Status,
         term: Term,
         monitor: Monitor,
+        settings_window: SettingsWindow,
+        settings: Settings,
+        /// Pointer motion is multiplied by this (WolfSettings).
+        speed: u8,
+        /// Which applications are running, in `APPS` order.
+        running: [bool; 3],
+        /// What the taskbar shows now, to redraw it only on a change.
+        shown: Option<[State; 3]>,
+        /// The machine as last read, for redraws that read nothing.
+        facts: Facts,
         router: Router,
         shell: Shell,
         width: u32,
@@ -658,11 +687,31 @@ pub mod desk {
     }
 
     const fn frame_size(app: u32) -> (u32, u32) {
-        if app == MONITOR_ID { MONITOR_FRAME } else { TERMINAL_FRAME }
+        match app {
+            MONITOR_ID => MONITOR_FRAME,
+            SETTINGS_ID => SETTINGS_FRAME,
+            _ => TERMINAL_FRAME,
+        }
     }
 
     const fn title(app: u32) -> &'static [u8] {
-        if app == MONITOR_ID { b"WolfMonitor" } else { b"WolfTerminal" }
+        match app {
+            MONITOR_ID => b"WolfMonitor",
+            SETTINGS_ID => b"WolfSettings",
+            _ => b"WolfTerminal",
+        }
+    }
+
+    /// An application's place in `APPS`.
+    fn slot(app: u32) -> usize {
+        APPS.iter().position(|&a| a == app).expect("an application")
+    }
+
+    const fn layout_name(layout: KeyLayout) -> &'static [u8] {
+        match layout {
+            KeyLayout::TurkishQ => b"Turkish Q",
+            KeyLayout::Us => b"US",
+        }
     }
 
     impl<'a> Desk<'a> {
@@ -673,31 +722,63 @@ pub mod desk {
             if size(width.into(), height.into()) != Some((width, height)) {
                 return Err(DeskError::Screen);
             }
-            let Buffers { status, terminal, terminal_frame, monitor, monitor_frame } = buffers;
-            // Frames are drawn before they are added: a window must be
-            // opaque when it goes on, and frames start unfocused.
-            for (app, pixels) in [(TERMINAL_ID, &mut *terminal_frame), (MONITOR_ID, &mut *monitor_frame)] {
+            let Buffers {
+                status,
+                terminal,
+                terminal_frame,
+                monitor,
+                monitor_frame,
+                settings,
+                settings_frame,
+                taskbar: bar,
+            } = buffers;
+            // Frames and the taskbar are drawn before they are added: a
+            // window must be opaque when it goes on. Frames start unfocused.
+            for (app, pixels) in [
+                (TERMINAL_ID, &mut *terminal_frame),
+                (MONITOR_ID, &mut *monitor_frame),
+                (SETTINGS_ID, &mut *settings_frame),
+            ] {
                 let (w, h) = frame_size(app);
                 window_frame::draw(pixels, w, h, w, title(app), false).ok_or(Error::InvalidImage)?;
             }
-            let mut desktop = Compositor::<8>::new(width, height, BACKGROUND)?;
+            taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
+            let mut desktop = Compositor::<10>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
+            let work = height - BELOW_STATUS - taskbar::HEIGHT;
             let (mw, mh) = MONITOR_FRAME;
             let (mx, my) = ((width - mw - MARGIN) as i32, (BELOW_STATUS + MARGIN) as i32);
             desktop.add_editable(MONITOR_ID + FRAME, mx, my, mw, mh, monitor_frame, true)?;
             let monitor = Monitor::open(&mut desktop, MONITOR_ID, mx + OFFSET.0, my + OFFSET.1, monitor, Layout::Us)?;
+            // WolfSettings starts closed, its windows hidden in place.
+            let (sw, sh) = SETTINGS_FRAME;
+            let (ex, ey) = (((width - sw) / 2) as i32 + 40, (BELOW_STATUS + work / 4) as i32);
+            desktop.add_editable(SETTINGS_ID + FRAME, ex, ey, sw, sh, settings_frame, true)?;
+            let settings_window =
+                SettingsWindow::open(&mut desktop, SETTINGS_ID, ex + OFFSET.0, ey + OFFSET.1, settings, Layout::Us)?;
+            desktop.set_hidden(SETTINGS_ID + FRAME, true)?;
+            desktop.set_hidden(SETTINGS_ID, true)?;
             let (tw, th) = TERMINAL_FRAME;
             let tx = ((width - tw) / 2) as i32;
-            let ty = (BELOW_STATUS + (height - BELOW_STATUS - th) / 2) as i32;
+            let ty = (BELOW_STATUS + (work - th) / 2) as i32;
             desktop.add_editable(TERMINAL_ID + FRAME, tx, ty, tw, th, terminal_frame, true)?;
             let term = Term::open(&mut desktop, TERMINAL_ID, tx + OFFSET.0, ty + OFFSET.1, terminal, Layout::TurkishQ)?;
+            let by = (height - taskbar::HEIGHT) as i32;
+            desktop.add_editable(TASKBAR_ID, 0, by, width, taskbar::HEIGHT, bar, true)?;
             desktop.focus(TERMINAL_ID)?;
+            desktop.raise(TASKBAR_ID)?;
             Ok(Self {
                 desktop,
                 status,
                 term,
                 monitor,
+                settings_window,
+                settings: Settings::new(),
+                speed: 1,
+                running: [true, true, false],
+                shown: None,
+                facts: Facts::default(),
                 router: Router::new(MOVE_KEY),
                 shell: Shell::new(),
                 width,
@@ -709,6 +790,24 @@ pub mod desk {
                 active: None,
                 commands: 0,
             })
+        }
+
+        /// Where an application stands, as its taskbar button shows it.
+        pub fn state(&self, app: u32) -> State {
+            if !self.running[slot(app)] {
+                State::Closed
+            } else if self.desktop.hidden(app).unwrap_or(true) {
+                State::Minimized
+            } else if self.focused() == Some(app) {
+                State::Focused
+            } else {
+                State::Open
+            }
+        }
+
+        /// The pointer speed WolfSettings chose.
+        pub const fn speed(&self) -> u8 {
+            self.speed
         }
 
         /// Where the pointer's tip is.
@@ -751,13 +850,17 @@ pub mod desk {
             self.layout
         }
 
-        /// Banner, prompt, status line, monitor and frames, composed in full.
+        /// Banner, prompt, status line, monitor, frames and taskbar,
+        /// composed in full.
         pub fn start(&mut self, facts: Facts, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            self.facts = facts;
             let reply = self.shell.start();
             self.term.write(&mut self.desktop, reply.as_bytes())?;
-            self.show_status(&facts)?;
-            self.show_monitor(&facts)?;
+            self.show_status()?;
+            self.show_monitor()?;
+            self.show_settings()?;
             self.frames()?;
+            self.taskbar()?;
             let (x, y) = ((self.width / 2) as i32, (self.height / 2) as i32);
             self.router.handle(&mut self.desktop, Event::PointerTo { x, y })?;
             self.desktop.damage_all();
@@ -780,7 +883,7 @@ pub mod desk {
 
         /// One press or release of a USB HID keyboard usage. `facts` is
         /// read only if a command runs. Alt-Tab moves the focus to the next
-        /// application window; everything else goes to the focused window.
+        /// shown application; everything else goes to the focused window.
         pub fn key(
             &mut self,
             usage: u16,
@@ -789,6 +892,7 @@ pub mod desk {
             screen: &mut [u32],
         ) -> Result<Outcome, DeskError> {
             let quiet = |desk: &mut Self, screen: &mut [u32]| -> Result<Outcome, DeskError> {
+                desk.after()?;
                 Ok(Outcome { repaint: desk.compose(screen)?, ran: None, action: Action::None })
             };
             if usage == LEFT_ALT || usage == RIGHT_ALT {
@@ -809,56 +913,88 @@ pub mod desk {
             )?;
             let mut ran = None;
             let mut action = Action::None;
-            if let Some(Delivery::Key { id: MONITOR_ID, .. }) = delivery {
-                // The monitor runs no program; its keymap still follows the
-                // modifiers so it reads keys right once one does.
-                let _ = delivery.and_then(|d| self.monitor.deliver(d));
-            } else if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
-                let mut seen = None;
-                let reply: Reply = self.shell.input(bytes.as_bytes(), || {
-                    let read = facts();
-                    seen = Some(read);
-                    read
-                });
-                self.term.write(&mut self.desktop, reply.as_bytes())?;
-                ran = reply.ran;
-                action = reply.action;
-                if let Action::Layout(layout) = action {
-                    self.layout = layout;
-                    let layout = match layout {
-                        KeyLayout::Us => Layout::Us,
-                        KeyLayout::TurkishQ => Layout::TurkishQ,
-                    };
-                    self.term.keymap().set_layout(layout);
-                    self.monitor.keymap().set_layout(layout);
+            match delivery {
+                Some(Delivery::Key { id: MONITOR_ID, .. }) => {
+                    // The monitor runs no program; its keymap still follows
+                    // the modifiers so it reads keys right once one does.
+                    let _ = delivery.and_then(|d| self.monitor.deliver(d));
                 }
-                if ran.is_some() {
-                    self.commands += 1;
+                Some(Delivery::Key { id: SETTINGS_ID, code, down }) => {
+                    let _ = delivery.and_then(|d| self.settings_window.deliver(d));
+                    match self.settings.key(code as u16, down, self.speed) {
+                        Change::None => {}
+                        Change::Selection => self.show_settings()?,
+                        Change::Layout => self.set_layout(match self.layout {
+                            KeyLayout::TurkishQ => KeyLayout::Us,
+                            KeyLayout::Us => KeyLayout::TurkishQ,
+                        })?,
+                        Change::Speed(speed) => {
+                            self.speed = speed;
+                            self.show_settings()?;
+                        }
+                    }
                 }
-                if let Some(read) = seen {
-                    self.show_status(&read)?;
-                    self.show_monitor(&read)?;
+                _ => {
+                    if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
+                        let mut seen = None;
+                        let reply: Reply = self.shell.input(bytes.as_bytes(), || {
+                            let read = facts();
+                            seen = Some(read);
+                            read
+                        });
+                        self.term.write(&mut self.desktop, reply.as_bytes())?;
+                        ran = reply.ran;
+                        action = reply.action;
+                        if ran.is_some() {
+                            self.commands += 1;
+                        }
+                        if let Some(read) = seen {
+                            self.facts = read;
+                            self.show_status()?;
+                            self.show_monitor()?;
+                        }
+                        if let Action::Layout(layout) = action {
+                            self.set_layout(layout)?;
+                        }
+                    }
                 }
             }
+            self.after()?;
             Ok(Outcome { repaint: self.compose(screen)?, ran, action })
         }
 
-        /// Alt-Tab: focus and raise the application after the focused one.
-        /// The window left behind hears Alt go up, so it doesn't stay held.
+        /// Use `layout` in every window, the status bar and WolfSettings.
+        fn set_layout(&mut self, layout: KeyLayout) -> Result<(), DeskError> {
+            self.layout = layout;
+            let keys = match layout {
+                KeyLayout::Us => Layout::Us,
+                KeyLayout::TurkishQ => Layout::TurkishQ,
+            };
+            self.term.keymap().set_layout(keys);
+            self.monitor.keymap().set_layout(keys);
+            self.settings_window.keymap().set_layout(keys);
+            self.show_status()?;
+            self.show_settings()
+        }
+
+        /// Alt-Tab: focus and raise the shown application after the
+        /// focused one. The window left behind hears Alt go up, so it
+        /// doesn't stay held.
         fn switch(&mut self) -> Result<(), DeskError> {
             let current = self.focused().and_then(app_of);
-            let next = match current {
-                Some(app) => {
-                    let at = APPS.iter().position(|&a| a == app).unwrap_or(0);
-                    APPS[(at + 1) % APPS.len()]
-                }
-                None => APPS[0],
+            let start = current.map_or(APPS.len() - 1, slot);
+            let next = (1..=APPS.len())
+                .map(|step| APPS[(start + step) % APPS.len()])
+                .find(|&app| matches!(self.state(app), State::Open | State::Focused));
+            let Some(next) = next else {
+                return Ok(());
             };
             if let Some(app) = current {
                 for alt in [LEFT_ALT, RIGHT_ALT] {
                     let up = Delivery::Key { id: app, code: u32::from(alt), down: false };
                     match app {
                         MONITOR_ID => drop(self.monitor.deliver(up)),
+                        SETTINGS_ID => drop(self.settings_window.deliver(up)),
                         _ => drop(self.term.deliver(up)),
                     }
                 }
@@ -868,15 +1004,82 @@ pub mod desk {
 
         fn focus_app(&mut self, app: u32) -> Result<(), DeskError> {
             self.desktop.focus(app)?;
-            self.raise(app)?;
-            self.frames()
+            self.raise(app)
         }
 
-        /// Bring an application to the top with its frame right below it.
+        /// Bring an application to the top with its frame right below it;
+        /// the taskbar stays above every window.
         fn raise(&mut self, app: u32) -> Result<(), DeskError> {
             self.desktop.raise(app + FRAME)?;
             self.desktop.raise(app)?;
+            self.desktop.raise(TASKBAR_ID)?;
             Ok(())
+        }
+
+        /// Hide an application's windows and pass the focus to the
+        /// topmost application still shown.
+        fn hide(&mut self, app: u32) -> Result<(), DeskError> {
+            let had_focus = self.focused() == Some(app);
+            self.desktop.set_hidden(app, true)?;
+            self.desktop.set_hidden(app + FRAME, true)?;
+            if had_focus {
+                let top = self.desktop.order().filter(|&id| APPS.contains(&id)).filter(|&id| self.desktop.hidden(id) == Ok(false)).last();
+                if let Some(top) = top {
+                    self.focus_app(top)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn show(&mut self, app: u32) -> Result<(), DeskError> {
+            self.desktop.set_hidden(app + FRAME, false)?;
+            self.desktop.set_hidden(app, false)?;
+            self.focus_app(app)
+        }
+
+        /// Close an application: its windows are hidden and its state is
+        /// dropped, so it starts afresh when launched again.
+        fn close(&mut self, app: u32) -> Result<(), DeskError> {
+            self.hide(app)?;
+            self.running[slot(app)] = false;
+            match app {
+                TERMINAL_ID => {
+                    self.shell = Shell::new();
+                    self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
+                }
+                SETTINGS_ID => {
+                    self.settings = Settings::new();
+                    self.show_settings()?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        /// Launch a closed application, or bring back a hidden one.
+        fn launch(&mut self, app: u32) -> Result<(), DeskError> {
+            if !self.running[slot(app)] {
+                self.running[slot(app)] = true;
+                match app {
+                    TERMINAL_ID => {
+                        let reply = self.shell.start();
+                        self.term.write(&mut self.desktop, reply.as_bytes())?;
+                    }
+                    MONITOR_ID => self.show_monitor()?,
+                    _ => self.show_settings()?,
+                }
+            }
+            self.show(app)
+        }
+
+        /// A taskbar button: launch or bring back, focus, or minimise the
+        /// application that has the focus.
+        fn activate(&mut self, app: u32) -> Result<(), DeskError> {
+            match self.state(app) {
+                State::Closed | State::Minimized => self.launch(app),
+                State::Open => self.focus_app(app),
+                State::Focused => self.hide(app),
+            }
         }
 
         /// Move an application's frame to (`x`, `y`) and its content with it.
@@ -901,6 +1104,14 @@ pub mod desk {
             Ok(())
         }
 
+        /// After any input: frames follow their windows and show the
+        /// focus, and the taskbar shows every application's state.
+        fn after(&mut self) -> Result<(), DeskError> {
+            self.follow()?;
+            self.frames()?;
+            self.taskbar()
+        }
+
         /// Redraw the frames when the focused application changed.
         fn frames(&mut self) -> Result<(), DeskError> {
             let now = self.focused().and_then(app_of);
@@ -919,9 +1130,28 @@ pub mod desk {
             Ok(())
         }
 
+        /// Redraw the taskbar when an application's state changed.
+        fn taskbar(&mut self) -> Result<(), DeskError> {
+            let states = APPS.map(|app| self.state(app));
+            if self.shown == Some(states) {
+                return Ok(());
+            }
+            let buttons = [0, 1, 2].map(|i| (title(APPS[i]), states[i]));
+            let width = self.width;
+            self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
+                taskbar::draw(pixels, width, pitch, &buttons)?;
+                Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
+            })?;
+            self.shown = Some(states);
+            Ok(())
+        }
+
         /// One relative pointer movement and the buttons now held. A press
         /// on a window raises and focuses its application; a press on a
-        /// title bar, or with Left GUI held, starts moving it.
+        /// title bar, or with Left GUI held, starts moving it; the title
+        /// bar's buttons minimise or close it, and the taskbar's launch,
+        /// bring back, focus or minimise. Motion is scaled by the pointer
+        /// speed WolfSettings chose.
         pub fn pointer(
             &mut self,
             dx: i32,
@@ -930,6 +1160,7 @@ pub mod desk {
             held: &mut u8,
             screen: &mut [u32],
         ) -> Result<Option<Rect>, DeskError> {
+            let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
                 self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
                 if let Some(drag) = self.drag {
@@ -944,7 +1175,7 @@ pub mod desk {
                     continue;
                 }
                 let down = buttons & (1 << button) != 0;
-                if button == 0 && down && *held == 0 && self.frame_press()? {
+                if button == 0 && down && *held == 0 && self.desk_press()? {
                     continue;
                 }
                 if button == 0 && !down && self.drag.take().is_some() {
@@ -960,30 +1191,42 @@ pub mod desk {
                     self.raise(app)?;
                 }
             }
-            self.follow()?;
-            self.frames()?;
+            self.after()?;
             self.compose(screen)
         }
 
-        /// A primary press on a frame: focus its application and, on the
-        /// title bar, start moving it. Returns whether the press is taken.
-        fn frame_press(&mut self) -> Result<bool, DeskError> {
+        /// A primary press the desk handles itself, on a frame or the
+        /// taskbar. Returns whether the press was taken.
+        fn desk_press(&mut self) -> Result<bool, DeskError> {
             let (px, py) = self.router.pointer();
             let Some(id) = self.desktop.hit(px, py) else {
                 return Ok(false);
             };
+            let (wx, wy, ww, wh) = self.desktop.bounds(id)?;
+            if id == TASKBAR_ID {
+                if let Some(index) = taskbar::button_at(px - wx, py - wy, APPS.len()) {
+                    self.activate(APPS[index])?;
+                }
+                return Ok(true);
+            }
             let Some(app) = id.checked_sub(FRAME).filter(|app| APPS.contains(app)) else {
                 return Ok(false);
             };
-            let (fx, fy, fw, _) = self.desktop.bounds(id)?;
-            if window_frame::on_title(px - fx, py - fy, fw) {
-                self.drag = Some(Drag { app, grab: (px - fx, py - fy) });
+            match window_frame::part(px - wx, py - wy, ww, wh) {
+                Some(Part::Minimize) => self.hide(app)?,
+                Some(Part::Close) => self.close(app)?,
+                Some(Part::Title) => {
+                    self.drag = Some(Drag { app, grab: (px - wx, py - wy) });
+                    self.focus_app(app)?;
+                }
+                Some(Part::Border) | None => self.focus_app(app)?,
             }
-            self.focus_app(app)?;
             Ok(true)
         }
 
-        fn show_status(&mut self, facts: &Facts) -> Result<(), DeskError> {
+        fn show_status(&mut self) -> Result<(), DeskError> {
+            let facts = self.facts;
+            let facts = &facts;
             let mut line = Line::<160>::new();
             line.put(b"\x1b[H\x1b[2K\x1b[7m WolfOS \x1b[m  layout ");
             line.put(match self.layout {
@@ -998,13 +1241,15 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
-            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, help lists commands");
+            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, the taskbar opens apps");
             self.status.write(&mut self.desktop, line.as_bytes())?;
             Ok(())
         }
 
         /// WolfMonitor: the machine at a glance, refreshed after commands.
-        fn show_monitor(&mut self, facts: &Facts) -> Result<(), DeskError> {
+        fn show_monitor(&mut self) -> Result<(), DeskError> {
+            let facts = self.facts;
+            let facts = &facts;
             let mut text = Line::<512>::new();
             text.put(b"\x1b[H\x1b[2J CPUs          ");
             text.number(facts.cpus as u64);
@@ -1029,6 +1274,14 @@ pub mod desk {
             text.put(b"\r\n Power         ");
             text.put(if facts.power_plan { b"ACPI S5" } else { b"none" });
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// WolfSettings' text for the values in use.
+        fn show_settings(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<512>::new();
+            self.settings.text(layout_name(self.layout), self.speed, &mut |bytes| text.put(bytes));
+            self.settings_window.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }
     }
@@ -1105,6 +1358,9 @@ pub mod desk {
             terminal_frame: Vec<u32>,
             monitor: Vec<u32>,
             monitor_frame: Vec<u32>,
+            settings: Vec<u32>,
+            settings_frame: Vec<u32>,
+            taskbar: Vec<u32>,
         }
 
         fn bufs() -> Bufs {
@@ -1115,6 +1371,9 @@ pub mod desk {
                 terminal_frame: vec![0; TERMINAL_FRAME_PIXELS],
                 monitor: vec![0; MONITOR_PIXELS],
                 monitor_frame: vec![0; MONITOR_FRAME_PIXELS],
+                settings: vec![0; SETTINGS_PIXELS],
+                settings_frame: vec![0; SETTINGS_FRAME_PIXELS],
+                taskbar: vec![0; TASKBAR_PIXELS],
             }
         }
 
@@ -1130,6 +1389,9 @@ pub mod desk {
                         terminal_frame: &mut $b.terminal_frame,
                         monitor: &mut $b.monitor,
                         monitor_frame: &mut $b.monitor_frame,
+                        settings: &mut $b.settings,
+                        settings_frame: &mut $b.settings_frame,
+                        taskbar: &mut $b.taskbar,
                     },
                 )
             };
@@ -1408,7 +1670,10 @@ pub mod desk {
             let mut desk = open!(800, 600, b).unwrap();
             desk.start(facts(), &mut b.screen).unwrap();
             let order: Vec<u32> = desk.order().collect();
-            assert_eq!(order, [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, TERMINAL_ID + FRAME, TERMINAL_ID]);
+            assert_eq!(
+                order,
+                [STATUS_ID, MONITOR_ID + FRAME, MONITOR_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, TASKBAR_ID]
+            );
             for app in APPS {
                 let (cx, cy, cw, ch) = desk.window(app).unwrap();
                 let (fx, fy, fw, fh) = desk.window(app + FRAME).unwrap();
@@ -1457,7 +1722,7 @@ pub mod desk {
             alt_tab(&mut desk, &mut b.screen);
             assert_eq!(desk.focused(), Some(MONITOR_ID));
             let order: Vec<u32> = desk.order().collect();
-            assert_eq!(&order[3..], [MONITOR_ID + FRAME, MONITOR_ID]);
+            assert_eq!(&order[order.len() - 3..], [MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]);
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             // Keys typed now don't reach the shell.
             let out = desk.key(usage(b'x'), true, facts, &mut b.screen).unwrap();
@@ -1495,7 +1760,7 @@ pub mod desk {
             assert_eq!(desk.window(MONITOR_ID).unwrap().1, cy + 200);
             // On top, frame right below.
             let order: Vec<u32> = desk.order().collect();
-            assert_eq!(&order[3..], [MONITOR_ID + FRAME, MONITOR_ID]);
+            assert_eq!(&order[order.len() - 3..], [MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]);
             // A later move without a button moves nothing.
             desk.pointer(10, 10, 0, &mut held, &mut b.screen).unwrap();
             assert_eq!(desk.window(MONITOR_ID).unwrap().0, cx - 300);
@@ -1524,9 +1789,146 @@ pub mod desk {
             click(&mut desk, mx + mw as i32 - 4, my + 10, &mut b.screen);
             assert_eq!(desk.focused(), Some(MONITOR_ID));
             let order: Vec<u32> = desk.order().collect();
-            assert_eq!(order, [STATUS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID]);
+            assert_eq!(
+                order,
+                [STATUS_ID, SETTINGS_ID + FRAME, SETTINGS_ID, TERMINAL_ID + FRAME, TERMINAL_ID, MONITOR_ID + FRAME, MONITOR_ID, TASKBAR_ID]
+            );
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
+        }
+
+        fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {
+            let (_, by, _, _) = desk.window(TASKBAR_ID).unwrap();
+            click(desk, 4 + index * (taskbar::BUTTON_W as i32 + 4) + 20, by + 10, screen);
+        }
+
+        fn frame_button(desk: &mut Desk<'_>, app: u32, from_right: i32, screen: &mut [u32]) {
+            let (fx, fy, fw, _) = desk.window(app + FRAME).unwrap();
+            click(desk, fx + fw as i32 - from_right, fy + 6, screen);
+        }
+
+        const CLOSE: i32 = 1 + 2 + 6;
+        const MINIMIZE: i32 = CLOSE + 14;
+
+        fn states(desk: &Desk<'_>) -> [State; 3] {
+            APPS.map(|app| desk.state(app))
+        }
+
+        fn set_row(desk: &Desk<'_>, row: usize) -> String {
+            latin5(&desk.settings_window.terminal().row_text(row))
+        }
+
+        #[test]
+        fn the_taskbar_shows_every_application_and_launches_wolfsettings() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert_eq!(states(&desk), [State::Focused, State::Open, State::Closed]);
+            let (bx, by, bw, bh) = desk.window(TASKBAR_ID).unwrap();
+            assert_eq!((bx, by, bw, bh), (0, 580, 800, taskbar::HEIGHT));
+            // The focused application's button shows it.
+            assert_eq!(b.screen[590 * 800 + 4 + 100], taskbar::button_colour(State::Focused));
+            assert_eq!(b.screen[590 * 800 + 120 + 100], taskbar::button_colour(State::Open));
+            // A press on WolfSettings' button launches it, focused, on top.
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            assert_eq!(states(&desk), [State::Open, State::Open, State::Focused]);
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            let order: Vec<u32> = desk.order().collect();
+            assert_eq!(&order[order.len() - 3..], [SETTINGS_ID + FRAME, SETTINGS_ID, TASKBAR_ID]);
+            assert!(set_row(&desk, 0).contains("WolfSettings"));
+            assert!(set_row(&desk, 2).contains("Keyboard layout  Turkish Q"));
+            assert_eq!(b.screen[590 * 800 + 236 + 100], taskbar::button_colour(State::Focused));
+            // Every window fits above the taskbar, at 640x480 too.
+            let mut b = bufs();
+            let mut desk = open!(640, 480, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            for id in [TERMINAL_ID + FRAME, MONITOR_ID + FRAME, SETTINGS_ID + FRAME] {
+                let (_, y, _, h) = desk.window(id).unwrap();
+                assert!(y as u32 + h <= 480 - taskbar::HEIGHT, "{id}");
+            }
+        }
+
+        #[test]
+        fn minimise_hides_a_window_and_the_taskbar_brings_it_back() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let (mx, my, mw, _) = desk.window(MONITOR_ID).unwrap();
+            frame_button(&mut desk, MONITOR_ID, MINIMIZE, &mut b.screen);
+            assert_eq!(states(&desk), [State::Focused, State::Minimized, State::Closed]);
+            // Where it was shows the background now.
+            assert_eq!(b.screen[(my as usize + 10) * 800 + (mx + mw as i32 - 4) as usize], BACKGROUND);
+            // Alt-Tab skips it.
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            // Its button brings it back, focused; a second press minimises.
+            taskbar_button(&mut desk, 1, &mut b.screen);
+            assert_eq!(states(&desk), [State::Open, State::Focused, State::Closed]);
+            taskbar_button(&mut desk, 1, &mut b.screen);
+            assert_eq!(states(&desk), [State::Focused, State::Minimized, State::Closed]);
+            // Minimising the focused terminal passes the focus on.
+            taskbar_button(&mut desk, 1, &mut b.screen);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(states(&desk), [State::Minimized, State::Focused, State::Closed]);
+        }
+
+        #[test]
+        fn close_stops_an_application_and_relaunch_starts_it_afresh() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_line(&mut desk, b"mem", &mut b.screen);
+            frame_button(&mut desk, TERMINAL_ID, CLOSE, &mut b.screen);
+            assert_eq!(states(&desk), [State::Closed, State::Focused, State::Closed]);
+            assert_eq!(desk.focused(), Some(MONITOR_ID));
+            // Keys go to the monitor, never to the closed shell.
+            type_line(&mut desk, b"x\r", &mut b.screen);
+            taskbar_button(&mut desk, 0, &mut b.screen);
+            assert_eq!(states(&desk), [State::Focused, State::Open, State::Closed]);
+            // A fresh session: banner, empty prompt, the old line gone.
+            assert!(row(&desk, 0).starts_with("WolfOS desktop terminal."));
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            let out = type_line(&mut desk, b"mem\r", &mut b.screen);
+            assert_eq!(out.ran, None);
+            assert!(rows(&desk).iter().any(|r| r.starts_with("memory")));
+            // WolfSettings closes too and comes back on its first row.
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            desk.key(0x51, true, facts, &mut b.screen).unwrap();
+            frame_button(&mut desk, SETTINGS_ID, CLOSE, &mut b.screen);
+            assert_eq!(desk.state(SETTINGS_ID), State::Closed);
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            assert!(set_row(&desk, 2).contains("> Keyboard layout"));
+        }
+
+        #[test]
+        fn wolfsettings_changes_the_layout_and_the_pointer_speed() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            // Right switches the layout everywhere.
+            desk.key(0x4f, true, facts, &mut b.screen).unwrap();
+            desk.key(0x4f, false, facts, &mut b.screen).unwrap();
+            assert_eq!(desk.layout(), KeyLayout::Us);
+            assert!(set_row(&desk, 2).contains("Keyboard layout  US"));
+            let status = latin5(&desk.status().row_text(0));
+            assert!(status.contains("layout us"), "{status}");
+            // Down, Right: speed 2; the pointer moves twice as far.
+            desk.key(0x51, true, facts, &mut b.screen).unwrap();
+            desk.key(0x4f, true, facts, &mut b.screen).unwrap();
+            assert_eq!(desk.speed(), 2);
+            assert!(set_row(&desk, 3).contains("Pointer speed    2x"));
+            let (px, py) = desk.pointer_at();
+            let mut held = 0;
+            desk.pointer(5, -3, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.pointer_at(), (px + 10, py - 6));
+            // The terminal types US now: the key at ';' is ';'.
+            alt_tab(&mut desk, &mut b.screen);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            desk.key(0x33, true, facts, &mut b.screen).unwrap();
+            assert_eq!(row(&desk, 1), "wolf:~$ ;");
         }
 
         #[test]

@@ -2,11 +2,12 @@
 import unittest
 
 from qemu_desktop_session_smoke import (
-    ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, check_frames,
-    check_screen, frame_colours, monitor_title, plan, ppm, ready, validate,
+    ARROW_FILL, ARROW_OUTLINE, BACKGROUND, DRAG, FRAME_SOURCE, MONITOR_DRAG, STATUS_Y, TASKBAR_SOURCE,
+    check_frames, check_screen, check_settings, focused_button_colour, frame_colours, monitor_title,
+    plan, ppm, ready, taskbar_point, validate,
 )
 
-READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 "
+READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
               "keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal")
 INPUT_LINE = ("WOLFOS_DESKTOP_INPUT keyboard_irqs=92 keyboard_eois=92 keyboard_dropped=0 keyboard_lost=0 "
               "mouse_irqs=33 mouse_eois=33 mouse_dropped=0 mouse_lost=0 mouse_resync=0 mouse_overflow=0")
@@ -28,6 +29,19 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None)
         "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
         "WOLFOS_DESKTOP_FOCUS window=3",
         "WOLFOS_DESKTOP_MOVED window=3 x=467 y=392",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_LAYOUT name=us",
+        "WOLFOS_DESKTOP_POINTER_SPEED value=2",
+        "WOLFOS_DESKTOP_POINTER_SPEED value=1",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=3 state=minimized",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        "WOLFOS_DESKTOP_WINDOW app=3 state=open",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -101,6 +115,19 @@ class DesktopSessionEvidenceTests(unittest.TestCase):
             "WOLFOS_DESKTOP_MOVED window=2 x=60 y=100",
             "WOLFOS_DESKTOP_FOCUS window=3",
             "WOLFOS_DESKTOP_MOVED window=3 x=467 y=392",
+            "WOLFOS_DESKTOP_FOCUS window=2",
+            "WOLFOS_DESKTOP_FOCUS window=4",
+            "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+            "WOLFOS_DESKTOP_LAYOUT name=us",
+            "WOLFOS_DESKTOP_POINTER_SPEED value=2",
+            "WOLFOS_DESKTOP_POINTER_SPEED value=1",
+            "WOLFOS_DESKTOP_FOCUS window=2",
+            "WOLFOS_DESKTOP_WINDOW app=4 state=closed",
+            "WOLFOS_DESKTOP_FOCUS window=3",
+            "WOLFOS_DESKTOP_FOCUS window=2",
+            "WOLFOS_DESKTOP_WINDOW app=3 state=minimized",
+            "WOLFOS_DESKTOP_FOCUS window=3",
+            "WOLFOS_DESKTOP_WINDOW app=3 state=open",
             "WOLFOS_DESKTOP_FOCUS window=2",
             "WOLFOS_DESKTOP_COMMAND name=poweroff",
         ]
@@ -222,6 +249,50 @@ class WindowFrameEvidenceTests(unittest.TestCase):
         r, shot = self.frames(paint=lambda put: put(112 + 587 + 40, 84 + 52 - 14, self.COLOURS["INACTIVE"]))
         with self.assertRaises(ValueError):
             check_frames(shot, r, self.COLOURS)
+
+
+class TaskbarEvidenceTests(unittest.TestCase):
+    COLOURS = frame_colours(FRAME_SOURCE.read_text())
+    FOCUSED = focused_button_colour(TASKBAR_SOURCE.read_text())
+
+    def shot(self, paint=None, width=1024, height=768):
+        pixels = bytearray(bytes(BACKGROUND) * (width * height))
+
+        def put(x, y, rgb):
+            i = (y * width + x) * 3
+            pixels[i:i + 3] = bytes(rgb)
+
+        put(112 + 320 - 1 + 2, 84 + 185 - 16 + 2, self.COLOURS["ACTIVE"])
+        put(112 + 256 + 80, 84 + 590, self.FOCUSED)
+        if paint:
+            paint(put)
+        return b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels)
+
+    def test_geometry_and_colours(self):
+        r = ready(log())
+        self.assertEqual((r.sx, r.sy), (320, 185))
+        self.assertEqual(taskbar_point(r, 0), (24, 590))
+        self.assertEqual(taskbar_point(r, 2), (256, 590))
+        self.assertEqual(self.FOCUSED, (0x2F, 0x6D, 0xB5))
+        with self.assertRaises(ValueError):
+            focused_button_colour("nothing here")
+
+    def test_settings_on_screen(self):
+        r = ready(log())
+        self.assertIn("WolfSettings launched", check_settings(self.shot(), r, self.COLOURS, self.FOCUSED))
+        bad_frame = self.shot(lambda put: put(112 + 320 + 1, 84 + 185 - 14, self.COLOURS["INACTIVE"]))
+        with self.assertRaises(ValueError):
+            check_settings(bad_frame, r, self.COLOURS, self.FOCUSED)
+        bad_button = self.shot(lambda put: put(112 + 256 + 80, 84 + 590, BACKGROUND))
+        with self.assertRaises(ValueError):
+            check_settings(bad_button, r, self.COLOURS, self.FOCUSED)
+
+    def test_lifecycle_events_are_required(self):
+        for line in ("WOLFOS_DESKTOP_WINDOW app=4 state=closed", "WOLFOS_DESKTOP_LAYOUT name=us",
+                     "WOLFOS_DESKTOP_WINDOW app=3 state=minimized"):
+            text = log().replace(line + "\r\n", "", 1)
+            with self.assertRaises(ValueError, msg=line):
+                validate(text, SHUTDOWN, 0)
 
 
 if __name__ == "__main__":

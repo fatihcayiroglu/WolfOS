@@ -43,6 +43,9 @@ pub enum Error {
     NotEditable,
     WrongTarget,
     Draw(gfx_raster::Error),
+    /// A hidden window can't take the focus.
+    #[cfg(any(test, wolfos_desktop))]
+    Hidden,
 }
 
 /// A window's image: lent for the compositor's lifetime, either read-only
@@ -80,6 +83,9 @@ struct Window<'a> {
     height: u32,
     pixels: Pixels<'a>,
     opaque: bool,
+    /// A hidden window keeps its place in the stack and its image but is
+    /// neither drawn nor hit.
+    hidden: bool,
 }
 
 /// Screen-space area, which may hang off any edge of the screen.
@@ -222,7 +228,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// Window ids from bottom to top.
-    #[cfg(test)]
+    #[cfg(any(test, wolfos_desktop))]
     pub fn order(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.count).map(|i| self.window(i).id)
     }
@@ -299,6 +305,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
             height,
             pixels,
             opaque,
+            hidden: false,
         };
         let area = Area::of(&window);
         self.stack[self.count] = Some(window);
@@ -321,6 +328,29 @@ impl<'a, const N: usize> Compositor<'a, N> {
         }
         self.damage(area);
         Ok(())
+    }
+
+    /// Hide or show a window. A hidden window loses the focus; showing
+    /// one does not give it the focus.
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn set_hidden(&mut self, id: u32, hidden: bool) -> Result<(), Error> {
+        let index = self.find(id)?;
+        let window = self.window_mut(index);
+        if window.hidden == hidden {
+            return Ok(());
+        }
+        window.hidden = hidden;
+        let area = Area::of(window);
+        if hidden && self.focus == Some(id) {
+            self.focus = None;
+        }
+        self.damage(area);
+        Ok(())
+    }
+
+    #[cfg(any(test, wolfos_desktop))]
+    pub fn hidden(&self, id: u32) -> Result<bool, Error> {
+        Ok(self.window(self.find(id)?).hidden)
     }
 
     pub fn move_to(&mut self, id: u32, x: i32, y: i32) -> Result<(), Error> {
@@ -428,6 +458,10 @@ impl<'a, const N: usize> Compositor<'a, N> {
 
     /// Give a window the keyboard and bring it to the top.
     pub fn focus(&mut self, id: u32) -> Result<(), Error> {
+        #[cfg(any(test, wolfos_desktop))]
+        if self.hidden(id)? {
+            return Err(Error::Hidden);
+        }
         self.raise(id)?;
         self.focus = Some(id);
         Ok(())
@@ -440,6 +474,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         (0..self.count)
             .rev()
             .map(|i| self.window(i))
+            .filter(|window| !window.hidden)
             .find_map(|window| {
                 let (dx, dy) = (x as i64 - window.x as i64, y as i64 - window.y as i64);
                 let inside = (0..window.width as i64).contains(&dx)
@@ -489,7 +524,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         // window that covers the whole area is hidden.
         let cover = (0..self.count).rev().find(|&i| {
             let window = self.window(i);
-            window.opaque && Area::of(&window).contains(area)
+            !window.hidden && window.opaque && Area::of(&window).contains(area)
         });
         let lowest = cover.unwrap_or(0);
         let mut repaint = Repaint {
@@ -509,7 +544,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
         for index in 0..self.count {
             let window = self.window(index);
             let visible = Area::of(window).intersect(area);
-            if visible.empty() {
+            if window.hidden || visible.empty() {
                 continue;
             }
             if index < lowest {
@@ -741,6 +776,50 @@ mod tests {
             depth: None,
         };
         c.compose(&mut target).unwrap()
+    }
+
+    #[test]
+    fn hidden_windows_are_neither_drawn_nor_hit_nor_focused() {
+        let red = vec![0xffff_0000u32; 16 * 16];
+        let blue = vec![0xff00_00ffu32; 16 * 16];
+        let mut c = Compositor::<4>::new(32, 32, 0xff00_0000).unwrap();
+        c.add(1, 0, 0, 16, 16, &red, true).unwrap();
+        c.add(2, 8, 8, 16, 16, &blue, true).unwrap();
+        let mut screen = vec![0u32; 32 * 32];
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        c.compose(&mut target).unwrap();
+        assert_eq!(c.hit(10, 10), Some(2));
+        assert_eq!(c.focused(), Some(2));
+        // Hiding repaints its area and gives up the focus.
+        c.set_hidden(2, true).unwrap();
+        assert!(c.hidden(2).unwrap());
+        assert_eq!(c.focused(), None);
+        assert_eq!(c.hit(10, 10), Some(1));
+        assert_eq!(c.hit(20, 20), None);
+        assert_eq!(c.focus(2), Err(Error::Hidden));
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        let repaint = c.compose(&mut target).unwrap().unwrap();
+        assert_eq!((repaint.area.x, repaint.area.y, repaint.area.width, repaint.area.height), (8, 8, 16, 16));
+        assert_eq!(repaint.windows_drawn, 1);
+        assert_eq!(screen[10 * 32 + 10], 0xffff_0000);
+        assert_eq!(screen[20 * 32 + 20], 0xff00_0000);
+        // Hiding twice changes nothing; showing brings it back where it was.
+        c.set_hidden(2, true).unwrap();
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        assert_eq!(c.compose(&mut target).unwrap(), None);
+        c.set_hidden(2, false).unwrap();
+        assert_eq!(c.focused(), None);
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        c.compose(&mut target).unwrap();
+        assert_eq!(screen[20 * 32 + 20], 0xff00_00ff);
+        c.focus(2).unwrap();
+        assert_eq!(c.set_hidden(9, true), Err(Error::UnknownId));
+        // A hidden opaque window doesn't hide what is under it.
+        c.set_hidden(2, true).unwrap();
+        c.damage_all();
+        let mut target = Surface { width: 32, height: 32, pitch: 32, color: &mut screen, depth: None };
+        let repaint = c.compose(&mut target).unwrap().unwrap();
+        assert_eq!((repaint.windows_drawn, repaint.windows_skipped), (1, 0));
     }
 
     #[test]

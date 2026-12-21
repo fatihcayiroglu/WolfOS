@@ -1,0 +1,212 @@
+//! The desktop's taskbar (ADR-0332): a bar along the bottom of the screen
+//! with one button per application, which also launches the ones that are
+//! closed. Pure: no devices, no allocation.
+
+#[cfg(test)]
+#[path = "window_frame.rs"]
+pub mod window_frame;
+
+#[cfg(not(test))]
+use crate::window_frame;
+use window_frame::text;
+
+/// Height of the bar.
+pub const HEIGHT: u32 = 20;
+/// Width of each application's button, and the space around buttons.
+pub const BUTTON_W: u32 = 112;
+const GAP: u32 = 4;
+const BUTTON_H: u32 = HEIGHT - 2 * 3;
+const BUTTON_Y: u32 = 3;
+const TEXT_DX: u32 = 6;
+const TEXT_Y: u32 = BUTTON_Y + (BUTTON_H - 9) / 2;
+/// Characters a button's label can show.
+const LABEL: usize = ((BUTTON_W - 2 * TEXT_DX) / 6) as usize;
+
+const BAR: u32 = 0xff10_141c;
+const TOP_EDGE: u32 = 0xff3a_3f4a;
+
+/// Where an application stands, as its button shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Not running: a press launches it.
+    Closed,
+    /// Running, its window hidden: a press brings it back.
+    Minimized,
+    /// Running and shown.
+    Open,
+    /// Shown and holding the keyboard: a press minimises it.
+    Focused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Colours {
+    button: u32,
+    text: u32,
+}
+
+const fn colours(state: State) -> Colours {
+    match state {
+        State::Closed => Colours { button: BAR, text: 0xff6a_7078 },
+        State::Minimized => Colours { button: 0xff26_2a32, text: 0xffa8_aeb8 },
+        State::Open => Colours { button: 0xff3a_3f4a, text: 0xffd8_dce2 },
+        State::Focused => Colours { button: 0xff2f_6db5, text: 0xffff_ffff },
+    }
+}
+
+/// The button colour a state is drawn with, for tests and screen checks.
+#[cfg(test)]
+pub const fn button_colour(state: State) -> u32 {
+    colours(state).button
+}
+
+/// The left edge of button `index`.
+const fn button_x(index: usize) -> u32 {
+    GAP + index as u32 * (BUTTON_W + GAP)
+}
+
+/// How many buttons fit on a bar `width` wide.
+pub const fn capacity(width: u32) -> usize {
+    (width.saturating_sub(GAP) / (BUTTON_W + GAP)) as usize
+}
+
+/// The button under bar coordinates (`x`, `y`), among `count` buttons.
+pub fn button_at(x: i32, y: i32, count: usize) -> Option<usize> {
+    if x < 0 || y < 0 || y as u32 >= HEIGHT {
+        return None;
+    }
+    let x = x as u32;
+    let index = (x.checked_sub(GAP)? / (BUTTON_W + GAP)) as usize;
+    let inside = (button_x(index)..button_x(index) + BUTTON_W).contains(&x);
+    (index < count && inside).then_some(index)
+}
+
+/// Draw the bar, `width` x `HEIGHT`, `pitch` pixels to a row, with one
+/// button per `(label, state)`. A minimised application's label is shown in
+/// brackets. Returns `None` if the buffer is too small or the buttons
+/// don't fit.
+pub fn draw(pixels: &mut [u32], width: u32, pitch: u32, buttons: &[(&[u8], State)]) -> Option<()> {
+    if pitch < width || buttons.len() > capacity(width) {
+        return None;
+    }
+    let needed = (pitch * (HEIGHT - 1) + width) as usize;
+    if pixels.len() < needed {
+        return None;
+    }
+    for y in 0..HEIGHT {
+        let row = &mut pixels[(y * pitch) as usize..(y * pitch + width) as usize];
+        row.fill(if y == 0 { TOP_EDGE } else { BAR });
+    }
+    for (index, &(label, state)) in buttons.iter().enumerate() {
+        let c = colours(state);
+        let x0 = button_x(index);
+        for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
+            let line = (y * pitch + x0) as usize;
+            pixels[line..line + BUTTON_W as usize].fill(c.button);
+        }
+        if state == State::Closed {
+            // An outline, so a closed application still reads as a button.
+            for x in x0..x0 + BUTTON_W {
+                pixels[(BUTTON_Y * pitch + x) as usize] = TOP_EDGE;
+                pixels[((BUTTON_Y + BUTTON_H - 1) * pitch + x) as usize] = TOP_EDGE;
+            }
+            for y in BUTTON_Y..BUTTON_Y + BUTTON_H {
+                pixels[(y * pitch + x0) as usize] = TOP_EDGE;
+                pixels[(y * pitch + x0 + BUTTON_W - 1) as usize] = TOP_EDGE;
+            }
+        }
+        let x = x0 + TEXT_DX;
+        if state == State::Minimized {
+            let room = LABEL.saturating_sub(2);
+            let shown = label.len().min(room);
+            text(pixels, pitch, x, TEXT_Y, b"[", 1, c.text);
+            text(pixels, pitch, x + 6, TEXT_Y, label, room, c.text);
+            text(pixels, pitch, x + 6 * (shown as u32 + 1), TEXT_Y, b"]", 1, c.text);
+        } else {
+            text(pixels, pitch, x, TEXT_Y, label, LABEL, c.text);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: u32 = 640;
+
+    fn bar(buttons: &[(&[u8], State)]) -> Vec<u32> {
+        let mut pixels = vec![0u32; (W * HEIGHT) as usize];
+        draw(&mut pixels, W, W, buttons).unwrap();
+        pixels
+    }
+
+    fn at(p: &[u32], x: u32, y: u32) -> u32 {
+        p[(y * W + x) as usize]
+    }
+
+    #[test]
+    fn presses_land_on_buttons_only() {
+        assert_eq!(capacity(640), 5);
+        assert_eq!(capacity(800), 6);
+        assert_eq!(button_at(GAP as i32, 5, 3), Some(0));
+        assert_eq!(button_at((GAP + BUTTON_W - 1) as i32, 5, 3), Some(0));
+        assert_eq!(button_at((GAP + BUTTON_W) as i32, 5, 3), None);
+        assert_eq!(button_at(button_x(2) as i32, 0, 3), Some(2));
+        assert_eq!(button_at(button_x(2) as i32, HEIGHT as i32 - 1, 3), Some(2));
+        assert_eq!(button_at(button_x(3) as i32, 5, 3), None);
+        assert_eq!(button_at(0, 5, 3), None);
+        assert_eq!(button_at(10, -1, 3), None);
+        assert_eq!(button_at(10, HEIGHT as i32, 3), None);
+        assert_eq!(button_at(-3, 5, 3), None);
+    }
+
+    #[test]
+    fn each_state_has_its_own_look() {
+        let buttons: [(&[u8], State); 4] = [
+            (b"A", State::Focused),
+            (b"B", State::Open),
+            (b"C", State::Minimized),
+            (b"D", State::Closed),
+        ];
+        let p = bar(&buttons);
+        assert_eq!(at(&p, 0, 0), TOP_EDGE);
+        assert_eq!(at(&p, 1, 10), BAR);
+        for (index, (_, state)) in buttons.iter().enumerate() {
+            // Right of the label, inside the button.
+            assert_eq!(at(&p, button_x(index) + 80, 10), button_colour(*state), "{state:?}");
+        }
+        let distinct: std::collections::HashSet<u32> = buttons.iter().map(|b| button_colour(b.1)).collect();
+        assert_eq!(distinct.len(), 4);
+        // A closed button has the bar's own colour and an outline.
+        assert_eq!(button_colour(State::Closed), BAR);
+        assert_eq!(at(&p, button_x(3), 10), TOP_EDGE);
+        assert!(p.iter().all(|&px| px >> 24 == 0xff));
+    }
+
+    #[test]
+    fn labels_are_drawn_and_a_minimised_one_is_bracketed() {
+        let open = bar(&[(b"Term", State::Open)]);
+        let minimised = bar(&[(b"Term", State::Minimized)]);
+        let lit = |p: &[u32], colour: u32| (0..HEIGHT).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| at(p, x, y) == colour).count();
+        assert!(lit(&open, colours(State::Open).text) > 10);
+        // Brackets add lit pixels the plain label doesn't have.
+        assert!(lit(&minimised, colours(State::Minimized).text) > lit(&open, colours(State::Open).text));
+        // A long label stays inside its button.
+        let long = bar(&[(&[b'W'; 40], State::Focused)]);
+        for y in 0..HEIGHT {
+            for x in button_x(0) + BUTTON_W..button_x(1) {
+                assert_ne!(at(&long, x, y), colours(State::Focused).text, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn too_many_buttons_or_too_little_room_is_refused() {
+        let mut p = vec![0u32; (W * HEIGHT) as usize];
+        let six: [(&[u8], State); 6] = [(b"x", State::Open); 6];
+        assert_eq!(draw(&mut p, W, W, &six), None);
+        assert_eq!(draw(&mut p, W, W, &six[..5]), Some(()));
+        assert_eq!(draw(&mut p[..10], W, W, &six[..1]), None);
+        assert_eq!(draw(&mut p, W, W - 1, &six[..1]), None);
+    }
+}

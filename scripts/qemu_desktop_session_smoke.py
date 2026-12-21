@@ -22,7 +22,11 @@ mouse, never writing to serial:
    frame; a second screendump must show WolfMonitor's title bar active at
    its new place, the terminal's inactive and the background where
    WolfMonitor was; Alt-Tab returns to the terminal;
-6. types `poweroff` and Enter: the input counts must balance (every IRQ
+6. the taskbar launches WolfSettings (a screendump must show it active
+   and its button focused); Right, Down Right and Left switch the layout
+   to US and the pointer speed to 2x and back; its close button closes it;
+   WolfMonitor's taskbar button focuses, minimises and restores it;
+7. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
 
@@ -51,7 +55,7 @@ FORBIDDEN = (
     "WOLFOS_DESKTOP_POWEROFF_FAIL",
 )
 READY = re.compile(
-    r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) monitor=(\d+),(\d+) "
+    r"WOLFOS_DESKTOP_READY width=(\d+) height=(\d+) at=(\d+),(\d+) terminal=(\d+),(\d+) monitor=(\d+),(\d+) settings=(\d+),(\d+) "
     r"keyboard=ps2-irq1 pointer=ps2-irq12 layout=tr-q focus=terminal"
 )
 INPUT = re.compile(
@@ -72,6 +76,45 @@ MONITOR_DRAG = (-120, 340)
 # Frames: the content sits 1 pixel right of and 16 below its frame's corner.
 FRAME_OFFSET = (1, 16)
 FRAME_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "window_frame.rs"
+TASKBAR_SOURCE = Path(__file__).resolve().parent.parent / "kernel" / "src" / "taskbar.rs"
+# Taskbar geometry (ADR-0332): 20 pixels tall at the bottom, 112-pixel
+# buttons 4 apart from x=4, in WolfTerminal, WolfMonitor, WolfSettings order.
+TASKBAR_H = 20
+TASKBAR_BUTTON = (4, 116)
+# The close button's middle, from a frame's right edge and top.
+CLOSE_FROM_RIGHT = 9
+CLOSE_Y = 6
+
+
+def taskbar_point(r: "Ready", index: int) -> tuple[int, int]:
+    """A point inside taskbar button `index`, in desktop coordinates."""
+    return TASKBAR_BUTTON[0] + index * TASKBAR_BUTTON[1] + 20, r.height - TASKBAR_H // 2
+
+
+def focused_button_colour(source: str) -> tuple[int, int, int]:
+    """The focused taskbar button's colour, read from the Rust source."""
+    found = re.findall(r"State::Focused => Colours \{ button: 0x([0-9a-f_]+),", source)
+    if len(found) != 1:
+        raise ValueError("focused taskbar colour not published exactly once")
+    value = int(found[0].replace("_", ""), 16)
+    return (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
+
+
+def check_settings(image: bytes, r: "Ready", colours: dict, focused: tuple[int, int, int]) -> str:
+    """WolfSettings open and active, its taskbar button focused."""
+    width, height, pixels = ppm(image)
+
+    def at(x: int, y: int) -> tuple[int, int, int]:
+        i = (y * width + x) * 3
+        return tuple(pixels[i:i + 3])
+
+    fx, fy = r.x0 + r.sx - FRAME_OFFSET[0], r.y0 + r.sy - FRAME_OFFSET[1]
+    if at(fx + 2, fy + 2) != colours["ACTIVE"]:
+        raise ValueError(f"WolfSettings' title bar is {at(fx + 2, fy + 2)}, not active")
+    bx, by = taskbar_point(r, 2)
+    if at(r.x0 + bx + 80, r.y0 + by) != focused:
+        raise ValueError(f"WolfSettings' taskbar button is {at(r.x0 + bx + 80, r.y0 + by)}, not focused")
+    return "screendump: WolfSettings launched from the taskbar, active, its button focused"
 
 
 def frame_colours(source: str) -> dict[str, tuple[int, int, int]]:
@@ -89,7 +132,8 @@ def frame_colours(source: str) -> dict[str, tuple[int, int, int]]:
 class Ready:
     def __init__(self, match: re.Match):
         values = [int(v) for v in match.groups()]
-        self.width, self.height, self.x0, self.y0, self.tx, self.ty, self.mx, self.my = values
+        (self.width, self.height, self.x0, self.y0, self.tx, self.ty, self.mx, self.my,
+         self.sx, self.sy) = values
 
     @property
     def centre(self) -> tuple[int, int]:
@@ -141,6 +185,19 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         f"WOLFOS_DESKTOP_MOVED window=2 x={r.tx + DRAG[0]} y={r.ty + DRAG[1]}",
         "WOLFOS_DESKTOP_FOCUS window=3",
         f"WOLFOS_DESKTOP_MOVED window=3 x={r.mx + MONITOR_DRAG[0]} y={r.my + MONITOR_DRAG[1]}",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_FOCUS window=4",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=open",
+        "WOLFOS_DESKTOP_LAYOUT name=us",
+        "WOLFOS_DESKTOP_POINTER_SPEED value=2",
+        "WOLFOS_DESKTOP_POINTER_SPEED value=1",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=4 state=closed",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=3 state=minimized",
+        "WOLFOS_DESKTOP_FOCUS window=3",
+        "WOLFOS_DESKTOP_WINDOW app=3 state=open",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -457,6 +514,41 @@ def main() -> int:
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=start)
             print("PASS: Alt-Tab returned to WolfTerminal")
+            # The taskbar launches WolfSettings; its keys switch the layout
+            # and the pointer speed; its close button closes it.
+            pointer = (tx + MONITOR_DRAG[0], ty + MONITOR_DRAG[1])
+
+            def click(at: tuple[int, int], marker: bytes) -> None:
+                nonlocal pointer
+                begin = len(output)
+                qmp.send(*rel(at[0] - pointer[0], at[1] - pointer[1]))
+                qmp.send(button(True))
+                qmp.send(button(False))
+                pointer = at
+                wait_for(proc, output, marker, deadline, start=begin)
+
+            click(taskbar_point(r, 2), b"WOLFOS_DESKTOP_WINDOW app=4 state=open\r\n")
+            print("PASS: the taskbar launched WolfSettings")
+            qmp.execute("screendump", filename=str(shot))
+            print("PASS: " + check_settings(shot.read_bytes(), r, colours,
+                                            focused_button_colour(TASKBAR_SOURCE.read_text())))
+            for keys, marker in [(("right",), b"WOLFOS_DESKTOP_LAYOUT name=us\r\n"),
+                                 (("down", "right"), b"WOLFOS_DESKTOP_POINTER_SPEED value=2\r\n"),
+                                 (("left",), b"WOLFOS_DESKTOP_POINTER_SPEED value=1\r\n")]:
+                begin = len(output)
+                qmp.keys(*keys)
+                wait_for(proc, output, marker, deadline, start=begin)
+            print("PASS: WolfSettings switched the layout to US and the pointer speed to 2x and back")
+            close = (r.sx - FRAME_OFFSET[0] + 242 - CLOSE_FROM_RIGHT, r.sy - FRAME_OFFSET[1] + CLOSE_Y)
+            click(close, b"WOLFOS_DESKTOP_WINDOW app=4 state=closed\r\n")
+            print("PASS: the close button closed WolfSettings")
+            click(taskbar_point(r, 1), b"WOLFOS_DESKTOP_FOCUS window=3\r\n")
+            click(taskbar_point(r, 1), b"WOLFOS_DESKTOP_WINDOW app=3 state=minimized\r\n")
+            click(taskbar_point(r, 1), b"WOLFOS_DESKTOP_WINDOW app=3 state=open\r\n")
+            print("PASS: WolfMonitor's taskbar button focused, minimised and restored it")
+            begin = len(output)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()
