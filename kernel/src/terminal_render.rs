@@ -415,9 +415,10 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    #[cfg(any(test, feature = "qemu-stdvga-terminal-smoke"))]
-    pub fn new() -> Self {
-        Self::default()
+    /// Nothing drawn yet; usable in a constant.
+    #[cfg(any(test, wolfos_desktop, feature = "qemu-stdvga-terminal-smoke"))]
+    pub const fn new() -> Self {
+        Self { drawn_cursor: None }
     }
 
     /// Draw every row that changed since the last frame.
