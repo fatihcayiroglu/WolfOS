@@ -508,7 +508,20 @@ impl Editor {
     /// note row, and the cursor left where the next character goes.
     /// `cols` x `rows` is the window's grid. Returns the bytes written, or
     /// `None` if `out` is too small.
+    #[cfg(test)]
     pub fn render(&mut self, cols: usize, rows: usize, out: &mut [u8]) -> Option<usize> {
+        let mut n = 0;
+        self.render_to(cols, rows, &mut |bytes| {
+            out.get_mut(n..n + bytes.len())?.copy_from_slice(bytes);
+            n += bytes.len();
+            Some(())
+        })
+    }
+
+    /// Like `render`, handing the text to `sink` piece by piece, so a
+    /// window of any size needs no buffer for all of it; `sink` returns
+    /// `None` to stop.
+    pub fn render_to(&mut self, cols: usize, rows: usize, sink: &mut dyn FnMut(&[u8]) -> Option<()>) -> Option<usize> {
         let body = rows.saturating_sub(2).max(1);
         let line = self.text[..self.cursor].iter().filter(|&&b| b == b'\n').count();
         if line < self.top {
@@ -516,7 +529,7 @@ impl Editor {
         } else if line >= self.top + body {
             self.top = line + 1 - body;
         }
-        let mut w = Writer { out, n: 0 };
+        let mut w = Writer { sink, n: 0 };
         w.put(b"\x1b[?25l\x1b[H\x1b[2J\x1b[7m ")?;
         let mut used = 1;
         for part in [self.path().as_bytes(), if self.path.len == 0 { b"(no file)" } else { b"" }, if self.dirty { b" *" } else { b"" }] {
@@ -608,13 +621,13 @@ fn chars(bytes: &[u8]) -> usize {
 }
 
 struct Writer<'o> {
-    out: &'o mut [u8],
+    sink: &'o mut dyn FnMut(&[u8]) -> Option<()>,
     n: usize,
 }
 
 impl Writer<'_> {
     fn put(&mut self, bytes: &[u8]) -> Option<()> {
-        self.out.get_mut(self.n..self.n + bytes.len())?.copy_from_slice(bytes);
+        (self.sink)(bytes)?;
         self.n += bytes.len();
         Some(())
     }

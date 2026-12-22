@@ -33,6 +33,9 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
 }
 
+/// The desktop's pixels and RAM disk: all zero at boot, so they take
+/// no room in the kernel image (they are .bss). The windows and texts
+/// built at compile time are statics of their own below.
 struct Buffers {
     screen: [u32; desk::SCREEN_PIXELS],
     status: [u32; desk::STATUS_PIXELS],
@@ -44,17 +47,19 @@ struct Buffers {
     settings_frame: [u32; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [u32; desk::TASKBAR_PIXELS],
     launcher: [u32; desk::LAUNCHER_PIXELS],
-    terminal_window: desk::Term,
     files: [u32; desk::FILES_PIXELS],
     files_frame: [u32; desk::FILES_FRAME_PIXELS],
     /// WolfFiles' RAM disk, holding a WolfFS volume (ADR-0335).
     ram_disk: [u8; wolf_files::RAM_BYTES],
     editor: [u32; desk::EDITOR_PIXELS],
     editor_frame: [u32; desk::EDITOR_FRAME_PIXELS],
-    /// WolfEditor's window and text (ADR-0336), opened in place.
-    editor_window: desk::EditorWindow,
-    wolf_editor: Editor,
 }
+
+/// WolfTerminal's window, opened in place (ADR-0333).
+static mut TERMINAL_WINDOW: desk::Term = desk::Term::closed(crate::hid_keymap::Layout::TurkishQ);
+/// WolfEditor's window and text (ADR-0336), opened in place.
+static mut EDITOR_WINDOW: desk::EditorWindow = desk::EditorWindow::closed(crate::hid_keymap::Layout::TurkishQ);
+static mut WOLF_EDITOR: Editor = Editor::new();
 
 /// WolfFiles, started on the RAM disk once the desktop opens. Built at
 /// compile time and started in place: it is tens of KiB.
@@ -83,14 +88,11 @@ static mut BUFFERS: Buffers = Buffers {
     settings_frame: [0; desk::SETTINGS_FRAME_PIXELS],
     taskbar: [0; desk::TASKBAR_PIXELS],
     launcher: [0; desk::LAUNCHER_PIXELS],
-    terminal_window: desk::Term::closed(crate::hid_keymap::Layout::TurkishQ),
     files: [0; desk::FILES_PIXELS],
     files_frame: [0; desk::FILES_FRAME_PIXELS],
     ram_disk: [0; wolf_files::RAM_BYTES],
     editor: [0; desk::EDITOR_PIXELS],
     editor_frame: [0; desk::EDITOR_FRAME_PIXELS],
-    editor_window: desk::EditorWindow::closed(crate::hid_keymap::Layout::TurkishQ),
-    wolf_editor: Editor::new(),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -261,7 +263,8 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
         evidence(packets);
     }
     match action {
-        Action::None | Action::Layout(_) => {}
+        // The desk handles these itself.
+        Action::None | Action::Layout(_) | Action::Edit => {}
         Action::Halt => {
             serial::write_line("WOLFOS_DESKTOP_HALT");
             crate::halt_forever();
@@ -341,14 +344,15 @@ pub fn run(boot: Boot) -> ! {
         settings_frame: &mut buffers.settings_frame,
         taskbar: &mut buffers.taskbar,
         launcher: &mut buffers.launcher,
-        terminal_window: &mut buffers.terminal_window,
+        // SAFETY: boot CPU only, once; nothing else refers to these.
+        terminal_window: unsafe { &mut *(&raw mut TERMINAL_WINDOW) },
         files: &mut buffers.files,
         files_frame: &mut buffers.files_frame,
         wolf_files,
         editor: &mut buffers.editor,
         editor_frame: &mut buffers.editor_frame,
-        editor_window: &mut buffers.editor_window,
-        wolf_editor: &mut buffers.wolf_editor,
+        editor_window: unsafe { &mut *(&raw mut EDITOR_WINDOW) },
+        wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
     };
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,

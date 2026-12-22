@@ -5,9 +5,12 @@
 //! it edits one line, echoes what the terminal must show, and on Enter runs
 //! the line. Commands are the same exact names the COM1 console accepts
 //! (`shell_command`), plus `layout tr`, `layout us`, `layout de` and the `font` diagnostic.
-//! Anything it cannot do itself (halting, power, a layout change) comes back as an [`Action`]
-//! for the kernel; the machine's figures come from a [`Facts`] snapshot the
-//! kernel reads at that moment.
+//! Anything it cannot do itself (halting, power, a layout change, opening a
+//! file in WolfEditor) comes back as an [`Action`] for the kernel; the
+//! machine's figures come from a [`Facts`] snapshot the kernel reads at that
+//! moment. File commands (`pwd ls cd cat mkdir touch rm mv cp edit echo`,
+//! ADR-0339) work on the desktop's volume through a [`Volume`], with a
+//! working folder the shell keeps.
 //!
 //! Pure: no devices, no allocation, bounded output.
 
@@ -19,6 +22,12 @@ mod shell_command;
 use crate::shell_command;
 use shell_command::Command;
 
+#[cfg(test)]
+#[path = "unicode_width.rs"]
+mod unicode_width;
+#[cfg(not(test))]
+use crate::unicode_width;
+
 /// Longest line the shell keeps, in bytes.
 pub const LINE: usize = 64;
 /// Most bytes one call can ask the terminal to show.
@@ -28,6 +37,7 @@ const HISTORY: usize = 16;
 const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
+    b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -57,6 +67,8 @@ pub enum Action {
     Halt,
     Poweroff,
     Reboot,
+    /// Open `Shell::edit_path` in WolfEditor.
+    Edit,
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
 }
@@ -67,6 +79,94 @@ pub enum KeyLayout {
     TurkishQ,
     /// German QWERTZ.
     German,
+}
+
+/// The longest path the shell builds, in bytes.
+pub const PATH: usize = 128;
+/// The most of a file `cat` shows; a larger one is for WolfEditor.
+pub const CAT_BYTES: usize = 768;
+
+/// The desktop's volume, as the file commands use it. Paths have no
+/// leading `/`; the root is `""`. A refusal is named in a few bytes.
+pub trait Volume {
+    /// Each entry of the folder `path`, folders first: name, whether it
+    /// is a folder, and its size in bytes.
+    fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]>;
+    /// `Some(true)` for a folder, `Some(false)` for a file.
+    fn kind(&mut self, path: &str) -> Option<bool>;
+    fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]>;
+    /// Create or replace the file `path` with `data`.
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]>;
+    fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]>;
+    fn remove(&mut self, path: &str) -> Result<(), &'static [u8]>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
+}
+
+/// No volume: every file command says so. The desk always has one; tests
+/// of the line editor run without.
+#[cfg(test)]
+pub struct NoVolume;
+
+#[cfg(test)]
+impl Volume for NoVolume {
+    fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn kind(&mut self, _: &str) -> Option<bool> {
+        None
+    }
+    fn read(&mut self, _: &str, _: &mut [u8]) -> Result<usize, &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn write(&mut self, _: &str, _: &[u8]) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn make_folder(&mut self, _: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn remove(&mut self, _: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn rename(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+    fn copy(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> {
+        Err(b"no_volume")
+    }
+}
+
+/// A path the shell built.
+#[derive(Clone, Copy)]
+struct Path {
+    bytes: [u8; PATH],
+    len: usize,
+}
+
+impl Path {
+    const ROOT: Self = Self { bytes: [0; PATH], len: 0 };
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+    }
+
+    /// The last part: what a file is called.
+    fn name(&self) -> &str {
+        let s = self.as_str();
+        s.rsplit('/').next().unwrap_or(s)
+    }
+
+    /// `self/name`, if it fits.
+    fn join(&self, name: &str) -> Option<Self> {
+        let mut out = *self;
+        if out.len > 0 {
+            *out.bytes.get_mut(out.len)? = b'/';
+            out.len += 1;
+        }
+        out.bytes.get_mut(out.len..out.len + name.len())?.copy_from_slice(name.as_bytes());
+        out.len += name.len();
+        Some(out)
+    }
 }
 
 /// The result of one call: bytes for the terminal, the command that ran
@@ -163,6 +263,10 @@ pub struct Shell {
     /// Zero is the editable draft, one is newest history, and so on.
     history_pos: usize,
     draft: SavedLine,
+    /// The working folder file commands start from.
+    cwd: Path,
+    /// The file `edit` asked WolfEditor to open.
+    edit: Path,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,7 +290,19 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [SavedLine::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
+            cwd: Path::ROOT, edit: Path::ROOT,
         }
+    }
+
+    /// The working folder, `/` for the root.
+    #[cfg(test)]
+    pub fn cwd(&self) -> &str {
+        self.cwd.as_str()
+    }
+
+    /// The file the last `edit` named, for [`Action::Edit`].
+    pub fn edit_path(&self) -> &str {
+        self.edit.as_str()
     }
 
     /// The banner and the first prompt.
@@ -203,8 +319,16 @@ impl Shell {
         &self.line[..self.len]
     }
 
-    /// Bytes a key produced. `facts` is read only if a command runs.
+    /// Bytes a key produced. `facts` is read only if a command runs. File
+    /// commands find no volume; see [`input_on`](Self::input_on).
+    #[cfg(test)]
     pub fn input(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts) -> Reply {
+        self.input_on(bytes, facts, &mut NoVolume)
+    }
+
+    /// Bytes a key produced, with file commands on `volume`. `facts` is
+    /// read only if a command runs.
+    pub fn input_on(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts, volume: &mut dyn Volume) -> Reply {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
         for &byte in bytes {
@@ -275,7 +399,7 @@ impl Shell {
                         reply.put(b"invalid UTF-8 input\r\n");
                     } else {
                         let read = facts.take().map(|facts| facts());
-                        self.run(read.unwrap_or_default(), &mut reply);
+                        self.run(read.unwrap_or_default(), &mut reply, volume);
                     }
                     if !self.overflow && !self.invalid {
                         self.remember();
@@ -414,32 +538,54 @@ impl Shell {
         }
     }
 
+    /// The start of the character before the cursor, with the combining
+    /// marks after it: one step for what shows as one letter.
     fn previous_boundary(&self) -> usize {
         let mut cut = self.cursor;
-        while cut > 0 {
-            cut -= 1;
-            if self.line[cut] & 0xc0 != 0x80 {
-                break;
+        loop {
+            while cut > 0 {
+                cut -= 1;
+                if self.line[cut] & 0xc0 != 0x80 {
+                    break;
+                }
+            }
+            if cut == 0 || !self.mark_at(cut) {
+                return cut;
             }
         }
-        cut
     }
 
+    /// The end of the character at the cursor, its combining marks included.
     fn next_boundary(&self) -> usize {
         let mut end = self.cursor;
-        if end < self.len {
-            end += 1;
-            while end < self.len && self.line[end] & 0xc0 == 0x80 {
+        loop {
+            if end < self.len {
                 end += 1;
+                while end < self.len && self.line[end] & 0xc0 == 0x80 {
+                    end += 1;
+                }
+            }
+            if end >= self.len || !self.mark_at(end) {
+                return end;
             }
         }
-        end
+    }
+
+    /// Whether a combining mark starts at byte `at` of the line.
+    fn mark_at(&self, at: usize) -> bool {
+        let end = (at + 4).min(self.len);
+        let text = match core::str::from_utf8(&self.line[at..end]) {
+            Ok(text) => text,
+            Err(error) => core::str::from_utf8(&self.line[at..at + error.valid_up_to()]).unwrap_or(""),
+        };
+        text.chars().next().is_some_and(unicode_width::is_combining)
     }
 
     fn cells(bytes: &[u8]) -> usize {
-        // WolfTerminal prints each UTF-8 code point in one cell (including
-        // its fallback glyph). All editing positions are code point boundaries.
-        bytes.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+        // Cells as WolfTerminal counts them (ADR-0338): none for a
+        // combining mark, two for a wide character. All editing positions
+        // are code point boundaries.
+        core::str::from_utf8(bytes).map_or(0, |text| text.chars().map(unicode_width::width).sum())
     }
 
     fn shift_cursor(reply: &mut Reply, count: usize, direction: &[u8]) {
@@ -519,7 +665,204 @@ impl Shell {
         }
     }
 
-    fn run(&self, facts: Facts, reply: &mut Reply) {
+    /// `arg` from the working folder, or from the root when it starts with
+    /// `/`; `.` and `..` are followed. `None` if it would not fit.
+    fn resolve(&self, arg: &[u8]) -> Option<Path> {
+        let mut out = if arg.starts_with(b"/") { Path::ROOT } else { self.cwd };
+        for part in arg.split(|&b| b == b'/') {
+            match part {
+                b"" | b"." => {}
+                b".." => out.len = out.bytes[..out.len].iter().rposition(|&b| b == b'/').unwrap_or(0),
+                _ => out = out.join(core::str::from_utf8(part).ok()?)?,
+            }
+        }
+        Some(out)
+    }
+
+    /// A file command, if `line` is one: run it on `volume` and say true.
+    fn file_command(&mut self, line: &[u8], reply: &mut Reply, volume: &mut dyn Volume) -> bool {
+        let (word, rest) = match line.iter().position(|&b| b == b' ') {
+            Some(at) => (&line[..at], trim(&line[at + 1..])),
+            None => (line, &b""[..]),
+        };
+        let name = match word {
+            b"pwd" | b"ls" | b"cd" | b"cat" | b"mkdir" | b"touch" | b"rm" | b"mv" | b"cp" | b"edit" | b"echo" => word,
+            _ => return false,
+        };
+        reply.ran = Some(match name {
+            b"pwd" => "pwd",
+            b"ls" => "ls",
+            b"cd" => "cd",
+            b"cat" => "cat",
+            b"mkdir" => "mkdir",
+            b"touch" => "touch",
+            b"rm" => "rm",
+            b"mv" => "mv",
+            b"cp" => "cp",
+            b"edit" => "edit",
+            _ => "echo",
+        });
+        let mut args = rest.split(|&b| b == b' ').filter(|a| !a.is_empty());
+        let (first, second, more) = (args.next(), args.next(), args.next().is_some());
+        let refused = |reply: &mut Reply, why: &[u8]| {
+            reply.put(name);
+            reply.put(b": ");
+            reply.put(why);
+            reply.put(b"\r\n");
+        };
+        let path = |shell: &Self, arg: Option<&[u8]>| arg.and_then(|a| shell.resolve(a));
+        match name {
+            b"pwd" => {
+                reply.put(b"/");
+                reply.put(self.cwd.as_str().as_bytes());
+                reply.put(b"\r\n");
+            }
+            b"echo" => {
+                // `echo text > file` writes the text and a newline.
+                match rest.windows(3).position(|w| w == b" > ") {
+                    Some(at) => {
+                        let (text, target) = (&rest[..at], trim(&rest[at + 3..]));
+                        let mut data = [0u8; LINE];
+                        data[..text.len()].copy_from_slice(text);
+                        data[text.len()] = b'\n';
+                        let done = match self.resolve(target) {
+                            Some(p) if !target.is_empty() && volume.kind(p.as_str()) != Some(true) => {
+                                volume.write(p.as_str(), &data[..text.len() + 1])
+                            }
+                            Some(_) if !target.is_empty() => Err(b"is_a_folder".as_slice()),
+                            _ => Err(b"no file named".as_slice()),
+                        };
+                        if let Err(why) = done {
+                            refused(reply, why);
+                        }
+                    }
+                    None => {
+                        reply.put(rest);
+                        reply.put(b"\r\n");
+                    }
+                }
+            }
+            b"ls" => {
+                let Some(p) = (if first.is_some() { path(self, first) } else { Some(self.cwd) }) else {
+                    refused(reply, b"path too long");
+                    return true;
+                };
+                let mut shown = 0;
+                let done = volume.list(p.as_str(), &mut |entry, folder, bytes| {
+                    shown += 1;
+                    reply.put(b"  ");
+                    reply.put(entry.as_bytes());
+                    if folder {
+                        reply.put(b"/");
+                    } else {
+                        reply.put(b"  ");
+                        reply.number(bytes);
+                        reply.put(b" B");
+                    }
+                    reply.put(b"\r\n");
+                });
+                match done {
+                    Err(why) => refused(reply, why),
+                    Ok(()) if shown == 0 => reply.put(b"  (empty)\r\n"),
+                    Ok(()) => {}
+                }
+            }
+            b"cd" => {
+                let target = if first.is_some() { path(self, first) } else { Some(Path::ROOT) };
+                match target {
+                    Some(p) if p.len == 0 || volume.kind(p.as_str()) == Some(true) => self.cwd = p,
+                    Some(p) if volume.kind(p.as_str()) == Some(false) => refused(reply, b"not_a_folder"),
+                    Some(_) => refused(reply, b"not_found"),
+                    None => refused(reply, b"path too long"),
+                }
+            }
+            _ if first.is_none() => refused(reply, b"needs a name"),
+            b"cat" | b"mkdir" | b"touch" | b"rm" | b"edit" if second.is_some() => refused(reply, b"takes one name"),
+            b"mv" | b"cp" if second.is_none() || more => refused(reply, b"takes two names"),
+            _ => {
+                let Some(p) = path(self, first) else {
+                    refused(reply, b"path too long");
+                    return true;
+                };
+                let done = match name {
+                    b"cat" => {
+                        let mut text = [0u8; CAT_BYTES];
+                        match volume.read(p.as_str(), &mut text) {
+                            Ok(n) => {
+                                for line in text[..n].split_inclusive(|&b| b == b'\n') {
+                                    match line.strip_suffix(b"\n") {
+                                        Some(line) => {
+                                            reply.put(line);
+                                            reply.put(b"\r\n");
+                                        }
+                                        None => {
+                                            reply.put(line);
+                                            reply.put(b"\r\n");
+                                        }
+                                    }
+                                }
+                                Ok(())
+                            }
+                            Err(b"too_large") => Err(b"too large to show; edit opens it".as_slice()),
+                            Err(why) => Err(why),
+                        }
+                    }
+                    b"mkdir" => volume.make_folder(p.as_str()),
+                    b"touch" => match volume.kind(p.as_str()) {
+                        Some(_) => Ok(()),
+                        None => volume.write(p.as_str(), b""),
+                    },
+                    b"rm" if p.len == 0 => Err(b"not the root".as_slice()),
+                    b"rm" => volume.remove(p.as_str()),
+                    b"edit" => match volume.kind(p.as_str()) {
+                        Some(true) => Err(b"is_a_folder".as_slice()),
+                        _ => {
+                            // A new name opens empty; saving creates it.
+                            self.edit = p;
+                            reply.action = Action::Edit;
+                            Ok(())
+                        }
+                    },
+                    _ => {
+                        // mv and cp: into a folder keeps the name.
+                        let Some(mut to) = path(self, second) else {
+                            refused(reply, b"path too long");
+                            return true;
+                        };
+                        if volume.kind(to.as_str()) == Some(true) {
+                            match to.join(p.name()) {
+                                Some(inside) => to = inside,
+                                None => {
+                                    refused(reply, b"path too long");
+                                    return true;
+                                }
+                            }
+                        }
+                        if name == b"mv" {
+                            volume.rename(p.as_str(), to.as_str())
+                        } else {
+                            volume.copy(p.as_str(), to.as_str())
+                        }
+                    }
+                };
+                if let Err(why) = done {
+                    refused(reply, why);
+                }
+            }
+        }
+        true
+    }
+
+    fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
+        if !self.overflow {
+            let mut copy = [0u8; LINE];
+            let line = trim(&self.line[..self.len]);
+            let n = line.len();
+            copy[..n].copy_from_slice(line);
+            if self.file_command(&copy[..n], reply, volume) {
+                return;
+            }
+        }
         let line = trim(&self.line[..self.len]);
         match line {
             b"font" if !self.overflow => {
@@ -559,7 +902,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nno user programs, files or network yet.\r\n",
@@ -1108,5 +1451,188 @@ mod tests {
         }
         assert!(reply.truncated());
         assert!(reply.as_bytes().len() <= OUTPUT);
+    }
+
+    /// A volume in memory: paths with no leading `/`; `None` is a folder.
+    struct Mem(Vec<(String, Option<Vec<u8>>)>);
+
+    impl Mem {
+        fn seeded() -> Self {
+            Self(vec![
+                ("docs".into(), None),
+                ("docs/readme.txt".into(), Some(b"line one\nline two\n".to_vec())),
+                ("hello.txt".into(), Some(b"hi".to_vec())),
+            ])
+        }
+        fn get(&self, path: &str) -> Option<&Option<Vec<u8>>> {
+            self.0.iter().find(|(p, _)| p == path).map(|(_, d)| d)
+        }
+        fn parent_ok(&self, path: &str) -> bool {
+            match path.rsplit_once('/') {
+                Some((parent, _)) => self.get(parent).is_some_and(|d| d.is_none()),
+                None => true,
+            }
+        }
+    }
+
+    impl Volume for Mem {
+        fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            if !path.is_empty() && self.get(path) != Some(&None) {
+                return Err(b"not_found");
+            }
+            let mut entries: Vec<_> = self.0.iter().filter(|(p, _)| {
+                let parent = p.rsplit_once('/').map_or("", |(a, _)| a);
+                parent == path
+            }).collect();
+            entries.sort_by_key(|(p, d)| (d.is_some(), p.clone()));
+            for (p, d) in entries {
+                each(p.rsplit('/').next().unwrap(), d.is_none(), d.as_ref().map_or(0, |d| d.len() as u64));
+            }
+            Ok(())
+        }
+        fn kind(&mut self, path: &str) -> Option<bool> {
+            self.get(path).map(|d| d.is_none())
+        }
+        fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            match self.get(path) {
+                Some(Some(d)) if d.len() > out.len() => Err(b"too_large"),
+                Some(Some(d)) => {
+                    out[..d.len()].copy_from_slice(d);
+                    Ok(d.len())
+                }
+                Some(None) => Err(b"is_a_folder"),
+                None => Err(b"not_found"),
+            }
+        }
+        fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            if !self.parent_ok(path) {
+                return Err(b"not_found");
+            }
+            self.0.retain(|(p, _)| p != path);
+            self.0.push((path.into(), Some(data.to_vec())));
+            Ok(())
+        }
+        fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.get(path).is_some() {
+                return Err(b"exists");
+            }
+            self.0.push((path.into(), None));
+            Ok(())
+        }
+        fn remove(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            if self.0.iter().any(|(p, _)| p.starts_with(&format!("{path}/"))) {
+                return Err(b"not_empty");
+            }
+            let before = self.0.len();
+            self.0.retain(|(p, _)| p != path);
+            if self.0.len() == before { Err(b"not_found") } else { Ok(()) }
+        }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            let data = self.get(from).cloned().ok_or(b"not_found".as_slice())?;
+            self.0.retain(|(p, _)| p != from);
+            self.0.push((to.into(), data));
+            Ok(())
+        }
+        fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            match self.get(from).cloned() {
+                Some(Some(d)) => self.write(to, &d),
+                Some(None) => Err(b"is_a_folder"),
+                None => Err(b"not_found"),
+            }
+        }
+    }
+
+    fn run_on(shell: &mut Shell, mem: &mut Mem, line: &str) -> (String, Option<&'static str>, Action) {
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\r');
+        let reply = shell.input_on(&bytes, facts, mem);
+        let text = String::from_utf8(reply.as_bytes().to_vec()).unwrap();
+        // What the command printed: after the echoed line, before the prompt.
+        let out = text.split_once("\r\n").map_or("", |(_, rest)| rest);
+        let out = out.strip_suffix(core::str::from_utf8(PROMPT).unwrap()).unwrap_or(out).to_string();
+        (out, reply.ran, reply.action)
+    }
+
+    #[test]
+    fn file_commands_list_walk_and_read_the_volume() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "ls"), ("  docs/\r\n  hello.txt  2 B\r\n".into(), Some("ls"), Action::None));
+        assert_eq!(run_on(&mut shell, &mut mem, "cd docs").0, "");
+        assert_eq!(shell.cwd(), "docs");
+        assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/docs\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat readme.txt").0, "line one\r\nline two\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat ../hello.txt").0, "hi\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "ls /").0, "  docs/\r\n  hello.txt  2 B\r\n");
+        // cd .. and cd alone go up and home; cd into a file or nothing fails.
+        run_on(&mut shell, &mut mem, "cd ..");
+        assert_eq!(shell.cwd(), "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cd hello.txt").0, "cd: not_a_folder\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "cd nowhere").0, "cd: not_found\r\n");
+        run_on(&mut shell, &mut mem, "cd /docs/./");
+        assert_eq!(shell.cwd(), "docs");
+        run_on(&mut shell, &mut mem, "cd");
+        assert_eq!(shell.cwd(), "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat docs").0, "cat: is_a_folder\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat").0, "cat: needs a name\r\n");
+        // A file larger than cat shows is for WolfEditor.
+        mem.write("big.txt", &[b'x'; CAT_BYTES + 1]).unwrap();
+        assert_eq!(run_on(&mut shell, &mut mem, "cat big.txt").0, "cat: too large to show; edit opens it\r\n");
+        // Without a volume every file command says so.
+        let reply = Shell::new().input(b"ls\r", facts);
+        assert!(String::from_utf8_lossy(reply.as_bytes()).contains("ls: no_volume"));
+    }
+
+    #[test]
+    fn file_commands_make_move_copy_remove_write_and_edit() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        assert_eq!(run_on(&mut shell, &mut mem, "mkdir notes").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "mkdir notes").0, "mkdir: exists\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "touch notes/a.txt").0, "");
+        assert_eq!(mem.get("notes/a.txt"), Some(&Some(vec![])));
+        assert_eq!(run_on(&mut shell, &mut mem, "echo hello wolf > notes/a.txt").0, "");
+        assert_eq!(mem.get("notes/a.txt"), Some(&Some(b"hello wolf\n".to_vec())));
+        assert_eq!(run_on(&mut shell, &mut mem, "echo just text").0, "just text\r\n");
+        // touch keeps what is there.
+        run_on(&mut shell, &mut mem, "touch notes/a.txt");
+        assert_eq!(mem.get("notes/a.txt"), Some(&Some(b"hello wolf\n".to_vec())));
+        // cp and mv into a folder keep the name; to a new name rename.
+        assert_eq!(run_on(&mut shell, &mut mem, "cp hello.txt notes").0, "");
+        assert_eq!(mem.get("notes/hello.txt"), Some(&Some(b"hi".to_vec())));
+        assert_eq!(run_on(&mut shell, &mut mem, "mv notes/a.txt notes/b.txt").0, "");
+        assert!(mem.get("notes/a.txt").is_none() && mem.get("notes/b.txt").is_some());
+        assert_eq!(run_on(&mut shell, &mut mem, "cp docs x").0, "cp: is_a_folder\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "mv a").0, "mv: takes two names\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "rm a b").0, "rm: takes one name\r\n");
+        // rm: a folder must be empty; never the root.
+        assert_eq!(run_on(&mut shell, &mut mem, "rm notes").0, "rm: not_empty\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "rm /").0, "rm: not the root\r\n");
+        run_on(&mut shell, &mut mem, "rm notes/b.txt");
+        run_on(&mut shell, &mut mem, "rm notes/hello.txt");
+        assert_eq!(run_on(&mut shell, &mut mem, "rm notes").0, "");
+        assert!(mem.get("notes").is_none());
+        // edit hands the file to WolfEditor, new or not; not a folder.
+        run_on(&mut shell, &mut mem, "cd docs");
+        assert_eq!(run_on(&mut shell, &mut mem, "edit readme.txt"), (String::new(), Some("edit"), Action::Edit));
+        assert_eq!(shell.edit_path(), "docs/readme.txt");
+        assert_eq!(run_on(&mut shell, &mut mem, "edit new.txt").2, Action::Edit);
+        assert_eq!(shell.edit_path(), "docs/new.txt");
+        assert_eq!(run_on(&mut shell, &mut mem, "edit /docs").0, "edit: is_a_folder\r\n");
+        // The help lists them; commands that only share a prefix are not.
+        assert!(run_on(&mut shell, &mut mem, "help").0.contains("files: pwd ls cd cat"));
+        assert_eq!(run_on(&mut shell, &mut mem, "lsx").1, Some("unknown"));
+    }
+
+    #[test]
+    fn the_line_moves_by_cells_over_wide_characters_and_marks() {
+        let mut shell = Shell::new();
+        shell.input("漢e\u{301}x".as_bytes(), facts);
+        // Left over x, the accented e (one cell, both scalars) and 漢 (two).
+        let reply = shell.input(b"\x1b[D\x1b[D\x1b[D", facts);
+        assert_eq!(reply.as_bytes(), b"\x1b[1D\x1b[1D\x1b[2D");
+        // Backspace after it takes the e and its mark together.
+        shell.input(b"\x1b[C\x1b[C", facts);
+        shell.input(b"\x7f", facts);
+        assert_eq!(shell.line(), "漢x".as_bytes());
     }
 }
