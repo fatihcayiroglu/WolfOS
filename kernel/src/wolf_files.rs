@@ -304,6 +304,25 @@ impl<'a> Files<'a> {
         self.search = None;
     }
 
+    /// After the volume changed elsewhere (WolfShell): back to the root if
+    /// the folder shown is gone, and nothing marked that no longer exists.
+    pub fn refresh(&mut self) {
+        let Some(volume) = &self.volume else { return };
+        if self.dir != 0 && !volume.entries().any(|e| e.id() == Some(self.dir)) {
+            self.home();
+            return;
+        }
+        if self.cut.is_some_and(|cut| volume.find(cut.as_str()).is_none()) {
+            self.cut = None;
+            self.copying = false;
+        }
+        self.confirm = None;
+        self.viewing = None;
+        let mut list = [None; MAX_LIST];
+        let n = self.listing(&mut list);
+        self.selected = self.selected.min(n.saturating_sub(1));
+    }
+
     /// The file WolfEditor should open, after `Event::Edit`.
     pub fn edit_path(&self) -> Option<&str> {
         self.edit.as_ref().map(Held::as_str)
@@ -319,6 +338,63 @@ impl<'a> Files<'a> {
     pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
         let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
         volume.write(&mut self.disk, &mut self.scratch, path, data)
+    }
+
+    /// Copy the file `from` to the new file `to`: read with its CRC
+    /// checked, written in one transaction. Folders and names already
+    /// taken are refused; a file over `COPY_BYTES` is too.
+    pub fn copy_file(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        if volume.find(to).is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        if volume.find(from).ok_or(Error::NotFound)?.is_dir() {
+            return Err(Error::IsADirectory);
+        }
+        let len = volume.read(&mut self.disk, &mut self.scratch, from, &mut self.copy)?;
+        volume.write(&mut self.disk, &mut self.scratch, to, &self.copy[..len])
+    }
+
+    /// The entry at `path`; the root has none.
+    pub fn entry(&self, path: &str) -> Option<Entry> {
+        self.volume.as_ref()?.find(path)
+    }
+
+    /// The folder at `path` (the root is `""`), folders first, then files
+    /// by name, as WolfFiles lists them; how many, at most `MAX_LIST`.
+    pub fn folder(&self, path: &str, out: &mut [Option<Entry>; MAX_LIST]) -> Result<usize, Error> {
+        let volume = self.volume.as_ref().ok_or(Error::NotFormatted)?;
+        let dir = if path.is_empty() {
+            0
+        } else {
+            volume.find(path).ok_or(Error::NotFound)?.id().ok_or(Error::NotADirectory)?
+        };
+        *out = [None; MAX_LIST];
+        let mut n = 0;
+        for entry in volume.children(dir).take(MAX_LIST) {
+            out[n] = Some(entry);
+            n += 1;
+        }
+        sort(&mut out[..n], false);
+        Ok(n)
+    }
+
+    /// Make the folder `path`, in one transaction.
+    pub fn make_folder(&mut self, path: &str) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.mkdir(&mut self.disk, &mut self.scratch, path)
+    }
+
+    /// Delete the file or empty folder `path`, in one transaction.
+    pub fn remove(&mut self, path: &str) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.remove(&mut self.disk, &mut self.scratch, path)
+    }
+
+    /// Move or rename `from` to `to`, in one transaction.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        let volume = self.volume.as_mut().ok_or(Error::NotFormatted)?;
+        volume.rename(&mut self.disk, &mut self.scratch, from, to)
     }
 
     /// Whether `path` names a file or folder on the volume.
@@ -496,10 +572,7 @@ impl<'a> Files<'a> {
             if volume.find(cut.as_str()).is_some_and(|e| e.is_dir()) {
                 return self.refused(Error::IsADirectory);
             }
-            let done = volume
-                .read(&mut self.disk, &mut self.scratch, cut.as_str(), &mut self.copy)
-                .and_then(|len| volume.write(&mut self.disk, &mut self.scratch, to, &self.copy[..len]));
-            return match done {
+            return match self.copy_file(cut.as_str(), to) {
                 Ok(()) => {
                     self.note = Note::Pasted;
                     Event::Committed
@@ -550,12 +623,7 @@ impl<'a> Files<'a> {
             out[n] = Some(entry);
             n += 1;
         }
-        let by_size = self.by_size;
-        out[..n].sort_unstable_by(|a, b| {
-            let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
-            let size = if by_size { b.size.cmp(&a.size) } else { core::cmp::Ordering::Equal };
-            b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
-        });
+        sort(&mut out[..n], self.by_size);
         n
     }
 
@@ -858,6 +926,15 @@ fn contains_ignoring_case(name: &str, wanted: &str) -> bool {
 }
 
 /// A short name for a WolfFS error, for the window and the serial log.
+/// Folders first, then files by name, or by size, largest first.
+fn sort(entries: &mut [Option<Entry>], by_size: bool) {
+    entries.sort_unstable_by(|a, b| {
+        let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+        let size = if by_size { b.size.cmp(&a.size) } else { core::cmp::Ordering::Equal };
+        b.is_dir().cmp(&a.is_dir()).then(size).then_with(|| a.name().cmp(b.name()))
+    });
+}
+
 pub const fn error_name(error: Error) -> &'static [u8] {
     match error {
         Error::Io => b"io",
@@ -1253,5 +1330,29 @@ mod tests {
         let mut path = [0u8; PATH_BYTES];
         assert_eq!(files.path(&mut path), "");
         assert_eq!(files.summary().map(|(_, n, _)| n), Some(4));
+    }
+
+    #[test]
+    fn path_calls_for_the_shell_list_make_move_copy_and_remove() {
+        let mut files = started();
+        let mut out = [None; MAX_LIST];
+        let n = files.folder("", &mut out).unwrap();
+        let names: Vec<_> = out[..n].iter().map(|e| e.unwrap().name().to_string()).collect();
+        assert_eq!(names, ["docs", "notes", "hello.txt"]);
+        assert_eq!(files.folder("docs", &mut out).unwrap(), 2);
+        assert_eq!(files.folder("hello.txt", &mut out), Err(Error::NotADirectory));
+        assert_eq!(files.folder("nope", &mut out), Err(Error::NotFound));
+        files.make_folder("docs/old").unwrap();
+        assert!(files.entry("docs/old").unwrap().is_dir());
+        files.copy_file("hello.txt", "docs/old/hello.txt").unwrap();
+        assert_eq!(files.copy_file("hello.txt", "docs/old/hello.txt"), Err(Error::AlreadyExists));
+        assert_eq!(files.copy_file("docs", "d2"), Err(Error::IsADirectory));
+        files.rename("docs/old/hello.txt", "notes/hi.txt").unwrap();
+        let mut buf = [0u8; 64];
+        let len = files.read_file("notes/hi.txt", &mut buf).unwrap();
+        assert_eq!(&buf[..len], SEED[5].1.unwrap());
+        files.remove("docs/old").unwrap();
+        assert!(files.entry("docs/old").is_none());
+        assert_eq!(files.remove("notes"), Err(Error::NotEmpty));
     }
 }

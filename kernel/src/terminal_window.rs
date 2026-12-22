@@ -926,6 +926,41 @@ pub mod desk {
         }
     }
 
+    /// WolfFS as WolfShell's file commands use it.
+    struct ShellVolume<'f, 'a>(&'f mut Files<'a>);
+
+    impl super::desktop_shell::Volume for ShellVolume<'_, '_> {
+        fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            let mut entries = [None; wolf_files::MAX_LIST];
+            let n = self.0.folder(path, &mut entries).map_err(wolf_files::error_name)?;
+            for entry in entries[..n].iter().flatten() {
+                each(entry.name(), entry.is_dir(), entry.size);
+            }
+            Ok(())
+        }
+        fn kind(&mut self, path: &str) -> Option<bool> {
+            self.0.entry(path).map(|entry| entry.is_dir())
+        }
+        fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            self.0.read_file(path, out).map_err(wolf_files::error_name)
+        }
+        fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            self.0.write_file(path, data).map_err(wolf_files::error_name)
+        }
+        fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.0.make_folder(path).map_err(wolf_files::error_name)
+        }
+        fn remove(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.0.remove(path).map_err(wolf_files::error_name)
+        }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            self.0.rename(from, to).map_err(wolf_files::error_name)
+        }
+        fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            self.0.copy_file(from, to).map_err(wolf_files::error_name)
+        }
+    }
+
     /// `untitled.txt`, then `untitled2.txt` and on; its length in `out`.
     fn untitled(n: u32, out: &mut [u8; 24]) -> usize {
         let mut len = 0;
@@ -1249,7 +1284,7 @@ pub mod desk {
                         }
                         wolf_files::Event::Edit => {
                             self.show_files()?;
-                            self.edit_file()?;
+                            self.edit_file(false)?;
                         }
                     }
                 }
@@ -1283,11 +1318,16 @@ pub mod desk {
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
                         let mut seen = None;
-                        let reply: Reply = self.shell.input(bytes.as_bytes(), || {
-                            let read = facts();
-                            seen = Some(read);
-                            read
-                        });
+                        let before = self.files.summary();
+                        let reply: Reply = self.shell.input_on(
+                            bytes.as_bytes(),
+                            || {
+                                let read = facts();
+                                seen = Some(read);
+                                read
+                            },
+                            &mut ShellVolume(&mut *self.files),
+                        );
                         self.term.write(&mut self.desktop, reply.as_bytes())?;
                         ran = reply.ran;
                         action = reply.action;
@@ -1302,6 +1342,14 @@ pub mod desk {
                         if let Action::Layout(layout) = action {
                             self.set_layout(layout)?;
                             self.store_settings()?;
+                        }
+                        // A file command changed the volume: WolfFiles shows it.
+                        if self.files.summary() != before {
+                            self.files.refresh();
+                            self.show_files()?;
+                        }
+                        if action == Action::Edit {
+                            self.edit_file(true)?;
                         }
                     }
                 }
@@ -1439,19 +1487,27 @@ pub mod desk {
             }
         }
 
-        /// Open the file WolfFiles chose in WolfEditor, read through WolfFS.
-        /// With unsaved changes in WolfEditor, it stays as it is and says so.
-        fn edit_file(&mut self) -> Result<(), DeskError> {
+        /// Open the file WolfFiles chose (or the shell's `edit` named) in
+        /// WolfEditor, read through WolfFS; a name with no file yet opens
+        /// empty, and saving creates it. With unsaved changes in WolfEditor,
+        /// it stays as it is and says so.
+        fn edit_file(&mut self, from_shell: bool) -> Result<(), DeskError> {
             let running = self.running[slot(EDITOR_ID)];
+            let path = if from_shell { Some(self.shell.edit_path()) } else { self.files.edit_path() };
             if running && self.editor.dirty() {
                 self.editor.busy();
-            } else if let Some(path) = self.files.edit_path() {
+            } else if let Some(path) = path {
                 let mut held = [0u8; wolf_files::PATH_BYTES];
                 let n = path.len().min(held.len());
                 held[..n].copy_from_slice(&path.as_bytes()[..n]);
                 let path = core::str::from_utf8(&held[..n]).unwrap_or("");
-                let files = &mut *self.files;
-                self.editor.load(path, |buf| files.read_file(path, buf).ok());
+                if self.files.exists(path) {
+                    let files = &mut *self.files;
+                    self.editor.load(path, |buf| files.read_file(path, buf).ok());
+                } else {
+                    self.editor.clear();
+                    self.editor.set_path(path);
+                }
             }
             if !running {
                 self.running[slot(EDITOR_ID)] = true;
@@ -3363,6 +3419,84 @@ pub mod desk {
             assert!(mon_row(&desk, 10).starts_with(&format!(" Files, gen    {}, ", files + 1)));
             assert_eq!(mon_row(&desk, 11), " Apps open     3 of 5");
             assert!(mon_row(&desk, 1).starts_with(&format!(" Memory free   {} of", free_mib(&more))));
+        }
+
+        /// Type ASCII on the US layout: a-z, digits, space, `/`, `.`, Enter.
+        fn type_us(desk: &mut Desk<'_>, text: &str, screen: &mut [u32]) {
+            for c in text.bytes() {
+                let code = match c {
+                    b'1'..=b'9' => 0x1e + u16::from(c - b'1'),
+                    b'0' => 0x27,
+                    b'/' => 0x38,
+                    b'.' => 0x37,
+                    _ => usage(c),
+                };
+                press(desk, code, screen);
+            }
+        }
+
+        #[test]
+        fn shell_file_commands_change_wolffs_and_open_wolfeditor() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            assert_eq!(desk.layout(), KeyLayout::Us);
+            // WolfFiles open in a folder the shell will remove.
+            taskbar_button(&mut desk, 3, &mut b.screen);
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(files_row(&desk, 0), " /docs");
+            alt_tab(&mut desk, &mut b.screen);
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            let before = desk.files_summary().unwrap();
+            type_us(&mut desk, "mkdir work\r", &mut b.screen);
+            type_us(&mut desk, "cd work\r", &mut b.screen);
+            type_us(&mut desk, "touch todo.txt\r", &mut b.screen);
+            type_us(&mut desk, "cp todo.txt copy.txt\r", &mut b.screen);
+            assert!(desk.files.entry("work").unwrap().is_dir());
+            assert_eq!(read(&mut desk, "work/copy.txt"), b"");
+            assert_eq!(desk.files_summary().unwrap().1, before.1 + 2);
+            // ls shows them, folders first, with sizes.
+            type_us(&mut desk, "ls\r", &mut b.screen);
+            let shown: Vec<String> = (0..ROWS).map(|r| row(&desk, r)).collect();
+            assert!(shown.iter().any(|r| r == "  copy.txt  0 B"), "{shown:?}");
+            assert!(shown.iter().any(|r| r == "  todo.txt  0 B"), "{shown:?}");
+            // edit opens the file in WolfEditor; saving goes through WolfFS.
+            type_us(&mut desk, "edit todo.txt\r", &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            assert_eq!(desk.editor_path(), "work/todo.txt");
+            type_us(&mut desk, "milk", &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(read(&mut desk, "work/todo.txt"), b"milk");
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            // A new name opens empty; saving creates it.
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            type_us(&mut desk, "edit new.txt\r", &mut b.screen);
+            assert_eq!((desk.editor_path(), desk.focused()), ("work/new.txt", Some(EDITOR_ID)));
+            assert!(!desk.files.exists("work/new.txt"));
+            type_us(&mut desk, "x", &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            assert_eq!(read(&mut desk, "work/new.txt"), b"x");
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            // WolfFiles showed docs: moved, it follows; removed, it goes home.
+            type_us(&mut desk, "mv /docs /work\r", &mut b.screen);
+            assert!(desk.files.entry("work/docs/readme.txt").is_some());
+            assert_eq!(files_row(&desk, 0), " /work/docs");
+            type_us(&mut desk, "rm /work/docs\r", &mut b.screen);
+            assert!((0..ROWS).any(|r| row(&desk, r) == "rm: not_empty"));
+            type_us(&mut desk, "rm docs/readme.txt\r", &mut b.screen);
+            type_us(&mut desk, "rm docs/keys.txt\r", &mut b.screen);
+            type_us(&mut desk, "rm docs\r", &mut b.screen);
+            assert!(desk.files.entry("work/docs").is_none());
+            assert_eq!(files_row(&desk, 0), " /");
+            assert_eq!(desk.commands, 13);
         }
 
         #[test]
