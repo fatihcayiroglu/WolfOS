@@ -678,8 +678,10 @@ impl Shell {
         if background {
             name = trim(&name[..name.len() - 1]);
         }
-        // An ELF file on the volume: its name without folder or ".elf".
-        let file = name.ends_with(b".elf") && !name.contains(&b' ');
+        let (name, quoted) = unquote(name);
+        // An ELF file on the volume: its name without folder or ".elf"; a
+        // path with spaces is quoted.
+        let file = name.ends_with(b".elf") && (quoted || !name.contains(&b' '));
         let started = if file {
             match self.resolve(name) {
                 Some(path) => {
@@ -1140,7 +1142,7 @@ impl Shell {
             b"edit" => "edit",
             _ => "echo",
         });
-        let mut args = rest.split(|&b| b == b' ').filter(|a| !a.is_empty());
+        let mut args = words(rest);
         let (first, second, more) = (args.next(), args.next(), args.next().is_some());
         let refused = |reply: &mut Reply, why: &[u8]| {
             reply.put(name);
@@ -1159,7 +1161,7 @@ impl Shell {
                 // `echo text > file` writes the text and a newline.
                 match rest.windows(3).position(|w| w == b" > ") {
                     Some(at) => {
-                        let (text, target) = (&rest[..at], trim(&rest[at + 3..]));
+                        let (text, target) = (&rest[..at], unquote(trim(&rest[at + 3..])).0);
                         let mut data = [0u8; LINE];
                         data[..text.len()].copy_from_slice(text);
                         data[text.len()] = b'\n';
@@ -1189,7 +1191,15 @@ impl Shell {
                 let done = volume.list(p.as_str(), &mut |entry, folder, bytes| {
                     shown += 1;
                     reply.put(b"  ");
+                    // A name with spaces is shown as it is typed: quoted.
+                    let quote = entry.contains(' ');
+                    if quote {
+                        reply.put(b"\"");
+                    }
                     reply.put(entry.as_bytes());
+                    if quote {
+                        reply.put(b"\"");
+                    }
                     if folder {
                         reply.put(b"/");
                     } else {
@@ -1425,6 +1435,40 @@ pub const fn name(command: Command) -> &'static str {
         Command::Reboot => "reboot",
         Command::Unknown => "unknown",
         Command::TooLong => "too_long",
+    }
+}
+
+/// The words of a command's arguments: split at spaces, except inside a
+/// pair of double quotes, which keep a name with spaces in one word and are
+/// not part of it (`cp "my notes.txt" docs`). A quote left open runs to the
+/// end of the line. Empty words, `""` included, are skipped.
+fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = line;
+    core::iter::from_fn(move || loop {
+        rest = trim(rest);
+        let (word, after) = match rest {
+            [] => return None,
+            [b'"', inner @ ..] => match inner.iter().position(|&b| b == b'"') {
+                Some(end) => (&inner[..end], &inner[end + 1..]),
+                None => (inner, &inner[inner.len()..]),
+            },
+            _ => match rest.iter().position(|&b| b == b' ') {
+                Some(end) => (&rest[..end], &rest[end..]),
+                None => (rest, &rest[rest.len()..]),
+            },
+        };
+        rest = after;
+        if !word.is_empty() {
+            return Some(word);
+        }
+    })
+}
+
+/// `word` without the double quotes around it, if it has a pair.
+fn unquote(word: &[u8]) -> (&[u8], bool) {
+    match word {
+        [b'"', inner @ .., b'"'] => (inner, true),
+        _ => (word, false),
     }
 }
 
@@ -2005,6 +2049,26 @@ mod tests {
     }
 
     #[test]
+    fn quoted_names_keep_their_spaces() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        assert_eq!(run_on(&mut shell, &mut mem, "echo hi there > \"my notes.txt\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"my notes.txt\"").0, "hi there\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "mkdir \"old files\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cp \"my notes.txt\" \"old files\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"old files/my notes.txt\"").0, "hi there\r\n");
+        // ls shows such names as they are typed.
+        let listed = run_on(&mut shell, &mut mem, "ls").0;
+        assert!(listed.contains("  \"my notes.txt\"  9 B\r\n"), "{listed}");
+        assert!(listed.contains("  \"old files\"/\r\n"), "{listed}");
+        // Unquoted, the same name is two words; an empty pair is no word.
+        assert_eq!(run_on(&mut shell, &mut mem, "cat my notes.txt").0, "cat: takes one name\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "rm \"\"").0, "rm: needs a name\r\n");
+        // A quote left open runs to the end of the line.
+        assert_eq!(run_on(&mut shell, &mut mem, "rm \"my notes.txt").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"my notes.txt\"").0, "cat: not_found\r\n");
+    }
+
+    #[test]
     fn file_commands_list_walk_and_read_the_volume() {
         let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/\r\n");
@@ -2383,11 +2447,16 @@ mod tests {
         assert_eq!(procs.list[0].name.as_str(), "greet");
         let shown = cmd(&mut shell, &mut procs, &mut disk, "run /apps/hello.elf &");
         assert!(shown.contains("[2] hello started"), "{shown}");
+        // A path with spaces runs when quoted.
+        disk.copy("apps/hello.elf", "my app.elf").unwrap();
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run \"my app.elf\" &");
+        assert!(shown.contains("[3] my app started"), "{shown}");
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run my app.elf").contains("no program named my app.elf"));
         // Missing or non-ELF files are refused, and nothing starts.
         disk.write("notes.elf", b"just text").unwrap();
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run notes.elf").contains("run: not an ELF file"));
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run missing.elf").contains("run: cannot read the file"));
-        assert_eq!(procs.list.len(), 2);
+        assert_eq!(procs.list.len(), 3);
         // Foreground from a file waits like a program does.
         let reply = shell.input_with(b"run greet.elf\r", facts, &mut disk, &mut procs);
         assert_eq!(reply.action, Action::Wait);

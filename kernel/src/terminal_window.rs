@@ -703,6 +703,10 @@ pub mod desk {
     const F4: u16 = 0x3d;
     const UP: u16 = 0x52;
     const DOWN: u16 = 0x51;
+    /// Ctrl+V as the keymap encodes it.
+    const CTRL_V: u8 = 0x16;
+    /// The most a paste adds to the command line.
+    const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
     const K: u16 = 0x0e;
     /// Status bar and frames sit this far below the top and apart.
@@ -1476,8 +1480,28 @@ pub mod desk {
                             Some(procs) => procs,
                             None => &mut none,
                         };
+                        // Ctrl+V pastes WolfEditor's clipboard into the line:
+                        // its first line without control bytes, so a paste
+                        // never runs a command or moves the cursor.
+                        let mut pasted = [0u8; PASTE_BYTES];
+                        let typed = match bytes.as_bytes() {
+                            [CTRL_V] => {
+                                let clip = self.editor.clipboard();
+                                let line = clip.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"");
+                                let mut n = 0;
+                                let text = core::str::from_utf8(line).unwrap_or("");
+                                for c in text.chars().filter(|c| !c.is_control()) {
+                                    if n + c.len_utf8() > PASTE_BYTES {
+                                        break;
+                                    }
+                                    n += c.encode_utf8(&mut pasted[n..]).len();
+                                }
+                                &pasted[..n]
+                            }
+                            typed => typed,
+                        };
                         let reply: Reply = self.shell.input_with(
-                            bytes.as_bytes(),
+                            typed,
                             || {
                                 let read = facts();
                                 seen = Some(read);
@@ -3639,6 +3663,37 @@ pub mod desk {
                 };
                 press(desk, code, screen);
             }
+        }
+
+        #[test]
+        fn ctrl_v_in_wolfterminal_pastes_wolfeditors_clipboard_without_running_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            // Nothing copied yet: Ctrl+V adds nothing.
+            ctrl(&mut desk, 0x19, &mut b.screen);
+            type_us(&mut desk, "edit clip.txt\r", &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            type_us(&mut desk, "echo pasted ok", &mut b.screen);
+            // Shift+Home selects the line; Ctrl+C copies it.
+            desk.key(0xe1, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x4a, &mut b.screen);
+            desk.key(0xe1, false, facts, &mut b.screen).unwrap();
+            ctrl(&mut desk, 0x06, &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            let commands = desk.commands;
+            ctrl(&mut desk, 0x19, &mut b.screen);
+            // The text is on the line, and nothing ran.
+            assert_eq!(desk.commands, commands);
+            assert_eq!(desk.shell.line(), b"echo pasted ok");
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            let shown: Vec<String> = (0..ROWS).map(|r| row(&desk, r)).collect();
+            assert!(shown.iter().any(|r| r == "pasted ok"), "{shown:?}");
         }
 
         #[test]

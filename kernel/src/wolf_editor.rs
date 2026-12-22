@@ -163,6 +163,11 @@ impl Editor {
         }
     }
 
+    /// What Ctrl+C or Ctrl+X last copied; other applications may paste it.
+    pub fn clipboard(&self) -> &[u8] {
+        self.clip.get()
+    }
+
     /// An empty text with no file and no history; the clipboard stays.
     pub fn clear(&mut self) {
         self.len = 0;
