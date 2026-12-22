@@ -47,12 +47,15 @@ a complete TLB shootdown round, which the desktop does not run yet.
   a mailbox, never goes online; its programs then run on the BSP. A slice
   is two ticks.
 - **The BSP serves every system call** with the same code as before
-  (`serve_syscall`, taken out of the INT 0x80 gate), between its own
-  slices, and orders the AP's next slice at once.
+  (`serve_syscall`, taken out of the INT 0x80 gate). A call it answers at
+  once (a byte written, the pid, the clock) sends the process straight
+  back, up to 64 in a row, with the BSP waiting a bounded moment for each
+  handover; a call the desktop answers, a sleep or a preemption ends the
+  slice, and the AP's next one is ordered on the BSP's next pass.
 - **Ends are safe.** A kill of a process that is on an AP at that moment
   marks it; it ends when its slice comes back, within one slice. A shared
   memory grant to a process that is running on an AP waits until it is
-  not: the call is answered on a later pass. Ends retire the owner and
+  not, and that process is not ordered again until the grant is served. Ends retire the owner and
   reclaim every frame as on the BSP; if retirement were ever refused the
   frames would be kept (a leak), never freed while in use.
 - **Each core's use is counted.** The BSP's clock tick counts, per CPU,

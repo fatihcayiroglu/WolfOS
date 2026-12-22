@@ -249,6 +249,9 @@ struct Proc {
     request: Option<Request>,
     /// Killed while it ran on an AP: it ends when that slice does.
     kill: bool,
+    /// Not ordered on its AP before this tick: a call that changes its
+    /// page tables (a shared-memory grant to it) waits for it to be off.
+    hold_until: u64,
 }
 
 /// Why a slice ended, set by the trap that ended it.
@@ -281,7 +284,7 @@ struct Table {
     /// Memory shared between processes (ADR-0357).
     regions: shared_memory::Regions,
     /// Each AP's round robin, and the slice it runs: the process's slot,
-    /// its CPU ticket and the tick the slice was ordered at (ADR-0360).
+    /// its CPU ticket and the AP's busy ticks when the slice was ordered (ADR-0360).
     ap_queues: [RoundRobin; ap_desktop::MAX_APS],
     ap_current: [Option<(usize, Ticket, u64)>; ap_desktop::MAX_APS],
     /// Whether each AP was last logged online.
@@ -709,6 +712,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         dropped: false,
         request: None,
         kill: false,
+        hold_until: 0,
     })
 }
 
@@ -844,22 +848,25 @@ fn serve_ap(cpu: usize) {
     let t = table();
     let slot = cpu - 1;
     match ap_desktop::state(cpu) {
-        ap_desktop::LOADED => {
-            let Some((index, ticket, _)) = t.ap_current[slot] else { return ap_desktop::release(cpu, false) };
-            let loaded = ap_desktop::reported_cr3(cpu);
-            let root = t.slots_root(index);
-            let confirmed = t.slots[index]
-                .as_mut()
-                .and_then(|p| p.owner.as_mut())
-                .is_some_and(|owner| loaded == root && owner.confirm_active(ticket, loaded).is_ok());
-            ap_desktop::release(cpu, confirmed);
-        }
+        ap_desktop::LOADED => confirm_on_ap(cpu),
+        // A system call served at once goes straight back to the same
+        // process, a bounded number of times; anything else is ordered on
+        // the next pass, after the desktop's calls are served, so a call
+        // that waits for a process to be off its AP (a shared-memory grant
+        // to it) is served while it is.
         ap_desktop::DONE => {
-            // Served and straight to the next slice, so the AP does not
-            // wait for the next pass.
-            done_on_ap(cpu);
-            if ap_desktop::state(cpu) == ap_desktop::IDLE && ap_desktop::online(cpu, t.user_cs, t.user_ss) {
-                order_on_ap(cpu);
+            let mut budget = SETTLE_SPINS;
+            let mut next = done_on_ap(cpu);
+            for _ in 0..INLINE_ROUNDS {
+                let Some(index) = next else { break };
+                if !order_slot(cpu, index) || !settle(cpu, ap_desktop::LOADED, &mut budget) {
+                    break;
+                }
+                confirm_on_ap(cpu);
+                if !settle(cpu, ap_desktop::DONE, &mut budget) {
+                    break;
+                }
+                next = done_on_ap(cpu);
             }
         }
         ap_desktop::IDLE => {
@@ -871,8 +878,10 @@ fn serve_ap(cpu: usize) {
             }
             // An AP never goes offline once online, so a process placed
             // on it stays there: each address space has one CPU user.
-            if online {
-                order_on_ap(cpu);
+            // The AP loads the root at once: confirm it in the same pass.
+            let mut budget = SETTLE_SPINS;
+            if online && order_on_ap(cpu) && settle(cpu, ap_desktop::LOADED, &mut budget) {
+                confirm_on_ap(cpu);
             }
         }
         _ => {}
@@ -885,19 +894,67 @@ impl Table {
     }
 }
 
-fn order_on_ap(cpu: usize) {
+/// System calls in a row served at once for one process on an AP before
+/// the desktop's own work runs again.
+const INLINE_ROUNDS: usize = 64;
+/// How long, in all, the BSP waits for one AP in one pass, with
+/// interrupts off: well under a clock tick.
+const SETTLE_SPINS: u32 = 200_000;
+
+/// Wait a moment for AP `cpu` to reach `state`, from `budget` spins.
+/// False if it has not: the next pass picks it up.
+fn settle(cpu: usize, state: u8, budget: &mut u32) -> bool {
+    while *budget > 0 {
+        if ap_desktop::state(cpu) == state {
+            return true;
+        }
+        *budget -= 1;
+        core::hint::spin_loop();
+    }
+    ap_desktop::state(cpu) == state
+}
+
+/// The AP loaded the root: let the slice run if it reports that root and
+/// the owner confirms its ticket, else take it back.
+fn confirm_on_ap(cpu: usize) {
+    let t = table();
+    let Some((index, ticket, _)) = t.ap_current[cpu - 1] else { return ap_desktop::release(cpu, false) };
+    let loaded = ap_desktop::reported_cr3(cpu);
+    let root = t.slots_root(index);
+    let confirmed = t.slots[index]
+        .as_mut()
+        .and_then(|p| p.owner.as_mut())
+        .is_some_and(|owner| loaded == root && owner.confirm_active(ticket, loaded).is_ok());
+    ap_desktop::release(cpu, confirmed);
+}
+
+/// Order the next ready process placed on AP `cpu`. True if one was.
+fn order_on_ap(cpu: usize) -> bool {
     let t = table();
     let slot = cpu - 1;
     if t.ap_current[slot].is_some() {
-        return;
+        return false;
     }
     let now = ticks();
     let weights: [Option<u8>; MAX] = core::array::from_fn(|i| {
-        t.slots[i].as_ref().filter(|p| p.info.cpu == cpu && ready(p, now)).map(|p| p.info.priority.weight())
+        t.slots[i]
+            .as_ref()
+            .filter(|p| p.info.cpu == cpu && ready(p, now) && now >= p.hold_until)
+            .map(|p| p.info.priority.weight())
     });
-    let Some(index) = t.ap_queues[slot].pick(&weights) else { return };
-    let proc = t.slots[index].as_mut().expect("chosen slot holds a process");
-    let Some(owner) = proc.owner.as_mut() else { return };
+    let Some(index) = t.ap_queues[slot].pick(&weights) else { return false };
+    order_slot(cpu, index)
+}
+
+/// Order a slice of the process in `index` on AP `cpu`. True if ordered.
+fn order_slot(cpu: usize, index: usize) -> bool {
+    let t = table();
+    let slot = cpu - 1;
+    if t.ap_current[slot].is_some() || ap_desktop::state(cpu) != ap_desktop::IDLE {
+        return false;
+    }
+    let Some(proc) = t.slots[index].as_mut().filter(|p| ticks() >= p.hold_until) else { return false };
+    let Some(owner) = proc.owner.as_mut() else { return false };
     let ticket = match proc.context.take() {
         Some(context) => match owner.reserve_saved_resume(context, cpu) {
             // SAFETY: the saved frame is copied into the order and never
@@ -905,26 +962,28 @@ fn order_on_ap(cpu: usize) {
             Ok(ticket) if unsafe { owner.revoke_saved_context(context) }.is_ok() => ticket,
             _ => {
                 end(index, Exit::BadFrame);
-                return;
+                return false;
             }
         },
         None => match owner.reserve_cpu(cpu) {
             Ok(ticket) => ticket,
             Err(_) => {
                 end(index, Exit::BadFrame);
-                return;
+                return false;
             }
         },
     };
     proc.info.state = State::Ready;
     proc.info.slices += 1;
     if ap_desktop::order(cpu, proc.root, &proc.frame) {
-        t.ap_current[slot] = Some((index, ticket, now));
+        t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
+        true
     } else {
         // The mailbox was idle a moment ago; never leave a reservation.
         let boot = t.boot_cr3;
         let _ = proc.owner.as_mut().map(|o| o.acknowledge_quiescent(ticket, boot));
         end(index, Exit::BadFrame);
+        false
     }
 }
 
@@ -938,21 +997,25 @@ fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
         && hardware.rflags & 0x200 != 0
 }
 
-fn done_on_ap(cpu: usize) {
+/// Take AP `cpu`'s finished slice. The process's slot if it made a system
+/// call that was served at once and may go straight on.
+fn done_on_ap(cpu: usize) -> Option<usize> {
     let t = table();
     let slot = cpu - 1;
-    let Some((trap, mut frame)) = ap_desktop::collect(cpu) else { return };
-    let Some((index, ticket, since)) = t.ap_current[slot].take() else { return };
+    let (trap, mut frame) = ap_desktop::collect(cpu)?;
+    let (index, ticket, since) = t.ap_current[slot].take()?;
     let boot = t.boot_cr3;
     let back = ap_desktop::reported_cr3(cpu);
     let user_ok = user_frame(t, &frame);
-    let Some(proc) = t.slots[index].as_mut() else { return };
-    proc.info.ticks += ticks().saturating_sub(since);
+    let proc = t.slots[index].as_mut()?;
+    // The ticks the AP spent at CPL3 for it, not the time to serve it.
+    proc.info.ticks += ap_desktop::busy_ticks(cpu).saturating_sub(since);
     let quiet = proc.owner.as_mut().is_some_and(|owner| back == boot && owner.acknowledge_quiescent(ticket, back).is_ok());
     if !quiet {
         end(index, Exit::BadFrame);
-        return;
+        return None;
     }
+    let mut inline = false;
     let why = match trap {
         // Nothing ran: the frame is as ordered, and runs next time.
         ap_desktop::Trap::Refused => Leave::Yield,
@@ -965,6 +1028,7 @@ fn done_on_ap(cpu: usize) {
         ap_desktop::Trap::Syscall => match serve_syscall(proc, &mut frame) {
             None => {
                 proc.frame = frame;
+                inline = true;
                 Leave::Yield
             }
             Some(why) => why,
@@ -972,12 +1036,13 @@ fn done_on_ap(cpu: usize) {
     };
     if proc.kill {
         end(index, Exit::Killed);
-        return;
+        return None;
     }
-    let Some(owner) = proc.owner.as_mut() else { return };
+    let owner = proc.owner.as_mut()?;
     match why {
         Leave::Exit(exit) => {
             end(index, exit);
+            None
         }
         Leave::Preempted | Leave::Yield | Leave::Sleep(_) | Leave::Request => match owner.register_saved_context(0) {
             Ok(context) => {
@@ -985,9 +1050,11 @@ fn done_on_ap(cpu: usize) {
                 if let Leave::Sleep(until) = why {
                     proc.info.state = State::Sleeping(until);
                 }
+                inline.then_some(index)
             }
             Err(_) => {
                 end(index, Exit::BadFrame);
+                None
             }
         },
     }
@@ -1189,9 +1256,15 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
         shared_memory::SYS_SHM_GRANT => {
             // A grant taken back changes the grantee's page tables: never
             // while it runs on an AP (ADR-0360). The call waits a slice.
-            let busy = t.slots.iter().enumerate().any(|(i, p)| {
-                p.as_ref().is_some_and(|p| p.info.pid == b) && t.ap_current.iter().flatten().any(|(at, _, _)| *at == i)
-            });
+            // It is not ordered again until the call is served.
+            let now = ticks();
+            let mut busy = false;
+            for (i, p) in t.slots.iter_mut().enumerate() {
+                if let Some(p) = p.as_mut().filter(|p| p.info.pid == b) {
+                    p.hold_until = now + 2;
+                    busy = t.ap_current.iter().flatten().any(|(at, _, _)| *at == i);
+                }
+            }
             if busy {
                 return None;
             }

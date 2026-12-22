@@ -533,6 +533,11 @@ pub fn reported_cr3(cpu: usize) -> u64 {
     mailbox(cpu).map_or(0, |m| m.cr3.load(Ordering::Acquire))
 }
 
+/// Clock ticks AP `cpu` has spent running programs so far.
+pub fn busy_ticks(cpu: usize) -> u64 {
+    mailbox(cpu).map_or(0, |m| m.busy_ticks.load(Ordering::Relaxed))
+}
+
 /// Let a loaded slice run, or take it back.
 pub fn release(cpu: usize, run: bool) {
     if let Some(m) = mailbox(cpu) {
