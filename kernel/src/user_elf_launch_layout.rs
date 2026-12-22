@@ -12,6 +12,7 @@ use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_EN
 
 pub const MAX_LOAD_PAGES: usize = 3;
 pub const MAX_LEAVES: usize = MAX_LOAD_PAGES + 1;
+#[cfg(not(wolfos_desktop))]
 pub const ONE_PT_TABLE_FRAMES: usize = 4;
 pub const TWO_PT_TABLE_FRAMES: usize = 5;
 
@@ -89,11 +90,13 @@ fn budgeted(layout: StaticLaunchLayout, tables: usize) -> BudgetedLaunch {
 }
 
 /// One-PT ELF metadata and exact PMM lease count, with no allocation.
+#[cfg(not(wolfos_desktop))]
 pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_static_image(input)?, ONE_PT_TABLE_FRAMES))
 }
 
 /// Two-PT ELF metadata and exact PMM lease count, with no allocation.
+#[cfg(not(wolfos_desktop))]
 pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_two_pt_image(input)?, TWO_PT_TABLE_FRAMES))
 }
@@ -122,6 +125,7 @@ pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchEr
 /// Reject images whose stack overflows the canonical user range, crosses
 /// that PT boundary, or needs more than three independently backed LOADs.
 /// Return metadata only; no data or hardware state is changed on error.
+#[cfg(not(wolfos_desktop))]
 pub fn plan_static_image(input: &[u8]) -> Result<StaticLaunchLayout, LaunchError> {
     plan_with_table_limit(input, 1)
 }

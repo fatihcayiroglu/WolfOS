@@ -38,6 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
+    b"run",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -71,7 +72,56 @@ pub enum Action {
     Edit,
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
+    /// Start `Shell::program_name` in Ring 3, then show
+    /// [`Shell::finish_run`]; the prompt waits until then.
+    Run,
 }
+
+/// Program output the shell keeps from one run.
+pub const RUN_OUTPUT: usize = 256;
+
+/// How a Ring 3 program run ended (ADR-0340).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunEnd {
+    /// The program exited with this status.
+    Exited(u32),
+    /// The CPU raised this exception while the program ran.
+    Fault { vector: u8, rip: u64 },
+    /// It used up its system-call budget.
+    Budget,
+    /// A trap frame that was not the program's.
+    BadFrame,
+    /// It never started.
+    Refused(&'static str),
+}
+
+/// One finished run, as the kernel hands it to the shell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ran {
+    pub pid: u64,
+    pub end: RunEnd,
+    pub output: [u8; RUN_OUTPUT],
+    pub len: usize,
+    pub truncated: bool,
+    pub syscalls: u32,
+    /// Frames the run used, all returned to the allocator.
+    pub frames: usize,
+}
+
+impl Ran {
+    pub const fn refused(why: &'static str) -> Self {
+        Self {
+            pid: 0, end: RunEnd::Refused(why), output: [0; RUN_OUTPUT], len: 0,
+            truncated: false, syscalls: 0, frames: 0,
+        }
+    }
+}
+
+/// The programs `run` can start: name and a few words about it.
+pub type Programs = &'static [(&'static str, &'static str)];
+
+/// Starts the named program and waits for it to end.
+pub type Runner = fn(&str) -> Ran;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyLayout {
@@ -207,6 +257,16 @@ impl Reply {
         }
     }
 
+    fn hex(&mut self, value: u64) {
+        let mut digits = [0u8; 16];
+        for (i, digit) in digits.iter_mut().enumerate() {
+            let nibble = (value >> (60 - 4 * i)) & 0xf;
+            *digit = b"0123456789abcdef"[nibble as usize];
+        }
+        self.put(b"0x");
+        self.put(&digits);
+    }
+
     fn number(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
@@ -267,6 +327,9 @@ pub struct Shell {
     cwd: Path,
     /// The file `edit` asked WolfEditor to open.
     edit: Path,
+    programs: Programs,
+    /// The program `run` asked for, an index into `programs`.
+    program: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -290,7 +353,7 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [SavedLine::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
-            cwd: Path::ROOT, edit: Path::ROOT,
+            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], program: 0,
         }
     }
 
@@ -303,6 +366,107 @@ impl Shell {
     /// The file the last `edit` named, for [`Action::Edit`].
     pub fn edit_path(&self) -> &str {
         self.edit.as_str()
+    }
+
+    /// The programs `run` lists and starts.
+    pub fn set_programs(&mut self, programs: Programs) {
+        self.programs = programs;
+    }
+
+    /// The program the last `run` named, for [`Action::Run`].
+    pub fn program_name(&self) -> &'static str {
+        self.programs.get(self.program).map_or("", |(name, _)| name)
+    }
+
+    /// The program's output, how it ended, then the prompt.
+    pub fn finish_run(&mut self, ran: &Ran) -> Reply {
+        let mut reply = Reply::new();
+        let name = self.program_name().as_bytes();
+        for byte in &ran.output[..ran.len.min(RUN_OUTPUT)] {
+            match byte {
+                b'\n' => reply.put(b"\r\n"),
+                0x20..=0x7e => reply.put(&[*byte]),
+                _ => reply.put(b"?"),
+            }
+        }
+        if ran.len > 0 && ran.output[ran.len.min(RUN_OUTPUT) - 1] != b'\n' {
+            reply.put(b"\r\n");
+        }
+        if ran.truncated {
+            reply.put(b"(more output was cut)\r\n");
+        }
+        reply.put(b"[");
+        reply.put(name);
+        reply.put(b"] ");
+        match ran.end {
+            RunEnd::Refused(why) => {
+                reply.put(b"could not start: ");
+                reply.put(why.as_bytes());
+                reply.put(b"\r\n");
+                reply.put(PROMPT);
+                return reply;
+            }
+            RunEnd::Exited(status) => {
+                reply.put(b"exited with status ");
+                reply.number(u64::from(status));
+            }
+            RunEnd::Fault { vector, rip } => {
+                reply.put(b"stopped by a ");
+                reply.put(exception(vector));
+                reply.put(b" at ");
+                reply.hex(rip);
+            }
+            RunEnd::Budget => reply.put(b"stopped: it used up its system calls"),
+            RunEnd::BadFrame => reply.put(b"stopped: a trap frame was not its own"),
+        }
+        reply.put(b"\r\n  pid ");
+        reply.number(ran.pid);
+        reply.put(b", ");
+        reply.number(u64::from(ran.syscalls));
+        reply.put(b" system calls, ");
+        reply.number(ran.frames as u64);
+        reply.put(b" frames freed\r\n");
+        reply.put(PROMPT);
+        reply
+    }
+
+    /// `run` lists the programs; `run NAME` asks the desk to start one.
+    fn program_command(&mut self, line: &[u8], reply: &mut Reply) -> bool {
+        let rest = match line {
+            b"run" => None,
+            [b'r', b'u', b'n', b' ', rest @ ..] => Some(trim(rest)),
+            _ => return false,
+        };
+        reply.ran = Some("run");
+        match rest {
+            None => {
+                if self.programs.is_empty() {
+                    reply.put(b"no programs\r\n");
+                }
+                for (name, about) in self.programs {
+                    reply.put(b"  ");
+                    reply.put(name.as_bytes());
+                    for _ in name.len()..8 {
+                        reply.put(b" ");
+                    }
+                    reply.put(about.as_bytes());
+                    reply.put(b"\r\n");
+                }
+                reply.put(b"run NAME starts one in Ring 3\r\n");
+            }
+            Some(name) => match self.programs.iter().position(|(known, _)| known.as_bytes() == name) {
+                Some(index) => {
+                    self.program = index;
+                    reply.action = Action::Run;
+                }
+                None => {
+                    reply.put(b"no program named ");
+                    reply.put(printable(name));
+                    reply.put(b"; run lists them\r\n");
+                }
+            },
+        }
+        true
     }
 
     /// The banner and the first prompt.
@@ -405,7 +569,7 @@ impl Shell {
                         self.remember();
                     }
                     self.reset_line();
-                    if reply.action != Action::Halt {
+                    if !matches!(reply.action, Action::Halt | Action::Run) {
                         reply.put(PROMPT);
                     }
                     break;
@@ -859,7 +1023,9 @@ impl Shell {
             let line = trim(&self.line[..self.len]);
             let n = line.len();
             copy[..n].copy_from_slice(line);
-            if self.file_command(&copy[..n], reply, volume) {
+            if self.file_command(&copy[..n], reply, volume)
+                || self.program_command(&copy[..n], reply)
+            {
                 return;
             }
         }
@@ -902,10 +1068,10 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
-                b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nno user programs, files or network yet.\r\n",
+                b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
             ),
             Command::Cpu => {
                 reply.put(b"processors\r\n");
@@ -1000,6 +1166,17 @@ fn trim(mut line: &[u8]) -> &[u8] {
 
 /// The line as typed, if it is valid UTF-8 (it came from the keymap);
 /// otherwise a placeholder, never raw bytes back to the terminal.
+/// The exception a CPL3 fault raised, for `finish_run`.
+fn exception(vector: u8) -> &'static [u8] {
+    match vector {
+        0 => b"divide error",
+        6 => b"invalid opcode",
+        13 => b"general protection fault",
+        14 => b"page fault",
+        _ => b"CPU exception",
+    }
+}
+
 fn printable(line: &[u8]) -> &[u8] {
     if core::str::from_utf8(line).is_ok() { line } else { b"?" }
 }
@@ -1634,5 +1811,101 @@ mod tests {
         shell.input(b"\x1b[C\x1b[C", facts);
         shell.input(b"\x7f", facts);
         assert_eq!(shell.line(), "漢x".as_bytes());
+    }
+
+    const PROGRAMS: Programs = &[("hello", "prints a greeting"), ("fault", "is stopped")];
+
+    fn ran(end: RunEnd, output: &[u8]) -> Ran {
+        let mut ran = Ran { pid: 3, end, syscalls: 35, frames: 7, ..Ran::refused("") };
+        ran.output[..output.len()].copy_from_slice(output);
+        ran.len = output.len();
+        ran
+    }
+
+    #[test]
+    fn run_lists_programs_and_names_the_one_to_start() {
+        let mut shell = Shell::new();
+        let reply = shell.input(b"run\r", facts);
+        assert_eq!(reply.ran, Some("run"));
+        assert!(text(&reply).contains("no programs"));
+        shell.set_programs(PROGRAMS);
+        let reply = shell.input(b"run\r", facts);
+        assert!(text(&reply).contains("  hello   prints a greeting\r\n  fault   is stopped\r\n"));
+        assert!(reply.as_bytes().ends_with(PROMPT));
+        // A known name: the desk starts it, and the prompt waits for it.
+        let reply = shell.input(b"run fault\r", facts);
+        assert_eq!((reply.ran, reply.action), (Some("run"), Action::Run));
+        assert!(!reply.as_bytes().ends_with(PROMPT));
+        assert_eq!(shell.program_name(), "fault");
+        let reply = shell.input(b"  run   hello  \r", facts);
+        assert_eq!(reply.action, Action::Run);
+        assert_eq!(shell.program_name(), "hello");
+    }
+
+    #[test]
+    fn run_refuses_unknown_names_and_is_not_a_prefix_match() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        for line in ["run hell", "run hello2", "run hello fault", "run ../hello"] {
+            let mut bytes = line.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input(&bytes, facts);
+            assert_eq!((reply.ran, reply.action), (Some("run"), Action::None), "{line}");
+            assert!(text(&reply).contains("no program named"), "{line}");
+            assert!(reply.as_bytes().ends_with(PROMPT));
+        }
+        // Not the run command at all.
+        assert_eq!(shell.input(b"runner\r", facts).ran, Some("unknown"));
+        assert_eq!(shell.program_name(), "hello");
+    }
+
+    #[test]
+    fn finish_run_shows_output_then_how_it_ended() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        shell.input(b"run hello\r", facts);
+        let reply = shell.finish_run(&ran(RunEnd::Exited(0), b"Hi!\n"));
+        assert_eq!(
+            text(&reply),
+            format!("Hi!\r\n[hello] exited with status 0\r\n  pid 3, 35 system calls, 7 frames freed\r\n{}",
+                core::str::from_utf8(PROMPT).unwrap()),
+        );
+        shell.input(b"run fault\r", facts);
+        let reply = shell.finish_run(&ran(RunEnd::Fault { vector: 14, rip: 0x401020 }, b"no newline"));
+        assert!(text(&reply).starts_with("no newline\r\n[fault] stopped by a page fault at 0x0000000000401020\r\n"));
+        for (end, words) in [
+            (RunEnd::Fault { vector: 13, rip: 1 }, "general protection fault"),
+            (RunEnd::Fault { vector: 6, rip: 1 }, "invalid opcode"),
+            (RunEnd::Fault { vector: 0, rip: 1 }, "divide error"),
+            (RunEnd::Fault { vector: 3, rip: 1 }, "CPU exception"),
+            (RunEnd::Budget, "used up its system calls"),
+            (RunEnd::BadFrame, "not its own"),
+            (RunEnd::Exited(42), "exited with status 42"),
+        ] {
+            let reply = shell.finish_run(&ran(end, b""));
+            assert!(text(&reply).contains(words), "{end:?}");
+            assert!(reply.as_bytes().ends_with(PROMPT));
+        }
+    }
+
+    #[test]
+    fn finish_run_shows_refusals_and_marks_odd_or_cut_output() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        shell.input(b"run hello\r", facts);
+        let reply = shell.finish_run(&Ran::refused("not enough free memory"));
+        assert_eq!(
+            text(&reply),
+            format!("[hello] could not start: not enough free memory\r\n{}", core::str::from_utf8(PROMPT).unwrap()),
+        );
+        let mut cut = ran(RunEnd::Exited(0), b"a\x07\xffb\n");
+        cut.truncated = true;
+        let reply = shell.finish_run(&cut);
+        assert!(text(&reply).starts_with("a??b\r\n(more output was cut)\r\n[hello] exited"));
+        // A length past the buffer cannot read beyond it.
+        let mut wild = ran(RunEnd::Exited(0), b"");
+        wild.len = RUN_OUTPUT + 9;
+        wild.output = [b'x'; RUN_OUTPUT];
+        assert!(text(&shell.finish_run(&wild)).starts_with(&"x".repeat(RUN_OUTPUT)));
     }
 }

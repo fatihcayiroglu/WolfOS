@@ -612,7 +612,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, Facts, KeyLayout, Reply, Shell};
+    use super::desktop_shell::{Action, Facts, KeyLayout, Programs, Ran, Reply, RunEnd, Runner, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
@@ -658,7 +658,7 @@ pub mod desk {
     pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub type Status = TerminalWindow<COLS, 2>;
     pub const MONITOR_COLS: usize = 34;
-    pub const MONITOR_ROWS: usize = 12;
+    pub const MONITOR_ROWS: usize = 13;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
     pub const SETTINGS_ROWS: usize = 7;
@@ -850,6 +850,10 @@ pub mod desk {
         /// The application whose frame is drawn as active.
         active: Option<u32>,
         commands: u64,
+        /// Starts Ring 3 programs for `run`; none until the session sets it.
+        runner: Option<Runner>,
+        /// Programs run so far, and the last one's name and end.
+        runs: (u64, Option<(&'static str, RunEnd)>),
     }
 
     /// The desktop's size on a `width` x `height` screen.
@@ -1132,7 +1136,29 @@ pub mod desk {
                 restore: [None; 2],
                 active: None,
                 commands: 0,
+                runner: None,
+                runs: (0, None),
             })
+        }
+
+        /// The programs WolfShell's `run` lists, and what starts them.
+        pub fn set_programs(&mut self, programs: Programs, runner: Runner) {
+            self.shell.set_programs(programs);
+            self.runner = Some(runner);
+        }
+
+        /// Run the program `run` named, then show its output and end in
+        /// WolfTerminal and the count in WolfMonitor.
+        fn run_program(&mut self) -> Result<(), DeskError> {
+            let name = self.shell.program_name();
+            let ran = match self.runner {
+                Some(runner) => runner(name),
+                None => Ran::refused("no programs on this desktop"),
+            };
+            let reply = self.shell.finish_run(&ran);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            self.runs = (self.runs.0 + 1, Some((name, ran.end)));
+            self.show_monitor()
         }
 
         /// Where an application stands, as its taskbar button shows it.
@@ -1394,6 +1420,9 @@ pub mod desk {
                         }
                         if action == Action::Edit {
                             self.edit_file(true)?;
+                        }
+                        if action == Action::Run {
+                            self.run_program()?;
                         }
                     }
                 }
@@ -2034,6 +2063,24 @@ pub mod desk {
             text.number(self.running.iter().filter(|&&on| on).count() as u64);
             text.put(b" of ");
             text.number(APPS.len() as u64);
+            text.put(b"\r\n Ring 3 runs   ");
+            text.number(self.runs.0);
+            if let Some((name, end)) = self.runs.1 {
+                text.put(b", ");
+                text.put(name.as_bytes());
+                match end {
+                    RunEnd::Exited(status) => {
+                        text.put(b" exit ");
+                        text.number(u64::from(status));
+                    }
+                    RunEnd::Fault { vector, .. } => {
+                        text.put(b" fault ");
+                        text.number(u64::from(vector));
+                    }
+                    RunEnd::Budget | RunEnd::BadFrame => text.put(b" stopped"),
+                    RunEnd::Refused(_) => text.put(b" refused"),
+                }
+            }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
         }

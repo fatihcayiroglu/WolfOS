@@ -5,9 +5,9 @@
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 use core::arch::asm;
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -158,22 +158,22 @@ static IDT_READY: AtomicBool = AtomicBool::new(false);
 
 // P2 one-vCPU isolated QEMU preflight ONLY. No CPL3 switch is performed.
 // The future TSS.RSP0 stack is not the double-fault IST stack.
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 const USER_RSP0_STACK_SIZE: usize = 16 * 1024;
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 const USER_RSP0_CANARY: u64 = 0x574f_4c46_5253_5030; // "WOLFRSP0"
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 #[repr(align(16))]
 struct UserRsp0Stack([u8; USER_RSP0_STACK_SIZE]);
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 static mut BSP_USER_RSP0_STACK: UserRsp0Stack = UserRsp0Stack([0; USER_RSP0_STACK_SIZE]);
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 static USER_RSP0_EXPECTED: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 static USER_CS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 static USER_DS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 static USER_TSS_SELECTOR_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 
 
@@ -411,9 +411,10 @@ pub fn initialize() {
     let mut tss = TaskStateSegment::new();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
         VirtAddr::new(stack_top as u64);
-    #[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+    #[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
     {
-        let rsp0_bottom = (&raw mut BSP_USER_RSP0_STACK).cast::<u8>() as usize;
+        // SAFETY: takes the address only; no reference to the static is made.
+        let rsp0_bottom = unsafe { &raw mut BSP_USER_RSP0_STACK.0 }.cast::<u8>() as usize;
         let rsp0_top = rsp0_bottom + USER_RSP0_STACK_SIZE;
         // This static, 16-byte aligned stack remains mapped supervisor-only
         // by the live boot tables. Interrupts stay OFF in this QEMU mode.
@@ -435,7 +436,7 @@ pub fn initialize() {
     let kernel_cs = gdt.append(Descriptor::kernel_code_segment());
     let kernel_ds = gdt.append(Descriptor::kernel_data_segment());
     let tss_sel = gdt.append(Descriptor::tss_segment(tss_ref));
-    #[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+    #[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
     {
         // The kernel stays at CPL0. These are descriptors for a future
         // isolated IRETQ transition, not a change in current CS/SS.
@@ -485,6 +486,15 @@ pub fn initialize() {
         // This custom gate saves ALL 15 GPRs so the kernel can dispatch
         // RAX/RDI/RSI arguments and change saved RAX before real IRETQ.
         // Only installed in the separate single-BSP QEMU acceptance flavor.
+        idt[0x80].set_handler_addr(crate::user_syscall_entry::address())
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+    }
+    // Desktop Ring 3 applications (ADR-0340) enter the kernel only through
+    // this DPL3 software-interrupt gate; every other vector stays DPL0.
+    #[cfg(wolfos_desktop)]
+    // SAFETY: the entry saves all 15 GPRs and returns through IRETQ or
+    // the user_app resume path; installed before any CPL3 transition.
+    unsafe {
         idt[0x80].set_handler_addr(crate::user_syscall_entry::address())
             .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
     }
@@ -573,7 +583,7 @@ pub fn initialize() {
     serial::write_line("WOLFOS_BREAKPOINT_RETURN_OK");
 }
 
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 pub fn verify_ring3_preconditions() -> bool {
     ring3_preflight_inner(false)
 }
@@ -588,7 +598,7 @@ pub fn verify_ring3_reentry_preconditions() -> bool {
     ring3_preflight_inner(true)
 }
 
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))]
 fn ring3_preflight_inner(after_user_trap: bool) -> bool {
     // Only after interrupts::initialize(), before SMP startup. Read actual
     // hardware task register and actual packed TSS privilege_stack_table.
@@ -602,7 +612,8 @@ fn ring3_preflight_inner(after_user_trap: bool) -> bool {
     let user_cs = USER_CS_EXPECTED.load(Ordering::Acquire) as u16;
     let user_ds = USER_DS_EXPECTED.load(Ordering::Acquire) as u16;
     let expected_tr = USER_TSS_SELECTOR_EXPECTED.load(Ordering::Acquire) as u16;
-    let base = (&raw const BSP_USER_RSP0_STACK).cast::<u8>() as usize;
+    // SAFETY: takes the address only; no reference to the static is made.
+    let base = unsafe { &raw const BSP_USER_RSP0_STACK.0 }.cast::<u8>() as usize;
     let top = base + USER_RSP0_STACK_SIZE;
     // SAFETY: initialized exactly once in initialize() on BSP. No other
     // thread mutates TSS after its task register is loaded; it is borrowed
@@ -681,14 +692,14 @@ pub fn test_actual_rsp0() -> u64 {
 }
 
 /// Read back selector + stack metadata after verify_ring3_preconditions().
-#[cfg(any(any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 pub fn ring3_cpu_state() -> (u16, u16, u64) {
     (USER_CS_EXPECTED.load(Ordering::Acquire) as u16,
      USER_DS_EXPECTED.load(Ordering::Acquire) as u16,
      USER_RSP0_EXPECTED.load(Ordering::Acquire))
 }
 
-#[cfg(any(any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
+#[cfg(any(wolfos_desktop, any(feature = "user-ring-prep-smoke", any(feature = "p2-handoff-preflight-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))))), feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))]
 fn stack_top_check(base: usize, top: usize) -> bool {
     base != 0 && base % 16 == 0 && top % 16 == 0
         && top > base && top - base == USER_RSP0_STACK_SIZE
@@ -704,6 +715,8 @@ extern "x86-interrupt" fn breakpoint(_frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
+    #[cfg(wolfos_desktop)]
+    crate::user_app::retire_on_user_fault(&frame, 0, 0);
     serial::write_fmt(format_args!("WOLFOS_EXCEPTION_DE vector=0 rip={:?}\n", frame.instruction_pointer));
     crate::halt_forever();
 }
@@ -711,6 +724,8 @@ extern "x86-interrupt" fn divide_error(frame: InterruptStackFrame) {
 extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
     #[cfg(feature = "user-invalid-opcode-retire-smoke")]
     crate::user_elf_run_smoke::retire_user_invalid_opcode(&frame);
+    #[cfg(wolfos_desktop)]
+    crate::user_app::retire_on_user_fault(&frame, 6, 0);
     #[cfg(not(feature = "user-invalid-opcode-retire-smoke"))]
     {
         serial::write_fmt(format_args!("WOLFOS_EXCEPTION_UD vector=6 rip={:?}\n", frame.instruction_pointer));
@@ -722,6 +737,8 @@ extern "x86-interrupt" fn invalid_opcode(frame: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn general_protection_fault(frame: InterruptStackFrame, code: u64) {
+    #[cfg(wolfos_desktop)]
+    crate::user_app::retire_on_user_fault(&frame, 13, code);
     serial::write_fmt(format_args!(
         "WOLFOS_EXCEPTION_GP vector=13 error={:#x} rip={:?}\n",
         code, frame.instruction_pointer
@@ -732,6 +749,8 @@ extern "x86-interrupt" fn general_protection_fault(frame: InterruptStackFrame, c
 extern "x86-interrupt" fn page_fault(frame: InterruptStackFrame, code: PageFaultErrorCode) {
     #[cfg(feature = "user-page-fault-retire-smoke")]
     crate::user_elf_run_smoke::retire_user_page_fault(&frame, code);
+    #[cfg(wolfos_desktop)]
+    crate::user_app::retire_on_user_fault(&frame, 14, code.bits());
     #[cfg(not(feature = "user-page-fault-retire-smoke"))]
     {
         let address = x86_64::registers::control::Cr2::read();

@@ -139,6 +139,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     }
 
     /// Globally minted address-space generation for cross-ledger matching.
+    #[cfg(not(wolfos_desktop))]
     pub fn generation(&self) -> u64 {
         self.generation
     }

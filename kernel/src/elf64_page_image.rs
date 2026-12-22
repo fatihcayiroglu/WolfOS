@@ -116,6 +116,7 @@ fn commit(input: &[u8], target: &mut [u8; PAGE_SIZE], page: CheckedPage) {
 }
 
 /// Strict single-page copy. No destination mutation on any error.
+#[cfg(not(wolfos_desktop))]
 pub fn materialize(
     input: &[u8],
     segment: &LoadSegment,
@@ -135,6 +136,7 @@ pub fn materialize(
 /// The trusted caller must keep the ELF bytes stable while this synchronous
 /// copy runs. The caller still must independently audit page ownership,
 /// map PTEs, pin backing frames and handle PMM rollback before any IRET.
+#[cfg(not(wolfos_desktop))]
 pub fn materialize_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
