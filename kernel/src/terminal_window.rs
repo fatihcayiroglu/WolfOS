@@ -674,14 +674,15 @@ pub mod desk {
     pub const FILES_PIXELS: usize = FilesWindow::PIXELS;
     const FILES_FRAME: (u32, u32) = window_frame::outer(FilesWindow::WIDTH, FilesWindow::HEIGHT);
     pub const FILES_FRAME_PIXELS: usize = (FILES_FRAME.0 * FILES_FRAME.1) as usize;
+    /// WolfEditor's grid when it opens; like WolfTerminal's, its window
+    /// can grow to the whole work area.
     pub const EDITOR_COLS: usize = 72;
     pub const EDITOR_ROWS: usize = 24;
-    pub type EditorWindow = TerminalWindow<EDITOR_COLS, EDITOR_ROWS>;
+    pub type EditorWindow = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub const EDITOR_PIXELS: usize = EditorWindow::PIXELS;
-    const EDITOR_FRAME: (u32, u32) = window_frame::outer(EditorWindow::WIDTH, EditorWindow::HEIGHT);
-    pub const EDITOR_FRAME_PIXELS: usize = (EDITOR_FRAME.0 * EDITOR_FRAME.1) as usize;
-    /// WolfEditor's text drawn as terminal output, at most.
-    const EDITOR_TEXT: usize = 8192;
+    const EDITOR_FRAME: (u32, u32) =
+        window_frame::outer_resizable((EDITOR_COLS * CELL_W) as u32, (EDITOR_ROWS * CELL_H) as u32);
+    pub const EDITOR_FRAME_PIXELS: usize = TERMINAL_FRAME_PIXELS;
     pub const TASKBAR_PIXELS: usize = (MAX_WIDTH * taskbar::HEIGHT) as usize;
     pub const TERMINAL_PIXELS: usize = Term::PIXELS;
     pub const STATUS_PIXELS: usize = Status::PIXELS;
@@ -697,6 +698,9 @@ pub mod desk {
     const LEFT_ALT: u16 = 0xe2;
     const RIGHT_ALT: u16 = 0xe6;
     const TAB: u16 = 0x2b;
+    const F4: u16 = 0x3d;
+    const UP: u16 = 0x52;
+    const DOWN: u16 = 0x51;
     /// Status bar and frames sit this far below the top and apart.
     const STATUS_Y: i32 = 4;
     const BELOW_STATUS: u32 = 4 + 2 * 10 + 8;
@@ -836,11 +840,13 @@ pub mod desk {
         height: u32,
         layout: KeyLayout,
         alt: bool,
+        /// Left GUI is held.
+        gui: bool,
         /// The Tab release that belongs to an Alt-Tab, kept from the window.
         swallow_tab: bool,
         drag: Option<Drag>,
-        /// Set while WolfTerminal is maximised.
-        restore: Option<Restore>,
+        /// Set while WolfTerminal (0) or WolfEditor (1) is maximised.
+        restore: [Option<Restore>; 2],
         /// The application whose frame is drawn as active.
         active: Option<u32>,
         commands: u64,
@@ -876,10 +882,15 @@ pub mod desk {
     }
 
     /// Whether an application's window can be maximised and resized:
-    /// WolfTerminal's grid can change; WolfMonitor and WolfSettings lay
-    /// out fixed text.
+    /// WolfTerminal's and WolfEditor's grids can change; WolfMonitor,
+    /// WolfSettings and WolfFiles lay out fixed text.
     const fn resizable(app: u32) -> bool {
-        app == TERMINAL_ID
+        app == TERMINAL_ID || app == EDITOR_ID
+    }
+
+    /// A resizable application's place in `Desk::restore`.
+    const fn sized(app: u32) -> usize {
+        if app == EDITOR_ID { 1 } else { 0 }
     }
 
     /// Draw an application's frame, `width` x `height`.
@@ -1115,9 +1126,10 @@ pub mod desk {
                 height,
                 layout: KeyLayout::TurkishQ,
                 alt: false,
+                gui: false,
                 swallow_tab: false,
                 drag: None,
-                restore: None,
+                restore: [None; 2],
                 active: None,
                 commands: 0,
             })
@@ -1247,6 +1259,38 @@ pub mod desk {
             if usage == TAB && !down && self.swallow_tab {
                 self.swallow_tab = false;
                 return quiet(self, screen);
+            }
+            if u32::from(usage) == MOVE_KEY {
+                self.gui = down;
+            }
+            // Window shortcuts: Alt+F4 closes the focused application (as
+            // its close button does), Left GUI+Up maximises WolfTerminal,
+            // Left GUI+Down restores it or minimises the focused application.
+            let focused_app = self.focused().and_then(app_of);
+            if down && !self.launcher_open() {
+                if let Some(app) = focused_app {
+                    match usage {
+                        F4 if self.alt => {
+                            self.close_button(app)?;
+                            return quiet(self, screen);
+                        }
+                        UP if self.gui => {
+                            if resizable(app) && self.restore[sized(app)].is_none() {
+                                self.toggle_maximize(app)?;
+                            }
+                            return quiet(self, screen);
+                        }
+                        DOWN if self.gui => {
+                            if resizable(app) && self.restore[sized(app)].is_some() {
+                                self.toggle_maximize(app)?;
+                            } else {
+                                self.hide(app)?;
+                            }
+                            return quiet(self, screen);
+                        }
+                        _ => {}
+                    }
+                }
             }
             let delivery = self.router.handle(
                 &mut self.desktop,
@@ -1449,10 +1493,10 @@ pub mod desk {
                 TERMINAL_ID => {
                     self.shell = Shell::new();
                     // Launched again, it comes back at its first size.
-                    if let Some(restore) = self.restore.take() {
+                    if let Some(restore) = self.restore[0].take() {
                         self.place(TERMINAL_ID, restore.x, restore.y)?;
                     }
-                    self.resize_terminal(COLS, ROWS)?;
+                    self.resize_app(TERMINAL_ID, COLS, ROWS)?;
                     self.term.write(&mut self.desktop, b"\x1b[2J\x1b[H")?;
                 }
                 SETTINGS_ID => {
@@ -1464,6 +1508,10 @@ pub mod desk {
                     self.show_files()?;
                 }
                 EDITOR_ID => {
+                    if let Some(restore) = self.restore[1].take() {
+                        self.place(EDITOR_ID, restore.x, restore.y)?;
+                    }
+                    self.resize_app(EDITOR_ID, EDITOR_COLS, EDITOR_ROWS)?;
                     self.editor.clear();
                     self.show_editor()?;
                 }
@@ -1678,46 +1726,51 @@ pub mod desk {
 
         /// Whether WolfTerminal is maximised.
         pub fn maximized(&self) -> bool {
-            self.restore.is_some()
+            self.restore[0].is_some()
         }
 
         /// Give WolfTerminal a `cols` x `rows` grid, kept between the
         /// smallest grid and the largest that fits the screen; its frame
         /// grows or shrinks around it. Returns whether the size changed.
-        fn resize_terminal(&mut self, cols: usize, rows: usize) -> Result<bool, DeskError> {
+        fn resize_app(&mut self, app: u32, cols: usize, rows: usize) -> Result<bool, DeskError> {
             let (max_cols, max_rows) = self.fit();
             let (cols, rows) = (cols.clamp(MIN_COLS, max_cols), rows.clamp(MIN_ROWS, max_rows));
-            if self.term.grid() == (cols, rows) {
+            let window = if app == EDITOR_ID { &mut *self.editor_window } else { &mut *self.term };
+            if window.grid() == (cols, rows) {
                 return Ok(false);
             }
             let (w, h) = window_frame::outer_resizable((cols * CELL_W) as u32, (rows * CELL_H) as u32);
-            let focused = self.active == Some(TERMINAL_ID);
+            let focused = self.active == Some(app);
             let mut drawn = None;
-            self.desktop.resize(TERMINAL_ID + FRAME, w, h, |pixels, pitch| {
-                drawn = draw_frame(pixels, w, h, pitch, TERMINAL_ID, focused);
+            self.desktop.resize(app + FRAME, w, h, |pixels, pitch| {
+                drawn = draw_frame(pixels, w, h, pitch, app, focused);
             })?;
             drawn.ok_or(Error::InvalidImage)?;
-            if !self.term.resize(&mut self.desktop, cols, rows)? {
+            if !window.resize(&mut self.desktop, cols, rows)? {
                 return Err(Error::InvalidImage.into());
+            }
+            if app == EDITOR_ID {
+                // The text is laid out again for the new grid.
+                self.show_editor()?;
             }
             Ok(true)
         }
 
-        /// Maximise WolfTerminal over the work area, or put it back where
-        /// and as large as it was.
-        fn toggle_maximize(&mut self) -> Result<(), DeskError> {
-            if let Some(restore) = self.restore.take() {
-                self.resize_terminal(restore.cols, restore.rows)?;
-                self.place(TERMINAL_ID, restore.x, restore.y)?;
+        /// Maximise WolfTerminal or WolfEditor over the work area, or put
+        /// it back where and as large as it was.
+        fn toggle_maximize(&mut self, app: u32) -> Result<(), DeskError> {
+            if let Some(restore) = self.restore[sized(app)].take() {
+                self.resize_app(app, restore.cols, restore.rows)?;
+                self.place(app, restore.x, restore.y)?;
             } else {
-                let (x, y, _, _) = self.desktop.bounds(TERMINAL_ID + FRAME)?;
-                let (cols, rows) = self.term.grid();
-                self.restore = Some(Restore { x, y, cols, rows });
-                self.place(TERMINAL_ID, 0, BELOW_STATUS as i32)?;
+                let (x, y, _, _) = self.desktop.bounds(app + FRAME)?;
+                let (cols, rows) = if app == EDITOR_ID { self.editor_window.grid() } else { self.term.grid() };
+                self.restore[sized(app)] = Some(Restore { x, y, cols, rows });
+                self.place(app, 0, BELOW_STATUS as i32)?;
                 let (cols, rows) = self.fit();
-                self.resize_terminal(cols, rows)?;
+                self.resize_app(app, cols, rows)?;
             }
-            self.focus_app(TERMINAL_ID)
+            self.focus_app(app)
         }
 
         /// Follow a grip drag: the frame's bottom-right corner stays under
@@ -1728,7 +1781,7 @@ pub mod desk {
             let w = (px - drag.grab.0 - fx).max(0) as u32;
             let h = (py - drag.grab.1 - fy).max(0) as u32;
             let (cw, ch) = window_frame::inner_resizable(w, h);
-            self.resize_terminal(cw as usize / CELL_W, ch as usize / CELL_H)?;
+            self.resize_app(drag.app, cw as usize / CELL_W, ch as usize / CELL_H)?;
             Ok(())
         }
 
@@ -1889,7 +1942,7 @@ pub mod desk {
             };
             match part {
                 Some(Part::Minimize) => self.hide(app)?,
-                Some(Part::Maximize) => self.toggle_maximize()?,
+                Some(Part::Maximize) => self.toggle_maximize(app)?,
                 Some(Part::Close) => self.close_button(app)?,
                 Some(Part::Title) => {
                     self.drag = Some(Drag { app, grab: (px - wx, py - wy), resize: false });
@@ -1897,7 +1950,7 @@ pub mod desk {
                 }
                 Some(Part::Resize) => {
                     // A resized window is no longer maximised.
-                    self.restore = None;
+                    self.restore[sized(app)] = None;
                     let corner = (wx + ww as i32, wy + wh as i32);
                     self.drag = Some(Drag { app, grab: (px - corner.0, py - corner.1), resize: true });
                     self.focus_app(app)?;
@@ -2041,13 +2094,16 @@ pub mod desk {
             self.settings_saves
         }
 
-        /// WolfEditor's text and note, drawn again. Out of line: its
-        /// buffer is large.
-        #[inline(never)]
+        /// WolfEditor's text and note, drawn again: fed to its window as
+        /// the editor lays it out, then drawn once.
         fn show_editor(&mut self) -> Result<(), DeskError> {
-            let mut text = [0u8; EDITOR_TEXT];
-            let n = self.editor.render(EDITOR_COLS, EDITOR_ROWS, &mut text).ok_or(Error::InvalidImage)?;
-            self.editor_window.write(&mut self.desktop, &text[..n])?;
+            let (cols, rows) = self.editor_window.grid();
+            let window = &mut *self.editor_window;
+            self.editor.render_to(cols, rows, &mut |bytes| {
+                window.term.feed(bytes);
+                Some(())
+            });
+            self.editor_window.redraw(&mut self.desktop)?;
             Ok(())
         }
 
@@ -3497,6 +3553,99 @@ pub mod desk {
             assert!(desk.files.entry("work/docs").is_none());
             assert_eq!(files_row(&desk, 0), " /");
             assert_eq!(desk.commands, 13);
+        }
+
+        /// A key pressed with a modifier held.
+        fn with(desk: &mut Desk<'_>, modifier: u16, usage: u16, screen: &mut [u32]) {
+            desk.key(modifier, true, facts, screen).unwrap();
+            press(desk, usage, screen);
+            desk.key(modifier, false, facts, screen).unwrap();
+        }
+
+        #[test]
+        fn window_shortcuts_close_maximise_restore_and_minimise() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let before = desk.grid();
+            // Left GUI+Up maximises WolfTerminal; again does nothing more.
+            with(&mut desk, LEFT_GUI, 0x52, &mut b.screen);
+            assert!(desk.maximized());
+            with(&mut desk, LEFT_GUI, 0x52, &mut b.screen);
+            assert!(desk.maximized());
+            // Left GUI+Down restores it, then minimises it.
+            with(&mut desk, LEFT_GUI, 0x51, &mut b.screen);
+            assert_eq!((desk.maximized(), desk.grid()), (false, before));
+            assert!(!desk.launcher_open(), "a shortcut is not a tap of Left GUI");
+            with(&mut desk, LEFT_GUI, 0x51, &mut b.screen);
+            assert_eq!(desk.state(TERMINAL_ID), State::Minimized);
+            // The terminal saw none of it.
+            assert_eq!(row(&desk, 1), "wolf:~$");
+            // Alt+F4 closes the focused application; WolfEditor with
+            // unsaved text asks first, then closes.
+            taskbar_button(&mut desk, 2, &mut b.screen);
+            assert_eq!(desk.focused(), Some(SETTINGS_ID));
+            with(&mut desk, LEFT_ALT, 0x3d, &mut b.screen);
+            assert_eq!(desk.state(SETTINGS_ID), State::Closed);
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            press(&mut desk, usage(b'a'), &mut b.screen);
+            with(&mut desk, LEFT_ALT, 0x3d, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Focused);
+            assert!(editor_row(&desk, EDITOR_ROWS - 1).contains("Unsaved changes"));
+            with(&mut desk, LEFT_ALT, 0x3d, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            // With the launcher open, the shortcuts leave it alone.
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            assert!(desk.launcher_open());
+            with(&mut desk, LEFT_ALT, 0x3d, &mut b.screen);
+            assert!(desk.launcher_open());
+        }
+
+        #[test]
+        fn wolfeditor_maximises_resizes_and_lays_its_text_out_again() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            press(&mut desk, LEFT_GUI, &mut b.screen);
+            for _ in 0..4 {
+                press(&mut desk, DOWN_KEY, &mut b.screen);
+            }
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            assert_eq!(desk.editor_window.grid(), (EDITOR_COLS, EDITOR_ROWS));
+            // A line longer than the first grid.
+            for _ in 0..90 {
+                press(&mut desk, usage(b'w'), &mut b.screen);
+            }
+            assert_eq!(editor_row(&desk, 1).trim_end().len(), EDITOR_COLS);
+            // Its maximise button fills the work area; the line shows whole.
+            frame_button(&mut desk, EDITOR_ID, MAXIMIZE, &mut b.screen);
+            let (cols, rows) = desk.editor_window.grid();
+            assert!(cols > 90 && rows > EDITOR_ROWS, "{cols}x{rows}");
+            assert_eq!(editor_row(&desk, 1).trim_end(), "w".repeat(90));
+            assert!(editor_row(&desk, 0).starts_with(" (no file) *"));
+            // Left GUI+Down puts it back where and as large as it was.
+            let (fx, fy, _, _) = desk.window(EDITOR_ID + FRAME).unwrap();
+            assert_eq!((fx, fy), (0, BELOW_STATUS as i32));
+            with(&mut desk, LEFT_GUI, 0x51, &mut b.screen);
+            assert_eq!(desk.editor_window.grid(), (EDITOR_COLS, EDITOR_ROWS));
+            // Its grip drags it smaller; closed and launched again it is
+            // back at its first size.
+            let (gx, gy, gw, gh) = desk.window(EDITOR_ID + FRAME).unwrap();
+            let mut held = 0;
+            to(&mut desk, gx + gw as i32 - 3, gy + gh as i32 - 2, &mut held, &mut b.screen);
+            desk.pointer(0, 0, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(-120, -60, 1, &mut held, &mut b.screen).unwrap();
+            desk.pointer(0, 0, 0, &mut held, &mut b.screen).unwrap();
+            assert_eq!(desk.editor_window.grid(), (EDITOR_COLS - 20, EDITOR_ROWS - 6));
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            assert_eq!(desk.state(EDITOR_ID), State::Closed);
+            assert_eq!(desk.editor_window.grid(), (EDITOR_COLS, EDITOR_ROWS));
         }
 
         #[test]
