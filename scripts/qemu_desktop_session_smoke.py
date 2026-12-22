@@ -41,7 +41,8 @@ mouse, never writing to serial:
    hello.txt in a WolfFS transaction (ADR-0335); Up, Enter on notes/ and E
    open notes/today.txt in WolfEditor, `wolf ` typed and Ctrl+S save it
    whole in one WolfFS transaction, Escape closes it (ADR-0336); Alt-Tab
-   returns to the terminal;
+   returns to the terminal, where `mkdir box` and `cp notes/today.txt box`
+   each change WolfFS (ADR-0339);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -144,6 +145,12 @@ def seeded_size(source: str, path: str) -> int:
         raise ValueError(f"{path} not seeded exactly once")
     return len(found[0].encode().decode("unicode_escape").encode("latin-1"))
 
+
+# `mkdir box` and `cp notes/today.txt box` typed in the terminal.
+FILE_COMMANDS = (
+    ("m", "k", "d", "i", "r", "spc", "b", "o", "x", "ret"),
+    ("c", "p", "spc", "n", "o", "t", "e", "s", "slash", "t", "o", "d", "a", "y", "dot", "t", "x", "t", "spc", "b", "o", "x", "ret"),
+)
 
 # What the smoke types into WolfEditor before saving notes/today.txt.
 EDITED = ("w", "o", "l", "f", "spc")
@@ -339,6 +346,10 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_COMMAND name=mkdir",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=cp",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
@@ -816,6 +827,16 @@ def main() -> int:
             begin = len(output)
             qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
             wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)
+            # File commands on the same volume (ADR-0339), on the US layout
+            # WolfSettings chose.
+            begin = len(output)
+            qmp.keys(*FILE_COMMANDS[0])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=mkdir\r\n", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=4 ", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*FILE_COMMANDS[1])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=5 ", deadline, start=begin)
+            print("PASS: the terminal's mkdir and cp changed WolfFS")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

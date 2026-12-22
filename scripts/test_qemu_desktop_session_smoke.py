@@ -82,6 +82,10 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_FOCUS window=7",
         "WOLFOS_DESKTOP_WINDOW app=8 state=closed",
         "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_COMMAND name=mkdir",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=cp",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
