@@ -11,6 +11,7 @@
 
 typedef unsigned char u8;
 typedef unsigned short u16;
+typedef short i16;
 typedef unsigned int u32;
 typedef unsigned long u64;
 typedef long i64;
@@ -34,6 +35,10 @@ enum {
 
 enum { PROT_READ = 1, PROT_WRITE = 2 };
 
+#ifdef WOLFOS_HOST_TEST
+/* The SDK's host tests answer the calls themselves (tests/c_sdk). */
+i64 wolf_call(u64 number, u64 a, u64 b, u64 c);
+#else
 static inline i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     i64 result;
     __asm__ volatile("int $0x80"
@@ -42,6 +47,7 @@ static inline i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
                      : "memory");
     return result;
 }
+#endif
 
 /* Processes and time. */
 __attribute__((noreturn)) void wolf_exit(int status);
@@ -89,15 +95,66 @@ void wolf_putc(char c);
 void wolf_puts(const char *s);
 void wolf_put_u64(u64 value);
 
-/* A small allocator over MEM_MAP pages: blocks up to 32 pages, freed
- * whole when the program ends. Returns 0 when memory runs out. */
+/* Memory: small blocks come from 8-page arenas mapped with MEM_MAP, large
+ * ones are mappings of their own; all of it goes back when the program
+ * ends. Returns 0 when memory runs out. */
 void *malloc(size_t size);
+void *calloc(size_t count, size_t size);
+void *realloc(void *p, size_t size);
 void free(void *p);
 
-/* What the compiler may call by name. */
+/* Strings and memory. */
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);
+void *memmove(void *dst, const void *src, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 size_t strlen(const char *s);
+int strcmp(const char *a, const char *b);
+int strncmp(const char *a, const char *b, size_t n);
+char *strcpy(char *dst, const char *src);
+char *strncpy(char *dst, const char *src, size_t n);
+char *strcat(char *dst, const char *src);
+char *strchr(const char *s, int c);
+long atol(const char *s);
+int atoi(const char *s);
+
+/* Formatted output: %d %i %u %x %p %s %c %%, with an optional width and
+ * 0 or - flag, and l for long. */
+int snprintf(char *buf, size_t size, const char *format, ...);
+int wolf_printf(const char *format, ...);
+#define printf wolf_printf
+
+/* Time: the desktop's clock ticks 100 times a second. */
+#define WOLF_HZ 100
+static inline u64 wolf_millis(void) { return wolf_ticks() * (1000 / WOLF_HZ); }
+static inline i64 wolf_sleep_ms(u64 ms) { return wolf_sleep(ms / (1000 / WOLF_HZ) ? ms / (1000 / WOLF_HZ) : 1); }
+
+/* A folder's entries: calls `each` with every name and whether it is a
+ * folder; the count, or a negative errno. */
+i64 wolf_each_entry(const char *path, void (*each)(const char *name, int folder, void *ctx), void *ctx);
+
+/* WolfGFX command lists (ADR-0348), built in a buffer of up to 4096 bytes. */
+struct gfx_list {
+    u8 bytes[4096];
+    u32 len;
+};
+void gfx_reset(struct gfx_list *l);
+void gfx_clear(struct gfx_list *l, u32 colour);
+void gfx_rect(struct gfx_list *l, int x, int y, int w, int h, u32 colour);
+void gfx_line(struct gfx_list *l, int x0, int y0, int x1, int y1, u32 colour);
+void gfx_text(struct gfx_list *l, int x, int y, u32 colour, int scale, const char *text);
+void gfx_clip(struct gfx_list *l, int x, int y, int w, int h);
+static inline i64 gfx_draw(i64 win, struct gfx_list *l) { return wolf_win_draw(win, l->bytes, l->len); }
+
+/* An event record (WIN_EVENT) and its kinds. */
+struct wolf_event {
+    u8 kind, down;
+    u16 code;
+    i16 x, y;
+    u8 buttons, text_len;
+    char text[4];
+    u8 dropped, waiting;
+};
+enum { EV_KEY = 1, EV_POINTER = 2, EV_BUTTON = 3, EV_CLOSE = 4, EV_RESIZE = 5, EV_FOCUS = 6 };
 
 #endif

@@ -1,4 +1,5 @@
-/* The WolfOS C runtime's few functions (ADR-0353). */
+/* The WolfOS C runtime (ADR-0353): terminal output, strings, formatted
+ * output, an allocator over MEM_MAP, folders and WolfGFX lists. */
 #include "wolfos.h"
 
 void wolf_exit(int status) {
@@ -22,6 +23,8 @@ void wolf_put_u64(u64 value) {
     while (n) wolf_putc(digits[--n]);
 }
 
+/* ---- strings ---- */
+
 void *memset(void *dst, int c, size_t n) {
     u8 *d = dst;
     while (n--) *d++ = (u8)c;
@@ -32,6 +35,17 @@ void *memcpy(void *dst, const void *src, size_t n) {
     u8 *d = dst;
     const u8 *s = src;
     while (n--) *d++ = *s++;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    u8 *d = dst;
+    const u8 *s = src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else {
+        while (n--) d[n] = s[n];
+    }
     return dst;
 }
 
@@ -48,31 +62,322 @@ size_t strlen(const char *s) {
     return n;
 }
 
-/* Each block is its own mapping: a header page-aligned at its start says
- * how many pages it has, so free hands them all back. Simple, and every
- * block keeps the kernel's guard pages around it. */
-struct block {
-    u64 pages;
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) a++, b++;
+    return (u8)*a - (u8)*b;
+}
+
+int strncmp(const char *a, const char *b, size_t n) {
+    for (; n; n--, a++, b++) {
+        if (*a != *b || !*a) return (u8)*a - (u8)*b;
+    }
+    return 0;
+}
+
+char *strcpy(char *dst, const char *src) {
+    char *d = dst;
+    while ((*d++ = *src++)) {}
+    return dst;
+}
+
+char *strncpy(char *dst, const char *src, size_t n) {
+    size_t i = 0;
+    for (; i < n && src[i]; i++) dst[i] = src[i];
+    for (; i < n; i++) dst[i] = 0;
+    return dst;
+}
+
+char *strcat(char *dst, const char *src) {
+    strcpy(dst + strlen(dst), src);
+    return dst;
+}
+
+char *strchr(const char *s, int c) {
+    for (;; s++) {
+        if (*s == (char)c) return (char *)s;
+        if (!*s) return 0;
+    }
+}
+
+long atol(const char *s) {
+    long sign = 1, n = 0;
+    while (*s == ' ') s++;
+    if (*s == '-' || *s == '+') sign = *s++ == '-' ? -1 : 1;
+    while (*s >= '0' && *s <= '9') n = n * 10 + (*s++ - '0');
+    return sign * n;
+}
+
+int atoi(const char *s) { return (int)atol(s); }
+
+/* ---- formatted output ---- */
+
+struct sink {
+    char *buf;
+    size_t size, len;
+    int terminal;
+};
+
+static void put(struct sink *o, char c) {
+    if (o->terminal) {
+        wolf_putc(c);
+    } else if (o->len + 1 < o->size) {
+        o->buf[o->len] = c;
+    }
+    o->len++;
+}
+
+static void put_number(struct sink *o, u64 value, unsigned base, int negative, int width, char pad, int left) {
+    char digits[24];
+    int n = 0;
+    do {
+        unsigned d = (unsigned)(value % base);
+        digits[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        value /= base;
+    } while (value);
+    int length = n + negative;
+    if (!left && pad == '0' && negative) put(o, '-');
+    for (; !left && width > length; width--) put(o, pad);
+    if (negative && !(pad == '0' && !left)) put(o, '-');
+    while (n) put(o, digits[--n]);
+    for (; left && width > length; width--) put(o, ' ');
+}
+
+static int format(struct sink *o, const char *f, __builtin_va_list args) {
+    for (; *f; f++) {
+        if (*f != '%') {
+            put(o, *f);
+            continue;
+        }
+        f++;
+        int left = 0, width = 0, wide = 0;
+        char pad = ' ';
+        if (*f == '-') left = 1, f++;
+        if (*f == '0') pad = '0', f++;
+        while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
+        while (*f == 'l') wide = 1, f++;
+        switch (*f) {
+        case 'd':
+        case 'i': {
+            i64 v = wide ? __builtin_va_arg(args, long) : __builtin_va_arg(args, int);
+            put_number(o, v < 0 ? (u64)-v : (u64)v, 10, v < 0, width, pad, left);
+            break;
+        }
+        case 'u':
+            put_number(o, wide ? __builtin_va_arg(args, unsigned long) : __builtin_va_arg(args, unsigned), 10, 0, width, pad, left);
+            break;
+        case 'x':
+            put_number(o, wide ? __builtin_va_arg(args, unsigned long) : __builtin_va_arg(args, unsigned), 16, 0, width, pad, left);
+            break;
+        case 'p':
+            put(o, '0'), put(o, 'x');
+            put_number(o, (u64)__builtin_va_arg(args, void *), 16, 0, width, pad, left);
+            break;
+        case 's': {
+            const char *s = __builtin_va_arg(args, const char *);
+            if (!s) s = "(null)";
+            int n = (int)strlen(s);
+            for (; !left && width > n; width--) put(o, ' ');
+            while (*s) put(o, *s++);
+            for (; left && width > n; width--) put(o, ' ');
+            break;
+        }
+        case 'c':
+            put(o, (char)__builtin_va_arg(args, int));
+            break;
+        case '%':
+            put(o, '%');
+            break;
+        case 0:
+            f--;
+            break;
+        default:
+            put(o, '%'), put(o, *f);
+        }
+    }
+    return (int)o->len;
+}
+
+int snprintf(char *buf, size_t size, const char *f, ...) {
+    struct sink o = { buf, size, 0, 0 };
+    __builtin_va_list args;
+    __builtin_va_start(args, f);
+    int n = format(&o, f, args);
+    __builtin_va_end(args);
+    if (size) buf[o.len < size ? o.len : size - 1] = 0;
+    return n;
+}
+
+int wolf_printf(const char *f, ...) {
+    struct sink o = { 0, 0, 0, 1 };
+    __builtin_va_list args;
+    __builtin_va_start(args, f);
+    int n = format(&o, f, args);
+    __builtin_va_end(args);
+    return n;
+}
+
+/* ---- memory ----
+ * Blocks carry a 16-byte header: their size (a multiple of 16) and a
+ * magic word that says whether they are free, in use, or a mapping of
+ * their own. Small blocks live in arenas of ARENA pages, first fit, with
+ * free neighbours merged; a block too large for an arena is mapped by
+ * itself. Every arena and mapping has the kernel's guard pages around it. */
+
+#define PAGE 4096UL
+#define ARENA 8UL
+#define USED 0x776f6c66757365UL
+#define FREE 0x776f6c66667265UL
+#define MAPPED 0x776f6c666d6170UL
+
+struct header {
+    u64 size;  /* bytes after the header */
     u64 magic;
 };
-#define PAGE 4096UL
-#define MAGIC 0x776f6c666d656dUL
+
+#define ARENAS 6
+static struct header *arenas[ARENAS];
+
+static struct header *next_block(struct header *h) {
+    return (struct header *)((u8 *)(h + 1) + h->size);
+}
+
+static void *from_arena(struct header *a, size_t size) {
+    struct header *end = (struct header *)((u8 *)a + ARENA * PAGE);
+    for (struct header *h = a; h < end; h = next_block(h)) {
+        if (h->magic != FREE) continue;
+        /* Merge free neighbours first. */
+        while (next_block(h) < end && next_block(h)->magic == FREE)
+            h->size += sizeof(struct header) + next_block(h)->size;
+        if (h->size < size) continue;
+        if (h->size >= size + 2 * sizeof(struct header)) {
+            struct header *rest = (struct header *)((u8 *)(h + 1) + size);
+            rest->size = h->size - size - sizeof(struct header);
+            rest->magic = FREE;
+            h->size = size;
+        }
+        h->magic = USED;
+        return h + 1;
+    }
+    return 0;
+}
 
 void *malloc(size_t size) {
-    if (size == 0 || size > 32 * PAGE - sizeof(struct block)) return 0;
-    u64 pages = (size + sizeof(struct block) + PAGE - 1) / PAGE;
+    if (size == 0) return 0;
+    size = (size + 15) & ~15UL;
+    if (size <= ARENA * PAGE / 2) {
+        for (int i = 0; i < ARENAS; i++) {
+            if (!arenas[i]) {
+                i64 at = wolf_map(ARENA, PROT_READ | PROT_WRITE);
+                if (at < 0) break;
+                arenas[i] = (struct header *)at;
+                arenas[i]->size = ARENA * PAGE - sizeof(struct header);
+                arenas[i]->magic = FREE;
+            }
+            void *p = from_arena(arenas[i], size);
+            if (p) return p;
+        }
+    }
+    if (size > 32 * PAGE - sizeof(struct header)) return 0;
+    u64 pages = (size + sizeof(struct header) + PAGE - 1) / PAGE;
     i64 at = wolf_map(pages, PROT_READ | PROT_WRITE);
     if (at < 0) return 0;
-    struct block *b = (struct block *)at;
-    b->pages = pages;
-    b->magic = MAGIC;
-    return b + 1;
+    struct header *h = (struct header *)at;
+    h->size = pages * PAGE - sizeof(struct header);
+    h->magic = MAPPED;
+    return h + 1;
+}
+
+void *calloc(size_t count, size_t size) {
+    if (size && count > (size_t)-1 / size) return 0;
+    void *p = malloc(count * size);
+    if (p) memset(p, 0, count * size);
+    return p;
 }
 
 void free(void *p) {
     if (!p) return;
-    struct block *b = (struct block *)p - 1;
-    if (((u64)b & (PAGE - 1)) != 0 || b->magic != MAGIC) return;
-    b->magic = 0;
-    wolf_unmap(b, b->pages);
+    struct header *h = (struct header *)p - 1;
+    if (h->magic == USED) {
+        h->magic = FREE;
+    } else if (h->magic == MAPPED && ((u64)h & (PAGE - 1)) == 0) {
+        h->magic = 0;
+        wolf_unmap(h, (h->size + sizeof(struct header)) / PAGE);
+    }
+}
+
+void *realloc(void *p, size_t size) {
+    if (!p) return malloc(size);
+    if (!size) {
+        free(p);
+        return 0;
+    }
+    struct header *h = (struct header *)p - 1;
+    if (h->magic != USED && h->magic != MAPPED) return 0;
+    if (size <= h->size) return p;
+    void *q = malloc(size);
+    if (!q) return 0;
+    memcpy(q, p, h->size);
+    free(p);
+    return q;
+}
+
+/* ---- folders ---- */
+
+i64 wolf_each_entry(const char *path, void (*each)(const char *, int, void *), void *ctx) {
+    char buf[256];
+    char name[64];
+    i64 count = 0;
+    for (;;) {
+        i64 n = wolf_list(path, strlen(path), (u64)count, buf);
+        if (n < 0) return n;
+        if (n == 0) return count;
+        i64 start = 0;
+        for (i64 i = 0; i < n; i++) {
+            if (buf[i] != '\n') continue;
+            i64 len = i - start;
+            int folder = len > 0 && buf[i - 1] == '/';
+            if (folder) len--;
+            if (len > 63) len = 63;
+            memcpy(name, buf + start, (size_t)len);
+            name[len] = 0;
+            each(name, folder, ctx);
+            count++;
+            start = i + 1;
+        }
+    }
+}
+
+/* ---- WolfGFX lists ---- */
+
+static void bytes(struct gfx_list *l, const void *p, u32 n) {
+    if (l->len + n > sizeof l->bytes) return;
+    memcpy(l->bytes + l->len, p, n);
+    l->len += n;
+}
+static void op(struct gfx_list *l, u8 code) { bytes(l, &code, 1); }
+static void s16(struct gfx_list *l, int v) {
+    i16 x = (i16)v;
+    bytes(l, &x, 2);
+}
+static void c32(struct gfx_list *l, u32 v) { bytes(l, &v, 4); }
+
+void gfx_reset(struct gfx_list *l) { l->len = 0; }
+void gfx_clear(struct gfx_list *l, u32 colour) { op(l, 1), c32(l, colour); }
+void gfx_rect(struct gfx_list *l, int x, int y, int w, int h, u32 colour) {
+    op(l, 2), s16(l, x), s16(l, y), s16(l, w), s16(l, h), c32(l, colour);
+}
+void gfx_line(struct gfx_list *l, int x0, int y0, int x1, int y1, u32 colour) {
+    op(l, 3), s16(l, x0), s16(l, y0), s16(l, x1), s16(l, y1), c32(l, colour);
+}
+void gfx_text(struct gfx_list *l, int x, int y, u32 colour, int scale, const char *text) {
+    u32 n = (u32)strlen(text);
+    if (n > 255) n = 255;
+    if (l->len + 11 + n > sizeof l->bytes) return;
+    op(l, 4), s16(l, x), s16(l, y), c32(l, colour);
+    u8 meta[2] = { (u8)scale, (u8)n };
+    bytes(l, meta, 2);
+    bytes(l, text, n);
+}
+void gfx_clip(struct gfx_list *l, int x, int y, int w, int h) {
+    op(l, 6), s16(l, x), s16(l, y), s16(l, w), s16(l, h);
 }

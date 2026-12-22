@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 11] = [
+pub static PROGRAMS: [(&str, &str); 13] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -68,10 +68,12 @@ pub static PROGRAMS: [(&str, &str); 11] = [
     ("pingd", "answers on the port named ping"),
     ("ping", "asks pingd for a pong"),
     ("cinfo", "the first program in C"),
+    ("ls", "lists a folder: ls [PATH] (C)"),
+    ("plot", "a live chart in a window (C)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 11] = [
+static IMAGES: [&[u8]; 13] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -83,6 +85,8 @@ static IMAGES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cinfo.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ls.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-plot.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at

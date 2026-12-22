@@ -1552,6 +1552,8 @@ test:
 	$(OUT)/user_copy_tests
 	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
 	$(OUT)/app_files_tests
+	gcc -std=c11 -O1 -Wall -Wextra -Werror -DWOLFOS_HOST_TEST -fno-builtin -I user/sdk/c tests/c_sdk/sdk_test.c user/sdk/c/wolfos.c -o $(OUT)/c_sdk_tests
+	$(OUT)/c_sdk_tests
 	rustc --edition=2024 --test kernel/src/user_args.rs -o $(OUT)/user_args_tests
 	$(OUT)/user_args_tests
 	rustc --edition=2024 --test kernel/src/run_queue.rs -o $(OUT)/run_queue_tests
