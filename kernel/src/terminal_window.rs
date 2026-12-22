@@ -618,7 +618,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
+    use super::desktop_shell::{Action, CORES, CoreTicks, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
@@ -898,6 +898,7 @@ pub mod desk {
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
         cpu: CpuSample,
+        cores: CoreSample,
         /// The clock tick of the last process sample.
         now: u64,
         /// A background process's end, shown in the status bar until this
@@ -1276,6 +1277,7 @@ pub mod desk {
                 ended: 0,
                 selected: 0,
                 cpu: CpuSample::new(),
+                cores: CoreSample::new(),
                 now: 0,
                 notice: None,
                 spare: None,
@@ -1373,6 +1375,7 @@ pub mod desk {
         pub fn after_processes(&mut self, now: u64, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
             if let Some(procs) = self.procs.as_deref_mut() {
                 self.cpu.take(now, procs);
+                self.cores.take(procs.cores());
             }
             self.now = now;
             if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
@@ -2526,6 +2529,17 @@ pub mod desk {
             let mut text = Line::<768>::new();
             text.put(b"\x1b[H\x1b[2J CPUs          ");
             text.number(facts.cpus as u64);
+            // Each processor's share of the last sample running programs
+            // (ADR-0360), boot processor first: "2  40/100%".
+            let mut first = true;
+            for percent in self.cores.shown.iter().flatten() {
+                text.put(if first { b"  " } else { b"/" });
+                text.number(u64::from(*percent));
+                first = false;
+            }
+            if !first {
+                text.put(b"%");
+            }
             text.put(b"\r\n Memory free   ");
             text.number(free_mib(facts));
             text.put(b" of ");
@@ -2763,6 +2777,43 @@ pub mod desk {
 
         fn percent(&self, pid: u64) -> u8 {
             self.shown.iter().find(|(p, _)| *p == pid && pid != 0).map_or(0, |(_, percent)| *percent)
+        }
+    }
+
+    /// Each processor's share of the clock spent running programs between
+    /// two samples (ADR-0360).
+    struct CoreSample {
+        last: Option<CoreTicks>,
+        shown: [Option<u8>; CORES],
+    }
+
+    impl CoreSample {
+        const fn new() -> Self {
+            Self { last: None, shown: [None; CORES] }
+        }
+
+        /// Sample `now`; nothing is shown until two samples a tick or more
+        /// apart, or where the processors are not counted.
+        fn take(&mut self, now: Option<CoreTicks>) {
+            let Some(now) = now else {
+                (self.last, self.shown) = (None, [None; CORES]);
+                return;
+            };
+            let Some(last) = self.last else {
+                self.last = Some(now);
+                return;
+            };
+            let window = now.clock.saturating_sub(last.clock);
+            if window == 0 {
+                return;
+            }
+            for (core, shown) in self.shown.iter_mut().enumerate() {
+                *shown = now.busy[core].map(|busy| {
+                    let used = busy.saturating_sub(last.busy[core].unwrap_or(0));
+                    (used * 100 / window).min(100) as u8
+                });
+            }
+            self.last = Some(now);
         }
     }
 
@@ -4520,6 +4571,74 @@ pub mod desk {
         }
 
         const PROGS: Programs = &[("spin", "loops"), ("hello", "greets")];
+
+        /// No processes, but processors that count their busy ticks.
+        struct Counted(std::rc::Rc<std::cell::Cell<Option<CoreTicks>>>);
+
+        impl Processes for Counted {
+            fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> {
+                Err("no programs here")
+            }
+            fn spawn_file(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn super::super::desktop_shell::Volume,
+                _: &[u8],
+            ) -> Result<u64, &'static str> {
+                Err("no files here")
+            }
+            fn image(&self, _: &str) -> Option<&'static [u8]> {
+                None
+            }
+            fn kill(&mut self, _: u64) -> Result<(), &'static str> {
+                Err("no such process")
+            }
+            fn set_priority(&mut self, _: u64, _: super::super::desktop_shell::Priority) -> Result<(), &'static str> {
+                Err("no such process")
+            }
+            fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
+            fn cores(&mut self) -> Option<CoreTicks> {
+                self.0.get()
+            }
+        }
+
+        #[test]
+        fn wolfmonitor_shows_each_processors_share() {
+            let ticks = std::rc::Rc::new(std::cell::Cell::new(None));
+            let mut procs = Counted(ticks.clone());
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            // Processors that are not counted add nothing.
+            desk.after_processes(10, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2");
+            // The first count is only a start; the second shows each
+            // processor's share of the ticks between them.
+            let at = |clock, bsp, ap: Option<u64>| Some(CoreTicks { clock, busy: [Some(bsp), ap, None, None] });
+            ticks.set(at(100, 5, Some(0)));
+            desk.after_processes(20, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2");
+            ticks.set(at(120, 9, Some(20)));
+            desk.after_processes(30, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2  20/100%");
+            // A processor that stops running programs drops out; the same
+            // clock again keeps what is shown.
+            ticks.set(at(120, 9, Some(20)));
+            desk.after_processes(31, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2  20/100%");
+            ticks.set(at(130, 9, None));
+            desk.after_processes(40, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2  0%");
+            // Four processors, all busy, still fit the window's width.
+            let all = |clock| Some(CoreTicks { clock, busy: [Some(clock); CORES] });
+            ticks.set(all(200));
+            desk.after_processes(50, &mut b.screen).unwrap();
+            ticks.set(all(300));
+            desk.after_processes(60, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2  100/100/100/100%");
+        }
 
         #[test]
         fn run_waits_wolfmonitor_lists_and_ends_processes() {

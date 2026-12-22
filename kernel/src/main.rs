@@ -297,6 +297,9 @@ mod user_heap;
 // Message ports between desktop programs (ADR-0351).
 #[cfg(wolfos_desktop)]
 mod ipc_ports;
+// Desktop programs on the application processors (ADR-0360).
+#[cfg(wolfos_desktop)]
+mod ap_desktop;
 // Memory shared between desktop programs (ADR-0357).
 #[cfg(wolfos_desktop)]
 mod shared_memory;
@@ -1923,6 +1926,18 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_LAPIC_MMIO_TEST_FAILED");
         halt_forever();
     }
+    // The desktop's APs run programs (ADR-0360): the local APIC page is
+    // mapped in the kernel half before they start. If anything is amiss
+    // the desktop keeps every program on the BSP.
+    #[cfg(wolfos_desktop)]
+    let desktop_aps = ap_desktop::prepare_bsp(hhdm.offset, mp.bsp_lapic_id, entries, mp.cpus());
+    #[cfg(wolfos_desktop)]
+    serial::write_fmt(format_args!(
+        "WOLFOS_SMP_DESKTOP_PREPARED ok={} cpus={} aps={}\n",
+        u8::from(desktop_aps),
+        mp.cpus().len(),
+        ap_desktop::assigned(),
+    ));
     // Feature-isolated BSP mapping exists BEFORE AP startup: APs inherit
     // a writable UC local-APIC alias for private IRQ acknowledgement.
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",

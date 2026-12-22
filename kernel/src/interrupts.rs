@@ -243,6 +243,14 @@ pub fn initialize_secondary(index: usize) -> bool {
         tss.privilege_stack_table[0] = VirtAddr::new(top);
         AP_RING3_RSP0_EXPECTED[index].store(top, Ordering::Release);
     }
+    // A desktop AP runs programs (ADR-0360): its traps from CPL3 land on
+    // its own stack.
+    #[cfg(wolfos_desktop)]
+    let desktop_rsp0 = crate::ap_desktop::rsp0_top(index);
+    #[cfg(wolfos_desktop)]
+    if let Some(top) = desktop_rsp0 {
+        tss.privilege_stack_table[0] = VirtAddr::new(top);
+    }
     // SAFETY: exactly one AP initializes the unique indexed TSS.
     let tss_ref = unsafe { AP_TSS[index].initialize(tss) };
 
@@ -257,6 +265,13 @@ pub fn initialize_secondary(index: usize) -> bool {
         AP_RING3_DS_EXPECTED[index].store(usize::from(user_ds.0 | 3), Ordering::Release);
         AP_RING3_CS_EXPECTED[index].store(usize::from(user_cs.0 | 3), Ordering::Release);
         AP_RING3_TR_EXPECTED[index].store(usize::from(tss_selector.0), Ordering::Release);
+    }
+    #[cfg(wolfos_desktop)]
+    if desktop_rsp0.is_some() {
+        // In the BSP's order, so a program's selectors mean the same here.
+        let user_ds = gdt.append(Descriptor::user_data_segment());
+        let user_cs = gdt.append(Descriptor::user_code_segment());
+        crate::ap_desktop::record_selectors(index, user_cs.0 | 3, user_ds.0 | 3);
     }
     // SAFETY: each AP writes its private permanent GDT once.
     let gdt_ref = unsafe { AP_GDT[index].initialize(gdt) };
@@ -355,6 +370,18 @@ pub fn initialize_secondary(index: usize) -> bool {
     unsafe {
         idt[crate::ap_sched_smoke::TIMER_VECTOR]
             .set_handler_addr(crate::ap_irq_migrate_entry::irq_address());
+    }
+    // A desktop AP's program entries (ADR-0360).
+    #[cfg(wolfos_desktop)]
+    if desktop_rsp0.is_some() {
+        // SAFETY: both entries save the 15 GPRs over the CPU's frame and
+        // never return through it: the slice ends on this AP's own stack.
+        unsafe {
+            idt[0x80].set_handler_addr(crate::ap_desktop::int80_address())
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            idt[crate::ap_desktop::TIMER_VECTOR].set_handler_addr(crate::ap_desktop::timer_address());
+        }
+        idt[crate::ap_desktop::SPURIOUS_VECTOR].set_handler_fn(crate::ap_desktop::spurious);
     }
     // SAFETY: AP owns a unique, permanently reserved double-fault IST.
     unsafe {
@@ -935,23 +962,36 @@ extern "x86-interrupt" fn ap_breakpoint(_frame: InterruptStackFrame) {
     AP_BREAKPOINTS.fetch_add(1, Ordering::Release);
 }
 
-extern "x86-interrupt" fn ap_divide_error(_frame: InterruptStackFrame) {
+/// A desktop program's fault on an AP ends its slice (ADR-0360); any
+/// other fault there halts the AP, as before.
+fn ap_user_fault(_frame: &InterruptStackFrame, _vector: u8, _error: u64) {
+    #[cfg(wolfos_desktop)]
+    crate::ap_desktop::user_fault(
+        u64::from(_frame.code_segment.0), _frame.instruction_pointer.as_u64(), _vector, _error,
+    );
+}
+
+extern "x86-interrupt" fn ap_divide_error(frame: InterruptStackFrame) {
+    ap_user_fault(&frame, 0, 0);
     crate::halt_forever();
 }
 
-extern "x86-interrupt" fn ap_invalid_opcode(_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn ap_invalid_opcode(frame: InterruptStackFrame) {
+    ap_user_fault(&frame, 6, 0);
     crate::halt_forever();
 }
 
 extern "x86-interrupt" fn ap_general_protection_fault(
-    _frame: InterruptStackFrame, _code: u64
+    frame: InterruptStackFrame, code: u64
 ) {
+    ap_user_fault(&frame, 13, code);
     crate::halt_forever();
 }
 
 extern "x86-interrupt" fn ap_page_fault(
-    _frame: InterruptStackFrame, _code: PageFaultErrorCode
+    frame: InterruptStackFrame, code: PageFaultErrorCode
 ) {
+    ap_user_fault(&frame, 14, code.bits());
     crate::halt_forever();
 }
 

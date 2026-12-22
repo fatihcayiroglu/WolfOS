@@ -1,0 +1,599 @@
+//! Desktop programs on the application processors (ADR-0360).
+//!
+//! The BSP keeps the desktop, its input and every decision about a
+//! process. Each application processor (AP) the desktop uses is a slice
+//! executor: it waits for an order in its own mailbox, loads the ordered
+//! process's root, enters CPL3 with its own TSS stack, and comes back when
+//! the program makes a system call, faults, or its local APIC timer ends
+//! the slice. It then loads the boot root again and hands the program's
+//! registers back. The BSP alone serves the call, keeps the process's
+//! owner ledger, and frees anything.
+//!
+//! - A process is pinned to one CPU for its life (placement balances the
+//!   load at spawn), so only that CPU ever loads its root and the owner's
+//!   one-CPU retirement stays exact. Every slice on an AP ends with a write
+//!   of the boot CR3 there: with PCID off, that drops every user
+//!   translation the AP held.
+//! - Mailbox ownership moves with its state: the BSP writes an order only
+//!   while the mailbox is idle, the AP writes the registers back only
+//!   before it says done, each side publishing with Release and reading
+//!   with Acquire.
+//! - The local APIC is reached through one uncached kernel-half page the
+//!   BSP maps before any AP starts, so it stays mapped under every process
+//!   root. x2APIC, a missing or unusual local APIC, or any check failing
+//!   leaves the desktop on the BSP alone, as before.
+
+use core::{
+    arch::{asm, global_asm},
+    cell::UnsafeCell,
+    mem::MaybeUninit,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
+use limine::{memmap::Entry, mp::MpInfo};
+use x86_64::{
+    PhysAddr, VirtAddr,
+    registers::control::Cr3,
+    structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate},
+};
+
+use crate::{lapic_layout, lapic_mmio, lapic_probe, pmm, smp::MAX_BOOT_CPUS, user_syscall_abi::UserSyscallFrame};
+
+/// Application processors the desktop uses at most.
+pub const MAX_APS: usize = 3;
+/// CPUs a process may be placed on: the BSP (0) and the APs (1 to 3).
+pub const CPUS: usize = MAX_APS + 1;
+
+// WolfMonitor shows exactly these processors.
+const _: () = assert!(CPUS == crate::desktop_shell::CORES);
+/// The local APIC timer's vector on the APs, and the spurious vector.
+pub const TIMER_VECTOR: u8 = 0xe6;
+pub const SPURIOUS_VECTOR: u8 = 0xff;
+/// Where the local APIC page is mapped, uncached, in the kernel half.
+const VA: u64 = 0xffff_c000_0000_5000;
+const ID: usize = 0x20;
+const EOI: usize = 0xb0;
+const SVR: usize = 0xf0;
+const LVT_TIMER: usize = 0x320;
+const INITIAL_COUNT: usize = 0x380;
+const CURRENT_COUNT: usize = 0x390;
+const DIVIDE: usize = 0x3e0;
+/// Divide by 16.
+const DIVIDE_16: u32 = 0b0011;
+const MASKED: u32 = 1 << 16;
+/// A slice on an AP lasts two clock ticks, as on the BSP.
+const SLICE_TICKS: u64 = 2;
+/// The kernel stack a trap from CPL3 lands on, one per AP.
+const RSP0_BYTES: usize = 16 * 1024;
+/// Spins an AP waits for the clock while it calibrates its timer.
+const CALIBRATE_SPINS: u64 = 400_000_000;
+
+/// A mailbox's states.
+pub const IDLE: u8 = 0;
+pub const ORDERED: u8 = 1;
+pub const LOADED: u8 = 2;
+pub const GO: u8 = 3;
+pub const ABORT: u8 = 4;
+pub const DONE: u8 = 5;
+
+/// Why a slice on an AP ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trap {
+    /// INT 0x80: the registers hold a system call.
+    Syscall,
+    /// The slice's time ran out.
+    Timer,
+    /// A fault at CPL3.
+    Fault { vector: u8, error: u64, rip: u64 },
+    /// The order was taken back before the program ran, or the AP could
+    /// not time a slice: nothing ran.
+    Refused,
+}
+
+const KIND_SYSCALL: u8 = 1;
+const KIND_TIMER: u8 = 2;
+const KIND_FAULT: u8 = 3;
+const KIND_REFUSED: u8 = 4;
+
+#[repr(C, align(16))]
+struct Stack([u8; RSP0_BYTES]);
+
+struct Stacks(UnsafeCell<[Stack; MAX_APS]>);
+// SAFETY: each AP's stack is used only by that AP's traps from CPL3.
+unsafe impl Sync for Stacks {}
+static STACKS: Stacks = Stacks(UnsafeCell::new([const { Stack([0; RSP0_BYTES]) }; MAX_APS]));
+
+/// One AP's mailbox.
+struct Mailbox {
+    state: AtomicU8,
+    online: AtomicBool,
+    /// While a program runs on it: sampled by the BSP's clock.
+    busy: AtomicBool,
+    busy_ticks: AtomicU64,
+    slices: AtomicU64,
+    lapic_id: AtomicU32,
+    root: AtomicU64,
+    /// The CR3 the AP read after loading the ordered root, then after
+    /// loading the boot root again.
+    cr3: AtomicU64,
+    kind: AtomicU8,
+    fault_vector: AtomicU8,
+    fault_error: AtomicU64,
+    fault_rip: AtomicU64,
+    /// The program's registers: the BSP's while idle or done, the AP's in
+    /// between.
+    frame: UnsafeCell<MaybeUninit<UserSyscallFrame>>,
+    /// The AP's kernel stack pointer to come back to (AP only).
+    resume: UnsafeCell<u64>,
+    /// Local APIC timer counts per clock tick (AP only).
+    per_tick: UnsafeCell<u32>,
+    user_cs: AtomicU64,
+    user_ss: AtomicU64,
+}
+
+// SAFETY: the UnsafeCell fields are handed over by `state` (see the module
+// documentation); the AP-only ones are touched by that AP alone.
+unsafe impl Sync for Mailbox {}
+
+static MAILBOXES: [Mailbox; MAX_APS] = [const {
+    Mailbox {
+        state: AtomicU8::new(IDLE),
+        online: AtomicBool::new(false),
+        busy: AtomicBool::new(false),
+        busy_ticks: AtomicU64::new(0),
+        slices: AtomicU64::new(0),
+        lapic_id: AtomicU32::new(u32::MAX),
+        root: AtomicU64::new(0),
+        cr3: AtomicU64::new(0),
+        kind: AtomicU8::new(0),
+        fault_vector: AtomicU8::new(0),
+        fault_error: AtomicU64::new(0),
+        fault_rip: AtomicU64::new(0),
+        frame: UnsafeCell::new(MaybeUninit::zeroed()),
+        resume: UnsafeCell::new(0),
+        per_tick: UnsafeCell::new(0),
+        user_cs: AtomicU64::new(0),
+        user_ss: AtomicU64::new(0),
+    }
+}; MAX_APS];
+
+/// Which mailbox each Limine CPU index uses, plus one (0: none).
+static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; MAX_BOOT_CPUS];
+static PREPARED: AtomicBool = AtomicBool::new(false);
+static BASE: AtomicU64 = AtomicU64::new(0);
+static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
+static ALL_TICKS: AtomicU64 = AtomicU64::new(0);
+
+struct Tables;
+// SAFETY: the BSP is the only page-table writer before any AP starts.
+unsafe impl FrameAllocator<Size4KiB> for Tables {
+    fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        Some(PhysFrame::containing_address(PhysAddr::new(pmm::allocate_frame()?)))
+    }
+}
+
+fn read(offset: usize) -> u32 {
+    // SAFETY: VA maps the local APIC page, uncached, once PREPARED.
+    unsafe { ((VA as usize + offset) as *const u32).read_volatile() }
+}
+fn write(offset: usize, value: u32) {
+    // SAFETY: as in `read`; each CPU reaches its own local APIC there.
+    unsafe { ((VA as usize + offset) as *mut u32).write_volatile(value) }
+}
+fn local_id() -> u32 {
+    read(ID) >> 24
+}
+
+/// BSP, before the APs start: map the local APIC and give mailboxes to up
+/// to `MAX_APS` APs. False leaves every AP parked as before.
+pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo]) -> bool {
+    if PREPARED.load(Ordering::Acquire) || cpus.len() < 2 || cpus.len() > MAX_BOOT_CPUS {
+        return false;
+    }
+    let Some(base) = lapic_probe::bsp_mmio_base(bsp_id) else { return false };
+    if !lapic_mmio::safe_mmio_region(base, entries) {
+        return false;
+    }
+    // SAFETY: no AP runs yet, and no other mapper lives meanwhile.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else { return false };
+    let va = VirtAddr::new(VA);
+    if mapper.translate_addr(va).is_some() {
+        return false;
+    }
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH
+        | PageTableFlags::NO_EXECUTE;
+    let page = Page::<Size4KiB>::containing_address(va);
+    let frame = PhysFrame::<Size4KiB>::containing_address(PhysAddr::new(base));
+    // SAFETY: the page is unused; the base is the enabled xAPIC's, checked
+    // not to overlap RAM or firmware memory.
+    let Ok(flush) = (unsafe { mapper.map_to(page, frame, flags, &mut Tables) }) else { return false };
+    flush.flush();
+    if mapper.translate_addr(va).map(|a| a.as_u64()) != Some(base) {
+        return false;
+    }
+    BASE.store(base, Ordering::Release);
+    if local_id() != bsp_id {
+        return false;
+    }
+    let mut next = 0;
+    for (index, cpu) in cpus.iter().enumerate() {
+        if cpu.lapic_id == bsp_id || next == MAX_APS {
+            continue;
+        }
+        MAILBOXES[next].lapic_id.store(cpu.lapic_id, Ordering::Relaxed);
+        SLOT_OF[index].store(next + 1, Ordering::Relaxed);
+        next += 1;
+    }
+    BOOT_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
+    PREPARED.store(true, Ordering::Release);
+    true
+}
+
+/// How many APs were given mailboxes: 0 until `prepare_bsp` succeeds.
+pub fn assigned() -> usize {
+    if !PREPARED.load(Ordering::Acquire) {
+        return 0;
+    }
+    SLOT_OF.iter().filter(|slot| slot.load(Ordering::Relaxed) != 0).count()
+}
+
+/// The mailbox of Limine CPU `index`, if the desktop uses that AP.
+fn slot_of(index: usize) -> Option<usize> {
+    if !PREPARED.load(Ordering::Acquire) {
+        return None;
+    }
+    SLOT_OF.get(index)?.load(Ordering::Relaxed).checked_sub(1)
+}
+
+/// The top of AP `index`'s CPL3 trap stack, if it is one the desktop uses.
+pub fn rsp0_top(index: usize) -> Option<u64> {
+    let slot = slot_of(index)?;
+    // SAFETY: only the address is taken; the stack is the AP's alone.
+    let base = unsafe { (*STACKS.0.get()).as_ptr().add(slot) } as u64;
+    Some(base + RSP0_BYTES as u64)
+}
+
+/// AP `index` publishes the user selectors of the GDT it loaded.
+pub fn record_selectors(index: usize, user_cs: u16, user_ss: u16) {
+    if let Some(slot) = slot_of(index) {
+        MAILBOXES[slot].user_cs.store(u64::from(user_cs), Ordering::Relaxed);
+        MAILBOXES[slot].user_ss.store(u64::from(user_ss), Ordering::Relaxed);
+    }
+}
+
+/// The mailbox of the AP this runs on, from its local APIC id.
+fn this_slot() -> Option<usize> {
+    let id = local_id();
+    MAILBOXES.iter().position(|m| m.lapic_id.load(Ordering::Relaxed) == id)
+}
+
+/// AP `index`, after its own start-up work: serve the BSP's orders for
+/// ever. An AP the desktop doesn't use returns and parks as before; one
+/// whose checks fail halts.
+pub fn secondary(index: usize) {
+    x86_64::instructions::interrupts::disable();
+    let Some(slot) = slot_of(index) else { return };
+    let mailbox = &MAILBOXES[slot];
+    if !identity_ok(mailbox) || mailbox.user_cs.load(Ordering::Relaxed) == 0 {
+        crate::halt_forever();
+    }
+    // Software-enable the local APIC with the spurious vector; the timer
+    // starts masked.
+    write(SVR, read(SVR) & !0xff | 1 << 8 | u32::from(SPURIOUS_VECTOR));
+    write(DIVIDE, DIVIDE_16);
+    write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+    write(INITIAL_COUNT, 0);
+    // Time the timer before taking any program, so that an AP that cannot
+    // be timed never holds one: wait for the desktop's clock to start,
+    // then measure. An AP that fails stays parked and offline.
+    let started = crate::user_app::ticks();
+    while crate::user_app::ticks() == started {
+        core::hint::spin_loop();
+    }
+    let Some(per_tick) = calibrate() else { return };
+    // SAFETY: AP-only field, written before `online` publishes this AP.
+    unsafe { *mailbox.per_tick.get() = per_tick };
+    mailbox.online.store(true, Ordering::Release);
+    loop {
+        while mailbox.state.load(Ordering::Acquire) != ORDERED {
+            core::hint::spin_loop();
+        }
+        slice(mailbox);
+    }
+}
+
+fn identity_ok(mailbox: &Mailbox) -> bool {
+    let (low, high): (u32, u32);
+    // SAFETY: reading IA32_APIC_BASE has no side effects.
+    unsafe {
+        asm!("rdmsr", in("ecx") lapic_layout::IA32_APIC_BASE_MSR, out("eax") low, out("edx") high,
+             options(nomem, nostack, preserves_flags));
+    }
+    lapic_layout::parse_apic_base(u64::from(high) << 32 | u64::from(low))
+        .is_ok_and(|b| !b.bsp && !b.x2apic && b.physical_address == BASE.load(Ordering::Acquire))
+        && local_id() == mailbox.lapic_id.load(Ordering::Relaxed)
+}
+
+/// Time the local APIC timer against the BSP's clock: counts per tick, or
+/// none if the clock does not move.
+fn calibrate() -> Option<u32> {
+    write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+    write(INITIAL_COUNT, u32::MAX);
+    let edge = |after: u64| {
+        let mut spins = 0;
+        while crate::user_app::ticks() <= after {
+            spins += 1;
+            if spins > CALIBRATE_SPINS {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        true
+    };
+    let start = crate::user_app::ticks();
+    if !edge(start) {
+        return None;
+    }
+    let first = read(CURRENT_COUNT);
+    let from = crate::user_app::ticks();
+    if !edge(from + 1) {
+        return None;
+    }
+    let second = read(CURRENT_COUNT);
+    write(INITIAL_COUNT, 0);
+    let per_tick = first.checked_sub(second)? / 2;
+    (per_tick > 0).then_some(per_tick)
+}
+
+/// One ordered slice on this AP.
+fn slice(mailbox: &Mailbox) {
+    // SAFETY: AP-only field, set once before this AP went online.
+    let per_tick = unsafe { *mailbox.per_tick.get() };
+    let root = mailbox.root.load(Ordering::Acquire);
+    // SAFETY: the BSP published this root and reserved this CPU on its
+    // owner; it maps the kernel half as the boot root does.
+    unsafe { load_cr3(root) };
+    mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
+    mailbox.state.store(LOADED, Ordering::Release);
+    loop {
+        match mailbox.state.load(Ordering::Acquire) {
+            GO => break,
+            ABORT => {
+                // SAFETY: the boot root maps the whole kernel.
+                unsafe { load_cr3(BOOT_CR3.load(Ordering::Relaxed)) };
+                return finish(mailbox, KIND_REFUSED);
+            }
+            _ => core::hint::spin_loop(),
+        }
+    }
+    // SAFETY: the BSP wrote the frame before ORDERED and waits for DONE.
+    let frame = unsafe { (*mailbox.frame.get()).assume_init() };
+    mailbox.busy.store(true, Ordering::Relaxed);
+    write(INITIAL_COUNT, 0);
+    write(LVT_TIMER, u32::from(TIMER_VECTOR));
+    write(INITIAL_COUNT, per_tick.saturating_mul(SLICE_TICKS as u32));
+    // SAFETY: the frame passed the BSP's checks; every way back loads the
+    // boot root and resumes here through wolfos_app_resume.
+    unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
+    mailbox.busy.store(false, Ordering::Relaxed);
+    write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
+    write(INITIAL_COUNT, 0);
+    crate::user_app::kernel_segments();
+    let kind = mailbox.kind.load(Ordering::Relaxed);
+    finish(mailbox, kind);
+}
+
+fn finish(mailbox: &Mailbox, kind: u8) {
+    mailbox.kind.store(kind, Ordering::Relaxed);
+    mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
+    mailbox.slices.fetch_add(1, Ordering::Relaxed);
+    mailbox.state.store(DONE, Ordering::Release);
+}
+
+/// SAFETY: `root` must map the kernel half as the boot root does.
+unsafe fn load_cr3(root: u64) {
+    // SAFETY: as the caller promises.
+    unsafe { asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
+}
+
+/// Leave CPL3 for good on this AP: boot root first, then back to `slice`.
+fn back(mailbox: &Mailbox, kind: u8) -> ! {
+    mailbox.kind.store(kind, Ordering::Relaxed);
+    // SAFETY: the boot root maps the whole kernel.
+    unsafe { load_cr3(BOOT_CR3.load(Ordering::Relaxed)) };
+    // SAFETY: resume holds the stack pointer `enter` saved on this AP; that
+    // stack was not used while the program ran (traps use RSP0).
+    unsafe { crate::user_app::resume(*mailbox.resume.get()) }
+}
+
+/// The trap entries' Rust half: INT 0x80 or the timer from CPL3.
+#[unsafe(no_mangle)]
+extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, timer: u64) -> ! {
+    let Some(slot) = this_slot() else { crate::halt_forever() };
+    let mailbox = &MAILBOXES[slot];
+    // SAFETY: the entry passes the frame it pushed on this AP's RSP0 stack.
+    let frame = unsafe { &*raw };
+    if timer != 0 {
+        write(EOI, 0);
+    }
+    if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
+        // Only CPL3 code runs with interrupts on here.
+        crate::halt_forever();
+    }
+    // SAFETY: the AP owns the frame until it says done.
+    unsafe { (*mailbox.frame.get()).write(*frame) };
+    back(mailbox, if timer != 0 { KIND_TIMER } else { KIND_SYSCALL })
+}
+
+/// An exception on an AP: a fault at CPL3 in a desktop program ends its
+/// slice; anything else returns and the caller halts as before.
+pub fn user_fault(cs: u64, rip: u64, vector: u8, error: u64) {
+    let Some(slot) = this_slot() else { return };
+    let mailbox = &MAILBOXES[slot];
+    if cs & 3 != 3 || !mailbox.busy.load(Ordering::Relaxed) {
+        return;
+    }
+    mailbox.fault_vector.store(vector, Ordering::Relaxed);
+    mailbox.fault_error.store(error, Ordering::Relaxed);
+    mailbox.fault_rip.store(rip, Ordering::Relaxed);
+    back(mailbox, KIND_FAULT)
+}
+
+/// A spurious local APIC interrupt: no EOI.
+pub extern "x86-interrupt" fn spurious(_frame: x86_64::structures::idt::InterruptStackFrame) {}
+
+global_asm!(
+    ".section .text",
+    ".global wolfos_ap_desktop_int80",
+    ".type wolfos_ap_desktop_int80, @function",
+    "wolfos_ap_desktop_int80:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "mov rdi, rsp",
+    "xor esi, esi",
+    "and rsp, -16",
+    "cld",
+    "call wolfos_ap_desktop_trap",
+    "ud2",
+    ".size wolfos_ap_desktop_int80, .-wolfos_ap_desktop_int80",
+    ".global wolfos_ap_desktop_timer",
+    ".type wolfos_ap_desktop_timer, @function",
+    "wolfos_ap_desktop_timer:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "mov rdi, rsp",
+    "mov esi, 1",
+    "and rsp, -16",
+    "cld",
+    "call wolfos_ap_desktop_trap",
+    "ud2",
+    ".size wolfos_ap_desktop_timer, .-wolfos_ap_desktop_timer",
+);
+
+unsafe extern "C" {
+    fn wolfos_ap_desktop_int80();
+    fn wolfos_ap_desktop_timer();
+}
+
+/// The IDT addresses of the two entries.
+pub fn int80_address() -> VirtAddr {
+    VirtAddr::new(wolfos_ap_desktop_int80 as *const () as usize as u64)
+}
+pub fn timer_address() -> VirtAddr {
+    VirtAddr::new(wolfos_ap_desktop_timer as *const () as usize as u64)
+}
+
+// ---- The BSP's side ----
+
+/// The desktop CPU number of mailbox `slot`.
+const fn cpu_of(slot: usize) -> usize {
+    slot + 1
+}
+
+/// Whether desktop CPU `cpu` (1 to `MAX_APS`) is an AP that came online
+/// with the BSP's own user selectors.
+pub fn online(cpu: usize, user_cs: u64, user_ss: u64) -> bool {
+    let Some(mailbox) = mailbox(cpu) else { return false };
+    mailbox.online.load(Ordering::Acquire)
+        && mailbox.user_cs.load(Ordering::Relaxed) == user_cs
+        && mailbox.user_ss.load(Ordering::Relaxed) == user_ss
+}
+
+/// The mailbox of desktop CPU `cpu`.
+fn mailbox(cpu: usize) -> Option<&'static Mailbox> {
+    cpu.checked_sub(1).and_then(|slot| MAILBOXES.get(slot))
+}
+
+/// A mailbox's state.
+pub fn state(cpu: usize) -> u8 {
+    mailbox(cpu).map_or(IDLE, |m| m.state.load(Ordering::Acquire))
+}
+
+/// Order a slice of the process with `root` and registers `frame` on `cpu`.
+/// The mailbox must be idle.
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame) -> bool {
+    let Some(m) = mailbox(cpu) else { return false };
+    if m.state.load(Ordering::Acquire) != IDLE {
+        return false;
+    }
+    // SAFETY: the mailbox is idle: the BSP owns the frame.
+    unsafe { (*m.frame.get()).write(*frame) };
+    m.root.store(root, Ordering::Relaxed);
+    m.kind.store(0, Ordering::Relaxed);
+    m.state.store(ORDERED, Ordering::Release);
+    true
+}
+
+/// The CR3 the AP reports: after loading the root (LOADED), or after
+/// coming back (DONE).
+pub fn reported_cr3(cpu: usize) -> u64 {
+    mailbox(cpu).map_or(0, |m| m.cr3.load(Ordering::Acquire))
+}
+
+/// Clock ticks AP `cpu` has spent running programs so far.
+pub fn busy_ticks(cpu: usize) -> u64 {
+    mailbox(cpu).map_or(0, |m| m.busy_ticks.load(Ordering::Relaxed))
+}
+
+/// Let a loaded slice run, or take it back.
+pub fn release(cpu: usize, run: bool) {
+    if let Some(m) = mailbox(cpu) {
+        if m.state.load(Ordering::Acquire) == LOADED {
+            m.state.store(if run { GO } else { ABORT }, Ordering::Release);
+        }
+    }
+}
+
+/// A done slice: why it ended and the program's registers; the mailbox
+/// is idle again.
+pub fn collect(cpu: usize) -> Option<(Trap, UserSyscallFrame)> {
+    let m = mailbox(cpu)?;
+    if m.state.load(Ordering::Acquire) != DONE {
+        return None;
+    }
+    // SAFETY: the AP said done: the BSP owns the frame again.
+    // A zeroed frame is a valid one: it holds only integers.
+    let frame = unsafe { (*m.frame.get()).assume_init() };
+    let trap = match m.kind.load(Ordering::Relaxed) {
+        KIND_SYSCALL => Trap::Syscall,
+        KIND_TIMER => Trap::Timer,
+        KIND_FAULT => Trap::Fault {
+            vector: m.fault_vector.load(Ordering::Relaxed),
+            error: m.fault_error.load(Ordering::Relaxed),
+            rip: m.fault_rip.load(Ordering::Relaxed),
+        },
+        _ => Trap::Refused,
+    };
+    m.state.store(IDLE, Ordering::Release);
+    Some((trap, frame))
+}
+
+/// The BSP's clock tick: count each CPU's busy ticks, the BSP's when
+/// `bsp_busy`.
+pub fn sample(bsp_busy: bool) {
+    ALL_TICKS.fetch_add(1, Ordering::Relaxed);
+    if bsp_busy {
+        BSP_BUSY_TICKS.fetch_add(1, Ordering::Relaxed);
+    }
+    for m in &MAILBOXES {
+        if m.busy.load(Ordering::Relaxed) {
+            m.busy_ticks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Ticks so far, and each CPU's busy ticks: the BSP's, then the APs',
+/// `None` for an AP that is not online.
+pub fn usage() -> (u64, [Option<u64>; CPUS]) {
+    let mut busy = [None; CPUS];
+    busy[0] = Some(BSP_BUSY_TICKS.load(Ordering::Relaxed));
+    for (slot, m) in MAILBOXES.iter().enumerate() {
+        if m.online.load(Ordering::Acquire) {
+            busy[cpu_of(slot)] = Some(m.busy_ticks.load(Ordering::Relaxed));
+        }
+    }
+    (ALL_TICKS.load(Ordering::Relaxed), busy)
+}

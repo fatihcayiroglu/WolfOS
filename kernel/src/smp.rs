@@ -121,6 +121,10 @@ extern "C" fn wolfos_ap_stack_rust(info_ptr: *const MpInfo, index: usize) -> ! {
     if ap_stack::overflow::target() == Some(index) {
         ap_stack::overflow::run(index);
     }
+    // A desktop AP serves the desktop's program slices from now on
+    // (ADR-0360); one the desktop doesn't use parks there.
+    #[cfg(wolfos_desktop)]
+    crate::ap_desktop::secondary(index);
     #[cfg(feature = "ap-ring3-hardware-smoke")]
     crate::ap_ring3_hardware_smoke::secondary(index);
     #[cfg(feature = "smp-address-space-retirement-smoke")]

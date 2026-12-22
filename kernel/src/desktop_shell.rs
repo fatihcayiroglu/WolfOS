@@ -186,6 +186,24 @@ pub trait Processes {
     fn set_priority(&mut self, pid: u64, priority: Priority) -> Result<(), &'static str>;
     /// Each process that has not been reported as ended.
     fn each(&mut self, each: &mut dyn FnMut(&ProcInfo));
+    /// Clock ticks so far and how many of them each processor spent
+    /// running programs (ADR-0360), for WolfMonitor. `None` where the
+    /// processors are not counted.
+    fn cores(&mut self) -> Option<CoreTicks> {
+        None
+    }
+}
+
+/// Processors WolfMonitor shows: the boot processor, then up to three
+/// that run programs (ADR-0360).
+pub const CORES: usize = 4;
+
+/// Clock ticks so far, and each processor's ticks spent running programs:
+/// `None` for one that is not running programs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CoreTicks {
+    pub clock: u64,
+    pub busy: [Option<u64>; CORES],
 }
 
 /// No processes: `run` says so. Tests of the shell and desk run without.
