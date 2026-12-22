@@ -668,7 +668,7 @@ pub fn run(boot: Boot) -> ! {
                 let now = user_app::ticks();
                 if pump(&mut desk) || now >= refreshed + 25 {
                     refreshed = now;
-                    match desk.after_processes(screen) {
+                    match desk.after_processes(now, screen) {
                         Ok(repaint) => shown.show_rect(screen, repaint),
                         Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n")),
                     }

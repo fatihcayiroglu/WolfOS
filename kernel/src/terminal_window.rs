@@ -864,6 +864,10 @@ pub mod desk {
         ended: u64,
         /// The process row WolfMonitor has selected.
         selected: usize,
+        /// CPU use per process: the ticks each had at the last sample,
+        /// the tick that sample was taken at, and the share each used
+        /// since the one before, in percent.
+        cpu: CpuSample,
         /// A blank persistent disk found at boot, for `disk format`.
         spare: Option<&'static mut dyn wolf_files::Disk>,
     }
@@ -1174,6 +1178,7 @@ pub mod desk {
                 procs: None,
                 ended: 0,
                 selected: 0,
+                cpu: CpuSample::new(),
                 spare: None,
             })
         }
@@ -1217,7 +1222,10 @@ pub mod desk {
         }
 
         /// After processes ran: WolfMonitor again, and what to repaint.
-        pub fn after_processes(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+        pub fn after_processes(&mut self, now: u64, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            if let Some(procs) = self.procs.as_deref_mut() {
+                self.cpu.take(now, procs);
+            }
             self.show_monitor()?;
             self.compose(screen)
         }
@@ -2210,8 +2218,13 @@ pub mod desk {
                     ProcState::Sleeping => b"sleeping ",
                     ProcState::Ended(_) => b"ended    ",
                 });
-                text.number(info.ticks);
-                text.put(b" ticks");
+                // CPU share since the last sample, then memory in use.
+                let percent = self.cpu.percent(info.pid);
+                text.put(&b"  "[..usize::from(percent < 10) + usize::from(percent < 100)]);
+                text.number(u64::from(percent));
+                text.put(b"%  ");
+                text.number(info.frames as u64 * 4);
+                text.put(b" KiB");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -2325,6 +2338,45 @@ pub mod desk {
     fn free_mib(facts: &Facts) -> u64 {
         let usable = facts.total_frames.saturating_sub(facts.metadata_frames);
         usable.saturating_sub(facts.allocated_frames) as u64 / 256
+    }
+
+    /// What WolfMonitor's CPU column needs: each listed process's ticks at
+    /// the last sample, and its share of the ticks between the last two.
+    struct CpuSample {
+        at: u64,
+        ticks: [(u64, u64); MONITOR_PROCS],
+        shown: [(u64, u8); MONITOR_PROCS],
+    }
+
+    impl CpuSample {
+        const fn new() -> Self {
+            Self { at: 0, ticks: [(0, 0); MONITOR_PROCS], shown: [(0, 0); MONITOR_PROCS] }
+        }
+
+        /// Sample at tick `now`. A process first seen counts every tick it
+        /// ran as since the last sample.
+        fn take(&mut self, now: u64, procs: &mut dyn Processes) {
+            let window = now.saturating_sub(self.at);
+            if window == 0 {
+                return;
+            }
+            let (mut ticks, mut shown) = ([(0, 0); MONITOR_PROCS], [(0, 0); MONITOR_PROCS]);
+            let mut n = 0;
+            procs.each(&mut |info| {
+                if n < MONITOR_PROCS {
+                    let before = self.ticks.iter().find(|(pid, _)| *pid == info.pid).map_or(0, |(_, t)| *t);
+                    let used = info.ticks.saturating_sub(before);
+                    ticks[n] = (info.pid, info.ticks);
+                    shown[n] = (info.pid, (used * 100 / window).min(100) as u8);
+                    n += 1;
+                }
+            });
+            (self.at, self.ticks, self.shown) = (now, ticks, shown);
+        }
+
+        fn percent(&self, pid: u64) -> u8 {
+            self.shown.iter().find(|(p, _)| *p == pid && pid != 0).map_or(0, |(_, percent)| *percent)
+        }
     }
 
     /// Text for a window, cut at `N` bytes.
@@ -3931,7 +3983,16 @@ pub mod desk {
             assert_eq!(rows(&desk).iter().filter(|r| r.starts_with("wolf:~$ run spin")).count(), 1);
             assert!(!rows(&desk).iter().any(|r| r.as_str() == "wolf:~$"));
             assert_eq!(mon_row(&desk, 12), " Processes     1 live, 0 ended");
-            assert_eq!(mon_row(&desk, 13), " >1 spin   ready    0 ticks");
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready      0%  28 KiB");
+            // WolfMonitor shows each process's share of the ticks since the
+            // last sample, and the memory it holds.
+            desk.after_processes(10, &mut b.screen).unwrap();
+            list.borrow_mut()[0].ticks = 15;
+            desk.after_processes(30, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready     75%  28 KiB");
+            list.borrow_mut()[0].ticks = 40;
+            desk.after_processes(55, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready    100%  28 KiB");
             // Its output reaches WolfTerminal.
             desk.process_output(b"spinning\n", false).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "spinning"));
@@ -3943,7 +4004,7 @@ pub mod desk {
             let ended = list.borrow()[0];
             assert!(matches!(ended.state, ProcState::Ended(_)));
             desk.process_ended(&ended).unwrap();
-            desk.after_processes(&mut b.screen).unwrap();
+            desk.after_processes(60, &mut b.screen).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "[1] spin was killed"));
             assert_eq!(mon_row(&desk, 12), " Processes     0 live, 1 ended");
             assert_eq!(mon_row(&desk, 13), "");
@@ -3958,7 +4019,7 @@ pub mod desk {
                 alt_tab(&mut desk, &mut b.screen);
             }
             press(&mut desk, DOWN, &mut b.screen);
-            assert_eq!(mon_row(&desk, 13), " >2 hello  ready    0 ticks");
+            assert_eq!(mon_row(&desk, 13), " >2 hello  ready      0%  28 KiB");
             press(&mut desk, K, &mut b.screen);
             assert!(matches!(list.borrow()[1].state, ProcState::Ended(_)));
         }
