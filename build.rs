@@ -32,6 +32,24 @@ fn desktop_apps() {
             obj.to_str().unwrap()]);
     }
     c_apps(&path);
+    rust_apps(&path);
+}
+
+/// The desktop's programs in Rust (ADR-0356): `no_std` on the
+/// `x86_64-unknown-none` target, which uses no floating point or vector
+/// registers, statically linked at 0x401000 with the SDK's script.
+fn rust_apps(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    for name in ["rinfo"] {
+        let source = format!("user/apps/{name}.rs");
+        println!("cargo:rerun-if-changed={source}");
+        let elf = path.join(format!("wolfos-app-{name}.elf"));
+        checked(&rustc, &["--edition=2024", "--target", "x86_64-unknown-none",
+            "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small",
+            "-C", "relocation-model=static", "-C", "debuginfo=0", "-C", "strip=symbols",
+            "-C", "link-arg=-Tuser/sdk/c/wolfos.ld", "-o", elf.to_str().unwrap(), &source]);
+    }
 }
 
 /// Flags every C program and the C runtime are built with (ADR-0353):
