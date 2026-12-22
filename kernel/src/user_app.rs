@@ -1,24 +1,25 @@
-//! Ring 3 applications on the desktop (ADR-0340).
+//! Ring 3 processes on the desktop (ADR-0340, ADR-0341).
 //!
 //! WolfShell's `run NAME` starts one of the programs that the build links
-//! into the kernel image (user/apps/*.S). Each run goes through the same
-//! counted ELF launch transaction as the Ring 3 QEMU acceptance flavors:
-//! the strict ELF64 preflight, a fresh PMM lease sized by the image, the
-//! payload staged into zeroed frames, page tables built and audited, the
-//! kernel half grafted without user access, and an `ActiveAddressSpace`
-//! owner that is published before its root is ever loaded into CR3.
+//! into the kernel image (user/apps/*.S) as a process. Each launch goes
+//! through the same counted ELF launch transaction as the Ring 3 QEMU
+//! acceptance flavors: strict ELF64 preflight, a fresh PMM lease sized by
+//! the image, the payload staged into zeroed frames, page tables built and
+//! audited, the kernel half grafted without user access, and an
+//! `ActiveAddressSpace` owner published before its root is ever loaded.
 //!
-//! The program then runs at CPL3 on the BSP with interrupts off (RFLAGS is
-//! exactly 0x2) and reaches the kernel only through the DPL3 INT 0x80 gate.
-//! It ends with EXIT_STATUS, a CPU fault at CPL3, or when it exceeds its
-//! system-call budget. Each end restores the boot CR3 first, then resumes
-//! the kernel context saved by `wolfos_app_enter`, and only after that
-//! retires the owner and returns every frame to the PMM. The caller gets
-//! the exit, the program's output and proof that no frame was kept.
+//! Up to `MAX` processes live at once, each in its own address space. The
+//! desktop runs them on the boot CPU when it has no input to handle: one
+//! time slice at a time, round robin. A slice ends at the next PIT tick
+//! (100 Hz), so a program that never makes a system call is still
+//! preempted; it also ends when the program yields, sleeps, exits or
+//! faults at CPL3. Every slice loads the boot CR3 before the kernel goes
+//! on, acknowledges the CPU as quiescent, and keeps a preempted program's
+//! registers as a saved context registered with its owner. An ended or
+//! killed process is retired and all its frames go back to the PMM.
 //!
-//! Limits: one program at a time, no preemption (a program that loops
-//! without system calls cannot be stopped), only the images built into
-//! the kernel, and no file, window or input API yet.
+//! Limits: boot CPU only (no SMP placement yet), no priorities, programs
+//! only from the kernel image, output is a byte stream to the desktop.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -31,46 +32,64 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
+    desktop_shell::ProcName,
     elf64_page_image::{self, PAGE_SIZE},
     elf_launch_transaction::{ElfLaunch, Reserved},
-    interrupts, kernel_half_shadow, pmm,
+    interrupts, kernel_half_shadow, legacy_pit, pmm,
     pmm_frame_batch::FrameSource,
+    saved_context_retirement::ContextTicket,
     user_elf_launch_layout::plan_bounded_with_budget,
     user_elf_page_tables::{OwnedLeafPage, TableBuffers},
     user_ring_entry::{self, Ring3Entry},
-    user_syscall_abi::{self, Outcome, UserSyscallFrame},
+    user_syscall_abi::{self, InterruptReturn, Outcome, SavedGprs, UserSyscallFrame},
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 2] = [
+pub static PROGRAMS: [(&str, &str); 4] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
+    ("count", "counts to 5, sleeping between lines"),
+    ("spin", "loops forever without system calls"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 2] = [
+static IMAGES: [&[u8]; 4] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
 ];
 
+/// Processes that can exist at once.
+pub const MAX: usize = 4;
 /// Layout every built-in program uses (user/hello.ld): text and data
 /// PT_LOADs in one page table, plus the fresh stack page.
 const TABLES: usize = 4;
 const LOADS: usize = 2;
-const FRAMES: usize = TABLES + LOADS + 1;
+pub const FRAMES: usize = TABLES + LOADS + 1;
 const ENTRIES: usize = 512;
 const PAGE: u64 = 4096;
 const PRESENT: u64 = 1;
 const WRITE: u64 = 2;
 const USER: u64 = 4;
-/// Initial RFLAGS: only the reserved bit, so IF=0 at CPL3.
-const USER_RFLAGS: u64 = 0x2;
+/// Initial RFLAGS: the reserved bit and IF, so the timer can preempt.
+const USER_RFLAGS: u64 = 0x202;
 /// Selector of the kernel data segment the GDT loads at boot.
 const KERNEL_DATA: u16 = 0x10;
-/// System calls one run may make before it is stopped.
-pub const SYSCALL_BUDGET: u32 = 4096;
-/// Bytes of program output kept for the shell.
-pub const OUTPUT: usize = crate::desktop_shell::RUN_OUTPUT;
+/// PIT rate: one tick is one time slice.
+pub const TICK_HZ: u32 = 100;
+/// The PIC master's remapped vector for IRQ0.
+pub const TIMER_VECTOR: u8 = 0x20;
+/// Bytes of output a process may have waiting for the desktop.
+pub const OUTPUT: usize = 256;
+/// Longest sleep one call may ask for, in ticks.
+const MAX_SLEEP: u64 = 1000;
+
+/// System calls beyond the base ABI (`user_syscall_abi`).
+pub const SYS_YIELD: u64 = 20;
+pub const SYS_GETPID: u64 = 21;
+pub const SYS_TICKS: u64 = 22;
+pub const SYS_SLEEP: u64 = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -78,16 +97,15 @@ pub enum Exit {
     Status(u32),
     /// The CPU raised this exception while the program ran at CPL3.
     Fault { vector: u8, error: u64, rip: u64 },
-    /// The program used up its system-call budget.
-    Budget,
-    /// The trap frame did not belong to the running program.
+    /// Ended from the desktop (`kill`, WolfMonitor, Ctrl-C).
+    Killed,
+    /// A trap frame that did not belong to the running program.
     BadFrame,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Unknown,
-    Busy,
+    Full,
     NotReady,
     Image,
     NoSlot,
@@ -96,15 +114,13 @@ pub enum Error {
     Tables,
     Admission,
     Publish,
-    Retire,
-    Leak,
+    NoSuchProcess,
 }
 
 impl Error {
     pub fn reason(self) -> &'static str {
         match self {
-            Error::Unknown => "no such application",
-            Error::Busy => "another application is running",
+            Error::Full => "too many processes",
             Error::NotReady => "the CPU is not set up for Ring 3",
             Error::Image => "the program image was refused",
             Error::NoSlot => "no free user address range",
@@ -113,69 +129,103 @@ impl Error {
             Error::Tables => "its page tables failed the audit",
             Error::Admission => "the final image audit failed",
             Error::Publish => "its address space could not be published",
-            Error::Retire => "its address space could not be retired",
-            Error::Leak => "memory was not returned",
+            Error::NoSuchProcess => "no such process",
         }
     }
 }
 
-/// What one finished run left behind.
-pub struct Report {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Ready,
+    /// Until this tick.
+    Sleeping(u64),
+    Ended(Exit),
+}
+
+/// A process as the desktop sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Info {
     pub pid: u64,
-    pub exit: Exit,
-    pub syscalls: u32,
+    pub name: ProcName,
+    pub state: State,
+    /// Ticks it ran at CPL3.
+    pub ticks: u64,
+    pub syscalls: u64,
     pub frames: usize,
-    pub truncated: bool,
+    /// Frames its retirement returned to the PMM (ended processes).
+    pub freed: usize,
+}
+
+type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, 1>;
+
+struct Proc {
+    info: Info,
+    owner: Option<Owner>,
+    root: u64,
+    /// Registers to resume with; registered as a saved context while the
+    /// process is preempted, yielding or sleeping.
+    frame: UserSyscallFrame,
+    context: Option<ContextTicket>,
     output: [u8; OUTPUT],
     len: usize,
+    /// Output was dropped because the desktop had not taken it yet.
+    dropped: bool,
 }
 
-impl Report {
-    pub fn output(&self) -> &[u8] {
-        &self.output[..self.len]
-    }
+/// Why a slice ended, set by the trap that ended it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Preempted,
+    Yield,
+    Sleep(u64),
+    Exit(Exit),
 }
 
-/// State shared with the INT 0x80 and fault paths while a program runs.
-struct Live {
+struct Table {
+    slots: [Option<Proc>; MAX],
+    /// Slot of the running process, while RUNNING.
+    current: usize,
+    /// Round robin: the slot after the last one run.
+    next: usize,
     boot_cr3: u64,
-    user_cr3: u64,
     user_cs: u64,
     user_ss: u64,
     /// Kernel stack pointer saved by wolfos_app_enter.
     resume: u64,
-    exit: Option<Exit>,
-    syscalls: u32,
-    output: [u8; OUTPUT],
-    len: usize,
-    truncated: bool,
+    leave: Option<Leave>,
+    /// The tick the running slice started at.
+    entered: u64,
 }
 
-struct LiveCell(UnsafeCell<Live>);
-// SAFETY: only the BSP touches it, with interrupts off, between the BUSY
-// claim in run() and its release; the trap paths run in that window.
-unsafe impl Sync for LiveCell {}
+struct TableCell(UnsafeCell<Table>);
+// SAFETY: only the BSP touches it, with interrupts off; the trap paths run
+// while RUNNING, inside step(), which is itself called with interrupts off.
+unsafe impl Sync for TableCell {}
 
-static LIVE: LiveCell = LiveCell(UnsafeCell::new(Live {
+static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
+    slots: [const { None }; MAX],
+    current: 0,
+    next: 0,
     boot_cr3: 0,
-    user_cr3: 0,
     user_cs: 0,
     user_ss: 0,
     resume: 0,
-    exit: None,
-    syscalls: 0,
-    output: [0; OUTPUT],
-    len: 0,
-    truncated: false,
+    leave: None,
+    entered: 0,
 }));
-static BUSY: AtomicBool = AtomicBool::new(false);
-/// True only while a program's CR3 is loaded and it may trap.
+/// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+fn table() -> &'static mut Table {
+    // SAFETY: see TableCell; callers hold interrupts off.
+    unsafe { &mut *TABLE.0.get() }
+}
 
 global_asm!(
     ".section .text",
-    // rdi: rip, cs, rflags, rsp, ss of the first user instruction.
+    // rdi: a UserSyscallFrame (15 GPRs, then RIP CS RFLAGS RSP SS).
     // rsi: where to store the kernel stack pointer for the way back.
     ".global wolfos_app_enter",
     ".type wolfos_app_enter, @function",
@@ -187,27 +237,26 @@ global_asm!(
     "push r14",
     "push r15",
     "mov [rsi], rsp",
-    "push qword ptr [rdi + 32]",
-    "push qword ptr [rdi + 24]",
-    "push qword ptr [rdi + 16]",
-    "push qword ptr [rdi + 8]",
-    "push qword ptr [rdi]",
-    // No kernel value reaches the program in a register.
-    "xor eax, eax",
-    "xor ebx, ebx",
-    "xor ecx, ecx",
-    "xor edx, edx",
-    "xor esi, esi",
-    "xor edi, edi",
-    "xor ebp, ebp",
-    "xor r8d, r8d",
-    "xor r9d, r9d",
-    "xor r10d, r10d",
-    "xor r11d, r11d",
-    "xor r12d, r12d",
-    "xor r13d, r13d",
-    "xor r14d, r14d",
-    "xor r15d, r15d",
+    "push qword ptr [rdi + 152]",
+    "push qword ptr [rdi + 144]",
+    "push qword ptr [rdi + 136]",
+    "push qword ptr [rdi + 128]",
+    "push qword ptr [rdi + 120]",
+    "mov r15, [rdi + 0]",
+    "mov r14, [rdi + 8]",
+    "mov r13, [rdi + 16]",
+    "mov r12, [rdi + 24]",
+    "mov r11, [rdi + 32]",
+    "mov r10, [rdi + 40]",
+    "mov r9, [rdi + 48]",
+    "mov r8, [rdi + 56]",
+    "mov rbp, [rdi + 64]",
+    "mov rsi, [rdi + 80]",
+    "mov rdx, [rdi + 88]",
+    "mov rcx, [rdi + 96]",
+    "mov rbx, [rdi + 104]",
+    "mov rax, [rdi + 112]",
+    "mov rdi, [rdi + 72]",
     "iretq",
     ".size wolfos_app_enter, .-wolfos_app_enter",
     // rdi: the stack pointer wolfos_app_enter saved. Returns from that
@@ -224,18 +273,65 @@ global_asm!(
     "pop rbp",
     "ret",
     ".size wolfos_app_resume, .-wolfos_app_resume",
+    // IRQ0 from either ring: the same 15-register frame as INT 0x80.
+    ".global wolfos_app_irq0_entry",
+    ".type wolfos_app_irq0_entry, @function",
+    "wolfos_app_irq0_entry:",
+    "push rax",
+    "push rbx",
+    "push rcx",
+    "push rdx",
+    "push rsi",
+    "push rdi",
+    "push rbp",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push r11",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "cld",
+    "call wolfos_app_irq0_dispatch",
+    "mov rsp, rax",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop r11",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rbp",
+    "pop rdi",
+    "pop rsi",
+    "pop rdx",
+    "pop rcx",
+    "pop rbx",
+    "pop rax",
+    "iretq",
+    ".size wolfos_app_irq0_entry, .-wolfos_app_irq0_entry",
 );
 
 unsafe extern "C" {
-    fn wolfos_app_enter(frame: *const [u64; 5], resume: *mut u64);
+    fn wolfos_app_enter(frame: *const UserSyscallFrame, resume: *mut u64);
     fn wolfos_app_resume(stack: u64) -> !;
+    fn wolfos_app_irq0_entry();
 }
 
-// The INT 0x80 entry pushes exactly this frame (user_syscall_entry).
+// The entries push exactly this frame; wolfos_app_enter reads it.
 const _: () = assert!(core::mem::size_of::<UserSyscallFrame>() == user_syscall_abi::FRAME_BYTES);
 const _: () = assert!(user_syscall_abi::GPR_BYTES == 15 * 8);
 
-struct PmmSource;
+/// The IDT entry for IRQ0 on the desktop.
+pub fn irq0_address() -> x86_64::VirtAddr {
+    x86_64::VirtAddr::new(wolfos_app_irq0_entry as *const () as usize as u64)
+}
+
+pub struct PmmSource;
 impl FrameSource for PmmSource {
     fn allocate(&mut self) -> Option<u64> {
         pmm::allocate_frame()
@@ -245,20 +341,22 @@ impl FrameSource for PmmSource {
     }
 }
 
-/// Start the named program and wait for it to end.
-pub fn run(name: &str, hhdm: u64) -> Result<Report, Error> {
-    let index = PROGRAMS.iter().position(|(known, _)| *known == name).ok_or(Error::Unknown)?;
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return Err(Error::Busy);
-    }
-    let enabled = x86_64::instructions::interrupts::are_enabled();
-    x86_64::instructions::interrupts::disable();
-    let result = launch(IMAGES[index], hhdm);
-    if enabled {
-        x86_64::instructions::interrupts::enable();
-    }
-    BUSY.store(false, Ordering::Release);
-    result
+/// Each owner holds its own borrow of the zero-sized PMM source.
+fn source_owner() -> &'static mut PmmSource {
+    // SAFETY: PmmSource has no bytes; a dangling, aligned pointer is a
+    // valid unique reference to a zero-sized value.
+    unsafe { &mut *core::ptr::NonNull::<PmmSource>::dangling().as_ptr() }
+}
+
+/// Start the 100 Hz PIT that ends each time slice. The caller unmasks
+/// IRQ0 once the IDT holds `irq0_address`.
+pub fn start_clock() {
+    legacy_pit::set(legacy_pit::MODE2_RATE, legacy_pit::divisor(TICK_HZ));
+}
+
+/// PIT ticks since `start_clock`.
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
 }
 
 fn page<'a, T>(hhdm: u64, physical: u64) -> &'a mut T {
@@ -267,7 +365,30 @@ fn page<'a, T>(hhdm: u64, physical: u64) -> &'a mut T {
     unsafe { &mut *((hhdm + physical) as *mut T) }
 }
 
-fn launch(image: &'static [u8], hhdm: u64) -> Result<Report, Error> {
+/// A built-in program's ELF image.
+pub fn image(name: &str) -> Option<&'static [u8]> {
+    PROGRAMS.iter().position(|(known, _)| *known == name).map(|index| IMAGES[index])
+}
+
+/// Start `image` (a built-in program's, or an ELF file's bytes) as a new
+/// process called `name`; it runs in later slices. The image is only
+/// read during the launch, so it may be a reused buffer.
+pub fn spawn(name: &str, image: &[u8], hhdm: u64) -> Result<u64, Error> {
+    without_interrupts(|| {
+        let t = table();
+        let free = t.slots.iter().position(Option::is_none).ok_or(Error::Full)?;
+        let proc = launch(ProcName::new(name), image, hhdm)?;
+        let pid = proc.info.pid;
+        t.slots[free] = Some(proc);
+        Ok(pid)
+    })
+}
+
+fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(f)
+}
+
+fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
     if hhdm == 0 || !interrupts::verify_ring3_preconditions() {
         return Err(Error::NotReady);
     }
@@ -279,10 +400,7 @@ fn launch(image: &'static [u8], hhdm: u64) -> Result<Report, Error> {
     let boot_cr3 = boot.start_address().as_u64();
     let source: &[u64; ENTRIES] = page(hhdm, boot_cr3);
     let slot = (1..256).find(|at| source[*at] == 0).ok_or(Error::NoSlot)?;
-    let before = pmm::statistics().allocated_frames;
-
-    let mut frames_source = PmmSource;
-    let tx = ElfLaunch::<_, FRAMES, Reserved>::reserve(&mut frames_source, image, slot)
+    let tx = ElfLaunch::<_, FRAMES, Reserved>::reserve(source_owner(), image, slot)
         .map_err(|_| Error::Memory)?;
     let mut frames = [0u64; FRAMES];
     frames.copy_from_slice(tx.leased_frames());
@@ -348,7 +466,7 @@ fn launch(image: &'static [u8], hhdm: u64) -> Result<Report, Error> {
     let (user_cs, user_ss, rsp0) = interrupts::ring3_cpu_state();
     let rip = tx.recipe().entry();
     let user_top = tx.recipe().stack_page() + PAGE;
-    let contract = user_ring_entry::validate(Ring3Entry {
+    let contract = user_ring_entry::validate_interruptible(Ring3Entry {
         rip,
         user_rsp: user_top,
         kernel_rsp0: rsp0,
@@ -360,104 +478,59 @@ fn launch(image: &'static [u8], hhdm: u64) -> Result<Report, Error> {
         return Err(rolled_back(tx.abort(), Error::Admission));
     }
 
+
     let pid = NEXT_PID.fetch_add(1, Ordering::AcqRel);
     // SAFETY: every frame came from this lease, was zeroed, staged and
     // audited above; no CPU has loaded the root, PCID is off and the user
-    // leaves are not global. Only this BSP path loads it, through the
-    // owner's reservation below.
-    let mut owner = match unsafe { tx.publish::<1>(pid, boot_cr3) } {
+    // leaves are not global. Only step() loads it, through the owner's
+    // reservations.
+    let owner = match unsafe { tx.publish::<1>(pid, boot_cr3) } {
         Ok(owner) => owner,
         Err((tx, _)) => return Err(rolled_back(tx.abort(), Error::Publish)),
     };
-    let Ok(ticket) = owner.reserve_cpu(0) else {
-        return Err(Error::Publish);
-    };
-
-    // SAFETY: BUSY is held and interrupts are off; no trap path runs.
-    let live = unsafe { &mut *LIVE.0.get() };
-    *live = Live {
-        boot_cr3,
-        user_cr3: frames[0],
-        user_cs: u64::from(user_cs),
-        user_ss: u64::from(user_ss),
-        resume: 0,
-        exit: None,
-        syscalls: 0,
-        output: [0; OUTPUT],
-        len: 0,
-        truncated: false,
-    };
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: the published root maps the kernel half exactly as the boot
-    // root does, so this code, its stack and the RSP0 stack stay mapped.
-    unsafe { load_cr3(frames[0]) };
-    let (now, _) = Cr3::read();
-    if now.start_address().as_u64() != frames[0]
-        || owner.confirm_active(ticket, frames[0]).is_err()
-        || !owner.matches_process_lease_counted(pid, frames[0], &frames)
+    if !owner.matches_process_lease_counted(pid, frames[0], &frames)
         || !owner.matches_trusted_supervisor_root(boot_cr3)
         || owner.leased_frames() != frames
     {
-        // SAFETY: the boot root maps everything the kernel uses.
-        unsafe { load_cr3(boot_cr3) };
+        // Published but wrong: keep the frames rather than guess.
         return Err(Error::Publish);
     }
-
-    let frame = [rip, u64::from(user_cs), USER_RFLAGS, user_top, u64::from(user_ss)];
-    RUNNING.store(true, Ordering::Release);
-    // SAFETY: the frame passed the Ring 3 entry contract; every way back
-    // (INT 0x80 exit, a CPL3 fault, the budget) restores the boot CR3 and
-    // resumes here through wolfos_app_resume.
-    unsafe { wolfos_app_enter(&frame, &raw mut live.resume) };
-    compiler_fence(Ordering::SeqCst);
-    // A CPL3 trap leaves SS null and may clear DS/ES: load them again.
-    // SAFETY: KERNEL_DATA is the boot GDT's kernel data descriptor.
-    unsafe {
-        let data = SegmentSelector(KERNEL_DATA);
-        SS::set_reg(data);
-        DS::set_reg(data);
-        ES::set_reg(data);
-    }
-
-    let live = unsafe { &mut *LIVE.0.get() };
-    let (now, _) = Cr3::read();
-    let current = now.start_address().as_u64();
-    if current != boot_cr3
-        || owner.begin_retirement().is_err()
-        || owner.acknowledge_quiescent(ticket, current).is_err()
-        || owner.finish_retirement().is_err()
-        || owner.snapshot().phase != Phase::Retired
-        || owner.context_snapshot().pending != 0
-    {
-        // The owner keeps its frames: a leak, never a use after free.
-        return Err(Error::Retire);
-    }
-    // SAFETY: the only CPU that loaded the root has restored the boot CR3,
-    // which flushed the root's non-global translations; no saved context,
-    // queue or device refers to these frames.
-    let released = match unsafe { owner.reclaim() } {
-        Ok(report) => report,
-        Err(_) => return Err(Error::Retire),
-    };
-    if released.released != FRAMES || released.failed != 0
-        || pmm::statistics().allocated_frames != before
-    {
-        return Err(Error::Leak);
-    }
-    Ok(Report {
-        pid,
-        exit: live.exit.unwrap_or(Exit::BadFrame),
-        syscalls: live.syscalls,
-        frames: FRAMES,
-        truncated: live.truncated,
-        output: live.output,
-        len: live.len,
+    let t = table();
+    t.boot_cr3 = boot_cr3;
+    t.user_cs = u64::from(user_cs);
+    t.user_ss = u64::from(user_ss);
+    Ok(Proc {
+        info: Info {
+            pid,
+            name,
+            state: State::Ready,
+            ticks: 0,
+            syscalls: 0,
+            frames: FRAMES,
+            freed: 0,
+        },
+        owner: Some(owner),
+        root: frames[0],
+        frame: UserSyscallFrame {
+            registers: SavedGprs::default(),
+            hardware: InterruptReturn {
+                rip,
+                cs: u64::from(user_cs),
+                rflags: USER_RFLAGS,
+                rsp: user_top,
+                ss: u64::from(user_ss),
+            },
+        },
+        context: None,
+        output: [0; OUTPUT],
+        len: 0,
+        dropped: false,
     })
 }
 
 /// Rolling back an unpublished lease must free every frame.
 fn rolled_back(report: crate::pmm_frame_batch::ReleaseReport, error: Error) -> Error {
-    if report.released != FRAMES || report.failed != 0 { Error::Leak } else { error }
+    if report.released != FRAMES || report.failed != 0 { Error::Memory } else { error }
 }
 
 /// # Safety
@@ -467,68 +540,296 @@ unsafe fn load_cr3(root: u64) {
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
 }
 
-/// End the running program: boot CR3 first, then back to run().
-fn finish(exit: Exit) -> ! {
-    // SAFETY: only reached from a trap taken while RUNNING, on the BSP
-    // with interrupts off.
-    let live = unsafe { &mut *LIVE.0.get() };
-    live.exit = Some(exit);
+/// Whether `step` would run anything now.
+pub fn runnable() -> bool {
+    let now = ticks();
+    without_interrupts(|| {
+        table().slots.iter().flatten().any(|p| match p.info.state {
+            State::Ready => true,
+            State::Sleeping(until) => until <= now,
+            State::Ended(_) => false,
+        })
+    })
+}
+
+/// Run one time slice of the next runnable process. False if none is.
+/// Interrupts are off on return.
+pub fn step() -> bool {
+    x86_64::instructions::interrupts::disable();
+    let now = ticks();
+    let t = table();
+    let Some(index) = (0..MAX).map(|i| (t.next + i) % MAX).find(|&i| {
+        t.slots[i].as_ref().is_some_and(|p| match p.info.state {
+            State::Ready => true,
+            State::Sleeping(until) => until <= now,
+            State::Ended(_) => false,
+        })
+    }) else {
+        return false;
+    };
+    t.next = (index + 1) % MAX;
+    let boot = t.boot_cr3;
+    let proc = t.slots[index].as_mut().expect("chosen slot holds a process");
+    let Some(owner) = proc.owner.as_mut() else { return false };
+    // A preempted program resumes through its registered saved context;
+    // a new one takes a fresh reservation.
+    let ticket = match proc.context.take() {
+        Some(context) => match owner.reserve_saved_resume(context, 0) {
+            // SAFETY: the saved frame is copied below and never resumed
+            // again, so revoking its ticket first is exact.
+            Ok(ticket) if unsafe { owner.revoke_saved_context(context) }.is_ok() => ticket,
+            _ => return end(index, Exit::BadFrame),
+        },
+        None => match owner.reserve_cpu(0) {
+            Ok(ticket) => ticket,
+            Err(_) => return end(index, Exit::BadFrame),
+        },
+    };
+    let frame = proc.frame;
+    proc.info.state = State::Ready;
+    let root = proc.root;
+    t.current = index;
+    t.leave = None;
+    t.entered = ticks();
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: the published root maps the kernel half exactly as the boot
+    // root does, so this code, its stack and the RSP0 stack stay mapped.
+    unsafe { load_cr3(root) };
+    let (now_cr3, _) = Cr3::read();
+    let owner = t.slots[index].as_mut().and_then(|p| p.owner.as_mut()).expect("owner");
+    if now_cr3.start_address().as_u64() != root || owner.confirm_active(ticket, root).is_err() {
+        // SAFETY: the boot root maps everything the kernel uses.
+        unsafe { load_cr3(boot) };
+        let _ = owner.acknowledge_quiescent(ticket, boot);
+        return end(index, Exit::BadFrame);
+    }
+    RUNNING.store(true, Ordering::Release);
+    // SAFETY: the frame passed the Ring 3 entry contract at launch or was
+    // saved from this process's own CPL3 trap; every way back loads the
+    // boot CR3 and resumes here through wolfos_app_resume.
+    unsafe { wolfos_app_enter(&frame, &raw mut t.resume) };
+    compiler_fence(Ordering::SeqCst);
+    // A CPL3 trap leaves SS null and may clear DS/ES: load them again.
+    // SAFETY: KERNEL_DATA is the boot GDT's kernel data descriptor.
+    unsafe {
+        let data = SegmentSelector(KERNEL_DATA);
+        SS::set_reg(data);
+        DS::set_reg(data);
+        ES::set_reg(data);
+    }
+    let t = table();
+    let leave = t.leave.take().unwrap_or(Leave::Exit(Exit::BadFrame));
+    let (now_cr3, _) = Cr3::read();
+    let current = now_cr3.start_address().as_u64();
+    let proc = t.slots[index].as_mut().expect("running slot holds a process");
+    let owner = proc.owner.as_mut().expect("running process has an owner");
+    if current != boot || owner.acknowledge_quiescent(ticket, current).is_err() {
+        return end(index, Exit::BadFrame);
+    }
+    match leave {
+        Leave::Exit(exit) => return end(index, exit),
+        Leave::Preempted | Leave::Yield | Leave::Sleep(_) => match owner.register_saved_context(0) {
+            Ok(context) => proc.context = Some(context),
+            Err(_) => return end(index, Exit::BadFrame),
+        },
+    }
+    if let Leave::Sleep(until) = leave {
+        proc.info.state = State::Sleeping(until);
+    }
+    true
+}
+
+/// End the process in `index` (not running): revoke any saved context,
+/// retire its owner and return its frames. True: a slice was used.
+fn end(index: usize, exit: Exit) -> bool {
+    let t = table();
+    let Some(proc) = t.slots[index].as_mut() else { return true };
+    proc.info.state = State::Ended(exit);
+    let Some(mut owner) = proc.owner.take() else { return true };
+    if let Some(context) = proc.context.take() {
+        // SAFETY: the process is not running; its saved frame is dropped
+        // with it and never resumed.
+        let _ = unsafe { owner.revoke_saved_context(context) };
+    }
+    if owner.begin_retirement().is_err()
+        || owner.finish_retirement().is_err()
+        || owner.snapshot().phase != Phase::Retired
+        || owner.context_snapshot().pending != 0
+    {
+        // The owner keeps its frames: a leak, never a use after free.
+        core::mem::forget(owner);
+        return true;
+    }
+    // SAFETY: the only CPU that loaded the root has restored the boot CR3
+    // and acknowledged it; that load flushed the root's non-global
+    // translations; no saved context, queue or device refers to it.
+    if let Ok(report) = unsafe { owner.reclaim() } {
+        if report.failed == 0 {
+            proc.info.freed = report.released;
+        }
+    }
+    true
+}
+
+/// End a process from the desktop.
+pub fn kill(pid: u64) -> Result<(), Error> {
+    without_interrupts(|| {
+        let t = table();
+        let index = t.slots.iter().position(|slot| {
+            slot.as_ref().is_some_and(|p| p.info.pid == pid && !matches!(p.info.state, State::Ended(_)))
+        }).ok_or(Error::NoSuchProcess)?;
+        end(index, Exit::Killed);
+        Ok(())
+    })
+}
+
+/// Every process, in slot order.
+pub fn each(mut f: impl FnMut(&Info)) {
+    without_interrupts(|| {
+        for proc in table().slots.iter().flatten() {
+            f(&proc.info);
+        }
+    })
+}
+
+/// What `drain` hands the desktop.
+pub enum Drained<'a> {
+    /// Output a process wrote, and whether bytes were dropped.
+    Output(&'a [u8], bool),
+    /// A process ended; its slot is free afterwards.
+    Ended(&'a Info),
+}
+
+/// Hand each process's waiting output, then each ended process (once),
+/// to `f`.
+pub fn drain(mut f: impl FnMut(Drained<'_>)) {
+    without_interrupts(|| {
+        let t = table();
+        for slot in t.slots.iter_mut() {
+            if let Some(proc) = slot {
+                if proc.len > 0 || proc.dropped {
+                    f(Drained::Output(&proc.output[..proc.len], proc.dropped));
+                    proc.len = 0;
+                    proc.dropped = false;
+                }
+                if matches!(proc.info.state, State::Ended(_)) {
+                    f(Drained::Ended(&proc.info));
+                    *slot = None;
+                }
+            }
+        }
+    })
+}
+
+/// End the running slice: boot CR3 first, then back to step().
+fn leave(why: Leave) -> ! {
+    let t = table();
+    t.leave = Some(why);
     RUNNING.store(false, Ordering::Release);
     // SAFETY: the boot root maps the whole kernel.
-    unsafe { load_cr3(live.boot_cr3) };
+    unsafe { load_cr3(t.boot_cr3) };
     compiler_fence(Ordering::SeqCst);
     // SAFETY: resume holds the stack pointer wolfos_app_enter saved; that
     // kernel stack was not used while the program ran (traps use RSP0).
-    unsafe { wolfos_app_resume(live.resume) }
+    unsafe { wolfos_app_resume(t.resume) }
+}
+
+/// The running process, checked against its own trap frame.
+fn running(frame: &UserSyscallFrame) -> Option<&'static mut Proc> {
+    let t = table();
+    let hardware = frame.hardware;
+    let (root, _) = Cr3::read();
+    let proc = t.slots[t.current].as_mut()?;
+    (root.start_address().as_u64() == proc.root
+        && hardware.cs == t.user_cs
+        && hardware.ss == t.user_ss
+        && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
+        && user_syscall_abi::valid_user_rflags(hardware.rflags & !0x200)
+        && hardware.rflags & 0x200 != 0)
+        .then_some(proc)
 }
 
 /// The INT 0x80 gate's Rust half (see user_syscall_entry).
 #[unsafe(no_mangle)]
 pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *mut UserSyscallFrame {
     if raw.is_null() || !RUNNING.load(Ordering::Acquire) {
-        crate::serial::write_line("WOLFOS_APP_TRAP_ERROR reason=no_running_application");
+        crate::serial::write_line("WOLFOS_APP_TRAP_ERROR reason=no_running_process");
         crate::halt_forever()
     }
-    // SAFETY: the entry passes its own kernel-stack frame; RUNNING says a
-    // program owns LIVE.
-    let (frame, live) = unsafe { (&mut *raw, &mut *LIVE.0.get()) };
-    let (root, _) = Cr3::read();
-    let hardware = frame.hardware;
-    if root.start_address().as_u64() != live.user_cr3
-        || hardware.cs != live.user_cs
-        || hardware.ss != live.user_ss
-        || !(user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
-        || !user_syscall_abi::valid_user_rflags(hardware.rflags)
-    {
-        finish(Exit::BadFrame)
-    }
-    live.syscalls += 1;
-    if live.syscalls > SYSCALL_BUDGET {
-        finish(Exit::Budget)
-    }
+    // SAFETY: the entry passes its own kernel-stack frame.
+    let frame = unsafe { &mut *raw };
+    let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
+    proc.info.syscalls += 1;
     let registers = &mut frame.registers;
-    match user_syscall_abi::dispatch(registers.rax, registers.rdi, registers.rsi) {
+    let (number, arg0, arg1) = (registers.rax, registers.rdi, registers.rsi);
+    match number {
+        SYS_YIELD | SYS_SLEEP => {
+            let ticks = if number == SYS_SLEEP { arg0 } else { 0 };
+            if arg1 != 0 || (number == SYS_YIELD && arg0 != 0) || ticks > MAX_SLEEP
+                || (number == SYS_SLEEP && ticks == 0)
+            {
+                registers.rax = user_syscall_abi::EINVAL;
+                return raw;
+            }
+            registers.rax = 0;
+            proc.frame = *frame;
+            leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
+        }
+        SYS_GETPID | SYS_TICKS => {
+            registers.rax = if arg0 != 0 || arg1 != 0 {
+                user_syscall_abi::EINVAL
+            } else if number == SYS_GETPID {
+                proc.info.pid
+            } else {
+                ticks()
+            };
+            return raw;
+        }
+        _ => {}
+    }
+    match user_syscall_abi::dispatch(number, arg0, arg1) {
         Outcome::Return(value) => registers.rax = value,
         Outcome::WriteByte(byte) => {
-            if live.len < OUTPUT {
-                live.output[live.len] = byte;
-                live.len += 1;
+            if proc.len < OUTPUT {
+                proc.output[proc.len] = byte;
+                proc.len += 1;
             } else {
-                live.truncated = true;
+                proc.dropped = true;
             }
             registers.rax = 0;
         }
-        Outcome::ExitZero => finish(Exit::Status(0)),
-        Outcome::ExitStatus(code) => finish(Exit::Status(code)),
+        Outcome::ExitZero => leave(Leave::Exit(Exit::Status(0))),
+        Outcome::ExitStatus(code) => leave(Leave::Exit(Exit::Status(code))),
+    }
+    raw
+}
+
+/// IRQ0: count the tick; a tick taken at CPL3 ends the slice.
+#[unsafe(no_mangle)]
+pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut UserSyscallFrame {
+    TICKS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: the PIC master's command port; non-specific EOI for IRQ0.
+    unsafe { core::arch::asm!("out 0x20, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags)) };
+    // SAFETY: the entry passes its own kernel-stack frame.
+    let frame = unsafe { &mut *raw };
+    if frame.hardware.cs & 3 == 3 && RUNNING.load(Ordering::Acquire) {
+        let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
+        proc.info.ticks += 1;
+        // A tick that was already pending when the slice began does not
+        // end it: every slice runs for at least one whole tick.
+        if ticks() >= table().entered + 2 {
+            proc.frame = *frame;
+            leave(Leave::Preempted)
+        }
     }
     raw
 }
 
 /// Called first by the exception handlers. A fault taken at CPL3 while a
-/// program runs ends that program; any other fault returns to the
+/// process runs ends that process; any other fault returns to the
 /// handler's usual report.
 pub fn retire_on_user_fault(frame: &InterruptStackFrame, vector: u8, error: u64) {
     if frame.code_segment.0 & 3 == 3 && RUNNING.load(Ordering::Acquire) {
-        finish(Exit::Fault { vector, error, rip: frame.instruction_pointer.as_u64() })
+        leave(Leave::Exit(Exit::Fault { vector, error, rip: frame.instruction_pointer.as_u64() }))
     }
 }

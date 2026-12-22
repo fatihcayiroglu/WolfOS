@@ -13,13 +13,13 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, Facts, KeyLayout, Ran, RunEnd};
+use crate::desktop_shell::{Action, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, ps2_irq, ps2_mouse, serial, user_app};
+use crate::{acpi_walk, ata_pio, ps2_irq, ps2_mouse, serial, user_app};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -36,52 +36,161 @@ pub struct Boot {
     pub hhdm: u64,
 }
 
-/// The HHDM offset the runner needs; fixed before the desk starts.
-static HHDM: AtomicU64 = AtomicU64::new(0);
+/// The persistent disk, when a legacy IDE channel has one (ADR-0342).
+struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
 
-/// `run NAME` from WolfShell: start the Ring 3 program and say on the
-/// serial log how it ended (ADR-0340).
-fn run_program(name: &str) -> Ran {
-    match user_app::run(name, HHDM.load(Ordering::Acquire)) {
-        Ok(report) => {
-            let end = match report.exit {
-                user_app::Exit::Status(status) => RunEnd::Exited(status),
-                user_app::Exit::Fault { vector, error, rip } => {
-                    serial::write_fmt(format_args!(
-                        "WOLFOS_APP_FAULT name={name} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
-                        report.pid,
-                    ));
-                    RunEnd::Fault { vector, rip }
-                }
-                user_app::Exit::Budget => RunEnd::Budget,
-                user_app::Exit::BadFrame => RunEnd::BadFrame,
-            };
-            let output = report.output();
-            let exit = match end {
-                RunEnd::Exited(status) => status as i64,
-                _ => -1,
-            };
-            serial::write_fmt(format_args!(
-                "WOLFOS_APP_EXIT name={name} pid={} exit={exit} cpl3=1 own_cr3=1 syscalls={} output_bytes={} frames_freed={} pmm_no_leak=1\n",
-                report.pid, report.syscalls, output.len(), report.frames,
-            ));
-            let mut ran = Ran {
-                pid: report.pid,
-                end,
-                syscalls: report.syscalls,
-                frames: report.frames,
-                truncated: report.truncated,
-                ..Ran::refused("")
-            };
-            ran.output[..output.len()].copy_from_slice(output);
-            ran.len = output.len();
-            ran
+impl crate::wolffs::Disk for AtaDisk {
+    fn block_size(&self) -> usize {
+        ata_pio::SECTOR
+    }
+    fn blocks(&self) -> u64 {
+        self.0.sectors()
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::wolffs::IoError> {
+        self.0.read_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), crate::wolffs::IoError> {
+        self.0.write_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    }
+    fn flush(&mut self) -> Result<(), crate::wolffs::IoError> {
+        self.0.flush().map_err(|_| crate::wolffs::IoError)
+    }
+}
+
+static mut ATA_DISK: Option<AtaDisk> = None;
+
+/// A disk on the primary channel of a PCI IDE controller in
+/// compatibility mode. No port is touched unless PCI reports one, and no
+/// DMA or PCI command register is ever written.
+fn find_disk() -> Option<&'static mut AtaDisk> {
+    let mut legacy = false;
+    crate::pci::for_each_function(|address| {
+        let id = crate::pci::function_identity(address);
+        legacy |= ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface);
+    });
+    if !legacy {
+        serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
+        return None;
+    }
+    match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
+        Ok(ata) => {
+            serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
+            // SAFETY: boot CPU only, once, before the desk exists.
+            let slot = unsafe { &mut *(&raw mut ATA_DISK) };
+            Some(slot.insert(AtaDisk(ata)))
         }
         Err(error) => {
-            serial::write_fmt(format_args!("WOLFOS_APP_REFUSED name={name} reason={error:?}\n"));
-            Ran::refused(error.reason())
+            serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
+            None
         }
     }
+}
+
+/// The HHDM offset launches need; fixed before the desk starts.
+static HHDM: AtomicU64 = AtomicU64::new(0);
+
+/// The kernel's process table (`user_app`), as the shell and desk use it.
+struct KernelProcs;
+
+fn info(info: &user_app::Info) -> ProcInfo {
+    let state = match info.state {
+        user_app::State::Ready => ProcState::Ready,
+        user_app::State::Sleeping(_) => ProcState::Sleeping,
+        user_app::State::Ended(exit) => ProcState::Ended(match exit {
+            user_app::Exit::Status(status) => RunEnd::Exited(status),
+            user_app::Exit::Fault { vector, rip, .. } => RunEnd::Fault { vector, rip },
+            user_app::Exit::Killed => RunEnd::Killed,
+            user_app::Exit::BadFrame => RunEnd::BadFrame,
+        }),
+    };
+    let frames = if matches!(info.state, user_app::State::Ended(_)) { info.freed } else { info.frames };
+    ProcInfo { pid: info.pid, name: info.name, state, ticks: info.ticks, syscalls: info.syscalls, frames }
+}
+
+/// An ELF file read for `run FILE.elf`; zero at boot (.bss).
+static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
+/// The largest ELF file `run` loads.
+const ELF_FILE_BYTES: usize = 32 * 1024;
+
+impl KernelProcs {
+    fn start(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
+        match user_app::spawn(name, image, HHDM.load(Ordering::Acquire)) {
+            Ok(pid) => {
+                serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={}\n", user_app::FRAMES));
+                Ok(pid)
+            }
+            Err(error) => {
+                serial::write_fmt(format_args!("WOLFOS_APP_REFUSED name={name} reason={error:?}\n"));
+                Err(error.reason())
+            }
+        }
+    }
+}
+
+impl Processes for KernelProcs {
+    fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+        let image = user_app::image(name).ok_or("no such program")?;
+        self.start(name, image)
+    }
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+        // SAFETY: boot CPU only, and only here; the launch reads the bytes
+        // before this returns, so the buffer is free again afterwards.
+        let buffer = unsafe { &mut *(&raw mut ELF_FILE) };
+        let n = volume.read(path, buffer).map_err(|_| "cannot read the file")?;
+        if n == ELF_FILE_BYTES {
+            return Err("the file is larger than 32 KiB");
+        }
+        serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
+        self.start(name, &buffer[..n])
+    }
+    fn image(&self, name: &str) -> Option<&'static [u8]> {
+        user_app::image(name)
+    }
+    fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
+        user_app::kill(pid).map_err(user_app::Error::reason)
+    }
+    fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
+        user_app::each(|p| {
+            if !matches!(p.state, user_app::State::Ended(_)) {
+                each(&info(p));
+            }
+        });
+    }
+}
+
+/// Show what processes wrote and how ended ones ended, and log the ends.
+/// True if anything changed on the desk.
+#[inline(never)]
+fn pump(desk: &mut Desk<'_>) -> bool {
+    let mut changed = false;
+    user_app::drain(|event| {
+        changed = true;
+        let result = match event {
+            user_app::Drained::Output(bytes, dropped) => desk.process_output(bytes, dropped),
+            user_app::Drained::Ended(p) => {
+                if let user_app::State::Ended(user_app::Exit::Fault { vector, error, rip }) = p.state {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_APP_FAULT name={} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
+                        p.name.as_str(), p.pid,
+                    ));
+                }
+                let exit = match p.state {
+                    user_app::State::Ended(user_app::Exit::Status(status)) => status as i64,
+                    user_app::State::Ended(user_app::Exit::Killed) => -9,
+                    _ => -1,
+                };
+                serial::write_fmt(format_args!(
+                    "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
+                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == user_app::FRAMES),
+                ));
+                desk.process_ended(&info(p))
+            }
+        };
+        if let Err(error) = result {
+            serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n"));
+        }
+    });
+    changed
 }
 
 /// The desktop's pixels and RAM disk: all zero at boot, so they take
@@ -256,6 +365,8 @@ fn mouse(boot: &Boot) -> Result<(), &'static str> {
 enum Input {
     Key(u8),
     Mouse(u8),
+    /// No input waiting, and a Ring 3 process can run a slice.
+    Idle,
 }
 
 /// The next byte from either port, sleeping until an IRQ brings one: the
@@ -289,7 +400,13 @@ fn next(keyboard: &mut bool, pointer: &mut bool) -> Input {
                 }
             }
         }
-        // With both stopped the desktop stays shown and the CPU sleeps.
+        if user_app::runnable() {
+            x86_64::instructions::interrupts::enable();
+            return Input::Idle;
+        }
+        // The CPU sleeps until an IRQ: input, or the clock, which also
+        // wakes sleeping processes. With both ports stopped the desktop
+        // stays shown.
         x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
@@ -315,7 +432,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Edit | Action::Run => {}
+        Action::None | Action::Layout(_) | Action::Edit | Action::Wait => {}
         Action::Halt => {
             serial::write_line("WOLFOS_DESKTOP_HALT");
             crate::halt_forever();
@@ -375,9 +492,22 @@ pub fn run(boot: Boot) -> ! {
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
     let wolf_files = start_files(&mut buffers.ram_disk);
+    // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
+    // disk waits for `disk format`; any other disk is left alone.
+    let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
+    if let Some(disk) = find_disk() {
+        match wolf_files.use_disk(disk) {
+            Ok(()) => {}
+            Err((disk, why)) => {
+                serial::write_fmt(format_args!("WOLFOS_DISK_NOT_MOUNTED reason={why:?}\n"));
+                spare = Some(disk);
+            }
+        }
+    }
+    let storage = if wolf_files.on_disk() { "disk" } else { "ram" };
     match wolf_files.summary() {
         Some((generation, files, free)) => serial::write_fmt(format_args!(
-            "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation={generation} files={files} free_kib={}\n",
+            "WOLFOS_DESKTOP_FILES volume=wolffs storage={storage} generation={generation} files={files} free_kib={}\n",
             free * wolf_files::BLOCK as u64 / 1024
         )),
         None => serial::write_fmt(format_args!(
@@ -405,6 +535,7 @@ pub fn run(boot: Boot) -> ! {
         editor_window: unsafe { &mut *(&raw mut EDITOR_WINDOW) },
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
     };
+    let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {
         Ok(desk) => desk,
         Err(error) => {
@@ -413,7 +544,11 @@ pub fn run(boot: Boot) -> ! {
         }
     };
     HHDM.store(boot.hhdm, Ordering::Release);
-    desk.set_programs(&user_app::PROGRAMS, run_program);
+    if let Some(disk) = spare {
+        desk.set_spare_disk(disk);
+    }
+    let mut on_disk = desk.files_on_disk();
+    desk.set_programs(&user_app::PROGRAMS, &mut kernel);
     let screen = &mut buffers.screen[..(width * height) as usize];
     let mut shown = Shown {
         framebuffer: boot.framebuffer.cast::<u32>(),
@@ -429,10 +564,14 @@ pub fn run(boot: Boot) -> ! {
     x86_64::instructions::interrupts::disable();
     let found = mouse(&boot);
     match found {
-        Ok(()) => ps2_irq::start_with_aux(),
+        Ok(()) => {
+            user_app::start_clock();
+            ps2_irq::start_with_aux();
+        }
         Err(reason) => {
             serial::write_fmt(format_args!("WOLFOS_DESKTOP_POINTER_UNAVAILABLE reason={reason}\n"));
-            ps2_irq::start();
+            user_app::start_clock();
+            ps2_irq::start_with_clock();
         }
     }
     shown.arrow = found.is_ok();
@@ -477,8 +616,25 @@ pub fn run(boot: Boot) -> ! {
     let mut layout = desk.layout();
     let mut speed = desk.speed();
     let mut grid = (desk.grid(), desk.maximized());
+    // Ticks when WolfMonitor last showed the processes.
+    let mut refreshed = 0u64;
     loop {
         match next(&mut keyboard, &mut pointer) {
+            Input::Idle => {
+                // One time slice; the desk shows what came of it, and
+                // WolfMonitor's process rows a few times a second.
+                user_app::step();
+                x86_64::instructions::interrupts::enable();
+                let now = user_app::ticks();
+                if pump(&mut desk) || now >= refreshed + 25 {
+                    refreshed = now;
+                    match desk.after_processes(screen) {
+                        Ok(repaint) => shown.show_rect(screen, repaint),
+                        Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=process reason={error}\n")),
+                    }
+                }
+                continue;
+            }
             Input::Key(byte) => {
                 for event in set1.feed(byte).as_slice() {
                     match desk.key(event.usage, event.down, || facts(&boot), screen) {
@@ -510,6 +666,12 @@ pub fn run(boot: Boot) -> ! {
                     Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=pointer reason={error}\n")),
                 }
             }
+        }
+        // A command may have ended a process (kill, Ctrl-C): report it.
+        pump(&mut desk);
+        if desk.files_on_disk() != on_disk {
+            on_disk = desk.files_on_disk();
+            serial::write_line("WOLFOS_DESKTOP_STORAGE storage=disk formatted=1");
         }
         // WolfMonitor follows the machine and the desktop as they change.
         let irqs = x86_64::instructions::interrupts::without_interrupts(|| (ps2_irq::evidence().0, ps2_irq::aux_evidence().0));

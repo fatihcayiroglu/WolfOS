@@ -13,7 +13,9 @@ const PIT_CLOCK_HZ: u32 = 1_193_182;
 /// Channel 0, low/high byte, mode 2 rate generator, binary.
 pub const MODE2_RATE: u8 = 0x34;
 /// Channel 0, low/high byte, mode 3 square wave, binary (firmware default).
+#[cfg(not(wolfos_desktop))]
 pub const MODE3_SQUARE: u8 = 0x36;
+#[cfg(not(wolfos_desktop))]
 const MAX_SPINS: u64 = 500_000_000;
 
 fn outb(port: u16, value: u8) {
@@ -25,6 +27,7 @@ fn outb(port: u16, value: u8) {
     }
 }
 
+#[cfg(not(wolfos_desktop))]
 fn inb(port: u16) -> u8 {
     let value: u8;
     // SAFETY: as for `outb`; these reads have no side effects beyond the
@@ -47,6 +50,7 @@ pub fn set(mode_command: u8, divisor: u16) {
     outb(PIT_CHANNEL0, (divisor >> 8) as u8);
 }
 
+#[cfg(not(wolfos_desktop))]
 fn count() -> u16 {
     // Counter-latch command for channel 0, then low and high bytes.
     outb(PIT_COMMAND, 0x00);
@@ -56,6 +60,7 @@ fn count() -> u16 {
 }
 
 /// Wait until channel 0 has reloaded `periods` times. False on timeout.
+#[cfg(not(wolfos_desktop))]
 pub fn wait_periods(periods: u32) -> bool {
     let mut previous = count();
     let mut reloads = 0;
@@ -77,6 +82,7 @@ pub fn wait_periods(periods: u32) -> bool {
 /// Poll `ready` until it holds (true) or channel 0 has reloaded `periods`
 /// times (false), so that a lost event shows up as a bounded failure.
 #[cfg(feature = "msix-affinity-smoke")]
+#[cfg(not(wolfos_desktop))]
 pub fn wait_until(periods: u32, mut ready: impl FnMut() -> bool) -> bool {
     let mut previous = count();
     let mut reloads = 0;

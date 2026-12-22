@@ -14,7 +14,8 @@ pub mod wolffs;
 #[cfg(not(test))]
 use crate::wolffs;
 pub use wolffs::PATH_BYTES;
-use wolffs::{Disk, Entry, Error, IoError, NAME_BYTES, Volume};
+pub use wolffs::Disk;
+use wolffs::{Entry, Error, IoError, NAME_BYTES, Volume};
 
 /// Bytes per RAM disk block.
 pub const BLOCK: usize = 512;
@@ -81,6 +82,59 @@ impl Disk for RamDisk<'_> {
     fn flush(&mut self) -> Result<(), IoError> {
         Ok(())
     }
+}
+
+/// Where the volume lives: the RAM disk, or a persistent disk (ADR-0342).
+enum Store<'a> {
+    Ram(RamDisk<'a>),
+    Disk(&'a mut dyn Disk),
+}
+
+impl Disk for Store<'_> {
+    fn block_size(&self) -> usize {
+        match self {
+            Store::Ram(ram) => ram.block_size(),
+            Store::Disk(disk) => disk.block_size(),
+        }
+    }
+    fn blocks(&self) -> u64 {
+        match self {
+            Store::Ram(ram) => ram.blocks(),
+            Store::Disk(disk) => disk.blocks(),
+        }
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+        match self {
+            Store::Ram(ram) => ram.read(lba, block),
+            Store::Disk(disk) => disk.read(lba, block),
+        }
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+        match self {
+            Store::Ram(ram) => ram.write(lba, block),
+            Store::Disk(disk) => disk.write(lba, block),
+        }
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        match self {
+            Store::Ram(ram) => ram.flush(),
+            Store::Disk(disk) => disk.flush(),
+        }
+    }
+}
+
+/// Blocks at the start of a disk that must all read as zero before
+/// `format_disk` writes a volume there: it never formats a disk in use.
+pub const BLANK_BLOCKS: u64 = 64;
+
+/// Why a persistent disk was not used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskError {
+    /// Its blocks are not WolfFS's size.
+    BlockSize,
+    /// It holds data and is not a WolfFS volume: left as it is.
+    NotBlank,
+    Fs(Error),
 }
 
 /// What a key did.
@@ -189,7 +243,7 @@ pub enum Note {
 }
 
 pub struct Files<'a> {
-    disk: RamDisk<'a>,
+    disk: Store<'a>,
     scratch: [u8; BLOCK],
     volume: Option<Volume>,
     /// Why the volume is missing, if it is.
@@ -234,7 +288,7 @@ impl<'a> Files<'a> {
     /// the stack.
     pub const fn closed() -> Self {
         Self {
-            disk: RamDisk { bytes: &mut [] },
+            disk: Store::Ram(RamDisk { bytes: &mut [] }),
             scratch: [0; BLOCK],
             volume: None,
             error: Some(Error::NotFormatted),
@@ -256,7 +310,7 @@ impl<'a> Files<'a> {
 
     /// [`start`](Self::start), in place: whatever was shown is dropped.
     pub fn start_in_place(&mut self, bytes: &'a mut [u8]) {
-        self.disk = RamDisk::new(bytes);
+        self.disk = Store::Ram(RamDisk::new(bytes));
         self.volume = None;
         self.error = None;
         self.home();
@@ -287,7 +341,72 @@ impl<'a> Files<'a> {
     /// The disk's bytes, to damage them in tests.
     #[cfg(test)]
     fn disk_bytes(&mut self) -> &mut [u8] {
-        self.disk.bytes
+        match &mut self.disk {
+            Store::Ram(ram) => ram.bytes,
+            Store::Disk(_) => &mut [],
+        }
+    }
+
+    /// Whether the volume is on a persistent disk.
+    pub fn on_disk(&self) -> bool {
+        matches!(self.disk, Store::Disk(_))
+    }
+
+    /// Use the WolfFS volume on `disk` from now on, in place of the RAM
+    /// disk, if it mounts. Otherwise nothing changes and `disk` comes back.
+    pub fn use_disk(&mut self, disk: &'a mut dyn Disk) -> Result<(), (&'a mut dyn Disk, DiskError)> {
+        if disk.block_size() != BLOCK {
+            return Err((disk, DiskError::BlockSize));
+        }
+        let mut store = Store::Disk(disk);
+        match Volume::mount(&mut store, &mut self.scratch) {
+            Ok(volume) => {
+                self.switch(store, volume);
+                Ok(())
+            }
+            Err(error) => match store {
+                Store::Disk(disk) => Err((disk, DiskError::Fs(error))),
+                Store::Ram(_) => unreachable!("built as a disk"),
+            },
+        }
+    }
+
+    /// Make a new, empty WolfFS volume on `disk` and use it, but only if
+    /// its first `BLANK_BLOCKS` blocks are all zero: a disk with data on
+    /// it is never formatted. The RAM disk's files are not copied.
+    pub fn format_disk(&mut self, disk: &'a mut dyn Disk) -> Result<(), (&'a mut dyn Disk, DiskError)> {
+        if disk.block_size() != BLOCK {
+            return Err((disk, DiskError::BlockSize));
+        }
+        for lba in 0..BLANK_BLOCKS.min(disk.blocks()) {
+            if disk.read(lba, &mut self.scratch).is_err() {
+                return Err((disk, DiskError::Fs(Error::Io)));
+            }
+            if self.scratch.iter().any(|byte| *byte != 0) {
+                return Err((disk, DiskError::NotBlank));
+            }
+        }
+        let mut store = Store::Disk(disk);
+        let made = wolffs::format(&mut store, &mut self.scratch)
+            .and_then(|()| Volume::mount(&mut store, &mut self.scratch));
+        match (made, store) {
+            (Ok(volume), store) => {
+                self.switch(store, volume);
+                Ok(())
+            }
+            (Err(error), Store::Disk(disk)) => Err((disk, DiskError::Fs(error))),
+            (Err(_), Store::Ram(_)) => unreachable!("built as a disk"),
+        }
+    }
+
+    fn switch(&mut self, store: Store<'a>, volume: Volume) {
+        self.disk = store;
+        self.volume = Some(volume);
+        self.error = None;
+        self.home();
+        self.cut = None;
+        self.copying = false;
+        self.edit = None;
     }
 
     /// Back to the root, first entry selected, no file shown: how
@@ -1354,5 +1473,87 @@ mod tests {
         files.remove("docs/old").unwrap();
         assert!(files.entry("docs/old").is_none());
         assert_eq!(files.remove("notes"), Err(Error::NotEmpty));
+    }
+
+    /// A persistent disk in memory that counts flushes.
+    struct Platter {
+        ram: RamDisk<'static>,
+        flushes: usize,
+    }
+
+    impl Disk for Platter {
+        fn block_size(&self) -> usize {
+            self.ram.block_size()
+        }
+        fn blocks(&self) -> u64 {
+            self.ram.blocks()
+        }
+        fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError> {
+            self.ram.read(lba, block)
+        }
+        fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError> {
+            self.ram.write(lba, block)
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    fn platter(blocks: usize) -> &'static mut Platter {
+        let bytes: &'static mut [u8] = Box::leak(vec![0u8; blocks * BLOCK].into_boxed_slice());
+        Box::leak(Box::new(Platter { ram: RamDisk::new(bytes), flushes: 0 }))
+    }
+
+    #[test]
+    fn a_blank_disk_is_formatted_used_and_mounted_again_after_a_reboot() {
+        let disk = platter(4096);
+        let raw: *mut Platter = disk;
+        let mut files = started();
+        assert!(!files.on_disk());
+        // Not a volume yet: it comes back, nothing written.
+        let disk = match files.use_disk(disk) {
+            Err((disk, DiskError::Fs(_))) => disk,
+            _ => panic!("a blank disk must not mount"),
+        };
+        assert!(files.format_disk(disk).is_ok());
+        assert!(files.on_disk());
+        assert_eq!(files.capacity_kib(), 2048);
+        assert_eq!(files.summary().unwrap().1, 0);
+        files.make_folder("apps").unwrap();
+        files.write_file("apps/keep.txt", b"kept across a reboot").unwrap();
+        // SAFETY: the test owns the leaked platter; `files` is done with it.
+        let flushes = unsafe { (*raw).flushes };
+        assert!(flushes > 0, "transactions must flush the disk");
+        // A "reboot": a new WolfFiles finds the volume and the file.
+        let mut again = started();
+        // SAFETY: as above; the first WolfFiles no longer uses the disk.
+        again.use_disk(unsafe { &mut *raw }).ok().unwrap();
+        let mut out = [0u8; 64];
+        let n = again.read_file("apps/keep.txt", &mut out).unwrap();
+        assert_eq!(&out[..n], b"kept across a reboot");
+    }
+
+    #[test]
+    fn a_disk_with_data_is_never_formatted() {
+        let disk = platter(256);
+        let mut block = [0u8; BLOCK];
+        block[100] = 0x55;
+        disk.write(BLANK_BLOCKS - 1, &block).unwrap();
+        let mut files = started();
+        let before = files.summary();
+        let disk = match files.format_disk(disk) {
+            Err((disk, DiskError::NotBlank)) => disk,
+            _ => panic!("data must not be formatted over"),
+        };
+        // Untouched, and WolfFiles still on its RAM disk.
+        disk.read(BLANK_BLOCKS - 1, &mut block).unwrap();
+        assert_eq!(block[100], 0x55);
+        assert!(!files.on_disk());
+        assert_eq!(files.summary(), before);
+        // Past the blank region, data does not count.
+        let other = platter(256);
+        other.write(BLANK_BLOCKS, &block).unwrap();
+        assert!(started().format_disk(other).is_ok());
     }
 }

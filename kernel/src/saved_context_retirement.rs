@@ -13,21 +13,16 @@ pub enum Phase { Live, Closing, Closed }
 pub enum Error {
     InvalidCapacity,
     InvalidGeneration,
-    #[cfg(not(wolfos_desktop))]
     InvalidSlot,
-    #[cfg(not(wolfos_desktop))]
     Busy,
     WrongPhase,
-    #[cfg(not(wolfos_desktop))]
     StaleTicket,
-    #[cfg(not(wolfos_desktop))]
     EpochExhausted,
     OutstandingContexts,
 }
 
 /// Opaque saved-context incarnation. An old token cannot authorize a reused
 /// slot, even if that slot still describes the same address-space generation.
-#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextTicket {
     generation: u64,
@@ -43,7 +38,6 @@ pub struct Snapshot {
 }
 
 pub struct SavedContextGate<const SLOTS: usize> {
-    #[cfg(not(wolfos_desktop))]
     generation: u64,
     phase: Phase,
     epoch: u64,
@@ -55,8 +49,7 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
         if SLOTS == 0 || SLOTS > 64 { return Err(Error::InvalidCapacity); }
         if generation == 0 { return Err(Error::InvalidGeneration); }
         Ok(Self {
-            #[cfg(not(wolfos_desktop))]
-            generation,
+                    generation,
             phase: Phase::Live,
             epoch: 0,
             live: [0; SLOTS],
@@ -73,7 +66,6 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
 
     /// Register an actual saved resumable frame/queue entry before exposing
     /// it to dispatch. A caller must not publish an unregistered resume path.
-    #[cfg(not(wolfos_desktop))]
     pub fn admit(&mut self, slot: usize) -> Result<ContextTicket, Error> {
         if self.phase != Phase::Live { return Err(Error::WrongPhase); }
         if slot >= SLOTS { return Err(Error::InvalidSlot); }
@@ -86,13 +78,11 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
 
     /// Admission check only. Dispatch must also obtain a fresh CPU reservation
     /// before any private CR3 load, under the SAME external coordinator lock.
-    #[cfg(not(wolfos_desktop))]
     pub fn validate_resume(&self, ticket: ContextTicket) -> Result<(), Error> {
         if self.phase != Phase::Live { return Err(Error::WrongPhase); }
         self.check_ticket(ticket)
     }
 
-    #[cfg(not(wolfos_desktop))]
     fn check_ticket(&self, ticket: ContextTicket) -> Result<(), Error> {
         if ticket.generation != self.generation || ticket.slot >= SLOTS
             || ticket.epoch == 0 || self.live[ticket.slot] != ticket.epoch
@@ -114,7 +104,6 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
     /// Caller must have canceled the corresponding actual saved frame, queue
     /// entry, event/timer wakeups and any in-flight CPU handoff. This metadata
     /// change does not perform those operations or prove hardware quiescence.
-    #[cfg(not(wolfos_desktop))]
     pub unsafe fn revoke(&mut self, ticket: ContextTicket) -> Result<(), Error> {
         if self.phase == Phase::Closed { return Err(Error::WrongPhase); }
         self.check_ticket(ticket)?;

@@ -19,7 +19,7 @@ fn desktop_apps() {
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::create_dir_all(&path).expect("make OUT_DIR");
     println!("cargo:rerun-if-changed=user/hello.ld");
-    for name in ["hello", "fault"] {
+    for name in ["hello", "fault", "count", "spin"] {
         let source = format!("user/apps/{name}.S");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));

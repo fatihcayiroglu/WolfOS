@@ -1,5 +1,6 @@
 //! Real IRQ1 (and, for the desktop, IRQ12) i8042 → bounded SPSC queues.
-//! PIC IRQ0 stays masked, and every slave IRQ but the desktop's IRQ12.
+//! PIC IRQ0 stays masked except on the desktop, whose time-slice clock it
+//! is, and every slave IRQ but the desktop's IRQ12.
 //! Handlers never render/decode,
 //! logs, allocates, locks, changes device config or calls shell commands.
 //! Experimental BSP-only legacy PC; not a production PS/2/USB driver.
@@ -127,7 +128,7 @@ pub extern "x86-interrupt" fn irq12(_frame: InterruptStackFrame) {
 }
 
 /// Called once on BSP after its IDT already contains our IRQ1 vector.
-#[cfg(not(feature = "ps2-graphics-ioapic-smoke"))]
+#[cfg(not(any(wolfos_desktop, feature = "ps2-graphics-ioapic-smoke")))]
 pub fn start() {
     // Master IRQ1 only (bit 1 cleared); the slave stays fully masked.
     program_pics(0xfd, 0xff);
@@ -135,9 +136,16 @@ pub fn start() {
 
 /// As `start`, and the mouse too: master IRQ1 and the IRQ2 cascade,
 /// slave IRQ12. The IDT must already hold `AUX_VECTOR`.
+/// The desktop also takes IRQ0, its time-slice clock (ADR-0341).
 #[cfg(wolfos_desktop)]
 pub fn start_with_aux() {
-    program_pics(0xf9, 0xef);
+    program_pics(0xf8, 0xef);
+}
+
+/// The desktop without a mouse: IRQ0 and IRQ1.
+#[cfg(wolfos_desktop)]
+pub fn start_with_clock() {
+    program_pics(0xfc, 0xff);
 }
 
 #[cfg(not(feature = "ps2-graphics-ioapic-smoke"))]
