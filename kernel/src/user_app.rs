@@ -83,8 +83,9 @@ static IMAGES: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
 ];
 
-/// Processes that can exist at once.
-pub const MAX: usize = 4;
+/// Processes that can exist at once (ADR-0352): seven frames each at
+/// launch, at most 65 more for a heap.
+pub const MAX: usize = 8;
 /// Layout every built-in program uses (user/hello.ld): text and data
 /// PT_LOADs in one page table, plus the fresh stack page.
 const TABLES: usize = 4;
