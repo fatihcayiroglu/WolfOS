@@ -13,13 +13,14 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, Facts, KeyLayout};
+use crate::desktop_shell::{Action, Facts, KeyLayout, Ran, RunEnd};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, ps2_irq, ps2_mouse, serial};
+use crate::{acpi_walk, ps2_irq, ps2_mouse, serial, user_app};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
 pub struct Boot {
@@ -31,6 +32,56 @@ pub struct Boot {
     pub cpus: usize,
     pub pci: crate::pci::PciSummary,
     pub power: Option<acpi_walk::PowerPlan>,
+    /// Limine's higher-half direct map, for Ring 3 program launches.
+    pub hhdm: u64,
+}
+
+/// The HHDM offset the runner needs; fixed before the desk starts.
+static HHDM: AtomicU64 = AtomicU64::new(0);
+
+/// `run NAME` from WolfShell: start the Ring 3 program and say on the
+/// serial log how it ended (ADR-0340).
+fn run_program(name: &str) -> Ran {
+    match user_app::run(name, HHDM.load(Ordering::Acquire)) {
+        Ok(report) => {
+            let end = match report.exit {
+                user_app::Exit::Status(status) => RunEnd::Exited(status),
+                user_app::Exit::Fault { vector, error, rip } => {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_APP_FAULT name={name} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
+                        report.pid,
+                    ));
+                    RunEnd::Fault { vector, rip }
+                }
+                user_app::Exit::Budget => RunEnd::Budget,
+                user_app::Exit::BadFrame => RunEnd::BadFrame,
+            };
+            let output = report.output();
+            let exit = match end {
+                RunEnd::Exited(status) => status as i64,
+                _ => -1,
+            };
+            serial::write_fmt(format_args!(
+                "WOLFOS_APP_EXIT name={name} pid={} exit={exit} cpl3=1 own_cr3=1 syscalls={} output_bytes={} frames_freed={} pmm_no_leak=1\n",
+                report.pid, report.syscalls, output.len(), report.frames,
+            ));
+            let mut ran = Ran {
+                pid: report.pid,
+                end,
+                syscalls: report.syscalls,
+                frames: report.frames,
+                truncated: report.truncated,
+                ..Ran::refused("")
+            };
+            ran.output[..output.len()].copy_from_slice(output);
+            ran.len = output.len();
+            ran
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_APP_REFUSED name={name} reason={error:?}\n"));
+            Ran::refused(error.reason())
+        }
+    }
 }
 
 /// The desktop's pixels and RAM disk: all zero at boot, so they take
@@ -264,7 +315,7 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
     }
     match action {
         // The desk handles these itself.
-        Action::None | Action::Layout(_) | Action::Edit => {}
+        Action::None | Action::Layout(_) | Action::Edit | Action::Run => {}
         Action::Halt => {
             serial::write_line("WOLFOS_DESKTOP_HALT");
             crate::halt_forever();
@@ -361,6 +412,8 @@ pub fn run(boot: Boot) -> ! {
             crate::halt_forever()
         }
     };
+    HHDM.store(boot.hhdm, Ordering::Release);
+    desk.set_programs(&user_app::PROGRAMS, run_program);
     let screen = &mut buffers.screen[..(width * height) as usize];
     let mut shown = Shown {
         framebuffer: boot.framebuffer.cast::<u32>(),

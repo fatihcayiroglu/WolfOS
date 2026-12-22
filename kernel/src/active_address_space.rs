@@ -9,13 +9,19 @@ use core::mem::ManuallyDrop;
 use crate::{
     address_space_retirement::{Error, Phase, RetirementGate, Snapshot, Ticket},
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
-    saved_context_retirement::{
-        ContextTicket, Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot,
-    },
+    saved_context_retirement::{Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot},
+};
+// The desktop's Ring 3 programs (ADR-0340) run to completion on the boot
+// CPU: no saved resumable context and no cross-CPU TLB round, so those
+// parts of the owner exist only in the flavors that use them.
+#[cfg(not(wolfos_desktop))]
+use crate::{
     retirement_tlb_round::{begin_retirement_shootdown, Error as RoundError},
+    saved_context_retirement::ContextTicket,
     tlb_shootdown::{Round, ShootdownBarrier},
 };
 
+#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeError {
     Context(ContextError),
@@ -41,6 +47,7 @@ pub struct ActiveAddressSpace<'a, S: FrameSource, const N: usize, const CPUS: us
     contexts: SavedContextGate<64>,
     // The only round minted through this owner. Once armed, legacy finish
     // cannot bypass its outstanding per-CPU flush acknowledgements.
+    #[cfg(not(wolfos_desktop))]
     retirement_round: Option<Round>,
 }
 
@@ -87,12 +94,14 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
             batch: ManuallyDrop::new(batch),
             gate,
             contexts,
+            #[cfg(not(wolfos_desktop))]
             retirement_round: None,
         })
     }
 
     /// Fixed-capacity backing array for legacy full-size owners; unused
     /// counted-lease tail slots are zeros and are NOT owned physical frames.
+    #[cfg(not(wolfos_desktop))]
     pub fn frames(&self) -> &[u64; N] {
         self.batch.frames()
     }
@@ -124,6 +133,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Compatibility check for legacy callers declaring every slot leased.
     /// A counted short owner never matches a zero-padded full array.
+    #[cfg(not(wolfos_desktop))]
     pub fn matches_process_lease(&self, pid: u64, root: u64, frames: &[u64; N]) -> bool {
         self.matches_process_lease_counted(pid, root, &frames[..])
     }
@@ -140,6 +150,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Inspect an exact saved context under the caller's shared coordinator
     /// lock before exposing a queued wakeup or dispatch to another CPU.
+    #[cfg(not(wolfos_desktop))]
     pub fn validate_saved_context(&self, context: ContextTicket) -> Result<(), ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -150,6 +161,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Metadata admission; register the actual resumable frame and queue entry
     /// before publishing them to any dispatcher. One exclusive owner lock is
     /// needed across scheduler admission, dispatch, and retirement.
+    #[cfg(not(wolfos_desktop))]
     pub fn register_saved_context(&mut self, slot: usize) -> Result<ContextTicket, ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -159,6 +171,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Validate the exact saved-context incarnation and reserve its CPU under
     /// the same exclusive borrow. This does not load CR3 or dequeue a task.
+    #[cfg(not(wolfos_desktop))]
     pub fn reserve_saved_resume(
         &mut self,
         context: ContextTicket,
@@ -172,6 +185,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// The caller must first cancel the actual saved execution frame,
     /// dispatch queue, wakeups and pending handoffs for this exact token.
     /// Metadata revocation alone is not proof of cancellation.
+    #[cfg(not(wolfos_desktop))]
     pub unsafe fn revoke_saved_context(
         &mut self,
         context: ContextTicket,
@@ -202,6 +216,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// This is serialized METADATA ONLY. The caller holds the common external
     /// coordinator lock; remote CPUs still need authenticated local flushes,
     /// and completion is never by itself permission to reclaim frames.
+    #[cfg(not(wolfos_desktop))]
     pub fn begin_retirement_shootdown(
         &mut self,
         barrier: &mut ShootdownBarrier<CPUS>,
@@ -227,6 +242,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// This remains metadata only; a one-CPU caller still owes hardware proof
     /// before invoking unsafe reclaim.
     pub fn finish_retirement(&mut self) -> Result<(), Error> {
+        #[cfg(not(wolfos_desktop))]
         if self.retirement_round.is_some() {
             return Err(Error::OutstandingShootdown);
         }
@@ -248,6 +264,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// shootdown round is complete and covers every historical CPU user.
     /// The caller still authenticates real CPU-local invalidations and all
     /// other references; barrier metadata alone never permits unsafe reclaim.
+    #[cfg(not(wolfos_desktop))]
     pub fn finish_retirement_after_shootdown(
         &mut self,
         barrier: &ShootdownBarrier<CPUS>,

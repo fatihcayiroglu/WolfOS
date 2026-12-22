@@ -45,7 +45,7 @@ impl From<MemoryMapError> for InitError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "smoke-exit"))]
+#[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
 pub enum FreeError {
     NotInitialized,
     NotAligned,
@@ -112,13 +112,13 @@ impl FrameState {
         }
     }
 
-    #[cfg(any(test, feature = "smoke-exit"))]
+    #[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
     fn is_metadata_bit(&self, index: usize) -> bool {
         index >= self.metadata_first_bit
             && index - self.metadata_first_bit < self.metadata_frames
     }
 
-    #[cfg(any(test, feature = "smoke-exit"))]
+    #[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
     fn is_used(&self, index: usize) -> bool {
         debug_assert!(self.initialized && index < self.total);
         let index_byte = index / 8;
@@ -202,7 +202,7 @@ impl FrameState {
             .is_some_and(|index| !self.is_metadata_bit(index) && self.is_used(index))
     }
 
-    #[cfg(any(test, feature = "smoke-exit"))]
+    #[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
     fn free(&mut self, addr: u64) -> Result<(), FreeError> {
         if !self.initialized { return Err(FreeError::NotInitialized); }
         if addr % PAGE_SIZE as u64 != 0 { return Err(FreeError::NotAligned); }
@@ -334,7 +334,7 @@ pub fn allocate_frame() -> Option<u64> {
     FRAMES.with(FrameState::allocate)
 }
 
-#[cfg(any(test, feature = "smoke-exit"))]
+#[cfg(any(test, wolfos_desktop, feature = "smoke-exit"))]
 pub fn free_frame(addr: u64) -> Result<(), FreeError> {
     FRAMES.with(|state| state.free(addr))
 }

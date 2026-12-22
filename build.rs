@@ -12,6 +12,25 @@ fn checked(program: &str, args: &[&str]) {
         .unwrap_or_else(|e| panic!("unable to invoke {program}: {e}"));
     assert!(status.success(), "{program} returned {status}");
 }
+/// The desktop's Ring 3 applications (ADR-0340): ordinary static ELF
+/// programs assembled and linked here, then checked by the kernel's ELF
+/// loader at run time like any other image.
+fn desktop_apps() {
+    let path = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::create_dir_all(&path).expect("make OUT_DIR");
+    println!("cargo:rerun-if-changed=user/hello.ld");
+    for name in ["hello", "fault"] {
+        let source = format!("user/apps/{name}.S");
+        println!("cargo:rerun-if-changed={source}");
+        let obj = path.join(format!("wolfos-app-{name}.o"));
+        let elf = path.join(format!("wolfos-app-{name}.elf"));
+        checked("as", &["--64", "-o", obj.to_str().unwrap(), &source]);
+        checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
+            "-T", "user/hello.ld", "-o", elf.to_str().unwrap(),
+            obj.to_str().unwrap()]);
+    }
+}
+
 fn nm_symbol(output: &str, name: &str) -> u64 {
     let matches: Vec<u64> = output.lines().filter_map(|line| {
         let pieces: Vec<&str> = line.split_whitespace().collect();
@@ -33,6 +52,7 @@ fn main() {
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");
+        desktop_apps();
     }
     if env::var_os("CARGO_FEATURE_AP_RING3_ELF_SMOKE").is_some() {
         // Separate, independently linked secondary-CPU Ring3 guest.

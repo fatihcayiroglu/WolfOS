@@ -7,7 +7,7 @@ from qemu_desktop_session_smoke import (
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
-    plan, ppm, ready, taskbar_point, validate,
+    plan, ppm, ready, taskbar_point, validate, check_apps,
 )
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
@@ -86,6 +86,11 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=cp",
         "WOLFOS_DESKTOP_FILES_CHANGED files=5 generation_advanced=1",
+        "WOLFOS_APP_EXIT name=hello pid=1 exit=0 cpl3=1 own_cr3=1 syscalls=35 output_bytes=32 frames_freed=7 pmm_no_leak=1",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_APP_FAULT name=fault pid=2 vector=14 error=0x5 rip=0x8000401047 cpl=3",
+        "WOLFOS_APP_EXIT name=fault pid=2 exit=-1 cpl3=1 own_cr3=1 syscalls=37 output_bytes=37 frames_freed=7 pmm_no_leak=1",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -497,6 +502,45 @@ class TaskbarEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(text, SHUTDOWN, 0)
 
+
+
+class RingThreeAppEvidenceTests(unittest.TestCase):
+    HELLO = "WOLFOS_APP_EXIT name=hello pid=1 exit=0 cpl3=1 own_cr3=1 syscalls=35 output_bytes=32 frames_freed=7 pmm_no_leak=1"
+    FAULT = "WOLFOS_APP_FAULT name=fault pid=2 vector=14 error=0x5 rip=0x8000401047 cpl=3"
+    FAULT_EXIT = "WOLFOS_APP_EXIT name=fault pid=2 exit=-1 cpl3=1 own_cr3=1 syscalls=37 output_bytes=37 frames_freed=7 pmm_no_leak=1"
+
+    def test_both_runs_are_required_as_logged(self):
+        self.assertIn("hello exited 0", check_apps([self.HELLO, self.FAULT, self.FAULT_EXIT]))
+        for rows in ([self.HELLO, self.FAULT], [self.FAULT, self.FAULT_EXIT], [self.HELLO, self.FAULT_EXIT],
+                     [self.HELLO, self.FAULT_EXIT, self.FAULT]):
+            with self.assertRaises(ValueError):
+                check_apps(rows)
+
+    def test_wrong_counts_leaks_or_kernel_faults_fail(self):
+        for old, new, row in (
+            ("exit=0", "exit=1", "HELLO"), ("syscalls=35", "syscalls=34", "HELLO"),
+            ("output_bytes=32", "output_bytes=31", "HELLO"), ("frames_freed=7", "frames_freed=6", "HELLO"),
+            ("pmm_no_leak=1", "pmm_no_leak=0", "HELLO"), ("cpl3=1", "cpl3=0", "HELLO"),
+            ("exit=-1", "exit=0", "FAULT_EXIT"), ("pid=2 exit", "pid=3 exit", "FAULT_EXIT"),
+            ("vector=14", "vector=13", "FAULT"), ("error=0x5", "error=0x1", "FAULT"),
+            ("error=0x5", "error=0x7", "FAULT"), ("rip=0x8000401047", "rip=0xffff800000001000", "FAULT"),
+        ):
+            rows = {"HELLO": self.HELLO, "FAULT": self.FAULT, "FAULT_EXIT": self.FAULT_EXIT}
+            rows[row] = rows[row].replace(old, new)
+            with self.assertRaises(ValueError, msg=new):
+                check_apps([rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"]])
+
+    def test_a_refusal_fails(self):
+        with self.assertRaises(ValueError):
+            check_apps([self.HELLO, self.FAULT, self.FAULT_EXIT, "WOLFOS_APP_REFUSED name=hello reason=Memory"])
+
+    def test_the_run_commands_are_required(self):
+        rows = log().split("\r\n")
+        runs = [i for i, row in enumerate(rows) if row == "WOLFOS_DESKTOP_COMMAND name=run"]
+        self.assertEqual(len(runs), 2)
+        without = "\r\n".join(row for i, row in enumerate(rows) if i != runs[0])
+        with self.assertRaises(ValueError):
+            validate(without, SHUTDOWN, 0)
 
 if __name__ == "__main__":
     unittest.main()

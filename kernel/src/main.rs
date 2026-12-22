@@ -274,6 +274,9 @@ mod wolf_files;
 // WolfEditor, opened from WolfFiles or the launcher (ADR-0336).
 #[cfg(any(test, wolfos_desktop))]
 mod wolf_editor;
+// Ring 3 applications started from WolfShell (ADR-0340).
+#[cfg(wolfos_desktop)]
+mod user_app;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
 #[cfg(any(test, wolfos_desktop))]
@@ -532,7 +535,7 @@ mod qemu_edu_msi;
 mod qemu_lapic_msi;
 #[cfg(feature = "qemu-amdvi-smoke")]
 mod amdvi_qemu_smoke;
-#[cfg(any(
+#[cfg(any(wolfos_desktop, 
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke",
@@ -560,7 +563,7 @@ mod tlb_shootdown;
     feature = "user-vfs-smoke",
 ))]
 mod retirement_tlb_round;
-#[cfg(any(
+#[cfg(any(wolfos_desktop, 
     feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-process-smoke",
@@ -572,7 +575,7 @@ mod retirement_tlb_round;
 mod active_address_space;
 #[cfg(feature = "smp-address-space-retirement-smoke")]
 mod ring3_context_retirement;
-#[cfg(any(
+#[cfg(any(wolfos_desktop, 
     feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-process-smoke",
@@ -587,15 +590,15 @@ mod address_space_retirement_smoke;
 #[cfg(feature = "smp-address-space-retirement-smoke")]
 mod smp_address_space_retirement_smoke;
 mod interrupts;
-#[cfg(any(feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-ring-prep-smoke", feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke")), feature = "user-process-smoke")))))]
+#[cfg(any(wolfos_desktop, feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-ring-prep-smoke", feature = "user-ring3-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke")), feature = "user-process-smoke")))))]
 mod user_ring_entry;
 #[cfg(feature = "user-ring3-smoke")]
 mod user_ring3_smoke;
 #[cfg(feature = "user-ring3-isolation-smoke")]
 mod user_ring3_isolation_smoke;
-#[cfg(any(feature = "smp-address-space-retirement-smoke", feature = "process-table-smoke", any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "kernel-stack-lease-smoke", any(feature = "user-context-smoke", any(feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))))))]
+#[cfg(any(wolfos_desktop, feature = "smp-address-space-retirement-smoke", feature = "process-table-smoke", any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "kernel-stack-lease-smoke", any(feature = "user-context-smoke", any(feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))))))]
 mod user_syscall_abi;
-#[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+#[cfg(any(wolfos_desktop, any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod user_syscall_entry;
 #[cfg(feature = "user-syscall-smoke")]
 mod user_syscall_smoke;
@@ -811,24 +814,24 @@ mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
-#[cfg(any(feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+#[cfg(any(wolfos_desktop, feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod elf64_preflight;
-#[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-run-smoke",
+#[cfg(any(wolfos_desktop, feature = "user-vm-shadow-smoke", feature = "user-elf-run-smoke",
           feature = "user-process-smoke", feature = "user-copy-smoke",
           feature = "user-file-io-smoke", feature = "user-ramfs-smoke",
           feature = "user-vfs-smoke"))]
 mod user_elf_launch_layout;
-#[cfg(any(feature = "user-elf-run-smoke", feature = "user-process-smoke",
+#[cfg(any(wolfos_desktop, feature = "user-elf-run-smoke", feature = "user-process-smoke",
           feature = "user-copy-smoke", feature = "user-file-io-smoke",
           feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod user_elf_page_tables;
-#[cfg(any(feature = "user-elf-run-smoke", feature = "user-process-smoke",
+#[cfg(any(wolfos_desktop, feature = "user-elf-run-smoke", feature = "user-process-smoke",
           feature = "user-copy-smoke", feature = "user-file-io-smoke",
           feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod elf_launch_transaction;
 #[cfg(feature = "elf64-preflight-smoke")]
 mod elf64_preflight_smoke;
-#[cfg(any(feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+#[cfg(any(wolfos_desktop, feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
 mod elf64_page_image;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 mod user_vm_layout;
@@ -838,7 +841,7 @@ mod user_vm_shadow_smoke;
 mod user_vm_multi;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 mod user_vm_two_pt;
-#[cfg(any(
+#[cfg(any(wolfos_desktop, 
     feature = "qemu-amdvi-smoke",
     feature = "user-vm-shadow-smoke",
     feature = "smp-address-space-retirement-smoke",
@@ -852,7 +855,7 @@ mod user_vm_two_pt;
 mod pmm_frame_batch;
 #[cfg(any(feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 mod user_image_admission;
-#[cfg(any(feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-vm-shadow-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))))]
+#[cfg(any(wolfos_desktop, feature = "ap-ring3-hardware-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-vm-shadow-smoke", feature = "user-ring3-isolation-smoke", feature = "user-syscall-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke")))))]
 mod kernel_half_shadow;
 #[cfg(feature = "user-vm-shadow-smoke")]
 mod user_vm_multi_smoke;
@@ -2142,6 +2145,7 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
             cpus: mp.cpus().len(),
             pci: pci_summary,
             power,
+            hhdm: hhdm.offset,
         });
     }
 
