@@ -708,6 +708,9 @@ pub mod desk {
     /// The most a paste adds to the command line.
     const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
+    /// A notice's longest text, and how long it stays (3 s at 100 Hz).
+    const NOTICE_BYTES: usize = 80;
+    const NOTICE_TICKS: u64 = 300;
     const K: u16 = 0x0e;
     /// Status bar and frames sit this far below the top and apart.
     const STATUS_Y: i32 = 4;
@@ -868,6 +871,11 @@ pub mod desk {
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
         cpu: CpuSample,
+        /// The clock tick of the last process sample.
+        now: u64,
+        /// A background process's end, shown in the status bar until this
+        /// tick in place of the usual hint.
+        notice: Option<(Line<NOTICE_BYTES>, u64)>,
         /// A blank persistent disk found at boot, for `disk format`.
         spare: Option<&'static mut dyn wolf_files::Disk>,
     }
@@ -1179,6 +1187,8 @@ pub mod desk {
                 ended: 0,
                 selected: 0,
                 cpu: CpuSample::new(),
+                now: 0,
+                notice: None,
                 spare: None,
             })
         }
@@ -1215,9 +1225,21 @@ pub mod desk {
         /// A process ended: WolfTerminal says how, and the prompt returns
         /// if it was the foreground.
         pub fn process_ended(&mut self, info: &ProcInfo) -> Result<(), DeskError> {
+            let background = self.shell.foreground() != Some(info.pid);
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.ended += 1;
+            // A background process's end is also a notice in the status
+            // bar for a few seconds: its first line, "[pid] name ...".
+            if background {
+                let text = reply.as_bytes();
+                let text = text.strip_prefix(b"\r\n").unwrap_or(text);
+                let first = text.split(|&b| b == b'\r').next().unwrap_or(b"");
+                let mut line = Line::new();
+                line.put(first);
+                self.notice = Some((line, self.now + NOTICE_TICKS));
+                self.show_status()?;
+            }
             Ok(())
         }
 
@@ -1225,6 +1247,11 @@ pub mod desk {
         pub fn after_processes(&mut self, now: u64, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
             if let Some(procs) = self.procs.as_deref_mut() {
                 self.cpu.take(now, procs);
+            }
+            self.now = now;
+            if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+                self.notice = None;
+                self.show_status()?;
             }
             self.show_monitor()?;
             self.compose(screen)
@@ -2130,7 +2157,13 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
-            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher");
+            match &self.notice {
+                Some((notice, _)) => {
+                    line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
+                    line.put(notice.as_bytes());
+                }
+                None => line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher"),
+            }
             self.status.write(&mut self.desktop, line.as_bytes())?;
             Ok(())
         }
@@ -4023,6 +4056,31 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 13), " >2 hello  ready      0%  28 KiB");
             press(&mut desk, K, &mut b.screen);
             assert!(matches!(list.borrow()[1].state, ProcState::Ended(_)));
+            // A foreground process's end stays in WolfTerminal; a
+            // background one's is also a notice in the status bar, until
+            // three seconds of ticks pass.
+            let status = |desk: &Desk<'_>| String::from_utf8_lossy(&desk.status().row_text(1)).trim_end().to_string();
+            let ended = list.borrow()[1];
+            desk.process_ended(&ended).unwrap();
+            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            type_us(&mut desk, "run spin ", &mut b.screen);
+            // "&" is Shift+7 on the US layout.
+            desk.key(0xe1, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x24, &mut b.screen);
+            desk.key(0xe1, false, facts, &mut b.screen).unwrap();
+            type_us(&mut desk, "\r", &mut b.screen);
+            assert_eq!(list.borrow().len(), 3);
+            list.borrow_mut()[2].state = ProcState::Ended(super::super::desktop_shell::RunEnd::Exited(0));
+            let ended = list.borrow()[2];
+            desk.process_ended(&ended).unwrap();
+            assert_eq!(status(&desk), "  Notice  [3] spin exited with status 0");
+            desk.after_processes(60 + NOTICE_TICKS - 1, &mut b.screen).unwrap();
+            assert!(status(&desk).contains("Notice"));
+            desk.after_processes(60 + NOTICE_TICKS, &mut b.screen).unwrap();
+            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
         }
     }
 }

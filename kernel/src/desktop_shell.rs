@@ -455,7 +455,6 @@ impl Shell {
     }
 
     /// The process the prompt waits for, if any.
-    #[cfg(test)]
     pub fn foreground(&self) -> Option<u64> {
         self.foreground
     }
