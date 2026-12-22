@@ -25,6 +25,16 @@ pub const SYS_READ: u64 = 7;
 pub const SYS_CLOSE: u64 = 8;
 pub const SYS_CREATE: u64 = 24;
 pub const SYS_WRITE: u64 = 25;
+/// SEEK (26: descriptor, offset, whence 0 start / 1 here / 2 end): the new
+/// read position, within the file (ADR-0354).
+pub const SYS_SEEK: u64 = 26;
+/// LIST (27: path, length | first entry << 16, buffer): a folder's
+/// entries from the first one asked for, one a line, a folder's with `/`
+/// after it, as many whole lines as fit `LIST_BYTES`; the bytes written
+/// (ADR-0354). The path `/` is the volume's root.
+pub const SYS_LIST: u64 = 27;
+/// The buffer LIST fills.
+pub const LIST_BYTES: usize = 256;
 /// The largest file a program writes.
 pub const MAX_WRITE_FILE: usize = 4096;
 /// The folder every program writes in, one folder per program name.
@@ -76,6 +86,9 @@ pub trait Store {
     fn make_folder(&mut self, path: &str) -> Result<(), Fail>;
     /// Replace or make the file at `path`, in one transaction.
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Fail>;
+    /// Each entry of the folder at `path` (`""` is the root), in the
+    /// order WolfFiles shows them: its name and whether it is a folder.
+    fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail>;
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +165,8 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
             SYS_READ => self.read(pid, args, memory, store, scratch),
             SYS_CREATE => self.create(pid, program, args, memory),
             SYS_WRITE => self.write(pid, args, memory),
+            SYS_SEEK => self.seek(pid, args, store, scratch),
+            SYS_LIST => Self::list(args, memory, store),
             SYS_CLOSE if args[1] == 0 && args[2] == 0 => match self.find(pid, args[0]) {
                 Some(slot) => self.close(slot, store),
                 None => EBADF,
@@ -334,6 +349,79 @@ impl<const N: usize, const W: usize> AppFiles<N, W> {
         take as u64
     }
 
+    /// Move a reader's position; a file being written has none to move.
+    fn seek(&mut self, pid: u64, [fd, offset, whence]: [u64; 3], store: &mut dyn Store, scratch: &mut [u8]) -> u64 {
+        let Some(slot) = self.find(pid, fd) else { return EBADF };
+        let Some(open) = self.open[slot].as_mut() else { return EBADF };
+        if open.writer.is_some() {
+            return EBADF;
+        }
+        let size = match store.read_file(open.path(), scratch) {
+            Ok(size) => size as i64,
+            Err(fail) => return errno(fail),
+        };
+        let base = match whence {
+            0 => 0,
+            1 => open.offset as i64,
+            2 => size,
+            _ => return EINVAL,
+        };
+        match base.checked_add(offset as i64) {
+            Some(at) if (0..=size).contains(&at) => {
+                open.offset = at as usize;
+                at as u64
+            }
+            _ => EINVAL,
+        }
+    }
+
+    fn list([addr, packed, buffer]: [u64; 3], memory: &mut dyn UserMemory, store: &mut dyn Store) -> u64 {
+        let (len, first) = (packed & 0xffff, (packed >> 16) as usize);
+        if packed >> 32 != 0 {
+            return EINVAL;
+        }
+        let mut raw = [0u8; MAX_PATH];
+        let len = match Self::path_arg(memory, addr, len, &mut raw) {
+            Ok(len) => len,
+            Err(errno) => return errno,
+        };
+        let path = if &raw[..len] == b"/" {
+            ""
+        } else {
+            match inside(&raw[..len]) {
+                Some(path) => path,
+                None => return EINVAL,
+            }
+        };
+        let mut out = [0u8; LIST_BYTES];
+        let (mut at, mut index, mut full) = (0, 0, false);
+        let listed = store.list(path, &mut |name, folder| {
+            if index >= first && !full {
+                let need = name.len() + usize::from(folder) + 1;
+                if at + need > LIST_BYTES {
+                    full = true;
+                } else {
+                    out[at..at + name.len()].copy_from_slice(name.as_bytes());
+                    at += name.len();
+                    if folder {
+                        out[at] = b'/';
+                        at += 1;
+                    }
+                    out[at] = b'\n';
+                    at += 1;
+                }
+            }
+            index += 1;
+        });
+        if let Err(fail) = listed {
+            return errno(fail);
+        }
+        if at > 0 && !memory.write(buffer, &out[..at]) {
+            return EFAULT;
+        }
+        at as u64
+    }
+
     fn find(&self, pid: u64, fd: u64) -> Option<usize> {
         let slot = (fd & 0xff).checked_sub(1)? as usize;
         let open = self.open.get(slot)?.as_ref()?;
@@ -444,6 +532,20 @@ mod tests {
             self.files.insert(path.into(), data.to_vec());
             Ok(())
         }
+        fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), Fail> {
+            if !path.is_empty() && !self.folders.iter().any(|f| f == path) {
+                return Err(if self.files.contains_key(path) { Fail::Folder } else { Fail::NotFound });
+            }
+            let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+            let child = |p: &str| p.strip_prefix(prefix.as_str()).filter(|rest| !rest.contains('/')).map(str::to_string);
+            for folder in self.folders.iter().filter_map(|f| child(f)) {
+                each(&folder, true);
+            }
+            for file in self.files.keys().filter_map(|f| child(f)) {
+                each(&file, false);
+            }
+            Ok(())
+        }
     }
 
     fn page_with(path: &str) -> Page {
@@ -455,6 +557,63 @@ mod tests {
     fn call(files: &mut AppFiles<4, 2>, store: &mut Files, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> u64 {
         let mut scratch = [0u8; 1024];
         files.call(pid, "note", number, args, page, store, &mut scratch)
+    }
+
+    #[test]
+    fn seek_moves_a_readers_position_within_the_file() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("hello.txt");
+        let fd = call(&mut files, &mut store, 7, SYS_OPEN, [BASE, 9, 0], &mut page);
+        let buf = BASE + 3000;
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, 6, 0], &mut page), 6);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 4], &mut page), 4);
+        assert_eq!(&page.0[3000..3004], b"from");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, (-4i64) as u64, 1], &mut page), 6);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, (-1i64) as u64, 2], &mut page), 18);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 8], &mut page), 1);
+        assert_eq!(page.0[3000], b'\n');
+        // Outside the file, an unknown whence, another process, a writer.
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, 20, 0], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, (-1i64) as u64, 0], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [fd, 0, 3], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 8, SYS_SEEK, [fd, 0, 0], &mut page), EBADF);
+        let mut page = page_with("out.txt");
+        let w = call(&mut files, &mut store, 7, SYS_CREATE, [BASE, 7, 0], &mut page);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_SEEK, [w, 0, 0], &mut page), EBADF);
+    }
+
+    #[test]
+    fn list_gives_a_folder_a_line_an_entry_from_where_asked() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("/");
+        let buf = BASE + 3000;
+        let n = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 1, buf], &mut page) as usize;
+        assert_eq!(&page.0[3000..3000 + n], b"docs/\nhello.txt\n");
+        // From the second entry on.
+        let n = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 1 | (1 << 16), buf], &mut page) as usize;
+        assert_eq!(&page.0[3000..3000 + n], b"hello.txt\n");
+        let mut page = page_with("docs");
+        let n = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 4, buf], &mut page) as usize;
+        assert_eq!(&page.0[3000..3000 + n], b"big.txt\n");
+        // Only whole lines: a long folder takes more than one call.
+        for i in 0..40 {
+            store.files.insert(format!("docs/file-number-{i:02}.txt"), vec![]);
+        }
+        let n = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 4, buf], &mut page) as usize;
+        assert!(n <= LIST_BYTES && page.0[3000 + n - 1] == b'\n');
+        let lines = page.0[3000..3000 + n].iter().filter(|&&b| b == b'\n').count();
+        let more = call(&mut files, &mut store, 7, SYS_LIST, [BASE, 4 | ((lines as u64) << 16), buf], &mut page);
+        assert!(more > 0);
+        // Not a folder, not there, outside, a buffer it may not write.
+        let mut page = page_with("hello.txt");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 9, buf], &mut page), EISDIR);
+        let mut page = page_with("nothing");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 7, buf], &mut page), ENOENT);
+        let mut page = page_with("docs/..");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 7, buf], &mut page), EINVAL);
+        let mut page = page_with("/");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 1, BASE + 10], &mut page), EFAULT);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_LIST, [BASE, 1 << 32, buf], &mut page), EINVAL);
     }
 
     #[test]

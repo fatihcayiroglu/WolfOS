@@ -41,6 +41,8 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 4 KiB a file |
+| 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
+| 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
 | 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
@@ -84,6 +86,23 @@ The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
 the events dropped so far and the events still waiting. A program that
 ends with a window open has it closed for it.
 
+## C
+
+`user/sdk/c/` is the C SDK (ADR-0353): `crt0.S`, `wolfos.ld`, `wolfos.h`
+(every call wrapped) and `wolfos.c` (terminal output, `memset`, `memcpy`,
+`memcmp`, `strlen`, `malloc`, `free`). Build with GCC as a freestanding
+compiler, as build.rs does:
+
+```
+gcc -std=c11 -Os -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-tree-loop-distribute-patterns \
+    -mgeneral-regs-only -mno-red-zone -I user/sdk/c -c prog.c
+ld -m elf_x86_64 -nostdlib -static -T user/sdk/c/wolfos.ld -o prog.elf crt0.o prog.o wolfos.o
+```
+
+No floating point; code and read-only data fit one page, data and BSS
+another. `user/apps/cinfo.c` is an example.
+
 ## Rules a program lives by
 
 - Memory: the kernel copies to and from a program only through its own
@@ -107,5 +126,5 @@ scene with one list and draws boxes where it is clicked. `user/apps/count.S` sle
 `user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port
 and its client (ADR-0351).
 
-Not yet: a C or Rust runtime, more than one page per ELF segment,
+Not yet: a Rust runtime, floating point, more than one page per ELF segment,
 directory listing, sockets, more than two program windows at once.
