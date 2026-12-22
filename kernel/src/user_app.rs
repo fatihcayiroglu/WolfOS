@@ -48,7 +48,7 @@ use crate::{
     interrupts, kernel_half_shadow, legacy_pit, pmm,
     pmm_frame_batch::FrameSource,
     saved_context_retirement::ContextTicket,
-    user_elf_launch_layout::plan_bounded_with_budget,
+    user_elf_launch_layout::{plan_bounded_with_budget, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES},
     user_elf_page_tables::{OwnedLeafPage, TableBuffers},
     user_args, user_copy,
     user_ring_entry::{self, Ring3Entry},
@@ -88,11 +88,13 @@ static IMAGES: [&[u8]; 11] = [
 /// Processes that can exist at once (ADR-0352): seven frames each at
 /// launch, at most 65 more for a heap.
 pub const MAX: usize = 8;
-/// Layout every built-in program uses (user/hello.ld): text and data
-/// PT_LOADs in one page table, plus the fresh stack page.
-const TABLES: usize = 4;
-const LOADS: usize = 2;
-pub const FRAMES: usize = TABLES + LOADS + 1;
+/// The most frames one launch leases (ADR-0355): the root, PDPT, PD and
+/// one or two page tables, up to `MAX_BOUNDED_LOAD_PAGES` LOAD pages and
+/// the fresh stack page. A program's exact count comes from its ELF; the
+/// built-in assembly programs (user/hello.ld) take seven.
+pub const FRAMES: usize = TWO_PT_TABLE_FRAMES + MAX_LEAVES;
+/// Table frames lead the lease: root, PDPT, PD, then the page tables.
+const MIN_TABLES: usize = 4;
 const ENTRIES: usize = 512;
 const PAGE: u64 = 4096;
 const PRESENT: u64 = 1;
@@ -194,6 +196,8 @@ pub struct Info {
     pub ticks: u64,
     pub syscalls: u64,
     pub frames: usize,
+    /// Frames its launch leased: tables, LOAD pages and the stack.
+    pub leased: usize,
     /// Frames its retirement returned to the PMM (ended processes).
     pub freed: usize,
     /// Heap frames, with their table, freed when it ended (ADR-0350).
@@ -208,6 +212,9 @@ struct Proc {
     info: Info,
     owner: Option<Owner>,
     root: u64,
+    /// Page tables at the head of its lease: four, or five with a second
+    /// page table (ADR-0355).
+    tables: usize,
     /// Pages it mapped at run time (ADR-0350).
     heap: user_heap::Heap,
     /// Registers to resume with; registered as a saved context while the
@@ -449,7 +456,13 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         return Err(Error::NotReady);
     }
     let plan = plan_bounded_with_budget(image).map_err(|_| Error::Image)?;
-    if !plan.frames.matches_exact_lease(TABLES, FRAMES) || plan.frames.load_frames != LOADS {
+    let (table_count, loads, total) = (plan.frames.table_frames, plan.frames.load_frames, plan.frames.total_frames);
+    if !(MIN_TABLES..=TWO_PT_TABLE_FRAMES).contains(&table_count)
+        || !(1..=MAX_BOUNDED_LOAD_PAGES).contains(&loads)
+        || total != table_count + loads + 1
+        || total > FRAMES
+        || !plan.frames.matches_exact_lease(table_count, total)
+    {
         return Err(Error::Image);
     }
     let (boot, _) = Cr3::read();
@@ -458,41 +471,49 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     let slot = (1..256).find(|at| source[*at] == 0).ok_or(Error::NoSlot)?;
     let tx = ElfLaunch::<_, FRAMES, Reserved>::reserve(source_owner(), image, slot)
         .map_err(|_| Error::Memory)?;
+    if tx.leased_frames().len() != total {
+        return Err(rolled_back(tx.abort(), total, Error::Memory));
+    }
     let mut frames = [0u64; FRAMES];
-    frames.copy_from_slice(tx.leased_frames());
-    for frame in frames {
+    frames[..total].copy_from_slice(tx.leased_frames());
+    let frames = &frames[..total];
+    for &frame in frames {
         page::<[u8; PAGE_SIZE]>(hhdm, frame).fill(0);
     }
 
-    let mut loads: [OwnedLeafPage<'_>; LOADS] = core::array::from_fn(|i| OwnedLeafPage {
-        physical_frame: frames[TABLES + i],
-        bytes: page(hhdm, frames[TABLES + i]),
+    // Each LOAD page, in the recipe's order, then the stack, last.
+    let mut leaves: [Option<OwnedLeafPage<'_>>; MAX_BOUNDED_LOAD_PAGES] = core::array::from_fn(|i| {
+        (i < loads).then(|| OwnedLeafPage { physical_frame: frames[table_count + i], bytes: page(hhdm, frames[table_count + i]) })
+    });
+    let mut owned: [OwnedLeafPage<'_>; MAX_BOUNDED_LOAD_PAGES] = core::array::from_fn(|i| {
+        leaves[i].take().unwrap_or_else(|| OwnedLeafPage { physical_frame: 0, bytes: page(hhdm, frames[total - 1]) })
     });
     let mut stack = OwnedLeafPage {
-        physical_frame: frames[FRAMES - 1],
-        bytes: page(hhdm, frames[FRAMES - 1]),
+        physical_frame: frames[total - 1],
+        bytes: page(hhdm, frames[total - 1]),
     };
-    let tx = match tx.stage_payload(&mut loads, &mut stack) {
+    let tx = match tx.stage_payload(&mut owned[..loads], &mut stack) {
         Ok((tx, _)) => tx,
-        Err((tx, _)) => return Err(rolled_back(tx.abort(), Error::Stage)),
+        Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Stage)),
     };
     let mut tables = TableBuffers {
         pml4: page(hhdm, frames[0]),
         pdpt: page(hhdm, frames[1]),
         pd: page(hhdm, frames[2]),
         pt0: page(hhdm, frames[3]),
-        pt1: None,
+        pt1: (table_count == TWO_PT_TABLE_FRAMES).then(|| page(hhdm, frames[4])),
     };
     let tx = match tx.build_tables(&mut tables) {
         Ok(tx) => tx,
-        Err((tx, _)) => return Err(rolled_back(tx.abort(), Error::Tables)),
+        Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Tables)),
     };
 
     // Final admission: every LOAD byte, the zeroed stack, the user PML4
     // entry and a kernel half that CPL3 cannot touch.
     let layout = tx.recipe().launch().layout;
-    let mut requests = [None; LOADS];
-    for (i, request) in requests.iter_mut().enumerate() {
+    let mut requests: [Option<(&crate::elf64_preflight::LoadSegment, u64)>; MAX_BOUNDED_LOAD_PAGES] =
+        [None; MAX_BOUNDED_LOAD_PAGES];
+    for (i, request) in requests.iter_mut().enumerate().take(loads) {
         *request = layout.leaves[i].and_then(|leaf| {
             let segment = layout.image.segments[leaf.source_segment?].as_ref()?;
             Some((segment, leaf.virtual_address))
@@ -503,31 +524,31 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     if root[slot] == 0 {
         root[slot] = user_entry;
     }
-    let admitted = match requests {
-        [Some(text), Some(data)] => {
-            let backings: [&[u8; PAGE_SIZE]; LOADS] =
-                core::array::from_fn(|i| &*page::<[u8; PAGE_SIZE]>(hhdm, frames[TABLES + i]));
-            elf64_page_image::audit_materialized_batch(image, [text, data], backings).is_ok()
-        }
-        _ => false,
+    let admitted = requests[..loads].iter().all(Option::is_some) && {
+        let checked: [(&crate::elf64_preflight::LoadSegment, u64); MAX_BOUNDED_LOAD_PAGES] =
+            core::array::from_fn(|i| requests[i].unwrap_or((requests[0].expect("one LOAD at least").0, 0)));
+        let backings: [&[u8; PAGE_SIZE]; MAX_BOUNDED_LOAD_PAGES] =
+            core::array::from_fn(|i| &*page::<[u8; PAGE_SIZE]>(hhdm, frames[if i < loads { table_count + i } else { total - 1 }]));
+        elf64_page_image::audit_materialized_bounded::<MAX_BOUNDED_LOAD_PAGES>(image, &checked[..loads], &backings[..loads])
+            == Ok(loads)
     };
-    let graft = kernel_half_shadow::graft_kernel_half(source, root, slot, user_entry, &frames);
+    let graft = kernel_half_shadow::graft_kernel_half(source, root, slot, user_entry, frames);
     let admitted = admitted
-        && elf64_page_image::audit_zeroed_stack(page(hhdm, frames[FRAMES - 1])).is_ok()
+        && elf64_page_image::audit_zeroed_stack(page(hhdm, frames[total - 1])).is_ok()
         && root[slot] == user_entry
         && matches!(graft, Ok(count) if count >= 1)
-        && kernel_half_shadow::audit_kernel_half(source, root, slot, user_entry, &frames) == graft
+        && kernel_half_shadow::audit_kernel_half(source, root, slot, user_entry, frames) == graft
         && root[256..].iter().all(|entry| entry & USER == 0)
         && root[..256].iter().filter(|entry| **entry != 0).count() == 1;
     // The audited zero stack page gets the name and arguments at its top.
     let start = if admitted {
-        user_args::place(page(hhdm, frames[FRAMES - 1]), tx.recipe().stack_page(), name.as_str().as_bytes(), args)
+        user_args::place(page(hhdm, frames[total - 1]), tx.recipe().stack_page(), name.as_str().as_bytes(), args)
     } else {
         None
     };
     let Some(start) = start else {
         let error = if admitted { Error::Args } else { Error::Admission };
-        return Err(rolled_back(tx.abort(), error));
+        return Err(rolled_back(tx.abort(), total, error));
     };
     let (user_cs, user_ss, rsp0) = interrupts::ring3_cpu_state();
     let rip = tx.recipe().entry();
@@ -540,7 +561,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         rflags: USER_RFLAGS,
     });
     if contract.is_err() {
-        return Err(rolled_back(tx.abort(), Error::Admission));
+        return Err(rolled_back(tx.abort(), total, Error::Admission));
     }
 
 
@@ -551,9 +572,9 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     // reservations.
     let owner = match unsafe { tx.publish::<1>(pid, boot_cr3) } {
         Ok(owner) => owner,
-        Err((tx, _)) => return Err(rolled_back(tx.abort(), Error::Publish)),
+        Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Publish)),
     };
-    if !owner.matches_process_lease_counted(pid, frames[0], &frames)
+    if !owner.matches_process_lease_counted(pid, frames[0], frames)
         || !owner.matches_trusted_supervisor_root(boot_cr3)
         || owner.leased_frames() != frames
     {
@@ -572,13 +593,15 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             state: State::Ready,
             ticks: 0,
             syscalls: 0,
-            frames: FRAMES,
+            frames: total,
+            leased: total,
             freed: 0,
             heap_freed: 0,
             priority: Priority::Normal,
         },
         owner: Some(owner),
         root: frames[0],
+        tables: table_count,
         // The window hangs from the image's own page directory.
         heap: user_heap::Heap::new(frames[2], rip),
         frame: UserSyscallFrame {
@@ -600,8 +623,8 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
 }
 
 /// Rolling back an unpublished lease must free every frame.
-fn rolled_back(report: crate::pmm_frame_batch::ReleaseReport, error: Error) -> Error {
-    if report.released != FRAMES || report.failed != 0 { Error::Memory } else { error }
+fn rolled_back(report: crate::pmm_frame_batch::ReleaseReport, total: usize, error: Error) -> Error {
+    if report.released != total || report.failed != 0 { Error::Memory } else { error }
 }
 
 /// # Safety
@@ -787,6 +810,11 @@ pub fn answer(pid: u64, value: u64) -> Result<(), Error> {
     })
 }
 
+/// Frames `pid`'s launch leased.
+pub fn leased(pid: u64) -> Option<usize> {
+    without_interrupts(|| live(pid).map(|p| p.info.leased))
+}
+
 /// A process that has not ended.
 fn live(pid: u64) -> Option<&'static mut Proc> {
     table().slots.iter_mut().flatten().find(|p| p.info.pid == pid && !matches!(p.info.state, State::Ended(_)))
@@ -802,18 +830,22 @@ pub fn user_memory(pid: u64, f: impl FnOnce(&mut dyn app_files::UserMemory) -> u
         let Some(proc) = live(pid).filter(|p| p.request.is_some()) else { return app_files::EFAULT };
         let Some(owner) = proc.owner.as_ref() else { return app_files::EFAULT };
         let leased = owner.leased_frames();
-        if leased.len() != FRAMES || leased[0] != proc.root || hhdm == 0 {
+        if leased.len() != proc.info.leased || leased.len() > FRAMES || leased[0] != proc.root || hhdm == 0 {
             return app_files::EFAULT;
         }
         let mut frames = [0u64; FRAMES];
-        frames.copy_from_slice(leased);
-        f(&mut UserPages { root: proc.root, frames, hhdm, heap: &proc.heap })
+        frames[..leased.len()].copy_from_slice(leased);
+        let (count, tables) = (leased.len(), proc.tables);
+        f(&mut UserPages { root: proc.root, frames, count, tables, hhdm, heap: &proc.heap })
     })
 }
 
 struct UserPages<'h> {
     root: u64,
     frames: [u64; FRAMES],
+    /// The lease's length, and how many of it are page tables.
+    count: usize,
+    tables: usize,
     hhdm: u64,
     /// The heap's table and pages are the process's own too.
     heap: &'h user_heap::Heap,
@@ -863,7 +895,7 @@ pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c).map(|()| 0),
             _ => Err(user_heap::Fail::Invalid),
         };
-        proc.info.frames = FRAMES + proc.heap.mapped() + usize::from(proc.heap.table().is_some());
+        proc.info.frames = proc.info.leased + proc.heap.mapped() + usize::from(proc.heap.table().is_some());
         match result {
             Ok(value) => value,
             Err(user_heap::Fail::Invalid) => app_files::EINVAL,
@@ -875,7 +907,7 @@ pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
 impl UserPages<'_> {
     fn table_entry(&self, physical: u64) -> Option<u64> {
         let frame = physical & !(PAGE - 1);
-        if !(self.frames[..TABLES].contains(&frame) || self.heap.table() == Some(frame)) || physical & 7 != 0 {
+        if !(self.frames[..self.tables].contains(&frame) || self.heap.table() == Some(frame)) || physical & 7 != 0 {
             return None;
         }
         // SAFETY: an entry inside one of the process's own page tables,
@@ -885,7 +917,8 @@ impl UserPages<'_> {
 
     fn data(&self, physical: u64) -> Option<*mut u8> {
         let frame = physical & !(PAGE - 1);
-        (self.frames[TABLES..].contains(&frame) || self.heap.owns(frame)).then_some((self.hhdm + physical) as *mut u8)
+        (self.frames[self.tables..self.count].contains(&frame) || self.heap.owns(frame))
+            .then_some((self.hhdm + physical) as *mut u8)
     }
 }
 

@@ -5,7 +5,7 @@ mod elf64_preflight;
 mod user_elf_launch_layout;
 
 use elf64_preflight::{ElfError, PAGE_BYTES, USER_END};
-use user_elf_launch_layout::{plan_static_image, plan_two_pt_image, plan_one_pt_with_budget, plan_two_pt_with_budget, LaunchError, LaunchLeaf};
+use user_elf_launch_layout::{plan_static_image, plan_two_pt_image, plan_one_pt_with_budget, plan_two_pt_with_budget, plan_bounded_with_budget, LaunchError, LaunchLeaf, MAX_BOUNDED_LOAD_PAGES};
 
 fn fixture(text_page: u64, text_pages: u64, data_page: u64, data_pages: u64) -> [u8; 512] {
     let mut elf = [0u8; 512];
@@ -230,4 +230,24 @@ fn invalid_elf_never_produces_a_frame_budget_or_consumes_external_state() {
     assert_eq!(bad[1..], initial[1..]);
     let previous = plan_two_pt_with_budget(&initial).unwrap();
     assert_eq!(previous.frames.total_frames, 8);
+}
+
+#[test]
+fn the_bounded_plan_takes_multi_page_segments_up_to_its_own_limit() {
+    // 12 text pages and 6 data pages: more than the fixed contracts take.
+    assert_eq!(plan_static_image(&fixture(0x401000, 12, 0x40e000, 6)), Err(LaunchError::TooManyLoadPages));
+    let plan = plan_bounded_with_budget(&fixture(0x401000, 12, 0x40e000, 6)).unwrap();
+    assert_eq!(plan.layout.load_pages(), 18);
+    assert_eq!((plan.frames.table_frames, plan.frames.total_frames), (4, 4 + 18 + 1));
+    assert_eq!(plan.layout.stack_page, 0x414000);
+    let leaves: Vec<_> = plan.layout.leaves[..plan.layout.len].iter().flatten().collect();
+    assert!(leaves[..12].iter().all(|l| l.executable && !l.writable));
+    assert!(leaves[12..18].iter().all(|l| l.writable && !l.executable));
+    // The cap holds; the two-table rule too.
+    let at_cap = MAX_BOUNDED_LOAD_PAGES as u64 - 1;
+    assert!(plan_bounded_with_budget(&fixture(0x401000, at_cap, 0x401000 + at_cap * PAGE_BYTES, 1)).is_ok());
+    assert_eq!(
+        plan_bounded_with_budget(&fixture(0x401000, at_cap + 1, 0x401000 + (at_cap + 1) * PAGE_BYTES, 1)),
+        Err(LaunchError::TooManyLoadPages)
+    );
 }

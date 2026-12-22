@@ -200,7 +200,8 @@ impl KernelProcs {
     fn start(&mut self, name: &str, image: &[u8], args: &[u8]) -> Result<u64, &'static str> {
         match user_app::spawn(name, image, HHDM.load(Ordering::Acquire), args) {
             Ok(pid) => {
-                serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={}\n", user_app::FRAMES));
+                let frames = user_app::leased(pid).unwrap_or(0);
+                serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={frames}\n"));
                 Ok(pid)
             }
             Err(error) => {
@@ -350,7 +351,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
-                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == user_app::FRAMES),
+                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),
                 ));
                 desk.process_ended(&info(p))
             }
