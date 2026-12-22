@@ -45,6 +45,8 @@ pub const TITLE_BYTES: usize = 32;
 pub const LIST_BYTES: usize = 4096;
 /// One event record.
 pub const EVENT_BYTES: usize = 16;
+/// The most one copy from a program's memory moves (`user_copy`).
+const COPY: usize = 256;
 
 /// Why the desktop refused a window call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,8 +139,12 @@ fn draw(
         return Err(Refused::Invalid);
     }
     let list = &mut list[..len as usize];
-    if !memory.read(at, list) {
-        return Ok(EFAULT);
+    // A copy from a program moves at most `COPY` bytes at a time.
+    for (n, part) in list.chunks_mut(COPY).enumerate() {
+        let Some(from) = at.checked_add((n * COPY) as u64) else { return Ok(EFAULT) };
+        if !memory.read(from, part) {
+            return Ok(EFAULT);
+        }
     }
     windows.draw(pid, handle, list)
 }
@@ -179,6 +185,10 @@ mod tests {
 
     impl UserMemory for Page {
         fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+            // As the kernel's copies: at most 256 bytes at a time.
+            if dst.len() > COPY {
+                return false;
+            }
             let Some(at) = addr.checked_sub(0x1000).map(|a| a as usize) else { return false };
             match self.0.get(at..at + dst.len()) {
                 Some(src) => {
@@ -253,6 +263,11 @@ mod tests {
         page.0[100..105].copy_from_slice(&[1, 0, 0, 0, 0xff]);
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x1000 + 100, 5], (0, 0)), Answer::Now(1));
         assert_eq!(desk.drawn, [vec![1, 0, 0, 0, 0xff]]);
+        // A long list comes in by parts, whole.
+        let long: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        page.0[1024..2024].copy_from_slice(&long);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x1000 + 1024, 1000], (0, 0)), Answer::Now(1));
+        assert_eq!(desk.drawn[1], long);
         // Another process, a bad address, an oversized list or title.
         assert_eq!(run(&mut desk, &mut page, 6, SYS_WIN_DRAW, [handle, 0x1000, 5], (0, 0)), Answer::Now(EBADF));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x9000, 5], (0, 0)), Answer::Now(EFAULT));
