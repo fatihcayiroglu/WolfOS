@@ -68,7 +68,11 @@ mouse, never writing to serial:
    and exits 0 (ADR-0353, ADR-0354); `run ls docs` (C) and `run rinfo
    wolf` (Rust) run; `install plot` and `run apps/plot.elf` load a C
    program whose segments span pages from WolfFS (ADR-0355): it opens a
-   window, draws a live chart and quits on Q;
+   window, draws a live chart and quits on Q; `run board &` (C) shares a
+   page and `run peek` (Rust) reads it read-only, is refused write
+   access, detaches and exits 0; board takes the grant back and exits 0,
+   and the page goes back at its end (ADR-0357). Every C and Rust program
+   runs at the offset the kernel placed it at (ADR-0358);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -245,6 +249,18 @@ LS_CALLS = len("docs:\n") + 2 + 1
 RINFO_CALLS = len("rinfo: pid 16, args rinfo wolf\n") + 6
 PLOT_CALLS = 1 + 1 + 2 + 1 + len("plot drew 1 frames\n") + 1
 PLOT_WINDOW = "WOLFOS_APP_WINDOW pid=17 handle="
+# `run board &` and `run peek` (ADR-0357): board (C) shares a page it
+# writes a note in; peek (Rust) asks for it on the port "board", attaches
+# it read-only, is refused write access, prints the note, detaches and
+# says it is done; board takes the grant back and exits. Each leaves its
+# window's table to free; the region's one page goes back at board's end.
+SHARE_COMMANDS = (
+    ("r", "u", "n", "spc", "b", "o", "a", "r", "d", "spc", AMP, "ret"),
+    ("r", "u", "n", "spc", "p", "e", "e", "k", "ret"),
+)
+BOARD_CALLS = 10 + len("board: shared with pid 19, revoked\n")
+PEEK_CALLS = 10 + len("peek: write access refused\n")
+SHARED_FREED = "WOLFOS_APP_SHARED_FREED pid=18 frames=1"
 # paint's window (user/apps/paint.S): 240x160, its box colour and its
 # title strip, as RGB.
 PAINT_WINDOW = "WOLFOS_APP_WINDOW pid={pid} handle={handle} width=240 height=160 title=Paint"
@@ -278,10 +294,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=(\d+) pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot) pid=(\d+) frames=(\d+)")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek) pid=(\d+) frames=(\d+)")
 # The assembly programs (user/hello.ld) lease seven frames; C and Rust
 # programs as many as their ELF needs (ADR-0355), all returned at exit.
 ASSEMBLY = {"hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"}
@@ -317,7 +333,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
                        ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11"),
                        ("pingd", "12"), ("ping", "13"), ("cinfo", "14"), ("ls", "15"), ("rinfo", "16"),
-                       ("plot", "17")]
+                       ("plot", "17"), ("board", "18"), ("peek", "19")]
     if not all(spawns) or [m.groups()[:2] for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     leased = {m.group(2): int(m.group(3)) for m in spawns}
@@ -338,7 +354,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     if by_pid["11"].groups()[:4] != (name, str(pid), str(code), str(calls)):
         raise ValueError(f"heap run wrong: {by_pid['11'].group(0)}")
     for pid, name, least in (("14", "cinfo", CINFO_CALLS), ("15", "ls", LS_CALLS), ("16", "rinfo", RINFO_CALLS),
-                             ("17", "plot", PLOT_CALLS), ("12", "pingd", PINGD_CALLS), ("13", "ping", PING_CALLS)):
+                             ("17", "plot", PLOT_CALLS), ("12", "pingd", PINGD_CALLS), ("13", "ping", PING_CALLS),
+                             ("18", "board", BOARD_CALLS), ("19", "peek", PEEK_CALLS)):
         match = by_pid[pid]
         if match.groups()[:3] != (name, pid, "0") or int(match.group(4)) < least:
             raise ValueError(f"{name} run wrong: {match.group(0)}")
@@ -353,10 +370,22 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     ping_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=ping ")]
     if [rows[i] for i in closed] != [PORTS_CLOSED] or closed[0] > ping_exit[0]:
         raise ValueError(f"expected ping's one port closed for it, before its exit, got {[rows[i] for i in closed]}")
-    freed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_HEAP_FREED ")]
-    heap_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=heap ")]
-    if [rows[i] for i in freed] != [HEAP_FREED] or freed[0] > heap_exit[0]:
-        raise ValueError(f"expected heap's 34 frames freed once, before its exit, got {[rows[i] for i in freed]}")
+    # Heap frames go back before the exit they belong to: heap's 34, the
+    # window table board and peek attached the region through, and any
+    # pages the C and Rust runtimes mapped.
+    exit_at = {m.group(2): i for i, m in ((i, APP_EXIT.fullmatch(row)) for i, row in enumerate(rows)) if m}
+    freed = {}
+    for i, row in enumerate(rows):
+        if row.startswith("WOLFOS_APP_HEAP_FREED "):
+            match = re.fullmatch(r"WOLFOS_APP_HEAP_FREED pid=(\d+) frames=(\d+)", row)
+            if not match or match.group(1) in freed or i > exit_at.get(match.group(1), -1) or int(match.group(2)) < 1:
+                raise ValueError(f"heap frames freed out of place: {row}")
+            freed[match.group(1)] = int(match.group(2))
+    if freed.get("11") != 34 or freed.get("18") != 1 or freed.get("19") != 1 or not set(freed) <= {"11", "14", "15", "16", "17", "18", "19"}:
+        raise ValueError(f"expected heap's 34 frames and board's and peek's window tables freed, got {freed}")
+    shared = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SHARED_FREED ")]
+    if [rows[i] for i in shared] != [SHARED_FREED] or shared[0] > exit_at["18"] or shared[0] < exit_at["19"]:
+        raise ValueError(f"expected board's shared page freed at its end, after peek's, got {[rows[i] for i in shared]}")
     if int(exits[3].group(5)) < 1:
         raise ValueError("spin was never preempted by the clock")
     pid, error, rip = faults[0].groups()
@@ -385,7 +414,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"note saved data/note/note.txt in its own folder, {windows}, "
             f"heap mapped, protected and unmapped pages and its last 34 frames went back, "
             f"ping found pingd's port by name and got its pong, cinfo and ls ran in C, rinfo in Rust, "
-            f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed")
+            f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed, "
+            f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back")
 
 
 def check_paint(rows: list[str], exits: list[re.Match]) -> str:
@@ -665,6 +695,9 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_WINDOW app=9 state=open",
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        # board in the background, then peek.
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
@@ -1271,6 +1304,15 @@ def main() -> int:
             qmp.keys("q")
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=plot ", deadline, start=begin)
             print("PASS: plot, multi-page C program loaded from WolfFS, drew its window and quit")
+            begin = len(output)
+            qmp.keys(*SHARE_COMMANDS[0])
+            wait_for(proc, output, b"WOLFOS_APP_SPAWN name=board ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=run\r\n", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*SHARE_COMMANDS[1])
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=peek ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=board ", deadline, start=begin)
+            print("PASS: peek (Rust) read board's (C) shared page read-only and both exited")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

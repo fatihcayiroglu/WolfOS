@@ -17,6 +17,12 @@ C and Rust programs link with `user/sdk/c/wolfos.ld`: text from
 pages, up to 30 LOAD pages in all (ADR-0355); the kernel leases exactly
 the frames a program needs and frees them all when it ends.
 
+The kernel places a program at an offset of its choosing and relocates
+nothing (ADR-0358). Code must address everything relative to RIP: C with
+`-fPIE -fvisibility=hidden`, Rust with `-C relocation-model=pie`. build.rs
+lists the data words that hold addresses and the start-up code adjusts
+them; the build fails on any other absolute relocation.
+
 ## Entry
 
 - RDI = argc (the program's name counts), RSI = argv: argc pointers to
@@ -51,6 +57,10 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
+| 43 | SHM_CREATE | count 1 to 16 | a region id, owned by this program (ADR-0357) |
+| 44 | SHM_GRANT | region, pid, prot | 0; only the owner; PROT_READ, PROT_READ \| PROT_WRITE, or 0 to take it back (detaching it at once) |
+| 45 | SHM_ATTACH | region, prot | the address it is attached at in the heap window; -EACCES beyond the grant |
+| 46 | SHM_DETACH | address | 0 |
 | 50 | PORT_CREATE | name, length 0 to 16 | a port only this program receives on; length 0: unlisted |
 | 51 | PORT_LOOKUP | name, length | the named port, or -ENOENT |
 | 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
@@ -112,10 +122,10 @@ ends with a window open has it closed for it.
 build.rs does:
 
 ```
-gcc -std=c11 -Os -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
+gcc -std=c11 -Os -ffreestanding -fno-builtin -fPIE -fvisibility=hidden -fno-stack-protector \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-tree-loop-distribute-patterns \
     -mgeneral-regs-only -mno-red-zone -I user/sdk/c -c prog.c
-ld -m elf_x86_64 -nostdlib -static -T user/sdk/c/wolfos.ld -o prog.elf crt0.o prog.o wolfos.o
+ld -m elf_x86_64 -nostdlib -static -T user/sdk/c/wolfos.ld -o prog.elf crt0.o prog.o wolfos.o relocs.o
 ```
 
 No floating point. Examples: `user/apps/cinfo.c` (the calls a program
@@ -125,18 +135,23 @@ chart in its own window, redrawn on a timer, Space pauses, Q quits).
 ## Rust
 
 `user/sdk/rust/wolfos.rs` is the `wolfos` crate (ADR-0356), `no_std`:
-`print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, `Window`,
+`print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, the port
+calls, the shared-memory calls, `Window`,
 `Event`, `Gfx`, `Args`, and `entry!(main)` for `_start` and the panic
 handler. Build it and a program as build.rs does:
 
 ```
 rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
-    -C code-model=small -C relocation-model=static --crate-type rlib --crate-name wolfos \
+    -C code-model=small -C relocation-model=pie --crate-type rlib --crate-name wolfos \
     -o libwolfos.rlib user/sdk/rust/wolfos.rs
 rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
-    -C code-model=small -C relocation-model=static -C link-arg=-Tuser/sdk/c/wolfos.ld \
-    --extern wolfos=libwolfos.rlib -o prog.elf prog.rs
+    -C code-model=small -C relocation-model=pie -C link-arg=-Tuser/sdk/c/wolfos.ld \
+    -C link-arg=--no-pie -C link-arg=relocs.o --extern wolfos=libwolfos.rlib -o prog.elf prog.rs
 ```
+
+`relocs.o` is the relocation table build.rs makes for each program
+(`link_movable`): link once with `--emit-relocs`, list the words, link
+again with the table.
 
 `user/apps/rinfo.rs` is an example.
 
@@ -158,6 +173,9 @@ rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort 
 arguments) use the include; `user/apps/paint.S` opens a window, draws its
 scene with one list and draws boxes where it is clicked. `user/apps/count.S` sleeps between lines;
 `user/apps/spin.S` never makes a call and is still preempted.
+
+`user/apps/board.c` shares a page and `user/apps/peek.rs` reads it
+(ADR-0357).
 
 `user/apps/heap.S` maps, protects and unmaps pages (ADR-0350);
 `user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port

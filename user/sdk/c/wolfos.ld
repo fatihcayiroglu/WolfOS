@@ -14,8 +14,12 @@ SECTIONS {
     .text : { *(.text.start) *(.text*) *(.rodata*) } :text
     . = ALIGN(0x1000);
     .data : { *(.data*) } :data
+    /* Addresses the linker resolved for calls and loads through the GOT,
+     * then the start-up code's relocation table (ADR-0358). */
+    .got : { *(.got) *(.got.plt) } :data
+    .wolfos_relocs : { *(.wolfos_relocs) } :data
     .bss (NOLOAD) : { *(.bss*) *(COMMON) } :data
     . = ALIGN(0x1000);
     ASSERT(. <= 0x401000 + 29 * 0x1000, "a program takes at most 29 pages of code and data")
-    /DISCARD/ : { *(.note*) *(.comment*) *(.eh_frame*) *(.got*) *(.plt*) *(.rela*) }
+    /DISCARD/ : { *(.note*) *(.comment*) *(.eh_frame*) *(.plt*) *(.rela*) }
 }

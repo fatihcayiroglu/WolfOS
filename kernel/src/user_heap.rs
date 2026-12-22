@@ -12,6 +12,11 @@
 //! - A process has at most `QUOTA` pages; the frames are recorded here,
 //!   not read back from the tables, and all go back when it ends.
 //!
+//! - Pages of a shared region (ADR-0357) may be attached into the window:
+//!   they count against the quota and are guarded like any region, but
+//!   they are borrowed. Only a detach takes them out, MEM_UNMAP and
+//!   MEM_PROTECT refuse them, and the heap never frees their frames.
+//!
 //! Pure: the page tables and frames are reached through [`Frames`]. The
 //! caller changes tables only while the process is not running; its next
 //! CR3 load flushes every translation (PCID off, user leaves not global).
@@ -77,6 +82,8 @@ pub struct Heap {
     table: u64,
     /// The frame behind each window page, 0 if none.
     pages: [u64; WINDOW_PAGES],
+    /// Which window pages are borrowed from a shared region, a bit each.
+    borrowed: [u64; WINDOW_PAGES / 64],
     mapped: usize,
 }
 
@@ -84,7 +91,7 @@ impl Heap {
     /// A heap for a process whose image's page directory is `directory`
     /// and whose image starts at `image` (any address in its 1 GiB).
     pub const fn new(directory: u64, image: u64) -> Self {
-        Self { directory, base: (image & !((1 << 30) - 1)) + WINDOW_OFFSET, table: 0, pages: [0; WINDOW_PAGES], mapped: 0 }
+        Self { directory, base: (image & !((1 << 30) - 1)) + WINDOW_OFFSET, table: 0, pages: [0; WINDOW_PAGES], borrowed: [0; WINDOW_PAGES / 64], mapped: 0 }
     }
 
     pub const fn mapped(&self) -> usize {
@@ -108,10 +115,27 @@ impl Heap {
         if count == 0 || count > MAX_MAP {
             return Err(Fail::Invalid);
         }
+        let first = self.room(frames, count)?;
+        for at in first..first + count {
+            let Some(frame) = frames.allocate() else {
+                // Undo this call's pages; earlier regions stay.
+                self.unmap_pages(frames, first, at - first);
+                return Err(Fail::NoMemory);
+            };
+            self.pages[at] = frame;
+            self.mapped += 1;
+            frames.write(self.table, at, frame | leaf);
+        }
+        Ok(self.base + first as u64 * PAGE)
+    }
+
+    /// Where `count` pages fit: a free run with a free page on each side
+    /// (or the window's edge), within the quota, with the window's table
+    /// in place.
+    fn room(&mut self, frames: &mut dyn Frames, count: usize) -> Result<usize, Fail> {
         if self.mapped + count > QUOTA {
             return Err(Fail::NoMemory);
         }
-        // A free run with a free page on each side (or the window's edge).
         let free = |i: usize| self.pages[i] == 0;
         let first = (0..=WINDOW_PAGES - count)
             .find(|&at| {
@@ -126,17 +150,44 @@ impl Heap {
             frames.write(self.directory, WINDOW_INDEX, table | PRESENT | WRITE | USER);
             self.table = table;
         }
-        for at in first..first + count {
-            let Some(frame) = frames.allocate() else {
-                // Undo this call's pages; earlier regions stay.
-                self.unmap_pages(frames, first, at - first);
-                return Err(Fail::NoMemory);
-            };
+        Ok(first)
+    }
+
+    fn is_borrowed(&self, at: usize) -> bool {
+        self.borrowed[at / 64] & (1 << (at % 64)) != 0
+    }
+
+    fn set_borrowed(&mut self, at: usize, on: bool) {
+        if on {
+            self.borrowed[at / 64] |= 1 << (at % 64);
+        } else {
+            self.borrowed[at / 64] &= !(1 << (at % 64));
+        }
+    }
+
+    /// Attach a shared region's `shared` frames with `prot`: their first
+    /// address. The frames stay the region's; nothing here frees them.
+    pub fn attach(&mut self, frames: &mut dyn Frames, shared: &[u64], prot: u64) -> Result<u64, Fail> {
+        let leaf = leaf_flags(prot)?;
+        let count = shared.len();
+        if count == 0 || count > MAX_MAP || shared.iter().any(|&f| f == 0 || f % PAGE != 0) {
+            return Err(Fail::Invalid);
+        }
+        let first = self.room(frames, count)?;
+        for (at, &frame) in (first..first + count).zip(shared) {
             self.pages[at] = frame;
+            self.set_borrowed(at, true);
             self.mapped += 1;
             frames.write(self.table, at, frame | leaf);
         }
         Ok(self.base + first as u64 * PAGE)
+    }
+
+    /// Take out `count` borrowed pages from `addr`, freeing none of them.
+    pub fn detach(&mut self, frames: &mut dyn Frames, addr: u64, count: u64) -> Result<(), Fail> {
+        let (first, count) = self.range(addr, count, true)?;
+        self.unmap_pages(frames, first, count);
+        Ok(())
     }
 
     /// Unmap `count` pages from `addr`; every one must be mapped.
@@ -159,7 +210,7 @@ impl Heap {
     /// The process ended: every page and the table go back, and the
     /// directory entry is cleared. How many frames were freed.
     pub fn release(&mut self, frames: &mut dyn Frames) -> usize {
-        let pages = self.mapped;
+        let pages = self.mapped - (0..WINDOW_PAGES).filter(|&at| self.is_borrowed(at)).count();
         self.unmap_pages(frames, 0, WINDOW_PAGES);
         if self.table == 0 {
             return pages;
@@ -170,14 +221,21 @@ impl Heap {
         pages + 1
     }
 
+    /// The program's own mapped pages from `addr`: never borrowed ones.
     fn mapped_range(&self, addr: u64, count: u64) -> Result<(usize, usize), Fail> {
+        self.range(addr, count, false)
+    }
+
+    fn range(&self, addr: u64, count: u64, borrowed: bool) -> Result<(usize, usize), Fail> {
         let offset = addr.checked_sub(self.base).ok_or(Fail::Invalid)?;
         if offset % PAGE != 0 || count == 0 || count > WINDOW_PAGES as u64 {
             return Err(Fail::Invalid);
         }
         let first = (offset / PAGE) as usize;
         let count = count as usize;
-        if first + count > WINDOW_PAGES || !(first..first + count).all(|at| self.pages[at] != 0) {
+        if first + count > WINDOW_PAGES
+            || !(first..first + count).all(|at| self.pages[at] != 0 && self.is_borrowed(at) == borrowed)
+        {
             return Err(Fail::Invalid);
         }
         Ok((first, count))
@@ -188,7 +246,11 @@ impl Heap {
             let frame = core::mem::take(&mut self.pages[at]);
             if frame != 0 {
                 frames.write(self.table, at, 0);
-                frames.free(frame);
+                if self.is_borrowed(at) {
+                    self.set_borrowed(at, false);
+                } else {
+                    frames.free(frame);
+                }
                 self.mapped -= 1;
             }
         }
@@ -335,6 +397,34 @@ mod tests {
         assert_eq!(m.live.len(), 1, "only the table stays");
         assert_eq!(heap.release(&mut m), 1);
         assert!(m.live.is_empty());
+    }
+
+    #[test]
+    fn borrowed_pages_are_guarded_never_freed_and_only_detached() {
+        let mut m = memory(100);
+        let shared = [m.allocate().unwrap(), m.allocate().unwrap()];
+        let mut heap = Heap::new(DIRECTORY, IMAGE);
+        let own = heap.map(&mut m, 1, PROT_READ | PROT_WRITE).unwrap();
+        let at = heap.attach(&mut m, &shared, PROT_READ).unwrap();
+        assert_eq!(at, own + 2 * PAGE, "a guard page between them");
+        let table = heap.table().unwrap();
+        assert_eq!(m.read(table, 2), shared[0] | PRESENT | USER | NX);
+        assert_eq!(heap.mapped(), 3);
+        // A read-only attachment can't be made writable, unmapped (which
+        // would free the region's frames) or mixed with the heap's own.
+        assert_eq!(heap.protect(&mut m, at, 2, PROT_READ | PROT_WRITE), Err(Fail::Invalid));
+        assert_eq!(heap.unmap(&mut m, at, 1), Err(Fail::Invalid));
+        assert_eq!(heap.detach(&mut m, own, 1), Err(Fail::Invalid));
+        for bad in [&[][..], &[0][..], &[shared[0] + 1][..]] {
+            assert_eq!(heap.attach(&mut m, bad, PROT_READ), Err(Fail::Invalid));
+        }
+        heap.detach(&mut m, at, 2).unwrap();
+        assert_eq!(m.read(table, 2), 0);
+        assert!(m.live.contains(&shared[0]) && m.live.contains(&shared[1]), "the region keeps its frames");
+        // Attached again, an end frees the heap's own page and table only.
+        heap.attach(&mut m, &shared, PROT_READ | PROT_WRITE).unwrap();
+        assert_eq!(heap.release(&mut m), 2);
+        assert_eq!(m.live, shared.to_vec());
     }
 
     #[test]

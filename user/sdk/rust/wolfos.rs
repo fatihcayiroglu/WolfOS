@@ -39,6 +39,10 @@ pub mod sys {
     pub const PORT_SEND: u64 = 52;
     pub const PORT_RECEIVE: u64 = 53;
     pub const PORT_CLOSE: u64 = 54;
+    pub const SHM_CREATE: u64 = 43;
+    pub const SHM_GRANT: u64 = 44;
+    pub const SHM_ATTACH: u64 = 45;
+    pub const SHM_DETACH: u64 = 46;
 }
 
 /// A system call: the result, or a negative errno.
@@ -129,6 +133,49 @@ pub fn map(pages: u64, writable: bool) -> Result<*mut u8, u64> {
 }
 pub fn unmap(at: *mut u8, pages: u64) -> Result<(), u64> {
     check(call(sys::MEM_UNMAP, at as u64, pages, 0)).map(|_| ())
+}
+
+/// Message ports (ADR-0351): create (an empty name is unlisted), look up,
+/// send, and receive with a timeout in ticks: the sender's pid and the
+/// message's length, written into `message`.
+pub fn port_create(name: &str) -> Result<u64, u64> {
+    check(call(sys::PORT_CREATE, name.as_ptr() as u64, name.len() as u64, 0))
+}
+pub fn port_lookup(name: &str) -> Result<u64, u64> {
+    check(call(sys::PORT_LOOKUP, name.as_ptr() as u64, name.len() as u64, 0))
+}
+pub fn port_send(port: u64, message: &[u8]) -> Result<(), u64> {
+    check(call(sys::PORT_SEND, port, message.as_ptr() as u64, message.len() as u64)).map(|_| ())
+}
+pub fn port_receive(port: u64, message: &mut [u8; 64], timeout: u64) -> Result<Option<(u64, usize)>, u64> {
+    let mut record = [0u8; 80];
+    if check(call(sys::PORT_RECEIVE, port, record.as_mut_ptr() as u64, timeout))? == 0 {
+        return Ok(None);
+    }
+    let word = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap_or([0; 8]));
+    let len = (word(8) as usize).min(64);
+    message[..len].copy_from_slice(&record[16..16 + len]);
+    Ok(Some((word(0), len)))
+}
+pub fn port_close(port: u64) -> Result<(), u64> {
+    check(call(sys::PORT_CLOSE, port, 0, 0)).map(|_| ())
+}
+
+/// Shared memory (ADR-0357): the owner creates a region, grants other
+/// processes read or read-write use (or takes it back), and any process
+/// it may use attaches it into its own window.
+pub fn shm_create(pages: u64) -> Result<u64, u64> {
+    check(call(sys::SHM_CREATE, pages, 0, 0))
+}
+pub fn shm_grant(region: u64, pid: u64, writable: Option<bool>) -> Result<(), u64> {
+    let prot = match writable { None => 0, Some(false) => 1, Some(true) => 3 };
+    check(call(sys::SHM_GRANT, region, pid, prot)).map(|_| ())
+}
+pub fn shm_attach(region: u64, writable: bool) -> Result<*mut u8, u64> {
+    check(call(sys::SHM_ATTACH, region, if writable { 3 } else { 1 }, 0)).map(|a| a as *mut u8)
+}
+pub fn shm_detach(at: *mut u8) -> Result<(), u64> {
+    check(call(sys::SHM_DETACH, at as u64, 0, 0)).map(|_| ())
 }
 
 /// A window of the program's own (ADR-0349).
@@ -251,6 +298,23 @@ macro_rules! entry {
             ".section .text.start, \"ax\"",
             ".global _start",
             "_start:",
+            // The kernel places the program at an offset of its choosing
+            // and relocates nothing (ADR-0358): add that offset to each
+            // data word build.rs listed. RDI and RSI are kept.
+            "    lea rbx, [rip + _start]",
+            "    sub rbx, [rip + __wolfos_link_start]",
+            "    jz 2f",
+            "    lea rcx, [rip + __wolfos_relocs]",
+            "    mov rdx, [rcx]",
+            "1:",
+            "    test rdx, rdx",
+            "    jz 2f",
+            "    add rcx, 8",
+            "    mov rax, [rcx]",
+            "    add [rax + rbx], rbx",
+            "    dec rdx",
+            "    jmp 1b",
+            "2:",
             "    xor ebp, ebp",
             "    and rsp, -16",
             "    call {start}",

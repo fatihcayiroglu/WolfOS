@@ -23,6 +23,7 @@ enum {
     SYS_CREATE = 24, SYS_WRITE = 25, SYS_SEEK = 26, SYS_LIST = 27,
     SYS_WIN_CREATE = 30, SYS_WIN_DRAW = 31, SYS_WIN_EVENT = 32, SYS_WIN_DESTROY = 33,
     SYS_MEM_MAP = 40, SYS_MEM_UNMAP = 41, SYS_MEM_PROTECT = 42,
+    SYS_SHM_CREATE = 43, SYS_SHM_GRANT = 44, SYS_SHM_ATTACH = 45, SYS_SHM_DETACH = 46,
     SYS_PORT_CREATE = 50, SYS_PORT_LOOKUP = 51, SYS_PORT_SEND = 52,
     SYS_PORT_RECEIVE = 53, SYS_PORT_CLOSE = 54,
 };
@@ -76,6 +77,13 @@ static inline i64 wolf_list(const char *path, size_t len, u64 first, char *buf25
 static inline i64 wolf_map(u64 pages, u64 prot) { return wolf_call(SYS_MEM_MAP, pages, prot, 0); }
 static inline i64 wolf_unmap(void *at, u64 pages) { return wolf_call(SYS_MEM_UNMAP, (u64)at, pages, 0); }
 static inline i64 wolf_protect(void *at, u64 pages, u64 prot) { return wolf_call(SYS_MEM_PROTECT, (u64)at, pages, prot); }
+/* Shared memory (ADR-0357): the owner creates a region and grants other
+ * processes PROT_READ or PROT_READ | PROT_WRITE (0 takes it back); a
+ * process attaches what it was granted into its own heap window. */
+static inline i64 wolf_shm_create(u64 pages) { return wolf_call(SYS_SHM_CREATE, pages, 0, 0); }
+static inline i64 wolf_shm_grant(i64 region, u64 pid, u64 prot) { return wolf_call(SYS_SHM_GRANT, (u64)region, pid, prot); }
+static inline i64 wolf_shm_attach(i64 region, u64 prot) { return wolf_call(SYS_SHM_ATTACH, (u64)region, prot, 0); }
+static inline i64 wolf_shm_detach(void *at) { return wolf_call(SYS_SHM_DETACH, (u64)at, 0, 0); }
 
 /* Windows (ADR-0349) and message ports (ADR-0351). */
 static inline i64 wolf_win_create(u32 w, u32 h, const char *title, size_t len) {

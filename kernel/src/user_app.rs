@@ -40,7 +40,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
-    app_files, ipc_ports, user_heap, win_calls,
+    app_files, ipc_ports, shared_memory, user_heap, win_calls,
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 14] = [
+pub static PROGRAMS: [(&str, &str); 16] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -71,10 +71,12 @@ pub static PROGRAMS: [(&str, &str); 14] = [
     ("ls", "lists a folder: ls [PATH] (C)"),
     ("plot", "a live chart in a window (C)"),
     ("rinfo", "the system as a program sees it (Rust)"),
+    ("board", "shares a page with whoever asks (C)"),
+    ("peek", "reads board's page, read-only (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 14] = [
+static IMAGES: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -89,6 +91,8 @@ static IMAGES: [&[u8]; 14] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ls.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-plot.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-rinfo.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-board.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -208,6 +212,9 @@ pub struct Info {
     pub freed: usize,
     /// Heap frames, with their table, freed when it ended (ADR-0350).
     pub heap_freed: usize,
+    /// Shared-region frames its end let go (ADR-0357): of regions no one
+    /// could reach any more.
+    pub shared_freed: usize,
     /// Slices it runs in a row each round (ADR-0346).
     pub priority: Priority,
 }
@@ -262,6 +269,8 @@ struct Table {
     entered: u64,
     /// The HHDM offset the launches used.
     hhdm: u64,
+    /// Memory shared between processes (ADR-0357).
+    regions: shared_memory::Regions,
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -280,6 +289,7 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     leave: None,
     entered: 0,
     hhdm: 0,
+    regions: shared_memory::Regions::new(),
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -603,6 +613,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             leased: total,
             freed: 0,
             heap_freed: 0,
+            shared_freed: 0,
             priority: Priority::Normal,
         },
         owner: Some(owner),
@@ -762,7 +773,11 @@ fn end(index: usize, exit: Exit) -> bool {
     }
     // Retired: no CPU can load the root, so the heap's pages and table go
     // back now, while the page directory they hang from is still owned.
-    proc.info.heap_freed = proc.heap.release(&mut HeapFrames { hhdm: t.hhdm });
+    let frames = &mut HeapFrames { hhdm: t.hhdm };
+    proc.info.heap_freed = proc.heap.release(frames);
+    // Its window no longer holds any shared page: its attachments and
+    // grants go, and so does any region no one can reach now.
+    proc.info.shared_freed = t.regions.ended(frames, proc.info.pid);
     // SAFETY: the only CPU that loaded the root has restored the boot CR3
     // and acknowledged it; that load flushed the root's non-global
     // translations; no saved context, queue or device refers to it.
@@ -880,12 +895,76 @@ impl user_heap::Frames for HeapFrames {
     }
 }
 
+/// Live processes' windows, for a grant taken back (ADR-0357).
+struct Spaces<'a>(&'a mut [Option<Proc>; MAX]);
+
+impl shared_memory::Spaces for Spaces<'_> {
+    fn heap(&mut self, pid: u64) -> Option<&mut user_heap::Heap> {
+        self.0
+            .iter_mut()
+            .flatten()
+            .find(|p| p.info.pid == pid && p.owner.is_some() && !matches!(p.info.state, State::Ended(_)))
+            .map(|p| &mut p.heap)
+    }
+}
+
+/// What every live process holds: its lease and its window.
+fn recount(slots: &mut [Option<Proc>; MAX]) {
+    for p in slots.iter_mut().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
+        p.info.frames = p.info.leased + p.heap.mapped() + usize::from(p.heap.table().is_some());
+    }
+}
+
+/// Serve `pid`'s waiting shared-memory call (ADR-0357): SHM_CREATE(count),
+/// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot) or
+/// SHM_DETACH(address). No process is running while the desktop serves
+/// calls, so a changed window is seen from its process's next slice on:
+/// that CR3 load flushes its translations.
+fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
+    let t = table();
+    let Some(index) = t.slots.iter().position(|p| {
+        p.as_ref().is_some_and(|p| {
+            p.info.pid == pid && p.request.is_some() && p.owner.is_some() && !matches!(p.info.state, State::Ended(_))
+        })
+    }) else {
+        return app_files::EFAULT;
+    };
+    if t.hhdm == 0 {
+        return app_files::EFAULT;
+    }
+    let frames = &mut HeapFrames { hhdm: t.hhdm };
+    let [a, b, c] = args;
+    let result = match number {
+        shared_memory::SYS_SHM_CREATE if b == 0 && c == 0 => t.regions.create(frames, pid, a),
+        shared_memory::SYS_SHM_GRANT => t.regions.grant(frames, &mut Spaces(&mut t.slots), pid, a, b, c).map(|()| 0),
+        shared_memory::SYS_SHM_ATTACH | shared_memory::SYS_SHM_DETACH => match t.slots[index].as_mut() {
+            Some(proc) if number == shared_memory::SYS_SHM_ATTACH && c == 0 => {
+                t.regions.attach(frames, &mut proc.heap, pid, a, b)
+            }
+            Some(proc) if b == 0 && c == 0 => t.regions.detach(frames, &mut proc.heap, pid, a).map(|_| 0),
+            _ => Err(shared_memory::Fail::Invalid),
+        },
+        _ => Err(shared_memory::Fail::Invalid),
+    };
+    recount(&mut t.slots);
+    match result {
+        Ok(value) => value,
+        Err(shared_memory::Fail::Invalid) => app_files::EINVAL,
+        Err(shared_memory::Fail::Denied) => app_files::EACCES,
+        Err(shared_memory::Fail::NoMemory) => app_files::ENOMEM,
+        Err(shared_memory::Fail::Busy) => ipc_ports::EEXIST,
+    }
+}
+
 /// Serve `pid`'s waiting heap call (ADR-0350): MEM_MAP(count, prot),
-/// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot). The process
-/// is not running, so the change is seen from its next slice on: that
-/// CR3 load flushes its translations.
+/// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot), or a shared
+/// memory call (ADR-0357). The process is not running, so the change is
+/// seen from its next slice on: that CR3 load flushes its translations.
 pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
     without_interrupts(|| {
+        if shared_memory::is_shared_call(number) {
+            return shared_call(pid, number, args);
+        }
         let hhdm = table().hhdm;
         let Some(proc) = live(pid).filter(|p| p.request.is_some() && p.owner.is_some()) else {
             return app_files::EFAULT;
@@ -1061,6 +1140,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
         | app_files::SYS_SEEK | app_files::SYS_LIST
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
+        | shared_memory::SYS_SHM_CREATE..=shared_memory::SYS_SHM_DETACH
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
             let request = Request {
                 pid: proc.info.pid,

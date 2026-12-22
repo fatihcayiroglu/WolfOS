@@ -5,6 +5,23 @@
 .section .text.start
 .global _start
 _start:
+    # The kernel places the program at an offset of its choosing and
+    # relocates nothing (ADR-0358): add that offset to each data word
+    # build.rs listed, before any code reads one. RDI and RSI are kept.
+    lea rbx, [rip + _start]
+    sub rbx, [rip + __wolfos_link_start]
+    jz 2f
+    lea rcx, [rip + __wolfos_relocs]
+    mov rdx, [rcx]
+1:
+    test rdx, rdx
+    jz 2f
+    add rcx, 8
+    mov rax, [rcx]
+    add [rax + rbx], rbx
+    dec rdx
+    jmp 1b
+2:
     xor ebp, ebp
     and rsp, -16
     call main

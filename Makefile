@@ -1568,6 +1568,8 @@ test:
 	$(OUT)/user_heap_tests
 	rustc --edition=2024 --test kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
 	$(OUT)/ipc_ports_tests --skip app_files::
+	rustc --edition=2024 --test kernel/src/shared_memory.rs -o $(OUT)/shared_memory_tests
+	$(OUT)/shared_memory_tests --skip user_heap::
 	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
 	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests

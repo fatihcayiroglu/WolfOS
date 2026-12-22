@@ -294,6 +294,9 @@ mod user_heap;
 // Message ports between desktop programs (ADR-0351).
 #[cfg(wolfos_desktop)]
 mod ipc_ports;
+// Memory shared between desktop programs (ADR-0357).
+#[cfg(wolfos_desktop)]
+mod shared_memory;
 // A desktop program's argc and argv on its stack (ADR-0344).
 #[cfg(wolfos_desktop)]
 mod user_args;
