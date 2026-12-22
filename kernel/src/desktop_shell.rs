@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run",
+    b"run", b"ps", b"kill", b"install", b"disk", b"disk format",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -72,56 +72,103 @@ pub enum Action {
     Edit,
     /// Switch the terminal's keyboard layout.
     Layout(KeyLayout),
-    /// Start `Shell::program_name` in Ring 3, then show
-    /// [`Shell::finish_run`]; the prompt waits until then.
-    Run,
+    /// A foreground process runs; the prompt waits for
+    /// [`Shell::ended`] to report it.
+    Wait,
 }
 
-/// Program output the shell keeps from one run.
-pub const RUN_OUTPUT: usize = 256;
-
-/// How a Ring 3 program run ended (ADR-0340).
+/// How a Ring 3 process ended (ADR-0340, ADR-0341).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunEnd {
-    /// The program exited with this status.
+    /// It exited with this status.
     Exited(u32),
-    /// The CPU raised this exception while the program ran.
+    /// The CPU raised this exception while it ran.
     Fault { vector: u8, rip: u64 },
-    /// It used up its system-call budget.
-    Budget,
-    /// A trap frame that was not the program's.
+    /// It was ended from the desktop.
+    Killed,
+    /// A trap frame that was not its own.
     BadFrame,
-    /// It never started.
-    Refused(&'static str),
 }
 
-/// One finished run, as the kernel hands it to the shell.
+/// Where a process stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ran {
+pub enum ProcState {
+    Ready,
+    Sleeping,
+    Ended(RunEnd),
+}
+
+/// A process's name: a program's, or the file it was loaded from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcName {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+impl ProcName {
+    /// `name`, cut to 16 bytes at a character boundary.
+    pub fn new(name: &str) -> Self {
+        let mut len = name.len().min(16);
+        while !name.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut bytes = [0; 16];
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Self { bytes, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("?")
+    }
+}
+
+/// One process, as `ps`, WolfMonitor and the end report show it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcInfo {
     pub pid: u64,
-    pub end: RunEnd,
-    pub output: [u8; RUN_OUTPUT],
-    pub len: usize,
-    pub truncated: bool,
-    pub syscalls: u32,
-    /// Frames the run used, all returned to the allocator.
+    pub name: ProcName,
+    pub state: ProcState,
+    /// Clock ticks (10 ms) it ran at CPL3.
+    pub ticks: u64,
+    pub syscalls: u64,
+    /// Frames it holds, or, once ended, the frames it gave back.
     pub frames: usize,
 }
 
-impl Ran {
-    pub const fn refused(why: &'static str) -> Self {
-        Self {
-            pid: 0, end: RunEnd::Refused(why), output: [0; RUN_OUTPUT], len: 0,
-            truncated: false, syscalls: 0, frames: 0,
-        }
+/// The kernel's processes, as the shell and the desk use them.
+pub trait Processes {
+    /// Start the named built-in program; its pid.
+    fn spawn(&mut self, name: &str) -> Result<u64, &'static str>;
+    /// Start the ELF file at `path` on `volume`, named `name`.
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str>;
+    /// A built-in program's ELF image, for `install`.
+    fn image(&self, name: &str) -> Option<&'static [u8]>;
+    fn kill(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// Each process that has not been reported as ended.
+    fn each(&mut self, each: &mut dyn FnMut(&ProcInfo));
+}
+
+/// No processes: `run` says so. Tests of the shell and desk run without.
+pub struct NoProcesses;
+
+impl Processes for NoProcesses {
+    fn spawn(&mut self, _: &str) -> Result<u64, &'static str> {
+        Err("no processes on this desktop")
     }
+    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume) -> Result<u64, &'static str> {
+        Err("no processes on this desktop")
+    }
+    fn image(&self, _: &str) -> Option<&'static [u8]> {
+        None
+    }
+    fn kill(&mut self, _: u64) -> Result<(), &'static str> {
+        Err("no such process")
+    }
+    fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
 }
 
 /// The programs `run` can start: name and a few words about it.
 pub type Programs = &'static [(&'static str, &'static str)];
-
-/// Starts the named program and waits for it to end.
-pub type Runner = fn(&str) -> Ran;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyLayout {
@@ -151,6 +198,25 @@ pub trait Volume {
     fn remove(&mut self, path: &str) -> Result<(), &'static [u8]>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
     fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
+    /// Where the files live (ADR-0342).
+    fn storage(&mut self) -> Storage {
+        Storage::default()
+    }
+    /// Make the waiting blank disk the volume; its size in KiB.
+    fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+        Err(b"no_disk")
+    }
+}
+
+/// Where the shell's files live, for `disk`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Storage {
+    /// On a persistent disk, not the RAM disk.
+    pub persistent: bool,
+    /// The volume's size.
+    pub kib: u64,
+    /// A disk found at boot and not yet a WolfFS volume: its sectors.
+    pub spare_sectors: Option<u64>,
 }
 
 /// No volume: every file command says so. The desk always has one; tests
@@ -267,6 +333,20 @@ impl Reply {
         self.put(&digits);
     }
 
+    /// `value` right-aligned in `width` columns.
+    fn padded(&mut self, value: u64, width: usize) {
+        let mut digits = 1;
+        let mut rest = value / 10;
+        while rest > 0 {
+            digits += 1;
+            rest /= 10;
+        }
+        for _ in digits..width {
+            self.put(b" ");
+        }
+        self.number(value);
+    }
+
     fn number(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
@@ -328,8 +408,8 @@ pub struct Shell {
     /// The file `edit` asked WolfEditor to open.
     edit: Path,
     programs: Programs,
-    /// The program `run` asked for, an index into `programs`.
-    program: usize,
+    /// The process the prompt waits for.
+    foreground: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,7 +433,7 @@ impl Shell {
             escape: Escape::No, escape_params: [0; 5], escape_len: 0,
             history: [SavedLine::EMPTY; HISTORY], history_count: 0,
             history_next: 0, history_pos: 0, draft: SavedLine::EMPTY,
-            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], program: 0,
+            cwd: Path::ROOT, edit: Path::ROOT, programs: &[], foreground: None,
         }
     }
 
@@ -373,98 +453,267 @@ impl Shell {
         self.programs = programs;
     }
 
-    /// The program the last `run` named, for [`Action::Run`].
-    pub fn program_name(&self) -> &'static str {
-        self.programs.get(self.program).map_or("", |(name, _)| name)
+    /// The process the prompt waits for, if any.
+    #[cfg(test)]
+    pub fn foreground(&self) -> Option<u64> {
+        self.foreground
     }
 
-    /// The program's output, how it ended, then the prompt.
-    pub fn finish_run(&mut self, ran: &Ran) -> Reply {
+    /// Output a process wrote, newlines as the terminal wants them.
+    pub fn output(&self, bytes: &[u8], dropped: bool) -> Reply {
         let mut reply = Reply::new();
-        let name = self.program_name().as_bytes();
-        for byte in &ran.output[..ran.len.min(RUN_OUTPUT)] {
+        for byte in bytes {
             match byte {
                 b'\n' => reply.put(b"\r\n"),
                 0x20..=0x7e => reply.put(&[*byte]),
                 _ => reply.put(b"?"),
             }
         }
-        if ran.len > 0 && ran.output[ran.len.min(RUN_OUTPUT) - 1] != b'\n' {
+        if dropped {
+            reply.put(b"(output was dropped)\r\n");
+        }
+        reply
+    }
+
+    /// How a process ended; the prompt again if it was the foreground.
+    pub fn ended(&mut self, info: &ProcInfo) -> Reply {
+        let mut reply = Reply::new();
+        let foreground = self.foreground == Some(info.pid);
+        if !foreground {
+            // A background process: its line below the one being typed.
             reply.put(b"\r\n");
         }
-        if ran.truncated {
-            reply.put(b"(more output was cut)\r\n");
-        }
         reply.put(b"[");
-        reply.put(name);
+        reply.number(info.pid);
         reply.put(b"] ");
-        match ran.end {
-            RunEnd::Refused(why) => {
-                reply.put(b"could not start: ");
-                reply.put(why.as_bytes());
-                reply.put(b"\r\n");
-                reply.put(PROMPT);
-                return reply;
-            }
-            RunEnd::Exited(status) => {
+        reply.put(info.name.as_str().as_bytes());
+        reply.put(b" ");
+        match info.state {
+            ProcState::Ended(RunEnd::Exited(status)) => {
                 reply.put(b"exited with status ");
                 reply.number(u64::from(status));
             }
-            RunEnd::Fault { vector, rip } => {
+            ProcState::Ended(RunEnd::Fault { vector, rip }) => {
                 reply.put(b"stopped by a ");
                 reply.put(exception(vector));
                 reply.put(b" at ");
                 reply.hex(rip);
             }
-            RunEnd::Budget => reply.put(b"stopped: it used up its system calls"),
-            RunEnd::BadFrame => reply.put(b"stopped: a trap frame was not its own"),
+            ProcState::Ended(RunEnd::Killed) => reply.put(b"was killed"),
+            ProcState::Ended(RunEnd::BadFrame) => reply.put(b"stopped: a trap frame was not its own"),
+            ProcState::Ready | ProcState::Sleeping => reply.put(b"is still running"),
         }
-        reply.put(b"\r\n  pid ");
-        reply.number(ran.pid);
-        reply.put(b", ");
-        reply.number(u64::from(ran.syscalls));
+        reply.put(b"\r\n  ");
+        reply.number(info.syscalls);
         reply.put(b" system calls, ");
-        reply.number(ran.frames as u64);
+        reply.number(info.ticks);
+        reply.put(b" ticks at CPL3, ");
+        reply.number(info.frames as u64);
         reply.put(b" frames freed\r\n");
-        reply.put(PROMPT);
+        if foreground {
+            self.foreground = None;
+            reply.put(PROMPT);
+        } else {
+            self.redraw(&mut reply, false);
+        }
         reply
     }
 
-    /// `run` lists the programs; `run NAME` asks the desk to start one.
-    fn program_command(&mut self, line: &[u8], reply: &mut Reply) -> bool {
+    /// `run`, `run NAME [&]`, `ps` and `kill PID`.
+    fn process_command(
+        &mut self,
+        line: &[u8],
+        reply: &mut Reply,
+        procs: &mut dyn Processes,
+        volume: &mut dyn Volume,
+    ) -> bool {
+        match line {
+            b"disk" => {
+                reply.ran = Some("disk");
+                let storage = volume.storage();
+                reply.put(if storage.persistent {
+                    b"files: WolfFS on the persistent disk, "
+                } else {
+                    b"files: WolfFS on the RAM disk (lost at power off), "
+                });
+                reply.number(storage.kib);
+                reply.put(b" KiB\r\n");
+                match storage.spare_sectors {
+                    Some(sectors) => {
+                        reply.put(b"blank disk waiting: ");
+                        reply.number(sectors * 512 / 1024);
+                        reply.put(b" KiB; disk format makes it the volume\r\n");
+                    }
+                    None if !storage.persistent => reply.put(b"no persistent disk attached\r\n"),
+                    None => {}
+                }
+                return true;
+            }
+            b"disk format" => {
+                reply.ran = Some("disk_format");
+                match volume.format_spare() {
+                    Ok(kib) => {
+                        reply.put(b"formatted: files now live on the persistent disk, ");
+                        reply.number(kib);
+                        reply.put(b" KiB\r\n(the RAM disk's files were not copied)\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"disk format: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
+            [b'i', b'n', b's', b't', b'a', b'l', b'l', b' ', rest @ ..] => {
+                reply.ran = Some("install");
+                let name = trim(rest);
+                let found = self.programs.iter().find(|(known, _)| known.as_bytes() == name);
+                let Some(image) = found.and_then(|(known, _)| procs.image(known)) else {
+                    reply.put(b"no program named ");
+                    reply.put(printable(name));
+                    reply.put(b"; run lists them\r\n");
+                    return true;
+                };
+                let mut path = [0u8; 32];
+                let n = {
+                    let parts: [&[u8]; 3] = [b"apps/", name, b".elf"];
+                    let mut at = 0;
+                    for part in parts {
+                        path[at..at + part.len()].copy_from_slice(part);
+                        at += part.len();
+                    }
+                    at
+                };
+                let path = core::str::from_utf8(&path[..n]).unwrap_or("");
+                let made = match volume.kind("apps") {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(&b"apps is a file"[..]),
+                    None => volume.make_folder("apps"),
+                };
+                match made.and_then(|()| volume.write(path, image)) {
+                    Ok(()) => {
+                        reply.put(b"installed /");
+                        reply.put(path.as_bytes());
+                        reply.put(b", ");
+                        reply.number(image.len() as u64);
+                        reply.put(b" bytes\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"install: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
+            b"ps" => {
+                reply.ran = Some("ps");
+                reply.put(b"  PID NAME     STATE      CPU  CALLS\r\n");
+                let mut any = false;
+                procs.each(&mut |info| {
+                    any = true;
+                    reply.put(b"  ");
+                    reply.padded(info.pid, 3);
+                    reply.put(b" ");
+                    reply.put(info.name.as_str().as_bytes());
+                    for _ in info.name.as_str().len()..9 {
+                        reply.put(b" ");
+                    }
+                    reply.put(match info.state {
+                        ProcState::Ready => b"ready     ",
+                        ProcState::Sleeping => b"sleeping  ",
+                        ProcState::Ended(_) => b"ended     ",
+                    });
+                    reply.padded(info.ticks, 4);
+                    reply.put(b" ");
+                    reply.padded(info.syscalls, 6);
+                    reply.put(b"\r\n");
+                });
+                if !any {
+                    reply.put(b"  (no processes)\r\n");
+                }
+                return true;
+            }
+            [b'k', b'i', b'l', b'l', b' ', rest @ ..] => {
+                reply.ran = Some("kill");
+                let pid = core::str::from_utf8(trim(rest)).ok().and_then(|text| text.parse::<u64>().ok());
+                match pid.map(|pid| procs.kill(pid)) {
+                    Some(Ok(())) => {}
+                    Some(Err(why)) => {
+                        reply.put(b"kill: ");
+                        reply.put(why.as_bytes());
+                        reply.put(b"\r\n");
+                    }
+                    None => reply.put(b"kill: give a process id from ps\r\n"),
+                }
+                return true;
+            }
+            _ => {}
+        }
         let rest = match line {
             b"run" => None,
             [b'r', b'u', b'n', b' ', rest @ ..] => Some(trim(rest)),
             _ => return false,
         };
         reply.ran = Some("run");
-        match rest {
-            None => {
-                if self.programs.is_empty() {
-                    reply.put(b"no programs\r\n");
-                }
-                for (name, about) in self.programs {
-                    reply.put(b"  ");
-                    reply.put(name.as_bytes());
-                    for _ in name.len()..8 {
-                        reply.put(b" ");
-                    }
-                    reply.put(about.as_bytes());
-                    reply.put(b"\r\n");
-                }
-                reply.put(b"run NAME starts one in Ring 3\r\n");
+        let Some(mut name) = rest else {
+            if self.programs.is_empty() {
+                reply.put(b"no programs\r\n");
             }
-            Some(name) => match self.programs.iter().position(|(known, _)| known.as_bytes() == name) {
-                Some(index) => {
-                    self.program = index;
-                    reply.action = Action::Run;
+            for (name, about) in self.programs {
+                reply.put(b"  ");
+                reply.put(name.as_bytes());
+                for _ in name.len()..8 {
+                    reply.put(b" ");
                 }
-                None => {
-                    reply.put(b"no program named ");
-                    reply.put(printable(name));
-                    reply.put(b"; run lists them\r\n");
+                reply.put(about.as_bytes());
+                reply.put(b"\r\n");
+            }
+            reply.put(b"run NAME starts one in Ring 3; run NAME & in the background;\r\n");
+            reply.put(b"install NAME copies it to /apps, where run FILE.elf loads it\r\n");
+            return true;
+        };
+        let background = name.ends_with(b"&");
+        if background {
+            name = trim(&name[..name.len() - 1]);
+        }
+        // An ELF file on the volume: its name without folder or ".elf".
+        let file = name.ends_with(b".elf") && !name.contains(&b' ');
+        let started = if file {
+            match self.resolve(name) {
+                Some(path) => {
+                    let stem = path.name().strip_suffix(".elf").unwrap_or(path.name());
+                    let stem = if stem.is_empty() { "elf" } else { stem };
+                    procs.spawn_file(stem, path.as_str(), volume).map(|pid| (pid, ProcName::new(stem)))
                 }
-            },
+                None => Err("path too long"),
+            }
+        } else if let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) {
+            procs.spawn(known).map(|pid| (pid, ProcName::new(known)))
+        } else {
+            reply.put(b"no program named ");
+            reply.put(printable(name));
+            reply.put(b"; run lists them\r\n");
+            return true;
+        };
+        match started {
+            Ok((pid, shown)) if background => {
+                reply.put(b"[");
+                reply.number(pid);
+                reply.put(b"] ");
+                reply.put(shown.as_str().as_bytes());
+                reply.put(b" started\r\n");
+            }
+            Ok((pid, _)) => {
+                self.foreground = Some(pid);
+                reply.action = Action::Wait;
+            }
+            Err(why) => {
+                reply.put(b"run: ");
+                reply.put(why.as_bytes());
+                reply.put(b"\r\n");
+            }
         }
         true
     }
@@ -490,11 +739,36 @@ impl Shell {
         self.input_on(bytes, facts, &mut NoVolume)
     }
 
-    /// Bytes a key produced, with file commands on `volume`. `facts` is
-    /// read only if a command runs.
+    /// As [`input_with`](Self::input_with), with no processes.
+    #[cfg(test)]
     pub fn input_on(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts, volume: &mut dyn Volume) -> Reply {
+        self.input_with(bytes, facts, volume, &mut NoProcesses)
+    }
+
+    /// Bytes a key produced, with file commands on `volume` and `run`,
+    /// `ps` and `kill` on `procs`. `facts` is read only if a command
+    /// runs. While a foreground process runs, only Ctrl-C counts: it
+    /// kills that process.
+    pub fn input_with(
+        &mut self,
+        bytes: &[u8],
+        facts: impl FnOnce() -> Facts,
+        volume: &mut dyn Volume,
+        procs: &mut dyn Processes,
+    ) -> Reply {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
+        if let Some(pid) = self.foreground {
+            if bytes.contains(&0x03) {
+                reply.put(b"^C\r\n");
+                if procs.kill(pid).is_err() {
+                    // Already gone: nothing will report it, so stop waiting.
+                    self.foreground = None;
+                    reply.put(PROMPT);
+                }
+            }
+            return reply;
+        }
         for &byte in bytes {
             // Cancellation also recovers from incomplete key sequences and
             // incomplete UTF-8. No partial command may run after cancellation.
@@ -563,13 +837,13 @@ impl Shell {
                         reply.put(b"invalid UTF-8 input\r\n");
                     } else {
                         let read = facts.take().map(|facts| facts());
-                        self.run(read.unwrap_or_default(), &mut reply, volume);
+                        self.run(read.unwrap_or_default(), &mut reply, volume, procs);
                     }
                     if !self.overflow && !self.invalid {
                         self.remember();
                     }
                     self.reset_line();
-                    if !matches!(reply.action, Action::Halt | Action::Run) {
+                    if !matches!(reply.action, Action::Halt | Action::Wait) {
                         reply.put(PROMPT);
                     }
                     break;
@@ -1017,14 +1291,14 @@ impl Shell {
         true
     }
 
-    fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume) {
+    fn run(&mut self, facts: Facts, reply: &mut Reply, volume: &mut dyn Volume, procs: &mut dyn Processes) {
         if !self.overflow {
             let mut copy = [0u8; LINE];
             let line = trim(&self.line[..self.len]);
             let n = line.len();
             copy[..n].copy_from_slice(line);
             if self.file_command(&copy[..n], reply, volume)
-                || self.program_command(&copy[..n], reply)
+                || self.process_command(&copy[..n], reply, procs, volume)
             {
                 return;
             }
@@ -1068,7 +1342,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -1166,7 +1440,7 @@ fn trim(mut line: &[u8]) -> &[u8] {
 
 /// The line as typed, if it is valid UTF-8 (it came from the keymap);
 /// otherwise a placeholder, never raw bytes back to the terminal.
-/// The exception a CPL3 fault raised, for `finish_run`.
+/// The exception a CPL3 fault raised, for `ended`.
 fn exception(vector: u8) -> &'static [u8] {
     match vector {
         0 => b"divide error",
@@ -1813,99 +2087,317 @@ mod tests {
         assert_eq!(shell.line(), "漢x".as_bytes());
     }
 
-    const PROGRAMS: Programs = &[("hello", "prints a greeting"), ("fault", "is stopped")];
+    const PROGRAMS: Programs = &[("hello", "prints a greeting"), ("spin", "loops")];
 
-    fn ran(end: RunEnd, output: &[u8]) -> Ran {
-        let mut ran = Ran { pid: 3, end, syscalls: 35, frames: 7, ..Ran::refused("") };
-        ran.output[..output.len()].copy_from_slice(output);
-        ran.len = output.len();
-        ran
+    /// Processes kept in a list, as the kernel's table would.
+    struct Fake {
+        list: Vec<ProcInfo>,
+        next: u64,
+        refuse: Option<&'static str>,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self { list: Vec::new(), next: 1, refuse: None }
+        }
+    }
+
+    impl Processes for Fake {
+        fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+            if let Some(why) = self.refuse {
+                return Err(why);
+            }
+            let pid = self.next;
+            self.next += 1;
+            let name = ProcName::new(name);
+            self.list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+            Ok(pid)
+        }
+        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+            let mut buf = [0u8; 64];
+            let n = volume.read(path, &mut buf).map_err(|_| "cannot read the file")?;
+            if !buf[..n].starts_with(b"\x7fELF") {
+                return Err("not an ELF file");
+            }
+            self.spawn(name)
+        }
+        fn image(&self, name: &str) -> Option<&'static [u8]> {
+            (name == "hello").then_some(&b"\x7fELF hello"[..])
+        }
+        fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
+            let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
+            p.map(|p| p.state = ProcState::Ended(RunEnd::Killed)).ok_or("no such process")
+        }
+        fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
+            for p in &self.list {
+                each(p);
+            }
+        }
+    }
+
+    fn line(shell: &mut Shell, procs: &mut Fake, text: &str) -> Reply {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(b'\r');
+        shell.input_with(&bytes, facts, &mut NoVolume, procs)
     }
 
     #[test]
-    fn run_lists_programs_and_names_the_one_to_start() {
+    fn run_lists_programs_and_starts_in_the_foreground_or_background() {
         let mut shell = Shell::new();
-        let reply = shell.input(b"run\r", facts);
-        assert_eq!(reply.ran, Some("run"));
+        let mut procs = Fake::new();
+        let reply = line(&mut shell, &mut procs, "run");
         assert!(text(&reply).contains("no programs"));
         shell.set_programs(PROGRAMS);
-        let reply = shell.input(b"run\r", facts);
-        assert!(text(&reply).contains("  hello   prints a greeting\r\n  fault   is stopped\r\n"));
+        let reply = line(&mut shell, &mut procs, "run");
+        assert!(text(&reply).contains("  hello   prints a greeting\r\n  spin    loops\r\n"));
+        // Background: the pid, then the prompt at once.
+        let reply = line(&mut shell, &mut procs, "run spin &");
+        assert_eq!((reply.ran, reply.action), (Some("run"), Action::None));
+        assert!(text(&reply).contains("[1] spin started\r\n"));
         assert!(reply.as_bytes().ends_with(PROMPT));
-        // A known name: the desk starts it, and the prompt waits for it.
-        let reply = shell.input(b"run fault\r", facts);
-        assert_eq!((reply.ran, reply.action), (Some("run"), Action::Run));
+        assert_eq!(shell.foreground(), None);
+        // Foreground: the prompt waits.
+        let reply = line(&mut shell, &mut procs, "  run   hello  ");
+        assert_eq!((reply.ran, reply.action), (Some("run"), Action::Wait));
         assert!(!reply.as_bytes().ends_with(PROMPT));
-        assert_eq!(shell.program_name(), "fault");
-        let reply = shell.input(b"  run   hello  \r", facts);
-        assert_eq!(reply.action, Action::Run);
-        assert_eq!(shell.program_name(), "hello");
+        assert_eq!(shell.foreground(), Some(2));
+        assert_eq!(procs.list.len(), 2);
     }
 
     #[test]
-    fn run_refuses_unknown_names_and_is_not_a_prefix_match() {
+    fn run_refuses_unknown_names_and_reports_spawn_refusals() {
         let mut shell = Shell::new();
         shell.set_programs(PROGRAMS);
-        for line in ["run hell", "run hello2", "run hello fault", "run ../hello"] {
-            let mut bytes = line.as_bytes().to_vec();
-            bytes.push(b'\r');
-            let reply = shell.input(&bytes, facts);
-            assert_eq!((reply.ran, reply.action), (Some("run"), Action::None), "{line}");
-            assert!(text(&reply).contains("no program named"), "{line}");
-            assert!(reply.as_bytes().ends_with(PROMPT));
+        let mut procs = Fake::new();
+        for text_line in ["run hell", "run hello2", "run hello spin", "run ../hello", "run &"] {
+            let reply = line(&mut shell, &mut procs, text_line);
+            assert_eq!((reply.ran, reply.action), (Some("run"), Action::None), "{text_line}");
+            assert!(text(&reply).contains("no program named"), "{text_line}");
         }
-        // Not the run command at all.
-        assert_eq!(shell.input(b"runner\r", facts).ran, Some("unknown"));
-        assert_eq!(shell.program_name(), "hello");
+        assert!(procs.list.is_empty());
+        procs.refuse = Some("too many processes");
+        let reply = line(&mut shell, &mut procs, "run hello");
+        assert!(text(&reply).contains("run: too many processes\r\n"));
+        assert!(reply.as_bytes().ends_with(PROMPT));
+        assert_eq!(shell.foreground(), None);
+        assert_eq!(line(&mut shell, &mut procs, "runner").ran, Some("unknown"));
     }
 
     #[test]
-    fn finish_run_shows_output_then_how_it_ended() {
+    fn foreground_waits_takes_only_ctrl_c_and_ends_with_the_prompt() {
         let mut shell = Shell::new();
         shell.set_programs(PROGRAMS);
-        shell.input(b"run hello\r", facts);
-        let reply = shell.finish_run(&ran(RunEnd::Exited(0), b"Hi!\n"));
+        let mut procs = Fake::new();
+        line(&mut shell, &mut procs, "run spin");
+        assert_eq!(shell.foreground(), Some(1));
+        // Typing is ignored while it runs.
+        assert!(shell.input_with(b"ls\r", facts, &mut NoVolume, &mut procs).as_bytes().is_empty());
+        let reply = shell.input_with(b"\x03", facts, &mut NoVolume, &mut procs);
+        assert_eq!(text(&reply), "^C\r\n");
+        assert_eq!(procs.list[0].state, ProcState::Ended(RunEnd::Killed));
+        // Still waiting: the end report brings the prompt back.
+        assert_eq!(shell.foreground(), Some(1));
+        let mut info = procs.list[0];
+        info.syscalls = 0;
+        info.ticks = 12;
+        let reply = shell.ended(&info);
         assert_eq!(
             text(&reply),
-            format!("Hi!\r\n[hello] exited with status 0\r\n  pid 3, 35 system calls, 7 frames freed\r\n{}",
+            format!("[1] spin was killed\r\n  0 system calls, 12 ticks at CPL3, 7 frames freed\r\n{}",
                 core::str::from_utf8(PROMPT).unwrap()),
         );
-        shell.input(b"run fault\r", facts);
-        let reply = shell.finish_run(&ran(RunEnd::Fault { vector: 14, rip: 0x401020 }, b"no newline"));
-        assert!(text(&reply).starts_with("no newline\r\n[fault] stopped by a page fault at 0x0000000000401020\r\n"));
-        for (end, words) in [
-            (RunEnd::Fault { vector: 13, rip: 1 }, "general protection fault"),
-            (RunEnd::Fault { vector: 6, rip: 1 }, "invalid opcode"),
-            (RunEnd::Fault { vector: 0, rip: 1 }, "divide error"),
-            (RunEnd::Fault { vector: 3, rip: 1 }, "CPU exception"),
-            (RunEnd::Budget, "used up its system calls"),
-            (RunEnd::BadFrame, "not its own"),
-            (RunEnd::Exited(42), "exited with status 42"),
-        ] {
-            let reply = shell.finish_run(&ran(end, b""));
-            assert!(text(&reply).contains(words), "{end:?}");
-            assert!(reply.as_bytes().ends_with(PROMPT));
+        assert_eq!(shell.foreground(), None);
+        assert_eq!(line(&mut shell, &mut procs, "ps").ran, Some("ps"));
+    }
+
+    #[test]
+    fn ctrl_c_for_a_process_already_gone_stops_waiting() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        let mut procs = Fake::new();
+        line(&mut shell, &mut procs, "run hello");
+        procs.list.clear();
+        let reply = shell.input_with(b"\x03", facts, &mut NoVolume, &mut procs);
+        assert!(reply.as_bytes().ends_with(PROMPT));
+        assert_eq!(shell.foreground(), None);
+    }
+
+    #[test]
+    fn ps_and_kill_use_the_process_table() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        let mut procs = Fake::new();
+        assert!(text(&line(&mut shell, &mut procs, "ps")).contains("(no processes)"));
+        line(&mut shell, &mut procs, "run spin &");
+        line(&mut shell, &mut procs, "run hello &");
+        procs.list[0].ticks = 345;
+        procs.list[0].syscalls = 0;
+        procs.list[1].state = ProcState::Sleeping;
+        procs.list[1].syscalls = 12;
+        let reply = line(&mut shell, &mut procs, "ps");
+        assert!(text(&reply).contains(
+            "  PID NAME     STATE      CPU  CALLS\r\n    1 spin     ready      345      0\r\n    2 hello    sleeping     0     12\r\n"
+        ), "{}", text(&reply));
+        let reply = line(&mut shell, &mut procs, "kill 1");
+        assert_eq!(reply.ran, Some("kill"));
+        assert_eq!(procs.list[0].state, ProcState::Ended(RunEnd::Killed));
+        for (cmd, words) in [("kill 1", "kill: no such process"), ("kill 99", "kill: no such process"),
+                             ("kill x", "give a process id"), ("kill -1", "give a process id")] {
+            assert!(text(&line(&mut shell, &mut procs, cmd)).contains(words), "{cmd}");
         }
     }
 
     #[test]
-    fn finish_run_shows_refusals_and_marks_odd_or_cut_output() {
+    fn ended_reports_each_end_and_background_ends_keep_the_line() {
         let mut shell = Shell::new();
         shell.set_programs(PROGRAMS);
-        shell.input(b"run hello\r", facts);
-        let reply = shell.finish_run(&Ran::refused("not enough free memory"));
-        assert_eq!(
-            text(&reply),
-            format!("[hello] could not start: not enough free memory\r\n{}", core::str::from_utf8(PROMPT).unwrap()),
-        );
-        let mut cut = ran(RunEnd::Exited(0), b"a\x07\xffb\n");
-        cut.truncated = true;
-        let reply = shell.finish_run(&cut);
-        assert!(text(&reply).starts_with("a??b\r\n(more output was cut)\r\n[hello] exited"));
-        // A length past the buffer cannot read beyond it.
-        let mut wild = ran(RunEnd::Exited(0), b"");
-        wild.len = RUN_OUTPUT + 9;
-        wild.output = [b'x'; RUN_OUTPUT];
-        assert!(text(&shell.finish_run(&wild)).starts_with(&"x".repeat(RUN_OUTPUT)));
+        let mut procs = Fake::new();
+        line(&mut shell, &mut procs, "run hello &");
+        shell.input_with(b"ec", facts, &mut NoVolume, &mut procs);
+        let mut info = procs.list[0];
+        for (state, words) in [
+            (ProcState::Ended(RunEnd::Exited(0)), "[1] hello exited with status 0"),
+            (ProcState::Ended(RunEnd::Exited(42)), "exited with status 42"),
+            (ProcState::Ended(RunEnd::Fault { vector: 14, rip: 0x401020 }), "stopped by a page fault at 0x0000000000401020"),
+            (ProcState::Ended(RunEnd::Fault { vector: 13, rip: 1 }), "general protection fault"),
+            (ProcState::Ended(RunEnd::Fault { vector: 6, rip: 1 }), "invalid opcode"),
+            (ProcState::Ended(RunEnd::Fault { vector: 0, rip: 1 }), "divide error"),
+            (ProcState::Ended(RunEnd::Fault { vector: 3, rip: 1 }), "CPU exception"),
+            (ProcState::Ended(RunEnd::BadFrame), "not its own"),
+        ] {
+            info.state = state;
+            let reply = shell.ended(&info);
+            let shown = text(&reply);
+            assert!(shown.starts_with("\r\n[1]"), "{shown}");
+            assert!(shown.contains(words), "{shown}");
+            // The prompt and the half-typed line come back.
+            assert!(shown.ends_with(&format!("{}ec", core::str::from_utf8(PROMPT).unwrap())), "{shown}");
+        }
+    }
+
+    #[test]
+    fn output_translates_newlines_and_marks_odd_or_dropped_bytes() {
+        let shell = Shell::new();
+        assert_eq!(text(&shell.output(b"a\x07\xffb\n", false)), "a??b\r\n");
+        assert_eq!(text(&shell.output(b"", true)), "(output was dropped)\r\n");
+    }
+
+    /// A volume of whole files in memory, for `install` and `run FILE.elf`.
+    #[derive(Default)]
+    struct Disk(Vec<(String, Vec<u8>)>, Option<Storage>);
+
+    impl Volume for Disk {
+        fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn kind(&mut self, path: &str) -> Option<bool> {
+            self.0.iter().find(|(p, _)| p == path).map(|(_, d)| d.is_empty() && !path.ends_with(".elf"))
+        }
+        fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            let (_, data) = self.0.iter().find(|(p, _)| p == path).ok_or(&b"not_found"[..])?;
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            self.0.retain(|(p, _)| p != path);
+            self.0.push((path.into(), data.into()));
+            Ok(())
+        }
+        fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.0.push((path.into(), Vec::new()));
+            Ok(())
+        }
+        fn remove(&mut self, _: &str) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            let data = self.0.iter().find(|(p, _)| p == from).ok_or(&b"not_found"[..])?.1.clone();
+            self.write(to, &data)
+        }
+        fn storage(&mut self) -> Storage {
+            self.1.unwrap_or_default()
+        }
+        fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+            let storage = self.1.as_mut().ok_or(&b"no_disk"[..])?;
+            let sectors = storage.spare_sectors.take().ok_or(&b"no_blank_disk"[..])?;
+            *storage = Storage { persistent: true, kib: sectors / 2, spare_sectors: None };
+            self.0.clear();
+            Ok(sectors / 2)
+        }
+    }
+
+    #[test]
+    fn disk_shows_where_files_live_and_formats_only_a_waiting_disk() {
+        let mut shell = Shell::new();
+        let mut procs = Fake::new();
+        let mut cmd = |disk: &mut Disk, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input_with(&bytes, facts, disk, &mut procs);
+            (reply.ran, String::from_utf8(reply.as_bytes().to_vec()).unwrap())
+        };
+        let mut none = Disk::default();
+        let (ran, shown) = cmd(&mut none, "disk");
+        assert_eq!(ran, Some("disk"));
+        assert!(shown.contains("on the RAM disk (lost at power off), 0 KiB\r\nno persistent disk attached"), "{shown}");
+        assert!(cmd(&mut none, "disk format").1.contains("disk format: no_disk"));
+        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384) }));
+        assert!(cmd(&mut waiting, "disk").1.contains("blank disk waiting: 8192 KiB; disk format makes it the volume"));
+        let (ran, shown) = cmd(&mut waiting, "disk format");
+        assert_eq!(ran, Some("disk_format"));
+        assert!(shown.contains("files now live on the persistent disk, 8192 KiB"), "{shown}");
+        let shown = cmd(&mut waiting, "disk").1;
+        assert!(shown.contains("on the persistent disk, 8192 KiB\r\n"), "{shown}");
+        assert!(!shown.contains("no persistent disk"));
+        assert!(cmd(&mut waiting, "disk format").1.contains("disk format: no_blank_disk"));
+    }
+
+    #[test]
+    fn install_puts_a_program_in_apps_and_run_loads_elf_files() {
+        let mut shell = Shell::new();
+        shell.set_programs(&[("hello", "greets"), ("spin", "loops")]);
+        let mut procs = Fake::new();
+        let mut disk = Disk::default();
+        let cmd = |shell: &mut Shell, procs: &mut Fake, disk: &mut Disk, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input_with(&bytes, facts, disk, procs);
+            String::from_utf8(reply.as_bytes().to_vec()).unwrap()
+        };
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "install hello");
+        assert!(shown.contains("installed /apps/hello.elf, 10 bytes\r\n"), "{shown}");
+        assert_eq!(disk.0.iter().filter(|(p, _)| p == "apps").count(), 1);
+        // Installing again keeps the one folder and replaces the file.
+        cmd(&mut shell, &mut procs, &mut disk, "install hello");
+        assert_eq!(disk.0.iter().filter(|(p, _)| p == "apps").count(), 1);
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "install spin").contains("no program named spin"));
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "install nope").contains("no program named nope"));
+        // A copy under another name runs under that name, from any folder.
+        disk.copy("apps/hello.elf", "greet.elf").unwrap();
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run greet.elf &");
+        assert!(shown.contains("[1] greet started\r\n"), "{shown}");
+        assert_eq!(procs.list[0].name.as_str(), "greet");
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run /apps/hello.elf &");
+        assert!(shown.contains("[2] hello started"), "{shown}");
+        // Missing or non-ELF files are refused, and nothing starts.
+        disk.write("notes.elf", b"just text").unwrap();
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run notes.elf").contains("run: not an ELF file"));
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run missing.elf").contains("run: cannot read the file"));
+        assert_eq!(procs.list.len(), 2);
+        // Foreground from a file waits like a program does.
+        let reply = shell.input_with(b"run greet.elf\r", facts, &mut disk, &mut procs);
+        assert_eq!(reply.action, Action::Wait);
+    }
+
+    #[test]
+    fn process_names_are_cut_at_a_character_boundary() {
+        assert_eq!(ProcName::new("hello").as_str(), "hello");
+        assert_eq!(ProcName::new("a-very-long-program-name").as_str(), "a-very-long-prog");
+        assert_eq!(ProcName::new("çççççççççç").as_str(), "çççççççç");
+        assert_eq!(ProcName::new("").as_str(), "");
     }
 }
