@@ -392,6 +392,8 @@ struct Buffers {
     /// Program windows and their frames (ADR-0349).
     programs: [[u32; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[u32; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
+    /// The depth buffer programs' lists draw with (ADR-0359).
+    program_depth: [u16; desk::PROGRAM_PIXELS],
 }
 
 /// WolfTerminal's window, opened in place (ADR-0333).
@@ -434,6 +436,7 @@ static mut BUFFERS: Buffers = Buffers {
     editor_frame: [0; desk::EDITOR_FRAME_PIXELS],
     programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
+    program_depth: [0; desk::PROGRAM_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -717,6 +720,7 @@ pub fn run(boot: Boot) -> ! {
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
         programs: buffers.programs.each_mut().map(|p| &mut p[..]),
         program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
+        program_depth: &mut buffers.program_depth,
     };
     let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {

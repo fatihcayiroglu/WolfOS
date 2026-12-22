@@ -93,6 +93,31 @@ build lists in a data section.
 Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
 Everything drawn stays inside the clip and the window.
 
+3D (ADR-0359):
+
+| Op | Command | Operands |
+|---|---|---|
+| 7 | DEPTH | mode u8: 0 off, 1 on (cleared to far) |
+| 8 | TRIANGLE | 3 vertices: x i16, y i16, z u16, colour u32, u u8, v u8 |
+| 9 | TEXTURE | slot u8 0..3, w u8, h u8 (1..16), w*h colours u32 |
+| 10 | SHADER | n u8 (0..64), n WolfIR instructions |
+| 11 | MATRIX | 12 i32: 3x4, 16.16 fixed point, row by row |
+| 12 | VIEW | cx i16, cy i16, focal u16 |
+| 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
+
+A SHADER's program runs for every pixel a triangle covers. Write it in
+WolfShader and compile it with the Rust SDK's `shader::compile`:
+
+```
+r0 = in u        # inputs: r g b a u v x y z
+r1 = in v
+r2 = tex 0 r0    # texture slot 0 at u = r0, v = r1
+r3 = chan r2 r   # channels r g b of a texel
+r4 = 128         # constants -32768 to 32767
+r3 = mul r3 r4   # add sub mul min max; mul is a * b / 256
+out r3 r3 r3     # red, green, blue; the last line
+```
+
 `WIN_EVENT` returns the oldest input: keys with the text they type on the
 desktop's layout, pointer moves and buttons in window coordinates, the
 close button (the program decides whether to close), a new size after a

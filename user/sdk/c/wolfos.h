@@ -12,6 +12,7 @@
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef short i16;
+typedef int i32;
 typedef unsigned int u32;
 typedef unsigned long u64;
 typedef long i64;
@@ -153,6 +154,23 @@ void gfx_line(struct gfx_list *l, int x0, int y0, int x1, int y1, u32 colour);
 void gfx_text(struct gfx_list *l, int x, int y, u32 colour, int scale, const char *text);
 void gfx_clip(struct gfx_list *l, int x, int y, int w, int h);
 static inline i64 gfx_draw(i64 win, struct gfx_list *l) { return wolf_win_draw(win, l->bytes, l->len); }
+/* 3D (ADR-0359): depth testing on (buffer cleared to far) or off;
+ * triangles on the window (z a depth) or in model space (through the
+ * matrix, 16.16 fixed point row by row, and the view); textures in slots
+ * 0 to 3 of up to 16x16; a WolfIR fragment program (n instructions of 4
+ * bytes, 0 for the mixed colours). A command that does not fit the list
+ * is left out whole. */
+struct gfx_vertex {
+    i16 x, y, z;
+    u32 colour;
+    u8 u, v;
+};
+void gfx_depth(struct gfx_list *l, int on);
+void gfx_triangle(struct gfx_list *l, int model, const struct gfx_vertex v[3]);
+void gfx_texture(struct gfx_list *l, int slot, int w, int h, const u32 *colours);
+void gfx_shader(struct gfx_list *l, const u8 *program, u32 instructions);
+void gfx_matrix(struct gfx_list *l, const i32 m[12]);
+void gfx_view(struct gfx_list *l, int cx, int cy, int focal);
 
 /* An event record (WIN_EVENT) and its kinds. */
 struct wolf_event {

@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 16] = [
+pub static PROGRAMS: [(&str, &str); 17] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -73,10 +73,11 @@ pub static PROGRAMS: [(&str, &str); 16] = [
     ("rinfo", "the system as a program sees it (Rust)"),
     ("board", "shares a page with whoever asks (C)"),
     ("peek", "reads board's page, read-only (Rust)"),
+    ("cube", "a textured cube turning in 3D (Rust)"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 16] = [
+static IMAGES: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -93,6 +94,7 @@ static IMAGES: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-rinfo.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-board.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at

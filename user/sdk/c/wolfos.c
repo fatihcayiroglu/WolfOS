@@ -381,3 +381,34 @@ void gfx_text(struct gfx_list *l, int x, int y, u32 colour, int scale, const cha
 void gfx_clip(struct gfx_list *l, int x, int y, int w, int h) {
     op(l, 6), s16(l, x), s16(l, y), s16(l, w), s16(l, h);
 }
+static int room(const struct gfx_list *l, u32 n) { return l->len + n <= sizeof l->bytes; }
+void gfx_depth(struct gfx_list *l, int on) {
+    if (room(l, 2)) op(l, 7), op(l, on ? 1 : 0);
+}
+void gfx_triangle(struct gfx_list *l, int model, const struct gfx_vertex v[3]) {
+    if (!room(l, 37)) return;
+    op(l, model ? 13 : 8);
+    for (int i = 0; i < 3; i++) {
+        s16(l, v[i].x), s16(l, v[i].y), s16(l, v[i].z), c32(l, v[i].colour);
+        op(l, v[i].u), op(l, v[i].v);
+    }
+}
+void gfx_texture(struct gfx_list *l, int slot, int w, int h, const u32 *colours) {
+    u32 n = (u32)(w * h);
+    if (w < 1 || h < 1 || w > 16 || h > 16 || !room(l, 4 + 4 * n)) return;
+    op(l, 9), op(l, (u8)slot), op(l, (u8)w), op(l, (u8)h);
+    bytes(l, colours, 4 * n);
+}
+void gfx_shader(struct gfx_list *l, const u8 *program, u32 instructions) {
+    if (instructions > 64 || !room(l, 2 + 4 * instructions)) return;
+    op(l, 10), op(l, (u8)instructions);
+    bytes(l, program, 4 * instructions);
+}
+void gfx_matrix(struct gfx_list *l, const i32 m[12]) {
+    if (!room(l, 49)) return;
+    op(l, 11);
+    bytes(l, m, 48);
+}
+void gfx_view(struct gfx_list *l, int cx, int cy, int focal) {
+    if (room(l, 7)) op(l, 12), s16(l, cx), s16(l, cy), s16(l, focal);
+}

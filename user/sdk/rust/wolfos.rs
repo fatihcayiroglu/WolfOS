@@ -259,7 +259,65 @@ impl Gfx {
         }
         self.put(&[4]).put(&x.to_le_bytes()).put(&y.to_le_bytes()).put(&colour.to_le_bytes()).put(&[scale, n as u8]).put(&text.as_bytes()[..n])
     }
+    /// Whether `n` more bytes fit: a command that doesn't is left out
+    /// whole, never cut.
+    fn room(&self, n: usize) -> bool { self.len + n <= self.bytes.len() }
+    /// 3D (ADR-0359): depth testing on (the buffer cleared) or off.
+    pub fn depth(&mut self, on: bool) -> &mut Self {
+        if self.room(2) { self.put(&[7, on as u8]); }
+        self
+    }
+    /// A triangle: on the window (`three` false: x, y, depth z) or in
+    /// model space (`three` true: through the matrix and view). Each
+    /// vertex is (x, y, z, colour, u, v).
+    pub fn triangle(&mut self, three: bool, v: [(i16, i16, i16, u32, u8, u8); 3]) -> &mut Self {
+        if self.room(37) {
+            self.put(&[if three { 13 } else { 8 }]);
+            for (x, y, z, colour, u, tv) in v {
+                self.put(&x.to_le_bytes()).put(&y.to_le_bytes()).put(&z.to_le_bytes()).put(&colour.to_le_bytes()).put(&[u, tv]);
+            }
+        }
+        self
+    }
+    /// Texture `slot` (0 to 3), `w` x `h` (1 to 16 each).
+    pub fn texture(&mut self, slot: u8, w: u8, h: u8, colours: &[u32]) -> &mut Self {
+        let n = usize::from(w) * usize::from(h);
+        if colours.len() >= n && self.room(4 + 4 * n) {
+            self.put(&[9, slot, w, h]);
+            for c in &colours[..n] {
+                self.put(&c.to_le_bytes());
+            }
+        }
+        self
+    }
+    /// The fragment program triangles run from now on (`shader::compile`);
+    /// an empty one goes back to their mixed colours.
+    pub fn shader(&mut self, program: &[u8]) -> &mut Self {
+        if program.len() % 4 == 0 && program.len() <= 256 && self.room(2 + program.len()) {
+            self.put(&[10, (program.len() / 4) as u8]).put(program);
+        }
+        self
+    }
+    /// The 3x4 model-to-view matrix, row by row, 16.16 fixed point.
+    pub fn matrix(&mut self, m: [i32; 12]) -> &mut Self {
+        if self.room(49) {
+            self.put(&[11]);
+            for v in m {
+                self.put(&v.to_le_bytes());
+            }
+        }
+        self
+    }
+    /// Where the view's centre is on the window, and its focal length.
+    pub fn view(&mut self, cx: i16, cy: i16, focal: u16) -> &mut Self {
+        if self.room(7) { self.put(&[12]).put(&cx.to_le_bytes()).put(&cy.to_le_bytes()).put(&focal.to_le_bytes()); }
+        self
+    }
 }
+
+/// WolfShader: fragment programs from a readable form (ADR-0359).
+#[path = "wolfshader.rs"]
+pub mod shader;
 
 /// The program's arguments: `argc` NUL-terminated strings (ADR-0344).
 pub struct Args {

@@ -109,6 +109,30 @@ int main(void) {
     const u8 want[] = { 1, 0x30, 0x20, 0x10, 0xff, 2, 0xfe, 0xff, 3, 0, 4, 0, 5, 0, 0, 0, 0xff, 0x80,
                         4, 1, 0, 2, 0, 0xff, 0xff, 0xff, 0xff, 1, 2, 'h', 'i' };
     assert(l.len == sizeof want && !memcmp(l.bytes, want, sizeof want));
+
+    /* 3D commands (ADR-0359), byte for byte. */
+    gfx_reset(&l);
+    gfx_depth(&l, 1);
+    struct gfx_vertex v[3] = { { 1, -1, 2, 0xff00ff00, 0, 255 }, { 3, 4, 5, 0, 6, 7 }, { 0, 0, 0, 0, 0, 0 } };
+    gfx_triangle(&l, 1, v);
+    const u32 texels[2] = { 0x11223344, 0x55667788 };
+    gfx_texture(&l, 2, 2, 1, texels);
+    const u8 shader[4] = { 10, 0, 1, 2 };
+    gfx_shader(&l, shader, 1);
+    const i32 m[12] = { 65536, 0, 0, 0, 0, 65536, 0, 0, 0, 0, 65536, -1 };
+    gfx_matrix(&l, m);
+    gfx_view(&l, 120, -3, 150);
+    assert(l.len == 2 + 37 + 12 + 6 + 49 + 7);
+    const u8 tri[] = { 7, 1, 13, 1, 0, 0xff, 0xff, 2, 0, 0, 0xff, 0, 0xff, 0, 0xff, 3, 0, 4, 0, 5, 0, 0, 0, 0, 0, 6, 7 };
+    assert(!memcmp(l.bytes, tri, sizeof tri));
+    assert(l.bytes[39] == 9 && l.bytes[40] == 2 && l.bytes[41] == 2 && l.bytes[42] == 1 && l.bytes[43] == 0x44);
+    assert(l.bytes[51] == 10 && l.bytes[52] == 1 && l.bytes[53] == 10);
+    assert(l.bytes[57] == 11 && l.bytes[58 + 44] == 0xff && l.bytes[106] == 12 && l.bytes[107] == 120);
+    /* A command that would not fit, or a texture too large, is left out whole. */
+    l.len = sizeof l.bytes - 30;
+    gfx_triangle(&l, 0, v);
+    gfx_texture(&l, 0, 17, 1, texels);
+    assert(l.len == sizeof l.bytes - 30);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;

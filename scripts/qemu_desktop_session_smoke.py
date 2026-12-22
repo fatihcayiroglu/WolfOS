@@ -71,8 +71,11 @@ mouse, never writing to serial:
    window, draws a live chart and quits on Q; `run board &` (C) shares a
    page and `run peek` (Rust) reads it read-only, is refused write
    access, detaches and exits 0; board takes the grant back and exits 0,
-   and the page goes back at its end (ADR-0357). Every C and Rust program
-   runs at the offset the kernel placed it at (ADR-0358);
+   and the page goes back at its end (ADR-0357); `run cube` (Rust) turns
+   a textured cube with WolfGFX's 3D commands, its depth buffer and a
+   WolfIR shader (a screendump must show its lit faces) and quits on Q
+   (ADR-0359). Every C and Rust program runs at the offset the kernel
+   placed it at (ADR-0358);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -261,6 +264,41 @@ SHARE_COMMANDS = (
 BOARD_CALLS = 10 + len("board: shared with pid 19, revoked\n")
 PEEK_CALLS = 10 + len("peek: write access refused\n")
 SHARED_FREED = "WOLFOS_APP_SHARED_FREED pid=18 frames=1"
+# `run cube` (ADR-0359): a Rust program turning a textured cube with
+# WolfGFX's 3D commands, depth buffer and a WolfIR shader; Q ends it.
+CUBE_COMMAND = ("r", "u", "n", "spc", "c", "u", "b", "e", "ret")
+CUBE_CALLS = 1 + 1 + 1 + len("cube drew 1 frames\n") + 1
+CUBE_WINDOW = "WOLFOS_APP_WINDOW pid=20 handle="
+# The colours its faces can show: each texel of its checkered texture
+# times a face's brightness, as its shader computes them.
+CUBE_TEXELS = (0x4A90D9, 0xE8E8F0)
+CUBE_LIGHTS = (0xFF, 0x90, 0xD0, 0xB0, 0xE8, 0x78)
+CUBE_BACKGROUND = (0x16, 0x1A, 0x24)
+
+
+def cube_colours() -> dict[tuple[int, int, int], int]:
+    """Each colour a lit face can show, and its face's brightness."""
+    shade = lambda texel, light, shift: ((texel >> shift) & 0xFF) * light >> 8
+    return {tuple(shade(t, light, s) for s in (16, 8, 0)): light for t in CUBE_TEXELS for light in CUBE_LIGHTS}
+
+
+def check_cube_screen(image: bytes, r: "Ready") -> str:
+    """cube's window on top: its background, and textured faces lit at two
+    brightnesses or more, as only its depth-tested, shaded triangles make."""
+    width, height, pixels = ppm(image)
+    if width < r.x0 + r.width or height < r.y0 + r.height:
+        raise ValueError("screendump smaller than the desktop")
+    lit = cube_colours()
+    colours = [tuple(pixels[i:i + 3]) for i in range(0, len(pixels), 3)]
+    faces: dict[int, int] = {}
+    for colour in colours:
+        if colour in lit:
+            faces[lit[colour]] = faces.get(lit[colour], 0) + 1
+    background = colours.count(CUBE_BACKGROUND)
+    seen = {light: n for light, n in faces.items() if n >= 50}
+    if sum(faces.values()) < 800 or len(seen) < 2 or background < 240 * 100:
+        raise ValueError(f"cube not shown: face pixels {faces}, {background} background pixels")
+    return f"screendump: cube's textured faces at {len(seen)} brightnesses ({sum(faces.values())} pixels)"
 # paint's window (user/apps/paint.S): 240x160, its box colour and its
 # title strip, as RGB.
 PAINT_WINDOW = "WOLFOS_APP_WINDOW pid={pid} handle={handle} width=240 height=160 title=Paint"
@@ -294,10 +332,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=(\d+) pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek) pid=(\d+) frames=(\d+)")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping|cinfo|ls|rinfo|plot|board|peek|cube) pid=(\d+) frames=(\d+)")
 # The assembly programs (user/hello.ld) lease seven frames; C and Rust
 # programs as many as their ELF needs (ADR-0355), all returned at exit.
 ASSEMBLY = {"hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"}
@@ -333,7 +371,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
                        ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11"),
                        ("pingd", "12"), ("ping", "13"), ("cinfo", "14"), ("ls", "15"), ("rinfo", "16"),
-                       ("plot", "17"), ("board", "18"), ("peek", "19")]
+                       ("plot", "17"), ("board", "18"), ("peek", "19"), ("cube", "20")]
     if not all(spawns) or [m.groups()[:2] for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     leased = {m.group(2): int(m.group(3)) for m in spawns}
@@ -355,7 +393,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
         raise ValueError(f"heap run wrong: {by_pid['11'].group(0)}")
     for pid, name, least in (("14", "cinfo", CINFO_CALLS), ("15", "ls", LS_CALLS), ("16", "rinfo", RINFO_CALLS),
                              ("17", "plot", PLOT_CALLS), ("12", "pingd", PINGD_CALLS), ("13", "ping", PING_CALLS),
-                             ("18", "board", BOARD_CALLS), ("19", "peek", PEEK_CALLS)):
+                             ("18", "board", BOARD_CALLS), ("19", "peek", PEEK_CALLS), ("20", "cube", CUBE_CALLS)):
         match = by_pid[pid]
         if match.groups()[:3] != (name, pid, "0") or int(match.group(4)) < least:
             raise ValueError(f"{name} run wrong: {match.group(0)}")
@@ -364,6 +402,11 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             or not re.fullmatch(r"WOLFOS_APP_WINDOW pid=17 handle=0x[0-9a-f]+ width=320 height=200 title=Plot",
                                 plot_windows[0])):
         raise ValueError(f"expected one 320x200 Plot window from pid 17, got {plot_windows}")
+    cube_windows = [row for row in rows if row.startswith(CUBE_WINDOW)]
+    if (len(cube_windows) != 1
+            or not re.fullmatch(r"WOLFOS_APP_WINDOW pid=20 handle=0x[0-9a-f]+ width=240 height=208 title=Cube",
+                                cube_windows[0])):
+        raise ValueError(f"expected one 240x208 Cube window from pid 20, got {cube_windows}")
     if leased["17"] <= 7:
         raise ValueError(f"plot's segments span pages: it must lease more than 7 frames, got {leased['17']}")
     closed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_PORTS_CLOSED ")]
@@ -381,7 +424,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             if not match or match.group(1) in freed or i > exit_at.get(match.group(1), -1) or int(match.group(2)) < 1:
                 raise ValueError(f"heap frames freed out of place: {row}")
             freed[match.group(1)] = int(match.group(2))
-    if freed.get("11") != 34 or freed.get("18") != 1 or freed.get("19") != 1 or not set(freed) <= {"11", "14", "15", "16", "17", "18", "19"}:
+    if freed.get("11") != 34 or freed.get("18") != 1 or freed.get("19") != 1 or not set(freed) <= {"11", "14", "15", "16", "17", "18", "19", "20"}:
         raise ValueError(f"expected heap's 34 frames and board's and peek's window tables freed, got {freed}")
     shared = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SHARED_FREED ")]
     if [rows[i] for i in shared] != [SHARED_FREED] or shared[0] > exit_at["18"] or shared[0] < exit_at["19"]:
@@ -415,7 +458,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"heap mapped, protected and unmapped pages and its last 34 frames went back, "
             f"ping found pingd's port by name and got its pong, cinfo and ls ran in C, rinfo in Rust, "
             f"plot ran from WolfFS with {leased['17']} frames, every leased frame freed, "
-            f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back")
+            f"peek (Rust) read board's (C) shared page read-only, was refused write access, and the page went back, "
+            f"cube (Rust) drew in 3D")
 
 
 def check_paint(rows: list[str], exits: list[re.Match]) -> str:
@@ -698,6 +742,12 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         # board in the background, then peek.
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=run",
+        # cube's window, seen at the screendump's wait; closed by Q.
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
@@ -1313,6 +1363,24 @@ def main() -> int:
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=peek ", deadline, start=begin)
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=board ", deadline, start=begin)
             print("PASS: peek (Rust) read board's (C) shared page read-only and both exited")
+            begin = len(output)
+            qmp.keys(*CUBE_COMMAND)
+            wait_for(proc, output, CUBE_WINDOW.encode(), deadline, start=begin)
+            for _ in range(20):
+                time.sleep(0.5)
+                qmp.execute("screendump", filename=str(shot))
+                try:
+                    seen = check_cube_screen(shot.read_bytes(), r)
+                    break
+                except ValueError as exc:
+                    seen = exc
+            if isinstance(seen, ValueError):
+                raise seen
+            print("PASS: " + seen)
+            begin = len(output)
+            qmp.keys("q")
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=cube ", deadline, start=begin)
+            print("PASS: cube, a Rust program, drew a textured cube in 3D and quit on Q")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

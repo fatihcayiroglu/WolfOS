@@ -40,6 +40,7 @@ fn desktop_apps() {
 /// registers, statically linked at 0x401000 with the SDK's script.
 fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
+    println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     // Position independent (ADR-0358): the target's prebuilt core is, and
     // the program and the SDK are compiled the same way.
@@ -52,7 +53,7 @@ fn rust_apps(path: &std::path::Path) {
         "user/sdk/rust/wolfos.rs"]);
     checked(&rustc, &args);
     let extern_sdk = format!("wolfos={}", sdk.display());
-    for name in ["rinfo", "peek"] {
+    for name in ["rinfo", "peek", "cube"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));

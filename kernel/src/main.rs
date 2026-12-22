@@ -284,6 +284,9 @@ mod app_files;
 // windows desktop programs open with them (ADR-0349).
 #[cfg(wolfos_desktop)]
 mod wolfgfx;
+// The fragment programs WolfGFX's triangles run (ADR-0359).
+#[cfg(wolfos_desktop)]
+mod wolfir;
 #[cfg(wolfos_desktop)]
 mod app_windows;
 #[cfg(wolfos_desktop)]

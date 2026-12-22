@@ -683,7 +683,11 @@ fn common_two_pt_payloads_match_legacy_control_and_pass_independent_admission() 
             stage_relocated_two_pt_elf(&elf, 7, FRAMES, &owned[5..], &mut buffers, &mut stack)
                 .unwrap()
         };
-        assert_eq!(common_contents, reference_staged.copied);
+        // The bounded recipe reports up to MAX_BOUNDED_LOAD_PAGES pages
+        // (ADR-0355); the reference stager three. The same pages, then none.
+        let n = reference_staged.copied.len();
+        assert_eq!(common_contents[..n], reference_staged.copied);
+        assert!(common_contents[n..].iter().all(Option::is_none));
         assert_eq!(common, reference);
         assert_eq!(common_stack, reference_stack);
 
