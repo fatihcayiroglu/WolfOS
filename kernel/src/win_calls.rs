@@ -1,0 +1,292 @@
+//! The window calls desktop programs make (ADR-0349): open a window,
+//! draw into it with a WolfGFX command list (ADR-0348), wait for its
+//! input and close it.
+//!
+//! - Every call names the window by the handle `WIN_CREATE` gave; a
+//!   handle of another process, or one already closed, is `EBADF`.
+//! - Titles and command lists are copied in from the program's memory
+//!   before anything is drawn; an event is written out only once the
+//!   whole record fits where the program asked.
+//! - `WIN_EVENT` with a timeout leaves the program waiting until an
+//!   event comes or the timeout passes, with no slice used meanwhile.
+//!
+//! Pure: the desktop answers through [`Windows`], the program's memory
+//! through [`UserMemory`].
+
+#[cfg(test)]
+#[path = "app_files.rs"]
+#[allow(dead_code)]
+mod app_files;
+
+#[cfg(not(test))]
+use crate::app_files;
+use app_files::{EBADF, EFAULT, EINVAL, EIO, EMFILE, UserMemory};
+
+/// `WIN_CREATE(width << 16 | height, title, title_len)`: a handle.
+pub const SYS_WIN_CREATE: u64 = 30;
+/// `WIN_DRAW(handle, list, len)`: the number of commands drawn.
+pub const SYS_WIN_DRAW: u64 = 31;
+/// `WIN_EVENT(handle, record, timeout)`: 1 with a record written, 0 if
+/// none came within `timeout` ticks (0 polls).
+pub const SYS_WIN_EVENT: u64 = 32;
+/// `WIN_DESTROY(handle)`.
+pub const SYS_WIN_DESTROY: u64 = 33;
+
+/// Whether `number` is one of these calls.
+pub const fn is_window_call(number: u64) -> bool {
+    matches!(number, SYS_WIN_CREATE..=SYS_WIN_DESTROY)
+}
+
+/// The longest wait one `WIN_EVENT` may ask for, in ticks.
+pub const MAX_WAIT: u64 = 1000;
+/// The longest title, in bytes.
+pub const TITLE_BYTES: usize = 32;
+/// The longest command list, in bytes.
+pub const LIST_BYTES: usize = 4096;
+/// One event record.
+pub const EVENT_BYTES: usize = 16;
+
+/// Why the desktop refused a window call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Not a window of this process.
+    Handle,
+    /// A size, title or command list it can't take.
+    Invalid,
+    /// Every window slot is taken.
+    Full,
+    /// The desktop could not make the change.
+    Desk,
+}
+
+impl Refused {
+    pub const fn errno(self) -> u64 {
+        match self {
+            Self::Handle => EBADF,
+            Self::Invalid => EINVAL,
+            Self::Full => EMFILE,
+            Self::Desk => EIO,
+        }
+    }
+}
+
+/// The desktop's side of the calls.
+pub trait Windows {
+    fn create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, Refused>;
+    /// Run a checked command list; the number of commands drawn.
+    fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, Refused>;
+    /// The next waiting event, if any.
+    fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
+    fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
+}
+
+/// What to do with a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Return this in RAX now.
+    Now(u64),
+    /// Leave the program waiting; ask again later.
+    Wait,
+}
+
+/// Serve call `number` of process `pid`, made at tick `since`, now at
+/// tick `now`. `list` holds a command list while it is drawn: at least
+/// `LIST_BYTES`.
+pub fn call(
+    pid: u64,
+    number: u64,
+    args: [u64; 3],
+    (since, now): (u64, u64),
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Answer {
+    let result = match number {
+        SYS_WIN_CREATE => create(pid, args, memory, windows),
+        SYS_WIN_DRAW => draw(pid, args, memory, windows, list),
+        SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
+        SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
+        _ => Err(Refused::Invalid),
+    };
+    Answer::Now(result.unwrap_or_else(Refused::errno))
+}
+
+fn create(pid: u64, args: [u64; 3], memory: &mut dyn UserMemory, windows: &mut dyn Windows) -> Result<u64, Refused> {
+    let [size, title, len] = args;
+    let (width, height) = ((size >> 16) as u32, (size & 0xffff) as u32);
+    if size >> 32 != 0 || len == 0 || len > TITLE_BYTES as u64 {
+        return Err(Refused::Invalid);
+    }
+    let mut text = [0u8; TITLE_BYTES];
+    let text = &mut text[..len as usize];
+    if !memory.read(title, text) {
+        return Ok(EFAULT);
+    }
+    windows.create(pid, width, height, text)
+}
+
+fn draw(
+    pid: u64,
+    args: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    list: &mut [u8],
+) -> Result<u64, Refused> {
+    let [handle, at, len] = args;
+    if len > LIST_BYTES as u64 || list.len() < len as usize {
+        return Err(Refused::Invalid);
+    }
+    let list = &mut list[..len as usize];
+    if !memory.read(at, list) {
+        return Ok(EFAULT);
+    }
+    windows.draw(pid, handle, list)
+}
+
+fn event(
+    pid: u64,
+    args: [u64; 3],
+    since: u64,
+    now: u64,
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+) -> Answer {
+    let [handle, at, timeout] = args;
+    if timeout > MAX_WAIT {
+        return Answer::Now(EINVAL);
+    }
+    // The record must fit before an event is taken from the queue, so
+    // none is lost to a bad address.
+    if !memory.write(at, &[0; EVENT_BYTES]) {
+        return Answer::Now(EFAULT);
+    }
+    match windows.event(pid, handle) {
+        Err(refused) => Answer::Now(refused.errno()),
+        Ok(Some(record)) => {
+            if memory.write(at, &record) { Answer::Now(1) } else { Answer::Now(EFAULT) }
+        }
+        Ok(None) if timeout == 0 || now >= since.saturating_add(timeout) => Answer::Now(0),
+        Ok(None) => Answer::Wait,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One page of program memory at 0x1000, the second half read-only.
+    struct Page([u8; 4096]);
+
+    impl UserMemory for Page {
+        fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+            let Some(at) = addr.checked_sub(0x1000).map(|a| a as usize) else { return false };
+            match self.0.get(at..at + dst.len()) {
+                Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+        fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+            let Some(at) = addr.checked_sub(0x1000).map(|a| a as usize) else { return false };
+            if at + src.len() > 2048 {
+                return false;
+            }
+            self.0[at..at + src.len()].copy_from_slice(src);
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct Desk {
+        open: Vec<(u64, u64, Vec<u8>)>,
+        drawn: Vec<Vec<u8>>,
+        queue: Vec<[u8; EVENT_BYTES]>,
+    }
+
+    impl Windows for Desk {
+        fn create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, Refused> {
+            if width < 64 || height < 48 {
+                return Err(Refused::Invalid);
+            }
+            let handle = 0x100 + self.open.len() as u64 + 1;
+            self.open.push((pid, handle, title.to_vec()));
+            Ok(handle)
+        }
+        fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, Refused> {
+            self.mine(pid, handle)?;
+            self.drawn.push(list.to_vec());
+            Ok(1)
+        }
+        fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused> {
+            self.mine(pid, handle)?;
+            Ok((!self.queue.is_empty()).then(|| self.queue.remove(0)))
+        }
+        fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused> {
+            self.mine(pid, handle)?;
+            self.open.retain(|w| w.1 != handle);
+            Ok(())
+        }
+    }
+
+    impl Desk {
+        fn mine(&self, pid: u64, handle: u64) -> Result<(), Refused> {
+            self.open.iter().any(|w| w.0 == pid && w.1 == handle).then_some(()).ok_or(Refused::Handle)
+        }
+    }
+
+    fn run(desk: &mut Desk, page: &mut Page, pid: u64, number: u64, args: [u64; 3], ticks: (u64, u64)) -> Answer {
+        let mut list = [0u8; LIST_BYTES];
+        call(pid, number, args, ticks, page, desk, &mut list)
+    }
+
+    #[test]
+    fn a_window_is_made_from_a_title_in_program_memory_and_drawn_into() {
+        let (mut desk, mut page) = (Desk::default(), Page([0; 4096]));
+        page.0[..4].copy_from_slice(b"Demo");
+        let size = (200 << 16) | 120;
+        let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [size, 0x1000, 4], (0, 0)) else {
+            panic!("answered now")
+        };
+        assert_eq!(desk.open, [(5, handle, b"Demo".to_vec())]);
+        page.0[100..105].copy_from_slice(&[1, 0, 0, 0, 0xff]);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x1000 + 100, 5], (0, 0)), Answer::Now(1));
+        assert_eq!(desk.drawn, [vec![1, 0, 0, 0, 0xff]]);
+        // Another process, a bad address, an oversized list or title.
+        assert_eq!(run(&mut desk, &mut page, 6, SYS_WIN_DRAW, [handle, 0x1000, 5], (0, 0)), Answer::Now(EBADF));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x9000, 5], (0, 0)), Answer::Now(EFAULT));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DRAW, [handle, 0x1000, 4097], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [size, 0x1000, 33], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [1 << 40, 0x1000, 4], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(10 << 16) | 10, 0x1000, 4], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DESTROY, [handle, 0, 0], (0, 0)), Answer::Now(0));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DESTROY, [handle, 0, 0], (0, 0)), Answer::Now(EBADF));
+    }
+
+    #[test]
+    fn an_event_wait_ends_with_an_event_or_its_timeout() {
+        let (mut desk, mut page) = (Desk::default(), Page([0; 4096]));
+        page.0[..1].copy_from_slice(b"W");
+        let Answer::Now(handle) = run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(64 << 16) | 48, 0x1000, 1], (0, 0)) else {
+            panic!("answered now")
+        };
+        let record = 0x1000 + 64;
+        // A poll with nothing waiting.
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, 0], (10, 10)), Answer::Now(0));
+        // A wait goes on until its timeout.
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, 50], (10, 59)), Answer::Wait);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, 50], (10, 60)), Answer::Now(0));
+        // An event ends it, written whole.
+        desk.queue.push([7; EVENT_BYTES]);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, 50], (10, 20)), Answer::Now(1));
+        assert_eq!(page.0[64..80], [7; EVENT_BYTES]);
+        // A record that doesn't fit takes nothing from the queue.
+        desk.queue.push([8; EVENT_BYTES]);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, 0x1000 + 2040, 0], (0, 0)), Answer::Now(EFAULT));
+        assert_eq!(desk.queue.len(), 1);
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_EVENT, [handle, record, MAX_WAIT + 1], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 6, SYS_WIN_EVENT, [handle, record, 0], (0, 0)), Answer::Now(EBADF));
+        assert_eq!(run(&mut desk, &mut page, 5, 34, [0; 3], (0, 0)), Answer::Now(EINVAL));
+    }
+}

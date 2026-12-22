@@ -287,12 +287,15 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>) -> Result<Drawn, Error> {
     Ok(Drawn { commands, damage: canvas.damage })
 }
 
-/// Builds command lists: what the SDK and the tests use.
+/// Builds command lists, for the tests; programs build theirs with the
+/// SDK's macros (`user/sdk/wolfgfx.inc`).
+#[cfg(test)]
 pub struct List<const N: usize> {
     bytes: [u8; N],
     len: usize,
 }
 
+#[cfg(test)]
 impl<const N: usize> List<N> {
     pub const fn new() -> Self {
         Self { bytes: [0; N], len: 0 }

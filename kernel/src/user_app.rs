@@ -40,7 +40,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
-    app_files,
+    app_files, win_calls,
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -110,6 +110,8 @@ pub struct Request {
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
+    /// The tick it was made at, for calls that may wait (ADR-0349).
+    pub since: u64,
 }
 
 /// System calls beyond the base ABI (`user_syscall_abi`).
@@ -742,11 +744,14 @@ pub fn kill(pid: u64) -> Result<(), Error> {
     })
 }
 
-/// The first call waiting for the desktop, if any.
-pub fn request() -> Option<Request> {
+/// Every call waiting for the desktop, one per process at most; a call
+/// that waits for an event stays here until it is answered.
+pub fn requests() -> [Option<Request>; MAX] {
     without_interrupts(|| {
-        table().slots.iter().flatten().find_map(|p| {
-            p.request.filter(|_| !matches!(p.info.state, State::Ended(_)) && p.context.is_some())
+        table().slots.each_ref().map(|slot| {
+            slot.as_ref().and_then(|p| {
+                p.request.filter(|_| !matches!(p.info.state, State::Ended(_)) && p.context.is_some())
+            })
         })
     })
 }
@@ -937,8 +942,15 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             proc.frame = *frame;
             leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
         }
-        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE => {
-            let request = Request { pid: proc.info.pid, name: proc.info.name, number, args: [arg0, arg1, registers.rdx] };
+        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
+        | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY => {
+            let request = Request {
+                pid: proc.info.pid,
+                name: proc.info.name,
+                number,
+                args: [arg0, arg1, registers.rdx],
+                since: ticks(),
+            };
             proc.request = Some(request);
             proc.frame = *frame;
             leave(Leave::Request)

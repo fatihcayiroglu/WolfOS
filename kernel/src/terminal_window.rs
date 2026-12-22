@@ -2425,9 +2425,16 @@ pub mod desk {
         }
 
         /// The next input event for `pid`'s window `handle`, if one waits.
+        /// Its last two bytes say how many events were dropped so far and
+        /// how many still wait, each at most 255, so a program knows when
+        /// it fell behind and when to read on without waiting.
         pub fn program_event(&mut self, pid: u64, handle: u64) -> Result<Option<app_windows::Event>, ProgramError> {
             let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
-            Ok(self.windows.pop(slot))
+            Ok(self.windows.pop(slot).map(|mut event| {
+                event.bytes[app_windows::DROPPED] = self.windows.dropped(slot).min(255) as u8;
+                event.bytes[app_windows::WAITING] = self.windows.waiting(slot).min(255) as u8;
+                event
+            }))
         }
 
         /// Close `pid`'s window `handle`.
@@ -2449,11 +2456,6 @@ pub mod desk {
                 self.drop_program_window(slot)?;
             }
             Ok(count)
-        }
-
-        /// Whether `pid` has a window open.
-        pub fn has_program_window(&self, pid: u64) -> bool {
-            self.windows.owned(pid).next().is_some()
         }
 
         fn drop_program_window(&mut self, slot: usize) -> Result<(), DeskError> {
@@ -3331,9 +3333,31 @@ pub mod desk {
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
         }
 
-        /// The events waiting for a program window, oldest first.
+        /// The events waiting for a program window, oldest first, with
+        /// the counts in their last two bytes taken off.
         fn events(desk: &mut Desk<'_>, pid: u64, handle: u64) -> Vec<app_windows::Event> {
-            core::iter::from_fn(|| desk.program_event(pid, handle).unwrap()).collect()
+            core::iter::from_fn(|| desk.program_event(pid, handle).unwrap())
+                .map(|mut event| {
+                    event.bytes[app_windows::DROPPED] = 0;
+                    event.bytes[app_windows::WAITING] = 0;
+                    event
+                })
+                .collect()
+        }
+
+        #[test]
+        fn an_event_says_how_many_wait_behind_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let handle = desk.program_create(6, 100, 80, b"Counts").unwrap();
+            // Focus, then a key down and up.
+            desk.key(usage(b'z'), true, facts, &mut b.screen).unwrap();
+            desk.key(usage(b'z'), false, facts, &mut b.screen).unwrap();
+            let waiting: Vec<u8> = core::iter::from_fn(|| desk.program_event(6, handle).unwrap())
+                .map(|event| event.bytes[app_windows::WAITING])
+                .collect();
+            assert_eq!(waiting, [2, 1, 0]);
         }
 
         #[test]
@@ -3402,9 +3426,8 @@ pub mod desk {
             let two = desk.program_create(6, 100, 80, b"Two").unwrap();
             assert_eq!(desk.program_create(7, 100, 80, b"Three"), Err(ProgramError::Window(app_windows::Fail::Full)));
             assert_eq!(desk.program_create(7, 10, 80, b"Tiny"), Err(ProgramError::Window(app_windows::Fail::Size)));
-            assert!(desk.has_program_window(6));
+            assert_eq!(desk.state(PROGRAM_IDS[1]), State::Focused);
             assert_eq!(desk.programs_ended(6).unwrap(), 2);
-            assert!(!desk.has_program_window(6));
             for app in PROGRAM_IDS {
                 assert_eq!(desk.state(app), State::Closed);
             }

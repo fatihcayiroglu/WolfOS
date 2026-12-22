@@ -280,6 +280,14 @@ mod user_app;
 // The file calls desktop programs make (ADR-0343).
 #[cfg(wolfos_desktop)]
 mod app_files;
+// WolfGFX command lists and their software backend (ADR-0348), and the
+// windows desktop programs open with them (ADR-0349).
+#[cfg(wolfos_desktop)]
+mod wolfgfx;
+#[cfg(wolfos_desktop)]
+mod app_windows;
+#[cfg(wolfos_desktop)]
+mod win_calls;
 // A desktop program's argc and argv on its stack (ADR-0344).
 #[cfg(wolfos_desktop)]
 mod user_args;

@@ -20,6 +20,8 @@
 //! | 8 | | buttons held | | | |
 //! | 9 | text length | | | | |
 //! | 10-13 | UTF-8 text | | | | |
+//! | 14 | events dropped so far, at most 255 (every kind) | | | | |
+//! | 15 | events still waiting after this one, at most 255 (every kind) | | | | |
 
 /// Windows that programs may have at once.
 pub const SLOTS: usize = 2;
@@ -34,6 +36,9 @@ pub const TITLE_BYTES: usize = 32;
 /// once it is full.
 pub const QUEUE: usize = 32;
 pub const EVENT_BYTES: usize = 16;
+/// Where the desktop puts the dropped and waiting counts in a record.
+pub const DROPPED: usize = 14;
+pub const WAITING: usize = 15;
 
 pub const KEY: u8 = 1;
 pub const POINTER: u8 = 2;
@@ -186,10 +191,6 @@ impl AppWindows {
         (0..SLOTS).filter(move |&slot| self.slots[slot].is_some_and(|r| r.pid == pid))
     }
 
-    pub fn owner(&self, slot: usize) -> Option<u64> {
-        self.slots.get(slot)?.as_ref().map(|r| r.pid)
-    }
-
     pub fn size(&self, slot: usize) -> Option<(u32, u32)> {
         self.slots.get(slot)?.as_ref().map(|r| (r.width, r.height))
     }
@@ -312,7 +313,7 @@ mod tests {
         let (b, _) = windows.create(2, 100, 100, b"two").unwrap();
         assert_eq!(windows.create(3, 100, 100, b"three"), Err(Fail::Full));
         assert_eq!(windows.owned(1).collect::<Vec<_>>(), [a]);
-        assert_eq!(windows.owner(b), Some(2));
+        assert_eq!(windows.owned(2).collect::<Vec<_>>(), [b]);
         assert_eq!(windows.set_size(a, 10_000, 1), Some((MAX_W, MIN_H)));
     }
 
