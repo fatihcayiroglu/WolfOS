@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, app_files, app_windows, ata_pio, ps2_irq, ps2_mouse, serial, user_app, win_calls};
+use crate::{acpi_walk, app_files, app_windows, ata_pio, ps2_irq, ps2_mouse, serial, user_app, user_heap, win_calls};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -252,6 +252,11 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         // SAFETY: boot CPU only; the buffer is used only while one call
         // or one `run FILE.elf` is served, never both at once.
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
+        // Heap calls (ADR-0350) are the kernel's alone.
+        if user_heap::is_memory_call(request.number) {
+            let _ = user_app::answer(request.pid, user_app::memory_call(request.pid, request.number, request.args));
+            continue;
+        }
         if win_calls::is_window_call(request.number) {
             let mut answer = win_calls::Answer::Now(app_files::EFAULT);
             user_app::user_memory(request.pid, |memory| {
@@ -306,6 +311,9 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                         "WOLFOS_APP_FAULT name={} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
                         p.name.as_str(), p.pid,
                     ));
+                }
+                if p.heap_freed > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_HEAP_FREED pid={} frames={}\n", p.pid, p.heap_freed));
                 }
                 let exit = match p.state {
                     user_app::State::Ended(user_app::Exit::Status(status)) => status as i64,

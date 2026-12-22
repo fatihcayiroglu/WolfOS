@@ -34,6 +34,15 @@
 .equ SYS_WIN_EVENT, 32     # (handle, record, timeout 0..1000) -> 1, or 0 if none came
 .equ SYS_WIN_DESTROY, 33   # (handle) -> 0
 
+// Memory (ADR-0350): fresh zeroed pages in a heap window, never
+// executable, with a guard page around each region; 32 pages a call and
+// 64 a process.
+.equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
+.equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
+.equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0
+.equ PROT_READ, 1
+.equ PROT_WRITE, 2
+
 // Window sizes: 64x48 to 480x320 pixels, titles of 1 to 32 bytes.
 .equ WIN_MIN_W, 64
 .equ WIN_MIN_H, 48
@@ -94,6 +103,7 @@
 .equ ENOENT, -2
 .equ EIO, -5
 .equ EBADF, -9
+.equ ENOMEM, -12
 .equ EACCES, -13
 .equ EFAULT, -14
 .equ EISDIR, -21

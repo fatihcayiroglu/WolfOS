@@ -41,6 +41,9 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 4 KiB a file |
+| 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
+| 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
+| 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
@@ -80,7 +83,8 @@ ends with a window open has it closed for it.
 
 - Memory: the kernel copies to and from a program only through its own
   page tables and frames; a bad pointer gets -EFAULT, never a fault in
-  the kernel.
+  the kernel. Heap pages (MEM_MAP) are never executable and have an
+  unmapped guard page on each side; they go back when the program ends.
 - Files: reads anywhere on the volume, writes only in its own folder
   `data/PROGRAM/`; `.` and `..` are refused (ADR-0343, ADR-0345).
 - CPU: weighted round robin by priority, set with `nice` (ADR-0346).
@@ -94,5 +98,7 @@ arguments) use the include; `user/apps/paint.S` opens a window, draws its
 scene with one list and draws boxes where it is clicked. `user/apps/count.S` sleeps between lines;
 `user/apps/spin.S` never makes a call and is still preempted.
 
-Not yet: a C or Rust runtime, heap memory, more than one data page,
+`user/apps/heap.S` maps, protects and unmaps pages (ADR-0350).
+
+Not yet: a C or Rust runtime, more than one page per ELF segment,
 directory listing, sockets, more than two program windows at once.

@@ -57,7 +57,9 @@ mouse, never writing to serial:
    with a WolfGFX command list (ADR-0348): B draws a blue box (a
    screendump must show it) and Q closes the window; the program exits 0.
    Run again in the background, Alt-Tab back to the terminal and `kill`
-   end it, and the desktop closes the window it left behind;
+   end it, and the desktop closes the window it left behind; `run heap`
+   maps, protects and unmaps pages at run time and its last 33 pages and
+   their table go back when it exits (ADR-0350);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -198,6 +200,12 @@ PAINT_COMMANDS = (
     ("r", "u", "n", "spc") + PAINT_ELF + ("spc", AMP, "ret"),
     ("k", "i", "l", "l", "spc", "1", "0", "ret"),
 )
+# `run heap` (ADR-0350): MAP, MAP, PROTECT, OPEN, two READs, CLOSE, two
+# UNMAPs, three MAPs, PROTECT, a PUTC per byte of "heap ok\n", EXIT. It
+# leaves 33 pages mapped; with their table, 34 frames go back.
+HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
+HEAP_RUN = ("heap", 11, 0, 13 + len("heap ok\n") + 1)
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=34"
 # paint's window (user/apps/paint.S): 240x160, its box colour and its
 # title strip, as RGB.
 PAINT_WINDOW = "WOLFOS_APP_WINDOW pid={pid} handle={handle} width=240 height=160 title=Paint"
@@ -231,10 +239,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=7 pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint) pid=(\d+) frames=7")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap) pid=(\d+) frames=7")
 APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/(hello|paint)\.elf bytes=(\d+)")
 APP_WINDOW = re.compile(r"WOLFOS_APP_WINDOW pid=(\d+) handle=(0x[0-9a-f]+) width=240 height=160 title=Paint")
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
@@ -265,16 +273,23 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             or not all(0 < int(m.group(2)) < 32768 for m in files)):
         raise ValueError(f"expected hello loaded once from apps/hello.elf, then paint twice, got {files}")
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
-                       ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10")]
+                       ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11")]
     if not all(spawns) or [m.groups() for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     runs = RUNS + (reader_run(6, readme), reader_run(7, today), NOTE_RUN)
-    if len(exits) != len(runs) + 2 or not all(exits) or len(faults) != 1 or not faults[0]:
-        raise ValueError(f"expected {len(runs) + 2} well-formed exits and one fault, got {exits} {faults}")
+    if len(exits) != len(runs) + 3 or not all(exits) or len(faults) != 1 or not faults[0]:
+        raise ValueError(f"expected {len(runs) + 3} well-formed exits and one fault, got {exits} {faults}")
     for match, (name, pid, code, calls) in zip(exits, runs):
         if match.groups()[:4] != (name, str(pid), str(code), str(calls)):
             raise ValueError(f"{name} run wrong: {match.group(0)}")
-    windows = check_paint(rows, exits[-2:])
+    windows = check_paint(rows, exits[-3:-1])
+    name, pid, code, calls = HEAP_RUN
+    if exits[-1].groups()[:4] != (name, str(pid), str(code), str(calls)):
+        raise ValueError(f"heap run wrong: {exits[-1].group(0)}")
+    freed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_HEAP_FREED ")]
+    heap_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=heap ")]
+    if [rows[i] for i in freed] != [HEAP_FREED] or freed[0] > heap_exit[0]:
+        raise ValueError(f"expected heap's 34 frames freed once, before its exit, got {[rows[i] for i in freed]}")
     if int(exits[3].group(5)) < 1:
         raise ValueError("spin was never preempted by the clock")
     pid, error, rip = faults[0].groups()
@@ -301,6 +316,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, "
             f"reader read docs/readme.txt and its argument notes/today.txt through file calls, "
             f"note saved data/note/note.txt in its own folder, {windows}, "
+            f"heap mapped, protected and unmapped pages and its last 34 frames went back, "
             f"7 frames freed each")
 
 
@@ -566,6 +582,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
@@ -1137,6 +1154,10 @@ def main() -> int:
             qmp.keys(*PAINT_COMMANDS[3])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=paint pid=10 ", deadline, start=begin)
             print("PASS: kill ended paint and its window was closed for it")
+            begin = len(output)
+            qmp.keys(*HEAP_COMMAND)
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=heap ", deadline, start=begin)
+            print("PASS: heap mapped, protected and unmapped pages, and its pages went back")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

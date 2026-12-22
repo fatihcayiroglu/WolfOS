@@ -288,6 +288,9 @@ mod wolfgfx;
 mod app_windows;
 #[cfg(wolfos_desktop)]
 mod win_calls;
+// Pages a desktop program maps at run time (ADR-0350).
+#[cfg(wolfos_desktop)]
+mod user_heap;
 // A desktop program's argc and argv on its stack (ADR-0344).
 #[cfg(wolfos_desktop)]
 mod user_args;

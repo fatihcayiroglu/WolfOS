@@ -1562,6 +1562,8 @@ test:
 	$(OUT)/app_windows_tests
 	rustc --edition=2024 --test kernel/src/win_calls.rs -o $(OUT)/win_calls_tests
 	$(OUT)/win_calls_tests --skip app_files::
+	rustc --edition=2024 --test kernel/src/user_heap.rs -o $(OUT)/user_heap_tests
+	$(OUT)/user_heap_tests
 	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
 	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests
