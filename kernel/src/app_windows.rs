@@ -186,10 +186,6 @@ impl AppWindows {
         (0..SLOTS).filter(move |&slot| self.slots[slot].is_some_and(|r| r.pid == pid))
     }
 
-    pub fn in_use(&self, slot: usize) -> bool {
-        self.slots.get(slot).is_some_and(Option::is_some)
-    }
-
     pub fn owner(&self, slot: usize) -> Option<u64> {
         self.slots.get(slot)?.as_ref().map(|r| r.pid)
     }
@@ -225,6 +221,21 @@ impl AppWindows {
         true
     }
 
+    /// Queue pointer motion, folding it into a motion event still
+    /// waiting at the end of the queue, so moving the pointer never
+    /// crowds out keys and presses.
+    pub fn push_motion(&mut self, slot: usize, event: Event) -> bool {
+        let Some(Some(record)) = self.slots.get_mut(slot) else { return false };
+        if record.len > 0 {
+            let last = (record.head + record.len - 1) % QUEUE;
+            if record.queue[last].bytes[0] == POINTER {
+                record.queue[last] = event;
+                return true;
+            }
+        }
+        self.push(slot, event)
+    }
+
     /// The oldest waiting event.
     pub fn pop(&mut self, slot: usize) -> Option<Event> {
         let record = self.slots.get_mut(slot)?.as_mut()?;
@@ -255,6 +266,21 @@ fn handle(slot: usize, generation: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_folds_into_the_motion_still_waiting() {
+        let mut w = AppWindows::new();
+        let (slot, _) = w.create(3, 100, 80, b"demo").unwrap();
+        assert!(w.push_motion(slot, Event::pointer(1, 1, 0)));
+        assert!(w.push_motion(slot, Event::pointer(5, 6, 0)));
+        assert_eq!(w.waiting(slot), 1);
+        assert!(w.push(slot, Event::button(5, 6, 0, true, 1)));
+        assert!(w.push_motion(slot, Event::pointer(7, 8, 1)));
+        assert_eq!(w.waiting(slot), 3);
+        assert_eq!(w.pop(slot), Some(Event::pointer(5, 6, 0)));
+        assert_eq!(w.pop(slot), Some(Event::button(5, 6, 0, true, 1)));
+        assert_eq!(w.pop(slot), Some(Event::pointer(7, 8, 1)));
+    }
 
     #[test]
     fn a_window_belongs_to_its_process_and_its_handle() {
