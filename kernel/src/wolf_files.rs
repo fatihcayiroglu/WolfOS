@@ -1146,6 +1146,26 @@ mod tests {
     }
 
     #[test]
+    fn a_12_kib_program_installs_after_a_session_of_edits_and_folders_are_not_counted() {
+        // What the desktop QEMU smoke does before `install hello`.
+        let mut files = started();
+        files.write_file("settings.conf", b"layout=us\nspeed=2\n").unwrap();
+        files.write_file("notes/today.txt", b"Try WolfFiles from the taskbar or the launcher.\nwolf ").unwrap();
+        files.remove("hello.txt").unwrap();
+        files.make_folder("box").unwrap();
+        files.copy_file("notes/today.txt", "box/today.txt").unwrap();
+        assert_eq!(files.summary().unwrap().1, 5);
+        files.make_folder("apps").unwrap();
+        assert_eq!(files.summary().unwrap().1, 5);
+        let program: Vec<u8> = (0..12560u32).map(|i| i as u8).collect();
+        files.write_file("apps/hello.elf", &program).unwrap();
+        assert_eq!(files.summary().unwrap().1, 6);
+        let mut back = vec![0u8; 16384];
+        assert_eq!(files.read_file("apps/hello.elf", &mut back).unwrap(), program.len());
+        assert_eq!(&back[..program.len()], &program[..]);
+    }
+
+    #[test]
     fn the_volume_is_formatted_seeded_and_mounted_through_wolffs() {
         let files = started();
         assert_eq!(files.error(), None);
