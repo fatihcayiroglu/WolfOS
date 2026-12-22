@@ -104,7 +104,15 @@ fn info(info: &user_app::Info) -> ProcInfo {
         }),
     };
     let frames = if matches!(info.state, user_app::State::Ended(_)) { info.freed } else { info.frames };
-    ProcInfo { pid: info.pid, name: info.name, state, ticks: info.ticks, syscalls: info.syscalls, frames }
+    ProcInfo {
+        pid: info.pid,
+        name: info.name,
+        state,
+        ticks: info.ticks,
+        syscalls: info.syscalls,
+        frames,
+        priority: info.priority,
+    }
 }
 
 /// Every program's open files: 8 at most in all, 2 of them being written.
@@ -184,6 +192,11 @@ impl Processes for KernelProcs {
     }
     fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
         user_app::kill(pid).map_err(user_app::Error::reason)
+    }
+    fn set_priority(&mut self, pid: u64, priority: crate::desktop_shell::Priority) -> Result<(), &'static str> {
+        user_app::set_priority(pid, priority).map_err(user_app::Error::reason)?;
+        serial::write_fmt(format_args!("WOLFOS_APP_PRIORITY pid={pid} priority={}\n", priority.name()));
+        Ok(())
     }
     fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
         user_app::each(|p| {

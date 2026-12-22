@@ -283,6 +283,9 @@ mod app_files;
 // A desktop program's argc and argv on its stack (ADR-0344).
 #[cfg(wolfos_desktop)]
 mod user_args;
+// Weighted round robin over the desktop's processes (ADR-0346).
+#[cfg(wolfos_desktop)]
+mod run_queue;
 // A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342).
 #[cfg(wolfos_desktop)]
 mod ata_pio;

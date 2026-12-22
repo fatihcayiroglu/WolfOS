@@ -180,6 +180,8 @@ RUN_COMMANDS = (
     ("r", "u", "n", "spc", "r", "e", "a", "d", "e", "r", "spc",
      "n", "o", "t", "e", "s", "slash", "t", "o", "d", "a", "y", "dot", "t", "x", "t", "ret"),
     ("r", "u", "n", "spc", "n", "o", "t", "e", "spc", "h", "e", "l", "l", "o", "spc", "w", "o", "l", "f", "ret"),
+    # Typed after `ps`, while spin runs (ADR-0346).
+    ("n", "i", "c", "e", "spc", "3", "spc", "h", "i", "g", "h", "ret"),
 )
 # note's run: CREATE, a WRITE per word and one after it, CLOSE, the
 # refused CREATE, OPEN, a READ with the text and one at the end, PUTC each
@@ -258,6 +260,8 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     want = ["WOLFOS_APP_FILES_CLOSED pid=6 files=1", "WOLFOS_APP_FILES_CLOSED pid=7 files=1"]
     if [rows[i] for i in closed] != want or any(c > e for c, e in zip(closed, reader_exit)):
         raise ValueError(f"expected each reader's one open file closed for it, got {[rows[i] for i in closed]}")
+    if [row for row in rows if row.startswith("WOLFOS_APP_PRIORITY ")] != ["WOLFOS_APP_PRIORITY pid=3 priority=high"]:
+        raise ValueError("expected nice to raise spin's priority once")
     saves = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SAVED ")]
     note_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=note ")]
     if [rows[i] for i in saves] != [NOTE_SAVED] or saves[0] > note_exit[0]:
@@ -475,6 +479,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=ps",
+        "WOLFOS_DESKTOP_COMMAND name=nice",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         "WOLFOS_DESKTOP_COMMAND name=install",
         "WOLFOS_DESKTOP_FILES_CHANGED files=6 generation_advanced=1",
@@ -993,6 +998,9 @@ def main() -> int:
             begin = len(output)
             qmp.keys(*RUN_COMMANDS[4])
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=ps\r\n", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*RUN_COMMANDS[11])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=nice\r\n", deadline, start=begin)
             begin = len(output)
             qmp.keys(*RUN_COMMANDS[5])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=spin ", deadline, start=begin)

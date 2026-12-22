@@ -23,8 +23,11 @@
 //! the slice and the desktop answers it between slices (`app_files`,
 //! ADR-0343, ADR-0345).
 //!
-//! Limits: boot CPU only (no SMP placement yet), no priorities, output is
-//! a byte stream to the desktop.
+//! Slices go round the processes by weighted round robin: low, normal and
+//! high priority run 1, 2 and 4 slices in a row (`run_queue`, ADR-0346).
+//!
+//! Limits: boot CPU only (no SMP placement yet), output is a byte stream
+//! to the desktop.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -38,7 +41,8 @@ use x86_64::{
 use crate::{
     address_space_retirement::Phase,
     app_files,
-    desktop_shell::ProcName,
+    desktop_shell::{Priority, ProcName},
+    run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
     elf_launch_transaction::{ElfLaunch, Reserved},
     interrupts, kernel_half_shadow, legacy_pit, pmm,
@@ -179,6 +183,8 @@ pub struct Info {
     pub frames: usize,
     /// Frames its retirement returned to the PMM (ended processes).
     pub freed: usize,
+    /// Slices it runs in a row each round (ADR-0346).
+    pub priority: Priority,
 }
 
 type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, 1>;
@@ -214,8 +220,8 @@ struct Table {
     slots: [Option<Proc>; MAX],
     /// Slot of the running process, while RUNNING.
     current: usize,
-    /// Round robin: the slot after the last one run.
-    next: usize,
+    /// Weighted round robin over the slots (ADR-0346).
+    queue: RoundRobin,
     boot_cr3: u64,
     user_cs: u64,
     user_ss: u64,
@@ -236,7 +242,7 @@ unsafe impl Sync for TableCell {}
 static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     slots: [const { None }; MAX],
     current: 0,
-    next: 0,
+    queue: RoundRobin::new(),
     boot_cr3: 0,
     user_cs: 0,
     user_ss: 0,
@@ -551,6 +557,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             syscalls: 0,
             frames: FRAMES,
             freed: 0,
+            priority: Priority::Normal,
         },
         owner: Some(owner),
         root: frames[0],
@@ -606,13 +613,12 @@ pub fn step() -> bool {
     x86_64::instructions::interrupts::disable();
     let now = ticks();
     let t = table();
-    let Some(index) = (0..MAX)
-        .map(|i| (t.next + i) % MAX)
-        .find(|&i| t.slots[i].as_ref().is_some_and(|p| ready(p, now)))
-    else {
+    let weights: [Option<u8>; MAX] = core::array::from_fn(|i| {
+        t.slots[i].as_ref().filter(|p| ready(p, now)).map(|p| p.info.priority.weight())
+    });
+    let Some(index) = t.queue.pick(&weights) else {
         return false;
     };
-    t.next = (index + 1) % MAX;
     let boot = t.boot_cr3;
     let proc = t.slots[index].as_mut().expect("chosen slot holds a process");
     let Some(owner) = proc.owner.as_mut() else { return false };
@@ -714,6 +720,14 @@ fn end(index: usize, exit: Exit) -> bool {
         }
     }
     true
+}
+
+/// How much of the CPU `pid` gets from now on.
+pub fn set_priority(pid: u64, priority: Priority) -> Result<(), Error> {
+    without_interrupts(|| {
+        live(pid).ok_or(Error::NoSuchProcess)?.info.priority = priority;
+        Ok(())
+    })
 }
 
 /// End a process from the desktop.

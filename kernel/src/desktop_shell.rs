@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"install", b"disk", b"disk format",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -133,6 +133,43 @@ pub struct ProcInfo {
     pub syscalls: u64,
     /// Frames it holds, or, once ended, the frames it gave back.
     pub frames: usize,
+    pub priority: Priority,
+}
+
+/// How much of the CPU a process gets (ADR-0346): the slices it runs in
+/// a row in each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub fn weight(self) -> u8 {
+        match self {
+            Priority::Low => 1,
+            Priority::Normal => 2,
+            Priority::High => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        }
+    }
+
+    pub fn parse(word: &[u8]) -> Option<Self> {
+        match word {
+            b"low" => Some(Priority::Low),
+            b"normal" => Some(Priority::Normal),
+            b"high" => Some(Priority::High),
+            _ => None,
+        }
+    }
 }
 
 /// The kernel's processes, as the shell and the desk use them.
@@ -145,6 +182,8 @@ pub trait Processes {
     /// A built-in program's ELF image, for `install`.
     fn image(&self, name: &str) -> Option<&'static [u8]>;
     fn kill(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// How much of the CPU `pid` gets from now on (ADR-0346).
+    fn set_priority(&mut self, pid: u64, priority: Priority) -> Result<(), &'static str>;
     /// Each process that has not been reported as ended.
     fn each(&mut self, each: &mut dyn FnMut(&ProcInfo));
 }
@@ -163,6 +202,9 @@ impl Processes for NoProcesses {
         None
     }
     fn kill(&mut self, _: u64) -> Result<(), &'static str> {
+        Err("no such process")
+    }
+    fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> {
         Err("no such process")
     }
     fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
@@ -609,7 +651,7 @@ impl Shell {
             }
             b"ps" => {
                 reply.ran = Some("ps");
-                reply.put(b"  PID NAME     STATE      CPU  CALLS\r\n");
+                reply.put(b"  PID NAME     STATE      CPU  CALLS PRIORITY\r\n");
                 let mut any = false;
                 procs.each(&mut |info| {
                     any = true;
@@ -628,10 +670,36 @@ impl Shell {
                     reply.padded(info.ticks, 4);
                     reply.put(b" ");
                     reply.padded(info.syscalls, 6);
+                    reply.put(b" ");
+                    reply.put(info.priority.name().as_bytes());
                     reply.put(b"\r\n");
                 });
                 if !any {
                     reply.put(b"  (no processes)\r\n");
+                }
+                return true;
+            }
+            [b'n', b'i', b'c', b'e', b' ', rest @ ..] => {
+                reply.ran = Some("nice");
+                let mut parts = words(rest);
+                let pid = parts.next().and_then(|w| core::str::from_utf8(w).ok()).and_then(|t| t.parse::<u64>().ok());
+                let priority = parts.next().and_then(Priority::parse);
+                match (pid, priority, parts.next()) {
+                    (Some(pid), Some(priority), None) => match procs.set_priority(pid, priority) {
+                        Ok(()) => {
+                            reply.put(b"[");
+                            reply.number(pid);
+                            reply.put(b"] priority ");
+                            reply.put(priority.name().as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                        Err(why) => {
+                            reply.put(b"nice: ");
+                            reply.put(why.as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                    },
+                    _ => reply.put(b"nice: give a process id and low, normal or high\r\n"),
                 }
                 return true;
             }
@@ -1361,7 +1429,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2186,7 +2254,15 @@ mod tests {
             let pid = self.next;
             self.next += 1;
             let name = ProcName::new(name);
-            self.list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+            self.list.push(ProcInfo {
+                pid,
+                name,
+                state: ProcState::Ready,
+                ticks: 0,
+                syscalls: 0,
+                frames: 7,
+                priority: Priority::Normal,
+            });
             Ok(pid)
         }
         fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str> {
@@ -2203,6 +2279,10 @@ mod tests {
         fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
             p.map(|p| p.state = ProcState::Ended(RunEnd::Killed)).ok_or("no such process")
+        }
+        fn set_priority(&mut self, pid: u64, priority: Priority) -> Result<(), &'static str> {
+            let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
+            p.map(|p| p.priority = priority).ok_or("no such process")
         }
         fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
             for p in &self.list {
@@ -2313,8 +2393,20 @@ mod tests {
         procs.list[1].syscalls = 12;
         let reply = line(&mut shell, &mut procs, "ps");
         assert!(text(&reply).contains(
-            "  PID NAME     STATE      CPU  CALLS\r\n    1 spin     ready      345      0\r\n    2 hello    sleeping     0     12\r\n"
+            "  PID NAME     STATE      CPU  CALLS PRIORITY\r\n    1 spin     ready      345      0 normal\r\n    2 hello    sleeping     0     12 normal\r\n"
         ), "{}", text(&reply));
+        // nice changes how much of the CPU a live process gets.
+        let reply = line(&mut shell, &mut procs, "nice 2 high");
+        assert_eq!(reply.ran, Some("nice"));
+        assert!(text(&reply).contains("[2] priority high\r\n"));
+        assert_eq!(procs.list[1].priority, Priority::High);
+        assert!(text(&line(&mut shell, &mut procs, "ps")).contains("    2 hello    sleeping     0     12 high\r\n"));
+        for (cmd, words) in [("nice 9 low", "nice: no such process"), ("nice 2 urgent", "give a process id and"),
+                             ("nice 2", "give a process id and"), ("nice x low", "give a process id and"),
+                             ("nice 2 low extra", "give a process id and")] {
+            assert!(text(&line(&mut shell, &mut procs, cmd)).contains(words), "{cmd}");
+        }
+        assert_eq!(procs.list[1].priority, Priority::High);
         let reply = line(&mut shell, &mut procs, "kill 1");
         assert_eq!(reply.ran, Some("kill"));
         assert_eq!(procs.list[0].state, ProcState::Ended(RunEnd::Killed));

@@ -4011,13 +4011,30 @@ pub mod desk {
                 PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?;
                 let pid = list.len() as u64 + 1;
                 let name = super::super::desktop_shell::ProcName::new(name);
-                list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+                list.push(ProcInfo {
+                    pid,
+                    name,
+                    state: ProcState::Ready,
+                    ticks: 0,
+                    syscalls: 0,
+                    frames: 7,
+                    priority: super::super::desktop_shell::Priority::Normal,
+                });
                 Ok(pid)
             }
             fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
                 let mut list = self.0.borrow_mut();
                 let p = list.iter_mut().find(|p| p.pid == pid).ok_or("no such process")?;
                 p.state = ProcState::Ended(super::super::desktop_shell::RunEnd::Killed);
+                Ok(())
+            }
+            fn set_priority(
+                &mut self,
+                pid: u64,
+                priority: super::super::desktop_shell::Priority,
+            ) -> Result<(), &'static str> {
+                let mut list = self.0.borrow_mut();
+                list.iter_mut().find(|p| p.pid == pid).ok_or("no such process")?.priority = priority;
                 Ok(())
             }
             fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
