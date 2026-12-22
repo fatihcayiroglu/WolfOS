@@ -260,6 +260,7 @@ pub fn audit_materialized_batch<const N: usize>(
 /// compile-time maximum, for launches whose page count comes from the ELF
 /// (ADR-0355). Same rules: every request is revalidated before any page is
 /// read, and every byte of every page is compared with its source.
+#[cfg(any(test, wolfos_desktop))]
 pub fn audit_materialized_bounded<const MAX: usize>(
     input: &[u8],
     requests: &[(&LoadSegment, u64)],
