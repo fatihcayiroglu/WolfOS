@@ -2136,8 +2136,8 @@ pub mod desk {
                 text.put(if row == self.selected { b" >" } else { b"  " });
                 text.number(info.pid);
                 text.put(b" ");
-                text.put(info.name.as_bytes());
-                for _ in info.name.len()..7 {
+                text.put(info.name.as_str().as_bytes());
+                for _ in info.name.as_str().len()..7 {
                     text.put(b" ");
                 }
                 text.put(match info.state {
@@ -3788,8 +3788,9 @@ pub mod desk {
         impl Processes for Shared {
             fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
                 let mut list = self.0.borrow_mut();
-                let name = PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?.0;
+                PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?;
                 let pid = list.len() as u64 + 1;
+                let name = super::super::desktop_shell::ProcName::new(name);
                 list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
                 Ok(pid)
             }
@@ -3803,6 +3804,17 @@ pub mod desk {
                 for p in self.0.borrow().iter().filter(|p| !matches!(p.state, ProcState::Ended(_))) {
                     each(p);
                 }
+            }
+            fn spawn_file(
+                &mut self,
+                _: &str,
+                _: &str,
+                _: &mut dyn super::super::desktop_shell::Volume,
+            ) -> Result<u64, &'static str> {
+                Err("no files here")
+            }
+            fn image(&self, _: &str) -> Option<&'static [u8]> {
+                None
             }
         }
 

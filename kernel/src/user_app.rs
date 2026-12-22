@@ -32,6 +32,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
+    desktop_shell::ProcName,
     elf64_page_image::{self, PAGE_SIZE},
     elf_launch_transaction::{ElfLaunch, Reserved},
     interrupts, kernel_half_shadow, legacy_pit, pmm,
@@ -104,7 +105,6 @@ pub enum Exit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    Unknown,
     Full,
     NotReady,
     Image,
@@ -120,7 +120,6 @@ pub enum Error {
 impl Error {
     pub fn reason(self) -> &'static str {
         match self {
-            Error::Unknown => "no such program",
             Error::Full => "too many processes",
             Error::NotReady => "the CPU is not set up for Ring 3",
             Error::Image => "the program image was refused",
@@ -147,7 +146,7 @@ pub enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
     pub pid: u64,
-    pub name: &'static str,
+    pub name: ProcName,
     pub state: State,
     /// Ticks it ran at CPL3.
     pub ticks: u64,
@@ -366,13 +365,19 @@ fn page<'a, T>(hhdm: u64, physical: u64) -> &'a mut T {
     unsafe { &mut *((hhdm + physical) as *mut T) }
 }
 
-/// Start the named program as a new process; it runs in later slices.
-pub fn spawn(name: &str, hhdm: u64) -> Result<u64, Error> {
-    let index = PROGRAMS.iter().position(|(known, _)| *known == name).ok_or(Error::Unknown)?;
+/// A built-in program's ELF image.
+pub fn image(name: &str) -> Option<&'static [u8]> {
+    PROGRAMS.iter().position(|(known, _)| *known == name).map(|index| IMAGES[index])
+}
+
+/// Start `image` (a built-in program's, or an ELF file's bytes) as a new
+/// process called `name`; it runs in later slices. The image is only
+/// read during the launch, so it may be a reused buffer.
+pub fn spawn(name: &str, image: &[u8], hhdm: u64) -> Result<u64, Error> {
     without_interrupts(|| {
         let t = table();
         let free = t.slots.iter().position(Option::is_none).ok_or(Error::Full)?;
-        let proc = launch(PROGRAMS[index].0, IMAGES[index], hhdm)?;
+        let proc = launch(ProcName::new(name), image, hhdm)?;
         let pid = proc.info.pid;
         t.slots[free] = Some(proc);
         Ok(pid)
@@ -383,7 +388,7 @@ fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(f)
 }
 
-fn launch(name: &'static str, image: &'static [u8], hhdm: u64) -> Result<Proc, Error> {
+fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
     if hhdm == 0 || !interrupts::verify_ring3_preconditions() {
         return Err(Error::NotReady);
     }

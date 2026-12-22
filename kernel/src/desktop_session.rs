@@ -13,7 +13,7 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd};
+use crate::desktop_shell::{Action, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -57,9 +57,14 @@ fn info(info: &user_app::Info) -> ProcInfo {
     ProcInfo { pid: info.pid, name: info.name, state, ticks: info.ticks, syscalls: info.syscalls, frames }
 }
 
-impl Processes for KernelProcs {
-    fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
-        match user_app::spawn(name, HHDM.load(Ordering::Acquire)) {
+/// An ELF file read for `run FILE.elf`; zero at boot (.bss).
+static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
+/// The largest ELF file `run` loads.
+const ELF_FILE_BYTES: usize = 32 * 1024;
+
+impl KernelProcs {
+    fn start(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
+        match user_app::spawn(name, image, HHDM.load(Ordering::Acquire)) {
             Ok(pid) => {
                 serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={}\n", user_app::FRAMES));
                 Ok(pid)
@@ -69,6 +74,27 @@ impl Processes for KernelProcs {
                 Err(error.reason())
             }
         }
+    }
+}
+
+impl Processes for KernelProcs {
+    fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+        let image = user_app::image(name).ok_or("no such program")?;
+        self.start(name, image)
+    }
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+        // SAFETY: boot CPU only, and only here; the launch reads the bytes
+        // before this returns, so the buffer is free again afterwards.
+        let buffer = unsafe { &mut *(&raw mut ELF_FILE) };
+        let n = volume.read(path, buffer).map_err(|_| "cannot read the file")?;
+        if n == ELF_FILE_BYTES {
+            return Err("the file is larger than 32 KiB");
+        }
+        serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
+        self.start(name, &buffer[..n])
+    }
+    fn image(&self, name: &str) -> Option<&'static [u8]> {
+        user_app::image(name)
     }
     fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
         user_app::kill(pid).map_err(user_app::Error::reason)
@@ -95,7 +121,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 if let user_app::State::Ended(user_app::Exit::Fault { vector, error, rip }) = p.state {
                     serial::write_fmt(format_args!(
                         "WOLFOS_APP_FAULT name={} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
-                        p.name, p.pid,
+                        p.name.as_str(), p.pid,
                     ));
                 }
                 let exit = match p.state {
@@ -105,7 +131,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
-                    p.name, p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == user_app::FRAMES),
+                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == user_app::FRAMES),
                 ));
                 desk.process_ended(&info(p))
             }

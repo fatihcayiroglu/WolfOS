@@ -32,7 +32,9 @@ COUNT = ("WOLFOS_APP_EXIT name=count pid=4 exit=0 cpl3=1 own_cr3=1 preemptive=1 
 SPIN = ("WOLFOS_APP_EXIT name=spin pid=3 exit=-9 cpl3=1 own_cr3=1 preemptive=1 syscalls=0 ticks=41 "
         "frames_freed=7 pmm_no_leak=1")
 SPAWNS = ["WOLFOS_APP_SPAWN name=hello pid=1 frames=7", "WOLFOS_APP_SPAWN name=fault pid=2 frames=7",
-          "WOLFOS_APP_SPAWN name=spin pid=3 frames=7", "WOLFOS_APP_SPAWN name=count pid=4 frames=7"]
+          "WOLFOS_APP_SPAWN name=spin pid=3 frames=7", "WOLFOS_APP_SPAWN name=count pid=4 frames=7",
+          "WOLFOS_APP_SPAWN name=hello pid=5 frames=7"]
+FILE = "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560"
 
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
@@ -114,6 +116,12 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_COMMAND name=ps",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         SPIN,
+        "WOLFOS_DESKTOP_COMMAND name=install",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
+        "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560",
+        "WOLFOS_APP_SPAWN name=hello pid=5 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        HELLO.replace("pid=1", "pid=5"),
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -532,7 +540,8 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
         rows = {"HELLO": HELLO, "FAULT": FAULT, "FAULT_EXIT": FAULT_EXIT, "COUNT": COUNT, "SPIN": SPIN}
         for key, (old, new) in change.items():
             rows[key] = rows[key].replace(old, new)
-        return SPAWNS + [rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"]]
+        return SPAWNS + [FILE, rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
+                         HELLO.replace("pid=1", "pid=5")]
 
     def test_every_run_is_required_as_logged(self):
         self.assertIn("spin killed after 41 ticks", check_apps(self.rows()))
@@ -541,7 +550,12 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=full[n]):
                 check_apps(full[:n] + full[n + 1:])
         with self.assertRaises(ValueError):
-            check_apps(SPAWNS + [HELLO, FAULT_EXIT, FAULT, COUNT, SPIN])
+            check_apps(SPAWNS + [FILE, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5")])
+        for bad in (FILE.replace("bytes=12560", "bytes=0"), FILE.replace("apps/hello.elf", "hello.elf")):
+            rows = self.rows()
+            rows[rows.index(FILE)] = bad
+            with self.assertRaises(ValueError):
+                check_apps(rows)
 
     def test_wrong_counts_leaks_or_kernel_faults_fail(self):
         for key, old, new in (
@@ -561,11 +575,11 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_apps(self.rows() + ["WOLFOS_APP_REFUSED name=hello reason=Memory"])
         with self.assertRaises(ValueError):
-            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2]] + self.rows()[4:])
+            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2], SPAWNS[4]] + self.rows()[5:])
 
     def test_the_process_commands_are_required(self):
         rows = log().split("\r\n")
-        for name in ("run", "ps", "kill"):
+        for name in ("run", "ps", "kill", "install"):
             at = [i for i, row in enumerate(rows) if row == f"WOLFOS_DESKTOP_COMMAND name={name}"]
             self.assertTrue(at)
             without = "\r\n".join(row for i, row in enumerate(rows) if i != at[0])

@@ -50,7 +50,8 @@ mouse, never writing to serial:
    `run spin &` starts a process that never makes a system call, and
    `run count` still prints its five lines and exits while spin runs:
    the 100 Hz PIT preempts spin; `ps` lists it and `kill` ends it, with
-   its frames returned (ADR-0341);
+   its frames returned (ADR-0341); `install hello` writes the program to
+   apps/hello.elf on WolfFS and `run apps/hello.elf` loads it from there;
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -170,6 +171,8 @@ RUN_COMMANDS = (
     ("r", "u", "n", "spc", "c", "o", "u", "n", "t", "ret"),
     ("p", "s", "ret"),
     ("k", "i", "l", "l", "spc", "3", "ret"),
+    ("i", "n", "s", "t", "a", "l", "l", "spc", "h", "e", "l", "l", "o", "ret"),
+    ("r", "u", "n", "spc", "a", "p", "p", "s", "slash", "h", "e", "l", "l", "o", "dot", "e", "l", "f", "ret"),
 )
 # What the programs print (user/apps/*.S): one PUTC call a byte.
 HELLO_TEXT = "Hello from a Ring 3 WolfOS app!\n"
@@ -183,12 +186,14 @@ RUNS = (
     ("fault", 2, -1, len(FAULT_TEXT)),
     ("count", 4, 0, 1 + len(COUNT_TEXT) + 5 + 1),
     ("spin", 3, -9, 0),
+    ("hello", 5, 0, len(HELLO_TEXT) + 3),
 )
 APP_EXIT = re.compile(
     r"WOLFOS_APP_EXIT name=(hello|fault|count|spin) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=7 pmm_no_leak=1"
 )
 APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin) pid=(\d+) frames=7")
+APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/hello\.elf bytes=(\d+)")
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
 
 
@@ -201,10 +206,14 @@ def check_apps(rows: list[str]) -> str:
     spawns = [APP_SPAWN.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_SPAWN ")]
     exits = [APP_EXIT.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_EXIT ")]
     faults = [APP_FAULT.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_FAULT ")]
-    if not all(spawns) or [m.groups() for m in spawns] != [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4")]:
+    files = [APP_FILE.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_FILE ")]
+    if len(files) != 1 or not files[0] or not 0 < int(files[0].group(1)) < 32768:
+        raise ValueError(f"expected hello loaded once from apps/hello.elf, got {files}")
+    expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5")]
+    if not all(spawns) or [m.groups() for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
-    if len(exits) != 4 or not all(exits) or len(faults) != 1 or not faults[0]:
-        raise ValueError(f"expected four well-formed exits and one fault, got {exits} {faults}")
+    if len(exits) != len(RUNS) or not all(exits) or len(faults) != 1 or not faults[0]:
+        raise ValueError(f"expected {len(RUNS)} well-formed exits and one fault, got {exits} {faults}")
     for match, (name, pid, code, calls) in zip(exits, RUNS):
         if match.groups()[:4] != (name, str(pid), str(code), str(calls)):
             raise ValueError(f"{name} run wrong: {match.group(0)}")
@@ -220,7 +229,7 @@ def check_apps(rows: list[str]) -> str:
     if not rows[order[0]].startswith("WOLFOS_APP_FAULT"):
         raise ValueError("the fault line must come before fault's exit")
     return (f"hello exited 0, fault stopped by #PF, count finished while spin ran, "
-            f"spin killed after {exits[3].group(5)} ticks, 7 frames freed each")
+            f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, 7 frames freed each")
 
 
 # What the smoke types into WolfEditor before saving notes/today.txt.
@@ -427,6 +436,9 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=ps",
         "WOLFOS_DESKTOP_COMMAND name=kill",
+        "WOLFOS_DESKTOP_COMMAND name=install",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows)
@@ -940,6 +952,13 @@ def main() -> int:
             qmp.keys(*RUN_COMMANDS[5])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=spin ", deadline, start=begin)
             print("PASS: kill ended spin and returned its frames")
+            begin = len(output)
+            qmp.keys(*RUN_COMMANDS[6])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=7 ", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*RUN_COMMANDS[7])
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=hello pid=5 ", deadline, start=begin)
+            print("PASS: hello ran again, loaded as an ELF file from WolfFS")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill",
+    b"run", b"ps", b"kill", b"install",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -98,11 +98,35 @@ pub enum ProcState {
     Ended(RunEnd),
 }
 
+/// A process's name: a program's, or the file it was loaded from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcName {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+impl ProcName {
+    /// `name`, cut to 16 bytes at a character boundary.
+    pub fn new(name: &str) -> Self {
+        let mut len = name.len().min(16);
+        while !name.is_char_boundary(len) {
+            len -= 1;
+        }
+        let mut bytes = [0; 16];
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Self { bytes, len }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("?")
+    }
+}
+
 /// One process, as `ps`, WolfMonitor and the end report show it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcInfo {
     pub pid: u64,
-    pub name: &'static str,
+    pub name: ProcName,
     pub state: ProcState,
     /// Clock ticks (10 ms) it ran at CPL3.
     pub ticks: u64,
@@ -113,8 +137,12 @@ pub struct ProcInfo {
 
 /// The kernel's processes, as the shell and the desk use them.
 pub trait Processes {
-    /// Start the named program; its pid.
+    /// Start the named built-in program; its pid.
     fn spawn(&mut self, name: &str) -> Result<u64, &'static str>;
+    /// Start the ELF file at `path` on `volume`, named `name`.
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str>;
+    /// A built-in program's ELF image, for `install`.
+    fn image(&self, name: &str) -> Option<&'static [u8]>;
     fn kill(&mut self, pid: u64) -> Result<(), &'static str>;
     /// Each process that has not been reported as ended.
     fn each(&mut self, each: &mut dyn FnMut(&ProcInfo));
@@ -126,6 +154,12 @@ pub struct NoProcesses;
 impl Processes for NoProcesses {
     fn spawn(&mut self, _: &str) -> Result<u64, &'static str> {
         Err("no processes on this desktop")
+    }
+    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume) -> Result<u64, &'static str> {
+        Err("no processes on this desktop")
+    }
+    fn image(&self, _: &str) -> Option<&'static [u8]> {
+        None
     }
     fn kill(&mut self, _: u64) -> Result<(), &'static str> {
         Err("no such process")
@@ -433,7 +467,7 @@ impl Shell {
         reply.put(b"[");
         reply.number(info.pid);
         reply.put(b"] ");
-        reply.put(info.name.as_bytes());
+        reply.put(info.name.as_str().as_bytes());
         reply.put(b" ");
         match info.state {
             ProcState::Ended(RunEnd::Exited(status)) => {
@@ -467,8 +501,56 @@ impl Shell {
     }
 
     /// `run`, `run NAME [&]`, `ps` and `kill PID`.
-    fn process_command(&mut self, line: &[u8], reply: &mut Reply, procs: &mut dyn Processes) -> bool {
+    fn process_command(
+        &mut self,
+        line: &[u8],
+        reply: &mut Reply,
+        procs: &mut dyn Processes,
+        volume: &mut dyn Volume,
+    ) -> bool {
         match line {
+            [b'i', b'n', b's', b't', b'a', b'l', b'l', b' ', rest @ ..] => {
+                reply.ran = Some("install");
+                let name = trim(rest);
+                let found = self.programs.iter().find(|(known, _)| known.as_bytes() == name);
+                let Some(image) = found.and_then(|(known, _)| procs.image(known)) else {
+                    reply.put(b"no program named ");
+                    reply.put(printable(name));
+                    reply.put(b"; run lists them\r\n");
+                    return true;
+                };
+                let mut path = [0u8; 32];
+                let n = {
+                    let parts: [&[u8]; 3] = [b"apps/", name, b".elf"];
+                    let mut at = 0;
+                    for part in parts {
+                        path[at..at + part.len()].copy_from_slice(part);
+                        at += part.len();
+                    }
+                    at
+                };
+                let path = core::str::from_utf8(&path[..n]).unwrap_or("");
+                let made = match volume.kind("apps") {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(&b"apps is a file"[..]),
+                    None => volume.make_folder("apps"),
+                };
+                match made.and_then(|()| volume.write(path, image)) {
+                    Ok(()) => {
+                        reply.put(b"installed /");
+                        reply.put(path.as_bytes());
+                        reply.put(b", ");
+                        reply.number(image.len() as u64);
+                        reply.put(b" bytes\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"install: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
             b"ps" => {
                 reply.ran = Some("ps");
                 reply.put(b"  PID NAME     STATE      CPU  CALLS\r\n");
@@ -478,8 +560,8 @@ impl Shell {
                     reply.put(b"  ");
                     reply.padded(info.pid, 3);
                     reply.put(b" ");
-                    reply.put(info.name.as_bytes());
-                    for _ in info.name.len()..9 {
+                    reply.put(info.name.as_str().as_bytes());
+                    for _ in info.name.as_str().len()..9 {
                         reply.put(b" ");
                     }
                     reply.put(match info.state {
@@ -532,28 +614,42 @@ impl Shell {
                 reply.put(about.as_bytes());
                 reply.put(b"\r\n");
             }
-            reply.put(b"run NAME starts one in Ring 3; run NAME & in the background\r\n");
+            reply.put(b"run NAME starts one in Ring 3; run NAME & in the background;\r\n");
+            reply.put(b"install NAME copies it to /apps, where run FILE.elf loads it\r\n");
             return true;
         };
         let background = name.ends_with(b"&");
         if background {
             name = trim(&name[..name.len() - 1]);
         }
-        let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) else {
+        // An ELF file on the volume: its name without folder or ".elf".
+        let file = name.ends_with(b".elf") && !name.contains(&b' ');
+        let started = if file {
+            match self.resolve(name) {
+                Some(path) => {
+                    let stem = path.name().strip_suffix(".elf").unwrap_or(path.name());
+                    let stem = if stem.is_empty() { "elf" } else { stem };
+                    procs.spawn_file(stem, path.as_str(), volume).map(|pid| (pid, ProcName::new(stem)))
+                }
+                None => Err("path too long"),
+            }
+        } else if let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) {
+            procs.spawn(known).map(|pid| (pid, ProcName::new(known)))
+        } else {
             reply.put(b"no program named ");
             reply.put(printable(name));
             reply.put(b"; run lists them\r\n");
             return true;
         };
-        match procs.spawn(known) {
-            Ok(pid) if background => {
+        match started {
+            Ok((pid, shown)) if background => {
                 reply.put(b"[");
                 reply.number(pid);
                 reply.put(b"] ");
-                reply.put(known.as_bytes());
+                reply.put(shown.as_str().as_bytes());
                 reply.put(b" started\r\n");
             }
-            Ok(pid) => {
+            Ok((pid, _)) => {
                 self.foreground = Some(pid);
                 reply.action = Action::Wait;
             }
@@ -1146,7 +1242,7 @@ impl Shell {
             let n = line.len();
             copy[..n].copy_from_slice(line);
             if self.file_command(&copy[..n], reply, volume)
-                || self.process_command(&copy[..n], reply, procs)
+                || self.process_command(&copy[..n], reply, procs, volume)
             {
                 return;
             }
@@ -1190,7 +1286,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME [&], ps, kill PID\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -1955,11 +2051,22 @@ mod tests {
             if let Some(why) = self.refuse {
                 return Err(why);
             }
-            let name = PROGRAMS.iter().find(|(n, _)| *n == name).unwrap().0;
             let pid = self.next;
             self.next += 1;
+            let name = ProcName::new(name);
             self.list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
             Ok(pid)
+        }
+        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+            let mut buf = [0u8; 64];
+            let n = volume.read(path, &mut buf).map_err(|_| "cannot read the file")?;
+            if !buf[..n].starts_with(b"\x7fELF") {
+                return Err("not an ELF file");
+            }
+            self.spawn(name)
+        }
+        fn image(&self, name: &str) -> Option<&'static [u8]> {
+            (name == "hello").then_some(&b"\x7fELF hello"[..])
         }
         fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
@@ -2117,5 +2224,88 @@ mod tests {
         let shell = Shell::new();
         assert_eq!(text(&shell.output(b"a\x07\xffb\n", false)), "a??b\r\n");
         assert_eq!(text(&shell.output(b"", true)), "(output was dropped)\r\n");
+    }
+
+    /// A volume of whole files in memory, for `install` and `run FILE.elf`.
+    #[derive(Default)]
+    struct Disk(Vec<(String, Vec<u8>)>);
+
+    impl Volume for Disk {
+        fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn kind(&mut self, path: &str) -> Option<bool> {
+            self.0.iter().find(|(p, _)| p == path).map(|(_, d)| d.is_empty() && !path.ends_with(".elf"))
+        }
+        fn read(&mut self, path: &str, out: &mut [u8]) -> Result<usize, &'static [u8]> {
+            let (_, data) = self.0.iter().find(|(p, _)| p == path).ok_or(&b"not_found"[..])?;
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn write(&mut self, path: &str, data: &[u8]) -> Result<(), &'static [u8]> {
+            self.0.retain(|(p, _)| p != path);
+            self.0.push((path.into(), data.into()));
+            Ok(())
+        }
+        fn make_folder(&mut self, path: &str) -> Result<(), &'static [u8]> {
+            self.0.push((path.into(), Vec::new()));
+            Ok(())
+        }
+        fn remove(&mut self, _: &str) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn rename(&mut self, _: &str, _: &str) -> Result<(), &'static [u8]> {
+            Ok(())
+        }
+        fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
+            let data = self.0.iter().find(|(p, _)| p == from).ok_or(&b"not_found"[..])?.1.clone();
+            self.write(to, &data)
+        }
+    }
+
+    #[test]
+    fn install_puts_a_program_in_apps_and_run_loads_elf_files() {
+        let mut shell = Shell::new();
+        shell.set_programs(&[("hello", "greets"), ("spin", "loops")]);
+        let mut procs = Fake::new();
+        let mut disk = Disk::default();
+        let cmd = |shell: &mut Shell, procs: &mut Fake, disk: &mut Disk, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input_with(&bytes, facts, disk, procs);
+            String::from_utf8(reply.as_bytes().to_vec()).unwrap()
+        };
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "install hello");
+        assert!(shown.contains("installed /apps/hello.elf, 10 bytes\r\n"), "{shown}");
+        assert_eq!(disk.0.iter().filter(|(p, _)| p == "apps").count(), 1);
+        // Installing again keeps the one folder and replaces the file.
+        cmd(&mut shell, &mut procs, &mut disk, "install hello");
+        assert_eq!(disk.0.iter().filter(|(p, _)| p == "apps").count(), 1);
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "install spin").contains("no program named spin"));
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "install nope").contains("no program named nope"));
+        // A copy under another name runs under that name, from any folder.
+        disk.copy("apps/hello.elf", "greet.elf").unwrap();
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run greet.elf &");
+        assert!(shown.contains("[1] greet started\r\n"), "{shown}");
+        assert_eq!(procs.list[0].name.as_str(), "greet");
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run /apps/hello.elf &");
+        assert!(shown.contains("[2] hello started"), "{shown}");
+        // Missing or non-ELF files are refused, and nothing starts.
+        disk.write("notes.elf", b"just text").unwrap();
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run notes.elf").contains("run: not an ELF file"));
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run missing.elf").contains("run: cannot read the file"));
+        assert_eq!(procs.list.len(), 2);
+        // Foreground from a file waits like a program does.
+        let reply = shell.input_with(b"run greet.elf\r", facts, &mut disk, &mut procs);
+        assert_eq!(reply.action, Action::Wait);
+    }
+
+    #[test]
+    fn process_names_are_cut_at_a_character_boundary() {
+        assert_eq!(ProcName::new("hello").as_str(), "hello");
+        assert_eq!(ProcName::new("a-very-long-program-name").as_str(), "a-very-long-prog");
+        assert_eq!(ProcName::new("çççççççççç").as_str(), "çççççççç");
+        assert_eq!(ProcName::new("").as_str(), "");
     }
 }
