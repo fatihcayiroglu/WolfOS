@@ -13,14 +13,14 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreTicks, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
 use crate::{
-    acpi_walk, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
+    acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -249,6 +249,10 @@ impl Processes for KernelProcs {
             }
         });
     }
+    fn cores(&mut self) -> Option<CoreTicks> {
+        let (clock, busy) = ap_desktop::usage();
+        Some(CoreTicks { clock, busy })
+    }
 }
 
 /// Show what processes wrote and how ended ones ended, and log the ends.
@@ -266,7 +270,9 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
         // Heap and shared-memory calls (ADR-0350, ADR-0357) are the kernel's alone.
         if user_heap::is_memory_call(request.number) || shared_memory::is_shared_call(request.number) {
-            let _ = user_app::answer(request.pid, user_app::memory_call(request.pid, request.number, request.args));
+            if let Some(value) = user_app::memory_call(request.pid, request.number, request.args) {
+                let _ = user_app::answer(request.pid, value);
+            }
             continue;
         }
         // Message ports (ADR-0351): a receive with a timeout may wait.
@@ -355,6 +361,12 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                     user_app::State::Ended(user_app::Exit::Killed) => -9,
                     _ => -1,
                 };
+                // Where it ran (ADR-0360): its processor and how many
+                // slices it was given there.
+                serial::write_fmt(format_args!(
+                    "WOLFOS_APP_CPU name={} pid={} cpu={} slices={}\n",
+                    p.name.as_str(), p.pid, p.cpu, p.slices,
+                ));
                 serial::write_fmt(format_args!(
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
                     p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),
@@ -811,6 +823,8 @@ pub fn run(boot: Boot) -> ! {
                 // One time slice; the desk shows what came of it, and
                 // WolfMonitor's process rows a few times a second.
                 user_app::step();
+                // The APs' slices are served between the BSP's (ADR-0360).
+                user_app::run_aps();
                 x86_64::instructions::interrupts::enable();
                 let now = user_app::ticks();
                 if pump(&mut desk) || now >= refreshed + 25 {

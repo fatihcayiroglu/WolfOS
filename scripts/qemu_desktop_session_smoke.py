@@ -344,6 +344,43 @@ APP_WINDOW = re.compile(r"WOLFOS_APP_WINDOW pid=(\d+) handle=(0x[0-9a-f]+) width
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
 
 
+SMP_PREPARED = "WOLFOS_SMP_DESKTOP_PREPARED ok=1 cpus=2 aps=1"
+SMP_ONLINE = "WOLFOS_SMP_DESKTOP_AP cpu=1 online=1"
+APP_CPU = re.compile(r"WOLFOS_APP_CPU name=([a-z]+) pid=(\d+) cpu=(\d+) slices=(\d+)")
+
+
+def check_smp(rows: list[str]) -> str:
+    """ADR-0360: with -smp 2 the desktop prepares its one AP, which comes
+    online before the first program starts; then every program runs at
+    CPL3 on that AP, each exit preceded by where it ran, and spin, which
+    never yields, gets more than one slice there: the AP's own timer
+    preempts it."""
+    if rows.count(SMP_PREPARED) != 1:
+        raise ValueError(f"expected {SMP_PREPARED!r} once")
+    online = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_SMP_DESKTOP_AP ")]
+    if [rows[i] for i in online] != [SMP_ONLINE]:
+        raise ValueError(f"expected AP 1 online once and never offline, got {[rows[i] for i in online]}")
+    spawns = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SPAWN ")]
+    if not spawns or online[0] > spawns[0]:
+        raise ValueError("AP 1 must come online before the first program starts")
+    exits = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT ")]
+    cpus = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_CPU ")]
+    if [i + 1 for i in cpus] != exits:
+        raise ValueError("expected one WOLFOS_APP_CPU line right before each exit")
+    slices = {}
+    for i in cpus:
+        match = APP_CPU.fullmatch(rows[i])
+        exit_match = APP_EXIT.fullmatch(rows[i + 1])
+        if not match or not exit_match or match.groups()[:2] != exit_match.groups()[:2]:
+            raise ValueError(f"malformed or mismatched placement: {rows[i]}")
+        if match.group(3) != "1" or int(match.group(4)) < 1:
+            raise ValueError(f"{match.group(1)} did not run on AP 1: {rows[i]}")
+        slices[match.group(1)] = max(slices.get(match.group(1), 0), int(match.group(4)))
+    if slices.get("spin", 0) < 2:
+        raise ValueError("spin never yields: it must get more than one slice on AP 1")
+    return f"all {len(cpus)} programs ran on AP 1, spin in {slices['spin']} preempted slices"
+
+
 def reader_run(pid: int, size: int) -> tuple[str, int, int, int]:
     """A reader exit: status 0, and its system calls for a `size`-byte
     file: OPEN, a READ per 64 bytes and one at the end, PUTC each byte,
@@ -751,6 +788,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
+    smp = check_smp(rows)
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
     others = [m for m in marks if not m.startswith("WOLFOS_DESKTOP_INPUT ")]
     if others != expected:
@@ -781,7 +819,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     if returncode != 0:
         raise ValueError(f"QEMU exited with {returncode}")
     return (f"desktop {r.width}x{r.height}: mem/editing/completion/history/font ran, focus moved by clicks, terminal dragged to "
-            f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, {apps}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
+            f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, {apps}, {smp}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
 
 
 def ppm(data: bytes) -> tuple[int, int, bytes]:

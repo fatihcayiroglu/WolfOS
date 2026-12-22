@@ -39,8 +39,8 @@ use x86_64::{
 };
 
 use crate::{
-    address_space_retirement::Phase,
-    app_files, ipc_ports, shared_memory, user_heap, win_calls,
+    address_space_retirement::{Phase, Ticket},
+    ap_desktop, app_files, ipc_ports, shared_memory, user_heap, win_calls,
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -219,9 +219,14 @@ pub struct Info {
     pub shared_freed: usize,
     /// Slices it runs in a row each round (ADR-0346).
     pub priority: Priority,
+    /// The CPU it runs on for its whole life: 0 the BSP, 1 and up an AP
+    /// (ADR-0360).
+    pub cpu: usize,
+    /// Slices it ran.
+    pub slices: u64,
 }
 
-type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, 1>;
+type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, { ap_desktop::CPUS }>;
 
 struct Proc {
     info: Info,
@@ -242,6 +247,8 @@ struct Proc {
     dropped: bool,
     /// A call waiting for the desktop's answer.
     request: Option<Request>,
+    /// Killed while it ran on an AP: it ends when that slice does.
+    kill: bool,
 }
 
 /// Why a slice ended, set by the trap that ended it.
@@ -273,6 +280,12 @@ struct Table {
     hhdm: u64,
     /// Memory shared between processes (ADR-0357).
     regions: shared_memory::Regions,
+    /// Each AP's round robin, and the slice it runs: the process's slot,
+    /// its CPU ticket and the tick the slice was ordered at (ADR-0360).
+    ap_queues: [RoundRobin; ap_desktop::MAX_APS],
+    ap_current: [Option<(usize, Ticket, u64)>; ap_desktop::MAX_APS],
+    /// Whether each AP was last logged online.
+    ap_announced: [bool; ap_desktop::MAX_APS],
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -292,6 +305,9 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     entered: 0,
     hhdm: 0,
     regions: shared_memory::Regions::new(),
+    ap_queues: [const { RoundRobin::new() }; ap_desktop::MAX_APS],
+    ap_current: [None; ap_desktop::MAX_APS],
+    ap_announced: [false; ap_desktop::MAX_APS],
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -406,6 +422,40 @@ unsafe extern "C" {
 const _: () = assert!(core::mem::size_of::<UserSyscallFrame>() == user_syscall_abi::FRAME_BYTES);
 const _: () = assert!(user_syscall_abi::GPR_BYTES == 15 * 8);
 
+/// Enter CPL3 with `frame`, saving the kernel stack pointer at `resume`;
+/// returns when a trap resumes through `resume` (ADR-0360: the APs' slices
+/// use the same entry as the BSP's).
+///
+/// # Safety
+/// The current CR3 maps the program and the whole kernel; the frame is a
+/// checked CPL3 frame; every way back calls `resume` with that pointer.
+pub unsafe fn enter(frame: &UserSyscallFrame, resume: *mut u64) {
+    // SAFETY: the caller's contract.
+    unsafe { wolfos_app_enter(frame, resume) }
+}
+
+/// Come back from CPL3 to the `enter` that saved `stack`.
+///
+/// # Safety
+/// `stack` is the value that `enter` saved on this CPU for the slice that
+/// is ending, and the boot CR3 is loaded.
+pub unsafe fn resume(stack: u64) -> ! {
+    // SAFETY: the caller's contract.
+    unsafe { wolfos_app_resume(stack) }
+}
+
+/// After a trap from CPL3: SS is null and DS and ES may be cleared.
+pub fn kernel_segments() {
+    // SAFETY: KERNEL_DATA is the kernel data descriptor in the BSP's GDT
+    // and in each AP's, which are built in the same order.
+    unsafe {
+        let data = SegmentSelector(KERNEL_DATA);
+        SS::set_reg(data);
+        DS::set_reg(data);
+        ES::set_reg(data);
+    }
+}
+
 /// The IDT entry for IRQ0 on the desktop.
 pub fn irq0_address() -> x86_64::VirtAddr {
     x86_64::VirtAddr::new(wolfos_app_irq0_entry as *const () as usize as u64)
@@ -458,11 +508,29 @@ pub fn spawn(name: &str, image: &[u8], hhdm: u64, args: &[u8]) -> Result<u64, Er
     without_interrupts(|| {
         let t = table();
         let free = t.slots.iter().position(Option::is_none).ok_or(Error::Full)?;
-        let proc = launch(ProcName::new(name), image, hhdm, args)?;
+        let mut proc = launch(ProcName::new(name), image, hhdm, args)?;
         let pid = proc.info.pid;
+        proc.info.cpu = place(t);
         t.slots[free] = Some(proc);
         Ok(pid)
     })
+}
+
+/// The CPU a new process runs on (ADR-0360): the online AP with the
+/// fewest live processes, the lowest on a tie; the BSP when no AP is
+/// online, which keeps the desktop's own work there.
+fn place(t: &Table) -> usize {
+    (1..ap_desktop::CPUS)
+        .filter(|&cpu| ap_desktop::online(cpu, t.user_cs, t.user_ss))
+        .min_by_key(|&cpu| {
+            t.slots.iter().flatten().filter(|p| p.info.cpu == cpu && !matches!(p.info.state, State::Ended(_))).count()
+        })
+        .unwrap_or(0)
+}
+
+/// Whether the process in slot `index` runs on an AP now.
+fn on_ap(t: &Table, index: usize) -> bool {
+    t.ap_current.iter().flatten().any(|(at, _, _)| *at == index)
 }
 
 fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
@@ -588,7 +656,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
     // audited above; no CPU has loaded the root, PCID is off and the user
     // leaves are not global. Only step() loads it, through the owner's
     // reservations.
-    let owner = match unsafe { tx.publish::<1>(pid, boot_cr3) } {
+    let owner = match unsafe { tx.publish::<{ ap_desktop::CPUS }>(pid, boot_cr3) } {
         Ok(owner) => owner,
         Err((tx, _)) => return Err(rolled_back(tx.abort(), total, Error::Publish)),
     };
@@ -616,6 +684,8 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             freed: 0,
             heap_freed: 0,
             shared_freed: 0,
+            cpu: 0,
+            slices: 0,
             priority: Priority::Normal,
         },
         owner: Some(owner),
@@ -638,6 +708,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         len: 0,
         dropped: false,
         request: None,
+        kill: false,
     })
 }
 
@@ -663,10 +734,14 @@ fn ready(proc: &Proc, now: u64) -> bool {
         }
 }
 
-/// Whether `step` would run anything now.
+/// Whether `step` or `run_aps` has anything to do now.
 pub fn runnable() -> bool {
     let now = ticks();
-    without_interrupts(|| table().slots.iter().flatten().any(|p| ready(p, now)))
+    without_interrupts(|| {
+        let t = table();
+        // A ready process on an AP counts too: `run_aps` orders its slice.
+        t.ap_current.iter().any(Option::is_some) || t.slots.iter().flatten().any(|p| ready(p, now))
+    })
 }
 
 /// Run one time slice of the next runnable process. False if none is.
@@ -676,7 +751,7 @@ pub fn step() -> bool {
     let now = ticks();
     let t = table();
     let weights: [Option<u8>; MAX] = core::array::from_fn(|i| {
-        t.slots[i].as_ref().filter(|p| ready(p, now)).map(|p| p.info.priority.weight())
+        t.slots[i].as_ref().filter(|p| p.info.cpu == 0 && ready(p, now)).map(|p| p.info.priority.weight())
     });
     let Some(index) = t.queue.pick(&weights) else {
         return false;
@@ -700,6 +775,7 @@ pub fn step() -> bool {
     };
     let frame = proc.frame;
     proc.info.state = State::Ready;
+    proc.info.slices += 1;
     let root = proc.root;
     t.current = index;
     t.leave = None;
@@ -750,6 +826,171 @@ pub fn step() -> bool {
         proc.info.state = State::Sleeping(until);
     }
     true
+}
+
+/// Serve the APs' slices (ADR-0360): let a loaded slice run once its
+/// owner confirms the CPU, take back what a done slice brought, and order
+/// the next slice on an idle AP. Called by the desktop between its own
+/// work; never waits for an AP.
+pub fn run_aps() {
+    without_interrupts(|| {
+        for slot in 0..ap_desktop::MAX_APS {
+            serve_ap(slot + 1);
+        }
+    })
+}
+
+fn serve_ap(cpu: usize) {
+    let t = table();
+    let slot = cpu - 1;
+    match ap_desktop::state(cpu) {
+        ap_desktop::LOADED => {
+            let Some((index, ticket, _)) = t.ap_current[slot] else { return ap_desktop::release(cpu, false) };
+            let loaded = ap_desktop::reported_cr3(cpu);
+            let root = t.slots_root(index);
+            let confirmed = t.slots[index]
+                .as_mut()
+                .and_then(|p| p.owner.as_mut())
+                .is_some_and(|owner| loaded == root && owner.confirm_active(ticket, loaded).is_ok());
+            ap_desktop::release(cpu, confirmed);
+        }
+        ap_desktop::DONE => {
+            // Served and straight to the next slice, so the AP does not
+            // wait for the next pass.
+            done_on_ap(cpu);
+            if ap_desktop::state(cpu) == ap_desktop::IDLE && ap_desktop::online(cpu, t.user_cs, t.user_ss) {
+                order_on_ap(cpu);
+            }
+        }
+        ap_desktop::IDLE => {
+            let online = ap_desktop::online(cpu, t.user_cs, t.user_ss);
+            // Each AP's coming online is logged once.
+            if online != t.ap_announced[slot] {
+                t.ap_announced[slot] = online;
+                crate::serial::write_fmt(format_args!("WOLFOS_SMP_DESKTOP_AP cpu={cpu} online={}\n", u8::from(online)));
+            }
+            // An AP never goes offline once online, so a process placed
+            // on it stays there: each address space has one CPU user.
+            if online {
+                order_on_ap(cpu);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Table {
+    fn slots_root(&self, index: usize) -> u64 {
+        self.slots[index].as_ref().map_or(0, |p| p.root)
+    }
+}
+
+fn order_on_ap(cpu: usize) {
+    let t = table();
+    let slot = cpu - 1;
+    if t.ap_current[slot].is_some() {
+        return;
+    }
+    let now = ticks();
+    let weights: [Option<u8>; MAX] = core::array::from_fn(|i| {
+        t.slots[i].as_ref().filter(|p| p.info.cpu == cpu && ready(p, now)).map(|p| p.info.priority.weight())
+    });
+    let Some(index) = t.ap_queues[slot].pick(&weights) else { return };
+    let proc = t.slots[index].as_mut().expect("chosen slot holds a process");
+    let Some(owner) = proc.owner.as_mut() else { return };
+    let ticket = match proc.context.take() {
+        Some(context) => match owner.reserve_saved_resume(context, cpu) {
+            // SAFETY: the saved frame is copied into the order and never
+            // resumed again, so revoking its ticket first is exact.
+            Ok(ticket) if unsafe { owner.revoke_saved_context(context) }.is_ok() => ticket,
+            _ => {
+                end(index, Exit::BadFrame);
+                return;
+            }
+        },
+        None => match owner.reserve_cpu(cpu) {
+            Ok(ticket) => ticket,
+            Err(_) => {
+                end(index, Exit::BadFrame);
+                return;
+            }
+        },
+    };
+    proc.info.state = State::Ready;
+    proc.info.slices += 1;
+    if ap_desktop::order(cpu, proc.root, &proc.frame) {
+        t.ap_current[slot] = Some((index, ticket, now));
+    } else {
+        // The mailbox was idle a moment ago; never leave a reservation.
+        let boot = t.boot_cr3;
+        let _ = proc.owner.as_mut().map(|o| o.acknowledge_quiescent(ticket, boot));
+        end(index, Exit::BadFrame);
+    }
+}
+
+/// Whether `frame`, brought back from CPL3, is one the program may resume.
+fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
+    let hardware = frame.hardware;
+    hardware.cs == t.user_cs
+        && hardware.ss == t.user_ss
+        && (user_ring_entry::USER_MIN..user_ring_entry::USER_END).contains(&hardware.rip)
+        && user_syscall_abi::valid_user_rflags(hardware.rflags & !0x200)
+        && hardware.rflags & 0x200 != 0
+}
+
+fn done_on_ap(cpu: usize) {
+    let t = table();
+    let slot = cpu - 1;
+    let Some((trap, mut frame)) = ap_desktop::collect(cpu) else { return };
+    let Some((index, ticket, since)) = t.ap_current[slot].take() else { return };
+    let boot = t.boot_cr3;
+    let back = ap_desktop::reported_cr3(cpu);
+    let user_ok = user_frame(t, &frame);
+    let Some(proc) = t.slots[index].as_mut() else { return };
+    proc.info.ticks += ticks().saturating_sub(since);
+    let quiet = proc.owner.as_mut().is_some_and(|owner| back == boot && owner.acknowledge_quiescent(ticket, back).is_ok());
+    if !quiet {
+        end(index, Exit::BadFrame);
+        return;
+    }
+    let why = match trap {
+        // Nothing ran: the frame is as ordered, and runs next time.
+        ap_desktop::Trap::Refused => Leave::Yield,
+        _ if !user_ok => Leave::Exit(Exit::BadFrame),
+        ap_desktop::Trap::Timer => {
+            proc.frame = frame;
+            Leave::Preempted
+        }
+        ap_desktop::Trap::Fault { vector, error, rip } => Leave::Exit(Exit::Fault { vector, error, rip }),
+        ap_desktop::Trap::Syscall => match serve_syscall(proc, &mut frame) {
+            None => {
+                proc.frame = frame;
+                Leave::Yield
+            }
+            Some(why) => why,
+        },
+    };
+    if proc.kill {
+        end(index, Exit::Killed);
+        return;
+    }
+    let Some(owner) = proc.owner.as_mut() else { return };
+    match why {
+        Leave::Exit(exit) => {
+            end(index, exit);
+        }
+        Leave::Preempted | Leave::Yield | Leave::Sleep(_) | Leave::Request => match owner.register_saved_context(0) {
+            Ok(context) => {
+                proc.context = Some(context);
+                if let Leave::Sleep(until) = why {
+                    proc.info.state = State::Sleeping(until);
+                }
+            }
+            Err(_) => {
+                end(index, Exit::BadFrame);
+            }
+        },
+    }
 }
 
 /// End the process in `index` (not running): revoke any saved context,
@@ -806,6 +1047,13 @@ pub fn kill(pid: u64) -> Result<(), Error> {
         let index = t.slots.iter().position(|slot| {
             slot.as_ref().is_some_and(|p| p.info.pid == pid && !matches!(p.info.state, State::Ended(_)))
         }).ok_or(Error::NoSuchProcess)?;
+        if on_ap(t, index) {
+            // It ends when its slice on the AP comes back: at most a slice.
+            if let Some(proc) = t.slots[index].as_mut() {
+                proc.kill = true;
+            }
+            return Ok(());
+        }
         end(index, Exit::Killed);
         Ok(())
     })
@@ -922,23 +1170,33 @@ fn recount(slots: &mut [Option<Proc>; MAX]) {
 /// SHM_DETACH(address). No process is running while the desktop serves
 /// calls, so a changed window is seen from its process's next slice on:
 /// that CR3 load flushes its translations.
-fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
+fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
     let t = table();
     let Some(index) = t.slots.iter().position(|p| {
         p.as_ref().is_some_and(|p| {
             p.info.pid == pid && p.request.is_some() && p.owner.is_some() && !matches!(p.info.state, State::Ended(_))
         })
     }) else {
-        return app_files::EFAULT;
+        return Some(app_files::EFAULT);
     };
     if t.hhdm == 0 {
-        return app_files::EFAULT;
+        return Some(app_files::EFAULT);
     }
     let frames = &mut HeapFrames { hhdm: t.hhdm };
     let [a, b, c] = args;
     let result = match number {
         shared_memory::SYS_SHM_CREATE if b == 0 && c == 0 => t.regions.create(frames, pid, a),
-        shared_memory::SYS_SHM_GRANT => t.regions.grant(frames, &mut Spaces(&mut t.slots), pid, a, b, c).map(|()| 0),
+        shared_memory::SYS_SHM_GRANT => {
+            // A grant taken back changes the grantee's page tables: never
+            // while it runs on an AP (ADR-0360). The call waits a slice.
+            let busy = t.slots.iter().enumerate().any(|(i, p)| {
+                p.as_ref().is_some_and(|p| p.info.pid == b) && t.ap_current.iter().flatten().any(|(at, _, _)| *at == i)
+            });
+            if busy {
+                return None;
+            }
+            t.regions.grant(frames, &mut Spaces(&mut t.slots), pid, a, b, c).map(|()| 0)
+        }
         shared_memory::SYS_SHM_ATTACH | shared_memory::SYS_SHM_DETACH => match t.slots[index].as_mut() {
             Some(proc) if number == shared_memory::SYS_SHM_ATTACH && c == 0 => {
                 t.regions.attach(frames, &mut proc.heap, pid, a, b)
@@ -949,24 +1207,31 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
         _ => Err(shared_memory::Fail::Invalid),
     };
     recount(&mut t.slots);
-    match result {
+    Some(match result {
         Ok(value) => value,
         Err(shared_memory::Fail::Invalid) => app_files::EINVAL,
         Err(shared_memory::Fail::Denied) => app_files::EACCES,
         Err(shared_memory::Fail::NoMemory) => app_files::ENOMEM,
         Err(shared_memory::Fail::Busy) => ipc_ports::EEXIST,
-    }
+    })
 }
 
 /// Serve `pid`'s waiting heap call (ADR-0350): MEM_MAP(count, prot),
 /// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot), or a shared
 /// memory call (ADR-0357). The process is not running, so the change is
 /// seen from its next slice on: that CR3 load flushes its translations.
-pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
+/// None: the call waits, to be served again later.
+pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
     without_interrupts(|| {
         if shared_memory::is_shared_call(number) {
             return shared_call(pid, number, args);
         }
+        Some(heap_call(pid, number, args))
+    })
+}
+
+fn heap_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
+    {
         let hhdm = table().hhdm;
         let Some(proc) = live(pid).filter(|p| p.request.is_some() && p.owner.is_some()) else {
             return app_files::EFAULT;
@@ -988,7 +1253,7 @@ pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
             Err(user_heap::Fail::Invalid) => app_files::EINVAL,
             Err(user_heap::Fail::NoMemory | user_heap::Fail::Busy) => app_files::ENOMEM,
         }
-    })
+    }
 }
 
 impl UserPages<'_> {
@@ -1122,6 +1387,16 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
     // SAFETY: the entry passes its own kernel-stack frame.
     let frame = unsafe { &mut *raw };
     let Some(proc) = running(frame) else { leave(Leave::Exit(Exit::BadFrame)) };
+    match serve_syscall(proc, frame) {
+        None => raw,
+        Some(why) => leave(why),
+    }
+}
+
+/// A system call `proc` made with `frame`: None if it goes on at once
+/// (RAX holds the result), or why its slice ends. Shared by the BSP's
+/// INT 0x80 gate and the slices that come back from an AP (ADR-0360).
+fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave> {
     proc.info.syscalls += 1;
     let registers = &mut frame.registers;
     let (number, arg0, arg1) = (registers.rax, registers.rdi, registers.rsi);
@@ -1132,11 +1407,11 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
                 || (number == SYS_SLEEP && ticks == 0)
             {
                 registers.rax = user_syscall_abi::EINVAL;
-                return raw;
+                return None;
             }
             registers.rax = 0;
             proc.frame = *frame;
-            leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
+            return Some(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield });
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | app_files::SYS_SEEK | app_files::SYS_LIST
@@ -1153,7 +1428,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             };
             proc.request = Some(request);
             proc.frame = *frame;
-            leave(Leave::Request)
+            return Some(Leave::Request);
         }
         SYS_GETPID | SYS_TICKS => {
             registers.rax = if arg0 != 0 || arg1 != 0 {
@@ -1163,7 +1438,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             } else {
                 ticks()
             };
-            return raw;
+            return None;
         }
         _ => {}
     }
@@ -1178,16 +1453,17 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             }
             registers.rax = 0;
         }
-        Outcome::ExitZero => leave(Leave::Exit(Exit::Status(0))),
-        Outcome::ExitStatus(code) => leave(Leave::Exit(Exit::Status(code))),
+        Outcome::ExitZero => return Some(Leave::Exit(Exit::Status(0))),
+        Outcome::ExitStatus(code) => return Some(Leave::Exit(Exit::Status(code))),
     }
-    raw
+    None
 }
 
 /// IRQ0: count the tick; a tick taken at CPL3 ends the slice.
 #[unsafe(no_mangle)]
 pub extern "C" fn wolfos_app_irq0_dispatch(raw: *mut UserSyscallFrame) -> *mut UserSyscallFrame {
     TICKS.fetch_add(1, Ordering::Relaxed);
+    ap_desktop::sample(RUNNING.load(Ordering::Acquire));
     // SAFETY: the PIC master's command port; non-specific EOI for IRQ0.
     unsafe { core::arch::asm!("out 0x20, al", in("al") 0x20u8, options(nomem, nostack, preserves_flags)) };
     // SAFETY: the entry passes its own kernel-stack frame.

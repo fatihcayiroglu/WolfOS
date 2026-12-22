@@ -1,4 +1,5 @@
 """Strict evidence tests for the normal boot's desktop session smoke."""
+import re
 import unittest
 
 from qemu_desktop_session_smoke import (
@@ -8,7 +9,7 @@ from qemu_desktop_session_smoke import (
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
     plan, ppm, ready, taskbar_point, validate, check_apps, check_paint_screen, PAINT_BLUE, PAINT_STRIP,
-    check_cube_screen, cube_colours, CUBE_BACKGROUND,
+    check_cube_screen, cube_colours, CUBE_BACKGROUND, check_smp, SMP_ONLINE, SMP_PREPARED,
 )
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
@@ -93,6 +94,29 @@ CINFO_EXIT = ("WOLFOS_APP_EXIT name=cinfo pid=14 exit=0 cpl3=1 own_cr3=1 preempt
               "frames_freed=7 pmm_no_leak=1")
 HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=22 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
+
+
+def placed(exit_row, slices=None):
+    """The WOLFOS_APP_CPU line the desktop logs right before `exit_row`:
+    on AP 1, spin in five slices and every other program in three."""
+    name, pid = exit_row.split()[1:3]
+    count = slices if slices is not None else 5 if name == "name=spin" else 3
+    return f"WOLFOS_APP_CPU {name} {pid} cpu=1 slices={count}"
+
+
+def with_placement(rows):
+    """`rows` as an SMP desktop logs them (ADR-0360): its one AP prepared
+    at boot and online before the first program, and each exit placed."""
+    out = []
+    for row in rows:
+        if row == "WOLFOS_BOOT_OK":
+            out.append(SMP_PREPARED)
+        if row.startswith("WOLFOS_APP_SPAWN ") and SMP_ONLINE not in out:
+            out.append(SMP_ONLINE)
+        if row.startswith("WOLFOS_APP_EXIT "):
+            out.append(placed(row))
+        out.append(row)
+    return out
 
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
@@ -267,6 +291,7 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
+    rows = with_placement(rows)
     rows.append(input_line)
     rows += tail if tail is not None else ["WOLFOS_ACPI_POWEROFF pm1a_before=0x0001 sci_en=1 os_enabled=1 pm1a_write=0x2001"]
     return "\r\n".join(rows) + "\r\n"
@@ -844,6 +869,63 @@ class CubeScreenEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=(faces, background)):
                 check_cube_screen(image, r)
 
+
+class SmpPlacementTests(unittest.TestCase):
+    """ADR-0360: every program runs at CPL3 on the AP, each exit logged
+    with where it ran."""
+
+    def rows(self):
+        return [row.rstrip("\r") for row in log().splitlines()]
+
+    def test_every_program_runs_on_the_ap(self):
+        summary = check_smp(self.rows())
+        self.assertEqual(summary, "all 20 programs ran on AP 1, spin in 5 preempted slices")
+        self.assertIn(summary, validate(log(), SHUTDOWN, 0))
+
+    def test_the_ap_must_be_prepared_and_online_before_programs(self):
+        rows = self.rows()
+        for bad in ([r for r in rows if r != SMP_PREPARED],
+                    [r for r in rows if r != SMP_ONLINE],
+                    rows + [SMP_PREPARED],
+                    rows + ["WOLFOS_SMP_DESKTOP_AP cpu=1 online=0"],
+                    [r.replace("aps=1", "aps=0") for r in rows],
+                    [r.replace("ok=1", "ok=0") for r in rows]):
+            with self.assertRaises(ValueError):
+                check_smp(bad)
+        late = [r for r in rows if r != SMP_ONLINE]
+        late.insert(late.index("WOLFOS_APP_SPAWN name=fault pid=2 frames=7"), SMP_ONLINE)
+        with self.assertRaises(ValueError):
+            check_smp(late)
+
+    def test_each_exit_needs_its_placement_on_the_ap(self):
+        rows = self.rows()
+        cpu_rows = [i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_CPU ")]
+        self.assertEqual(len(cpu_rows), 20)
+        for i in cpu_rows:
+            missing = rows[:i] + rows[i + 1:]
+            with self.assertRaises(ValueError, msg=rows[i]):
+                check_smp(missing)
+            for wrong in (rows[i].replace("cpu=1", "cpu=0"), re.sub(r"slices=\d+", "slices=0", rows[i]),
+                          rows[i].replace(" pid=", " pid=9"), rows[i].replace("slices=", "slices=x")):
+                if wrong == rows[i]:
+                    continue
+                changed = list(rows)
+                changed[i] = wrong
+                with self.assertRaises(ValueError, msg=wrong):
+                    check_smp(changed)
+        # Placement after its exit, not before, fails.
+        swapped = list(rows)
+        first = cpu_rows[0]
+        swapped[first], swapped[first + 1] = swapped[first + 1], swapped[first]
+        with self.assertRaises(ValueError):
+            check_smp(swapped)
+
+    def test_spin_must_be_preempted_on_the_ap(self):
+        rows = self.rows()
+        at = next(i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_CPU name=spin "))
+        rows[at] = rows[at].replace("slices=5", "slices=1")
+        with self.assertRaises(ValueError):
+            check_smp(rows)
 
 if __name__ == "__main__":
     unittest.main()
