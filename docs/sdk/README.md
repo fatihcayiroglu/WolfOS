@@ -127,4 +127,4 @@ scene with one list and draws boxes where it is clicked. `user/apps/count.S` sle
 and its client (ADR-0351).
 
 Not yet: a Rust runtime, floating point, more than one page per ELF segment,
-directory listing, sockets, more than two program windows at once.
+sockets, more than two program windows at once.
