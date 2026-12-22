@@ -522,13 +522,26 @@ pub fn spawn(name: &str, image: &[u8], hhdm: u64, args: &[u8]) -> Result<u64, Er
 /// The CPU a new process runs on (ADR-0360): the online AP with the
 /// fewest live processes, the lowest on a tie; the BSP when no AP is
 /// online, which keeps the desktop's own work there.
-fn place(t: &Table) -> usize {
+fn place(t: &mut Table) -> usize {
+    let online: [bool; ap_desktop::CPUS] = core::array::from_fn(|cpu| cpu > 0 && ap_online(t, cpu));
     (1..ap_desktop::CPUS)
-        .filter(|&cpu| ap_desktop::online(cpu, t.user_cs, t.user_ss))
+        .filter(|&cpu| online[cpu])
         .min_by_key(|&cpu| {
             t.slots.iter().flatten().filter(|p| p.info.cpu == cpu && !matches!(p.info.state, State::Ended(_))).count()
         })
         .unwrap_or(0)
+}
+
+/// Whether AP `cpu` takes programs. Its coming online is logged once,
+/// when the desktop first sees it: at the latest before a program is
+/// placed.
+fn ap_online(t: &mut Table, cpu: usize) -> bool {
+    let online = ap_desktop::online(cpu, t.user_cs, t.user_ss);
+    if online && !t.ap_announced[cpu - 1] {
+        t.ap_announced[cpu - 1] = true;
+        crate::serial::write_fmt(format_args!("WOLFOS_SMP_DESKTOP_AP cpu={cpu} online=1\n"));
+    }
+    online
 }
 
 /// Whether the process in slot `index` runs on an AP now.
@@ -846,7 +859,6 @@ pub fn run_aps() {
 
 fn serve_ap(cpu: usize) {
     let t = table();
-    let slot = cpu - 1;
     match ap_desktop::state(cpu) {
         ap_desktop::LOADED => confirm_on_ap(cpu),
         // A system call served at once goes straight back to the same
@@ -870,12 +882,7 @@ fn serve_ap(cpu: usize) {
             }
         }
         ap_desktop::IDLE => {
-            let online = ap_desktop::online(cpu, t.user_cs, t.user_ss);
-            // Each AP's coming online is logged once.
-            if online != t.ap_announced[slot] {
-                t.ap_announced[slot] = online;
-                crate::serial::write_fmt(format_args!("WOLFOS_SMP_DESKTOP_AP cpu={cpu} online={}\n", u8::from(online)));
-            }
+            let online = ap_online(t, cpu);
             // An AP never goes offline once online, so a process placed
             // on it stays there: each address space has one CPU user.
             // The AP loads the root at once: confirm it in the same pass.
