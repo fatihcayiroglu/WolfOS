@@ -9,19 +9,19 @@ use core::mem::ManuallyDrop;
 use crate::{
     address_space_retirement::{Error, Phase, RetirementGate, Snapshot, Ticket},
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
-    saved_context_retirement::{Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot},
+    saved_context_retirement::{
+        ContextTicket, Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot,
+    },
 };
-// The desktop's Ring 3 programs (ADR-0340) run to completion on the boot
-// CPU: no saved resumable context and no cross-CPU TLB round, so those
-// parts of the owner exist only in the flavors that use them.
+// The desktop's Ring 3 processes (ADR-0341) run on the boot CPU only: no
+// cross-CPU TLB round, so that part of the owner exists only in the
+// flavors that use it.
 #[cfg(not(wolfos_desktop))]
 use crate::{
     retirement_tlb_round::{begin_retirement_shootdown, Error as RoundError},
-    saved_context_retirement::ContextTicket,
     tlb_shootdown::{Round, ShootdownBarrier},
 };
 
-#[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeError {
     Context(ContextError),
@@ -150,8 +150,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Inspect an exact saved context under the caller's shared coordinator
     /// lock before exposing a queued wakeup or dispatch to another CPU.
-    #[cfg(not(wolfos_desktop))]
-    pub fn validate_saved_context(&self, context: ContextTicket) -> Result<(), ContextError> {
+        pub fn validate_saved_context(&self, context: ContextTicket) -> Result<(), ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
         }
@@ -161,8 +160,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Metadata admission; register the actual resumable frame and queue entry
     /// before publishing them to any dispatcher. One exclusive owner lock is
     /// needed across scheduler admission, dispatch, and retirement.
-    #[cfg(not(wolfos_desktop))]
-    pub fn register_saved_context(&mut self, slot: usize) -> Result<ContextTicket, ContextError> {
+        pub fn register_saved_context(&mut self, slot: usize) -> Result<ContextTicket, ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
         }
@@ -171,8 +169,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Validate the exact saved-context incarnation and reserve its CPU under
     /// the same exclusive borrow. This does not load CR3 or dequeue a task.
-    #[cfg(not(wolfos_desktop))]
-    pub fn reserve_saved_resume(
+        pub fn reserve_saved_resume(
         &mut self,
         context: ContextTicket,
         cpu: usize,
@@ -185,8 +182,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// The caller must first cancel the actual saved execution frame,
     /// dispatch queue, wakeups and pending handoffs for this exact token.
     /// Metadata revocation alone is not proof of cancellation.
-    #[cfg(not(wolfos_desktop))]
-    pub unsafe fn revoke_saved_context(
+        pub unsafe fn revoke_saved_context(
         &mut self,
         context: ContextTicket,
     ) -> Result<(), ContextError> {

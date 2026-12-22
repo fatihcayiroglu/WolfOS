@@ -328,7 +328,7 @@ mod ap_sched_smoke;
 mod hpet_ap_timer_smoke;
 #[cfg(feature = "hpet-ap-timer-smoke")]
 mod hpet_timer_plan;
-#[cfg(any(feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "pcie-hotplug-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "ioapic-irq-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "pcie-hotplug-smoke"))]
 mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;

@@ -612,7 +612,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, Facts, KeyLayout, Programs, Ran, Reply, RunEnd, Runner, Shell};
+    use super::desktop_shell::{Action, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
@@ -658,7 +658,9 @@ pub mod desk {
     pub type Term = TerminalWindow<MAX_COLS, MAX_ROWS>;
     pub type Status = TerminalWindow<COLS, 2>;
     pub const MONITOR_COLS: usize = 34;
-    pub const MONITOR_ROWS: usize = 13;
+    pub const MONITOR_ROWS: usize = 17;
+    /// Processes WolfMonitor lists, one a row.
+    const MONITOR_PROCS: usize = 4;
     pub type Monitor = TerminalWindow<MONITOR_COLS, MONITOR_ROWS>;
     pub const SETTINGS_COLS: usize = 40;
     pub const SETTINGS_ROWS: usize = 7;
@@ -701,6 +703,8 @@ pub mod desk {
     const F4: u16 = 0x3d;
     const UP: u16 = 0x52;
     const DOWN: u16 = 0x51;
+    const DELETE: u16 = 0x4c;
+    const K: u16 = 0x0e;
     /// Status bar and frames sit this far below the top and apart.
     const STATUS_Y: i32 = 4;
     const BELOW_STATUS: u32 = 4 + 2 * 10 + 8;
@@ -850,10 +854,12 @@ pub mod desk {
         /// The application whose frame is drawn as active.
         active: Option<u32>,
         commands: u64,
-        /// Starts Ring 3 programs for `run`; none until the session sets it.
-        runner: Option<Runner>,
-        /// Programs run so far, and the last one's name and end.
-        runs: (u64, Option<(&'static str, RunEnd)>),
+        /// The kernel's Ring 3 processes; none until the session sets them.
+        procs: Option<&'a mut dyn Processes>,
+        /// Processes that have ended so far.
+        ended: u64,
+        /// The process row WolfMonitor has selected.
+        selected: usize,
     }
 
     /// The desktop's size on a `width` x `height` screen.
@@ -1136,28 +1142,64 @@ pub mod desk {
                 restore: [None; 2],
                 active: None,
                 commands: 0,
-                runner: None,
-                runs: (0, None),
+                procs: None,
+                ended: 0,
+                selected: 0,
             })
         }
 
-        /// The programs WolfShell's `run` lists, and what starts them.
-        pub fn set_programs(&mut self, programs: Programs, runner: Runner) {
+        /// The programs WolfShell's `run` lists, and the processes it
+        /// starts them as.
+        pub fn set_programs(&mut self, programs: Programs, procs: &'a mut dyn Processes) {
             self.shell.set_programs(programs);
-            self.runner = Some(runner);
+            self.procs = Some(procs);
         }
 
-        /// Run the program `run` named, then show its output and end in
-        /// WolfTerminal and the count in WolfMonitor.
-        fn run_program(&mut self) -> Result<(), DeskError> {
-            let name = self.shell.program_name();
-            let ran = match self.runner {
-                Some(runner) => runner(name),
-                None => Ran::refused("no programs on this desktop"),
-            };
-            let reply = self.shell.finish_run(&ran);
+        /// Output a process wrote, shown in WolfTerminal.
+        pub fn process_output(&mut self, bytes: &[u8], dropped: bool) -> Result<(), DeskError> {
+            let reply = self.shell.output(bytes, dropped);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
-            self.runs = (self.runs.0 + 1, Some((name, ran.end)));
+            Ok(())
+        }
+
+        /// A process ended: WolfTerminal says how, and the prompt returns
+        /// if it was the foreground.
+        pub fn process_ended(&mut self, info: &ProcInfo) -> Result<(), DeskError> {
+            let reply = self.shell.ended(info);
+            self.term.write(&mut self.desktop, reply.as_bytes())?;
+            self.ended += 1;
+            Ok(())
+        }
+
+        /// After processes ran: WolfMonitor again, and what to repaint.
+        pub fn after_processes(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            self.show_monitor()?;
+            self.compose(screen)
+        }
+
+        /// WolfMonitor's keys: Up and Down choose a process, Delete or K
+        /// ends it.
+        fn monitor_key(&mut self, code: u16) -> Result<(), DeskError> {
+            let mut pids = [0u64; MONITOR_PROCS];
+            let mut count = 0;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.each(&mut |info| {
+                    if count < MONITOR_PROCS {
+                        pids[count] = info.pid;
+                        count += 1;
+                    }
+                });
+            }
+            match code {
+                UP => self.selected = self.selected.saturating_sub(1),
+                DOWN => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
+                DELETE | K if self.selected < count => {
+                    if let Some(procs) = self.procs.as_deref_mut() {
+                        let _ = procs.kill(pids[self.selected]);
+                    }
+                }
+                _ => return Ok(()),
+            }
             self.show_monitor()
         }
 
@@ -1255,6 +1297,8 @@ pub mod desk {
         /// One press or release of a USB HID keyboard usage. `facts` is
         /// read only if a command runs. Alt-Tab moves the focus to the next
         /// shown application; everything else goes to the focused window.
+        // Its own frame, so the session loop that calls it stays small.
+        #[inline(never)]
         pub fn key(
             &mut self,
             usage: u16,
@@ -1325,10 +1369,12 @@ pub mod desk {
             let mut ran = None;
             let mut action = Action::None;
             match delivery {
-                Some(Delivery::Key { id: MONITOR_ID, .. }) => {
-                    // The monitor runs no program; its keymap still follows
-                    // the modifiers so it reads keys right once one does.
+                Some(Delivery::Key { id: MONITOR_ID, code, down }) => {
+                    // Its keymap still follows the modifiers.
                     let _ = delivery.and_then(|d| self.monitor.deliver(d));
+                    if down {
+                        self.monitor_key(code as u16)?;
+                    }
                 }
                 Some(Delivery::Key { id: LAUNCHER_ID, code, down }) => {
                     let _ = delivery.and_then(|d| self.launcher_window.deliver(d));
@@ -1389,7 +1435,12 @@ pub mod desk {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
                         let mut seen = None;
                         let before = self.files.summary();
-                        let reply: Reply = self.shell.input_on(
+                        let mut none = NoProcesses;
+                        let procs: &mut dyn Processes = match self.procs.as_deref_mut() {
+                            Some(procs) => procs,
+                            None => &mut none,
+                        };
+                        let reply: Reply = self.shell.input_with(
                             bytes.as_bytes(),
                             || {
                                 let read = facts();
@@ -1397,6 +1448,7 @@ pub mod desk {
                                 read
                             },
                             &mut ShellVolume(&mut *self.files),
+                            procs,
                         );
                         self.term.write(&mut self.desktop, reply.as_bytes())?;
                         ran = reply.ran;
@@ -1421,9 +1473,7 @@ pub mod desk {
                         if action == Action::Edit {
                             self.edit_file(true)?;
                         }
-                        if action == Action::Run {
-                            self.run_program()?;
-                        }
+
                     }
                 }
             }
@@ -2016,7 +2066,7 @@ pub mod desk {
         fn show_monitor(&mut self) -> Result<(), DeskError> {
             let facts = self.facts;
             let facts = &facts;
-            let mut text = Line::<512>::new();
+            let mut text = Line::<768>::new();
             text.put(b"\x1b[H\x1b[2J CPUs          ");
             text.number(facts.cpus as u64);
             text.put(b"\r\n Memory free   ");
@@ -2063,23 +2113,40 @@ pub mod desk {
             text.number(self.running.iter().filter(|&&on| on).count() as u64);
             text.put(b" of ");
             text.number(APPS.len() as u64);
-            text.put(b"\r\n Ring 3 runs   ");
-            text.number(self.runs.0);
-            if let Some((name, end)) = self.runs.1 {
-                text.put(b", ");
-                text.put(name.as_bytes());
-                match end {
-                    RunEnd::Exited(status) => {
-                        text.put(b" exit ");
-                        text.number(u64::from(status));
+            // Ring 3 processes (ADR-0341): Up/Down select, Delete ends.
+            let mut rows = [None; MONITOR_PROCS];
+            let mut live = 0;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.each(&mut |info| {
+                    if live < MONITOR_PROCS {
+                        rows[live] = Some(*info);
                     }
-                    RunEnd::Fault { vector, .. } => {
-                        text.put(b" fault ");
-                        text.number(u64::from(vector));
-                    }
-                    RunEnd::Budget | RunEnd::BadFrame => text.put(b" stopped"),
-                    RunEnd::Refused(_) => text.put(b" refused"),
+                    live += 1;
+                });
+            }
+            self.selected = self.selected.min(live.min(MONITOR_PROCS).saturating_sub(1));
+            text.put(b"\r\n Processes     ");
+            text.number(live as u64);
+            text.put(b" live, ");
+            text.number(self.ended);
+            text.put(b" ended");
+            for (row, info) in rows.iter().enumerate() {
+                text.put(b"\r\n");
+                let Some(info) = info else { continue };
+                text.put(if row == self.selected { b" >" } else { b"  " });
+                text.number(info.pid);
+                text.put(b" ");
+                text.put(info.name.as_bytes());
+                for _ in info.name.len()..7 {
+                    text.put(b" ");
                 }
+                text.put(match info.state {
+                    ProcState::Ready => b"ready    ",
+                    ProcState::Sleeping => b"sleeping ",
+                    ProcState::Ended(_) => b"ended    ",
+                });
+                text.number(info.ticks);
+                text.put(b" ticks");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -3713,6 +3780,79 @@ pub mod desk {
                 assert_eq!(type_line(&mut desk, b"status\r", &mut b.screen).ran, None);
             }
             assert_eq!(rows(&desk)[ROWS - 1], "wolf:~$");
+        }
+
+        /// Processes in a shared list, so the test sees what the desk did.
+        struct Shared(std::rc::Rc<std::cell::RefCell<Vec<ProcInfo>>>);
+
+        impl Processes for Shared {
+            fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+                let mut list = self.0.borrow_mut();
+                let name = PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?.0;
+                let pid = list.len() as u64 + 1;
+                list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+                Ok(pid)
+            }
+            fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
+                let mut list = self.0.borrow_mut();
+                let p = list.iter_mut().find(|p| p.pid == pid).ok_or("no such process")?;
+                p.state = ProcState::Ended(super::super::desktop_shell::RunEnd::Killed);
+                Ok(())
+            }
+            fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
+                for p in self.0.borrow().iter().filter(|p| !matches!(p.state, ProcState::Ended(_))) {
+                    each(p);
+                }
+            }
+        }
+
+        const PROGS: Programs = &[("spin", "loops"), ("hello", "greets")];
+
+        #[test]
+        fn run_waits_wolfmonitor_lists_and_ends_processes() {
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Shared(list.clone());
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            type_us(&mut desk, "run spin\r", &mut b.screen);
+            assert_eq!(list.borrow().len(), 1);
+            // The prompt waits for the foreground process.
+            assert_eq!(rows(&desk).iter().filter(|r| r.starts_with("wolf:~$ run spin")).count(), 1);
+            assert!(!rows(&desk).iter().any(|r| r.as_str() == "wolf:~$"));
+            assert_eq!(mon_row(&desk, 12), " Processes     1 live, 0 ended");
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready    0 ticks");
+            // Its output reaches WolfTerminal.
+            desk.process_output(b"spinning\n", false).unwrap();
+            assert!(rows(&desk).iter().any(|r| r == "spinning"));
+            // WolfMonitor: Delete ends the selected process.
+            while desk.focused() != Some(MONITOR_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            press(&mut desk, DELETE, &mut b.screen);
+            let ended = list.borrow()[0];
+            assert!(matches!(ended.state, ProcState::Ended(_)));
+            desk.process_ended(&ended).unwrap();
+            desk.after_processes(&mut b.screen).unwrap();
+            assert!(rows(&desk).iter().any(|r| r == "[1] spin was killed"));
+            assert_eq!(mon_row(&desk, 12), " Processes     0 live, 1 ended");
+            assert_eq!(mon_row(&desk, 13), "");
+            // The prompt is back: a new command runs.
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            type_us(&mut desk, "run hello\r", &mut b.screen);
+            assert_eq!(list.borrow().len(), 2);
+            // Up and Down move WolfMonitor's selection within the list.
+            while desk.focused() != Some(MONITOR_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            press(&mut desk, DOWN, &mut b.screen);
+            assert_eq!(mon_row(&desk, 13), " >2 hello  ready    0 ticks");
+            press(&mut desk, K, &mut b.screen);
+            assert!(matches!(list.borrow()[1].state, ProcState::Ended(_)));
         }
     }
 }

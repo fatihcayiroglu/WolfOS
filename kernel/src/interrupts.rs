@@ -500,6 +500,13 @@ pub fn initialize() {
     }
     #[cfg(feature = "timer-smoke")]
     idt[crate::timer::TIMER_VECTOR].set_handler_fn(crate::timer::irq0);
+    // The desktop's 100 Hz clock ends Ring 3 time slices (ADR-0341).
+    #[cfg(wolfos_desktop)]
+    // SAFETY: the entry saves all 15 GPRs and IRETQs, or ends the slice
+    // through user_app's resume path when it interrupted CPL3.
+    unsafe {
+        idt[crate::user_app::TIMER_VECTOR].set_handler_addr(crate::user_app::irq0_address());
+    }
     // The PS/2 IRQ experiments and the normal boot's desktop own PIC IRQ1;
     // the desktop owns IRQ12 for the mouse too.
     #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
