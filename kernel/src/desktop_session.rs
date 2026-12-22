@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, app_files, app_windows, ata_pio, ps2_irq, ps2_mouse, serial, user_app, user_heap, win_calls};
+use crate::{acpi_walk, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, user_app, user_heap, win_calls};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -117,6 +117,8 @@ fn info(info: &user_app::Info) -> ProcInfo {
 
 /// Every program's open files: 8 at most in all, 2 of them being written.
 static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
+/// Message ports between programs (ADR-0351).
+static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 
 /// WolfFiles' volume, as program file calls read it.
 struct DeskFiles<'d, 'a>(&'d mut Desk<'a>);
@@ -257,6 +259,20 @@ fn pump(desk: &mut Desk<'_>) -> bool {
             let _ = user_app::answer(request.pid, user_app::memory_call(request.pid, request.number, request.args));
             continue;
         }
+        // Message ports (ADR-0351): a receive with a timeout may wait.
+        if ipc_ports::is_port_call(request.number) {
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let ports = unsafe { &mut *(&raw mut PORTS) };
+            let mut answer = ipc_ports::Answer::Now(app_files::EFAULT);
+            user_app::user_memory(request.pid, |memory| {
+                answer = ipc_ports::call(ports, request.pid, request.number, request.args, (request.since, now), memory);
+                0
+            });
+            if let ipc_ports::Answer::Now(value) = answer {
+                let _ = user_app::answer(request.pid, value);
+            }
+            continue;
+        }
         if win_calls::is_window_call(request.number) {
             let mut answer = win_calls::Answer::Now(app_files::EFAULT);
             user_app::user_memory(request.pid, |memory| {
@@ -299,6 +315,12 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 let closed = unsafe { (*(&raw mut APP_FILES)).close_all(p.pid) };
                 if closed > 0 {
                     serial::write_fmt(format_args!("WOLFOS_APP_FILES_CLOSED pid={} files={closed}\n", p.pid));
+                }
+                // So do its ports, with what waited on them.
+                // SAFETY: as above.
+                let ports = unsafe { (*(&raw mut PORTS)).ended(p.pid) };
+                if ports > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_PORTS_CLOSED pid={} ports={ports}\n", p.pid));
                 }
                 // Its windows go too, before its exit is reported.
                 match desk.programs_ended(p.pid) {

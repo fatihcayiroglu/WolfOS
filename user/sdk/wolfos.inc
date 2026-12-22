@@ -43,6 +43,19 @@
 .equ PROT_READ, 1
 .equ PROT_WRITE, 2
 
+// Message ports (ADR-0351): a port's creator alone receives on it; a
+// name (1 to 16 bytes) lists it for PORT_LOOKUP. Messages are at most 64
+// bytes, stamped with the sender's pid; 8 wait per port.
+.equ SYS_PORT_CREATE, 50   # (name, length 0..16) -> port; length 0: unlisted
+.equ SYS_PORT_LOOKUP, 51   # (name, length) -> port, or ENOENT
+.equ SYS_PORT_SEND, 52     # (port, message, length 0..64) -> 0, or EAGAIN when full
+.equ SYS_PORT_RECEIVE, 53  # (port, record, timeout 0..1000) -> 1, or 0 if none came
+.equ SYS_PORT_CLOSE, 54    # (port) -> 0
+.equ MSG_FROM, 0           # u64: the sender's pid, in a received record
+.equ MSG_LEN, 8            # u64: the message's length
+.equ MSG_DATA, 16          # the message
+.equ MSG_RECORD, 80        # a record's size
+
 // Window sizes: 64x48 to 480x320 pixels, titles of 1 to 32 bytes.
 .equ WIN_MIN_W, 64
 .equ WIN_MIN_H, 48
@@ -103,9 +116,11 @@
 .equ ENOENT, -2
 .equ EIO, -5
 .equ EBADF, -9
+.equ EAGAIN, -11
 .equ ENOMEM, -12
 .equ EACCES, -13
 .equ EFAULT, -14
+.equ EEXIST, -17
 .equ EISDIR, -21
 .equ EINVAL, -22
 .equ EMFILE, -24

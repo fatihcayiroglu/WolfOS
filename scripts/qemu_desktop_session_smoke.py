@@ -59,7 +59,10 @@ mouse, never writing to serial:
    Run again in the background, Alt-Tab back to the terminal and `kill`
    end it, and the desktop closes the window it left behind; `run heap`
    maps, protects and unmaps pages at run time and its last 33 pages and
-   their table go back when it exits (ADR-0350);
+   their table go back when it exits (ADR-0350); `run pingd &` serves
+   the message port "ping" and `run ping` finds it by name, sends it its
+   own unlisted port and prints the "pong" that comes back on it; each
+   exits 0 and ping's port is closed for it (ADR-0351);
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -206,6 +209,17 @@ PAINT_COMMANDS = (
 HEAP_COMMAND = ("r", "u", "n", "spc", "h", "e", "a", "p", "ret")
 HEAP_RUN = ("heap", 11, 0, 13 + len("heap ok\n") + 1)
 HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=34"
+# `run pingd &` and `run ping` (ADR-0351). pingd: CREATE, a RECEIVE that
+# waits, SEND, CLOSE, EXIT, plus a RECEIVE for each wait that ran out.
+# ping: CREATE, a LOOKUP (and a SLEEP and LOOKUP more while pingd has no
+# port yet), SEND, RECEIVE, PUTC for "pong" and a newline, EXIT.
+PORT_COMMANDS = (
+    ("r", "u", "n", "spc", "p", "i", "n", "g", "d", "spc", AMP, "ret"),
+    ("r", "u", "n", "spc", "p", "i", "n", "g", "ret"),
+)
+PINGD_CALLS = 5
+PING_CALLS = 1 + 1 + 1 + 1 + 5 + 1
+PORTS_CLOSED = "WOLFOS_APP_PORTS_CLOSED pid=13 ports=1"
 # paint's window (user/apps/paint.S): 240x160, its box colour and its
 # title strip, as RGB.
 PAINT_WINDOW = "WOLFOS_APP_WINDOW pid={pid} handle={handle} width=240 height=160 title=Paint"
@@ -239,10 +253,10 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=7 pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap) pid=(\d+) frames=7")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint|heap|pingd|ping) pid=(\d+) frames=7")
 APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/(hello|paint)\.elf bytes=(\d+)")
 APP_WINDOW = re.compile(r"WOLFOS_APP_WINDOW pid=(\d+) handle=(0x[0-9a-f]+) width=240 height=160 title=Paint")
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
@@ -273,19 +287,30 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             or not all(0 < int(m.group(2)) < 32768 for m in files)):
         raise ValueError(f"expected hello loaded once from apps/hello.elf, then paint twice, got {files}")
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
-                       ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11")]
+                       ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10"), ("heap", "11"),
+                       ("pingd", "12"), ("ping", "13")]
     if not all(spawns) or [m.groups() for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     runs = RUNS + (reader_run(6, readme), reader_run(7, today), NOTE_RUN)
-    if len(exits) != len(runs) + 3 or not all(exits) or len(faults) != 1 or not faults[0]:
-        raise ValueError(f"expected {len(runs) + 3} well-formed exits and one fault, got {exits} {faults}")
+    if len(exits) != len(runs) + 5 or not all(exits) or len(faults) != 1 or not faults[0]:
+        raise ValueError(f"expected {len(runs) + 5} well-formed exits and one fault, got {exits} {faults}")
     for match, (name, pid, code, calls) in zip(exits, runs):
         if match.groups()[:4] != (name, str(pid), str(code), str(calls)):
             raise ValueError(f"{name} run wrong: {match.group(0)}")
-    windows = check_paint(rows, exits[-3:-1])
+    windows = check_paint(rows, exits[-5:-3])
     name, pid, code, calls = HEAP_RUN
-    if exits[-1].groups()[:4] != (name, str(pid), str(code), str(calls)):
-        raise ValueError(f"heap run wrong: {exits[-1].group(0)}")
+    if exits[-3].groups()[:4] != (name, str(pid), str(code), str(calls)):
+        raise ValueError(f"heap run wrong: {exits[-3].group(0)}")
+    # pingd answers and exits as ping gets its answer; either may end first.
+    ends = {m.group(1): m for m in exits[-2:]}
+    if set(ends) != {"pingd", "ping"} or ends["pingd"].groups()[1:3] != ("12", "0") or ends["ping"].groups()[1:3] != ("13", "0"):
+        raise ValueError(f"pingd and ping must both exit 0: {[m.group(0) for m in exits[-2:]]}")
+    if int(ends["pingd"].group(4)) < PINGD_CALLS or int(ends["ping"].group(4)) < PING_CALLS:
+        raise ValueError(f"pingd and ping made too few calls: {[m.group(0) for m in exits[-2:]]}")
+    closed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_PORTS_CLOSED ")]
+    ping_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=ping ")]
+    if [rows[i] for i in closed] != [PORTS_CLOSED] or closed[0] > ping_exit[0]:
+        raise ValueError(f"expected ping's one port closed for it, before its exit, got {[rows[i] for i in closed]}")
     freed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_HEAP_FREED ")]
     heap_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=heap ")]
     if [rows[i] for i in freed] != [HEAP_FREED] or freed[0] > heap_exit[0]:
@@ -317,6 +342,7 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
             f"reader read docs/readme.txt and its argument notes/today.txt through file calls, "
             f"note saved data/note/note.txt in its own folder, {windows}, "
             f"heap mapped, protected and unmapped pages and its last 34 frames went back, "
+            f"ping found pingd's port by name and got its pong, "
             f"7 frames freed each")
 
 
@@ -582,6 +608,8 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_FOCUS window=2",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
@@ -1158,6 +1186,15 @@ def main() -> int:
             qmp.keys(*HEAP_COMMAND)
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=heap ", deadline, start=begin)
             print("PASS: heap mapped, protected and unmapped pages, and its pages went back")
+            begin = len(output)
+            qmp.keys(*PORT_COMMANDS[0])
+            wait_for(proc, output, b"WOLFOS_APP_SPAWN name=pingd ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=run\r\n", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*PORT_COMMANDS[1])
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=ping ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=pingd ", deadline, start=begin)
+            print("PASS: ping found pingd's port by name and got its answer")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

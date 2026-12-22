@@ -40,7 +40,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
-    app_files, user_heap, win_calls,
+    app_files, ipc_ports, user_heap, win_calls,
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 8] = [
+pub static PROGRAMS: [(&str, &str); 10] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -65,10 +65,12 @@ pub static PROGRAMS: [(&str, &str); 8] = [
     ("note", "saves its words in data/note"),
     ("paint", "draws in a window of its own"),
     ("heap", "maps, protects and unmaps memory"),
+    ("pingd", "answers on the port named ping"),
+    ("ping", "asks pingd for a pong"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 8] = [
+static IMAGES: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -77,6 +79,8 @@ static IMAGES: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-paint.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-heap.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
 ];
 
 /// Processes that can exist at once.
@@ -1013,7 +1017,8 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY
-        | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT => {
+        | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
+        | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
             let request = Request {
                 pid: proc.info.pid,
                 name: proc.info.name,

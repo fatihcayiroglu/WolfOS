@@ -44,6 +44,11 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
+| 50 | PORT_CREATE | name, length 0 to 16 | a port only this program receives on; length 0: unlisted |
+| 51 | PORT_LOOKUP | name, length | the named port, or -ENOENT |
+| 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
+| 53 | PORT_RECEIVE | port, record, timeout 0 to 1000 | 1 with an 80-byte record (sender pid, length, message), 0 if none came |
+| 54 | PORT_CLOSE | port | 0 |
 | 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
 | 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
 | 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
@@ -98,7 +103,9 @@ arguments) use the include; `user/apps/paint.S` opens a window, draws its
 scene with one list and draws boxes where it is clicked. `user/apps/count.S` sleeps between lines;
 `user/apps/spin.S` never makes a call and is still preempted.
 
-`user/apps/heap.S` maps, protects and unmaps pages (ADR-0350).
+`user/apps/heap.S` maps, protects and unmaps pages (ADR-0350);
+`user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port
+and its client (ADR-0351).
 
 Not yet: a C or Rust runtime, more than one page per ELF segment,
 directory listing, sockets, more than two program windows at once.
