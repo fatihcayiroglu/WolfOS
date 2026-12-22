@@ -1,0 +1,139 @@
+/* Host tests for the WolfOS C runtime (ADR-0353): the allocator, strings,
+ * formatted output, folder listing and WolfGFX lists, with the system
+ * calls answered here: MEM_MAP from a pool of pages, LIST from a fixed
+ * folder, PUTC into a buffer. */
+#include "wolfos.h"
+
+/* No system headers: the runtime's own functions stand in for libc's. */
+long write(int fd, const void *buf, unsigned long n);
+static void fail(const char *what, int line) {
+    char buf[96];
+    int n = snprintf(buf, sizeof buf, "c_sdk: FAILED line %d: %s\n", line, what);
+    write(2, buf, (unsigned long)n);
+    __builtin_trap();
+}
+#define assert(x) ((x) ? (void)0 : fail(#x, __LINE__))
+
+static _Alignas(4096) u8 pool[64 * 4096];
+static int pages_used, maps, unmaps;
+static char out[256];
+static int out_len;
+
+i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
+    switch (number) {
+    case SYS_MEM_MAP:
+        if (b != (PROT_READ | PROT_WRITE) || a == 0 || a > 32 || pages_used + (int)a > 64) return -ENOMEM;
+        maps++;
+        pages_used += (int)a;
+        memset(pool + (pages_used - (int)a) * 4096, 0, a * 4096);
+        return (i64)(pool + (pages_used - (int)a) * 4096);
+    case SYS_MEM_UNMAP:
+        unmaps++;
+        return 0;
+    case SYS_PUTC:
+        if (out_len < (int)sizeof out - 1) out[out_len++] = (char)a;
+        return 0;
+    case SYS_LIST: {
+        const char *all = "docs/\nhello.txt\nnotes/\n";
+        u64 first = b >> 16;
+        const char *p = all;
+        for (u64 i = 0; i < first && *p; i++) p = strchr(p, '\n') + 1;
+        size_t n = strlen(p) > 12 ? (size_t)(strchr(p, '\n') - p + 1) : strlen(p);
+        memcpy((char *)c, p, n);
+        return (i64)n;
+    }
+    default:
+        return -ENOSYS;
+    }
+}
+
+static int entries;
+static void count(const char *name, int folder, void *ctx) {
+    (void)ctx;
+    entries++;
+    if (!strcmp(name, "docs") || !strcmp(name, "notes")) assert(folder);
+    if (!strcmp(name, "hello.txt")) assert(!folder);
+}
+
+int main(void) {
+    /* Small blocks share an arena; freed ones are reused. */
+    char *a = malloc(10), *b = malloc(100);
+    assert(a && b && a != b && maps == 1);
+    strcpy(a, "wolf");
+    free(a);
+    char *c = malloc(8);
+    assert(c == a);
+    /* calloc zeroes and refuses an overflowing count. */
+    u8 *z = calloc(1000, 4);
+    for (int i = 0; i < 4000; i++) assert(z[i] == 0);
+    assert(!calloc((size_t)-1, 2));
+    /* realloc keeps the contents. */
+    char *r = malloc(16);
+    strcpy(r, "kept");
+    r = realloc(r, 9000);
+    assert(r && !strcmp(r, "kept"));
+    /* A large block is a mapping of its own, unmapped on free. */
+    int before = unmaps;
+    void *big = malloc(20 * 4096);
+    assert(big);
+    free(big);
+    assert(unmaps == before + 1);
+    assert(!malloc(40 * 4096));
+
+    /* Strings. */
+    char s[32] = "ab";
+    strcat(s, "cd");
+    assert(!strcmp(s, "abcd") && strcmp("a", "b") < 0 && !strncmp("abc", "abd", 2));
+    assert(strchr(s, 'c') == s + 2 && !strchr(s, 'x') && atoi(" -42") == -42);
+    memmove(s + 1, s, 3);
+    assert(!memcmp(s, "aabc", 4));
+
+    /* Formatted output. */
+    char buf[64];
+    snprintf(buf, sizeof buf, "%d|%5u|%-4s|%x|%03d|%c|%%|%ld", -7, 42u, "ab", 255u, 7, 'z', -1234567890123L);
+    assert(!strcmp(buf, "-7|   42|ab  |ff|007|z|%|-1234567890123"));
+    assert(snprintf(buf, 4, "%s", "truncate") == 8 && !strcmp(buf, "tru"));
+    wolf_printf("pid %u\n", 9u);
+    out[out_len] = 0;
+    assert(!strcmp(out, "pid 9\n"));
+
+    /* Folders, a call at a time. */
+    assert(wolf_each_entry("/", count, 0) == 3 && entries == 3);
+
+    /* WolfGFX lists. */
+    static struct gfx_list l;
+    gfx_reset(&l);
+    gfx_clear(&l, 0xff102030);
+    gfx_rect(&l, -2, 3, 4, 5, 0x80ff0000);
+    gfx_text(&l, 1, 2, 0xffffffff, 1, "hi");
+    const u8 want[] = { 1, 0x30, 0x20, 0x10, 0xff, 2, 0xfe, 0xff, 3, 0, 4, 0, 5, 0, 0, 0, 0xff, 0x80,
+                        4, 1, 0, 2, 0, 0xff, 0xff, 0xff, 0xff, 1, 2, 'h', 'i' };
+    assert(l.len == sizeof want && !memcmp(l.bytes, want, sizeof want));
+
+    /* 3D commands (ADR-0359), byte for byte. */
+    gfx_reset(&l);
+    gfx_depth(&l, 1);
+    struct gfx_vertex v[3] = { { 1, -1, 2, 0xff00ff00, 0, 255 }, { 3, 4, 5, 0, 6, 7 }, { 0, 0, 0, 0, 0, 0 } };
+    gfx_triangle(&l, 1, v);
+    const u32 texels[2] = { 0x11223344, 0x55667788 };
+    gfx_texture(&l, 2, 2, 1, texels);
+    const u8 shader[4] = { 10, 0, 1, 2 };
+    gfx_shader(&l, shader, 1);
+    const i32 m[12] = { 65536, 0, 0, 0, 0, 65536, 0, 0, 0, 0, 65536, -1 };
+    gfx_matrix(&l, m);
+    gfx_view(&l, 120, -3, 150);
+    assert(l.len == 2 + 37 + 12 + 6 + 49 + 7);
+    const u8 tri[] = { 7, 1, 13, 1, 0, 0xff, 0xff, 2, 0, 0, 0xff, 0, 0xff, 0, 0xff, 3, 0, 4, 0, 5, 0, 0, 0, 0, 0, 6, 7 };
+    assert(!memcmp(l.bytes, tri, sizeof tri));
+    assert(l.bytes[39] == 9 && l.bytes[40] == 2 && l.bytes[41] == 2 && l.bytes[42] == 1 && l.bytes[43] == 0x44);
+    assert(l.bytes[51] == 10 && l.bytes[52] == 1 && l.bytes[53] == 10);
+    assert(l.bytes[57] == 11 && l.bytes[58 + 44] == 0xff && l.bytes[106] == 12 && l.bytes[107] == 120);
+    /* A command that would not fit, or a texture too large, is left out whole. */
+    l.len = sizeof l.bytes - 30;
+    gfx_triangle(&l, 0, v);
+    gfx_texture(&l, 0, 17, 1, texels);
+    assert(l.len == sizeof l.bytes - 30);
+    const char *ok = "c_sdk: all tests passed\n";
+    write(1, ok, strlen(ok));
+    return 0;
+}

@@ -8,7 +8,7 @@ use crate::{
     elf64_page_image::{materialize_bounded, MaterializeError, PageBacking, PageContents, PAGE_SIZE},
     elf64_preflight::{LoadSegment, PAGE_BYTES, USER_END},
     user_elf_launch_layout::{
-        BudgetedLaunch, LaunchError, MAX_LEAVES, MAX_LOAD_PAGES, TWO_PT_TABLE_FRAMES, plan_bounded_with_budget,
+        BudgetedLaunch, LaunchError, MAX_BOUNDED_LOAD_PAGES, MAX_LEAVES, TWO_PT_TABLE_FRAMES, plan_bounded_with_budget,
     },
 };
 
@@ -157,13 +157,13 @@ impl ElfPageTables {
         image: &[u8],
         loads: &mut [OwnedLeafPage<'_>],
         stack: &mut OwnedLeafPage<'_>,
-    ) -> Result<[Option<PageContents>; MAX_LOAD_PAGES], StageError> {
+    ) -> Result<[Option<PageContents>; MAX_BOUNDED_LOAD_PAGES], StageError> {
         let again = plan_bounded_with_budget(image).map_err(StageError::Image)?;
         if again != self.launch {
             return Err(StageError::ChangedImageLayout);
         }
         let count = self.launch.layout.load_pages();
-        if count == 0 || count > MAX_LOAD_PAGES || loads.len() != count {
+        if count == 0 || count > MAX_BOUNDED_LOAD_PAGES || loads.len() != count {
             return Err(StageError::BackingCount);
         }
         let tables = self.launch.frames.table_frames;
@@ -185,8 +185,8 @@ impl ElfPageTables {
         }
         let first = self.launch.layout.image.segments[0]
             .as_ref().ok_or(StageError::MissingSource)?;
-        let mut requests: [(&LoadSegment, u64); MAX_LOAD_PAGES] =
-            [(first, 0); MAX_LOAD_PAGES];
+        let mut requests: [(&LoadSegment, u64); MAX_BOUNDED_LOAD_PAGES] =
+            [(first, 0); MAX_BOUNDED_LOAD_PAGES];
         for (i, request) in requests[..count].iter_mut().enumerate() {
             let leaf = self.launch.layout.leaves[i].ok_or(StageError::MissingSource)?;
             let source = leaf.source_segment.ok_or(StageError::MissingSource)?;
@@ -194,7 +194,7 @@ impl ElfPageTables {
                 .as_ref().ok_or(StageError::MissingSource)?;
             *request = (segment, leaf.virtual_address);
         }
-        materialize_bounded::<MAX_LOAD_PAGES>(image, &requests[..count], loads)
+        materialize_bounded::<MAX_BOUNDED_LOAD_PAGES>(image, &requests[..count], loads)
             .map_err(StageError::Materialize)
     }
 

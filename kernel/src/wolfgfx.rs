@@ -16,6 +16,26 @@
 //! | 4 | TEXT | x i16, y i16, colour u32, scale u8 (1..=4), len u8, UTF-8 |
 //! | 5 | BITMAP | x i16, y i16, w u8, h u8, w*h colours u32 |
 //! | 6 | CLIP | x i16, y i16, w u16, h u16 (w or h 0: the whole surface) |
+//! | 7 | DEPTH | mode u8: 0 off, 1 on with the buffer cleared to far |
+//! | 8 | TRIANGLE | 3 vertices: x i16, y i16, z u16, colour u32, u u8, v u8 |
+//! | 9 | TEXTURE | slot u8 (0..4), w u8, h u8 (1..=16), w*h colours u32 |
+//! | 10 | SHADER | n u8 (0..=64), n WolfIR instructions of 4 bytes |
+//! | 11 | MATRIX | 12 i32, 16.16 fixed point: a 3x4 matrix, row by row |
+//! | 12 | VIEW | cx i16, cy i16, focal u16 |
+//! | 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
+//!
+//! 3D (ADR-0359): triangles are filled with colour, depth and texture
+//! coordinates interpolated across them. With DEPTH on, a pixel is drawn
+//! only if nearer (smaller z) than what is there, and its z kept. With a
+//! SHADER (n > 0) each pixel's colour is what its WolfIR program
+//! (`wolfir`) gives from the pixel's inputs and the list's textures;
+//! n = 0 goes back to the interpolated colour. TRIANGLE3D transforms its
+//! vertices by MATRIX into view space and projects them through VIEW:
+//! x = cx + focal * x / z, y = cy - focal * y / z, depth = 16 z for z up to 4095; a
+//! triangle with a vertex nearer than z = 1 is not drawn. Textures,
+//! shader, matrix and view last until the list ends. The work a list may
+//! do is bounded: triangles past `FRAGMENT_BUDGET` covered pixels (times
+//! the shader's length) are skipped and counted.
 //!
 //! Every pixel a command writes is inside the clip and the surface; text
 //! uses WolfOS's own glyphs (`terminal_render`). Nothing here touches a
@@ -26,6 +46,11 @@
 mod terminal_render;
 #[cfg(not(test))]
 use crate::terminal_render;
+#[cfg(test)]
+#[path = "wolfir.rs"]
+mod wolfir;
+#[cfg(not(test))]
+use crate::wolfir;
 
 pub const CLEAR: u8 = 1;
 pub const RECT: u8 = 2;
@@ -33,6 +58,18 @@ pub const LINE: u8 = 3;
 pub const TEXT: u8 = 4;
 pub const BITMAP: u8 = 5;
 pub const CLIP: u8 = 6;
+pub const DEPTH: u8 = 7;
+pub const TRIANGLE: u8 = 8;
+pub const TEXTURE: u8 = 9;
+pub const SHADER: u8 = 10;
+pub const MATRIX: u8 = 11;
+pub const VIEW: u8 = 12;
+pub const TRIANGLE3D: u8 = 13;
+/// The largest texture side.
+pub const MAX_TEXTURE: usize = 16;
+/// Pixels a list's triangles may cover, each weighted by the shader's
+/// length plus one, before further triangles are skipped.
+pub const FRAGMENT_BUDGET: u64 = 16_000_000;
 
 /// The longest command list one call takes.
 pub const MAX_LIST: usize = 4096;
@@ -47,6 +84,9 @@ pub enum Error {
     Truncated { at: usize },
     /// TEXT that is not UTF-8, or a scale out of range.
     Text { at: usize },
+    /// A depth mode, texture slot or size out of range, or a shader that
+    /// fails WolfIR's check.
+    Operand { at: usize },
     TooLong,
     TooMany,
 }
@@ -87,6 +127,8 @@ pub struct Surface<'a> {
 pub struct Drawn {
     pub commands: usize,
     pub damage: Option<Rect>,
+    /// Triangles not drawn: over the budget, or nearer than z = 1.
+    pub skipped: usize,
 }
 
 /// One command's length from its first byte, or why it has none.
@@ -110,6 +152,32 @@ fn length(list: &[u8], at: usize) -> Result<usize, Error> {
             let (w, h) = (usize::from(list[at + 5]), usize::from(list[at + 6]));
             need(7 + 4 * w * h)
         }
+        DEPTH => {
+            let n = need(2)?;
+            if list[at + 1] > 1 {
+                return Err(Error::Operand { at });
+            }
+            Ok(n)
+        }
+        TRIANGLE | TRIANGLE3D => need(37),
+        TEXTURE => {
+            need(4)?;
+            let (slot, w, h) = (usize::from(list[at + 1]), usize::from(list[at + 2]), usize::from(list[at + 3]));
+            if slot >= wolfir::TEXTURES || !(1..=MAX_TEXTURE).contains(&w) || !(1..=MAX_TEXTURE).contains(&h) {
+                return Err(Error::Operand { at });
+            }
+            need(4 + 4 * w * h)
+        }
+        SHADER => {
+            need(2)?;
+            let n = need(2 + 4 * usize::from(list[at + 1]))?;
+            if n > 2 && wolfir::check(&list[at + 2..at + n]).is_err() {
+                return Err(Error::Operand { at });
+            }
+            Ok(n)
+        }
+        MATRIX => need(49),
+        VIEW => need(7),
         _ => Err(Error::Opcode { at }),
     }
 }
@@ -162,6 +230,140 @@ struct Canvas<'s, 'a> {
     /// x0, y0, x1, y1, exclusive at the end; always inside the surface.
     clip: (i32, i32, i32, i32),
     damage: Option<Rect>,
+}
+
+/// One vertex on the surface: position, depth, colour and texture
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Vertex {
+    x: i32,
+    y: i32,
+    z: i32,
+    color: u32,
+    u: i32,
+    v: i32,
+}
+
+/// What a list's 3D commands set, for the rest of the list.
+struct Scene<'l, 'd> {
+    /// The depth buffer, as large as the surface, if the caller gave one.
+    depth: Option<&'d mut [u16]>,
+    testing: bool,
+    textures: [[u32; MAX_TEXTURE * MAX_TEXTURE]; wolfir::TEXTURES],
+    sizes: [(usize, usize); wolfir::TEXTURES],
+    shader: &'l [u8],
+    matrix: [i64; 12],
+    view: (i64, i64, i64),
+    budget: u64,
+    skipped: usize,
+}
+
+impl Scene<'_, '_> {
+    fn vertex(b: &[u8], at: usize, three: bool) -> (i32, i32, i32, u32, i32, i32) {
+        let z = if three { i16_at(b, at + 4) } else { u16_at(b, at + 4) as i32 };
+        (i16_at(b, at), i16_at(b, at + 2), z, u32_at(b, at + 6), i32::from(b[at + 10]), i32::from(b[at + 11]))
+    }
+
+    /// A model-space point through MATRIX and VIEW, or none if it is
+    /// nearer than z = 1.
+    fn project(&self, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+        let m = &self.matrix;
+        let p = |row: usize| m[4 * row] * x as i64 + m[4 * row + 1] * y as i64 + m[4 * row + 2] * z as i64 + m[4 * row + 3];
+        let (vx, vy, vz) = (p(0), p(1), p(2));
+        if vz < 1 << 16 {
+            return None;
+        }
+        let (cx, cy, focal) = self.view;
+        let sx = cx + focal * vx / vz;
+        let sy = cy - focal * vy / vz;
+        let depth = (vz >> 12).clamp(0, 0xfffe);
+        let fits = |v: i64| (-0x4000..=0x4000).contains(&v);
+        (fits(sx) && fits(sy)).then_some((sx as i32, sy as i32, depth as i32))
+    }
+}
+
+impl Canvas<'_, '_> {
+    /// Fill the triangle `v` with its attributes interpolated, depth
+    /// tested if the scene asks, shaded by the scene's program if it has
+    /// one. Pixel centres are sampled; edges shared by two triangles may
+    /// be drawn by both.
+    fn triangle(&mut self, scene: &mut Scene<'_, '_>, v: [Vertex; 3]) {
+        // Twice the area, signed; doubled coordinates put pixel centres
+        // on whole numbers.
+        let edge = |a: Vertex, b: Vertex, px: i64, py: i64| {
+            (2 * (b.x - a.x) as i64) * (py - 2 * a.y as i64) - (2 * (b.y - a.y) as i64) * (px - 2 * a.x as i64)
+        };
+        let area = edge(v[0], v[1], 2 * v[2].x as i64, 2 * v[2].y as i64);
+        if area == 0 {
+            return;
+        }
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        let x0 = v.iter().map(|p| p.x).min().unwrap_or(0).max(cx0);
+        let y0 = v.iter().map(|p| p.y).min().unwrap_or(0).max(cy0);
+        let x1 = (v.iter().map(|p| p.x).max().unwrap_or(0) + 1).min(cx1);
+        let y1 = (v.iter().map(|p| p.y).max().unwrap_or(0) + 1).min(cy1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let cost = (x1 - x0) as u64 * (y1 - y0) as u64 * (scene.shader.len() as u64 / 4 + 1);
+        if cost > scene.budget {
+            scene.skipped += 1;
+            return;
+        }
+        scene.budget -= cost;
+        let (texels, sizes) = (&scene.textures, &scene.sizes);
+        let textures: [wolfir::Texture<'_>; wolfir::TEXTURES] = core::array::from_fn(|slot| {
+            let (width, height) = sizes[slot];
+            wolfir::Texture { width, height, texels: &texels[slot][..width * height] }
+        });
+        let width = self.surface.width as usize;
+        let mut touched = false;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (px, py) = (2 * x as i64 + 1, 2 * y as i64 + 1);
+                let mut w = [edge(v[1], v[2], px, py), edge(v[2], v[0], px, py), edge(v[0], v[1], px, py)];
+                if area < 0 {
+                    w = w.map(|e| -e);
+                }
+                if w.iter().any(|&e| e < 0) {
+                    continue;
+                }
+                let total = area.abs();
+                let mix = |a: [i64; 3]| ((a[0] * w[0] + a[1] * w[1] + a[2] * w[2]) / total) as i32;
+                let z = mix([v[0].z as i64, v[1].z as i64, v[2].z as i64]).clamp(0, 0xfffe);
+                let at = y as usize * width + x as usize;
+                if scene.testing {
+                    if let Some(depth) = scene.depth.as_deref_mut() {
+                        if z as u16 >= depth[at] {
+                            continue;
+                        }
+                        depth[at] = z as u16;
+                    }
+                }
+                let channel = |shift: u32| mix(v.map(|p| ((p.color >> shift) & 0xff) as i64));
+                let (r, g, b) = (channel(16), channel(8), channel(0));
+                let color = if scene.shader.is_empty() {
+                    (r as u32) << 16 | (g as u32) << 8 | b as u32
+                } else {
+                    let (u, vv) = (mix(v.map(|p| p.u as i64)), mix(v.map(|p| p.v as i64)));
+                    let mut inputs = [0; wolfir::INPUTS];
+                    for (input, value) in [
+                        (wolfir::IN_R, r), (wolfir::IN_G, g), (wolfir::IN_B, b), (wolfir::IN_A, 255),
+                        (wolfir::IN_U, u), (wolfir::IN_V, vv), (wolfir::IN_X, x), (wolfir::IN_Y, y), (wolfir::IN_Z, z),
+                    ] {
+                        inputs[usize::from(input)] = value;
+                    }
+                    let fragment = wolfir::Fragment { inputs };
+                    wolfir::run(scene.shader, &fragment, &textures)
+                };
+                self.surface.pixels[at] = 0xff00_0000 | color;
+                touched = true;
+            }
+        }
+        if touched {
+            self.touch(x0, y0, x1, y1);
+        }
+    }
 }
 
 impl Canvas<'_, '_> {
@@ -240,13 +442,27 @@ impl Canvas<'_, '_> {
     }
 }
 
-/// Run a checked list on `surface`. Nothing changes if the list fails the
+/// Run a checked list on `surface`, with `depth`: a buffer at least as
+/// large as the surface whose contents last only for this list, or none
+/// (DEPTH then has no effect). Nothing changes if the list fails the
 /// check.
-pub fn run(list: &[u8], surface: &mut Surface<'_>) -> Result<Drawn, Error> {
+pub fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) -> Result<Drawn, Error> {
     let commands = check(list)?;
-    if surface.pixels.len() < (surface.width * surface.height) as usize {
+    let pixels = (surface.width * surface.height) as usize;
+    if surface.pixels.len() < pixels {
         return Err(Error::TooLong);
     }
+    let mut scene = Scene {
+        depth: depth.filter(|d| d.len() >= pixels),
+        testing: false,
+        textures: [[0; MAX_TEXTURE * MAX_TEXTURE]; wolfir::TEXTURES],
+        sizes: [(0, 0); wolfir::TEXTURES],
+        shader: &[],
+        matrix: [1 << 16, 0, 0, 0, 0, 1 << 16, 0, 0, 0, 0, 1 << 16, 0],
+        view: (0, 0, 1),
+        budget: FRAGMENT_BUDGET,
+        skipped: 0,
+    };
     let mut canvas = Canvas { clip: (0, 0, surface.width as i32, surface.height as i32), surface, damage: None };
     let mut at = 0;
     while at < list.len() {
@@ -270,6 +486,47 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>) -> Result<Drawn, Error> {
                     canvas.plot(x + (i % w) as i32, y + (i / w) as i32, color);
                 }
             }
+            DEPTH => {
+                scene.testing = b[1] == 1;
+                if let (true, Some(depth)) = (scene.testing, scene.depth.as_deref_mut()) {
+                    depth[..pixels].fill(0xffff);
+                }
+            }
+            TRIANGLE | TRIANGLE3D => {
+                let mut v = [Vertex { x: 0, y: 0, z: 0, color: 0, u: 0, v: 0 }; 3];
+                let mut near = false;
+                for (i, vertex) in v.iter_mut().enumerate() {
+                    let (x, y, z, color, u, tv) = Scene::vertex(b, 1 + 12 * i, b[0] == TRIANGLE3D);
+                    let (x, y, z) = if b[0] == TRIANGLE3D {
+                        scene.project(x, y, z).unwrap_or_else(|| {
+                            near = true;
+                            (0, 0, 0)
+                        })
+                    } else {
+                        (x, y, z)
+                    };
+                    *vertex = Vertex { x, y, z, color, u, v: tv };
+                }
+                if near {
+                    scene.skipped += 1;
+                } else {
+                    canvas.triangle(&mut scene, v);
+                }
+            }
+            TEXTURE => {
+                let (slot, w, h) = (usize::from(b[1]), usize::from(b[2]), usize::from(b[3]));
+                for (texel, px) in scene.textures[slot].iter_mut().zip(b[4..].chunks_exact(4)) {
+                    *texel = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                }
+                scene.sizes[slot] = (w, h);
+            }
+            SHADER => scene.shader = &list[at + 2..at + n],
+            MATRIX => {
+                for (i, m) in scene.matrix.iter_mut().enumerate() {
+                    *m = u32_at(b, 1 + 4 * i) as i32 as i64;
+                }
+            }
+            VIEW => scene.view = (i16_at(b, 1) as i64, i16_at(b, 3) as i64, u16_at(b, 5) as i64),
             _ => {
                 // CLIP: within the surface; an empty one means all of it.
                 let (x, y, w, h) = (i16_at(b, 1), i16_at(b, 3), u16_at(b, 5) as i32, u16_at(b, 7) as i32);
@@ -284,7 +541,7 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>) -> Result<Drawn, Error> {
         }
         at += n;
     }
-    Ok(Drawn { commands, damage: canvas.damage })
+    Ok(Drawn { commands, damage: canvas.damage, skipped: scene.skipped })
 }
 
 /// Builds command lists, for the tests; programs build theirs with the
@@ -340,6 +597,44 @@ impl<const N: usize> List<N> {
         self
     }
 
+    pub fn depth(&mut self, on: bool) -> &mut Self {
+        self.put(&[DEPTH, u8::from(on)])
+    }
+
+    /// TRIANGLE (or TRIANGLE3D with `three`): (x, y, z, colour, u, v) each.
+    pub fn triangle(&mut self, three: bool, v: [(i16, i16, i16, u32, u8, u8); 3]) -> &mut Self {
+        self.put(&[if three { TRIANGLE3D } else { TRIANGLE }]);
+        for (x, y, z, color, u, tv) in v {
+            self.put(&x.to_le_bytes()).put(&y.to_le_bytes()).put(&z.to_le_bytes()).put(&color.to_le_bytes());
+            self.put(&[u, tv]);
+        }
+        self
+    }
+
+    pub fn texture(&mut self, slot: u8, w: u8, h: u8, colors: &[u32]) -> &mut Self {
+        self.put(&[TEXTURE, slot, w, h]);
+        for color in colors {
+            self.put(&color.to_le_bytes());
+        }
+        self
+    }
+
+    pub fn shader(&mut self, program: &[u8]) -> &mut Self {
+        self.put(&[SHADER, (program.len() / 4) as u8]).put(program)
+    }
+
+    pub fn matrix(&mut self, m: [i32; 12]) -> &mut Self {
+        self.put(&[MATRIX]);
+        for v in m {
+            self.put(&v.to_le_bytes());
+        }
+        self
+    }
+
+    pub fn view(&mut self, cx: i16, cy: i16, focal: u16) -> &mut Self {
+        self.put(&[VIEW]).put(&cx.to_le_bytes()).put(&cy.to_le_bytes()).put(&focal.to_le_bytes())
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
@@ -365,7 +660,7 @@ mod tests {
         let mut pixels = vec![0u32; (W * H) as usize];
         let mut list = List::<256>::new();
         list.clear(0x00_10_20_30).rect(5, 5, 10, 4, 0xff_ff_00_00).rect(10, 6, 10, 10, 0x80_00_00_ff);
-        let drawn = run(list.as_bytes(), &mut surface(&mut pixels)).unwrap();
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         assert_eq!(drawn.commands, 3);
         assert_eq!(drawn.damage, Some(Rect { x: 0, y: 0, w: W, h: H }));
         // CLEAR is always opaque; RECT replaces; half alpha blends.
@@ -381,14 +676,14 @@ mod tests {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         let mut list = List::<256>::new();
         list.clip(10, 10, 5, 5).rect(-100, -100, 1000, 1000, 0xffff_ffff).line(0, 0, 39, 29, 0xff00_ff00);
-        let drawn = run(list.as_bytes(), &mut surface(&mut pixels)).unwrap();
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         assert_eq!(drawn.damage, Some(Rect { x: 10, y: 10, w: 5, h: 5 }));
         let lit = pixels.iter().filter(|&&p| p != 0xff00_0000).count();
         assert_eq!(lit, 25);
         // A clip partly outside is cut to the surface; an empty one resets.
         let mut list = List::<256>::new();
         list.clip(35, 25, 100, 100).rect(0, 0, 40, 30, 0xff11_1111).clip(0, 0, 0, 0).rect(0, 0, 1, 1, 0xff22_2222);
-        let drawn = run(list.as_bytes(), &mut surface(&mut pixels)).unwrap();
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         assert_eq!(at(&pixels, 39, 29), 0xff11_1111);
         assert_eq!(at(&pixels, 0, 0), 0xff22_2222);
         assert_eq!(drawn.damage, Some(Rect { x: 0, y: 0, w: 40, h: 30 }));
@@ -399,7 +694,7 @@ mod tests {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         let mut list = List::<256>::new();
         list.text(1, 1, 0xffff_ffff, 2, "I");
-        run(list.as_bytes(), &mut surface(&mut pixels)).unwrap();
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         let glyph = terminal_render::unicode_glyph('I');
         for (gy, bits) in glyph.iter().enumerate() {
             for gx in 0..5u32 {
@@ -419,7 +714,7 @@ mod tests {
         let mut pixels = vec![0xff00_0000; (W * H) as usize];
         let mut list = List::<256>::new();
         list.bitmap(38, 28, 3, 2, &[0xffff_0000, 0x00ff_ffff, 0xff00_ff00, 0xff00_00ff, 0xffff_ffff, 0xff12_3456]);
-        let drawn = run(list.as_bytes(), &mut surface(&mut pixels)).unwrap();
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
         assert_eq!(at(&pixels, 38, 28), 0xffff_0000);
         assert_eq!(at(&pixels, 39, 28), 0xff00_0000);
         assert_eq!(at(&pixels, 38, 29), 0xff00_00ff);
@@ -435,11 +730,162 @@ mod tests {
         for bad_tail in [&[9u8][..], &[RECT, 1, 2], &[TEXT, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0xff, 0xfe], &[TEXT, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0]] {
             let mut list = good.as_bytes().to_vec();
             list.extend_from_slice(bad_tail);
-            assert!(run(&list, &mut surface(&mut pixels)).is_err(), "{bad_tail:?}");
+            assert!(run(&list, &mut surface(&mut pixels), None).is_err(), "{bad_tail:?}");
             assert!(pixels.iter().all(|&p| p == 0xff00_0000));
         }
         assert_eq!(check(&[CLEAR, 0, 0, 0, 0].repeat(MAX_COMMANDS + 1)), Err(Error::TooMany));
         assert_eq!(check(&vec![0u8; MAX_LIST + 1]), Err(Error::TooLong));
         assert_eq!(check(&[]), Ok(0));
+    }
+
+    const RED: u32 = 0xffff_0000;
+    const GREEN: u32 = 0xff00_ff00;
+    const BLUE: u32 = 0xff00_00ff;
+
+    #[test]
+    fn triangles_fill_inside_their_edges_with_colours_mixed() {
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut list = List::<256>::new();
+        // A right triangle, its right angle at (0, 0); the other winding
+        // fills the same pixels.
+        list.triangle(false, [(0, 0, 0, RED, 0, 0), (20, 0, 0, RED, 0, 0), (0, 20, 0, RED, 0, 0)]);
+        list.triangle(false, [(30, 0, 0, GREEN, 0, 0), (30, 10, 0, GREEN, 0, 0), (39, 0, 0, GREEN, 0, 0)]);
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!((drawn.commands, drawn.skipped), (2, 0));
+        assert_eq!(at(&pixels, 1, 1), RED);
+        assert_eq!(at(&pixels, 15, 15), 0xff00_0000, "beyond the hypotenuse");
+        assert_eq!(at(&pixels, 31, 1), GREEN);
+        assert_eq!(drawn.damage, Some(Rect { x: 0, y: 0, w: 40, h: 21 }));
+        // Colours mix: red to blue across, halfway is half of each.
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut list = List::<256>::new();
+        list.triangle(false, [(0, 0, 0, RED, 0, 0), (0, 29, 0, RED, 0, 0), (39, 15, 0, BLUE, 0, 0)]);
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        let mid = at(&pixels, 19, 15);
+        assert!((0x70..=0x90).contains(&(mid >> 16 & 0xff)) && (0x70..=0x90).contains(&(mid & 0xff)), "{mid:#x}");
+        // The clip bounds it.
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut list = List::<256>::new();
+        list.clip(5, 5, 5, 5).triangle(false, [(-100, -100, 0, RED, 0, 0), (100, -100, 0, RED, 0, 0), (0, 100, 0, RED, 0, 0)]);
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(pixels.iter().filter(|&&p| p == RED).count(), 25);
+        assert_eq!(drawn.damage, Some(Rect { x: 5, y: 5, w: 5, h: 5 }));
+    }
+
+    #[test]
+    fn the_depth_buffer_keeps_the_nearer_pixel() {
+        let quad = |list: &mut List<1024>, z: i16, color: u32, x1: i16| {
+            list.triangle(false, [(0, 0, z, color, 0, 0), (x1, 0, z, color, 0, 0), (0, 30, z, color, 0, 0)]);
+            list.triangle(false, [(x1, 0, z, color, 0, 0), (x1, 30, z, color, 0, 0), (0, 30, z, color, 0, 0)]);
+        };
+        let mut list = List::<1024>::new();
+        list.depth(true);
+        quad(&mut list, 500, GREEN, 20);
+        quad(&mut list, 900, BLUE, 40);
+        quad(&mut list, 100, RED, 10);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut depth = vec![0u16; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), Some(&mut depth)).unwrap();
+        assert_eq!(at(&pixels, 5, 10), RED, "nearest");
+        assert_eq!(at(&pixels, 15, 10), GREEN, "nearer than blue, drawn first");
+        assert_eq!(at(&pixels, 30, 10), BLUE);
+        assert_eq!(depth[10 * W as usize + 15], 500);
+        // Without a buffer, or with DEPTH off, the last drawn wins.
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(at(&pixels, 15, 10), BLUE);
+        // A buffer smaller than the surface is not used.
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut small = vec![0u16; 10];
+        run(list.as_bytes(), &mut surface(&mut pixels), Some(&mut small)).unwrap();
+        assert_eq!(at(&pixels, 15, 10), BLUE);
+    }
+
+    #[test]
+    fn shaders_sample_textures_with_mixed_coordinates() {
+        // u runs 0 to 255 across, v down: the four texels in four corners,
+        // their red and blue swapped by the program.
+        let program = [
+            [wolfir::OP_IN, 0, wolfir::IN_U, 0], [wolfir::OP_IN, 1, wolfir::IN_V, 0],
+            [wolfir::OP_TEX, 2, 3, 0], [wolfir::OP_CHAN, 3, 2, 0], [wolfir::OP_CHAN, 4, 2, 1],
+            [wolfir::OP_CHAN, 5, 2, 2], [wolfir::OP_OUT, 5, 4, 3],
+        ]
+        .concat();
+        let mut list = List::<1024>::new();
+        list.texture(3, 2, 2, &[RED, GREEN, BLUE, 0xffff_ffff]).shader(&program);
+        list.triangle(false, [(0, 0, 0, 0, 0, 0), (40, 0, 0, 0, 255, 0), (0, 30, 0, 0, 0, 255)]);
+        list.triangle(false, [(40, 0, 0, 0, 255, 0), (40, 30, 0, 0, 255, 255), (0, 30, 0, 0, 0, 255)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(at(&pixels, 2, 2), BLUE, "red, swapped");
+        assert_eq!(at(&pixels, 37, 2), GREEN);
+        assert_eq!(at(&pixels, 2, 27), RED, "blue, swapped");
+        assert_eq!(at(&pixels, 37, 27), 0xffff_ffff);
+        // SHADER with no instructions goes back to the mixed colour.
+        let mut list = List::<1024>::new();
+        list.shader(&program).shader(&[]);
+        list.triangle(false, [(0, 0, 0, RED, 0, 0), (40, 0, 0, RED, 0, 0), (0, 30, 0, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(at(&pixels, 2, 2), RED);
+    }
+
+    #[test]
+    fn three_d_triangles_are_transformed_and_projected() {
+        const ONE: i32 = 1 << 16;
+        // Identity, moved 10 units away; the view centred at (20, 15).
+        let mut list = List::<1024>::new();
+        list.matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 10 * ONE]).view(20, 15, 10).depth(true);
+        list.triangle(true, [(0, 0, 0, RED, 0, 0), (10, 0, 0, RED, 0, 0), (0, 10, 0, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut depth = vec![0u16; (W * H) as usize];
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), Some(&mut depth)).unwrap();
+        // (0,0) -> (20,15), (10,0) -> (30,15), (0,10) -> (20,5): y is up.
+        assert_eq!(at(&pixels, 22, 13), RED);
+        assert_eq!(at(&pixels, 22, 17), 0xff00_0000);
+        assert_eq!(depth[13 * W as usize + 22], 10 * 16);
+        assert_eq!(drawn.skipped, 0);
+        // Rotated a quarter turn about z: (10,0) goes to (0,10).
+        let mut list = List::<1024>::new();
+        list.matrix([0, -ONE, 0, 0, ONE, 0, 0, 0, 0, 0, ONE, 10 * ONE]).view(20, 15, 10);
+        list.triangle(true, [(0, 0, 0, RED, 0, 0), (10, 0, 0, RED, 0, 0), (0, -10, 0, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(at(&pixels, 22, 13), RED);
+        // A vertex behind the eye: skipped, nothing drawn.
+        let mut list = List::<1024>::new();
+        list.matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(20, 15, 10);
+        list.triangle(true, [(0, 0, 5, RED, 0, 0), (10, 0, 5, RED, 0, 0), (0, 10, -5, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!((drawn.skipped, drawn.damage), (1, None));
+    }
+
+    #[test]
+    fn bad_3d_commands_are_refused_and_work_is_bounded() {
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        for bad in [
+            &[DEPTH, 2][..], &[TEXTURE, 4, 1, 1, 0, 0, 0, 0], &[TEXTURE, 0, 0, 1], &[TEXTURE, 0, 17, 1],
+            &[SHADER, 1, 99, 0, 0, 0], &[SHADER, 1, wolfir::OP_IN, 0, 0, 0], &[TRIANGLE, 0], &[MATRIX, 0, 0],
+        ] {
+            assert!(matches!(check(bad), Err(Error::Operand { .. } | Error::Truncated { .. })), "{bad:?}");
+            assert!(run(bad, &mut surface(&mut pixels), None).is_err());
+        }
+        assert!(pixels.iter().all(|&p| p == 0xff00_0000));
+        // A long shader over a large area: the budget runs out and the
+        // rest of the triangles are skipped, counted.
+        let long = [[wolfir::OP_IN, 0, wolfir::IN_R, 0]; 63].concat();
+        let mut program = long.clone();
+        program.extend([wolfir::OP_OUT, 0, 0, 0]);
+        let mut list = List::<4096>::new();
+        list.shader(&program);
+        for _ in 0..40 {
+            list.triangle(false, [(-1000, -1000, 0, RED, 0, 0), (1000, -1000, 0, RED, 0, 0), (0, 1000, 0, RED, 0, 0)]);
+        }
+        let big = 400u32;
+        let mut pixels = vec![0xff00_0000; (big * big) as usize];
+        let drawn = run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: big, height: big }, None).unwrap();
+        assert_eq!(drawn.commands, 41);
+        assert!(drawn.skipped > 0 && drawn.skipped < 40, "{}", drawn.skipped);
     }
 }

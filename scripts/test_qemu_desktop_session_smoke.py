@@ -8,6 +8,7 @@ from qemu_desktop_session_smoke import (
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
     plan, ppm, ready, taskbar_point, validate, check_apps, check_paint_screen, PAINT_BLUE, PAINT_STRIP,
+    check_cube_screen, cube_colours, CUBE_BACKGROUND,
 )
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
@@ -37,7 +38,10 @@ SPAWNS = ["WOLFOS_APP_SPAWN name=hello pid=1 frames=7", "WOLFOS_APP_SPAWN name=f
           "WOLFOS_APP_SPAWN name=reader pid=7 frames=7", "WOLFOS_APP_SPAWN name=note pid=8 frames=7",
           "WOLFOS_APP_SPAWN name=paint pid=9 frames=7", "WOLFOS_APP_SPAWN name=paint pid=10 frames=7",
           "WOLFOS_APP_SPAWN name=heap pid=11 frames=7", "WOLFOS_APP_SPAWN name=pingd pid=12 frames=7",
-          "WOLFOS_APP_SPAWN name=ping pid=13 frames=7"]
+          "WOLFOS_APP_SPAWN name=ping pid=13 frames=7", "WOLFOS_APP_SPAWN name=cinfo pid=14 frames=7",
+          "WOLFOS_APP_SPAWN name=ls pid=15 frames=7", "WOLFOS_APP_SPAWN name=rinfo pid=16 frames=7",
+          "WOLFOS_APP_SPAWN name=plot pid=17 frames=9", "WOLFOS_APP_SPAWN name=board pid=18 frames=8",
+          "WOLFOS_APP_SPAWN name=peek pid=19 frames=8", "WOLFOS_APP_SPAWN name=cube pid=20 frames=11"]
 FILE = "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560"
 READER_CALLS = 1 + (-(-README // 64) + 1) + README + 5
 READER = (f"WOLFOS_APP_EXIT name=reader pid=6 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls={READER_CALLS} "
@@ -67,6 +71,26 @@ PINGD_EXIT = ("WOLFOS_APP_EXIT name=pingd pid=12 exit=0 cpl3=1 own_cr3=1 preempt
 PORTS_CLOSED = "WOLFOS_APP_PORTS_CLOSED pid=13 ports=1"
 PING_EXIT = ("WOLFOS_APP_EXIT name=ping pid=13 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=10 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
+LS_EXIT = ("WOLFOS_APP_EXIT name=ls pid=15 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=80 ticks=0 "
+           "frames_freed=7 pmm_no_leak=1")
+RINFO_EXIT = ("WOLFOS_APP_EXIT name=rinfo pid=16 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=150 ticks=0 "
+              "frames_freed=7 pmm_no_leak=1")
+PLOT_FILE = "WOLFOS_APP_FILE path=apps/plot.elf bytes=12688"
+PLOT_WINDOW = "WOLFOS_APP_WINDOW pid=17 handle=0x301 width=320 height=200 title=Plot"
+PLOT_EXIT = ("WOLFOS_APP_EXIT name=plot pid=17 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=40 ticks=3 "
+             "frames_freed=9 pmm_no_leak=1")
+BOARD_EXIT = ("WOLFOS_APP_EXIT name=board pid=18 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=60 ticks=0 "
+              "frames_freed=8 pmm_no_leak=1")
+PEEK_EXIT = ("WOLFOS_APP_EXIT name=peek pid=19 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=90 ticks=0 "
+             "frames_freed=8 pmm_no_leak=1")
+BOARD_HEAP = "WOLFOS_APP_HEAP_FREED pid=18 frames=1"
+PEEK_HEAP = "WOLFOS_APP_HEAP_FREED pid=19 frames=1"
+SHARED_FREED = "WOLFOS_APP_SHARED_FREED pid=18 frames=1"
+CUBE_WINDOW = "WOLFOS_APP_WINDOW pid=20 handle=0x301 width=240 height=208 title=Cube"
+CUBE_EXIT = ("WOLFOS_APP_EXIT name=cube pid=20 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=9 "
+             "frames_freed=11 pmm_no_leak=1")
+CINFO_EXIT = ("WOLFOS_APP_EXIT name=cinfo pid=14 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=0 "
+              "frames_freed=7 pmm_no_leak=1")
 HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=22 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
 
@@ -204,6 +228,43 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         PINGD_EXIT,
         PORTS_CLOSED,
         PING_EXIT,
+        "WOLFOS_APP_SPAWN name=cinfo pid=14 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        CINFO_EXIT,
+        "WOLFOS_APP_SPAWN name=ls pid=15 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        LS_EXIT,
+        "WOLFOS_APP_SPAWN name=rinfo pid=16 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        RINFO_EXIT,
+        "WOLFOS_DESKTOP_COMMAND name=install",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=9 generation_advanced=1",
+        PLOT_FILE,
+        "WOLFOS_APP_SPAWN name=plot pid=17 frames=9",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        PLOT_WINDOW,
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        PLOT_EXIT,
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        "WOLFOS_APP_SPAWN name=board pid=18 frames=8",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_APP_SPAWN name=peek pid=19 frames=8",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        PEEK_HEAP,
+        PEEK_EXIT,
+        BOARD_HEAP,
+        SHARED_FREED,
+        BOARD_EXIT,
+        "WOLFOS_APP_SPAWN name=cube pid=20 frames=11",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        CUBE_WINDOW,
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        CUBE_EXIT,
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -625,7 +686,11 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                 "PAINT_WINDOW": PAINT_WINDOW, "PAINT_EXIT": PAINT_EXIT, "PAINT_WINDOW_2": PAINT_WINDOW_2,
                 "PAINT_CLOSED": PAINT_CLOSED, "PAINT_KILLED": PAINT_KILLED, "HEAP_FREED": HEAP_FREED,
                 "HEAP_EXIT": HEAP_EXIT, "PINGD_EXIT": PINGD_EXIT, "PORTS_CLOSED": PORTS_CLOSED,
-                "PING_EXIT": PING_EXIT}
+                "PING_EXIT": PING_EXIT, "CINFO_EXIT": CINFO_EXIT, "LS_EXIT": LS_EXIT, "RINFO_EXIT": RINFO_EXIT,
+                "PLOT_FILE": PLOT_FILE, "PLOT_WINDOW": PLOT_WINDOW, "PLOT_EXIT": PLOT_EXIT,
+                "PEEK_HEAP": PEEK_HEAP, "PEEK_EXIT": PEEK_EXIT, "BOARD_HEAP": BOARD_HEAP,
+                "SHARED_FREED": SHARED_FREED, "BOARD_EXIT": BOARD_EXIT, "CUBE_WINDOW": CUBE_WINDOW,
+                "CUBE_EXIT": CUBE_EXIT}
         for key, (old, new) in change.items():
             rows[key] = rows[key].replace(old, new)
         return SPAWNS + [FILE, rows["PRIORITY"], rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
@@ -633,7 +698,10 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                          rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"], rows["PAINT_FILE"], rows["PAINT_WINDOW"],
                          rows["PAINT_EXIT"], PAINT_FILE, rows["PAINT_WINDOW_2"], rows["PAINT_CLOSED"], rows["PAINT_KILLED"],
                          rows["HEAP_FREED"], rows["HEAP_EXIT"], rows["PINGD_EXIT"], rows["PORTS_CLOSED"],
-                         rows["PING_EXIT"]]
+                         rows["PING_EXIT"], rows["CINFO_EXIT"], rows["LS_EXIT"], rows["RINFO_EXIT"],
+                         rows["PLOT_FILE"], rows["PLOT_WINDOW"], rows["PLOT_EXIT"], rows["PEEK_HEAP"],
+                         rows["PEEK_EXIT"], rows["BOARD_HEAP"], rows["SHARED_FREED"], rows["BOARD_EXIT"],
+                         rows["CUBE_WINDOW"], rows["CUBE_EXIT"]]
 
     def test_every_run_is_required_as_logged(self):
         self.assertIn("spin killed after 41 ticks", check_apps(self.rows(), README, TODAY + 5))
@@ -645,12 +713,33 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             check_apps(SPAWNS + [FILE, PRIORITY, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5"),
                                  CLOSED, READER, NOTE_CLOSED, NOTE, SAVED, NOTE_EXIT, PAINT_FILE, PAINT_WINDOW,
                                  PAINT_EXIT, PAINT_FILE, PAINT_WINDOW_2, PAINT_CLOSED, PAINT_KILLED, HEAP_FREED,
-                                 HEAP_EXIT, PINGD_EXIT, PORTS_CLOSED, PING_EXIT], README, TODAY + 5)
+                                 HEAP_EXIT, PINGD_EXIT, PORTS_CLOSED, PING_EXIT, CINFO_EXIT, LS_EXIT, RINFO_EXIT,
+                                 PLOT_FILE, PLOT_WINDOW, PLOT_EXIT, PEEK_HEAP, PEEK_EXIT, BOARD_HEAP, SHARED_FREED,
+                                 BOARD_EXIT, CUBE_WINDOW, CUBE_EXIT], README, TODAY + 5)
         for bad in (FILE.replace("bytes=12560", "bytes=0"), FILE.replace("apps/hello.elf", "hello.elf")):
             rows = self.rows()
             rows[rows.index(FILE)] = bad
             with self.assertRaises(ValueError):
                 check_apps(rows, README, TODAY + 5)
+
+    def test_shared_and_heap_frames_go_back_in_order(self):
+        rows = self.rows()
+        rows.remove(SHARED_FREED)
+        rows.insert(rows.index(PEEK_EXIT), SHARED_FREED)
+        with self.assertRaises(ValueError):
+            check_apps(rows, README, TODAY + 5)
+        # A C runtime's mapped pages may go back at its end, never after.
+        rows = self.rows()
+        rows.insert(rows.index(CINFO_EXIT), "WOLFOS_APP_HEAP_FREED pid=14 frames=1")
+        self.assertIn("read-only", check_apps(rows, README, TODAY + 5))
+        rows = self.rows()
+        rows.insert(rows.index(CINFO_EXIT) + 1, "WOLFOS_APP_HEAP_FREED pid=14 frames=1")
+        with self.assertRaises(ValueError):
+            check_apps(rows, README, TODAY + 5)
+        rows = self.rows()
+        rows.insert(rows.index(HEAP_EXIT), "WOLFOS_APP_HEAP_FREED pid=12 frames=1")
+        with self.assertRaises(ValueError):
+            check_apps(rows, README, TODAY + 5)
 
     def test_wrong_counts_leaks_or_kernel_faults_fail(self):
         for key, old, new in (
@@ -677,6 +766,13 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("PINGD_EXIT", "exit=0", "exit=2"), ("PINGD_EXIT", "syscalls=5", "syscalls=4"),
             ("PING_EXIT", "exit=0", "exit=4"), ("PING_EXIT", "syscalls=10", "syscalls=9"),
             ("PORTS_CLOSED", "ports=1", "ports=0"), ("PORTS_CLOSED", "pid=13", "pid=12"),
+            ("CINFO_EXIT", "exit=0", "exit=7"), ("CINFO_EXIT", "syscalls=120", "syscalls=43"),
+            ("LS_EXIT", "exit=0", "exit=1"), ("RINFO_EXIT", "exit=0", "exit=6"),
+            ("PLOT_EXIT", "exit=0", "exit=3"), ("PLOT_EXIT", "frames_freed=9", "frames_freed=8"),
+            ("PLOT_FILE", "apps/plot.elf", "apps/hello.elf"),
+            ("PEEK_EXIT", "exit=0", "exit=5"), ("BOARD_EXIT", "exit=0", "exit=1"),
+            ("SHARED_FREED", "frames=1", "frames=2"), ("PEEK_HEAP", "frames=1", "frames=2"),
+            ("CUBE_EXIT", "exit=0", "exit=4"), ("CUBE_WINDOW", "height=208", "height=200"), ("PLOT_WINDOW", "width=320", "width=32"),
         ):
             with self.assertRaises(ValueError, msg=new):
                 check_apps(self.rows(**{key: (old, new)}), README, TODAY + 5)
@@ -724,6 +820,29 @@ class PaintScreenEvidenceTests(unittest.TestCase):
             image, r = self.shot(box, strip)
             with self.assertRaises(ValueError, msg=(box, strip)):
                 check_paint_screen(image, r)
+
+
+class CubeScreenEvidenceTests(unittest.TestCase):
+    def shot(self, faces, background=240 * 200):
+        r = ready(log())
+        width, height = 1024, 768
+        pixels = bytearray(bytes(BACKGROUND) * (width * height))
+        lit = {light: colour for colour, light in cube_colours().items()}
+        colours = [CUBE_BACKGROUND] * background
+        for light, n in faces.items():
+            colours += [lit[light]] * n
+        for n, colour in enumerate(colours):
+            pixels[n * 3:n * 3 + 3] = bytes(colour)
+        return b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels), r
+
+    def test_lit_faces_at_two_brightnesses_must_show(self):
+        image, r = self.shot({0xFF: 900, 0xD0: 400})
+        self.assertIn("at 2 brightnesses (1300 pixels)", check_cube_screen(image, r))
+        for faces, background in (({0xFF: 1300}, 240 * 200), ({0xFF: 500, 0xD0: 200}, 240 * 200),
+                                  ({0xFF: 900, 0xD0: 400}, 100), ({}, 240 * 200)):
+            image, r = self.shot(faces, background)
+            with self.assertRaises(ValueError, msg=(faces, background)):
+                check_cube_screen(image, r)
 
 
 if __name__ == "__main__":

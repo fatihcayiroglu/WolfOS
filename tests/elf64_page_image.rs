@@ -5,7 +5,7 @@ mod elf64_preflight;
 mod elf64_page_image;
 
 use elf64_preflight::{preflight, LoadSegment};
-use elf64_page_image::{materialize, MaterializeError, PAGE_SIZE};
+use elf64_page_image::{audit_materialized_bounded, materialize, MaterializeError, PageAuditError, PAGE_SIZE};
 
 fn put16(b: &mut [u8], at: usize, n: u16) {
     b[at..at+2].copy_from_slice(&n.to_le_bytes());
@@ -140,4 +140,32 @@ fn refuse_non_user_page_and_wraparound() {
         Err(MaterializeError::InvalidSegment)
     );
     assert!(page.iter().all(|b| *b == 0x33));
+}
+
+#[test]
+fn the_bounded_audit_checks_every_byte_of_a_runtime_count_of_pages() {
+    let bytes = fixture();
+    let plan = preflight(&bytes).unwrap();
+    let segment = plan.segments[0].unwrap();
+    let mut first = [0u8; PAGE_SIZE];
+    let mut second = [0u8; PAGE_SIZE];
+    materialize(&bytes, &segment, 0x401000, &mut first).unwrap();
+    materialize(&bytes, &segment, 0x402000, &mut second).unwrap();
+    let requests = [(&segment, 0x401000), (&segment, 0x402000)];
+    assert_eq!(audit_materialized_bounded::<4>(&bytes, &requests, &[&first, &second]), Ok(2));
+    // A changed byte, a page short, the same page twice, over the cap.
+    second[4] = 1;
+    assert_eq!(
+        audit_materialized_bounded::<4>(&bytes, &requests, &[&first, &second]),
+        Err(PageAuditError::ContentMismatch { index: 1, offset: 4 })
+    );
+    second[4] = 0;
+    assert!(audit_materialized_bounded::<4>(&bytes, &requests, &[&first]).is_err());
+    let twice = [(&segment, 0x401000), (&segment, 0x401000)];
+    assert_eq!(
+        audit_materialized_bounded::<4>(&bytes, &twice, &[&first, &first]),
+        Err(PageAuditError::InvalidRequest(MaterializeError::DuplicateVirtualPage))
+    );
+    assert!(audit_materialized_bounded::<1>(&bytes, &requests, &[&first, &second]).is_err());
+    assert!(audit_materialized_bounded::<4>(&bytes, &[], &[]).is_err());
 }

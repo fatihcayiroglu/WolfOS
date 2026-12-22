@@ -7,10 +7,21 @@ WolfOS has its own ABI; no Linux, Windows or BSD calls exist.
 
 ## Layout
 
-Link with `user/hello.ld`: one text and one data PT_LOAD, one page each,
-plus a stack page the kernel provides. The kernel's ELF preflight refuses
-anything else. Assemble with `as --64 -I user/sdk` and link with
+Assembly programs link with `user/hello.ld`: one text and one data
+PT_LOAD, one page each, plus a stack page the kernel provides. Assemble
+with `as --64 -I user/sdk` and link with
 `ld -m elf_x86_64 -nostdlib -static -T user/hello.ld`.
+
+C and Rust programs link with `user/sdk/c/wolfos.ld`: text from
+0x401000, then data and BSS on the next page boundary. Segments may span
+pages, up to 30 LOAD pages in all (ADR-0355); the kernel leases exactly
+the frames a program needs and frees them all when it ends.
+
+The kernel places a program at an offset of its choosing and relocates
+nothing (ADR-0358). Code must address everything relative to RIP: C with
+`-fPIE -fvisibility=hidden`, Rust with `-C relocation-model=pie`. build.rs
+lists the data words that hold addresses and the start-up code adjusts
+them; the build fails on any other absolute relocation.
 
 ## Entry
 
@@ -41,9 +52,15 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 4 KiB a file |
+| 26 | SEEK | fd, offset, whence 0 start / 1 here / 2 end | the new read position |
+| 27 | LIST | path, length \| first << 16, buffer | bytes written: entries a line each, folders ending in `/`, 256 at most; `/` is the root |
 | 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
 | 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
 | 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
+| 43 | SHM_CREATE | count 1 to 16 | a region id, owned by this program (ADR-0357) |
+| 44 | SHM_GRANT | region, pid, prot | 0; only the owner; PROT_READ, PROT_READ \| PROT_WRITE, or 0 to take it back (detaching it at once) |
+| 45 | SHM_ATTACH | region, prot | the address it is attached at in the heap window; -EACCES beyond the grant |
+| 46 | SHM_DETACH | address | 0 |
 | 50 | PORT_CREATE | name, length 0 to 16 | a port only this program receives on; length 0: unlisted |
 | 51 | PORT_LOOKUP | name, length | the named port, or -ENOENT |
 | 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
@@ -76,6 +93,31 @@ build lists in a data section.
 Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
 Everything drawn stays inside the clip and the window.
 
+3D (ADR-0359):
+
+| Op | Command | Operands |
+|---|---|---|
+| 7 | DEPTH | mode u8: 0 off, 1 on (cleared to far) |
+| 8 | TRIANGLE | 3 vertices: x i16, y i16, z u16, colour u32, u u8, v u8 |
+| 9 | TEXTURE | slot u8 0..3, w u8, h u8 (1..16), w*h colours u32 |
+| 10 | SHADER | n u8 (0..64), n WolfIR instructions |
+| 11 | MATRIX | 12 i32: 3x4, 16.16 fixed point, row by row |
+| 12 | VIEW | cx i16, cy i16, focal u16 |
+| 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
+
+A SHADER's program runs for every pixel a triangle covers. Write it in
+WolfShader and compile it with the Rust SDK's `shader::compile`:
+
+```
+r0 = in u        # inputs: r g b a u v x y z
+r1 = in v
+r2 = tex 0 r0    # texture slot 0 at u = r0, v = r1
+r3 = chan r2 r   # channels r g b of a texel
+r4 = 128         # constants -32768 to 32767
+r3 = mul r3 r4   # add sub mul min max; mul is a * b / 256
+out r3 r3 r3     # red, green, blue; the last line
+```
+
 `WIN_EVENT` returns the oldest input: keys with the text they type on the
 desktop's layout, pointer moves and buttons in window coordinates, the
 close button (the program decides whether to close), a new size after a
@@ -83,6 +125,60 @@ maximise or a grip drag (the window is cleared: draw again), and focus.
 The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
 the events dropped so far and the events still waiting. A program that
 ends with a window open has it closed for it.
+
+## C
+
+`user/sdk/c/` is the C SDK (ADR-0353): `crt0.S`, `wolfos.ld`, `wolfos.h`
+(every call wrapped) and `wolfos.c`:
+
+- memory: `malloc`, `calloc`, `realloc` and `free` over MEM_MAP, small
+  blocks from 8-page arenas, large ones in their own mappings;
+- strings: `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`,
+  `strncmp`, `strcpy`, `strncpy`, `strcat`, `strchr`, `atoi`, `atol`;
+- output: `snprintf` and `printf` (`%d %i %u %x %p %s %c %%` with `l`,
+  widths, `0` and `-`), `wolf_puts`, `wolf_putc`;
+- time: `wolf_millis`, `wolf_sleep_ms`; folders: `wolf_each_entry`;
+- WolfGFX: `struct gfx_list` with `gfx_reset`, `gfx_clear`, `gfx_rect`,
+  `gfx_line`, `gfx_text`, `gfx_clip` and `gfx_draw`, and
+  `struct wolf_event` for WIN_EVENT records.
+
+`tests/c_sdk/sdk_test.c` runs the runtime on the host against a fake
+`wolf_call` (`make test`). Build with GCC as a freestanding compiler, as
+build.rs does:
+
+```
+gcc -std=c11 -Os -ffreestanding -fno-builtin -fPIE -fvisibility=hidden -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-tree-loop-distribute-patterns \
+    -mgeneral-regs-only -mno-red-zone -I user/sdk/c -c prog.c
+ld -m elf_x86_64 -nostdlib -static -T user/sdk/c/wolfos.ld -o prog.elf crt0.o prog.o wolfos.o relocs.o
+```
+
+No floating point. Examples: `user/apps/cinfo.c` (the calls a program
+sees), `user/apps/ls.c` (lists a folder) and `user/apps/plot.c` (a live
+chart in its own window, redrawn on a timer, Space pauses, Q quits).
+
+## Rust
+
+`user/sdk/rust/wolfos.rs` is the `wolfos` crate (ADR-0356), `no_std`:
+`print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, the port
+calls, the shared-memory calls, `Window`,
+`Event`, `Gfx`, `Args`, and `entry!(main)` for `_start` and the panic
+handler. Build it and a program as build.rs does:
+
+```
+rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
+    -C code-model=small -C relocation-model=pie --crate-type rlib --crate-name wolfos \
+    -o libwolfos.rlib user/sdk/rust/wolfos.rs
+rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
+    -C code-model=small -C relocation-model=pie -C link-arg=-Tuser/sdk/c/wolfos.ld \
+    -C link-arg=--no-pie -C link-arg=relocs.o --extern wolfos=libwolfos.rlib -o prog.elf prog.rs
+```
+
+`relocs.o` is the relocation table build.rs makes for each program
+(`link_movable`): link once with `--emit-relocs`, list the words, link
+again with the table.
+
+`user/apps/rinfo.rs` is an example.
 
 ## Rules a program lives by
 
@@ -103,9 +199,13 @@ arguments) use the include; `user/apps/paint.S` opens a window, draws its
 scene with one list and draws boxes where it is clicked. `user/apps/count.S` sleeps between lines;
 `user/apps/spin.S` never makes a call and is still preempted.
 
+`user/apps/board.c` shares a page and `user/apps/peek.rs` reads it
+(ADR-0357).
+
 `user/apps/heap.S` maps, protects and unmaps pages (ADR-0350);
 `user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port
 and its client (ADR-0351).
 
-Not yet: a C or Rust runtime, more than one page per ELF segment,
-directory listing, sockets, more than two program windows at once.
+Not yet: floating point, Rust's `alloc`, stacks and heaps that grow on a
+fault, programs over 30 pages, sockets, more than two program windows at
+once.

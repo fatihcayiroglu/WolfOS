@@ -809,6 +809,9 @@ pub mod desk {
         /// `PROGRAM_FRAME_PIXELS` each (ADR-0349).
         pub programs: [&'a mut [u32]; app_windows::SLOTS],
         pub program_frames: [&'a mut [u32]; app_windows::SLOTS],
+        /// The depth buffer a program's list draws with (ADR-0359),
+        /// `PROGRAM_PIXELS` long; it holds only one list's depths at a time.
+        pub program_depth: &'a mut [u16],
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -909,6 +912,8 @@ pub mod desk {
         /// Where a maximised program window goes back to: frame corner
         /// and content size.
         program_restore: [Option<(i32, i32, u32, u32)>; app_windows::SLOTS],
+        /// Depths for the list being drawn (ADR-0359).
+        program_depth: &'a mut [u16],
     }
 
     /// Why a program's window call failed.
@@ -1133,6 +1138,7 @@ pub mod desk {
                 wolf_editor,
                 programs,
                 program_frames,
+                program_depth,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -1276,6 +1282,7 @@ pub mod desk {
                 windows: AppWindows::new(),
                 program_keys: Keymap::new(Layout::TurkishQ),
                 program_restore: [None; app_windows::SLOTS],
+                program_depth,
             })
         }
 
@@ -1304,6 +1311,18 @@ pub mod desk {
         /// Whether `path` is a folder.
         pub fn is_folder(&self, path: &str) -> bool {
             self.files.entry(path).is_some_and(|entry| entry.is_dir())
+        }
+
+        /// Each entry of the folder at `path` (`""` is the root), as
+        /// WolfFiles lists it: folders first, then files by name; at most
+        /// `wolf_files::MAX_LIST` (ADR-0354).
+        pub fn list_folder(&self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), wolf_files::Error> {
+            let mut entries = [None; wolf_files::MAX_LIST];
+            let n = self.files.folder(path, &mut entries)?;
+            for entry in entries[..n].iter().flatten() {
+                each(entry.name(), entry.is_dir());
+            }
+            Ok(())
         }
 
         /// A whole file a program saved (ADR-0345), in one transaction.
@@ -2411,11 +2430,12 @@ pub mod desk {
         pub fn program_draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<wolfgfx::Drawn, ProgramError> {
             let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
             let mut outcome = Err(ProgramError::Desk);
+            let depth = &mut *self.program_depth;
             self.desktop
                 .edit(PROGRAM_IDS[slot], |pixels, width| {
                     let height = (pixels.len() as u32).checked_div(width)?;
                     let mut surface = wolfgfx::Surface { pixels, width, height };
-                    let drawn = wolfgfx::run(list, &mut surface);
+                    let drawn = wolfgfx::run(list, &mut surface, Some(&mut *depth));
                     let damage = drawn.as_ref().ok().and_then(|d| d.damage);
                     outcome = drawn.map_err(ProgramError::List);
                     damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
@@ -2827,6 +2847,7 @@ pub mod desk {
             wolf_editor: Box<Editor>,
             programs: [Vec<u32>; app_windows::SLOTS],
             program_frames: [Vec<u32>; app_windows::SLOTS],
+            program_depth: Vec<u16>,
         }
 
         fn bufs() -> Bufs {
@@ -2851,6 +2872,7 @@ pub mod desk {
                 wolf_editor: Box::new(Editor::new()),
                 programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
                 program_frames: core::array::from_fn(|_| vec![0; PROGRAM_FRAME_PIXELS]),
+                program_depth: vec![0; PROGRAM_PIXELS],
             }
         }
 
@@ -2886,6 +2908,7 @@ pub mod desk {
                             let [a, b] = &mut $b.program_frames;
                             [a.as_mut_slice(), b.as_mut_slice()]
                         },
+                        program_depth: &mut $b.program_depth,
                     },
                 )
             };

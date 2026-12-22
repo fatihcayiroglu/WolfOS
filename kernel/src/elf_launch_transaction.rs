@@ -12,7 +12,7 @@ use crate::{
     active_address_space::{ActiveAddressSpace, PublishError},
     elf64_page_image::PageContents,
     pmm_frame_batch::{AcquireError, FrameBatch, FrameSource, ReleaseReport},
-    user_elf_launch_layout::{LaunchError, MAX_LOAD_PAGES, plan_bounded_with_budget},
+    user_elf_launch_layout::{LaunchError, MAX_BOUNDED_LOAD_PAGES, plan_bounded_with_budget},
     user_elf_page_tables::{ElfPageTables, MappingError, OwnedLeafPage, StageError, TableBuffers},
 };
 
@@ -31,7 +31,7 @@ pub enum ReserveError {
     },
 }
 
-pub type StagingReport = [Option<PageContents>; MAX_LOAD_PAGES];
+pub type StagingReport = [Option<PageContents>; MAX_BOUNDED_LOAD_PAGES];
 
 /// CAP is storage capacity, never an allocation request. The validated ELF
 /// determines the leased prefix. Private fields and consuming stages prevent

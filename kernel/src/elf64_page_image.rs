@@ -214,6 +214,9 @@ pub enum PageAuditError {
 /// A trusted caller must keep image bytes and PMM pages stable throughout
 /// validation, and audit PTE physical ownership/permissions separately.
 /// This does not map or execute a userspace image or change hardware CR3.
+/// The desktop's launches use the runtime-length `audit_materialized_bounded`
+/// (ADR-0355); the fixed-length smoke flavors use this.
+#[cfg(not(wolfos_desktop))]
 pub fn audit_materialized_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
@@ -251,6 +254,42 @@ pub fn audit_materialized_batch<const N: usize>(
         summaries[index] = check.contents;
     }
     Ok(summaries)
+}
+
+/// Runtime-length variant of `audit_materialized_batch`, capped by a
+/// compile-time maximum, for launches whose page count comes from the ELF
+/// (ADR-0355). Same rules: every request is revalidated before any page is
+/// read, and every byte of every page is compared with its source.
+#[cfg(any(test, wolfos_desktop))]
+pub fn audit_materialized_bounded<const MAX: usize>(
+    input: &[u8],
+    requests: &[(&LoadSegment, u64)],
+    pages: &[&[u8; PAGE_SIZE]],
+) -> Result<usize, PageAuditError> {
+    if requests.is_empty() || requests.len() > MAX || requests.len() != pages.len() {
+        return Err(PageAuditError::InvalidRequest(MaterializeError::InvalidSegment));
+    }
+    let mut checked: [Option<CheckedPage>; MAX] = [None; MAX];
+    for (i, (segment, va)) in requests.iter().copied().enumerate() {
+        if requests[..i].iter().any(|(_, old_va)| *old_va == va) {
+            return Err(PageAuditError::InvalidRequest(MaterializeError::DuplicateVirtualPage));
+        }
+        checked[i] = Some(inspect(input, segment, va).map_err(PageAuditError::InvalidRequest)?);
+    }
+    for (index, backing) in pages.iter().enumerate() {
+        let check = checked[index].expect("each checked page is valid");
+        for (offset, actual) in backing.iter().copied().enumerate() {
+            let expected = if offset >= check.into && offset - check.into < check.copied {
+                input[check.from + (offset - check.into)]
+            } else {
+                0
+            };
+            if actual != expected {
+                return Err(PageAuditError::ContentMismatch { index, offset });
+            }
+        }
+    }
+    Ok(requests.len())
 }
 
 /// A user stack is intentionally NOT an ELF PT_LOAD page. Check all 4 KiB,

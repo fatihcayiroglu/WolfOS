@@ -89,7 +89,8 @@ pub fn call(
             }
             let mut name = [0u8; NAME_BYTES];
             let name = &mut name[..b as usize];
-            if !memory.read(a, name) {
+            // An empty name is no name: nothing to read, wherever it points.
+            if !name.is_empty() && !memory.read(a, name) {
                 return Answer::Now(EFAULT);
             }
             if number == SYS_PORT_CREATE {
@@ -104,7 +105,7 @@ pub fn call(
             }
             let mut message = [0u8; MESSAGE_BYTES];
             let message = &mut message[..c as usize];
-            if !memory.read(b, message) {
+            if !message.is_empty() && !memory.read(b, message) {
                 return Answer::Now(EFAULT);
             }
             ports.send(pid, a, message).map_or_else(errno, |()| 0)
@@ -378,6 +379,15 @@ mod tests {
         assert_eq!(call(&mut ports, 4, SYS_PORT_CREATE, [0x1000, 4, 0], (0, 0), &mut page), Answer::Now(EEXIST));
         assert_eq!(call(&mut ports, 4, SYS_PORT_LOOKUP, [0x1000, 3, 0], (0, 0), &mut page), Answer::Now(ENOENT));
         assert_eq!(call(&mut ports, 4, SYS_PORT_LOOKUP, [0x9000, 4, 0], (0, 0), &mut page), Answer::Now(EFAULT));
+        // An empty name or message is read from nowhere, so any pointer
+        // does (a Rust program's empty string points at address 1).
+        let Answer::Now(unlisted) = call(&mut ports, 5, SYS_PORT_CREATE, [1, 0, 0], (0, 0), &mut page) else {
+            panic!("an unlisted port")
+        };
+        assert!(unlisted < EFAULT);
+        assert_eq!(call(&mut ports, 4, SYS_PORT_SEND, [unlisted, 1, 0], (0, 0), &mut page), Answer::Now(0));
+        assert_eq!(call(&mut ports, 4, SYS_PORT_SEND, [unlisted, 1, 1], (0, 0), &mut page), Answer::Now(EFAULT));
+        assert_eq!(call(&mut ports, 5, SYS_PORT_CLOSE, [unlisted, 0, 0], (0, 0), &mut page), Answer::Now(0));
         // Nothing yet: a poll, a wait, its timeout.
         let receive = |c| [port, 0x1000 + 256, c];
         assert_eq!(call(&mut ports, 3, SYS_PORT_RECEIVE, receive(0), (5, 5), &mut page), Answer::Now(0));

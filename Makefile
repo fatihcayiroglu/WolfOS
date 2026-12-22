@@ -1552,6 +1552,8 @@ test:
 	$(OUT)/user_copy_tests
 	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
 	$(OUT)/app_files_tests
+	gcc -std=c11 -O1 -Wall -Wextra -Werror -DWOLFOS_HOST_TEST -fno-builtin -I user/sdk/c tests/c_sdk/sdk_test.c user/sdk/c/wolfos.c -o $(OUT)/c_sdk_tests
+	$(OUT)/c_sdk_tests
 	rustc --edition=2024 --test kernel/src/user_args.rs -o $(OUT)/user_args_tests
 	$(OUT)/user_args_tests
 	rustc --edition=2024 --test kernel/src/run_queue.rs -o $(OUT)/run_queue_tests
@@ -1566,6 +1568,14 @@ test:
 	$(OUT)/user_heap_tests
 	rustc --edition=2024 --test kernel/src/ipc_ports.rs -o $(OUT)/ipc_ports_tests
 	$(OUT)/ipc_ports_tests --skip app_files::
+	rustc --edition=2024 --test kernel/src/shared_memory.rs -o $(OUT)/shared_memory_tests
+	$(OUT)/shared_memory_tests --skip user_heap::
+	rustc --edition=2024 --test kernel/src/wolfir.rs -o $(OUT)/wolfir_tests
+	$(OUT)/wolfir_tests
+	rustc --edition=2024 --test user/sdk/rust/wolfshader.rs -o $(OUT)/wolfshader_tests
+	$(OUT)/wolfshader_tests
+	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests
+	$(OUT)/wolfshader_wolfir_contract_tests
 	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
 	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests

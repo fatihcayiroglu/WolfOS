@@ -40,6 +40,10 @@
 .equ SYS_MEM_MAP, 40       # (count, prot) -> address of the first page
 .equ SYS_MEM_UNMAP, 41     # (address, count) -> 0
 .equ SYS_MEM_PROTECT, 42   # (address, count, prot) -> 0
+.equ SYS_SHM_CREATE, 43    # (count) -> region id (ADR-0357)
+.equ SYS_SHM_GRANT, 44     # (region, pid, prot; 0 takes it back) -> 0
+.equ SYS_SHM_ATTACH, 45    # (region, prot) -> address
+.equ SYS_SHM_DETACH, 46    # (address) -> 0
 .equ PROT_READ, 1
 .equ PROT_WRITE, 2
 

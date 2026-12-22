@@ -10,9 +10,14 @@
 
 use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_END};
 
+/// The fixed three-page plans are for the smokes that still use them.
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub const MAX_LOAD_PAGES: usize = 3;
-pub const MAX_LEAVES: usize = MAX_LOAD_PAGES + 1;
-#[cfg(not(wolfos_desktop))]
+/// The bounded launch's own limit (ADR-0355): LOAD pages for the desktop's
+/// programs, still within two page tables of one page directory.
+pub const MAX_BOUNDED_LOAD_PAGES: usize = 30;
+pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub const ONE_PT_TABLE_FRAMES: usize = 4;
 pub const TWO_PT_TABLE_FRAMES: usize = 5;
 
@@ -90,13 +95,13 @@ fn budgeted(layout: StaticLaunchLayout, tables: usize) -> BudgetedLaunch {
 }
 
 /// One-PT ELF metadata and exact PMM lease count, with no allocation.
-#[cfg(not(wolfos_desktop))]
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_static_image(input)?, ONE_PT_TABLE_FRAMES))
 }
 
 /// Two-PT ELF metadata and exact PMM lease count, with no allocation.
-#[cfg(not(wolfos_desktop))]
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_two_pt_image(input)?, TWO_PT_TABLE_FRAMES))
 }
@@ -105,7 +110,7 @@ pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 /// Unlike the fixed one/two-PT contracts, no fixture flag chooses the budget.
 /// At most two distinct 2-MiB regions inside one 1-GiB directory are supported.
 pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
-    let layout = plan_two_pt_image(input)?;
+    let layout = plan_with_table_limit(input, 2, MAX_BOUNDED_LOAD_PAGES)?;
     let mut regions = [None; 2];
     let mut used = 0;
     for leaf in layout.leaves[..layout.len].iter().flatten() {
@@ -125,20 +130,21 @@ pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchEr
 /// Reject images whose stack overflows the canonical user range, crosses
 /// that PT boundary, or needs more than three independently backed LOADs.
 /// Return metadata only; no data or hardware state is changed on error.
-#[cfg(not(wolfos_desktop))]
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub fn plan_static_image(input: &[u8]) -> Result<StaticLaunchLayout, LaunchError> {
-    plan_with_table_limit(input, 1)
+    plan_with_table_limit(input, 1, MAX_LOAD_PAGES)
 }
 
 /// The same byte-derived layout, with a second PMM-owned PT allowed.
 /// LOAD leaves and the fresh RW+NX stack may straddle TWO 2-MiB regions
 /// inside ONE 1-GiB PDPT region; a separate audited two-PT VMM is required.
 /// No page table, process or hardware state is changed here.
+#[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 pub fn plan_two_pt_image(input: &[u8]) -> Result<StaticLaunchLayout, LaunchError> {
-    plan_with_table_limit(input, 2)
+    plan_with_table_limit(input, 2, MAX_LOAD_PAGES)
 }
 
-fn plan_with_table_limit(input: &[u8], table_limit: usize)
+fn plan_with_table_limit(input: &[u8], table_limit: usize, page_limit: usize)
     -> Result<StaticLaunchLayout, LaunchError>
 {
     let image = preflight(input).map_err(LaunchError::Elf)?;
@@ -152,7 +158,7 @@ fn plan_with_table_limit(input: &[u8], table_limit: usize)
         highest_end = highest_end.max(segment.page_end);
         let mut va = segment.page_start;
         while va < segment.page_end {
-            if count == MAX_LOAD_PAGES {
+            if count == page_limit {
                 return Err(LaunchError::TooManyLoadPages);
             }
             leaves[count] = Some(LaunchLeaf {

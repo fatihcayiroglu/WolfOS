@@ -19,7 +19,10 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, user_app, user_heap, win_calls};
+use crate::{
+    acpi_walk, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
+    win_calls,
+};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -139,6 +142,12 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), app_files::Fail> {
         self.0.write_file(path, data).map_err(fail)
     }
+    fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), app_files::Fail> {
+        self.0.list_folder(path, each).map_err(|error| match error {
+            crate::wolf_files::Error::NotADirectory => app_files::Fail::Folder,
+            other => fail(other),
+        })
+    }
 }
 
 /// The desk's side of a program's window calls (ADR-0349).
@@ -194,7 +203,8 @@ impl KernelProcs {
     fn start(&mut self, name: &str, image: &[u8], args: &[u8]) -> Result<u64, &'static str> {
         match user_app::spawn(name, image, HHDM.load(Ordering::Acquire), args) {
             Ok(pid) => {
-                serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={}\n", user_app::FRAMES));
+                let frames = user_app::leased(pid).unwrap_or(0);
+                serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={frames}\n"));
                 Ok(pid)
             }
             Err(error) => {
@@ -254,8 +264,8 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         // SAFETY: boot CPU only; the buffer is used only while one call
         // or one `run FILE.elf` is served, never both at once.
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
-        // Heap calls (ADR-0350) are the kernel's alone.
-        if user_heap::is_memory_call(request.number) {
+        // Heap and shared-memory calls (ADR-0350, ADR-0357) are the kernel's alone.
+        if user_heap::is_memory_call(request.number) || shared_memory::is_shared_call(request.number) {
             let _ = user_app::answer(request.pid, user_app::memory_call(request.pid, request.number, request.args));
             continue;
         }
@@ -337,6 +347,9 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 if p.heap_freed > 0 {
                     serial::write_fmt(format_args!("WOLFOS_APP_HEAP_FREED pid={} frames={}\n", p.pid, p.heap_freed));
                 }
+                if p.shared_freed > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_SHARED_FREED pid={} frames={}\n", p.pid, p.shared_freed));
+                }
                 let exit = match p.state {
                     user_app::State::Ended(user_app::Exit::Status(status)) => status as i64,
                     user_app::State::Ended(user_app::Exit::Killed) => -9,
@@ -344,7 +357,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 };
                 serial::write_fmt(format_args!(
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
-                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == user_app::FRAMES),
+                    p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),
                 ));
                 desk.process_ended(&info(p))
             }
@@ -379,6 +392,8 @@ struct Buffers {
     /// Program windows and their frames (ADR-0349).
     programs: [[u32; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[u32; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
+    /// The depth buffer programs' lists draw with (ADR-0359).
+    program_depth: [u16; desk::PROGRAM_PIXELS],
 }
 
 /// WolfTerminal's window, opened in place (ADR-0333).
@@ -421,6 +436,7 @@ static mut BUFFERS: Buffers = Buffers {
     editor_frame: [0; desk::EDITOR_FRAME_PIXELS],
     programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
+    program_depth: [0; desk::PROGRAM_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -704,6 +720,7 @@ pub fn run(boot: Boot) -> ! {
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
         programs: buffers.programs.each_mut().map(|p| &mut p[..]),
         program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
+        program_depth: &mut buffers.program_depth,
     };
     let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {

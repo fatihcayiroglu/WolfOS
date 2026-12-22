@@ -31,6 +31,223 @@ fn desktop_apps() {
             "-T", "user/hello.ld", "-o", elf.to_str().unwrap(),
             obj.to_str().unwrap()]);
     }
+    c_apps(&path);
+    rust_apps(&path);
+}
+
+/// The desktop's programs in Rust (ADR-0356): `no_std` on the
+/// `x86_64-unknown-none` target, which uses no floating point or vector
+/// registers, statically linked at 0x401000 with the SDK's script.
+fn rust_apps(path: &std::path::Path) {
+    println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
+    println!("cargo:rerun-if-changed=user/sdk/rust/wolfshader.rs");
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    // Position independent (ADR-0358): the target's prebuilt core is, and
+    // the program and the SDK are compiled the same way.
+    let flags = ["--edition=2024", "--target", "x86_64-unknown-none", "-D", "warnings",
+        "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small",
+        "-C", "relocation-model=pie", "-C", "debuginfo=0"];
+    let sdk = path.join("libwolfos.rlib");
+    let mut args = flags.to_vec();
+    args.extend(["--crate-type", "rlib", "--crate-name", "wolfos", "-o", sdk.to_str().unwrap(),
+        "user/sdk/rust/wolfos.rs"]);
+    checked(&rustc, &args);
+    let extern_sdk = format!("wolfos={}", sdk.display());
+    for name in ["rinfo", "peek", "cube"] {
+        let source = format!("user/apps/{name}.rs");
+        println!("cargo:rerun-if-changed={source}");
+        let elf = path.join(format!("wolfos-app-{name}.elf"));
+        link_movable(path, name, &elf, &|script, table, out, emit| {
+            let table = format!("link-arg={}", table.display());
+            let script = format!("link-arg=-T{}", script.display());
+            let mut args = flags.to_vec();
+            // A plain executable, not a static PIE: the kernel takes ET_EXEC.
+            args.extend(["-C", &script, "-C", "link-arg=--no-pie", "-C", &table,
+                "--extern", &extern_sdk, "-o", out.to_str().unwrap(), &source]);
+            if emit {
+                args.extend(["-C", "link-arg=--emit-relocs"]);
+            } else {
+                args.extend(["-C", "strip=symbols"]);
+            }
+            checked(&rustc, &args);
+        });
+    }
+}
+
+/// Words a program's start-up code must add its load offset to (ADR-0358):
+/// the link-time addresses of every R_X86_64_64 relocation `elf` (linked
+/// with --emit-relocs) has in its data segment. The kernel places a
+/// program at an offset it chooses and applies no relocation, so code may
+/// only use RIP-relative addressing: any other absolute relocation, or one
+/// outside `.data`, fails the build.
+fn data_relocations(elf: &std::path::Path) -> Vec<u64> {
+    let out = Command::new("readelf").args(["-rW", elf.to_str().unwrap()]).output().expect("run readelf");
+    assert!(out.status.success(), "readelf -r {}", elf.display());
+    let text = String::from_utf8(out.stdout).expect("readelf output");
+    let mut section = String::new();
+    let mut words = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Relocation section '") {
+            section = rest.split('\'').next().unwrap_or("").to_string();
+            continue;
+        }
+        let pieces: Vec<&str> = line.split_whitespace().collect();
+        if pieces.len() < 3 || !pieces[2].starts_with("R_X86_64_") || section.starts_with(".rela.debug") {
+            continue;
+        }
+        let kind = pieces[2];
+        let pc_relative = matches!(kind, "R_X86_64_PC32" | "R_X86_64_PLT32" | "R_X86_64_PC64");
+        if pc_relative && section == ".rela.text" {
+            continue;
+        }
+        // A load through the GOT reads one of its words, adjusted below.
+        if matches!(kind, "R_X86_64_GOTPCREL" | "R_X86_64_GOTPCRELX" | "R_X86_64_REX_GOTPCRELX") && section == ".rela.text" {
+            continue;
+        }
+        assert!(kind == "R_X86_64_64" && matches!(section.as_str(), ".rela.data" | ".rela.wolfos_relocs"),
+            "{}: {kind} in {section} would be wrong wherever the kernel places the program", elf.display());
+        words.push(u64::from_str_radix(pieces[0], 16).expect("relocation offset"));
+    }
+    // Every GOT word holds an address the linker resolved.
+    let out = Command::new("readelf").args(["-SW", elf.to_str().unwrap()]).output().expect("run readelf");
+    let text = String::from_utf8(out.stdout).expect("readelf output");
+    for line in text.lines() {
+        let pieces: Vec<&str> = line.split_whitespace().collect();
+        let Some(at) = pieces.iter().position(|p| p.starts_with(".got") || p.starts_with(".plt")) else { continue };
+        assert_eq!(pieces[at], ".got", "{}: {} has no place in a program the kernel loads", elf.display(), pieces[at]);
+        let address = u64::from_str_radix(pieces[at + 2], 16).expect("GOT address");
+        let size = u64::from_str_radix(pieces[at + 4], 16).expect("GOT size");
+        assert_eq!(size % 8, 0);
+        words.extend((0..size / 8).map(|i| address + 8 * i));
+    }
+    words.sort_unstable();
+    words
+}
+
+/// The start-up code's table (ADR-0358): the link address of `_start`,
+/// then how many words to adjust, then their link addresses.
+fn relocation_table(path: &std::path::Path, name: &str, words: &[u64]) -> PathBuf {
+    let mut asm = String::from(".section .wolfos_relocs, \"aw\"\n.balign 8\n.global __wolfos_link_start\n");
+    asm += "__wolfos_link_start:\n    .quad _start\n.global __wolfos_relocs\n__wolfos_relocs:\n";
+    asm += &format!("    .quad {}\n", words.len());
+    for word in words {
+        asm += &format!("    .quad {word:#x}\n");
+    }
+    asm += ".section .note.GNU-stack, \"\", @progbits\n";
+    let source = path.join(format!("wolfos-relocs-{name}.S"));
+    let object = path.join(format!("wolfos-relocs-{name}.o"));
+    fs::write(&source, asm).expect("write relocation table");
+    checked("as", &["--64", "-o", object.to_str().unwrap(), source.to_str().unwrap()]);
+    object
+}
+
+/// The bytes of `elf`'s LOAD segments as the kernel copies them: each
+/// segment's link address and file bytes.
+fn load_segments(elf: &std::path::Path) -> Vec<(u64, Vec<u8>)> {
+    let out = Command::new("readelf").args(["-lW", elf.to_str().unwrap()]).output().expect("run readelf");
+    let text = String::from_utf8(out.stdout).expect("readelf output");
+    let file = fs::read(elf).expect("read ELF");
+    let hex = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).expect("readelf number");
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("LOAD "))
+        .map(|line| {
+            let pieces: Vec<&str> = line.split_whitespace().collect();
+            let (offset, vaddr, filesz) = (hex(pieces[1]) as usize, hex(pieces[2]), hex(pieces[4]) as usize);
+            (vaddr, file[offset..offset + filesz].to_vec())
+        })
+        .collect()
+}
+
+/// Where the shifted check links a program: one page table further up,
+/// so every address and the page offsets differ.
+const SHIFT: u64 = 0x20_1000;
+
+/// Link program `name` with `link(script, table, output, emit_relocs)` so
+/// that it runs wherever the kernel places it (ADR-0358): once to find the
+/// words to adjust, once more with their table (placed after them, so none
+/// of them moves), checked to need exactly those; then a last time without
+/// relocation sections. A copy linked `SHIFT` higher must equal the
+/// program with its listed words moved by `SHIFT`, byte for byte: what the
+/// start-up code does, checked before the program is ever run.
+fn link_movable(
+    path: &std::path::Path,
+    name: &str,
+    elf: &std::path::Path,
+    link: &dyn Fn(&std::path::Path, &std::path::Path, &std::path::Path, bool),
+) {
+    let script = std::path::Path::new("user/sdk/c/wolfos.ld");
+    let probe = path.join(format!("wolfos-probe-{name}.elf"));
+    link(script, &relocation_table(path, name, &[]), &probe, true);
+    let words = data_relocations(&probe);
+    // The table's own `.quad _start` is one of them, and stays one.
+    let table = relocation_table(path, name, &words);
+    link(script, &table, &probe, true);
+    assert_eq!(data_relocations(&probe), words, "{name}: the table moved a relocated word");
+    link(script, &table, elf, false);
+
+    let source = fs::read_to_string(script).expect("read linker script");
+    let base = format!("{:#x}", 0x40_1000 + SHIFT);
+    let shifted_script = path.join("wolfos-shifted.ld");
+    fs::write(&shifted_script, source.replace("0x401000", &base)).expect("write shifted script");
+    let shifted = path.join(format!("wolfos-shifted-{name}.elf"));
+    link(&shifted_script, &table, &shifted, false);
+    let (mut here, there) = (load_segments(elf), load_segments(&shifted));
+    assert_eq!(here.len(), there.len(), "{name}: segments differ when shifted");
+    for (vaddr, bytes) in &mut here {
+        for &word in &words {
+            if let Some(at) = word.checked_sub(*vaddr).map(|at| at as usize).filter(|&at| at + 8 <= bytes.len()) {
+                let value = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) + SHIFT;
+                bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        *vaddr += SHIFT;
+    }
+    for ((a, x), (b, y)) in here.iter().zip(&there) {
+        assert!(a == b && x == y, "{name}: moved {SHIFT:#x}, the segment at {b:#x} is not what its table makes it");
+    }
+}
+
+/// Flags every C program and the C runtime are built with (ADR-0353):
+/// freestanding, no floating point or vector registers (the kernel does
+/// not keep them for a program), no hidden calls back into a libc; and
+/// position independent, every reference RIP-relative (ADR-0358).
+const C_FLAGS: &[&str] = &[
+    "-std=c11", "-Os", "-ffreestanding", "-fno-builtin", "-fPIE", "-fvisibility=hidden",
+    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+    "-fno-tree-loop-distribute-patterns", "-mgeneral-regs-only", "-mno-red-zone",
+    "-Wall", "-Wextra", "-Werror", "-I", "user/sdk/c",
+];
+
+/// The desktop's programs in C, with the SDK's crt0 and runtime.
+fn c_apps(path: &std::path::Path) {
+    for file in ["user/sdk/c/wolfos.ld", "user/sdk/c/wolfos.h", "user/sdk/c/crt0.S", "user/sdk/c/wolfos.c"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let compile = |source: &str, obj: &PathBuf| {
+        let mut args: Vec<&str> = C_FLAGS.to_vec();
+        args.extend(["-c", source, "-o", obj.to_str().unwrap()]);
+        checked("gcc", &args);
+    };
+    let crt0 = path.join("wolfos-sdk-crt0.o");
+    let runtime = path.join("wolfos-sdk-runtime.o");
+    compile("user/sdk/c/crt0.S", &crt0);
+    compile("user/sdk/c/wolfos.c", &runtime);
+    for name in ["cinfo", "ls", "plot", "board"] {
+        let source = format!("user/apps/{name}.c");
+        println!("cargo:rerun-if-changed={source}");
+        let obj = path.join(format!("wolfos-app-{name}.o"));
+        let elf = path.join(format!("wolfos-app-{name}.elf"));
+        compile(&source, &obj);
+        link_movable(path, name, &elf, &|script, table, out, emit| {
+            let mut args = vec!["-m", "elf_x86_64", "-nostdlib", "-static", "-T", script.to_str().unwrap(),
+                "-o", out.to_str().unwrap(), crt0.to_str().unwrap(), obj.to_str().unwrap(),
+                runtime.to_str().unwrap(), table.to_str().unwrap()];
+            if emit {
+                args.push("--emit-relocs");
+            }
+            checked("ld", &args);
+        });
+    }
 }
 
 fn nm_symbol(output: &str, name: &str) -> u64 {
