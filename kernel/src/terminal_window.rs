@@ -1210,6 +1210,27 @@ pub mod desk {
             self.files.read_file(path, out)
         }
 
+        /// A program's own folder, for its CREATE calls (ADR-0345).
+        pub fn make_folder(&mut self, path: &str) -> Result<(), wolf_files::Error> {
+            self.files.make_folder(path)
+        }
+
+        /// Whether `path` is a folder.
+        pub fn is_folder(&self, path: &str) -> bool {
+            self.files.entry(path).is_some_and(|entry| entry.is_dir())
+        }
+
+        /// A whole file a program saved (ADR-0345), in one transaction.
+        pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), wolf_files::Error> {
+            self.files.write_file(path, data)
+        }
+
+        /// A program changed the volume: WolfFiles shows it.
+        pub fn files_changed(&mut self) -> Result<(), DeskError> {
+            self.files.refresh();
+            self.show_files()
+        }
+
         /// Whether WolfFiles' volume is on a persistent disk.
         pub fn files_on_disk(&self) -> bool {
             self.files.on_disk()
@@ -3753,6 +3774,24 @@ pub mod desk {
                 };
                 press(desk, code, screen);
             }
+        }
+
+        #[test]
+        fn a_program_saves_in_its_own_folder_and_wolffiles_follows() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(!desk.is_folder("data/note"));
+            desk.make_folder("data").unwrap();
+            desk.make_folder("data/note").unwrap();
+            assert_eq!(desk.make_folder("data/note"), Err(wolf_files::Error::AlreadyExists));
+            assert!(desk.is_folder("data/note"));
+            let before = desk.files_summary().unwrap().1;
+            desk.write_file("data/note/note.txt", b"hello wolf\n").unwrap();
+            desk.files_changed().unwrap();
+            assert_eq!(desk.files_summary().unwrap().1, before + 1);
+            assert_eq!(read(&mut desk, "data/note/note.txt"), b"hello wolf\n");
+            assert!(!desk.is_folder("data/note/note.txt"));
         }
 
         #[test]

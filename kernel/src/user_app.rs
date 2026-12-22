@@ -18,12 +18,13 @@
 //! registers as a saved context registered with its owner. An ended or
 //! killed process is retired and all its frames go back to the PMM.
 //!
-//! Programs read files of the desktop's volume with OPEN, READ and CLOSE:
-//! the call stops the slice and the desktop answers it between slices
-//! (`app_files`, ADR-0343).
+//! Programs read files of the desktop's volume with OPEN, READ and CLOSE,
+//! and write in their own folder with CREATE and WRITE: the call stops
+//! the slice and the desktop answers it between slices (`app_files`,
+//! ADR-0343, ADR-0345).
 //!
 //! Limits: boot CPU only (no SMP placement yet), no priorities, output is
-//! a byte stream to the desktop, files are read-only.
+//! a byte stream to the desktop.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -51,21 +52,23 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 5] = [
+pub static PROGRAMS: [(&str, &str); 6] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
     ("spin", "loops forever without system calls"),
     ("reader", "prints a file: reader [PATH]"),
+    ("note", "saves its words in data/note"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 5] = [
+static IMAGES: [&[u8]; 6] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.elf")),
 ];
 
 /// Processes that can exist at once.
@@ -98,6 +101,8 @@ const MAX_SLEEP: u64 = 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub pid: u64,
+    /// The program, whose own folder it may write in (ADR-0345).
+    pub name: ProcName,
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
@@ -918,8 +923,9 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             proc.frame = *frame;
             leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
         }
-        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE => {
-            proc.request = Some(Request { pid: proc.info.pid, number, args: [arg0, arg1, registers.rdx] });
+        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE => {
+            let request = Request { pid: proc.info.pid, name: proc.info.name, number, args: [arg0, arg1, registers.rdx] };
+            proc.request = Some(request);
             proc.frame = *frame;
             leave(Leave::Request)
         }

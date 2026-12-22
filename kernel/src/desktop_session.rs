@@ -107,21 +107,38 @@ fn info(info: &user_app::Info) -> ProcInfo {
     ProcInfo { pid: info.pid, name: info.name, state, ticks: info.ticks, syscalls: info.syscalls, frames }
 }
 
-/// Every program's open files: 8 at most in all.
-static mut APP_FILES: app_files::AppFiles<8> = app_files::AppFiles::new();
+/// Every program's open files: 8 at most in all, 2 of them being written.
+static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
 
 /// WolfFiles' volume, as program file calls read it.
 struct DeskFiles<'d, 'a>(&'d mut Desk<'a>);
 
 impl app_files::Store for DeskFiles<'_, '_> {
     fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, app_files::Fail> {
-        use crate::wolf_files::Error;
-        self.0.read_file(path, out).map_err(|error| match error {
-            Error::NotFound | Error::NotADirectory | Error::BadName | Error::TooDeep => app_files::Fail::NotFound,
-            Error::IsADirectory => app_files::Fail::Folder,
-            Error::BufferTooSmall => app_files::Fail::TooLarge,
-            _ => app_files::Fail::Io,
-        })
+        self.0.read_file(path, out).map_err(fail)
+    }
+    fn make_folder(&mut self, path: &str) -> Result<(), app_files::Fail> {
+        match self.0.make_folder(path) {
+            Err(crate::wolf_files::Error::AlreadyExists) => match self.0.is_folder(path) {
+                true => Ok(()),
+                false => Err(app_files::Fail::Io),
+            },
+            other => other.map_err(fail),
+        }
+    }
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), app_files::Fail> {
+        self.0.write_file(path, data).map_err(fail)
+    }
+}
+
+fn fail(error: crate::wolf_files::Error) -> app_files::Fail {
+    use crate::wolf_files::Error;
+    match error {
+        Error::NotFound | Error::NotADirectory | Error::BadName | Error::TooDeep => app_files::Fail::NotFound,
+        Error::IsADirectory => app_files::Fail::Folder,
+        Error::BufferTooSmall => app_files::Fail::TooLarge,
+        Error::NoSpace | Error::DirectoryFull | Error::TooFragmented => app_files::Fail::Full,
+        _ => app_files::Fail::Io,
     }
 }
 
@@ -191,8 +208,20 @@ fn pump(desk: &mut Desk<'_>) -> bool {
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { &mut *(&raw mut APP_FILES) };
         let value = user_app::user_memory(request.pid, |memory| {
-            files.call(request.pid, request.number, request.args, memory, &mut DeskFiles(desk), scratch)
+            let program = request.name;
+            files.call(request.pid, program.as_str(), request.number, request.args, memory, &mut DeskFiles(desk), scratch)
         });
+        if let Some(saved) = files.take_saved() {
+            serial::write_fmt(format_args!(
+                "WOLFOS_APP_SAVED pid={} path={} bytes={}\n",
+                saved.pid,
+                saved.path(),
+                saved.bytes
+            ));
+            if let Err(error) = desk.files_changed() {
+                serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=app_save reason={error}\n"));
+            }
+        }
         if user_app::answer(request.pid, value).is_err() {
             break;
         }
