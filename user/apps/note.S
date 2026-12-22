@@ -29,7 +29,7 @@ _start:
     mov r14, rax
 
     mov ebx, 1
-word:
+next_word:
     mov r15, [r13 + rbx * 8]
     xor ebp, ebp
 measure:
@@ -58,7 +58,7 @@ separate:
     cmp rax, 1
     jne fail3
     cmp rbx, r12
-    jb word
+    jb next_word
 
     // CLOSE saves the file.
     mov eax, SYS_CLOSE
