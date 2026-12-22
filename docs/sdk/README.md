@@ -41,12 +41,55 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 | 23 | SLEEP | ticks, 1 to 1000 | 0 |
 | 24 | CREATE | name, length | descriptor for `data/PROGRAM/name` |
 | 25 | WRITE | fd, buffer, count | bytes taken, at most 256; 4 KiB a file |
+| 40 | MEM_MAP | count 1 to 32, prot | the first address of fresh zeroed pages; -ENOMEM past 64 pages |
+| 41 | MEM_UNMAP | address, count | 0; every page must be mapped |
+| 42 | MEM_PROTECT | address, count, prot | 0; PROT_READ or PROT_READ \| PROT_WRITE, never executable |
+| 50 | PORT_CREATE | name, length 0 to 16 | a port only this program receives on; length 0: unlisted |
+| 51 | PORT_LOOKUP | name, length | the named port, or -ENOENT |
+| 52 | PORT_SEND | port, message, length 0 to 64 | 0; -EAGAIN when 8 already wait |
+| 53 | PORT_RECEIVE | port, record, timeout 0 to 1000 | 1 with an 80-byte record (sender pid, length, message), 0 if none came |
+| 54 | PORT_CLOSE | port | 0 |
+| 30 | WIN_CREATE | width << 16 \| height, title, length | a window handle; 64x48 to 480x320, titles of 1 to 32 UTF-8 bytes |
+| 31 | WIN_DRAW | handle, list, length | commands drawn; a WolfGFX list of at most 4096 bytes |
+| 32 | WIN_EVENT | handle, record, timeout | 1 with a 16-byte record written, 0 if none came; timeout 0 (poll) to 1000 ticks |
+| 33 | WIN_DESTROY | handle | 0 |
+
+## Windows and drawing
+
+A program may have a window of its own (ADR-0349): `WIN_CREATE` opens it
+focused, with a frame, a title and a taskbar button, and gives a handle
+that only this program can use. It draws with WolfGFX command lists
+(ADR-0348): byte strings of commands the desktop checks whole before
+drawing any of them, then runs with its software backend. The SDK's
+`gfx_clear`, `gfx_rect`, `gfx_line`, `gfx_text` and `gfx_clip` macros
+build lists in a data section.
+
+| Op | Command | Operands (little-endian) |
+|---|---|---|
+| 1 | CLEAR | colour u32 |
+| 2 | RECT | x i16, y i16, w u16, h u16, colour u32 |
+| 3 | LINE | x0 i16, y0 i16, x1 i16, y1 i16, colour u32 |
+| 4 | TEXT | x i16, y i16, colour u32, scale u8 1..4, length u8, UTF-8 |
+| 5 | BITMAP | x i16, y i16, w u8, h u8, w*h colours u32 |
+| 6 | CLIP | x i16, y i16, w u16, h u16; 0 wide or high is the whole window |
+
+Colours are 0xAARRGGBB; alpha below 0xff blends over what is there.
+Everything drawn stays inside the clip and the window.
+
+`WIN_EVENT` returns the oldest input: keys with the text they type on the
+desktop's layout, pointer moves and buttons in window coordinates, the
+close button (the program decides whether to close), a new size after a
+maximise or a grip drag (the window is cleared: draw again), and focus.
+The record's offsets are `EV_*` in `wolfos.inc`; its last two bytes count
+the events dropped so far and the events still waiting. A program that
+ends with a window open has it closed for it.
 
 ## Rules a program lives by
 
 - Memory: the kernel copies to and from a program only through its own
   page tables and frames; a bad pointer gets -EFAULT, never a fault in
-  the kernel.
+  the kernel. Heap pages (MEM_MAP) are never executable and have an
+  unmapped guard page on each side; they go back when the program ends.
 - Files: reads anywhere on the volume, writes only in its own folder
   `data/PROGRAM/`; `.` and `..` are refused (ADR-0343, ADR-0345).
 - CPU: weighted round robin by priority, set with `nice` (ADR-0346).
@@ -56,8 +99,13 @@ are kept. `user/sdk/wolfos.inc` names every number and error and has the
 ## Examples
 
 `user/apps/reader.S` (prints a file) and `user/apps/note.S` (saves its
-arguments) use the include. `user/apps/count.S` sleeps between lines;
+arguments) use the include; `user/apps/paint.S` opens a window, draws its
+scene with one list and draws boxes where it is clicked. `user/apps/count.S` sleeps between lines;
 `user/apps/spin.S` never makes a call and is still preempted.
 
-Not yet: a C or Rust runtime, heap memory, more than one data page,
-directory listing, sockets, windows of a program's own.
+`user/apps/heap.S` maps, protects and unmaps pages (ADR-0350);
+`user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port
+and its client (ADR-0351).
+
+Not yet: a C or Rust runtime, more than one page per ELF segment,
+directory listing, sockets, more than two program windows at once.

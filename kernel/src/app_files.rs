@@ -37,6 +37,7 @@ pub const MAX_READ: usize = 256;
 pub const ENOENT: u64 = (-2i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
 pub const EBADF: u64 = (-9i64) as u64;
+pub const ENOMEM: u64 = (-12i64) as u64;
 pub const EACCES: u64 = (-13i64) as u64;
 pub const EFAULT: u64 = (-14i64) as u64;
 pub const EISDIR: u64 = (-21i64) as u64;

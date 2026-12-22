@@ -37,6 +37,12 @@ mod wolf_files;
 #[path = "wolf_editor.rs"]
 mod wolf_editor;
 #[cfg(test)]
+#[path = "app_windows.rs"]
+mod app_windows;
+#[cfg(test)]
+#[path = "wolfgfx.rs"]
+mod wolfgfx;
+#[cfg(test)]
 use taskbar::window_frame;
 
 #[cfg(not(test))]
@@ -44,7 +50,7 @@ use crate::{
     compositor, desktop_input, gfx_raster, hid_keymap, terminal, terminal_keys, terminal_render,
 };
 #[cfg(all(not(test), wolfos_desktop))]
-use crate::{desktop_shell, launcher, taskbar, window_frame, wolf_editor, wolf_files, wolf_settings};
+use crate::{app_windows, desktop_shell, launcher, taskbar, window_frame, wolf_editor, wolf_files, wolf_settings, wolfgfx};
 #[cfg(test)]
 use compositor::gfx_raster;
 #[cfg(test)]
@@ -621,6 +627,9 @@ pub mod desk {
     use super::wolf_editor::{self, Editor};
     use super::wolf_files::{self, Files};
     use super::wolf_settings::{self, Change, Settings};
+    use super::app_windows::{self, AppWindows};
+    use super::wolfgfx;
+    use super::{Keymap, encode};
 
     /// The desktop never grows past this; a larger screen shows it centred.
     pub const MAX_WIDTH: u32 = 800;
@@ -642,8 +651,19 @@ pub mod desk {
     pub const EDITOR_ID: u32 = 8;
     /// A frame's window id is its application window's plus this.
     pub const FRAME: u32 = 10;
-    /// The applications, in Alt-Tab and taskbar order.
-    pub const APPS: [u32; 5] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID];
+    /// Windows that Ring 3 programs own (ADR-0349), one per
+    /// `app_windows` slot.
+    pub const PROGRAM_IDS: [u32; app_windows::SLOTS] = [9, 20];
+    /// The applications, in Alt-Tab and taskbar order: the desktop's own,
+    /// then the programs' windows.
+    pub const APPS: [u32; 7] = [TERMINAL_ID, MONITOR_ID, SETTINGS_ID, FILES_ID, EDITOR_ID, PROGRAM_IDS[0], PROGRAM_IDS[1]];
+    /// How many of `APPS` are the desktop's own.
+    /// A program window's largest content, and its frame's.
+    pub const PROGRAM_PIXELS: usize = (app_windows::MAX_W * app_windows::MAX_H) as usize;
+    const PROGRAM_FRAME_MAX: (u32, u32) = window_frame::outer_resizable(app_windows::MAX_W, app_windows::MAX_H);
+    pub const PROGRAM_FRAME_PIXELS: usize = (PROGRAM_FRAME_MAX.0 * PROGRAM_FRAME_MAX.1) as usize;
+    /// What a program window shows before it draws.
+    const PROGRAM_BACKGROUND: u32 = 0xff20_2028;
 
     /// WolfTerminal's grid when it opens.
     pub const COLS: usize = 100;
@@ -785,6 +805,10 @@ pub mod desk {
         /// `Editor::new`).
         pub editor_window: &'a mut EditorWindow,
         pub wolf_editor: &'a mut Editor,
+        /// The programs' windows and their frames, `PROGRAM_PIXELS` and
+        /// `PROGRAM_FRAME_PIXELS` each (ADR-0349).
+        pub programs: [&'a mut [u32]; app_windows::SLOTS],
+        pub program_frames: [&'a mut [u32]; app_windows::SLOTS],
     }
 
     /// A window being moved by its title bar, or resized by its grip.
@@ -807,7 +831,7 @@ pub mod desk {
     }
 
     pub struct Desk<'a> {
-        desktop: Compositor<'a, 13>,
+        desktop: Compositor<'a, 17>,
         status: Status,
         term: &'a mut Term,
         monitor: Monitor,
@@ -878,6 +902,22 @@ pub mod desk {
         notice: Option<(Line<NOTICE_BYTES>, u64)>,
         /// A blank persistent disk found at boot, for `disk format`.
         spare: Option<&'static mut dyn wolf_files::Disk>,
+        /// The programs' windows (ADR-0349): owner, size, title, input.
+        windows: AppWindows,
+        /// The keyboard layout for keys a program window receives.
+        program_keys: Keymap,
+        /// Where a maximised program window goes back to: frame corner
+        /// and content size.
+        program_restore: [Option<(i32, i32, u32, u32)>; app_windows::SLOTS],
+    }
+
+    /// Why a program's window call failed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProgramError {
+        Window(app_windows::Fail),
+        List(wolfgfx::Error),
+        /// The desktop could not take the change.
+        Desk,
     }
 
     /// The desktop's size on a `width` x `height` screen.
@@ -905,15 +945,28 @@ pub mod desk {
             SETTINGS_ID => SETTINGS_FRAME,
             FILES_ID => FILES_FRAME,
             EDITOR_ID => EDITOR_FRAME,
+            _ if program(app).is_some() => window_frame::outer_resizable(app_windows::MIN_W, app_windows::MIN_H),
             _ => TERMINAL_FRAME,
         }
     }
 
     /// Whether an application's window can be maximised and resized:
-    /// WolfTerminal's and WolfEditor's grids can change; WolfMonitor,
-    /// WolfSettings and WolfFiles lay out fixed text.
+    /// WolfTerminal's and WolfEditor's grids can change, and so can a
+    /// program's window; WolfMonitor, WolfSettings and WolfFiles lay out
+    /// fixed text.
     const fn resizable(app: u32) -> bool {
-        app == TERMINAL_ID || app == EDITOR_ID
+        app == TERMINAL_ID || app == EDITOR_ID || program(app).is_some()
+    }
+
+    /// The `app_windows` slot of a program window.
+    const fn program(app: u32) -> Option<usize> {
+        if app == PROGRAM_IDS[0] {
+            Some(0)
+        } else if app == PROGRAM_IDS[1] {
+            Some(1)
+        } else {
+            None
+        }
     }
 
     /// A resizable application's place in `Desk::restore`.
@@ -921,12 +974,13 @@ pub mod desk {
         if app == EDITOR_ID { 1 } else { 0 }
     }
 
-    /// Draw an application's frame, `width` x `height`.
-    fn draw_frame(pixels: &mut [u32], width: u32, height: u32, pitch: u32, app: u32, focused: bool) -> Option<()> {
+    /// Draw an application's frame, `width` x `height`, with `label`
+    /// as its title.
+    fn draw_frame(pixels: &mut [u32], width: u32, height: u32, pitch: u32, app: u32, label: &[u8], focused: bool) -> Option<()> {
         if resizable(app) {
-            window_frame::draw_resizable(pixels, width, height, pitch, title(app), focused)
+            window_frame::draw_resizable(pixels, width, height, pitch, label, focused)
         } else {
-            window_frame::draw(pixels, width, height, pitch, title(app), focused)
+            window_frame::draw(pixels, width, height, pitch, label, focused)
         }
     }
 
@@ -937,6 +991,15 @@ pub mod desk {
             FILES_ID => b"WolfFiles",
             EDITOR_ID => b"WolfEditor",
             _ => b"WolfTerminal",
+        }
+    }
+
+    /// The title an application's frame and taskbar button show: a
+    /// program window's own, the others' fixed.
+    fn label(windows: &AppWindows, app: u32) -> &[u8] {
+        match program(app) {
+            Some(slot) => windows.title(slot),
+            None => title(app),
         }
     }
 
@@ -1068,6 +1131,8 @@ pub mod desk {
                 editor_frame,
                 editor_window,
                 wolf_editor,
+                programs,
+                program_frames,
             } = buffers;
             // Frames and the taskbar are drawn before they are added: a
             // window must be opaque when it goes on. Frames start unfocused.
@@ -1079,14 +1144,32 @@ pub mod desk {
                 (EDITOR_ID, &mut *editor_frame),
             ] {
                 let (w, h) = frame_size(app);
-                draw_frame(pixels, w, h, w, app, false).ok_or(Error::InvalidImage)?;
+                draw_frame(pixels, w, h, w, app, title(app), false).ok_or(Error::InvalidImage)?;
             }
             taskbar::draw(bar, width, width, &[]).ok_or(Error::InvalidImage)?;
             taskbar::draw_start(bar, width, width, false).ok_or(Error::InvalidImage)?;
-            let mut desktop = Compositor::<13>::new(width, height, BACKGROUND)?;
+            let mut desktop = Compositor::<17>::new(width, height, BACKGROUND)?;
             let sx = ((width - Status::WIDTH) / 2) as i32;
             let status = Status::open(&mut desktop, STATUS_ID, sx, STATUS_Y, status, Layout::Us)?;
             let work = height - BELOW_STATUS - taskbar::HEIGHT;
+            // The programs' windows wait hidden at their smallest size
+            // until a program asks for one (ADR-0349), below every other
+            // window.
+            for (slot, (pixels, frame)) in programs.into_iter().zip(program_frames).enumerate() {
+                let app = PROGRAM_IDS[slot];
+                let (w, h) = (app_windows::MIN_W, app_windows::MIN_H);
+                let (fw, fh) = window_frame::outer_resizable(w, h);
+                if pixels.len() < PROGRAM_PIXELS || frame.len() < PROGRAM_FRAME_PIXELS {
+                    return Err(Error::InvalidImage.into());
+                }
+                pixels[..(w * h) as usize].fill(PROGRAM_BACKGROUND);
+                draw_frame(frame, fw, fh, fw, app, b"", false).ok_or(Error::InvalidImage)?;
+                let (fx, fy) = (MARGIN as i32 + 60 + 40 * slot as i32, (BELOW_STATUS + MARGIN + 40) as i32 + 30 * slot as i32);
+                desktop.add_editable(app + FRAME, fx, fy, fw, fh, frame, true)?;
+                desktop.add_editable(app, fx + OFFSET.0, fy + OFFSET.1, w, h, pixels, true)?;
+                desktop.set_hidden(app + FRAME, true)?;
+                desktop.set_hidden(app, true)?;
+            }
             let (mw, mh) = MONITOR_FRAME;
             let (mx, my) = ((width - mw - MARGIN) as i32, (BELOW_STATUS + MARGIN) as i32);
             desktop.add_editable(MONITOR_ID + FRAME, mx, my, mw, mh, monitor_frame, true)?;
@@ -1166,7 +1249,7 @@ pub mod desk {
                 launched_from: None,
                 gui_tap: false,
                 speed: 1,
-                running: [true, true, false, false, false],
+                running: [true, true, false, false, false, false, false],
                 shown: None,
                 pending: (None, Action::None),
                 facts: Facts::default(),
@@ -1190,6 +1273,9 @@ pub mod desk {
                 now: 0,
                 notice: None,
                 spare: None,
+                windows: AppWindows::new(),
+                program_keys: Keymap::new(Layout::TurkishQ),
+                program_restore: [None; app_windows::SLOTS],
             })
         }
 
@@ -1446,13 +1532,13 @@ pub mod desk {
                             return quiet(self, screen);
                         }
                         UP if self.gui => {
-                            if resizable(app) && self.restore[sized(app)].is_none() {
+                            if resizable(app) && !self.is_maximized(app) {
                                 self.toggle_maximize(app)?;
                             }
                             return quiet(self, screen);
                         }
                         DOWN if self.gui => {
-                            if resizable(app) && self.restore[sized(app)].is_some() {
+                            if resizable(app) && self.is_maximized(app) {
                                 self.toggle_maximize(app)?;
                             } else {
                                 self.hide(app)?;
@@ -1531,6 +1617,9 @@ pub mod desk {
                             self.store_settings()?;
                         }
                     }
+                }
+                Some(Delivery::Key { id, code, down }) if program(id).is_some() => {
+                    self.program_key(id, code, down);
                 }
                 _ => {
                     if let Some(bytes) = delivery.and_then(|d| self.term.deliver(d)) {
@@ -1618,6 +1707,7 @@ pub mod desk {
             self.settings_window.keymap().set_layout(keys);
             self.files_window.keymap().set_layout(keys);
             self.editor_window.keymap().set_layout(keys);
+            self.program_keys.set_layout(keys);
             self.show_status()?;
             self.show_settings()
         }
@@ -1642,6 +1732,7 @@ pub mod desk {
                         SETTINGS_ID => drop(self.settings_window.deliver(up)),
                         FILES_ID => drop(self.files_window.deliver(up)),
                         EDITOR_ID => drop(self.editor_window.deliver(up)),
+                        _ if program(app).is_some() => drop(self.program_keys.key(alt, false)),
                         _ => drop(self.term.deliver(up)),
                     }
                 }
@@ -1723,6 +1814,12 @@ pub mod desk {
         /// The title bar's close button. WolfEditor with unsaved changes
         /// asks first, as Escape does: a second press closes.
         fn close_button(&mut self, app: u32) -> Result<(), DeskError> {
+            // A program decides for itself: it hears the request and may
+            // destroy its window, ask first or ignore it.
+            if let Some(slot) = program(app) {
+                self.windows.push(slot, app_windows::Event::close());
+                return Ok(());
+            }
             if app != EDITOR_ID {
                 return self.close(app);
             }
@@ -1814,6 +1911,8 @@ pub mod desk {
                     MONITOR_ID => self.show_monitor()?,
                     FILES_ID => self.show_files()?,
                     EDITOR_ID => self.show_editor()?,
+                    // A program window opens only when a program asks.
+                    _ if program(app).is_some() => return Ok(()),
                     _ => self.show_settings()?,
                 }
             }
@@ -1943,7 +2042,7 @@ pub mod desk {
             let focused = self.active == Some(app);
             let mut drawn = None;
             self.desktop.resize(app + FRAME, w, h, |pixels, pitch| {
-                drawn = draw_frame(pixels, w, h, pitch, app, focused);
+                drawn = draw_frame(pixels, w, h, pitch, app, title(app), focused);
             })?;
             drawn.ok_or(Error::InvalidImage)?;
             if !window.resize(&mut self.desktop, cols, rows)? {
@@ -1959,6 +2058,20 @@ pub mod desk {
         /// Maximise WolfTerminal or WolfEditor over the work area, or put
         /// it back where and as large as it was.
         fn toggle_maximize(&mut self, app: u32) -> Result<(), DeskError> {
+            if let Some(slot) = program(app) {
+                if let Some((x, y, w, h)) = self.program_restore[slot].take() {
+                    self.program_resize(slot, w, h)?;
+                    self.place(app, x, y)?;
+                } else if let Some((w, h)) = self.windows.size(slot) {
+                    let (x, y, _, _) = self.desktop.bounds(app + FRAME)?;
+                    self.program_restore[slot] = Some((x, y, w, h));
+                    self.place(app, 0, BELOW_STATUS as i32)?;
+                    let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
+                    let (w, h) = window_frame::inner_resizable(self.width, work);
+                    self.program_resize(slot, w, h)?;
+                }
+                return self.focus_app(app);
+            }
             if let Some(restore) = self.restore[sized(app)].take() {
                 self.resize_app(app, restore.cols, restore.rows)?;
                 self.place(app, restore.x, restore.y)?;
@@ -1981,6 +2094,10 @@ pub mod desk {
             let w = (px - drag.grab.0 - fx).max(0) as u32;
             let h = (py - drag.grab.1 - fy).max(0) as u32;
             let (cw, ch) = window_frame::inner_resizable(w, h);
+            if let Some(slot) = program(drag.app) {
+                self.program_resize(slot, cw, ch)?;
+                return Ok(());
+            }
             self.resize_app(drag.app, cw as usize / CELL_W, ch as usize / CELL_H)?;
             Ok(())
         }
@@ -2015,16 +2132,38 @@ pub mod desk {
             if now == self.active && self.active.is_some() {
                 return Ok(());
             }
+            // A program hears its window gain or lose the keyboard.
+            for (app, focused) in [(self.active, false), (now, true)] {
+                if let Some(slot) = app.and_then(program) {
+                    self.windows.push(slot, app_windows::Event::focus(focused));
+                }
+            }
             for app in APPS {
                 let focused = now == Some(app);
                 let (_, _, w, h) = self.desktop.bounds(app + FRAME)?;
+                let text = label(&self.windows, app);
                 self.desktop.edit(app + FRAME, |pixels, pitch| {
-                    draw_frame(pixels, w, h, pitch, app, focused)?;
+                    draw_frame(pixels, w, h, pitch, app, text, focused)?;
                     Some(Rect { x: 0, y: 0, width: w, height: h })
                 })?;
             }
             self.active = now;
             Ok(())
+        }
+
+        /// The applications the taskbar has buttons for, in order: the
+        /// desktop's own, then each program window open, as many as fit.
+        fn bar_apps(&self) -> ([u32; APPS.len()], usize) {
+            let room = taskbar::capacity(self.width).min(APPS.len());
+            let mut apps = [TERMINAL_ID; APPS.len()];
+            let mut count = 0;
+            for app in APPS {
+                if count < room && (program(app).is_none() || self.running[slot(app)]) {
+                    apps[count] = app;
+                    count += 1;
+                }
+            }
+            (apps, count)
         }
 
         /// Redraw the taskbar when an application's state changed.
@@ -2034,10 +2173,12 @@ pub mod desk {
             if self.shown == Some((states, open)) {
                 return Ok(());
             }
-            let buttons: [(&[u8], State); APPS.len()] = core::array::from_fn(|i| (title(APPS[i]), states[i]));
+            let (apps, count) = self.bar_apps();
+            let buttons: [(&[u8], State); APPS.len()] =
+                core::array::from_fn(|i| (label(&self.windows, apps[i]), states[slot(apps[i])]));
             let width = self.width;
             self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
-                taskbar::draw(pixels, width, pitch, &buttons)?;
+                taskbar::draw(pixels, width, pitch, &buttons[..count])?;
                 Some(Rect { x: 0, y: 0, width, height: taskbar::HEIGHT })
             })?;
             self.desktop.edit(TASKBAR_ID, |pixels, pitch| {
@@ -2064,7 +2205,12 @@ pub mod desk {
         ) -> Result<Option<Rect>, DeskError> {
             let (dx, dy) = (dx.saturating_mul(self.speed.into()), dy.saturating_mul(self.speed.into()));
             if dx != 0 || dy != 0 {
-                self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
+                let moved = self.router.handle(&mut self.desktop, Event::PointerBy { dx, dy })?;
+                if let Some(Delivery::Pointer { id, x, y, buttons }) = moved
+                    && let Some(slot) = program(id)
+                {
+                    self.windows.push_motion(slot, app_windows::Event::pointer(x, y, buttons));
+                }
                 match self.drag {
                     Some(drag) if drag.resize => self.drag_resize(drag)?,
                     Some(drag) => {
@@ -2091,7 +2237,12 @@ pub mod desk {
                     continue;
                 }
                 pressed |= down;
-                self.router.handle(&mut self.desktop, Event::Button { button, down })?;
+                let press = self.router.handle(&mut self.desktop, Event::Button { button, down })?;
+                if let Some(Delivery::Button { id, x, y, button, down }) = press
+                    && let Some(slot) = program(id)
+                {
+                    self.windows.push(slot, app_windows::Event::button(x, y, button, down, buttons));
+                }
             }
             *held = buttons;
             if pressed {
@@ -2127,8 +2278,9 @@ pub mod desk {
             // A press anywhere else closes the launcher first.
             self.close_launcher(true)?;
             if id == TASKBAR_ID {
-                if let Some(index) = taskbar::button_at(px - wx, py - wy, APPS.len()) {
-                    self.activate(APPS[index])?;
+                let (apps, count) = self.bar_apps();
+                if let Some(index) = taskbar::button_at(px - wx, py - wy, count) {
+                    self.activate(apps[index])?;
                 }
                 return Ok(true);
             }
@@ -2150,7 +2302,10 @@ pub mod desk {
                 }
                 Some(Part::Resize) => {
                     // A resized window is no longer maximised.
-                    self.restore[sized(app)] = None;
+                    match program(app) {
+                        Some(slot) => self.program_restore[slot] = None,
+                        None => self.restore[sized(app)] = None,
+                    }
                     let corner = (wx + ww as i32, wy + wh as i32);
                     self.drag = Some(Drag { app, grab: (px - corner.0, py - corner.1), resize: true });
                     self.focus_app(app)?;
@@ -2158,6 +2313,161 @@ pub mod desk {
                 Some(Part::Border) | None => self.focus_app(app)?,
             }
             Ok(true)
+        }
+
+        /// Whether a resizable application is maximised now.
+        fn is_maximized(&self, app: u32) -> bool {
+            match program(app) {
+                Some(slot) => self.program_restore[slot].is_some(),
+                None => self.restore[sized(app)].is_some(),
+            }
+        }
+
+        /// A key for a program window: the usage, up or down, and the text
+        /// it types on the chosen layout, queued for the program.
+        fn program_key(&mut self, app: u32, code: u32, down: bool) {
+            let Some(slot) = program(app) else { return };
+            let Ok(usage) = u16::try_from(code) else { return };
+            let first = self.program_keys.key(usage, down);
+            let second = self.program_keys.pending();
+            let mut text = [0u8; 8];
+            let mut n = 0;
+            for (key, mods) in first.into_iter().chain(second) {
+                let bytes = encode(key, mods, false);
+                for &b in bytes.as_bytes() {
+                    if n < text.len() {
+                        text[n] = b;
+                        n += 1;
+                    }
+                }
+            }
+            self.windows.push(slot, app_windows::Event::key(usage, down, &text[..n]));
+        }
+
+        /// Give a program window `width` x `height` pixels, kept within its
+        /// limits and the work area; it is cleared, its frame redrawn, and
+        /// the program told the size it now has.
+        fn program_resize(&mut self, slot: usize, width: u32, height: u32) -> Result<(), DeskError> {
+            let app = PROGRAM_IDS[slot];
+            let work = self.height - BELOW_STATUS - taskbar::HEIGHT;
+            let (fit_w, fit_h) = window_frame::inner_resizable(self.width, work);
+            let (w, h) = (width.min(fit_w), height.min(fit_h));
+            let Some((w, h)) = self.windows.set_size(slot, w, h) else {
+                return Ok(());
+            };
+            let (_, _, cw, ch) = self.desktop.bounds(app)?;
+            if (cw, ch) == (w, h) {
+                return Ok(());
+            }
+            let (fw, fh) = window_frame::outer_resizable(w, h);
+            let focused = self.active == Some(app);
+            let text = label(&self.windows, app);
+            let mut drawn = None;
+            self.desktop.resize(app + FRAME, fw, fh, |pixels, pitch| {
+                drawn = draw_frame(pixels, fw, fh, pitch, app, text, focused);
+            })?;
+            drawn.ok_or(Error::InvalidImage)?;
+            self.desktop.resize(app, w, h, |pixels, _| pixels.fill(PROGRAM_BACKGROUND))?;
+            self.windows.push(slot, app_windows::Event::resize(w, h));
+            Ok(())
+        }
+
+        /// A window for process `pid`, `width` x `height` pixels, titled
+        /// `title` (ADR-0349): shown, focused and cleared. Its handle.
+        pub fn program_create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, ProgramError> {
+            let (slot, handle) = self.windows.create(pid, width, height, title).map_err(ProgramError::Window)?;
+            let app = PROGRAM_IDS[slot];
+            self.program_restore[slot] = None;
+            // Whatever the last window in this slot was, this one starts
+            // at its own size with its own title and a fresh keymap state.
+            let (fw, fh) = window_frame::outer_resizable(width, height);
+            let text = label(&self.windows, app);
+            let mut drawn = None;
+            let made = self
+                .desktop
+                .resize(app + FRAME, fw, fh, |pixels, pitch| {
+                    drawn = draw_frame(pixels, fw, fh, pitch, app, text, false);
+                })
+                .and_then(|()| self.desktop.resize(app, width, height, |pixels, _| pixels.fill(PROGRAM_BACKGROUND)));
+            if made.is_err() || drawn.is_none() {
+                self.windows.destroy(slot);
+                return Err(ProgramError::Desk);
+            }
+            // The fit keeps it inside the work area if the screen is small.
+            let _ = self.program_resize(slot, width, height);
+            let (fx, fy) = (MARGIN as i32 + 60 + 40 * slot as i32, (BELOW_STATUS + MARGIN + 40) as i32 + 30 * slot as i32);
+            self.place(app, fx, fy).map_err(|_| ProgramError::Desk)?;
+            self.running[self::slot(app)] = true;
+            // The new window draws as focused once the frames are redrawn.
+            self.active = None;
+            self.show(app).map_err(|_| ProgramError::Desk)?;
+            self.after().map_err(|_| ProgramError::Desk)?;
+            Ok(handle)
+        }
+
+        /// Run a command list on `pid`'s window `handle` (ADR-0348); only
+        /// the area it drew is repainted. Nothing is drawn from a list
+        /// that doesn't check.
+        pub fn program_draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<wolfgfx::Drawn, ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            let mut outcome = Err(ProgramError::Desk);
+            self.desktop
+                .edit(PROGRAM_IDS[slot], |pixels, width| {
+                    let height = (pixels.len() as u32).checked_div(width)?;
+                    let mut surface = wolfgfx::Surface { pixels, width, height };
+                    let drawn = wolfgfx::run(list, &mut surface);
+                    let damage = drawn.as_ref().ok().and_then(|d| d.damage);
+                    outcome = drawn.map_err(ProgramError::List);
+                    damage.map(|d| Rect { x: d.x, y: d.y, width: d.w, height: d.h })
+                })
+                .map_err(|_| ProgramError::Desk)?;
+            outcome
+        }
+
+        /// The next input event for `pid`'s window `handle`, if one waits.
+        /// Its last two bytes say how many events were dropped so far and
+        /// how many still wait, each at most 255, so a program knows when
+        /// it fell behind and when to read on without waiting.
+        pub fn program_event(&mut self, pid: u64, handle: u64) -> Result<Option<app_windows::Event>, ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            Ok(self.windows.pop(slot).map(|mut event| {
+                event.bytes[app_windows::DROPPED] = self.windows.dropped(slot).min(255) as u8;
+                event.bytes[app_windows::WAITING] = self.windows.waiting(slot).min(255) as u8;
+                event
+            }))
+        }
+
+        /// Close `pid`'s window `handle`.
+        pub fn program_destroy(&mut self, pid: u64, handle: u64) -> Result<(), ProgramError> {
+            let slot = self.windows.find(pid, handle).map_err(ProgramError::Window)?;
+            self.drop_program_window(slot).map_err(|_| ProgramError::Desk)
+        }
+
+        /// A process ended: every window it still had is closed, so
+        /// nothing of it stays on the screen. How many there were.
+        pub fn programs_ended(&mut self, pid: u64) -> Result<usize, DeskError> {
+            let mut slots = [0usize; app_windows::SLOTS];
+            let mut count = 0;
+            for slot in self.windows.owned(pid) {
+                slots[count] = slot;
+                count += 1;
+            }
+            for &slot in &slots[..count] {
+                self.drop_program_window(slot)?;
+            }
+            Ok(count)
+        }
+
+        fn drop_program_window(&mut self, slot: usize) -> Result<(), DeskError> {
+            let app = PROGRAM_IDS[slot];
+            self.windows.destroy(slot);
+            self.program_restore[slot] = None;
+            if self.drag.is_some_and(|drag| drag.app == app) {
+                self.drag = None;
+            }
+            self.hide(app)?;
+            self.running[self::slot(app)] = false;
+            self.after()
         }
 
         fn show_status(&mut self) -> Result<(), DeskError> {
@@ -2237,9 +2547,12 @@ pub mod desk {
                 None => text.put(b"none\r\n Files, gen    -"),
             }
             text.put(b"\r\n Apps open     ");
-            text.number(self.running.iter().filter(|&&on| on).count() as u64);
+            // The desktop's own applications; program windows show as
+            // their processes below.
+            let own = APPS.iter().filter(|&&app| program(app).is_none());
+            text.number(own.clone().filter(|&&app| self.running[slot(app)]).count() as u64);
             text.put(b" of ");
-            text.number(APPS.len() as u64);
+            text.number(own.count() as u64);
             // Ring 3 processes (ADR-0341): Up/Down select, Delete ends.
             let mut rows = [None; MONITOR_PROCS];
             let mut live = 0;
@@ -2512,6 +2825,8 @@ pub mod desk {
             editor_frame: Vec<u32>,
             editor_window: Box<EditorWindow>,
             wolf_editor: Box<Editor>,
+            programs: [Vec<u32>; app_windows::SLOTS],
+            program_frames: [Vec<u32>; app_windows::SLOTS],
         }
 
         fn bufs() -> Bufs {
@@ -2534,6 +2849,8 @@ pub mod desk {
                 editor_frame: vec![0; EDITOR_FRAME_PIXELS],
                 editor_window: Box::new(EditorWindow::closed(Layout::TurkishQ)),
                 wolf_editor: Box::new(Editor::new()),
+                programs: core::array::from_fn(|_| vec![0; PROGRAM_PIXELS]),
+                program_frames: core::array::from_fn(|_| vec![0; PROGRAM_FRAME_PIXELS]),
             }
         }
 
@@ -2561,6 +2878,14 @@ pub mod desk {
                         editor_frame: &mut $b.editor_frame,
                         editor_window: &mut $b.editor_window,
                         wolf_editor: &mut $b.wolf_editor,
+                        programs: {
+                            let [a, b] = &mut $b.programs;
+                            [a.as_mut_slice(), b.as_mut_slice()]
+                        },
+                        program_frames: {
+                            let [a, b] = &mut $b.program_frames;
+                            [a.as_mut_slice(), b.as_mut_slice()]
+                        },
                     },
                 )
             };
@@ -2845,6 +3170,11 @@ pub mod desk {
                 // The hidden launcher sits below the focused terminal.
                 [
                     STATUS_ID,
+                    // The program windows, hidden until a program opens one.
+                    PROGRAM_IDS[0] + FRAME,
+                    PROGRAM_IDS[0],
+                    PROGRAM_IDS[1] + FRAME,
+                    PROGRAM_IDS[1],
                     MONITOR_ID + FRAME,
                     MONITOR_ID,
                     SETTINGS_ID + FRAME,
@@ -2980,6 +3310,11 @@ pub mod desk {
                 order,
                 [
                     STATUS_ID,
+                    // The program windows, hidden until a program opens one.
+                    PROGRAM_IDS[0] + FRAME,
+                    PROGRAM_IDS[0],
+                    PROGRAM_IDS[1] + FRAME,
+                    PROGRAM_IDS[1],
                     SETTINGS_ID + FRAME,
                     SETTINGS_ID,
                     FILES_ID + FRAME,
@@ -2996,6 +3331,111 @@ pub mod desk {
             );
             assert_eq!(title_pixel(&desk, MONITOR_ID, &b.screen), window_frame::title_colour(true));
             assert_eq!(title_pixel(&desk, TERMINAL_ID, &b.screen), window_frame::title_colour(false));
+        }
+
+        /// The events waiting for a program window, oldest first, with
+        /// the counts in their last two bytes taken off.
+        fn events(desk: &mut Desk<'_>, pid: u64, handle: u64) -> Vec<app_windows::Event> {
+            core::iter::from_fn(|| desk.program_event(pid, handle).unwrap())
+                .map(|mut event| {
+                    event.bytes[app_windows::DROPPED] = 0;
+                    event.bytes[app_windows::WAITING] = 0;
+                    event
+                })
+                .collect()
+        }
+
+        #[test]
+        fn an_event_says_how_many_wait_behind_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let handle = desk.program_create(6, 100, 80, b"Counts").unwrap();
+            // Focus, then a key down and up.
+            desk.key(usage(b'z'), true, facts, &mut b.screen).unwrap();
+            desk.key(usage(b'z'), false, facts, &mut b.screen).unwrap();
+            let waiting: Vec<u8> = core::iter::from_fn(|| desk.program_event(6, handle).unwrap())
+                .map(|event| event.bytes[app_windows::WAITING])
+                .collect();
+            assert_eq!(waiting, [2, 1, 0]);
+        }
+
+        #[test]
+        fn a_program_window_draws_its_list_and_hears_its_input() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let pid = 6;
+            let handle = desk.program_create(pid, 200, 120, b"Demo").unwrap();
+            let app = PROGRAM_IDS[0];
+            assert_eq!(desk.focused(), Some(app));
+            assert_eq!(desk.window(app).unwrap().2, 200);
+            assert_eq!(desk.window(app).unwrap().3, 120);
+            // Its taskbar button follows the desktop's five.
+            assert_eq!(desk.bar_apps().1, 6);
+            assert_eq!(desk.state(app), State::Focused);
+            // Another process can't reach it.
+            assert_eq!(desk.program_draw(7, handle, &[]), Err(ProgramError::Window(app_windows::Fail::Handle)));
+            let mut list = wolfgfx::List::<256>::new();
+            list.clear(0xff00_0080).rect(10, 10, 20, 10, 0xffff_ff00);
+            let drawn = desk.program_draw(pid, handle, list.as_bytes()).unwrap();
+            assert_eq!(drawn.commands, 2);
+            desk.compose(&mut b.screen).unwrap();
+            let (x, y, _, _) = desk.window(app).unwrap();
+            let at = |px: i32, py: i32| b.screen[(py as usize) * 800 + px as usize];
+            assert_eq!(at(x + 15, y + 12), 0xffff_ff00);
+            assert_eq!(at(x + 2, y + 2), 0xff00_0080);
+            // A list that doesn't check draws nothing.
+            assert!(matches!(desk.program_draw(pid, handle, &[0xee]), Err(ProgramError::List(_))));
+            // The first event says it has the keyboard; a key types text.
+            assert_eq!(events(&mut desk, pid, handle), [app_windows::Event::focus(true)]);
+            desk.key(usage(b'a'), true, facts, &mut b.screen).unwrap();
+            desk.key(usage(b'a'), false, facts, &mut b.screen).unwrap();
+            assert_eq!(
+                events(&mut desk, pid, handle),
+                [app_windows::Event::key(usage(b'a'), true, b"a"), app_windows::Event::key(usage(b'a'), false, b"")]
+            );
+            // A click lands at window coordinates.
+            click(&mut desk, x + 5, y + 7, &mut b.screen);
+            let got = events(&mut desk, pid, handle);
+            assert!(got.contains(&app_windows::Event::button(5, 7, 0, true, 1)), "{got:?}");
+            assert!(got.contains(&app_windows::Event::button(5, 7, 0, false, 0)), "{got:?}");
+            // The close button asks the program; the window stays.
+            frame_button(&mut desk, app, CLOSE, &mut b.screen);
+            assert_eq!(events(&mut desk, pid, handle).last(), Some(&app_windows::Event::close()));
+            assert_eq!(desk.state(app), State::Focused);
+            // Maximise gives it the work area, as large as it may be.
+            frame_button(&mut desk, app, CLOSE + 14, &mut b.screen);
+            let (_, _, w, h) = desk.window(app).unwrap();
+            assert_eq!((w, h), (app_windows::MAX_W, app_windows::MAX_H));
+            assert!(events(&mut desk, pid, handle).contains(&app_windows::Event::resize(w, h)));
+            frame_button(&mut desk, app, CLOSE + 14, &mut b.screen);
+            assert_eq!(desk.window(app).unwrap().2, 200);
+            desk.program_destroy(pid, handle).unwrap();
+            assert_eq!(desk.state(app), State::Closed);
+            assert_eq!(desk.focused(), Some(TERMINAL_ID));
+            assert_eq!(desk.program_event(pid, handle), Err(ProgramError::Window(app_windows::Fail::Handle)));
+        }
+
+        #[test]
+        fn a_process_that_ends_takes_its_windows_with_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            let one = desk.program_create(6, 100, 80, b"One").unwrap();
+            let two = desk.program_create(6, 100, 80, b"Two").unwrap();
+            assert_eq!(desk.program_create(7, 100, 80, b"Three"), Err(ProgramError::Window(app_windows::Fail::Full)));
+            assert_eq!(desk.program_create(7, 10, 80, b"Tiny"), Err(ProgramError::Window(app_windows::Fail::Size)));
+            assert_eq!(desk.state(PROGRAM_IDS[1]), State::Focused);
+            assert_eq!(desk.programs_ended(6).unwrap(), 2);
+            for app in PROGRAM_IDS {
+                assert_eq!(desk.state(app), State::Closed);
+            }
+            assert_eq!(desk.bar_apps().1, 5);
+            // A new window in a freed slot is a new handle.
+            let again = desk.program_create(7, 100, 80, b"Again").unwrap();
+            assert!(again != one && again != two);
+            assert_eq!(desk.program_draw(6, one, &[]), Err(ProgramError::Window(app_windows::Fail::Handle)));
         }
 
         fn taskbar_button(desk: &mut Desk<'_>, index: i32, screen: &mut [u32]) {

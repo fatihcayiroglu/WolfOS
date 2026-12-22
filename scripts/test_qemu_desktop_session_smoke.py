@@ -7,7 +7,7 @@ from qemu_desktop_session_smoke import (
     maximized_grid, monitor_title, taskbar_colour, BELOW_STATUS, CELL, GRIP, TERMINAL_BG,
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
-    plan, ppm, ready, taskbar_point, validate, check_apps,
+    plan, ppm, ready, taskbar_point, validate, check_apps, check_paint_screen, PAINT_BLUE, PAINT_STRIP,
 )
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
@@ -34,7 +34,10 @@ SPIN = ("WOLFOS_APP_EXIT name=spin pid=3 exit=-9 cpl3=1 own_cr3=1 preemptive=1 s
 SPAWNS = ["WOLFOS_APP_SPAWN name=hello pid=1 frames=7", "WOLFOS_APP_SPAWN name=fault pid=2 frames=7",
           "WOLFOS_APP_SPAWN name=spin pid=3 frames=7", "WOLFOS_APP_SPAWN name=count pid=4 frames=7",
           "WOLFOS_APP_SPAWN name=hello pid=5 frames=7", "WOLFOS_APP_SPAWN name=reader pid=6 frames=7",
-          "WOLFOS_APP_SPAWN name=reader pid=7 frames=7", "WOLFOS_APP_SPAWN name=note pid=8 frames=7"]
+          "WOLFOS_APP_SPAWN name=reader pid=7 frames=7", "WOLFOS_APP_SPAWN name=note pid=8 frames=7",
+          "WOLFOS_APP_SPAWN name=paint pid=9 frames=7", "WOLFOS_APP_SPAWN name=paint pid=10 frames=7",
+          "WOLFOS_APP_SPAWN name=heap pid=11 frames=7", "WOLFOS_APP_SPAWN name=pingd pid=12 frames=7",
+          "WOLFOS_APP_SPAWN name=ping pid=13 frames=7"]
 FILE = "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560"
 READER_CALLS = 1 + (-(-README // 64) + 1) + README + 5
 READER = (f"WOLFOS_APP_EXIT name=reader pid=6 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls={READER_CALLS} "
@@ -47,6 +50,24 @@ NOTE_CLOSED = "WOLFOS_APP_FILES_CLOSED pid=7 files=1"
 PRIORITY = "WOLFOS_APP_PRIORITY pid=3 priority=high"
 SAVED = "WOLFOS_APP_SAVED pid=8 path=data/note/note.txt bytes=11"
 NOTE_EXIT = ("WOLFOS_APP_EXIT name=note pid=8 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=23 ticks=0 "
+             "frames_freed=7 pmm_no_leak=1")
+# paint (ADR-0349): loaded from WolfFS twice; the first run closes its own
+# window and exits, the second is killed and its window closed for it.
+PAINT_FILE = "WOLFOS_APP_FILE path=apps/paint.elf bytes=8840"
+PAINT_WINDOW = "WOLFOS_APP_WINDOW pid=9 handle=0x101 width=240 height=160 title=Paint"
+PAINT_EXIT = ("WOLFOS_APP_EXIT name=paint pid=9 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=28 ticks=0 "
+              "frames_freed=7 pmm_no_leak=1")
+PAINT_WINDOW_2 = "WOLFOS_APP_WINDOW pid=10 handle=0x201 width=240 height=160 title=Paint"
+PAINT_CLOSED = "WOLFOS_APP_WINDOWS_CLOSED pid=10 windows=1"
+PAINT_KILLED = ("WOLFOS_APP_EXIT name=paint pid=10 exit=-9 cpl3=1 own_cr3=1 preemptive=1 syscalls=4 ticks=0 "
+                "frames_freed=7 pmm_no_leak=1")
+HEAP_FREED = "WOLFOS_APP_HEAP_FREED pid=11 frames=34"
+PINGD_EXIT = ("WOLFOS_APP_EXIT name=pingd pid=12 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=5 ticks=0 "
+              "frames_freed=7 pmm_no_leak=1")
+PORTS_CLOSED = "WOLFOS_APP_PORTS_CLOSED pid=13 ports=1"
+PING_EXIT = ("WOLFOS_APP_EXIT name=ping pid=13 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=10 ticks=0 "
+             "frames_freed=7 pmm_no_leak=1")
+HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=22 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
 
 
@@ -150,6 +171,39 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         SAVED,
         NOTE_EXIT,
         "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=install",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=8 generation_advanced=1",
+        PAINT_FILE,
+        "WOLFOS_APP_SPAWN name=paint pid=9 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        PAINT_WINDOW,
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        PAINT_EXIT,
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        PAINT_FILE,
+        "WOLFOS_APP_SPAWN name=paint pid=10 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        PAINT_WINDOW_2,
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_COMMAND name=kill",
+        PAINT_CLOSED,
+        PAINT_KILLED,
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        "WOLFOS_APP_SPAWN name=heap pid=11 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        HEAP_FREED,
+        HEAP_EXIT,
+        "WOLFOS_APP_SPAWN name=pingd pid=12 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_APP_SPAWN name=ping pid=13 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        PINGD_EXIT,
+        PORTS_CLOSED,
+        PING_EXIT,
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -567,12 +621,19 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
     def rows(self, **change):
         rows = {"HELLO": HELLO, "FAULT": FAULT, "FAULT_EXIT": FAULT_EXIT, "COUNT": COUNT, "SPIN": SPIN,
                 "READER": READER, "CLOSED": CLOSED, "NOTE": NOTE, "NOTE_CLOSED": NOTE_CLOSED,
-                "SAVED": SAVED, "NOTE_EXIT": NOTE_EXIT, "PRIORITY": PRIORITY}
+                "SAVED": SAVED, "NOTE_EXIT": NOTE_EXIT, "PRIORITY": PRIORITY, "PAINT_FILE": PAINT_FILE,
+                "PAINT_WINDOW": PAINT_WINDOW, "PAINT_EXIT": PAINT_EXIT, "PAINT_WINDOW_2": PAINT_WINDOW_2,
+                "PAINT_CLOSED": PAINT_CLOSED, "PAINT_KILLED": PAINT_KILLED, "HEAP_FREED": HEAP_FREED,
+                "HEAP_EXIT": HEAP_EXIT, "PINGD_EXIT": PINGD_EXIT, "PORTS_CLOSED": PORTS_CLOSED,
+                "PING_EXIT": PING_EXIT}
         for key, (old, new) in change.items():
             rows[key] = rows[key].replace(old, new)
         return SPAWNS + [FILE, rows["PRIORITY"], rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
                          HELLO.replace("pid=1", "pid=5"), rows["CLOSED"], rows["READER"], rows["NOTE_CLOSED"],
-                         rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"]]
+                         rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"], rows["PAINT_FILE"], rows["PAINT_WINDOW"],
+                         rows["PAINT_EXIT"], PAINT_FILE, rows["PAINT_WINDOW_2"], rows["PAINT_CLOSED"], rows["PAINT_KILLED"],
+                         rows["HEAP_FREED"], rows["HEAP_EXIT"], rows["PINGD_EXIT"], rows["PORTS_CLOSED"],
+                         rows["PING_EXIT"]]
 
     def test_every_run_is_required_as_logged(self):
         self.assertIn("spin killed after 41 ticks", check_apps(self.rows(), README, TODAY + 5))
@@ -582,7 +643,9 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                 check_apps(full[:n] + full[n + 1:], README, TODAY + 5)
         with self.assertRaises(ValueError):
             check_apps(SPAWNS + [FILE, PRIORITY, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5"),
-                                 CLOSED, READER, NOTE_CLOSED, NOTE, SAVED, NOTE_EXIT], README, TODAY + 5)
+                                 CLOSED, READER, NOTE_CLOSED, NOTE, SAVED, NOTE_EXIT, PAINT_FILE, PAINT_WINDOW,
+                                 PAINT_EXIT, PAINT_FILE, PAINT_WINDOW_2, PAINT_CLOSED, PAINT_KILLED, HEAP_FREED,
+                                 HEAP_EXIT, PINGD_EXIT, PORTS_CLOSED, PING_EXIT], README, TODAY + 5)
         for bad in (FILE.replace("bytes=12560", "bytes=0"), FILE.replace("apps/hello.elf", "hello.elf")):
             rows = self.rows()
             rows[rows.index(FILE)] = bad
@@ -605,6 +668,15 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("SAVED", "bytes=11", "bytes=10"), ("SAVED", "data/note/", "docs/"), ("NOTE_EXIT", "exit=0", "exit=5"),
             ("NOTE_EXIT", "syscalls=23", "syscalls=22"), ("PRIORITY", "pid=3", "pid=4"),
             ("PRIORITY", "priority=high", "priority=low"),
+            ("PAINT_EXIT", "exit=0", "exit=4"), ("PAINT_EXIT", "syscalls=28", "syscalls=27"),
+            ("PAINT_KILLED", "exit=-9", "exit=0"), ("PAINT_KILLED", "syscalls=4", "syscalls=0"),
+            ("PAINT_WINDOW", "width=240", "width=200"), ("PAINT_WINDOW_2", "handle=0x201", "handle=0x101"),
+            ("PAINT_CLOSED", "windows=1", "windows=0"), ("PAINT_FILE", "apps/paint.elf", "apps/hello.elf"),
+            ("HEAP_FREED", "frames=34", "frames=33"), ("HEAP_EXIT", "exit=0", "exit=5"),
+            ("HEAP_EXIT", "syscalls=22", "syscalls=21"),
+            ("PINGD_EXIT", "exit=0", "exit=2"), ("PINGD_EXIT", "syscalls=5", "syscalls=4"),
+            ("PING_EXIT", "exit=0", "exit=4"), ("PING_EXIT", "syscalls=10", "syscalls=9"),
+            ("PORTS_CLOSED", "ports=1", "ports=0"), ("PORTS_CLOSED", "pid=13", "pid=12"),
         ):
             with self.assertRaises(ValueError, msg=new):
                 check_apps(self.rows(**{key: (old, new)}), README, TODAY + 5)
@@ -613,8 +685,8 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_apps(self.rows() + ["WOLFOS_APP_REFUSED name=hello reason=Memory"], README, TODAY + 5)
         with self.assertRaises(ValueError):
-            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2], SPAWNS[4], SPAWNS[5], SPAWNS[6], SPAWNS[7]]
-                       + self.rows()[8:],
+            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2]] + SPAWNS[4:]
+                       + self.rows()[len(SPAWNS):],
                        README, TODAY + 5)
 
     def test_the_process_commands_are_required(self):
@@ -625,6 +697,34 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             without = "\r\n".join(row for i, row in enumerate(rows) if i != at[0])
             with self.assertRaises(ValueError):
                 validate(without, SHUTDOWN, 0)
+    def test_a_killed_paints_window_is_closed_before_its_exit(self):
+        rows = self.rows()
+        at = rows.index(PAINT_CLOSED)
+        rows[at], rows[at + 1] = rows[at + 1], rows[at]
+        with self.assertRaises(ValueError):
+            check_apps(rows, README, TODAY + 5)
+        # A window left open after paint exited by itself is also wrong.
+        with self.assertRaises(ValueError):
+            check_apps(self.rows() + ["WOLFOS_APP_WINDOWS_CLOSED pid=9 windows=1"], README, TODAY + 5)
+
+
+class PaintScreenEvidenceTests(unittest.TestCase):
+    def shot(self, box=144, strip=240 * 22):
+        r = ready(log())
+        width, height = 1024, 768
+        pixels = bytearray(bytes(BACKGROUND) * (width * height))
+        for n, colour in enumerate([PAINT_BLUE] * box + [PAINT_STRIP] * strip):
+            pixels[n * 3:n * 3 + 3] = bytes(colour)
+        return b"P6\n%d %d\n255\n" % (width, height) + bytes(pixels), r
+
+    def test_paints_box_and_title_strip_must_show(self):
+        image, r = self.shot()
+        self.assertIn("144 box pixels", check_paint_screen(image, r))
+        for box, strip in ((0, 240 * 22), (99, 240 * 22), (145, 240 * 22), (144, 100)):
+            image, r = self.shot(box, strip)
+            with self.assertRaises(ValueError, msg=(box, strip)):
+                check_paint_screen(image, r)
+
 
 if __name__ == "__main__":
     unittest.main()

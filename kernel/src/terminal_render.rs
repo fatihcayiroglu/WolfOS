@@ -191,7 +191,7 @@ const fn seven(rows: [u8; 7]) -> [u8; GLYPH_ROWS] {
 /// A compact, original WolfOS bitmap extension. Identical letter shapes
 /// reuse the existing ASCII design rather than changing the scalar stored
 /// by the terminal. Unsupported scripts use the existing question mark.
-fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
+pub fn unicode_glyph(ch: char) -> [u8; GLYPH_ROWS] {
     if let Some(byte) = terminal::latin5(ch as u32) {
         let rows = glyph(byte);
         // Some Latin-5 characters do not yet have a bitmap.

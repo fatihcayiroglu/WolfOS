@@ -40,7 +40,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
-    app_files,
+    app_files, ipc_ports, user_heap, win_calls,
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -56,27 +56,36 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 6] = [
+pub static PROGRAMS: [(&str, &str); 10] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
     ("spin", "loops forever without system calls"),
     ("reader", "prints a file: reader [PATH]"),
     ("note", "saves its words in data/note"),
+    ("paint", "draws in a window of its own"),
+    ("heap", "maps, protects and unmaps memory"),
+    ("pingd", "answers on the port named ping"),
+    ("ping", "asks pingd for a pong"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 6] = [
+static IMAGES: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-paint.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-heap.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
 ];
 
-/// Processes that can exist at once.
-pub const MAX: usize = 4;
+/// Processes that can exist at once (ADR-0352): seven frames each at
+/// launch, at most 65 more for a heap.
+pub const MAX: usize = 8;
 /// Layout every built-in program uses (user/hello.ld): text and data
 /// PT_LOADs in one page table, plus the fresh stack page.
 const TABLES: usize = 4;
@@ -110,6 +119,8 @@ pub struct Request {
     pub number: u64,
     /// RDI, RSI, RDX.
     pub args: [u64; 3],
+    /// The tick it was made at, for calls that may wait (ADR-0349).
+    pub since: u64,
 }
 
 /// System calls beyond the base ABI (`user_syscall_abi`).
@@ -183,6 +194,8 @@ pub struct Info {
     pub frames: usize,
     /// Frames its retirement returned to the PMM (ended processes).
     pub freed: usize,
+    /// Heap frames, with their table, freed when it ended (ADR-0350).
+    pub heap_freed: usize,
     /// Slices it runs in a row each round (ADR-0346).
     pub priority: Priority,
 }
@@ -193,6 +206,8 @@ struct Proc {
     info: Info,
     owner: Option<Owner>,
     root: u64,
+    /// Pages it mapped at run time (ADR-0350).
+    heap: user_heap::Heap,
     /// Registers to resume with; registered as a saved context while the
     /// process is preempted, yielding or sleeping.
     frame: UserSyscallFrame,
@@ -557,10 +572,13 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             syscalls: 0,
             frames: FRAMES,
             freed: 0,
+            heap_freed: 0,
             priority: Priority::Normal,
         },
         owner: Some(owner),
         root: frames[0],
+        // The window hangs from the image's own page directory.
+        heap: user_heap::Heap::new(frames[2], rip),
         frame: UserSyscallFrame {
             registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
             hardware: InterruptReturn {
@@ -711,6 +729,9 @@ fn end(index: usize, exit: Exit) -> bool {
         core::mem::forget(owner);
         return true;
     }
+    // Retired: no CPU can load the root, so the heap's pages and table go
+    // back now, while the page directory they hang from is still owned.
+    proc.info.heap_freed = proc.heap.release(&mut HeapFrames { hhdm: t.hhdm });
     // SAFETY: the only CPU that loaded the root has restored the boot CR3
     // and acknowledged it; that load flushed the root's non-global
     // translations; no saved context, queue or device refers to it.
@@ -742,11 +763,14 @@ pub fn kill(pid: u64) -> Result<(), Error> {
     })
 }
 
-/// The first call waiting for the desktop, if any.
-pub fn request() -> Option<Request> {
+/// Every call waiting for the desktop, one per process at most; a call
+/// that waits for an event stays here until it is answered.
+pub fn requests() -> [Option<Request>; MAX] {
     without_interrupts(|| {
-        table().slots.iter().flatten().find_map(|p| {
-            p.request.filter(|_| !matches!(p.info.state, State::Ended(_)) && p.context.is_some())
+        table().slots.each_ref().map(|slot| {
+            slot.as_ref().and_then(|p| {
+                p.request.filter(|_| !matches!(p.info.state, State::Ended(_)) && p.context.is_some())
+            })
         })
     })
 }
@@ -781,19 +805,75 @@ pub fn user_memory(pid: u64, f: impl FnOnce(&mut dyn app_files::UserMemory) -> u
         }
         let mut frames = [0u64; FRAMES];
         frames.copy_from_slice(leased);
-        f(&mut UserPages { root: proc.root, frames, hhdm })
+        f(&mut UserPages { root: proc.root, frames, hhdm, heap: &proc.heap })
     })
 }
 
-struct UserPages {
+struct UserPages<'h> {
     root: u64,
     frames: [u64; FRAMES],
     hhdm: u64,
+    /// The heap's table and pages are the process's own too.
+    heap: &'h user_heap::Heap,
 }
 
-impl UserPages {
+/// Frames and page tables for a heap, through the PMM and the HHDM.
+struct HeapFrames {
+    hhdm: u64,
+}
+
+impl user_heap::Frames for HeapFrames {
+    fn allocate(&mut self) -> Option<u64> {
+        let frame = pmm::allocate_frame()?;
+        page::<[u8; PAGE_SIZE]>(self.hhdm, frame).fill(0);
+        Some(frame)
+    }
+    fn free(&mut self, frame: u64) {
+        // A frame the PMM refuses stays out of use: a leak, never a reuse.
+        let _ = pmm::free_frame(frame);
+    }
+    fn read(&mut self, table: u64, index: usize) -> u64 {
+        page::<[u64; ENTRIES]>(self.hhdm, table)[index]
+    }
+    fn write(&mut self, table: u64, index: usize, entry: u64) {
+        page::<[u64; ENTRIES]>(self.hhdm, table)[index] = entry;
+    }
+}
+
+/// Serve `pid`'s waiting heap call (ADR-0350): MEM_MAP(count, prot),
+/// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot). The process
+/// is not running, so the change is seen from its next slice on: that
+/// CR3 load flushes its translations.
+pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> u64 {
+    without_interrupts(|| {
+        let hhdm = table().hhdm;
+        let Some(proc) = live(pid).filter(|p| p.request.is_some() && p.owner.is_some()) else {
+            return app_files::EFAULT;
+        };
+        if hhdm == 0 {
+            return app_files::EFAULT;
+        }
+        let frames = &mut HeapFrames { hhdm };
+        let [a, b, c] = args;
+        let result = match number {
+            user_heap::SYS_MEM_MAP if c == 0 => proc.heap.map(frames, a, b),
+            user_heap::SYS_MEM_UNMAP if c == 0 => proc.heap.unmap(frames, a, b).map(|()| 0),
+            user_heap::SYS_MEM_PROTECT => proc.heap.protect(frames, a, b, c).map(|()| 0),
+            _ => Err(user_heap::Fail::Invalid),
+        };
+        proc.info.frames = FRAMES + proc.heap.mapped() + usize::from(proc.heap.table().is_some());
+        match result {
+            Ok(value) => value,
+            Err(user_heap::Fail::Invalid) => app_files::EINVAL,
+            Err(user_heap::Fail::NoMemory | user_heap::Fail::Busy) => app_files::ENOMEM,
+        }
+    })
+}
+
+impl UserPages<'_> {
     fn table_entry(&self, physical: u64) -> Option<u64> {
-        if !self.frames[..TABLES].contains(&(physical & !(PAGE - 1))) || physical & 7 != 0 {
+        let frame = physical & !(PAGE - 1);
+        if !(self.frames[..TABLES].contains(&frame) || self.heap.table() == Some(frame)) || physical & 7 != 0 {
             return None;
         }
         // SAFETY: an entry inside one of the process's own page tables,
@@ -802,13 +882,12 @@ impl UserPages {
     }
 
     fn data(&self, physical: u64) -> Option<*mut u8> {
-        self.frames[TABLES..]
-            .contains(&(physical & !(PAGE - 1)))
-            .then_some((self.hhdm + physical) as *mut u8)
+        let frame = physical & !(PAGE - 1);
+        (self.frames[TABLES..].contains(&frame) || self.heap.owns(frame)).then_some((self.hhdm + physical) as *mut u8)
     }
 }
 
-impl app_files::UserMemory for UserPages {
+impl app_files::UserMemory for UserPages<'_> {
     fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
         let this = &*self;
         user_copy::copy_from(
@@ -937,8 +1016,17 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             proc.frame = *frame;
             leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
         }
-        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE => {
-            let request = Request { pid: proc.info.pid, name: proc.info.name, number, args: [arg0, arg1, registers.rdx] };
+        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
+        | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY
+        | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
+        | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
+            let request = Request {
+                pid: proc.info.pid,
+                name: proc.info.name,
+                number,
+                args: [arg0, arg1, registers.rdx],
+                since: ticks(),
+            };
             proc.request = Some(request);
             proc.frame = *frame;
             leave(Leave::Request)

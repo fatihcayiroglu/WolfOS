@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, app_files, ata_pio, ps2_irq, ps2_mouse, serial, user_app};
+use crate::{acpi_walk, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, user_app, user_heap, win_calls};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -117,6 +117,8 @@ fn info(info: &user_app::Info) -> ProcInfo {
 
 /// Every program's open files: 8 at most in all, 2 of them being written.
 static mut APP_FILES: app_files::AppFiles<8, 2> = app_files::AppFiles::new();
+/// Message ports between programs (ADR-0351).
+static mut PORTS: ipc_ports::Ports = ipc_ports::Ports::new();
 
 /// WolfFiles' volume, as program file calls read it.
 struct DeskFiles<'d, 'a>(&'d mut Desk<'a>);
@@ -136,6 +138,38 @@ impl app_files::Store for DeskFiles<'_, '_> {
     }
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), app_files::Fail> {
         self.0.write_file(path, data).map_err(fail)
+    }
+}
+
+/// The desk's side of a program's window calls (ADR-0349).
+struct DeskWindows<'d, 'a>(&'d mut Desk<'a>);
+
+impl win_calls::Windows for DeskWindows<'_, '_> {
+    fn create(&mut self, pid: u64, width: u32, height: u32, title: &[u8]) -> Result<u64, win_calls::Refused> {
+        let handle = self.0.program_create(pid, width, height, title).map_err(refused)?;
+        serial::write_fmt(format_args!(
+            "WOLFOS_APP_WINDOW pid={pid} handle={handle:#x} width={width} height={height} title={}\n",
+            core::str::from_utf8(title).unwrap_or("?")
+        ));
+        Ok(handle)
+    }
+    fn draw(&mut self, pid: u64, handle: u64, list: &[u8]) -> Result<u64, win_calls::Refused> {
+        self.0.program_draw(pid, handle, list).map(|drawn| drawn.commands as u64).map_err(refused)
+    }
+    fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; win_calls::EVENT_BYTES]>, win_calls::Refused> {
+        Ok(self.0.program_event(pid, handle).map_err(refused)?.map(|event| event.bytes))
+    }
+    fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), win_calls::Refused> {
+        self.0.program_destroy(pid, handle).map_err(refused)
+    }
+}
+
+fn refused(error: desk::ProgramError) -> win_calls::Refused {
+    match error {
+        desk::ProgramError::Window(app_windows::Fail::Handle) => win_calls::Refused::Handle,
+        desk::ProgramError::Window(app_windows::Fail::Full) => win_calls::Refused::Full,
+        desk::ProgramError::Window(_) | desk::ProgramError::List(_) => win_calls::Refused::Invalid,
+        desk::ProgramError::Desk => win_calls::Refused::Desk,
     }
 }
 
@@ -213,11 +247,45 @@ impl Processes for KernelProcs {
 fn pump(desk: &mut Desk<'_>) -> bool {
     let mut changed = false;
     // Calls programs made for the desktop (ADR-0343), answered before
-    // their next slice.
-    while let Some(request) = user_app::request() {
+    // their next slice. A window call waiting for an event (ADR-0349)
+    // stays unanswered until one comes or its timeout passes.
+    let now = user_app::ticks();
+    for request in user_app::requests().into_iter().flatten() {
         // SAFETY: boot CPU only; the buffer is used only while one call
         // or one `run FILE.elf` is served, never both at once.
         let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
+        // Heap calls (ADR-0350) are the kernel's alone.
+        if user_heap::is_memory_call(request.number) {
+            let _ = user_app::answer(request.pid, user_app::memory_call(request.pid, request.number, request.args));
+            continue;
+        }
+        // Message ports (ADR-0351): a receive with a timeout may wait.
+        if ipc_ports::is_port_call(request.number) {
+            // SAFETY: boot CPU only; the desktop alone serves calls.
+            let ports = unsafe { &mut *(&raw mut PORTS) };
+            let mut answer = ipc_ports::Answer::Now(app_files::EFAULT);
+            user_app::user_memory(request.pid, |memory| {
+                answer = ipc_ports::call(ports, request.pid, request.number, request.args, (request.since, now), memory);
+                0
+            });
+            if let ipc_ports::Answer::Now(value) = answer {
+                let _ = user_app::answer(request.pid, value);
+            }
+            continue;
+        }
+        if win_calls::is_window_call(request.number) {
+            let mut answer = win_calls::Answer::Now(app_files::EFAULT);
+            user_app::user_memory(request.pid, |memory| {
+                let ticks = (request.since, now);
+                answer = win_calls::call(request.pid, request.number, request.args, ticks, memory, &mut DeskWindows(desk), scratch);
+                0
+            });
+            if let win_calls::Answer::Now(value) = answer {
+                changed |= request.number != win_calls::SYS_WIN_EVENT;
+                let _ = user_app::answer(request.pid, value);
+            }
+            continue;
+        }
         // SAFETY: as above, the boot CPU alone serves calls.
         let files = unsafe { &mut *(&raw mut APP_FILES) };
         let value = user_app::user_memory(request.pid, |memory| {
@@ -235,9 +303,7 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=app_save reason={error}\n"));
             }
         }
-        if user_app::answer(request.pid, value).is_err() {
-            break;
-        }
+        let _ = user_app::answer(request.pid, value);
     }
     user_app::drain(|event| {
         changed = true;
@@ -250,11 +316,26 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 if closed > 0 {
                     serial::write_fmt(format_args!("WOLFOS_APP_FILES_CLOSED pid={} files={closed}\n", p.pid));
                 }
+                // So do its ports, with what waited on them.
+                // SAFETY: as above.
+                let ports = unsafe { (*(&raw mut PORTS)).ended(p.pid) };
+                if ports > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_PORTS_CLOSED pid={} ports={ports}\n", p.pid));
+                }
+                // Its windows go too, before its exit is reported.
+                match desk.programs_ended(p.pid) {
+                    Ok(0) => {}
+                    Ok(windows) => serial::write_fmt(format_args!("WOLFOS_APP_WINDOWS_CLOSED pid={} windows={windows}\n", p.pid)),
+                    Err(error) => serial::write_fmt(format_args!("WOLFOS_DESKTOP_ERROR stage=app_windows reason={error}\n")),
+                }
                 if let user_app::State::Ended(user_app::Exit::Fault { vector, error, rip }) = p.state {
                     serial::write_fmt(format_args!(
                         "WOLFOS_APP_FAULT name={} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",
                         p.name.as_str(), p.pid,
                     ));
+                }
+                if p.heap_freed > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_HEAP_FREED pid={} frames={}\n", p.pid, p.heap_freed));
                 }
                 let exit = match p.state {
                     user_app::State::Ended(user_app::Exit::Status(status)) => status as i64,
@@ -295,6 +376,9 @@ struct Buffers {
     ram_disk: [u8; wolf_files::RAM_BYTES],
     editor: [u32; desk::EDITOR_PIXELS],
     editor_frame: [u32; desk::EDITOR_FRAME_PIXELS],
+    /// Program windows and their frames (ADR-0349).
+    programs: [[u32; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
+    program_frames: [[u32; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
 }
 
 /// WolfTerminal's window, opened in place (ADR-0333).
@@ -335,6 +419,8 @@ static mut BUFFERS: Buffers = Buffers {
     ram_disk: [0; wolf_files::RAM_BYTES],
     editor: [0; desk::EDITOR_PIXELS],
     editor_frame: [0; desk::EDITOR_FRAME_PIXELS],
+    programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
+    program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -616,6 +702,8 @@ pub fn run(boot: Boot) -> ! {
         editor_frame: &mut buffers.editor_frame,
         editor_window: unsafe { &mut *(&raw mut EDITOR_WINDOW) },
         wolf_editor: unsafe { &mut *(&raw mut WOLF_EDITOR) },
+        programs: buffers.programs.each_mut().map(|p| &mut p[..]),
+        program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
     };
     let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {
