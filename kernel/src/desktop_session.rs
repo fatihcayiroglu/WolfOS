@@ -261,7 +261,8 @@ fn act(action: Action, boot: &Boot, packets: &ps2_mouse::Packets) {
         evidence(packets);
     }
     match action {
-        Action::None | Action::Layout(_) => {}
+        // The desk handles these itself.
+        Action::None | Action::Layout(_) | Action::Edit => {}
         Action::Halt => {
             serial::write_line("WOLFOS_DESKTOP_HALT");
             crate::halt_forever();

@@ -103,9 +103,12 @@ pub trait Volume {
     fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
 }
 
-/// No volume: every file command says so.
+/// No volume: every file command says so. The desk always has one; tests
+/// of the line editor run without.
+#[cfg(test)]
 pub struct NoVolume;
 
+#[cfg(test)]
 impl Volume for NoVolume {
     fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
         Err(b"no_volume")
@@ -318,11 +321,13 @@ impl Shell {
 
     /// Bytes a key produced. `facts` is read only if a command runs. File
     /// commands find no volume; see [`input_on`](Self::input_on).
+    #[cfg(test)]
     pub fn input(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts) -> Reply {
         self.input_on(bytes, facts, &mut NoVolume)
     }
 
-    /// Like [`input`](Self::input), with file commands on `volume`.
+    /// Bytes a key produced, with file commands on `volume`. `facts` is
+    /// read only if a command runs.
     pub fn input_on(&mut self, bytes: &[u8], facts: impl FnOnce() -> Facts, volume: &mut dyn Volume) -> Reply {
         let mut reply = Reply::new();
         let mut facts = Some(facts);
