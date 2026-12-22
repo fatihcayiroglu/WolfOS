@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"install", b"disk", b"disk format",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -133,17 +133,57 @@ pub struct ProcInfo {
     pub syscalls: u64,
     /// Frames it holds, or, once ended, the frames it gave back.
     pub frames: usize,
+    pub priority: Priority,
+}
+
+/// How much of the CPU a process gets (ADR-0346): the slices it runs in
+/// a row in each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub fn weight(self) -> u8 {
+        match self {
+            Priority::Low => 1,
+            Priority::Normal => 2,
+            Priority::High => 4,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        }
+    }
+
+    pub fn parse(word: &[u8]) -> Option<Self> {
+        match word {
+            b"low" => Some(Priority::Low),
+            b"normal" => Some(Priority::Normal),
+            b"high" => Some(Priority::High),
+            _ => None,
+        }
+    }
 }
 
 /// The kernel's processes, as the shell and the desk use them.
 pub trait Processes {
-    /// Start the named built-in program; its pid.
-    fn spawn(&mut self, name: &str) -> Result<u64, &'static str>;
+    /// Start the named built-in program; its pid. `args` are its
+    /// arguments, each ended by a NUL.
+    fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str>;
     /// Start the ELF file at `path` on `volume`, named `name`.
-    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str>;
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str>;
     /// A built-in program's ELF image, for `install`.
     fn image(&self, name: &str) -> Option<&'static [u8]>;
     fn kill(&mut self, pid: u64) -> Result<(), &'static str>;
+    /// How much of the CPU `pid` gets from now on (ADR-0346).
+    fn set_priority(&mut self, pid: u64, priority: Priority) -> Result<(), &'static str>;
     /// Each process that has not been reported as ended.
     fn each(&mut self, each: &mut dyn FnMut(&ProcInfo));
 }
@@ -152,16 +192,19 @@ pub trait Processes {
 pub struct NoProcesses;
 
 impl Processes for NoProcesses {
-    fn spawn(&mut self, _: &str) -> Result<u64, &'static str> {
+    fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> {
         Err("no processes on this desktop")
     }
-    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume) -> Result<u64, &'static str> {
+    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> {
         Err("no processes on this desktop")
     }
     fn image(&self, _: &str) -> Option<&'static [u8]> {
         None
     }
     fn kill(&mut self, _: u64) -> Result<(), &'static str> {
+        Err("no such process")
+    }
+    fn set_priority(&mut self, _: u64, _: Priority) -> Result<(), &'static str> {
         Err("no such process")
     }
     fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
@@ -454,7 +497,6 @@ impl Shell {
     }
 
     /// The process the prompt waits for, if any.
-    #[cfg(test)]
     pub fn foreground(&self) -> Option<u64> {
         self.foreground
     }
@@ -609,7 +651,7 @@ impl Shell {
             }
             b"ps" => {
                 reply.ran = Some("ps");
-                reply.put(b"  PID NAME     STATE      CPU  CALLS\r\n");
+                reply.put(b"  PID NAME     STATE      CPU  CALLS PRIORITY\r\n");
                 let mut any = false;
                 procs.each(&mut |info| {
                     any = true;
@@ -628,10 +670,36 @@ impl Shell {
                     reply.padded(info.ticks, 4);
                     reply.put(b" ");
                     reply.padded(info.syscalls, 6);
+                    reply.put(b" ");
+                    reply.put(info.priority.name().as_bytes());
                     reply.put(b"\r\n");
                 });
                 if !any {
                     reply.put(b"  (no processes)\r\n");
+                }
+                return true;
+            }
+            [b'n', b'i', b'c', b'e', b' ', rest @ ..] => {
+                reply.ran = Some("nice");
+                let mut parts = words(rest);
+                let pid = parts.next().and_then(|w| core::str::from_utf8(w).ok()).and_then(|t| t.parse::<u64>().ok());
+                let priority = parts.next().and_then(Priority::parse);
+                match (pid, priority, parts.next()) {
+                    (Some(pid), Some(priority), None) => match procs.set_priority(pid, priority) {
+                        Ok(()) => {
+                            reply.put(b"[");
+                            reply.number(pid);
+                            reply.put(b"] priority ");
+                            reply.put(priority.name().as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                        Err(why) => {
+                            reply.put(b"nice: ");
+                            reply.put(why.as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                    },
+                    _ => reply.put(b"nice: give a process id and low, normal or high\r\n"),
                 }
                 return true;
             }
@@ -678,19 +746,30 @@ impl Shell {
         if background {
             name = trim(&name[..name.len() - 1]);
         }
+        // The program, then its arguments, each passed with a NUL after
+        // it; quotes keep spaces in one word.
+        let mut parts = words(name);
+        let name = parts.next().unwrap_or(b"");
+        let mut args = [0u8; LINE];
+        let mut len = 0;
+        for word in parts {
+            args[len..len + word.len()].copy_from_slice(word);
+            len += word.len() + 1;
+        }
+        let args = &args[..len];
         // An ELF file on the volume: its name without folder or ".elf".
-        let file = name.ends_with(b".elf") && !name.contains(&b' ');
+        let file = name.ends_with(b".elf");
         let started = if file {
             match self.resolve(name) {
                 Some(path) => {
                     let stem = path.name().strip_suffix(".elf").unwrap_or(path.name());
                     let stem = if stem.is_empty() { "elf" } else { stem };
-                    procs.spawn_file(stem, path.as_str(), volume).map(|pid| (pid, ProcName::new(stem)))
+                    procs.spawn_file(stem, path.as_str(), volume, args).map(|pid| (pid, ProcName::new(stem)))
                 }
                 None => Err("path too long"),
             }
         } else if let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) {
-            procs.spawn(known).map(|pid| (pid, ProcName::new(known)))
+            procs.spawn(known, args).map(|pid| (pid, ProcName::new(known)))
         } else {
             reply.put(b"no program named ");
             reply.put(printable(name));
@@ -1140,7 +1219,7 @@ impl Shell {
             b"edit" => "edit",
             _ => "echo",
         });
-        let mut args = rest.split(|&b| b == b' ').filter(|a| !a.is_empty());
+        let mut args = words(rest);
         let (first, second, more) = (args.next(), args.next(), args.next().is_some());
         let refused = |reply: &mut Reply, why: &[u8]| {
             reply.put(name);
@@ -1159,7 +1238,7 @@ impl Shell {
                 // `echo text > file` writes the text and a newline.
                 match rest.windows(3).position(|w| w == b" > ") {
                     Some(at) => {
-                        let (text, target) = (&rest[..at], trim(&rest[at + 3..]));
+                        let (text, target) = (&rest[..at], unquote(trim(&rest[at + 3..])).0);
                         let mut data = [0u8; LINE];
                         data[..text.len()].copy_from_slice(text);
                         data[text.len()] = b'\n';
@@ -1189,7 +1268,15 @@ impl Shell {
                 let done = volume.list(p.as_str(), &mut |entry, folder, bytes| {
                     shown += 1;
                     reply.put(b"  ");
+                    // A name with spaces is shown as it is typed: quoted.
+                    let quote = entry.contains(' ');
+                    if quote {
+                        reply.put(b"\"");
+                    }
                     reply.put(entry.as_bytes());
+                    if quote {
+                        reply.put(b"\"");
+                    }
                     if folder {
                         reply.put(b"/");
                     } else {
@@ -1342,7 +1429,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -1425,6 +1512,40 @@ pub const fn name(command: Command) -> &'static str {
         Command::Reboot => "reboot",
         Command::Unknown => "unknown",
         Command::TooLong => "too_long",
+    }
+}
+
+/// The words of a command's arguments: split at spaces, except inside a
+/// pair of double quotes, which keep a name with spaces in one word and are
+/// not part of it (`cp "my notes.txt" docs`). A quote left open runs to the
+/// end of the line. Empty words, `""` included, are skipped.
+fn words(line: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = line;
+    core::iter::from_fn(move || loop {
+        rest = trim(rest);
+        let (word, after) = match rest {
+            [] => return None,
+            [b'"', inner @ ..] => match inner.iter().position(|&b| b == b'"') {
+                Some(end) => (&inner[..end], &inner[end + 1..]),
+                None => (inner, &inner[inner.len()..]),
+            },
+            _ => match rest.iter().position(|&b| b == b' ') {
+                Some(end) => (&rest[..end], &rest[end..]),
+                None => (rest, &rest[rest.len()..]),
+            },
+        };
+        rest = after;
+        if !word.is_empty() {
+            return Some(word);
+        }
+    })
+}
+
+/// `word` without the double quotes around it, if it has a pair.
+fn unquote(word: &[u8]) -> (&[u8], bool) {
+    match word {
+        [b'"', inner @ .., b'"'] => (inner, true),
+        _ => (word, false),
     }
 }
 
@@ -2005,6 +2126,26 @@ mod tests {
     }
 
     #[test]
+    fn quoted_names_keep_their_spaces() {
+        let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
+        assert_eq!(run_on(&mut shell, &mut mem, "echo hi there > \"my notes.txt\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"my notes.txt\"").0, "hi there\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "mkdir \"old files\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cp \"my notes.txt\" \"old files\"").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"old files/my notes.txt\"").0, "hi there\r\n");
+        // ls shows such names as they are typed.
+        let listed = run_on(&mut shell, &mut mem, "ls").0;
+        assert!(listed.contains("  \"my notes.txt\"  9 B\r\n"), "{listed}");
+        assert!(listed.contains("  \"old files\"/\r\n"), "{listed}");
+        // Unquoted, the same name is two words; an empty pair is no word.
+        assert_eq!(run_on(&mut shell, &mut mem, "cat my notes.txt").0, "cat: takes one name\r\n");
+        assert_eq!(run_on(&mut shell, &mut mem, "rm \"\"").0, "rm: needs a name\r\n");
+        // A quote left open runs to the end of the line.
+        assert_eq!(run_on(&mut shell, &mut mem, "rm \"my notes.txt").0, "");
+        assert_eq!(run_on(&mut shell, &mut mem, "cat \"my notes.txt\"").0, "cat: not_found\r\n");
+    }
+
+    #[test]
     fn file_commands_list_walk_and_read_the_volume() {
         let (mut shell, mut mem) = (Shell::new(), Mem::seeded());
         assert_eq!(run_on(&mut shell, &mut mem, "pwd").0, "/\r\n");
@@ -2094,32 +2235,43 @@ mod tests {
         list: Vec<ProcInfo>,
         next: u64,
         refuse: Option<&'static str>,
+        /// The arguments each spawn was given.
+        args: Vec<Vec<u8>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Self { list: Vec::new(), next: 1, refuse: None }
+            Self { list: Vec::new(), next: 1, refuse: None, args: Vec::new() }
         }
     }
 
     impl Processes for Fake {
-        fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+        fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
+            self.args.push(args.to_vec());
             if let Some(why) = self.refuse {
                 return Err(why);
             }
             let pid = self.next;
             self.next += 1;
             let name = ProcName::new(name);
-            self.list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+            self.list.push(ProcInfo {
+                pid,
+                name,
+                state: ProcState::Ready,
+                ticks: 0,
+                syscalls: 0,
+                frames: 7,
+                priority: Priority::Normal,
+            });
             Ok(pid)
         }
-        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str> {
             let mut buf = [0u8; 64];
             let n = volume.read(path, &mut buf).map_err(|_| "cannot read the file")?;
             if !buf[..n].starts_with(b"\x7fELF") {
                 return Err("not an ELF file");
             }
-            self.spawn(name)
+            self.spawn(name, args)
         }
         fn image(&self, name: &str) -> Option<&'static [u8]> {
             (name == "hello").then_some(&b"\x7fELF hello"[..])
@@ -2127,6 +2279,10 @@ mod tests {
         fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
             p.map(|p| p.state = ProcState::Ended(RunEnd::Killed)).ok_or("no such process")
+        }
+        fn set_priority(&mut self, pid: u64, priority: Priority) -> Result<(), &'static str> {
+            let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
+            p.map(|p| p.priority = priority).ok_or("no such process")
         }
         fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
             for p in &self.list {
@@ -2169,7 +2325,8 @@ mod tests {
         let mut shell = Shell::new();
         shell.set_programs(PROGRAMS);
         let mut procs = Fake::new();
-        for text_line in ["run hell", "run hello2", "run hello spin", "run ../hello", "run &"] {
+        // ("run hello spin" is hello with the argument spin since ADR-0344.)
+        for text_line in ["run hell", "run hello2", "run ../hello", "run &"] {
             let reply = line(&mut shell, &mut procs, text_line);
             assert_eq!((reply.ran, reply.action), (Some("run"), Action::None), "{text_line}");
             assert!(text(&reply).contains("no program named"), "{text_line}");
@@ -2236,8 +2393,20 @@ mod tests {
         procs.list[1].syscalls = 12;
         let reply = line(&mut shell, &mut procs, "ps");
         assert!(text(&reply).contains(
-            "  PID NAME     STATE      CPU  CALLS\r\n    1 spin     ready      345      0\r\n    2 hello    sleeping     0     12\r\n"
+            "  PID NAME     STATE      CPU  CALLS PRIORITY\r\n    1 spin     ready      345      0 normal\r\n    2 hello    sleeping     0     12 normal\r\n"
         ), "{}", text(&reply));
+        // nice changes how much of the CPU a live process gets.
+        let reply = line(&mut shell, &mut procs, "nice 2 high");
+        assert_eq!(reply.ran, Some("nice"));
+        assert!(text(&reply).contains("[2] priority high\r\n"));
+        assert_eq!(procs.list[1].priority, Priority::High);
+        assert!(text(&line(&mut shell, &mut procs, "ps")).contains("    2 hello    sleeping     0     12 high\r\n"));
+        for (cmd, words) in [("nice 9 low", "nice: no such process"), ("nice 2 urgent", "give a process id and"),
+                             ("nice 2", "give a process id and"), ("nice x low", "give a process id and"),
+                             ("nice 2 low extra", "give a process id and")] {
+            assert!(text(&line(&mut shell, &mut procs, cmd)).contains(words), "{cmd}");
+        }
+        assert_eq!(procs.list[1].priority, Priority::High);
         let reply = line(&mut shell, &mut procs, "kill 1");
         assert_eq!(reply.ran, Some("kill"));
         assert_eq!(procs.list[0].state, ProcState::Ended(RunEnd::Killed));
@@ -2383,11 +2552,21 @@ mod tests {
         assert_eq!(procs.list[0].name.as_str(), "greet");
         let shown = cmd(&mut shell, &mut procs, &mut disk, "run /apps/hello.elf &");
         assert!(shown.contains("[2] hello started"), "{shown}");
+        // A path with spaces runs when quoted.
+        disk.copy("apps/hello.elf", "my app.elf").unwrap();
+        let shown = cmd(&mut shell, &mut procs, &mut disk, "run \"my app.elf\" &");
+        assert!(shown.contains("[3] my app started"), "{shown}");
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run my app.elf").contains("no program named my;"));
+        // Words after the program are its arguments, quotes keeping
+        // spaces; each reaches the process with a NUL after it.
+        cmd(&mut shell, &mut procs, &mut disk, "run greet.elf docs/a.txt \"two words\" &");
+        assert_eq!(procs.args.last().unwrap(), b"docs/a.txt\0two words\0");
+        assert_eq!(procs.args[0], b"");
         // Missing or non-ELF files are refused, and nothing starts.
         disk.write("notes.elf", b"just text").unwrap();
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run notes.elf").contains("run: not an ELF file"));
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run missing.elf").contains("run: cannot read the file"));
-        assert_eq!(procs.list.len(), 2);
+        assert_eq!(procs.list.len(), 4);
         // Foreground from a file waits like a program does.
         let reply = shell.input_with(b"run greet.elf\r", facts, &mut disk, &mut procs);
         assert_eq!(reply.action, Action::Wait);

@@ -703,7 +703,14 @@ pub mod desk {
     const F4: u16 = 0x3d;
     const UP: u16 = 0x52;
     const DOWN: u16 = 0x51;
+    /// Ctrl+V as the keymap encodes it.
+    const CTRL_V: u8 = 0x16;
+    /// The most a paste adds to the command line.
+    const PASTE_BYTES: usize = 120;
     const DELETE: u16 = 0x4c;
+    /// A notice's longest text, and how long it stays (3 s at 100 Hz).
+    const NOTICE_BYTES: usize = 80;
+    const NOTICE_TICKS: u64 = 300;
     const K: u16 = 0x0e;
     /// Status bar and frames sit this far below the top and apart.
     const STATUS_Y: i32 = 4;
@@ -860,6 +867,15 @@ pub mod desk {
         ended: u64,
         /// The process row WolfMonitor has selected.
         selected: usize,
+        /// CPU use per process: the ticks each had at the last sample,
+        /// the tick that sample was taken at, and the share each used
+        /// since the one before, in percent.
+        cpu: CpuSample,
+        /// The clock tick of the last process sample.
+        now: u64,
+        /// A background process's end, shown in the status bar until this
+        /// tick in place of the usual hint.
+        notice: Option<(Line<NOTICE_BYTES>, u64)>,
         /// A blank persistent disk found at boot, for `disk format`.
         spare: Option<&'static mut dyn wolf_files::Disk>,
     }
@@ -1170,6 +1186,9 @@ pub mod desk {
                 procs: None,
                 ended: 0,
                 selected: 0,
+                cpu: CpuSample::new(),
+                now: 0,
+                notice: None,
                 spare: None,
             })
         }
@@ -1184,6 +1203,32 @@ pub mod desk {
         /// A blank persistent disk the shell's `disk format` may use.
         pub fn set_spare_disk(&mut self, disk: &'static mut dyn wolf_files::Disk) {
             self.spare = Some(disk);
+        }
+
+        /// A whole file, for a program's READ call (ADR-0343).
+        pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, wolf_files::Error> {
+            self.files.read_file(path, out)
+        }
+
+        /// A program's own folder, for its CREATE calls (ADR-0345).
+        pub fn make_folder(&mut self, path: &str) -> Result<(), wolf_files::Error> {
+            self.files.make_folder(path)
+        }
+
+        /// Whether `path` is a folder.
+        pub fn is_folder(&self, path: &str) -> bool {
+            self.files.entry(path).is_some_and(|entry| entry.is_dir())
+        }
+
+        /// A whole file a program saved (ADR-0345), in one transaction.
+        pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), wolf_files::Error> {
+            self.files.write_file(path, data)
+        }
+
+        /// A program changed the volume: WolfFiles shows it.
+        pub fn files_changed(&mut self) -> Result<(), DeskError> {
+            self.files.refresh();
+            self.show_files()
         }
 
         /// Whether WolfFiles' volume is on a persistent disk.
@@ -1201,14 +1246,34 @@ pub mod desk {
         /// A process ended: WolfTerminal says how, and the prompt returns
         /// if it was the foreground.
         pub fn process_ended(&mut self, info: &ProcInfo) -> Result<(), DeskError> {
+            let background = self.shell.foreground() != Some(info.pid);
             let reply = self.shell.ended(info);
             self.term.write(&mut self.desktop, reply.as_bytes())?;
             self.ended += 1;
+            // A background process's end is also a notice in the status
+            // bar for a few seconds: its first line, "[pid] name ...".
+            if background {
+                let text = reply.as_bytes();
+                let text = text.strip_prefix(b"\r\n").unwrap_or(text);
+                let first = text.split(|&b| b == b'\r').next().unwrap_or(b"");
+                let mut line = Line::new();
+                line.put(first);
+                self.notice = Some((line, self.now + NOTICE_TICKS));
+                self.show_status()?;
+            }
             Ok(())
         }
 
         /// After processes ran: WolfMonitor again, and what to repaint.
-        pub fn after_processes(&mut self, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+        pub fn after_processes(&mut self, now: u64, screen: &mut [u32]) -> Result<Option<Rect>, DeskError> {
+            if let Some(procs) = self.procs.as_deref_mut() {
+                self.cpu.take(now, procs);
+            }
+            self.now = now;
+            if self.notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+                self.notice = None;
+                self.show_status()?;
+            }
             self.show_monitor()?;
             self.compose(screen)
         }
@@ -1476,8 +1541,28 @@ pub mod desk {
                             Some(procs) => procs,
                             None => &mut none,
                         };
+                        // Ctrl+V pastes WolfEditor's clipboard into the line:
+                        // its first line without control bytes, so a paste
+                        // never runs a command or moves the cursor.
+                        let mut pasted = [0u8; PASTE_BYTES];
+                        let typed = match bytes.as_bytes() {
+                            [CTRL_V] => {
+                                let clip = self.editor.clipboard();
+                                let line = clip.split(|&b| b == b'\n' || b == b'\r').next().unwrap_or(b"");
+                                let mut n = 0;
+                                let text = core::str::from_utf8(line).unwrap_or("");
+                                for c in text.chars().filter(|c| !c.is_control()) {
+                                    if n + c.len_utf8() > PASTE_BYTES {
+                                        break;
+                                    }
+                                    n += c.encode_utf8(&mut pasted[n..]).len();
+                                }
+                                &pasted[..n]
+                            }
+                            typed => typed,
+                        };
                         let reply: Reply = self.shell.input_with(
-                            bytes.as_bytes(),
+                            typed,
                             || {
                                 let read = facts();
                                 seen = Some(read);
@@ -2093,7 +2178,13 @@ pub mod desk {
             line.number(facts.width);
             line.put(b"x");
             line.number(facts.height);
-            line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher");
+            match &self.notice {
+                Some((notice, _)) => {
+                    line.put(b"\r\n\x1b[2K \x1b[7m Notice \x1b[m ");
+                    line.put(notice.as_bytes());
+                }
+                None => line.put(b"\r\n\x1b[2K Alt-Tab switches windows, drag a title bar to move one, Wolf or Left GUI opens the launcher"),
+            }
             self.status.write(&mut self.desktop, line.as_bytes())?;
             Ok(())
         }
@@ -2181,8 +2272,13 @@ pub mod desk {
                     ProcState::Sleeping => b"sleeping ",
                     ProcState::Ended(_) => b"ended    ",
                 });
-                text.number(info.ticks);
-                text.put(b" ticks");
+                // CPU share since the last sample, then memory in use.
+                let percent = self.cpu.percent(info.pid);
+                text.put(&b"  "[..usize::from(percent < 10) + usize::from(percent < 100)]);
+                text.number(u64::from(percent));
+                text.put(b"%  ");
+                text.number(info.frames as u64 * 4);
+                text.put(b" KiB");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -2296,6 +2392,45 @@ pub mod desk {
     fn free_mib(facts: &Facts) -> u64 {
         let usable = facts.total_frames.saturating_sub(facts.metadata_frames);
         usable.saturating_sub(facts.allocated_frames) as u64 / 256
+    }
+
+    /// What WolfMonitor's CPU column needs: each listed process's ticks at
+    /// the last sample, and its share of the ticks between the last two.
+    struct CpuSample {
+        at: u64,
+        ticks: [(u64, u64); MONITOR_PROCS],
+        shown: [(u64, u8); MONITOR_PROCS],
+    }
+
+    impl CpuSample {
+        const fn new() -> Self {
+            Self { at: 0, ticks: [(0, 0); MONITOR_PROCS], shown: [(0, 0); MONITOR_PROCS] }
+        }
+
+        /// Sample at tick `now`. A process first seen counts every tick it
+        /// ran as since the last sample.
+        fn take(&mut self, now: u64, procs: &mut dyn Processes) {
+            let window = now.saturating_sub(self.at);
+            if window == 0 {
+                return;
+            }
+            let (mut ticks, mut shown) = ([(0, 0); MONITOR_PROCS], [(0, 0); MONITOR_PROCS]);
+            let mut n = 0;
+            procs.each(&mut |info| {
+                if n < MONITOR_PROCS {
+                    let before = self.ticks.iter().find(|(pid, _)| *pid == info.pid).map_or(0, |(_, t)| *t);
+                    let used = info.ticks.saturating_sub(before);
+                    ticks[n] = (info.pid, info.ticks);
+                    shown[n] = (info.pid, (used * 100 / window).min(100) as u8);
+                    n += 1;
+                }
+            });
+            (self.at, self.ticks, self.shown) = (now, ticks, shown);
+        }
+
+        fn percent(&self, pid: u64) -> u8 {
+            self.shown.iter().find(|(p, _)| *p == pid && pid != 0).map_or(0, |(_, percent)| *percent)
+        }
     }
 
     /// Text for a window, cut at `N` bytes.
@@ -3463,7 +3598,7 @@ pub mod desk {
 
         fn read(desk: &mut Desk<'_>, path: &str) -> Vec<u8> {
             let mut out = vec![0u8; 8192];
-            let n = desk.files.read_file(path, &mut out).unwrap();
+            let n = desk.read_file(path, &mut out).unwrap();
             out.truncate(n);
             out
         }
@@ -3639,6 +3774,55 @@ pub mod desk {
                 };
                 press(desk, code, screen);
             }
+        }
+
+        #[test]
+        fn a_program_saves_in_its_own_folder_and_wolffiles_follows() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            assert!(!desk.is_folder("data/note"));
+            desk.make_folder("data").unwrap();
+            desk.make_folder("data/note").unwrap();
+            assert_eq!(desk.make_folder("data/note"), Err(wolf_files::Error::AlreadyExists));
+            assert!(desk.is_folder("data/note"));
+            let before = desk.files_summary().unwrap().1;
+            desk.write_file("data/note/note.txt", b"hello wolf\n").unwrap();
+            desk.files_changed().unwrap();
+            assert_eq!(desk.files_summary().unwrap().1, before + 1);
+            assert_eq!(read(&mut desk, "data/note/note.txt"), b"hello wolf\n");
+            assert!(!desk.is_folder("data/note/note.txt"));
+        }
+
+        #[test]
+        fn ctrl_v_in_wolfterminal_pastes_wolfeditors_clipboard_without_running_it() {
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            type_us(&mut desk, "layout us\r", &mut b.screen);
+            // Nothing copied yet: Ctrl+V adds nothing.
+            ctrl(&mut desk, 0x19, &mut b.screen);
+            type_us(&mut desk, "edit clip.txt\r", &mut b.screen);
+            assert_eq!(desk.focused(), Some(EDITOR_ID));
+            type_us(&mut desk, "echo pasted ok", &mut b.screen);
+            // Shift+Home selects the line; Ctrl+C copies it.
+            desk.key(0xe1, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x4a, &mut b.screen);
+            desk.key(0xe1, false, facts, &mut b.screen).unwrap();
+            ctrl(&mut desk, 0x06, &mut b.screen);
+            ctrl(&mut desk, KEY_S, &mut b.screen);
+            press(&mut desk, ESCAPE_KEY, &mut b.screen);
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            let commands = desk.commands;
+            ctrl(&mut desk, 0x19, &mut b.screen);
+            // The text is on the line, and nothing ran.
+            assert_eq!(desk.commands, commands);
+            assert_eq!(desk.shell.line(), b"echo pasted ok");
+            press(&mut desk, ENTER_KEY, &mut b.screen);
+            let shown: Vec<String> = (0..ROWS).map(|r| row(&desk, r)).collect();
+            assert!(shown.iter().any(|r| r == "pasted ok"), "{shown:?}");
         }
 
         #[test]
@@ -3822,18 +4006,35 @@ pub mod desk {
         struct Shared(std::rc::Rc<std::cell::RefCell<Vec<ProcInfo>>>);
 
         impl Processes for Shared {
-            fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+            fn spawn(&mut self, name: &str, _: &[u8]) -> Result<u64, &'static str> {
                 let mut list = self.0.borrow_mut();
                 PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?;
                 let pid = list.len() as u64 + 1;
                 let name = super::super::desktop_shell::ProcName::new(name);
-                list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
+                list.push(ProcInfo {
+                    pid,
+                    name,
+                    state: ProcState::Ready,
+                    ticks: 0,
+                    syscalls: 0,
+                    frames: 7,
+                    priority: super::super::desktop_shell::Priority::Normal,
+                });
                 Ok(pid)
             }
             fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
                 let mut list = self.0.borrow_mut();
                 let p = list.iter_mut().find(|p| p.pid == pid).ok_or("no such process")?;
                 p.state = ProcState::Ended(super::super::desktop_shell::RunEnd::Killed);
+                Ok(())
+            }
+            fn set_priority(
+                &mut self,
+                pid: u64,
+                priority: super::super::desktop_shell::Priority,
+            ) -> Result<(), &'static str> {
+                let mut list = self.0.borrow_mut();
+                list.iter_mut().find(|p| p.pid == pid).ok_or("no such process")?.priority = priority;
                 Ok(())
             }
             fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
@@ -3846,6 +4047,7 @@ pub mod desk {
                 _: &str,
                 _: &str,
                 _: &mut dyn super::super::desktop_shell::Volume,
+                _: &[u8],
             ) -> Result<u64, &'static str> {
                 Err("no files here")
             }
@@ -3871,7 +4073,16 @@ pub mod desk {
             assert_eq!(rows(&desk).iter().filter(|r| r.starts_with("wolf:~$ run spin")).count(), 1);
             assert!(!rows(&desk).iter().any(|r| r.as_str() == "wolf:~$"));
             assert_eq!(mon_row(&desk, 12), " Processes     1 live, 0 ended");
-            assert_eq!(mon_row(&desk, 13), " >1 spin   ready    0 ticks");
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready      0%  28 KiB");
+            // WolfMonitor shows each process's share of the ticks since the
+            // last sample, and the memory it holds.
+            desk.after_processes(10, &mut b.screen).unwrap();
+            list.borrow_mut()[0].ticks = 15;
+            desk.after_processes(30, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready     75%  28 KiB");
+            list.borrow_mut()[0].ticks = 40;
+            desk.after_processes(55, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 13), " >1 spin   ready    100%  28 KiB");
             // Its output reaches WolfTerminal.
             desk.process_output(b"spinning\n", false).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "spinning"));
@@ -3883,7 +4094,7 @@ pub mod desk {
             let ended = list.borrow()[0];
             assert!(matches!(ended.state, ProcState::Ended(_)));
             desk.process_ended(&ended).unwrap();
-            desk.after_processes(&mut b.screen).unwrap();
+            desk.after_processes(60, &mut b.screen).unwrap();
             assert!(rows(&desk).iter().any(|r| r == "[1] spin was killed"));
             assert_eq!(mon_row(&desk, 12), " Processes     0 live, 1 ended");
             assert_eq!(mon_row(&desk, 13), "");
@@ -3898,9 +4109,34 @@ pub mod desk {
                 alt_tab(&mut desk, &mut b.screen);
             }
             press(&mut desk, DOWN, &mut b.screen);
-            assert_eq!(mon_row(&desk, 13), " >2 hello  ready    0 ticks");
+            assert_eq!(mon_row(&desk, 13), " >2 hello  ready      0%  28 KiB");
             press(&mut desk, K, &mut b.screen);
             assert!(matches!(list.borrow()[1].state, ProcState::Ended(_)));
+            // A foreground process's end stays in WolfTerminal; a
+            // background one's is also a notice in the status bar, until
+            // three seconds of ticks pass.
+            let status = |desk: &Desk<'_>| String::from_utf8_lossy(&desk.status().row_text(1)).trim_end().to_string();
+            let ended = list.borrow()[1];
+            desk.process_ended(&ended).unwrap();
+            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
+            while desk.focused() != Some(TERMINAL_ID) {
+                alt_tab(&mut desk, &mut b.screen);
+            }
+            type_us(&mut desk, "run spin ", &mut b.screen);
+            // "&" is Shift+7 on the US layout.
+            desk.key(0xe1, true, facts, &mut b.screen).unwrap();
+            press(&mut desk, 0x24, &mut b.screen);
+            desk.key(0xe1, false, facts, &mut b.screen).unwrap();
+            type_us(&mut desk, "\r", &mut b.screen);
+            assert_eq!(list.borrow().len(), 3);
+            list.borrow_mut()[2].state = ProcState::Ended(super::super::desktop_shell::RunEnd::Exited(0));
+            let ended = list.borrow()[2];
+            desk.process_ended(&ended).unwrap();
+            assert_eq!(status(&desk), "  Notice  [3] spin exited with status 0");
+            desk.after_processes(60 + NOTICE_TICKS - 1, &mut b.screen).unwrap();
+            assert!(status(&desk).contains("Notice"));
+            desk.after_processes(60 + NOTICE_TICKS, &mut b.screen).unwrap();
+            assert!(status(&desk).starts_with(" Alt-Tab switches windows"), "{}", status(&desk));
         }
     }
 }

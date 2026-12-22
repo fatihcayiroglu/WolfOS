@@ -1,0 +1,602 @@
+//! The file calls Ring 3 programs make on the desktop (ADR-0343).
+//!
+//! A program asks with INT 0x80: OPEN (6: path address, path length),
+//! READ (7: descriptor, buffer address, byte count) and CLOSE (8:
+//! descriptor). `user_app` stops the program's slice with the call
+//! pending; the desktop answers it between slices through `AppFiles`,
+//! which reads WolfFS and touches the program's memory only through
+//! `UserMemory` (page walks over the process's own frames, never a raw
+//! user pointer). Then the program resumes with the answer in RAX.
+//!
+//! Permissions (ADR-0345): a program reads anywhere on the volume, but
+//! writes only in its own folder, `data/NAME/`. CREATE (24: name, length)
+//! opens a new version of one file there, WRITE (25: descriptor, buffer,
+//! count) adds to it, and CLOSE saves the whole file in one WolfFS
+//! transaction, so the old version stays until the new one is complete.
+//! Nothing removes or renames a file. Paths are relative to the volume's
+//! root (to the program's folder for CREATE); `.` and `..` are refused, so
+//! a program cannot name anything outside. Each process has its own
+//! descriptors; a descriptor of another process, or one already closed
+//! (its slot reused), is refused. Errors are negative errno values in
+//! RAX, as in the base ABI.
+
+pub const SYS_OPEN: u64 = 6;
+pub const SYS_READ: u64 = 7;
+pub const SYS_CLOSE: u64 = 8;
+pub const SYS_CREATE: u64 = 24;
+pub const SYS_WRITE: u64 = 25;
+/// The largest file a program writes.
+pub const MAX_WRITE_FILE: usize = 4096;
+/// The folder every program writes in, one folder per program name.
+pub const DATA: &str = "data";
+/// Longest path OPEN takes, in bytes.
+pub const MAX_PATH: usize = 63;
+/// Most bytes one READ returns.
+pub const MAX_READ: usize = 256;
+
+pub const ENOENT: u64 = (-2i64) as u64;
+pub const EIO: u64 = (-5i64) as u64;
+pub const EBADF: u64 = (-9i64) as u64;
+pub const EACCES: u64 = (-13i64) as u64;
+pub const EFAULT: u64 = (-14i64) as u64;
+pub const EISDIR: u64 = (-21i64) as u64;
+pub const EINVAL: u64 = (-22i64) as u64;
+pub const EMFILE: u64 = (-24i64) as u64;
+pub const EFBIG: u64 = (-27i64) as u64;
+pub const ENOSPC: u64 = (-28i64) as u64;
+pub const ENOSYS: u64 = (-38i64) as u64;
+
+/// A process's memory, reached by its own page tables.
+pub trait UserMemory {
+    /// Fill `dst` from user address `addr`; false if any byte is not
+    /// mapped readable for the program.
+    fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool;
+    /// Store `src` at user address `addr`; false, with nothing written,
+    /// if any byte is not mapped writable for the program.
+    fn write(&mut self, addr: u64, src: &[u8]) -> bool;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fail {
+    NotFound,
+    Folder,
+    TooLarge,
+    /// The volume could not be read or written.
+    Io,
+    /// No room left on the volume.
+    Full,
+}
+
+/// Where the files are: the desktop's WolfFS volume.
+pub trait Store {
+    /// The whole file at `path` into `out`; its length.
+    fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail>;
+    /// Make the folder at `path`, if it is not there yet.
+    fn make_folder(&mut self, path: &str) -> Result<(), Fail>;
+    /// Replace or make the file at `path`, in one transaction.
+    fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Fail>;
+}
+
+#[derive(Clone, Copy)]
+struct Open {
+    pid: u64,
+    path: [u8; PATH_BYTES],
+    len: usize,
+    /// Read position, or for a file being written, the bytes so far.
+    offset: usize,
+    generation: u64,
+    /// For a file being written: its buffer.
+    writer: Option<usize>,
+}
+
+impl Open {
+    fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.len]).unwrap_or("")
+    }
+}
+
+/// `data/` + a program name + `/` + a file name.
+pub const PATH_BYTES: usize = 128;
+
+/// A file a program saved, for the desktop to report.
+#[derive(Clone, Copy)]
+pub struct Saved {
+    pub pid: u64,
+    pub bytes: usize,
+    path: [u8; PATH_BYTES],
+    len: usize,
+}
+
+impl Saved {
+    pub fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.len]).unwrap_or("")
+    }
+}
+
+/// Every process's open files, `N` at most in all; `W` of them may be
+/// files being written, each with a buffer of its own.
+pub struct AppFiles<const N: usize, const W: usize> {
+    open: [Option<Open>; N],
+    buffers: [[u8; MAX_WRITE_FILE]; W],
+    /// Which buffers an open file holds.
+    used: [bool; W],
+    generation: u64,
+    saved: Option<Saved>,
+}
+
+impl<const N: usize, const W: usize> AppFiles<N, W> {
+    pub const fn new() -> Self {
+        Self { open: [None; N], buffers: [[0; MAX_WRITE_FILE]; W], used: [false; W], generation: 0, saved: None }
+    }
+
+    /// The file the last CLOSE saved, once.
+    pub fn take_saved(&mut self) -> Option<Saved> {
+        self.saved.take()
+    }
+
+    /// Answer one call of `pid`, the program called `program`. `scratch`
+    /// holds a whole file while it is read.
+    pub fn call(
+        &mut self,
+        pid: u64,
+        program: &str,
+        number: u64,
+        args: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+        scratch: &mut [u8],
+    ) -> u64 {
+        match number {
+            SYS_OPEN => self.open(pid, args, memory, store, scratch),
+            SYS_READ => self.read(pid, args, memory, store, scratch),
+            SYS_CREATE => self.create(pid, program, args, memory),
+            SYS_WRITE => self.write(pid, args, memory),
+            SYS_CLOSE if args[1] == 0 && args[2] == 0 => match self.find(pid, args[0]) {
+                Some(slot) => self.close(slot, store),
+                None => EBADF,
+            },
+            SYS_CLOSE => EINVAL,
+            _ => ENOSYS,
+        }
+    }
+
+    /// Close everything `pid` left open, unsaved; how many.
+    pub fn close_all(&mut self, pid: u64) -> usize {
+        let mut closed = 0;
+        for slot in 0..N {
+            if self.open[slot].is_some_and(|open| open.pid == pid) {
+                self.release(slot);
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Files `pid` has open.
+    #[cfg(test)]
+    pub fn count(&self, pid: u64) -> usize {
+        self.open.iter().flatten().filter(|open| open.pid == pid).count()
+    }
+
+    fn release(&mut self, slot: usize) {
+        if let Some(buffer) = self.open[slot].and_then(|open| open.writer) {
+            self.used[buffer] = false;
+        }
+        self.open[slot] = None;
+    }
+
+    fn close(&mut self, slot: usize, store: &mut dyn Store) -> u64 {
+        let Some(open) = self.open[slot] else { return EBADF };
+        self.release(slot);
+        let Some(buffer) = open.writer else { return 0 };
+        // The program's folder, then the whole file in one transaction.
+        let path = open.path();
+        let folder = &path[..path.rfind('/').unwrap_or(0)];
+        let result = store
+            .make_folder(DATA)
+            .and_then(|()| store.make_folder(folder))
+            .and_then(|()| store.write_file(path, &self.buffers[buffer][..open.offset]));
+        match result {
+            Ok(()) => {
+                self.saved = Some(Saved { pid: open.pid, bytes: open.offset, path: open.path, len: open.len });
+                0
+            }
+            Err(fail) => errno(fail),
+        }
+    }
+
+    fn path_arg(memory: &mut dyn UserMemory, addr: u64, len: u64, out: &mut [u8; MAX_PATH]) -> Result<usize, u64> {
+        let len = len as usize;
+        if len == 0 || len > MAX_PATH {
+            return Err(EINVAL);
+        }
+        if !memory.read(addr, &mut out[..len]) {
+            return Err(EFAULT);
+        }
+        Ok(len)
+    }
+
+    fn add(&mut self, mut open: Open, path: &str) -> u64 {
+        let Some(slot) = self.open.iter().position(Option::is_none) else {
+            if let Some(buffer) = open.writer {
+                self.used[buffer] = false;
+            }
+            return EMFILE;
+        };
+        self.generation += 1;
+        open.generation = self.generation;
+        open.len = path.len();
+        open.path[..path.len()].copy_from_slice(path.as_bytes());
+        self.open[slot] = Some(open);
+        descriptor(slot, self.generation)
+    }
+
+    fn open(
+        &mut self,
+        pid: u64,
+        [addr, len, zero]: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+        scratch: &mut [u8],
+    ) -> u64 {
+        if zero != 0 {
+            return EINVAL;
+        }
+        let mut raw = [0u8; MAX_PATH];
+        let len = match Self::path_arg(memory, addr, len, &mut raw) {
+            Ok(len) => len,
+            Err(errno) => return errno,
+        };
+        let Some(name) = inside(&raw[..len]) else { return EINVAL };
+        if let Err(fail) = store.read_file(name, scratch) {
+            return errno(fail);
+        }
+        let open = Open { pid, path: [0; PATH_BYTES], len: 0, offset: 0, generation: 0, writer: None };
+        self.add(open, name)
+    }
+
+    /// A new version of `data/PROGRAM/NAME`: one file name, no folders.
+    fn create(&mut self, pid: u64, program: &str, [addr, len, zero]: [u64; 3], memory: &mut dyn UserMemory) -> u64 {
+        if zero != 0 {
+            return EINVAL;
+        }
+        let mut raw = [0u8; MAX_PATH];
+        let len = match Self::path_arg(memory, addr, len, &mut raw) {
+            Ok(len) => len,
+            Err(errno) => return errno,
+        };
+        let Some(name) = inside(&raw[..len]) else { return EINVAL };
+        // Only in its own folder: a name with a folder in it is refused.
+        if name.contains('/') || raw.starts_with(b"/") {
+            return EACCES;
+        }
+        if inside(program.as_bytes()).map_or(true, |p| p.contains('/')) {
+            return EACCES;
+        }
+        let mut path = [0u8; PATH_BYTES];
+        let parts = [DATA, "/", program, "/", name];
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total > PATH_BYTES {
+            return EINVAL;
+        }
+        let mut at = 0;
+        for part in parts {
+            path[at..at + part.len()].copy_from_slice(part.as_bytes());
+            at += part.len();
+        }
+        let Some(buffer) = self.used.iter().position(|used| !used) else { return EMFILE };
+        self.used[buffer] = true;
+        let open = Open { pid, path: [0; PATH_BYTES], len: 0, offset: 0, generation: 0, writer: Some(buffer) };
+        self.add(open, core::str::from_utf8(&path[..at]).unwrap_or(""))
+    }
+
+    fn write(&mut self, pid: u64, [fd, addr, count]: [u64; 3], memory: &mut dyn UserMemory) -> u64 {
+        let Some(slot) = self.find(pid, fd) else { return EBADF };
+        let Some(open) = self.open[slot].as_mut() else { return EBADF };
+        let Some(buffer) = open.writer else { return EBADF };
+        let take = (count as usize).min(MAX_READ);
+        if open.offset + take > MAX_WRITE_FILE {
+            return EFBIG;
+        }
+        let mut bytes = [0u8; MAX_READ];
+        if take > 0 && !memory.read(addr, &mut bytes[..take]) {
+            return EFAULT;
+        }
+        self.buffers[buffer][open.offset..open.offset + take].copy_from_slice(&bytes[..take]);
+        open.offset += take;
+        take as u64
+    }
+
+    fn read(
+        &mut self,
+        pid: u64,
+        [fd, addr, count]: [u64; 3],
+        memory: &mut dyn UserMemory,
+        store: &mut dyn Store,
+        scratch: &mut [u8],
+    ) -> u64 {
+        let Some(slot) = self.find(pid, fd) else { return EBADF };
+        let Some(open) = self.open[slot].as_mut() else { return EBADF };
+        if open.writer.is_some() {
+            return EBADF;
+        }
+        let size = match store.read_file(open.path(), scratch) {
+            Ok(size) => size,
+            Err(fail) => return errno(fail),
+        };
+        let start = open.offset.min(size);
+        let take = (count as usize).min(MAX_READ).min(size - start);
+        if take > 0 && !memory.write(addr, &scratch[start..start + take]) {
+            return EFAULT;
+        }
+        open.offset = start + take;
+        take as u64
+    }
+
+    fn find(&self, pid: u64, fd: u64) -> Option<usize> {
+        let slot = (fd & 0xff).checked_sub(1)? as usize;
+        let open = self.open.get(slot)?.as_ref()?;
+        (open.pid == pid && descriptor(slot, open.generation) == fd).then_some(slot)
+    }
+}
+
+/// Slot in the low byte (from 1), the open's generation above it.
+fn descriptor(slot: usize, generation: u64) -> u64 {
+    (generation << 8) | (slot as u64 + 1)
+}
+
+fn errno(fail: Fail) -> u64 {
+    match fail {
+        Fail::NotFound => ENOENT,
+        Fail::Folder => EISDIR,
+        Fail::TooLarge => EFBIG,
+        Fail::Io => EIO,
+        Fail::Full => ENOSPC,
+    }
+}
+
+/// The volume path `bytes` names: UTF-8, an optional leading `/`, no
+/// empty, `.` or `..` part.
+fn inside(bytes: &[u8]) -> Option<&str> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('/').unwrap_or(text);
+    let fine = !text.is_empty()
+        && text.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && !text.chars().any(char::is_control);
+    fine.then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A program's memory: one page at 0x40_0000; only its second half is
+    /// writable.
+    struct Page([u8; 4096]);
+
+    const BASE: u64 = 0x40_0000;
+
+    impl UserMemory for Page {
+        fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+            let Some(at) = addr.checked_sub(BASE).map(|at| at as usize) else { return false };
+            match self.0.get(at..at + dst.len()) {
+                Some(src) => {
+                    dst.copy_from_slice(src);
+                    true
+                }
+                None => false,
+            }
+        }
+        fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+            let Some(at) = addr.checked_sub(BASE).map(|at| at as usize) else { return false };
+            if at < 2048 || at + src.len() > 4096 {
+                return false;
+            }
+            self.0[at..at + src.len()].copy_from_slice(src);
+            true
+        }
+    }
+
+    /// A volume: files by path, folders as a set, and a fault to inject.
+    #[derive(Default)]
+    struct Files {
+        files: BTreeMap<String, Vec<u8>>,
+        folders: Vec<String>,
+        full: bool,
+    }
+
+    impl Files {
+        fn seeded() -> Self {
+            let mut files = Self::default();
+            files.files.insert("hello.txt".into(), b"Hello from WolfFS.\n".to_vec());
+            files.files.insert("docs/big.txt".into(), vec![b'x'; 600]);
+            files.folders.push("docs".into());
+            files
+        }
+    }
+
+    impl Store for Files {
+        fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, Fail> {
+            match path {
+                "huge.bin" => return Err(Fail::TooLarge),
+                "bad.txt" => return Err(Fail::Io),
+                _ => {}
+            }
+            if self.folders.iter().any(|f| f == path) {
+                return Err(Fail::Folder);
+            }
+            let data = self.files.get(path).ok_or(Fail::NotFound)?;
+            out[..data.len()].copy_from_slice(data);
+            Ok(data.len())
+        }
+        fn make_folder(&mut self, path: &str) -> Result<(), Fail> {
+            if !self.folders.iter().any(|f| f == path) {
+                self.folders.push(path.into());
+            }
+            Ok(())
+        }
+        fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), Fail> {
+            if self.full {
+                return Err(Fail::Full);
+            }
+            self.files.insert(path.into(), data.to_vec());
+            Ok(())
+        }
+    }
+
+    fn page_with(path: &str) -> Page {
+        let mut page = Page([0; 4096]);
+        page.0[..path.len()].copy_from_slice(path.as_bytes());
+        page
+    }
+
+    fn call(files: &mut AppFiles<4, 2>, store: &mut Files, pid: u64, number: u64, args: [u64; 3], page: &mut Page) -> u64 {
+        let mut scratch = [0u8; 1024];
+        files.call(pid, "note", number, args, page, store, &mut scratch)
+    }
+
+    #[test]
+    fn a_program_opens_reads_to_the_end_and_closes() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("/hello.txt");
+        let fd = call(&mut files, &mut store, 7, SYS_OPEN, [BASE, 10, 0], &mut page);
+        assert_eq!(fd, descriptor(0, 1));
+        assert_eq!(files.count(7), 1);
+        // Reads land in the buffer, eight bytes at a time here.
+        let buf = BASE + 3000;
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 8], &mut page), 8);
+        assert_eq!(&page.0[3000..3008], b"Hello fr");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 100], &mut page), 11);
+        assert_eq!(&page.0[3000..3011], b"om WolfFS.\n");
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 100], &mut page), 0);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_CLOSE, [fd, 0, 0], &mut page), 0);
+        assert_eq!(files.count(7), 0);
+        assert_eq!(call(&mut files, &mut store, 7, SYS_READ, [fd, buf, 8], &mut page), EBADF);
+        assert!(files.take_saved().is_none());
+    }
+
+    #[test]
+    fn one_read_returns_at_most_max_read_bytes() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("docs/big.txt");
+        let fd = call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 12, 0], &mut page);
+        for want in [MAX_READ, MAX_READ, 600 - 2 * MAX_READ] {
+            assert_eq!(call(&mut files, &mut store, 1, SYS_READ, [fd, BASE + 2048, 1000], &mut page), want as u64);
+        }
+    }
+
+    #[test]
+    fn bad_paths_and_pointers_are_refused() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        for (path, why) in [
+            ("missing.txt", ENOENT),
+            ("docs", EISDIR),
+            ("huge.bin", EFBIG),
+            ("bad.txt", EIO),
+            ("../hello.txt", EINVAL),
+            ("docs/../hello.txt", EINVAL),
+            ("./hello.txt", EINVAL),
+            ("docs//big.txt", EINVAL),
+            ("/", EINVAL),
+        ] {
+            let mut page = page_with(path);
+            assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE, path.len() as u64, 0], &mut page), why, "{path}");
+        }
+        let mut page = page_with("hello.txt");
+        // Length 0, too long, a stray third argument, an unmapped path.
+        assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 0, 0], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE, MAX_PATH as u64 + 1, 0], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 9, 1], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [0x1000, 9, 0], &mut page), EFAULT);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_OPEN, [BASE + 4090, 9, 0], &mut page), EFAULT);
+        // A read into memory the program cannot write moves nothing on.
+        let fd = call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 9, 0], &mut page);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_READ, [fd, BASE + 16, 4], &mut page), EFAULT);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_READ, [fd, BASE + 2048, 5], &mut page), 5);
+        assert_eq!(&page.0[2048..2053], b"Hello");
+        // A file opened for reading takes no writes.
+        assert_eq!(call(&mut files, &mut store, 1, SYS_WRITE, [fd, BASE, 4], &mut page), EBADF);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_CLOSE, [fd, 1, 0], &mut page), EINVAL);
+        assert_eq!(call(&mut files, &mut store, 1, 99, [0, 0, 0], &mut page), ENOSYS);
+    }
+
+    #[test]
+    fn descriptors_belong_to_one_process_and_one_open() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("hello.txt");
+        let first = call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 9, 0], &mut page);
+        let second = call(&mut files, &mut store, 2, SYS_OPEN, [BASE, 9, 0], &mut page);
+        call(&mut files, &mut store, 3, SYS_OPEN, [BASE, 9, 0], &mut page);
+        call(&mut files, &mut store, 3, SYS_OPEN, [BASE, 9, 0], &mut page);
+        assert_eq!(call(&mut files, &mut store, 3, SYS_OPEN, [BASE, 9, 0], &mut page), EMFILE);
+        // Process 2 cannot use or close process 1's descriptor.
+        assert_eq!(call(&mut files, &mut store, 2, SYS_READ, [first, BASE + 2048, 4], &mut page), EBADF);
+        assert_eq!(call(&mut files, &mut store, 2, SYS_CLOSE, [first, 0, 0], &mut page), EBADF);
+        // Closed and reopened, the slot has a new descriptor; the old one
+        // stays refused.
+        assert_eq!(call(&mut files, &mut store, 1, SYS_CLOSE, [first, 0, 0], &mut page), 0);
+        let again = call(&mut files, &mut store, 1, SYS_OPEN, [BASE, 9, 0], &mut page);
+        assert_ne!(again, first);
+        assert_eq!(again & 0xff, first & 0xff);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_READ, [first, BASE + 2048, 4], &mut page), EBADF);
+        // An ended process's files are closed for it.
+        assert_eq!(files.close_all(2), 1);
+        assert_eq!(call(&mut files, &mut store, 2, SYS_READ, [second, BASE + 2048, 4], &mut page), EBADF);
+        assert_eq!(files.count(1), 1);
+    }
+
+    #[test]
+    fn a_program_writes_only_in_its_own_folder_and_close_saves_once() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("note.txt");
+        page.0[100..111].copy_from_slice(b"hello wolf\n");
+        let fd = call(&mut files, &mut store, 5, SYS_CREATE, [BASE, 8, 0], &mut page);
+        assert_eq!(fd & 0xff, 1);
+        assert_eq!(call(&mut files, &mut store, 5, SYS_WRITE, [fd, BASE + 100, 6], &mut page), 6);
+        assert_eq!(call(&mut files, &mut store, 5, SYS_WRITE, [fd, BASE + 106, 5], &mut page), 5);
+        // Nothing reaches the volume before CLOSE, and reads are refused.
+        assert!(!store.files.contains_key("data/note/note.txt"));
+        assert_eq!(call(&mut files, &mut store, 5, SYS_READ, [fd, BASE + 2048, 4], &mut page), EBADF);
+        assert_eq!(call(&mut files, &mut store, 5, SYS_CLOSE, [fd, 0, 0], &mut page), 0);
+        assert_eq!(store.files["data/note/note.txt"], b"hello wolf\n");
+        assert!(store.folders.iter().any(|f| f == "data/note"));
+        let saved = files.take_saved().unwrap();
+        assert_eq!((saved.pid, saved.bytes, saved.path()), (5, 11, "data/note/note.txt"));
+        assert!(files.take_saved().is_none());
+        // It reads back through OPEN like any file.
+        let mut page = page_with("data/note/note.txt");
+        let fd = call(&mut files, &mut store, 5, SYS_OPEN, [BASE, 18, 0], &mut page);
+        assert_eq!(call(&mut files, &mut store, 5, SYS_READ, [fd, BASE + 2048, 64], &mut page), 11);
+        // Names with a folder, or out of it, are refused.
+        for (path, why) in [("docs/x.txt", EACCES), ("/x.txt", EACCES), ("../x.txt", EINVAL), ("..", EINVAL)] {
+            let mut page = page_with(path);
+            assert_eq!(call(&mut files, &mut store, 5, SYS_CREATE, [BASE, path.len() as u64, 0], &mut page), why, "{path}");
+        }
+    }
+
+    #[test]
+    fn writes_are_bounded_and_an_unclosed_file_is_never_saved() {
+        let (mut files, mut store) = (AppFiles::<4, 2>::new(), Files::seeded());
+        let mut page = page_with("big.txt");
+        let fd = call(&mut files, &mut store, 1, SYS_CREATE, [BASE, 7, 0], &mut page);
+        for _ in 0..MAX_WRITE_FILE / MAX_READ {
+            assert_eq!(call(&mut files, &mut store, 1, SYS_WRITE, [fd, BASE, 1000], &mut page), MAX_READ as u64);
+        }
+        assert_eq!(call(&mut files, &mut store, 1, SYS_WRITE, [fd, BASE, 1], &mut page), EFBIG);
+        assert_eq!(call(&mut files, &mut store, 1, SYS_WRITE, [fd, 0x10, 1], &mut page), EFBIG);
+        // Two buffers: a third file being written must wait.
+        let other = call(&mut files, &mut store, 2, SYS_CREATE, [BASE, 7, 0], &mut page);
+        assert_eq!(call(&mut files, &mut store, 3, SYS_CREATE, [BASE, 7, 0], &mut page), EMFILE);
+        assert_eq!(call(&mut files, &mut store, 2, SYS_WRITE, [other, 0x10, 1], &mut page), EFAULT);
+        // A process that ends unclosed saves nothing, and frees its buffer.
+        assert_eq!(files.close_all(1), 1);
+        assert!(!store.files.contains_key("data/note/big.txt"));
+        assert!(call(&mut files, &mut store, 3, SYS_CREATE, [BASE, 7, 0], &mut page) & 0xff != 0);
+        // A full volume refuses the save, and the descriptor is gone.
+        store.full = true;
+        assert_eq!(call(&mut files, &mut store, 2, SYS_CLOSE, [other, 0, 0], &mut page), ENOSPC);
+        assert_eq!(call(&mut files, &mut store, 2, SYS_CLOSE, [other, 0, 0], &mut page), EBADF);
+        assert!(files.take_saved().is_none());
+    }
+}

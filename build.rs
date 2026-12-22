@@ -19,12 +19,14 @@ fn desktop_apps() {
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::create_dir_all(&path).expect("make OUT_DIR");
     println!("cargo:rerun-if-changed=user/hello.ld");
-    for name in ["hello", "fault", "count", "spin"] {
+    println!("cargo:rerun-if-changed=user/sdk/wolfos.inc");
+    for name in ["hello", "fault", "count", "spin", "reader", "note"] {
         let source = format!("user/apps/{name}.S");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));
         let elf = path.join(format!("wolfos-app-{name}.elf"));
-        checked("as", &["--64", "-o", obj.to_str().unwrap(), &source]);
+        // The SDK's include (ADR-0347) is on the include path.
+        checked("as", &["--64", "-I", "user/sdk", "-o", obj.to_str().unwrap(), &source]);
         checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
             "-T", "user/hello.ld", "-o", elf.to_str().unwrap(),
             obj.to_str().unwrap()]);

@@ -13,7 +13,6 @@
 //! The P2 QEMU experiment supplies such a *seven owned frames only*
 //! allowlist and runs BSP-only with interrupts disabled.
 
-pub const PAGE: u64 = 4096;
 pub const MAX_COPY: usize = 256;
 const PRESENT: u64 = 1;
 const WRITE: u64 = 2;

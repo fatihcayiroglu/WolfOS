@@ -15,7 +15,8 @@ pub mod wolffs;
 use crate::wolffs;
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
-use wolffs::{Entry, Error, IoError, NAME_BYTES, Volume};
+pub use wolffs::Error;
+use wolffs::{Entry, IoError, NAME_BYTES, Volume};
 
 /// Bytes per RAM disk block.
 pub const BLOCK: usize = 512;

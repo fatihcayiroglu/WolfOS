@@ -33,8 +33,21 @@ SPIN = ("WOLFOS_APP_EXIT name=spin pid=3 exit=-9 cpl3=1 own_cr3=1 preemptive=1 s
         "frames_freed=7 pmm_no_leak=1")
 SPAWNS = ["WOLFOS_APP_SPAWN name=hello pid=1 frames=7", "WOLFOS_APP_SPAWN name=fault pid=2 frames=7",
           "WOLFOS_APP_SPAWN name=spin pid=3 frames=7", "WOLFOS_APP_SPAWN name=count pid=4 frames=7",
-          "WOLFOS_APP_SPAWN name=hello pid=5 frames=7"]
+          "WOLFOS_APP_SPAWN name=hello pid=5 frames=7", "WOLFOS_APP_SPAWN name=reader pid=6 frames=7",
+          "WOLFOS_APP_SPAWN name=reader pid=7 frames=7", "WOLFOS_APP_SPAWN name=note pid=8 frames=7"]
 FILE = "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560"
+READER_CALLS = 1 + (-(-README // 64) + 1) + README + 5
+READER = (f"WOLFOS_APP_EXIT name=reader pid=6 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls={READER_CALLS} "
+          "ticks=0 frames_freed=7 pmm_no_leak=1")
+CLOSED = "WOLFOS_APP_FILES_CLOSED pid=6 files=1"
+NOTE_CALLS = 1 + (-(-(TODAY + 5) // 64) + 1) + TODAY + 5 + 5
+NOTE = (f"WOLFOS_APP_EXIT name=reader pid=7 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls={NOTE_CALLS} "
+        "ticks=0 frames_freed=7 pmm_no_leak=1")
+NOTE_CLOSED = "WOLFOS_APP_FILES_CLOSED pid=7 files=1"
+PRIORITY = "WOLFOS_APP_PRIORITY pid=3 priority=high"
+SAVED = "WOLFOS_APP_SAVED pid=8 path=data/note/note.txt bytes=11"
+NOTE_EXIT = ("WOLFOS_APP_EXIT name=note pid=8 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=23 ticks=0 "
+             "frames_freed=7 pmm_no_leak=1")
 
 
 def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None, files_line=FILES_LINE):
@@ -114,6 +127,8 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_DESKTOP_COMMAND name=run",
         COUNT,
         "WOLFOS_DESKTOP_COMMAND name=ps",
+        "WOLFOS_APP_PRIORITY pid=3 priority=high",
+        "WOLFOS_DESKTOP_COMMAND name=nice",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         SPIN,
         "WOLFOS_DESKTOP_COMMAND name=install",
@@ -122,6 +137,19 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         "WOLFOS_APP_SPAWN name=hello pid=5 frames=7",
         "WOLFOS_DESKTOP_COMMAND name=run",
         HELLO.replace("pid=1", "pid=5"),
+        "WOLFOS_APP_SPAWN name=reader pid=6 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        CLOSED,
+        READER,
+        "WOLFOS_APP_SPAWN name=reader pid=7 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        NOTE_CLOSED,
+        NOTE,
+        "WOLFOS_APP_SPAWN name=note pid=8 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        SAVED,
+        NOTE_EXIT,
+        "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -537,25 +565,29 @@ class TaskbarEvidenceTests(unittest.TestCase):
 
 class RingThreeAppEvidenceTests(unittest.TestCase):
     def rows(self, **change):
-        rows = {"HELLO": HELLO, "FAULT": FAULT, "FAULT_EXIT": FAULT_EXIT, "COUNT": COUNT, "SPIN": SPIN}
+        rows = {"HELLO": HELLO, "FAULT": FAULT, "FAULT_EXIT": FAULT_EXIT, "COUNT": COUNT, "SPIN": SPIN,
+                "READER": READER, "CLOSED": CLOSED, "NOTE": NOTE, "NOTE_CLOSED": NOTE_CLOSED,
+                "SAVED": SAVED, "NOTE_EXIT": NOTE_EXIT, "PRIORITY": PRIORITY}
         for key, (old, new) in change.items():
             rows[key] = rows[key].replace(old, new)
-        return SPAWNS + [FILE, rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
-                         HELLO.replace("pid=1", "pid=5")]
+        return SPAWNS + [FILE, rows["PRIORITY"], rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
+                         HELLO.replace("pid=1", "pid=5"), rows["CLOSED"], rows["READER"], rows["NOTE_CLOSED"],
+                         rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"]]
 
     def test_every_run_is_required_as_logged(self):
-        self.assertIn("spin killed after 41 ticks", check_apps(self.rows()))
+        self.assertIn("spin killed after 41 ticks", check_apps(self.rows(), README, TODAY + 5))
         full = self.rows()
         for n in range(len(full)):
             with self.assertRaises(ValueError, msg=full[n]):
-                check_apps(full[:n] + full[n + 1:])
+                check_apps(full[:n] + full[n + 1:], README, TODAY + 5)
         with self.assertRaises(ValueError):
-            check_apps(SPAWNS + [FILE, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5")])
+            check_apps(SPAWNS + [FILE, PRIORITY, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5"),
+                                 CLOSED, READER, NOTE_CLOSED, NOTE, SAVED, NOTE_EXIT], README, TODAY + 5)
         for bad in (FILE.replace("bytes=12560", "bytes=0"), FILE.replace("apps/hello.elf", "hello.elf")):
             rows = self.rows()
             rows[rows.index(FILE)] = bad
             with self.assertRaises(ValueError):
-                check_apps(rows)
+                check_apps(rows, README, TODAY + 5)
 
     def test_wrong_counts_leaks_or_kernel_faults_fail(self):
         for key, old, new in (
@@ -567,19 +599,27 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("FAULT", "rip=0x8000401026", "rip=0xffff800000001000"),
             ("COUNT", "exit=0", "exit=1"), ("COUNT", "syscalls=47", "syscalls=46"),
             ("SPIN", "exit=-9", "exit=0"), ("SPIN", "ticks=41", "ticks=0"), ("SPIN", "syscalls=0", "syscalls=1"),
+            ("READER", "exit=0", "exit=5"), ("READER", f"syscalls={READER_CALLS}", f"syscalls={READER_CALLS - 1}"),
+            ("CLOSED", "files=1", "files=0"), ("CLOSED", "pid=6", "pid=5"),
+            ("NOTE", f"syscalls={NOTE_CALLS}", f"syscalls={NOTE_CALLS + 1}"), ("NOTE_CLOSED", "pid=7", "pid=6"),
+            ("SAVED", "bytes=11", "bytes=10"), ("SAVED", "data/note/", "docs/"), ("NOTE_EXIT", "exit=0", "exit=5"),
+            ("NOTE_EXIT", "syscalls=23", "syscalls=22"), ("PRIORITY", "pid=3", "pid=4"),
+            ("PRIORITY", "priority=high", "priority=low"),
         ):
             with self.assertRaises(ValueError, msg=new):
-                check_apps(self.rows(**{key: (old, new)}))
+                check_apps(self.rows(**{key: (old, new)}), README, TODAY + 5)
 
     def test_a_refusal_or_a_wrong_spawn_fails(self):
         with self.assertRaises(ValueError):
-            check_apps(self.rows() + ["WOLFOS_APP_REFUSED name=hello reason=Memory"])
+            check_apps(self.rows() + ["WOLFOS_APP_REFUSED name=hello reason=Memory"], README, TODAY + 5)
         with self.assertRaises(ValueError):
-            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2], SPAWNS[4]] + self.rows()[5:])
+            check_apps([SPAWNS[0], SPAWNS[1], SPAWNS[3], SPAWNS[2], SPAWNS[4], SPAWNS[5], SPAWNS[6], SPAWNS[7]]
+                       + self.rows()[8:],
+                       README, TODAY + 5)
 
     def test_the_process_commands_are_required(self):
         rows = log().split("\r\n")
-        for name in ("run", "ps", "kill", "install"):
+        for name in ("run", "ps", "nice", "kill", "install"):
             at = [i for i, row in enumerate(rows) if row == f"WOLFOS_DESKTOP_COMMAND name={name}"]
             self.assertTrue(at)
             without = "\r\n".join(row for i, row in enumerate(rows) if i != at[0])
