@@ -7,10 +7,15 @@ WolfOS has its own ABI; no Linux, Windows or BSD calls exist.
 
 ## Layout
 
-Link with `user/hello.ld`: one text and one data PT_LOAD, one page each,
-plus a stack page the kernel provides. The kernel's ELF preflight refuses
-anything else. Assemble with `as --64 -I user/sdk` and link with
+Assembly programs link with `user/hello.ld`: one text and one data
+PT_LOAD, one page each, plus a stack page the kernel provides. Assemble
+with `as --64 -I user/sdk` and link with
 `ld -m elf_x86_64 -nostdlib -static -T user/hello.ld`.
+
+C and Rust programs link with `user/sdk/c/wolfos.ld`: text from
+0x401000, then data and BSS on the next page boundary. Segments may span
+pages, up to 30 LOAD pages in all (ADR-0355); the kernel leases exactly
+the frames a program needs and frees them all when it ends.
 
 ## Entry
 
@@ -89,9 +94,22 @@ ends with a window open has it closed for it.
 ## C
 
 `user/sdk/c/` is the C SDK (ADR-0353): `crt0.S`, `wolfos.ld`, `wolfos.h`
-(every call wrapped) and `wolfos.c` (terminal output, `memset`, `memcpy`,
-`memcmp`, `strlen`, `malloc`, `free`). Build with GCC as a freestanding
-compiler, as build.rs does:
+(every call wrapped) and `wolfos.c`:
+
+- memory: `malloc`, `calloc`, `realloc` and `free` over MEM_MAP, small
+  blocks from 8-page arenas, large ones in their own mappings;
+- strings: `memset`, `memcpy`, `memmove`, `memcmp`, `strlen`, `strcmp`,
+  `strncmp`, `strcpy`, `strncpy`, `strcat`, `strchr`, `atoi`, `atol`;
+- output: `snprintf` and `printf` (`%d %i %u %x %p %s %c %%` with `l`,
+  widths, `0` and `-`), `wolf_puts`, `wolf_putc`;
+- time: `wolf_millis`, `wolf_sleep_ms`; folders: `wolf_each_entry`;
+- WolfGFX: `struct gfx_list` with `gfx_reset`, `gfx_clear`, `gfx_rect`,
+  `gfx_line`, `gfx_text`, `gfx_clip` and `gfx_draw`, and
+  `struct wolf_event` for WIN_EVENT records.
+
+`tests/c_sdk/sdk_test.c` runs the runtime on the host against a fake
+`wolf_call` (`make test`). Build with GCC as a freestanding compiler, as
+build.rs does:
 
 ```
 gcc -std=c11 -Os -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
@@ -100,8 +118,27 @@ gcc -std=c11 -Os -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protec
 ld -m elf_x86_64 -nostdlib -static -T user/sdk/c/wolfos.ld -o prog.elf crt0.o prog.o wolfos.o
 ```
 
-No floating point; code and read-only data fit one page, data and BSS
-another. `user/apps/cinfo.c` is an example.
+No floating point. Examples: `user/apps/cinfo.c` (the calls a program
+sees), `user/apps/ls.c` (lists a folder) and `user/apps/plot.c` (a live
+chart in its own window, redrawn on a timer, Space pauses, Q quits).
+
+## Rust
+
+`user/sdk/rust/wolfos.rs` is the `wolfos` crate (ADR-0356), `no_std`:
+`print!`, `println!`, `File`, `each_entry`, `map`, `unmap`, `Window`,
+`Event`, `Gfx`, `Args`, and `entry!(main)` for `_start` and the panic
+handler. Build it and a program as build.rs does:
+
+```
+rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
+    -C code-model=small -C relocation-model=static --crate-type rlib --crate-name wolfos \
+    -o libwolfos.rlib user/sdk/rust/wolfos.rs
+rustc --edition=2024 --target x86_64-unknown-none -C opt-level=s -C panic=abort \
+    -C code-model=small -C relocation-model=static -C link-arg=-Tuser/sdk/c/wolfos.ld \
+    --extern wolfos=libwolfos.rlib -o prog.elf prog.rs
+```
+
+`user/apps/rinfo.rs` is an example.
 
 ## Rules a program lives by
 
@@ -126,5 +163,6 @@ scene with one list and draws boxes where it is clicked. `user/apps/count.S` sle
 `user/apps/pingd.S` and `user/apps/ping.S` are a service on a named port
 and its client (ADR-0351).
 
-Not yet: a Rust runtime, floating point, more than one page per ELF segment,
-sockets, more than two program windows at once.
+Not yet: floating point, Rust's `alloc`, stacks and heaps that grow on a
+fault, programs over 30 pages, sockets, more than two program windows at
+once.

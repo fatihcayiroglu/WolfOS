@@ -1,15 +1,15 @@
 //! WolfOS SDK for desktop programs in Rust (ADR-0356): a `no_std`
 //! runtime over the system call ABI (ADR-0347).
 //!
-//! A program includes this module as `mod wolfos` at its root (with
-//! `#[macro_use]`), defines `fn main(args: Args) -> i32` and calls
-//! `entry!(main)`. Build for `x86_64-unknown-none` with
+//! It is a library crate, `wolfos`: a program says
+//! `#[macro_use] extern crate wolfos;`, defines `fn main(args: Args) -> i32`
+//! and calls `entry!(main)`. Build both for `x86_64-unknown-none` with
 //! `-C code-model=small -C relocation-model=static -C panic=abort` and
 //! link with `user/sdk/c/wolfos.ld` (build.rs does). That target uses no
 //! floating point or vector registers, which the kernel does not keep for
 //! a program.
 
-#![allow(dead_code)]
+#![no_std]
 
 use core::arch::asm;
 
@@ -80,7 +80,7 @@ impl core::fmt::Write for Terminal {
 
 #[macro_export]
 macro_rules! print {
-    ($($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt(&mut $crate::wolfos::Terminal, format_args!($($t)*)); }};
+    ($($t:tt)*) => {{ let _ = core::fmt::Write::write_fmt(&mut $crate::Terminal, format_args!($($t)*)); }};
 }
 #[macro_export]
 macro_rules! println {
@@ -258,12 +258,12 @@ macro_rules! entry {
             start = sym __wolfos_start,
         );
         extern "C" fn __wolfos_start(argc: usize, argv: *const *const u8) -> ! {
-            $crate::wolfos::start(argc, argv, $main)
+            $crate::start(argc, argv, $main)
         }
         #[panic_handler]
         fn panic(info: &core::panic::PanicInfo) -> ! {
             $crate::println!("panic: {}", info.message());
-            $crate::wolfos::exit(101)
+            $crate::exit(101)
         }
     };
 }

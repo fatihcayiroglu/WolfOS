@@ -41,14 +41,23 @@ fn desktop_apps() {
 fn rust_apps(path: &std::path::Path) {
     println!("cargo:rerun-if-changed=user/sdk/rust/wolfos.rs");
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let flags = ["--edition=2024", "--target", "x86_64-unknown-none", "-D", "warnings",
+        "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small",
+        "-C", "relocation-model=static", "-C", "debuginfo=0"];
+    let sdk = path.join("libwolfos.rlib");
+    let mut args = flags.to_vec();
+    args.extend(["--crate-type", "rlib", "--crate-name", "wolfos", "-o", sdk.to_str().unwrap(),
+        "user/sdk/rust/wolfos.rs"]);
+    checked(&rustc, &args);
+    let extern_sdk = format!("wolfos={}", sdk.display());
     for name in ["rinfo"] {
         let source = format!("user/apps/{name}.rs");
         println!("cargo:rerun-if-changed={source}");
         let elf = path.join(format!("wolfos-app-{name}.elf"));
-        checked(&rustc, &["--edition=2024", "--target", "x86_64-unknown-none",
-            "-C", "opt-level=s", "-C", "panic=abort", "-C", "code-model=small",
-            "-C", "relocation-model=static", "-C", "debuginfo=0", "-C", "strip=symbols",
-            "-C", "link-arg=-Tuser/sdk/c/wolfos.ld", "-o", elf.to_str().unwrap(), &source]);
+        let mut args = flags.to_vec();
+        args.extend(["-C", "strip=symbols", "-C", "link-arg=-Tuser/sdk/c/wolfos.ld",
+            "--extern", &extern_sdk, "-o", elf.to_str().unwrap(), &source]);
+        checked(&rustc, &args);
     }
 }
 

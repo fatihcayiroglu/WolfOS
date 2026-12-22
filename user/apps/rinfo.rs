@@ -7,9 +7,8 @@
 #![no_std]
 #![no_main]
 
-#[path = "../sdk/rust/wolfos.rs"]
 #[macro_use]
-mod wolfos;
+extern crate wolfos;
 
 fn main(args: wolfos::Args) -> i32 {
     print!("rinfo: pid {}, args", wolfos::pid());
