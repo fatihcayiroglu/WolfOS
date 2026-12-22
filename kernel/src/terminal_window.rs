@@ -1306,6 +1306,18 @@ pub mod desk {
             self.files.entry(path).is_some_and(|entry| entry.is_dir())
         }
 
+        /// Each entry of the folder at `path` (`""` is the root), as
+        /// WolfFiles lists it: folders first, then files by name; at most
+        /// `wolf_files::MAX_LIST` (ADR-0354).
+        pub fn list_folder(&self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), wolf_files::Error> {
+            let mut entries = [None; wolf_files::MAX_LIST];
+            let n = self.files.folder(path, &mut entries)?;
+            for entry in entries[..n].iter().flatten() {
+                each(entry.name(), entry.is_dir());
+            }
+            Ok(())
+        }
+
         /// A whole file a program saved (ADR-0345), in one transaction.
         pub fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), wolf_files::Error> {
             self.files.write_file(path, data)

@@ -139,6 +139,12 @@ impl app_files::Store for DeskFiles<'_, '_> {
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), app_files::Fail> {
         self.0.write_file(path, data).map_err(fail)
     }
+    fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool)) -> Result<(), app_files::Fail> {
+        self.0.list_folder(path, each).map_err(|error| match error {
+            crate::wolf_files::Error::NotADirectory => app_files::Fail::Folder,
+            other => fail(other),
+        })
+    }
 }
 
 /// The desk's side of a program's window calls (ADR-0349).

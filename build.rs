@@ -31,6 +31,43 @@ fn desktop_apps() {
             "-T", "user/hello.ld", "-o", elf.to_str().unwrap(),
             obj.to_str().unwrap()]);
     }
+    c_apps(&path);
+}
+
+/// Flags every C program and the C runtime are built with (ADR-0353):
+/// freestanding, no floating point or vector registers (the kernel does
+/// not keep them for a program), no hidden calls back into a libc.
+const C_FLAGS: &[&str] = &[
+    "-std=c11", "-Os", "-ffreestanding", "-fno-builtin", "-fno-pic", "-fno-pie",
+    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+    "-fno-tree-loop-distribute-patterns", "-mgeneral-regs-only", "-mno-red-zone",
+    "-Wall", "-Wextra", "-Werror", "-I", "user/sdk/c",
+];
+
+/// The desktop's programs in C, with the SDK's crt0 and runtime.
+fn c_apps(path: &std::path::Path) {
+    for file in ["user/sdk/c/wolfos.ld", "user/sdk/c/wolfos.h", "user/sdk/c/crt0.S", "user/sdk/c/wolfos.c"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    let compile = |source: &str, obj: &PathBuf| {
+        let mut args: Vec<&str> = C_FLAGS.to_vec();
+        args.extend(["-c", source, "-o", obj.to_str().unwrap()]);
+        checked("gcc", &args);
+    };
+    let crt0 = path.join("wolfos-sdk-crt0.o");
+    let runtime = path.join("wolfos-sdk-runtime.o");
+    compile("user/sdk/c/crt0.S", &crt0);
+    compile("user/sdk/c/wolfos.c", &runtime);
+    for name in ["cinfo"] {
+        let source = format!("user/apps/{name}.c");
+        println!("cargo:rerun-if-changed={source}");
+        let obj = path.join(format!("wolfos-app-{name}.o"));
+        let elf = path.join(format!("wolfos-app-{name}.elf"));
+        compile(&source, &obj);
+        checked("ld", &["-m", "elf_x86_64", "-nostdlib", "-static",
+            "-T", "user/sdk/c/wolfos.ld", "-o", elf.to_str().unwrap(),
+            crt0.to_str().unwrap(), obj.to_str().unwrap(), runtime.to_str().unwrap()]);
+    }
 }
 
 fn nm_symbol(output: &str, name: &str) -> u64 {

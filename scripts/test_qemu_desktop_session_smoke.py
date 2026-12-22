@@ -37,7 +37,7 @@ SPAWNS = ["WOLFOS_APP_SPAWN name=hello pid=1 frames=7", "WOLFOS_APP_SPAWN name=f
           "WOLFOS_APP_SPAWN name=reader pid=7 frames=7", "WOLFOS_APP_SPAWN name=note pid=8 frames=7",
           "WOLFOS_APP_SPAWN name=paint pid=9 frames=7", "WOLFOS_APP_SPAWN name=paint pid=10 frames=7",
           "WOLFOS_APP_SPAWN name=heap pid=11 frames=7", "WOLFOS_APP_SPAWN name=pingd pid=12 frames=7",
-          "WOLFOS_APP_SPAWN name=ping pid=13 frames=7"]
+          "WOLFOS_APP_SPAWN name=ping pid=13 frames=7", "WOLFOS_APP_SPAWN name=cinfo pid=14 frames=7"]
 FILE = "WOLFOS_APP_FILE path=apps/hello.elf bytes=12560"
 READER_CALLS = 1 + (-(-README // 64) + 1) + README + 5
 READER = (f"WOLFOS_APP_EXIT name=reader pid=6 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls={READER_CALLS} "
@@ -67,6 +67,8 @@ PINGD_EXIT = ("WOLFOS_APP_EXIT name=pingd pid=12 exit=0 cpl3=1 own_cr3=1 preempt
 PORTS_CLOSED = "WOLFOS_APP_PORTS_CLOSED pid=13 ports=1"
 PING_EXIT = ("WOLFOS_APP_EXIT name=ping pid=13 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=10 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
+CINFO_EXIT = ("WOLFOS_APP_EXIT name=cinfo pid=14 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=120 ticks=0 "
+              "frames_freed=7 pmm_no_leak=1")
 HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptive=1 syscalls=22 ticks=0 "
              "frames_freed=7 pmm_no_leak=1")
 
@@ -204,6 +206,9 @@ def log(*, ready_line=READY_LINE, events=None, input_line=INPUT_LINE, tail=None,
         PINGD_EXIT,
         PORTS_CLOSED,
         PING_EXIT,
+        "WOLFOS_APP_SPAWN name=cinfo pid=14 frames=7",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        CINFO_EXIT,
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     rows.append(input_line)
@@ -625,7 +630,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                 "PAINT_WINDOW": PAINT_WINDOW, "PAINT_EXIT": PAINT_EXIT, "PAINT_WINDOW_2": PAINT_WINDOW_2,
                 "PAINT_CLOSED": PAINT_CLOSED, "PAINT_KILLED": PAINT_KILLED, "HEAP_FREED": HEAP_FREED,
                 "HEAP_EXIT": HEAP_EXIT, "PINGD_EXIT": PINGD_EXIT, "PORTS_CLOSED": PORTS_CLOSED,
-                "PING_EXIT": PING_EXIT}
+                "PING_EXIT": PING_EXIT, "CINFO_EXIT": CINFO_EXIT}
         for key, (old, new) in change.items():
             rows[key] = rows[key].replace(old, new)
         return SPAWNS + [FILE, rows["PRIORITY"], rows["HELLO"], rows["FAULT"], rows["FAULT_EXIT"], rows["COUNT"], rows["SPIN"],
@@ -633,7 +638,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
                          rows["NOTE"], rows["SAVED"], rows["NOTE_EXIT"], rows["PAINT_FILE"], rows["PAINT_WINDOW"],
                          rows["PAINT_EXIT"], PAINT_FILE, rows["PAINT_WINDOW_2"], rows["PAINT_CLOSED"], rows["PAINT_KILLED"],
                          rows["HEAP_FREED"], rows["HEAP_EXIT"], rows["PINGD_EXIT"], rows["PORTS_CLOSED"],
-                         rows["PING_EXIT"]]
+                         rows["PING_EXIT"], rows["CINFO_EXIT"]]
 
     def test_every_run_is_required_as_logged(self):
         self.assertIn("spin killed after 41 ticks", check_apps(self.rows(), README, TODAY + 5))
@@ -645,7 +650,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             check_apps(SPAWNS + [FILE, PRIORITY, HELLO, FAULT_EXIT, FAULT, COUNT, SPIN, HELLO.replace("pid=1", "pid=5"),
                                  CLOSED, READER, NOTE_CLOSED, NOTE, SAVED, NOTE_EXIT, PAINT_FILE, PAINT_WINDOW,
                                  PAINT_EXIT, PAINT_FILE, PAINT_WINDOW_2, PAINT_CLOSED, PAINT_KILLED, HEAP_FREED,
-                                 HEAP_EXIT, PINGD_EXIT, PORTS_CLOSED, PING_EXIT], README, TODAY + 5)
+                                 HEAP_EXIT, PINGD_EXIT, PORTS_CLOSED, PING_EXIT, CINFO_EXIT], README, TODAY + 5)
         for bad in (FILE.replace("bytes=12560", "bytes=0"), FILE.replace("apps/hello.elf", "hello.elf")):
             rows = self.rows()
             rows[rows.index(FILE)] = bad
@@ -677,6 +682,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("PINGD_EXIT", "exit=0", "exit=2"), ("PINGD_EXIT", "syscalls=5", "syscalls=4"),
             ("PING_EXIT", "exit=0", "exit=4"), ("PING_EXIT", "syscalls=10", "syscalls=9"),
             ("PORTS_CLOSED", "ports=1", "ports=0"), ("PORTS_CLOSED", "pid=13", "pid=12"),
+            ("CINFO_EXIT", "exit=0", "exit=7"), ("CINFO_EXIT", "syscalls=120", "syscalls=43"),
         ):
             with self.assertRaises(ValueError, msg=new):
                 check_apps(self.rows(**{key: (old, new)}), README, TODAY + 5)

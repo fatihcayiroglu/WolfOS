@@ -56,7 +56,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 10] = [
+pub static PROGRAMS: [(&str, &str); 11] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -67,10 +67,11 @@ pub static PROGRAMS: [(&str, &str); 10] = [
     ("heap", "maps, protects and unmaps memory"),
     ("pingd", "answers on the port named ping"),
     ("ping", "asks pingd for a pong"),
+    ("cinfo", "the first program in C"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 10] = [
+static IMAGES: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -81,6 +82,7 @@ static IMAGES: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-heap.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-pingd.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-ping.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cinfo.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -1017,6 +1019,7 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
         }
         app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE | app_files::SYS_CREATE | app_files::SYS_WRITE
+        | app_files::SYS_SEEK | app_files::SYS_LIST
         | win_calls::SYS_WIN_CREATE..=win_calls::SYS_WIN_DESTROY
         | user_heap::SYS_MEM_MAP..=user_heap::SYS_MEM_PROTECT
         | ipc_ports::SYS_PORT_CREATE..=ipc_ports::SYS_PORT_CLOSE => {
