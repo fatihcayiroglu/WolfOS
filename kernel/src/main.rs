@@ -277,6 +277,9 @@ mod wolf_editor;
 // Ring 3 applications started from WolfShell (ADR-0340).
 #[cfg(wolfos_desktop)]
 mod user_app;
+// The file calls desktop programs make (ADR-0343).
+#[cfg(wolfos_desktop)]
+mod app_files;
 // A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342).
 #[cfg(wolfos_desktop)]
 mod ata_pio;
@@ -607,7 +610,7 @@ mod user_syscall_entry;
 mod user_syscall_smoke;
 #[cfg(any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))]
 mod user_elf_run_smoke;
-#[cfg(any(any(feature = "user-copy-smoke", feature = "user-file-io-smoke"), feature = "user-vfs-smoke"))]
+#[cfg(any(any(feature = "user-copy-smoke", feature = "user-file-io-smoke"), feature = "user-vfs-smoke", wolfos_desktop))]
 mod user_copy;
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
 mod user_file_io;

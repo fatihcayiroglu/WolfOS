@@ -162,7 +162,9 @@ FILE_COMMANDS = (
 )
 
 # `run hello`, `run fault`, `run spin &`, `run count`, `ps` and `kill 3`
-# typed in the terminal (ADR-0340, ADR-0341). "&" is Shift+7 on the US layout.
+# typed in the terminal (ADR-0340, ADR-0341), then `install hello`,
+# `run apps/hello.elf` and `run reader` (ADR-0343). "&" is Shift+7 on the
+# US layout.
 AMP = "shift-7"
 RUN_COMMANDS = (
     ("r", "u", "n", "spc", "h", "e", "l", "l", "o", "ret"),
@@ -173,6 +175,7 @@ RUN_COMMANDS = (
     ("k", "i", "l", "l", "spc", "3", "ret"),
     ("i", "n", "s", "t", "a", "l", "l", "spc", "h", "e", "l", "l", "o", "ret"),
     ("r", "u", "n", "spc", "a", "p", "p", "s", "slash", "h", "e", "l", "l", "o", "dot", "e", "l", "f", "ret"),
+    ("r", "u", "n", "spc", "r", "e", "a", "d", "e", "r", "ret"),
 )
 # What the programs print (user/apps/*.S): one PUTC call a byte.
 HELLO_TEXT = "Hello from a Ring 3 WolfOS app!\n"
@@ -180,7 +183,8 @@ FAULT_TEXT = "Reading kernel memory from Ring 3...\n"
 COUNT_TEXT = "".join(f"count {i}\n" for i in range(1, 6))
 # System calls each run makes: hello ID + ADD + PUTC each byte + EXIT;
 # fault PUTC each byte, then its page fault; count GETPID + PUTC each
-# byte + 5 SLEEPs + EXIT; spin none.
+# byte + 5 SLEEPs + EXIT; spin none; reader OPEN, a READ per 64 bytes
+# and one at the end, PUTC each byte, CLOSE, two OPENs, a READ, EXIT.
 RUNS = (
     ("hello", 1, 0, len(HELLO_TEXT) + 3),
     ("fault", 2, -1, len(FAULT_TEXT)),
@@ -188,19 +192,29 @@ RUNS = (
     ("spin", 3, -9, 0),
     ("hello", 5, 0, len(HELLO_TEXT) + 3),
 )
+# reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=7 pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin) pid=(\d+) frames=7")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader) pid=(\d+) frames=7")
 APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/hello\.elf bytes=(\d+)")
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
 
 
-def check_apps(rows: list[str]) -> str:
+def reader_run(readme: int) -> tuple[str, int, int, int]:
+    """reader's exit: pid 6, status 0, and its system calls for a
+    `readme`-byte docs/readme.txt."""
+    reads = -(-readme // 64) + 1
+    return ("reader", 6, 0, 1 + reads + readme + 1 + 1 + 1 + 1 + 1)
+
+
+def check_apps(rows: list[str], readme: int) -> str:
     """The Ring 3 runs: hello exits 0, fault is stopped by a user page
-    fault, count finishes while spin runs, and spin is killed after it was
-    preempted at least once."""
+    fault, count finishes while spin runs, spin is killed after it was
+    preempted at least once, hello runs from WolfFS, and reader reads
+    docs/readme.txt through the file calls and leaves one file for the
+    desktop to close."""
     if any(row.startswith("WOLFOS_APP_REFUSED") for row in rows):
         raise ValueError("a Ring 3 program was refused")
     spawns = [APP_SPAWN.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_SPAWN ")]
@@ -209,12 +223,13 @@ def check_apps(rows: list[str]) -> str:
     files = [APP_FILE.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_FILE ")]
     if len(files) != 1 or not files[0] or not 0 < int(files[0].group(1)) < 32768:
         raise ValueError(f"expected hello loaded once from apps/hello.elf, got {files}")
-    expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5")]
+    expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"), ("reader", "6")]
     if not all(spawns) or [m.groups() for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
-    if len(exits) != len(RUNS) or not all(exits) or len(faults) != 1 or not faults[0]:
-        raise ValueError(f"expected {len(RUNS)} well-formed exits and one fault, got {exits} {faults}")
-    for match, (name, pid, code, calls) in zip(exits, RUNS):
+    runs = RUNS + (reader_run(readme),)
+    if len(exits) != len(runs) or not all(exits) or len(faults) != 1 or not faults[0]:
+        raise ValueError(f"expected {len(runs)} well-formed exits and one fault, got {exits} {faults}")
+    for match, (name, pid, code, calls) in zip(exits, runs):
         if match.groups()[:4] != (name, str(pid), str(code), str(calls)):
             raise ValueError(f"{name} run wrong: {match.group(0)}")
     if int(exits[3].group(5)) < 1:
@@ -225,11 +240,16 @@ def check_apps(rows: list[str]) -> str:
     code = int(error, 16)
     if pid != "2" or code & 0x4 == 0 or code & 0x2 or int(rip, 16) >= 1 << 47:
         raise ValueError(f"fault was not a CPL3 read fault: {faults[0].group(0)}")
+    closed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_FILES_CLOSED ")]
+    reader_exit = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=reader ")]
+    if [rows[i] for i in closed] != ["WOLFOS_APP_FILES_CLOSED pid=6 files=1"] or closed[0] > reader_exit[0]:
+        raise ValueError(f"expected reader's one open file closed for it, got {[rows[i] for i in closed]}")
     order = [i for i, row in enumerate(rows) if row.startswith(("WOLFOS_APP_FAULT", "WOLFOS_APP_EXIT name=fault"))]
     if not rows[order[0]].startswith("WOLFOS_APP_FAULT"):
         raise ValueError("the fault line must come before fault's exit")
     return (f"hello exited 0, fault stopped by #PF, count finished while spin ran, "
-            f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, 7 frames freed each")
+            f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, "
+            f"reader read docs/readme.txt through file calls, 7 frames freed each")
 
 
 # What the smoke types into WolfEditor before saving notes/today.txt.
@@ -439,9 +459,10 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=install",
         "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=run",
+        "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
-    apps = check_apps(rows)
+    apps = check_apps(rows, readme)
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
     others = [m for m in marks if not m.startswith("WOLFOS_DESKTOP_INPUT ")]
     if others != expected:
@@ -959,6 +980,10 @@ def main() -> int:
             qmp.keys(*RUN_COMMANDS[7])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=hello pid=5 ", deadline, start=begin)
             print("PASS: hello ran again, loaded as an ELF file from WolfFS")
+            begin = len(output)
+            qmp.keys(*RUN_COMMANDS[8])
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=reader ", deadline, start=begin)
+            print("PASS: reader read docs/readme.txt through OPEN, READ and CLOSE")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

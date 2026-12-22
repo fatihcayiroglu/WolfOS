@@ -1550,6 +1550,8 @@ test:
 	$(OUT)/process_lifecycle_tests
 	rustc --edition=2024 --test kernel/src/user_copy.rs -o $(OUT)/user_copy_tests
 	$(OUT)/user_copy_tests
+	rustc --edition=2024 --test kernel/src/app_files.rs -o $(OUT)/app_files_tests
+	$(OUT)/app_files_tests
 	rustc --edition=2024 --test tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
 	$(OUT)/user_file_io_contract_tests
 	rustc --edition=2024 --test tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests

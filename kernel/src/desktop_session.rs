@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, ata_pio, ps2_irq, ps2_mouse, serial, user_app};
+use crate::{acpi_walk, app_files, ata_pio, ps2_irq, ps2_mouse, serial, user_app};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -107,7 +107,26 @@ fn info(info: &user_app::Info) -> ProcInfo {
     ProcInfo { pid: info.pid, name: info.name, state, ticks: info.ticks, syscalls: info.syscalls, frames }
 }
 
-/// An ELF file read for `run FILE.elf`; zero at boot (.bss).
+/// Every program's open files: 8 at most in all.
+static mut APP_FILES: app_files::AppFiles<8> = app_files::AppFiles::new();
+
+/// WolfFiles' volume, as program file calls read it.
+struct DeskFiles<'d, 'a>(&'d mut Desk<'a>);
+
+impl app_files::Store for DeskFiles<'_, '_> {
+    fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, app_files::Fail> {
+        use crate::wolf_files::Error;
+        self.0.read_file(path, out).map_err(|error| match error {
+            Error::NotFound | Error::NotADirectory | Error::BadName | Error::TooDeep => app_files::Fail::NotFound,
+            Error::IsADirectory => app_files::Fail::Folder,
+            Error::BufferTooSmall => app_files::Fail::TooLarge,
+            _ => app_files::Fail::Io,
+        })
+    }
+}
+
+/// An ELF file read for `run FILE.elf`, or a whole file a program reads;
+/// zero at boot (.bss).
 static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
 /// The largest ELF file `run` loads.
 const ELF_FILE_BYTES: usize = 32 * 1024;
@@ -163,11 +182,32 @@ impl Processes for KernelProcs {
 #[inline(never)]
 fn pump(desk: &mut Desk<'_>) -> bool {
     let mut changed = false;
+    // Calls programs made for the desktop (ADR-0343), answered before
+    // their next slice.
+    while let Some(request) = user_app::request() {
+        // SAFETY: boot CPU only; the buffer is used only while one call
+        // or one `run FILE.elf` is served, never both at once.
+        let scratch = unsafe { &mut *(&raw mut ELF_FILE) };
+        // SAFETY: as above, the boot CPU alone serves calls.
+        let files = unsafe { &mut *(&raw mut APP_FILES) };
+        let value = user_app::user_memory(request.pid, |memory| {
+            files.call(request.pid, request.number, request.args, memory, &mut DeskFiles(desk), scratch)
+        });
+        if user_app::answer(request.pid, value).is_err() {
+            break;
+        }
+    }
     user_app::drain(|event| {
         changed = true;
         let result = match event {
             user_app::Drained::Output(bytes, dropped) => desk.process_output(bytes, dropped),
             user_app::Drained::Ended(p) => {
+                // SAFETY: the boot CPU alone serves calls; what the process left
+                // open is closed before its exit is reported.
+                let closed = unsafe { (*(&raw mut APP_FILES)).close_all(p.pid) };
+                if closed > 0 {
+                    serial::write_fmt(format_args!("WOLFOS_APP_FILES_CLOSED pid={} files={closed}\n", p.pid));
+                }
                 if let user_app::State::Ended(user_app::Exit::Fault { vector, error, rip }) = p.state {
                     serial::write_fmt(format_args!(
                         "WOLFOS_APP_FAULT name={} pid={} vector={vector} error={error:#x} rip={rip:#x} cpl=3\n",

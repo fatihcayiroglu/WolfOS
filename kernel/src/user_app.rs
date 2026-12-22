@@ -18,8 +18,12 @@
 //! registers as a saved context registered with its owner. An ended or
 //! killed process is retired and all its frames go back to the PMM.
 //!
-//! Limits: boot CPU only (no SMP placement yet), no priorities, programs
-//! only from the kernel image, output is a byte stream to the desktop.
+//! Programs read files of the desktop's volume with OPEN, READ and CLOSE:
+//! the call stops the slice and the desktop answers it between slices
+//! (`app_files`, ADR-0343).
+//!
+//! Limits: boot CPU only (no SMP placement yet), no priorities, output is
+//! a byte stream to the desktop, files are read-only.
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
@@ -32,6 +36,7 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::Phase,
+    app_files,
     desktop_shell::ProcName,
     elf64_page_image::{self, PAGE_SIZE},
     elf_launch_transaction::{ElfLaunch, Reserved},
@@ -40,24 +45,27 @@ use crate::{
     saved_context_retirement::ContextTicket,
     user_elf_launch_layout::plan_bounded_with_budget,
     user_elf_page_tables::{OwnedLeafPage, TableBuffers},
+    user_copy,
     user_ring_entry::{self, Ring3Entry},
     user_syscall_abi::{self, InterruptReturn, Outcome, SavedGprs, UserSyscallFrame},
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 4] = [
+pub static PROGRAMS: [(&str, &str); 5] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
     ("spin", "loops forever without system calls"),
+    ("reader", "prints docs/readme.txt via file calls"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 4] = [
+static IMAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.elf")),
 ];
 
 /// Processes that can exist at once.
@@ -84,6 +92,16 @@ pub const TIMER_VECTOR: u8 = 0x20;
 pub const OUTPUT: usize = 256;
 /// Longest sleep one call may ask for, in ticks.
 const MAX_SLEEP: u64 = 1000;
+
+/// A call the desktop answers between slices (ADR-0343): the process
+/// waits with its registers saved until `answer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub pid: u64,
+    pub number: u64,
+    /// RDI, RSI, RDX.
+    pub args: [u64; 3],
+}
 
 /// System calls beyond the base ABI (`user_syscall_abi`).
 pub const SYS_YIELD: u64 = 20;
@@ -170,6 +188,8 @@ struct Proc {
     len: usize,
     /// Output was dropped because the desktop had not taken it yet.
     dropped: bool,
+    /// A call waiting for the desktop's answer.
+    request: Option<Request>,
 }
 
 /// Why a slice ended, set by the trap that ended it.
@@ -178,6 +198,8 @@ enum Leave {
     Preempted,
     Yield,
     Sleep(u64),
+    /// A call for the desktop (ADR-0343).
+    Request,
     Exit(Exit),
 }
 
@@ -195,6 +217,8 @@ struct Table {
     leave: Option<Leave>,
     /// The tick the running slice started at.
     entered: u64,
+    /// The HHDM offset the launches used.
+    hhdm: u64,
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -212,6 +236,7 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     resume: 0,
     leave: None,
     entered: 0,
+    hhdm: 0,
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -497,6 +522,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
     }
     let t = table();
     t.boot_cr3 = boot_cr3;
+    t.hhdm = hhdm;
     t.user_cs = u64::from(user_cs);
     t.user_ss = u64::from(user_ss);
     Ok(Proc {
@@ -525,6 +551,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
         output: [0; OUTPUT],
         len: 0,
         dropped: false,
+        request: None,
     })
 }
 
@@ -540,16 +567,20 @@ unsafe fn load_cr3(root: u64) {
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags)) };
 }
 
-/// Whether `step` would run anything now.
-pub fn runnable() -> bool {
-    let now = ticks();
-    without_interrupts(|| {
-        table().slots.iter().flatten().any(|p| match p.info.state {
+/// Whether `proc` may run a slice at tick `now`.
+fn ready(proc: &Proc, now: u64) -> bool {
+    proc.request.is_none()
+        && match proc.info.state {
             State::Ready => true,
             State::Sleeping(until) => until <= now,
             State::Ended(_) => false,
-        })
-    })
+        }
+}
+
+/// Whether `step` would run anything now.
+pub fn runnable() -> bool {
+    let now = ticks();
+    without_interrupts(|| table().slots.iter().flatten().any(|p| ready(p, now)))
 }
 
 /// Run one time slice of the next runnable process. False if none is.
@@ -558,13 +589,10 @@ pub fn step() -> bool {
     x86_64::instructions::interrupts::disable();
     let now = ticks();
     let t = table();
-    let Some(index) = (0..MAX).map(|i| (t.next + i) % MAX).find(|&i| {
-        t.slots[i].as_ref().is_some_and(|p| match p.info.state {
-            State::Ready => true,
-            State::Sleeping(until) => until <= now,
-            State::Ended(_) => false,
-        })
-    }) else {
+    let Some(index) = (0..MAX)
+        .map(|i| (t.next + i) % MAX)
+        .find(|&i| t.slots[i].as_ref().is_some_and(|p| ready(p, now)))
+    else {
         return false;
     };
     t.next = (index + 1) % MAX;
@@ -628,7 +656,7 @@ pub fn step() -> bool {
     }
     match leave {
         Leave::Exit(exit) => return end(index, exit),
-        Leave::Preempted | Leave::Yield | Leave::Sleep(_) => match owner.register_saved_context(0) {
+        Leave::Preempted | Leave::Yield | Leave::Sleep(_) | Leave::Request => match owner.register_saved_context(0) {
             Ok(context) => proc.context = Some(context),
             Err(_) => return end(index, Exit::BadFrame),
         },
@@ -681,6 +709,109 @@ pub fn kill(pid: u64) -> Result<(), Error> {
         end(index, Exit::Killed);
         Ok(())
     })
+}
+
+/// The first call waiting for the desktop, if any.
+pub fn request() -> Option<Request> {
+    without_interrupts(|| {
+        table().slots.iter().flatten().find_map(|p| {
+            p.request.filter(|_| !matches!(p.info.state, State::Ended(_)) && p.context.is_some())
+        })
+    })
+}
+
+/// Answer `pid`'s waiting call with `value` in RAX; it runs again.
+pub fn answer(pid: u64, value: u64) -> Result<(), Error> {
+    without_interrupts(|| {
+        let proc = live(pid).ok_or(Error::NoSuchProcess)?;
+        proc.request.take().ok_or(Error::NoSuchProcess)?;
+        proc.frame.registers.rax = value;
+        Ok(())
+    })
+}
+
+/// A process that has not ended.
+fn live(pid: u64) -> Option<&'static mut Proc> {
+    table().slots.iter_mut().flatten().find(|p| p.info.pid == pid && !matches!(p.info.state, State::Ended(_)))
+}
+
+/// Copy between the desktop and the memory of `pid`, which waits on a
+/// call. Every page-table entry and byte is reached through the HHDM and
+/// only in the process's own leased frames: its four tables for the walk,
+/// its text, data and stack pages for the bytes (ADR-0343).
+pub fn user_memory(pid: u64, f: impl FnOnce(&mut dyn app_files::UserMemory) -> u64) -> u64 {
+    without_interrupts(|| {
+        let hhdm = table().hhdm;
+        let Some(proc) = live(pid).filter(|p| p.request.is_some()) else { return app_files::EFAULT };
+        let Some(owner) = proc.owner.as_ref() else { return app_files::EFAULT };
+        let leased = owner.leased_frames();
+        if leased.len() != FRAMES || leased[0] != proc.root || hhdm == 0 {
+            return app_files::EFAULT;
+        }
+        let mut frames = [0u64; FRAMES];
+        frames.copy_from_slice(leased);
+        f(&mut UserPages { root: proc.root, frames, hhdm })
+    })
+}
+
+struct UserPages {
+    root: u64,
+    frames: [u64; FRAMES],
+    hhdm: u64,
+}
+
+impl UserPages {
+    fn table_entry(&self, physical: u64) -> Option<u64> {
+        if !self.frames[..TABLES].contains(&(physical & !(PAGE - 1))) || physical & 7 != 0 {
+            return None;
+        }
+        // SAFETY: an entry inside one of the process's own page tables,
+        // mapped by the HHDM; it waits on a call, so nothing changes them.
+        Some(unsafe { core::ptr::read_volatile((self.hhdm + physical) as *const u64) })
+    }
+
+    fn data(&self, physical: u64) -> Option<*mut u8> {
+        self.frames[TABLES..]
+            .contains(&(physical & !(PAGE - 1)))
+            .then_some((self.hhdm + physical) as *mut u8)
+    }
+}
+
+impl app_files::UserMemory for UserPages {
+    fn read(&mut self, addr: u64, dst: &mut [u8]) -> bool {
+        let this = &*self;
+        user_copy::copy_from(
+            this.root,
+            addr,
+            dst,
+            |entry| this.table_entry(entry),
+            // SAFETY: a byte of one of the process's own leaf frames.
+            |physical| this.data(physical).map(|byte| unsafe { core::ptr::read_volatile(byte) }),
+        )
+        .is_ok()
+    }
+
+    fn write(&mut self, addr: u64, src: &[u8]) -> bool {
+        let this = &*self;
+        user_copy::copy_to(
+            this.root,
+            addr,
+            src,
+            |entry| this.table_entry(entry),
+            |physical, value| {
+                let byte = this.data(physical)?;
+                // SAFETY: a byte of one of the process's own leaf frames,
+                // which the walk found user-writable.
+                unsafe {
+                    if let Some(value) = value {
+                        core::ptr::write_volatile(byte, value);
+                    }
+                    Some(core::ptr::read_volatile(byte))
+                }
+            },
+        )
+        .is_ok()
+    }
 }
 
 /// Every process, in slot order.
@@ -774,6 +905,11 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(raw: *mut UserSyscallFrame) -> *
             registers.rax = 0;
             proc.frame = *frame;
             leave(if number == SYS_SLEEP { Leave::Sleep(self::ticks() + ticks) } else { Leave::Yield })
+        }
+        app_files::SYS_OPEN | app_files::SYS_READ | app_files::SYS_CLOSE => {
+            proc.request = Some(Request { pid: proc.info.pid, number, args: [arg0, arg1, registers.rdx] });
+            proc.frame = *frame;
+            leave(Leave::Request)
         }
         SYS_GETPID | SYS_TICKS => {
             registers.rax = if arg0 != 0 || arg1 != 0 {

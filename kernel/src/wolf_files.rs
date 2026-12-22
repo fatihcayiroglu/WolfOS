@@ -15,7 +15,8 @@ pub mod wolffs;
 use crate::wolffs;
 pub use wolffs::PATH_BYTES;
 pub use wolffs::Disk;
-use wolffs::{Entry, Error, IoError, NAME_BYTES, Volume};
+pub use wolffs::Error;
+use wolffs::{Entry, IoError, NAME_BYTES, Volume};
 
 /// Bytes per RAM disk block.
 pub const BLOCK: usize = 512;
@@ -1143,6 +1144,26 @@ mod tests {
         let mut out = vec![0u8; 4096];
         let n = files.text(50, 16, &mut out).unwrap();
         String::from_utf8(out[..n].to_vec()).unwrap()
+    }
+
+    #[test]
+    fn a_12_kib_program_installs_after_a_session_of_edits_and_folders_are_not_counted() {
+        // What the desktop QEMU smoke does before `install hello`.
+        let mut files = started();
+        files.write_file("settings.conf", b"layout=us\nspeed=2\n").unwrap();
+        files.write_file("notes/today.txt", b"Try WolfFiles from the taskbar or the launcher.\nwolf ").unwrap();
+        files.remove("hello.txt").unwrap();
+        files.make_folder("box").unwrap();
+        files.copy_file("notes/today.txt", "box/today.txt").unwrap();
+        assert_eq!(files.summary().unwrap().1, 5);
+        files.make_folder("apps").unwrap();
+        assert_eq!(files.summary().unwrap().1, 5);
+        let program: Vec<u8> = (0..12560u32).map(|i| i as u8).collect();
+        files.write_file("apps/hello.elf", &program).unwrap();
+        assert_eq!(files.summary().unwrap().1, 6);
+        let mut back = vec![0u8; 16384];
+        assert_eq!(files.read_file("apps/hello.elf", &mut back).unwrap(), program.len());
+        assert_eq!(&back[..program.len()], &program[..]);
     }
 
     #[test]

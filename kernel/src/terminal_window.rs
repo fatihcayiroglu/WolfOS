@@ -1190,6 +1190,11 @@ pub mod desk {
             self.spare = Some(disk);
         }
 
+        /// A whole file, for a program's READ call (ADR-0343).
+        pub fn read_file(&mut self, path: &str, out: &mut [u8]) -> Result<usize, wolf_files::Error> {
+            self.files.read_file(path, out)
+        }
+
         /// Whether WolfFiles' volume is on a persistent disk.
         pub fn files_on_disk(&self) -> bool {
             self.files.on_disk()
@@ -3487,7 +3492,7 @@ pub mod desk {
 
         fn read(desk: &mut Desk<'_>, path: &str) -> Vec<u8> {
             let mut out = vec![0u8; 8192];
-            let n = desk.files.read_file(path, &mut out).unwrap();
+            let n = desk.read_file(path, &mut out).unwrap();
             out.truncate(n);
             out
         }
