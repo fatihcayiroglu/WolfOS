@@ -10,6 +10,7 @@
 //   4 PUTC, 9 EXIT_STATUS.
 
 .intel_syntax noprefix
+.include "wolfos.inc"
 .section .text
 .global _start
 _start:
@@ -30,7 +31,7 @@ length:
 chosen:
     sub rsp, 64
     // fd = OPEN(the file)
-    mov eax, 6
+    mov eax, SYS_OPEN
     mov rdi, r14
     mov esi, r15d
     xor edx, edx
@@ -40,7 +41,7 @@ chosen:
     mov r12, rax
 
 next:
-    mov eax, 7
+    mov eax, SYS_READ
     mov rdi, r12
     mov rsi, rsp
     mov edx, 64
@@ -52,7 +53,7 @@ next:
     xor ebx, ebx
 print:
     movzx edi, byte ptr [rsp + rbx]
-    mov eax, 4
+    mov eax, SYS_PUTC
     xor esi, esi
     int 0x80
     inc rbx
@@ -61,7 +62,7 @@ print:
     jmp next
 
 done:
-    mov eax, 8
+    mov eax, SYS_CLOSE
     mov rdi, r12
     xor esi, esi
     xor edx, edx
@@ -70,16 +71,16 @@ done:
     jnz fail3
 
     // A path out of the volume is refused.
-    mov eax, 6
+    mov eax, SYS_OPEN
     lea rdi, [rip + outside]
     mov esi, 12
     xor edx, edx
     int 0x80
-    cmp rax, -22
+    cmp rax, EINVAL
     jne fail4
 
     // A read into kernel memory is refused, and the file stays open.
-    mov eax, 6
+    mov eax, SYS_OPEN
     lea rdi, [rip + readme]
     mov esi, 15
     xor edx, edx
@@ -87,18 +88,14 @@ done:
     test rax, rax
     js fail5
     mov rdi, rax
-    mov eax, 7
+    mov eax, SYS_READ
     movabs rsi, 0xffff800000000000
     mov edx, 8
     int 0x80
-    cmp rax, -14
+    cmp rax, EFAULT
     jne fail5
 
-    mov eax, 9
-    xor edi, edi
-    xor esi, esi
-    int 0x80
-    ud2
+    wolf_exit 0
 
 fail1:
     mov edi, 1
@@ -115,7 +112,7 @@ fail4:
 fail5:
     mov edi, 5
 quit:
-    mov eax, 9
+    mov eax, SYS_EXIT_STATUS
     xor esi, esi
     int 0x80
     ud2

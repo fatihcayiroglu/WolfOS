@@ -9,6 +9,7 @@
 //   6 OPEN(path, len), 7 READ(fd, buffer, count), 4 PUTC, 9 EXIT_STATUS.
 
 .intel_syntax noprefix
+.include "wolfos.inc"
 .section .text
 .global _start
 _start:
@@ -18,7 +19,7 @@ _start:
     jb fail1
 
     // fd = CREATE("note.txt")
-    mov eax, 24
+    mov eax, SYS_CREATE
     lea rdi, [rip + name]
     mov esi, 8
     xor edx, edx
@@ -37,7 +38,7 @@ measure:
     inc ebp
     jmp measure
 put:
-    mov eax, 25
+    mov eax, SYS_WRITE
     mov rdi, r14
     mov rsi, r15
     mov edx, ebp
@@ -50,7 +51,7 @@ put:
     jb separate
     lea rsi, [rip + newline]
 separate:
-    mov eax, 25
+    mov eax, SYS_WRITE
     mov rdi, r14
     mov edx, 1
     int 0x80
@@ -60,7 +61,7 @@ separate:
     jb word
 
     // CLOSE saves the file.
-    mov eax, 8
+    mov eax, SYS_CLOSE
     mov rdi, r14
     xor esi, esi
     xor edx, edx
@@ -69,16 +70,16 @@ separate:
     jnz fail4
 
     // Outside its own folder: refused.
-    mov eax, 24
+    mov eax, SYS_CREATE
     lea rdi, [rip + elsewhere]
     mov esi, 10
     xor edx, edx
     int 0x80
-    cmp rax, -13
+    cmp rax, EACCES
     jne fail5
 
     // Read it back and print it.
-    mov eax, 6
+    mov eax, SYS_OPEN
     lea rdi, [rip + saved]
     mov esi, 18
     xor edx, edx
@@ -88,7 +89,7 @@ separate:
     mov r14, rax
     sub rsp, 64
 again:
-    mov eax, 7
+    mov eax, SYS_READ
     mov rdi, r14
     mov rsi, rsp
     mov edx, 64
@@ -100,7 +101,7 @@ again:
     xor ebx, ebx
 print:
     movzx edi, byte ptr [rsp + rbx]
-    mov eax, 4
+    mov eax, SYS_PUTC
     xor esi, esi
     int 0x80
     inc rbx
@@ -108,7 +109,7 @@ print:
     jb print
     jmp again
 finished:
-    mov eax, 8
+    mov eax, SYS_CLOSE
     mov rdi, r14
     xor esi, esi
     xor edx, edx
@@ -116,11 +117,7 @@ finished:
     test rax, rax
     jnz fail6
 
-    mov eax, 9
-    xor edi, edi
-    xor esi, esi
-    int 0x80
-    ud2
+    wolf_exit 0
 
 fail1:
     mov edi, 1
@@ -140,7 +137,7 @@ fail5:
 fail6:
     mov edi, 6
 quit:
-    mov eax, 9
+    mov eax, SYS_EXIT_STATUS
     xor esi, esi
     int 0x80
     ud2
