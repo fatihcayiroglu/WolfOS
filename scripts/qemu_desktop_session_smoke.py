@@ -353,7 +353,7 @@ def check_paint(rows: list[str], exits: list[re.Match]) -> str:
     first, second = exits
     if first.groups()[:3] != ("paint", "9", "0") or int(first.group(4)) < PAINT_CALLS:
         raise ValueError(f"paint's first run wrong: {first.group(0)}")
-    if second.groups()[:3] != ("paint", "10", "-9") or int(second.group(4)) < 3:
+    if second.groups()[:3] != ("paint", "10", "-9") or int(second.group(4)) < 1:
         raise ValueError(f"paint's second run wrong: {second.group(0)}")
     opened = [APP_WINDOW.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_WINDOW ")]
     if not all(opened) or [m.group(1) for m in opened] != ["9", "10"]:

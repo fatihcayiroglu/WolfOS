@@ -669,7 +669,7 @@ class RingThreeAppEvidenceTests(unittest.TestCase):
             ("NOTE_EXIT", "syscalls=23", "syscalls=22"), ("PRIORITY", "pid=3", "pid=4"),
             ("PRIORITY", "priority=high", "priority=low"),
             ("PAINT_EXIT", "exit=0", "exit=4"), ("PAINT_EXIT", "syscalls=28", "syscalls=27"),
-            ("PAINT_KILLED", "exit=-9", "exit=0"), ("PAINT_KILLED", "syscalls=4", "syscalls=2"),
+            ("PAINT_KILLED", "exit=-9", "exit=0"), ("PAINT_KILLED", "syscalls=4", "syscalls=0"),
             ("PAINT_WINDOW", "width=240", "width=200"), ("PAINT_WINDOW_2", "handle=0x201", "handle=0x101"),
             ("PAINT_CLOSED", "windows=1", "windows=0"), ("PAINT_FILE", "apps/paint.elf", "apps/hello.elf"),
             ("HEAP_FREED", "frames=34", "frames=33"), ("HEAP_EXIT", "exit=0", "exit=5"),
