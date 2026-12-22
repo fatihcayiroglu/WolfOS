@@ -45,7 +45,7 @@ use crate::{
     saved_context_retirement::ContextTicket,
     user_elf_launch_layout::plan_bounded_with_budget,
     user_elf_page_tables::{OwnedLeafPage, TableBuffers},
-    user_copy,
+    user_args, user_copy,
     user_ring_entry::{self, Ring3Entry},
     user_syscall_abi::{self, InterruptReturn, Outcome, SavedGprs, UserSyscallFrame},
 };
@@ -56,7 +56,7 @@ pub static PROGRAMS: [(&str, &str); 5] = [
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
     ("spin", "loops forever without system calls"),
-    ("reader", "prints docs/readme.txt via file calls"),
+    ("reader", "prints a file: reader [PATH]"),
 ];
 
 /// Their ELF images, in the same order.
@@ -133,6 +133,7 @@ pub enum Error {
     Admission,
     Publish,
     NoSuchProcess,
+    Args,
 }
 
 impl Error {
@@ -148,6 +149,7 @@ impl Error {
             Error::Admission => "the final image audit failed",
             Error::Publish => "its address space could not be published",
             Error::NoSuchProcess => "no such process",
+            Error::Args => "too many or too long arguments",
         }
     }
 }
@@ -397,12 +399,13 @@ pub fn image(name: &str) -> Option<&'static [u8]> {
 
 /// Start `image` (a built-in program's, or an ELF file's bytes) as a new
 /// process called `name`; it runs in later slices. The image is only
-/// read during the launch, so it may be a reused buffer.
-pub fn spawn(name: &str, image: &[u8], hhdm: u64) -> Result<u64, Error> {
+/// read during the launch, so it may be a reused buffer. `args` are its
+/// arguments, each NUL-terminated (`user_args`, ADR-0344).
+pub fn spawn(name: &str, image: &[u8], hhdm: u64, args: &[u8]) -> Result<u64, Error> {
     without_interrupts(|| {
         let t = table();
         let free = t.slots.iter().position(Option::is_none).ok_or(Error::Full)?;
-        let proc = launch(ProcName::new(name), image, hhdm)?;
+        let proc = launch(ProcName::new(name), image, hhdm, args)?;
         let pid = proc.info.pid;
         t.slots[free] = Some(proc);
         Ok(pid)
@@ -413,7 +416,7 @@ fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(f)
 }
 
-fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
+fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, Error> {
     if hhdm == 0 || !interrupts::verify_ring3_preconditions() {
         return Err(Error::NotReady);
     }
@@ -488,18 +491,27 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
         && kernel_half_shadow::audit_kernel_half(source, root, slot, user_entry, &frames) == graft
         && root[256..].iter().all(|entry| entry & USER == 0)
         && root[..256].iter().filter(|entry| **entry != 0).count() == 1;
+    // The audited zero stack page gets the name and arguments at its top.
+    let start = if admitted {
+        user_args::place(page(hhdm, frames[FRAMES - 1]), tx.recipe().stack_page(), name.as_str().as_bytes(), args)
+    } else {
+        None
+    };
+    let Some(start) = start else {
+        let error = if admitted { Error::Args } else { Error::Admission };
+        return Err(rolled_back(tx.abort(), error));
+    };
     let (user_cs, user_ss, rsp0) = interrupts::ring3_cpu_state();
     let rip = tx.recipe().entry();
-    let user_top = tx.recipe().stack_page() + PAGE;
     let contract = user_ring_entry::validate_interruptible(Ring3Entry {
         rip,
-        user_rsp: user_top,
+        user_rsp: start.rsp,
         kernel_rsp0: rsp0,
         user_cs,
         user_ss,
         rflags: USER_RFLAGS,
     });
-    if !admitted || contract.is_err() {
+    if contract.is_err() {
         return Err(rolled_back(tx.abort(), Error::Admission));
     }
 
@@ -538,12 +550,12 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64) -> Result<Proc, Error> {
         owner: Some(owner),
         root: frames[0],
         frame: UserSyscallFrame {
-            registers: SavedGprs::default(),
+            registers: SavedGprs { rdi: start.argc, rsi: start.argv, ..SavedGprs::default() },
             hardware: InterruptReturn {
                 rip,
                 cs: u64::from(user_cs),
                 rflags: USER_RFLAGS,
-                rsp: user_top,
+                rsp: start.rsp,
                 ss: u64::from(user_ss),
             },
         },

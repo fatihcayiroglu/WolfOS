@@ -1,10 +1,11 @@
 // WolfOS desktop application "reader" (ADR-0343).
 //
-// Reads docs/readme.txt from the desktop's WolfFS volume through the
-// file calls and prints it, 64 bytes at a time. Then it checks two
-// refusals: a path that leaves the volume gets -EINVAL, and a read into
-// kernel memory gets -EFAULT. It exits leaving that second file open, for
-// the desktop to close. Exit status: 0, or the step that went wrong.
+// Reads a file from the desktop's WolfFS volume through the file calls
+// and prints it, 64 bytes at a time: its first argument, or
+// docs/readme.txt without one (`run reader notes/today.txt`, ADR-0344).
+// Then it checks two refusals: a path that leaves the volume gets
+// -EINVAL, and a read into kernel memory gets -EFAULT. It exits leaving
+// that second file open, for the desktop to close. Exit status: 0, or the step that went wrong.
 //   6 OPEN(path, len), 7 READ(fd, buffer, count), 8 CLOSE(fd),
 //   4 PUTC, 9 EXIT_STATUS.
 
@@ -12,11 +13,26 @@
 .section .text
 .global _start
 _start:
+    // RDI = argc, RSI = argv (ADR-0344): a first argument names the file.
+    lea r14, [rip + readme]
+    mov r15d, 15
+    cmp rdi, 2
+    jb chosen
+    mov r14, [rsi + 8]
+    xor r15d, r15d
+length:
+    cmp byte ptr [r14 + r15], 0
+    je chosen
+    inc r15d
+    cmp r15d, 63
+    jbe length
+    jmp fail1
+chosen:
     sub rsp, 64
-    // fd = OPEN("docs/readme.txt")
+    // fd = OPEN(the file)
     mov eax, 6
-    lea rdi, [rip + readme]
-    mov esi, 15
+    mov rdi, r14
+    mov esi, r15d
     xor edx, edx
     int 0x80
     test rax, rax

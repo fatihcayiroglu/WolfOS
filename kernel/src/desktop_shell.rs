@@ -137,10 +137,11 @@ pub struct ProcInfo {
 
 /// The kernel's processes, as the shell and the desk use them.
 pub trait Processes {
-    /// Start the named built-in program; its pid.
-    fn spawn(&mut self, name: &str) -> Result<u64, &'static str>;
+    /// Start the named built-in program; its pid. `args` are its
+    /// arguments, each ended by a NUL.
+    fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str>;
     /// Start the ELF file at `path` on `volume`, named `name`.
-    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str>;
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str>;
     /// A built-in program's ELF image, for `install`.
     fn image(&self, name: &str) -> Option<&'static [u8]>;
     fn kill(&mut self, pid: u64) -> Result<(), &'static str>;
@@ -152,10 +153,10 @@ pub trait Processes {
 pub struct NoProcesses;
 
 impl Processes for NoProcesses {
-    fn spawn(&mut self, _: &str) -> Result<u64, &'static str> {
+    fn spawn(&mut self, _: &str, _: &[u8]) -> Result<u64, &'static str> {
         Err("no processes on this desktop")
     }
-    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume) -> Result<u64, &'static str> {
+    fn spawn_file(&mut self, _: &str, _: &str, _: &mut dyn Volume, _: &[u8]) -> Result<u64, &'static str> {
         Err("no processes on this desktop")
     }
     fn image(&self, _: &str) -> Option<&'static [u8]> {
@@ -678,21 +679,30 @@ impl Shell {
         if background {
             name = trim(&name[..name.len() - 1]);
         }
-        let (name, quoted) = unquote(name);
-        // An ELF file on the volume: its name without folder or ".elf"; a
-        // path with spaces is quoted.
-        let file = name.ends_with(b".elf") && (quoted || !name.contains(&b' '));
+        // The program, then its arguments, each passed with a NUL after
+        // it; quotes keep spaces in one word.
+        let mut parts = words(name);
+        let name = parts.next().unwrap_or(b"");
+        let mut args = [0u8; LINE];
+        let mut len = 0;
+        for word in parts {
+            args[len..len + word.len()].copy_from_slice(word);
+            len += word.len() + 1;
+        }
+        let args = &args[..len];
+        // An ELF file on the volume: its name without folder or ".elf".
+        let file = name.ends_with(b".elf");
         let started = if file {
             match self.resolve(name) {
                 Some(path) => {
                     let stem = path.name().strip_suffix(".elf").unwrap_or(path.name());
                     let stem = if stem.is_empty() { "elf" } else { stem };
-                    procs.spawn_file(stem, path.as_str(), volume).map(|pid| (pid, ProcName::new(stem)))
+                    procs.spawn_file(stem, path.as_str(), volume, args).map(|pid| (pid, ProcName::new(stem)))
                 }
                 None => Err("path too long"),
             }
         } else if let Some((known, _)) = self.programs.iter().find(|(known, _)| known.as_bytes() == name) {
-            procs.spawn(known).map(|pid| (pid, ProcName::new(known)))
+            procs.spawn(known, args).map(|pid| (pid, ProcName::new(known)))
         } else {
             reply.put(b"no program named ");
             reply.put(printable(name));
@@ -2158,16 +2168,19 @@ mod tests {
         list: Vec<ProcInfo>,
         next: u64,
         refuse: Option<&'static str>,
+        /// The arguments each spawn was given.
+        args: Vec<Vec<u8>>,
     }
 
     impl Fake {
         fn new() -> Self {
-            Self { list: Vec::new(), next: 1, refuse: None }
+            Self { list: Vec::new(), next: 1, refuse: None, args: Vec::new() }
         }
     }
 
     impl Processes for Fake {
-        fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+        fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
+            self.args.push(args.to_vec());
             if let Some(why) = self.refuse {
                 return Err(why);
             }
@@ -2177,13 +2190,13 @@ mod tests {
             self.list.push(ProcInfo { pid, name, state: ProcState::Ready, ticks: 0, syscalls: 0, frames: 7 });
             Ok(pid)
         }
-        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+        fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str> {
             let mut buf = [0u8; 64];
             let n = volume.read(path, &mut buf).map_err(|_| "cannot read the file")?;
             if !buf[..n].starts_with(b"\x7fELF") {
                 return Err("not an ELF file");
             }
-            self.spawn(name)
+            self.spawn(name, args)
         }
         fn image(&self, name: &str) -> Option<&'static [u8]> {
             (name == "hello").then_some(&b"\x7fELF hello"[..])
@@ -2233,7 +2246,8 @@ mod tests {
         let mut shell = Shell::new();
         shell.set_programs(PROGRAMS);
         let mut procs = Fake::new();
-        for text_line in ["run hell", "run hello2", "run hello spin", "run ../hello", "run &"] {
+        // ("run hello spin" is hello with the argument spin since ADR-0344.)
+        for text_line in ["run hell", "run hello2", "run ../hello", "run &"] {
             let reply = line(&mut shell, &mut procs, text_line);
             assert_eq!((reply.ran, reply.action), (Some("run"), Action::None), "{text_line}");
             assert!(text(&reply).contains("no program named"), "{text_line}");
@@ -2451,12 +2465,17 @@ mod tests {
         disk.copy("apps/hello.elf", "my app.elf").unwrap();
         let shown = cmd(&mut shell, &mut procs, &mut disk, "run \"my app.elf\" &");
         assert!(shown.contains("[3] my app started"), "{shown}");
-        assert!(cmd(&mut shell, &mut procs, &mut disk, "run my app.elf").contains("no program named my app.elf"));
+        assert!(cmd(&mut shell, &mut procs, &mut disk, "run my app.elf").contains("no program named my;"));
+        // Words after the program are its arguments, quotes keeping
+        // spaces; each reaches the process with a NUL after it.
+        cmd(&mut shell, &mut procs, &mut disk, "run greet.elf docs/a.txt \"two words\" &");
+        assert_eq!(procs.args.last().unwrap(), b"docs/a.txt\0two words\0");
+        assert_eq!(procs.args[0], b"");
         // Missing or non-ELF files are refused, and nothing starts.
         disk.write("notes.elf", b"just text").unwrap();
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run notes.elf").contains("run: not an ELF file"));
         assert!(cmd(&mut shell, &mut procs, &mut disk, "run missing.elf").contains("run: cannot read the file"));
-        assert_eq!(procs.list.len(), 3);
+        assert_eq!(procs.list.len(), 4);
         // Foreground from a file waits like a program does.
         let reply = shell.input_with(b"run greet.elf\r", facts, &mut disk, &mut procs);
         assert_eq!(reply.action, Action::Wait);

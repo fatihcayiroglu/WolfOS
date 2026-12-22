@@ -280,6 +280,9 @@ mod user_app;
 // The file calls desktop programs make (ADR-0343).
 #[cfg(wolfos_desktop)]
 mod app_files;
+// A desktop program's argc and argv on its stack (ADR-0344).
+#[cfg(wolfos_desktop)]
+mod user_args;
 // A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342).
 #[cfg(wolfos_desktop)]
 mod ata_pio;

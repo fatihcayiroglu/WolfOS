@@ -132,8 +132,8 @@ static mut ELF_FILE: [u8; ELF_FILE_BYTES] = [0; ELF_FILE_BYTES];
 const ELF_FILE_BYTES: usize = 32 * 1024;
 
 impl KernelProcs {
-    fn start(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
-        match user_app::spawn(name, image, HHDM.load(Ordering::Acquire)) {
+    fn start(&mut self, name: &str, image: &[u8], args: &[u8]) -> Result<u64, &'static str> {
+        match user_app::spawn(name, image, HHDM.load(Ordering::Acquire), args) {
             Ok(pid) => {
                 serial::write_fmt(format_args!("WOLFOS_APP_SPAWN name={name} pid={pid} frames={}\n", user_app::FRAMES));
                 Ok(pid)
@@ -147,11 +147,11 @@ impl KernelProcs {
 }
 
 impl Processes for KernelProcs {
-    fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+    fn spawn(&mut self, name: &str, args: &[u8]) -> Result<u64, &'static str> {
         let image = user_app::image(name).ok_or("no such program")?;
-        self.start(name, image)
+        self.start(name, image, args)
     }
-    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume) -> Result<u64, &'static str> {
+    fn spawn_file(&mut self, name: &str, path: &str, volume: &mut dyn Volume, args: &[u8]) -> Result<u64, &'static str> {
         // SAFETY: boot CPU only, and only here; the launch reads the bytes
         // before this returns, so the buffer is free again afterwards.
         let buffer = unsafe { &mut *(&raw mut ELF_FILE) };
@@ -160,7 +160,7 @@ impl Processes for KernelProcs {
             return Err("the file is larger than 32 KiB");
         }
         serial::write_fmt(format_args!("WOLFOS_APP_FILE path={path} bytes={n}\n"));
-        self.start(name, &buffer[..n])
+        self.start(name, &buffer[..n], args)
     }
     fn image(&self, name: &str) -> Option<&'static [u8]> {
         user_app::image(name)

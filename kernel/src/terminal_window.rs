@@ -3934,7 +3934,7 @@ pub mod desk {
         struct Shared(std::rc::Rc<std::cell::RefCell<Vec<ProcInfo>>>);
 
         impl Processes for Shared {
-            fn spawn(&mut self, name: &str) -> Result<u64, &'static str> {
+            fn spawn(&mut self, name: &str, _: &[u8]) -> Result<u64, &'static str> {
                 let mut list = self.0.borrow_mut();
                 PROGS.iter().find(|(n, _)| *n == name).ok_or("no such program")?;
                 let pid = list.len() as u64 + 1;
@@ -3958,6 +3958,7 @@ pub mod desk {
                 _: &str,
                 _: &str,
                 _: &mut dyn super::super::desktop_shell::Volume,
+                _: &[u8],
             ) -> Result<u64, &'static str> {
                 Err("no files here")
             }
