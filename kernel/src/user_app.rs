@@ -56,23 +56,25 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 6] = [
+pub static PROGRAMS: [(&str, &str); 7] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
     ("spin", "loops forever without system calls"),
     ("reader", "prints a file: reader [PATH]"),
     ("note", "saves its words in data/note"),
+    ("paint", "draws in a window of its own"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 6] = [
+static IMAGES: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-spin.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-reader.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-note.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-paint.elf")),
 ];
 
 /// Processes that can exist at once.

@@ -52,6 +52,12 @@ mouse, never writing to serial:
    the 100 Hz PIT preempts spin; `ps` lists it and `kill` ends it, with
    its frames returned (ADR-0341); `install hello` writes the program to
    apps/hello.elf on WolfFS and `run apps/hello.elf` loads it from there;
+   `install paint` and `run apps/paint.elf` load a Ring 3 program from
+   WolfFS that opens a window of its own (ADR-0349) and draws its scene
+   with a WolfGFX command list (ADR-0348): B draws a blue box (a
+   screendump must show it) and Q closes the window; the program exits 0.
+   Run again in the background, Alt-Tab back to the terminal and `kill`
+   end it, and the desktop closes the window it left behind;
 9. types `poweroff` and Enter: the input counts must balance (every IRQ
    acknowledged, nothing dropped or lost) and QEMU must stop with one
    guest-shutdown.
@@ -183,6 +189,25 @@ RUN_COMMANDS = (
     # Typed after `ps`, while spin runs (ADR-0346).
     ("n", "i", "c", "e", "spc", "3", "spc", "h", "i", "g", "h", "ret"),
 )
+# `install paint`, `run apps/paint.elf`, `run apps/paint.elf &` and
+# `kill 10` (ADR-0349).
+PAINT_ELF = ("a", "p", "p", "s", "slash", "p", "a", "i", "n", "t", "dot", "e", "l", "f")
+PAINT_COMMANDS = (
+    ("i", "n", "s", "t", "a", "l", "l", "spc", "p", "a", "i", "n", "t", "ret"),
+    ("r", "u", "n", "spc") + PAINT_ELF + ("ret",),
+    ("r", "u", "n", "spc") + PAINT_ELF + ("spc", AMP, "ret"),
+    ("k", "i", "l", "l", "spc", "1", "0", "ret"),
+)
+# paint's window (user/apps/paint.S): 240x160, its box colour and its
+# title strip, as RGB.
+PAINT_WINDOW = "WOLFOS_APP_WINDOW pid={pid} handle={handle} width=240 height=160 title=Paint"
+PAINT_BLUE = (0x2A, 0x6F, 0xDB)
+PAINT_STRIP = (0x2B, 0x32, 0x45)
+# paint's first run, at the least: CREATE, DRAW, the FOCUS event, B down,
+# its box, B up, Q down, DESTROY, a PUTC per byte of its line, EXIT. A
+# wait that runs out adds a call each time.
+PAINT_TEXT = "paint drew 1 boxes\n"
+PAINT_CALLS = 8 + len(PAINT_TEXT) + 1
 # note's run: CREATE, a WRITE per word and one after it, CLOSE, the
 # refused CREATE, OPEN, a READ with the text and one at the end, PUTC each
 # byte, CLOSE, EXIT.
@@ -206,11 +231,12 @@ RUNS = (
 )
 # reader's run depends on docs/readme.txt's seeded size: see reader_run().
 APP_EXIT = re.compile(
-    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
+    r"WOLFOS_APP_EXIT name=(hello|fault|count|spin|reader|note|paint) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
     r"syscalls=(\d+) ticks=(\d+) frames_freed=7 pmm_no_leak=1"
 )
-APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note) pid=(\d+) frames=7")
-APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/hello\.elf bytes=(\d+)")
+APP_SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(hello|fault|count|spin|reader|note|paint) pid=(\d+) frames=7")
+APP_FILE = re.compile(r"WOLFOS_APP_FILE path=apps/(hello|paint)\.elf bytes=(\d+)")
+APP_WINDOW = re.compile(r"WOLFOS_APP_WINDOW pid=(\d+) handle=(0x[0-9a-f]+) width=240 height=160 title=Paint")
 APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0x([0-9a-f]+) rip=0x([0-9a-f]+) cpl=3")
 
 
@@ -235,18 +261,20 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     exits = [APP_EXIT.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_EXIT ")]
     faults = [APP_FAULT.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_FAULT ")]
     files = [APP_FILE.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_FILE ")]
-    if len(files) != 1 or not files[0] or not 0 < int(files[0].group(1)) < 32768:
-        raise ValueError(f"expected hello loaded once from apps/hello.elf, got {files}")
+    if (len(files) != 3 or not all(files) or [m.group(1) for m in files] != ["hello", "paint", "paint"]
+            or not all(0 < int(m.group(2)) < 32768 for m in files)):
+        raise ValueError(f"expected hello loaded once from apps/hello.elf, then paint twice, got {files}")
     expected_spawns = [("hello", "1"), ("fault", "2"), ("spin", "3"), ("count", "4"), ("hello", "5"),
-                       ("reader", "6"), ("reader", "7"), ("note", "8")]
+                       ("reader", "6"), ("reader", "7"), ("note", "8"), ("paint", "9"), ("paint", "10")]
     if not all(spawns) or [m.groups() for m in spawns] != expected_spawns:
         raise ValueError(f"spawns wrong: {[m and m.group(0) for m in spawns]}")
     runs = RUNS + (reader_run(6, readme), reader_run(7, today), NOTE_RUN)
-    if len(exits) != len(runs) or not all(exits) or len(faults) != 1 or not faults[0]:
-        raise ValueError(f"expected {len(runs)} well-formed exits and one fault, got {exits} {faults}")
+    if len(exits) != len(runs) + 2 or not all(exits) or len(faults) != 1 or not faults[0]:
+        raise ValueError(f"expected {len(runs) + 2} well-formed exits and one fault, got {exits} {faults}")
     for match, (name, pid, code, calls) in zip(exits, runs):
         if match.groups()[:4] != (name, str(pid), str(code), str(calls)):
             raise ValueError(f"{name} run wrong: {match.group(0)}")
+    windows = check_paint(rows, exits[-2:])
     if int(exits[3].group(5)) < 1:
         raise ValueError("spin was never preempted by the clock")
     pid, error, rip = faults[0].groups()
@@ -272,8 +300,42 @@ def check_apps(rows: list[str], readme: int, today: int) -> str:
     return (f"hello exited 0, fault stopped by #PF, count finished while spin ran, "
             f"spin killed after {exits[3].group(5)} ticks, hello ran again from WolfFS, "
             f"reader read docs/readme.txt and its argument notes/today.txt through file calls, "
-            f"note saved data/note/note.txt in its own folder, "
+            f"note saved data/note/note.txt in its own folder, {windows}, "
             f"7 frames freed each")
+
+
+def check_paint(rows: list[str], exits: list[re.Match]) -> str:
+    """paint (ADR-0349): its first run opens one window, closes it itself
+    and exits 0 after at least its known calls; its second is killed and
+    the desktop closes the window it left, before its exit is reported."""
+    first, second = exits
+    if first.groups()[:3] != ("paint", "9", "0") or int(first.group(4)) < PAINT_CALLS:
+        raise ValueError(f"paint's first run wrong: {first.group(0)}")
+    if second.groups()[:3] != ("paint", "10", "-9") or int(second.group(4)) < 3:
+        raise ValueError(f"paint's second run wrong: {second.group(0)}")
+    opened = [APP_WINDOW.fullmatch(row) for row in rows if row.startswith("WOLFOS_APP_WINDOW ")]
+    if not all(opened) or [m.group(1) for m in opened] != ["9", "10"]:
+        raise ValueError(f"expected one 240x160 Paint window for each run, got {opened}")
+    if opened[0].group(2) == opened[1].group(2):
+        raise ValueError("a new window must get a new handle")
+    closed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_WINDOWS_CLOSED ")]
+    killed = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT name=paint pid=10 ")]
+    if [rows[i] for i in closed] != ["WOLFOS_APP_WINDOWS_CLOSED pid=10 windows=1"] or closed[0] > killed[0]:
+        raise ValueError(f"expected the killed paint's one window closed for it, got {[rows[i] for i in closed]}")
+    return "paint opened its own window from WolfFS, drew in it and closed it, and a killed paint's window was reclaimed"
+
+
+def check_paint_screen(image: bytes, r: "Ready") -> str:
+    """paint's window on top: its title strip and one whole blue box."""
+    width, height, pixels = ppm(image)
+    if width < r.x0 + r.width or height < r.y0 + r.height:
+        raise ValueError("screendump smaller than the desktop")
+    colours = [tuple(pixels[i:i + 3]) for i in range(0, len(pixels), 3)]
+    blue, strip = colours.count(PAINT_BLUE), colours.count(PAINT_STRIP)
+    # A 12x12 box; the arrow may cover a few of its pixels.
+    if not 100 <= blue <= 144 or strip < 240 * 10:
+        raise ValueError(f"paint's window not shown: {blue} box pixels, {strip} strip pixels")
+    return f"screendump: paint's window shows its scene and its box ({blue} box pixels)"
 
 
 # What the smoke types into WolfEditor before saving notes/today.txt.
@@ -489,6 +551,21 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=run",
         # note's save, seen at the next key: one more file.
         "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=install",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=8 generation_advanced=1",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        # paint's window, seen at B; closed by Q, seen at the next key.
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
+        "WOLFOS_DESKTOP_COMMAND name=run",
+        # The second window, seen at Alt; Tab goes back to the terminal.
+        "WOLFOS_DESKTOP_FOCUS window=9",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=open",
+        "WOLFOS_DESKTOP_FOCUS window=2",
+        "WOLFOS_DESKTOP_COMMAND name=kill",
+        "WOLFOS_DESKTOP_WINDOW app=9 state=closed",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
@@ -1024,6 +1101,42 @@ def main() -> int:
             qmp.keys(*RUN_COMMANDS[10])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=note ", deadline, start=begin)
             print("PASS: note saved its words in its own folder and read them back")
+            # paint (ADR-0349): installed on WolfFS, run from there, with a
+            # window of its own.
+            begin = len(output)
+            qmp.keys(*PAINT_COMMANDS[0])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=8 ", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*PAINT_COMMANDS[1])
+            wait_for(proc, output, b"WOLFOS_APP_WINDOW pid=9 ", deadline, start=begin)
+            print("PASS: paint, loaded from WolfFS, opened a window of its own")
+            qmp.keys("b")
+            # Its box is drawn once paint reads the key: look a few times.
+            for _ in range(20):
+                time.sleep(0.5)
+                qmp.execute("screendump", filename=str(shot))
+                try:
+                    seen = check_paint_screen(shot.read_bytes(), r)
+                    break
+                except ValueError as exc:
+                    seen = exc
+            if isinstance(seen, ValueError):
+                raise seen
+            print("PASS: " + seen)
+            begin = len(output)
+            qmp.keys("q")
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=paint pid=9 ", deadline, start=begin)
+            print("PASS: Q closed paint's window and paint exited")
+            begin = len(output)
+            qmp.keys(*PAINT_COMMANDS[2])
+            wait_for(proc, output, b"WOLFOS_APP_WINDOW pid=10 ", deadline, start=begin)
+            begin = len(output)
+            qmp.execute("send-key", keys=[{"type": "qcode", "data": "alt"}, {"type": "qcode", "data": "tab"}])
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FOCUS window=2\r\n", deadline, start=begin)
+            begin = len(output)
+            qmp.keys(*PAINT_COMMANDS[3])
+            wait_for(proc, output, b"WOLFOS_APP_EXIT name=paint pid=10 ", deadline, start=begin)
+            print("PASS: kill ended paint and its window was closed for it")
             qmp.keys("p", "o", "w", "e", "r", "o", "f", "f", "ret")
             wait_for(proc, output, b"WOLFOS_DESKTOP_COMMAND name=poweroff\r\n", deadline)
             qmp.drain()

@@ -28,6 +28,68 @@
 .equ SYS_TICKS, 22         # () -> 100 Hz ticks since the desktop began
 .equ SYS_SLEEP, 23         # (ticks 1..1000) -> 0
 
+// Windows (ADR-0349), answered by the desktop.
+.equ SYS_WIN_CREATE, 30    # (width << 16 | height, title, length) -> handle
+.equ SYS_WIN_DRAW, 31      # (handle, list, length) -> commands drawn
+.equ SYS_WIN_EVENT, 32     # (handle, record, timeout 0..1000) -> 1, or 0 if none came
+.equ SYS_WIN_DESTROY, 33   # (handle) -> 0
+
+// Window sizes: 64x48 to 480x320 pixels, titles of 1 to 32 bytes.
+.equ WIN_MIN_W, 64
+.equ WIN_MIN_H, 48
+.equ WIN_MAX_W, 480
+.equ WIN_MAX_H, 320
+
+// A 16-byte event record (WIN_EVENT): offsets and kinds.
+.equ EV_KIND, 0            # byte: one of EV_* below
+.equ EV_DOWN, 1            # byte: key or button down; focus gained
+.equ EV_CODE, 2            # u16: HID usage (KEY) or button (BUTTON)
+.equ EV_X, 4               # i16: pointer x, or new width (RESIZE)
+.equ EV_Y, 6               # i16: pointer y, or new height (RESIZE)
+.equ EV_BUTTONS, 8         # byte: buttons held
+.equ EV_TEXT_LEN, 9        # byte: UTF-8 bytes the key typed, 0..4
+.equ EV_TEXT, 10           # 4 bytes
+.equ EV_DROPPED, 14        # byte: events dropped so far (at most 255)
+.equ EV_WAITING, 15        # byte: events still waiting (at most 255)
+.equ EV_KEY, 1
+.equ EV_POINTER, 2
+.equ EV_BUTTON, 3
+.equ EV_CLOSE, 4           # the close button: the program decides
+.equ EV_RESIZE, 5
+.equ EV_FOCUS, 6
+
+// WolfGFX command lists (ADR-0348): one macro per command, for lists in
+// a data section. Colours are 0xAARRGGBB; alpha below 0xff blends.
+.macro gfx_clear colour
+    .byte 1
+    .long \colour
+.endm
+.macro gfx_rect x, y, w, h, colour
+    .byte 2
+    .short \x, \y, \w, \h
+    .long \colour
+.endm
+.macro gfx_line x0, y0, x1, y1, colour
+    .byte 3
+    .short \x0, \y0, \x1, \y1
+    .long \colour
+.endm
+// gfx_text X, Y, COLOUR, SCALE, "text": SCALE 1..4, at most 255 bytes.
+.macro gfx_text x, y, colour, scale, text
+    .byte 4
+    .short \x, \y
+    .long \colour
+    .byte \scale
+    .byte 9f - 8f
+8:
+    .ascii "\text"
+9:
+.endm
+.macro gfx_clip x, y, w, h
+    .byte 6
+    .short \x, \y, \w, \h
+.endm
+
 // Errors, as RAX holds them.
 .equ ENOENT, -2
 .equ EIO, -5
