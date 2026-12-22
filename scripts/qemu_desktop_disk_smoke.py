@@ -12,8 +12,8 @@ whose primary master is one raw disk image, all zeros at first:
    and `echo kept > keep.txt`, then `poweroff`.
 2. On the host, the image now holds the WolfFS superblock and the bytes
    of keep.txt.
-3. Second boot: the kernel mounts that volume at once (storage=disk, four
-   entries), shows the desktop with the US layout it saved, and
+3. Second boot: the kernel mounts that volume at once (storage=disk, three
+   files), shows the desktop with the US layout it saved, and
    `run apps/hello.elf` loads the program from the disk, checks it with
    the ELF loader's audits, and runs it at CPL3 to exit 0.
 
@@ -78,9 +78,11 @@ def check_first(rows: list[str]) -> str:
     if len(storage) != 1 or storage[0] < formatted:
         raise ValueError("the switch to the disk must follow disk format, once")
     changes = [row for row in rows[storage[0]:] if row.startswith("WOLFOS_DESKTOP_FILES_CHANGED ")]
-    if not changes or changes[-1] != "WOLFOS_DESKTOP_FILES_CHANGED files=4 generation_advanced=1":
-        raise ValueError(f"the disk volume must end with four entries: {changes}")
-    return "blank disk found, left alone, formatted on request, four entries written"
+    # Files only, as WolfFS counts them: settings.conf, apps/hello.elf and
+    # keep.txt (the apps folder is not one).
+    if not changes or changes[-1] != "WOLFOS_DESKTOP_FILES_CHANGED files=3 generation_advanced=1":
+        raise ValueError(f"the disk volume must end with three files: {changes}")
+    return "blank disk found, left alone, formatted on request, three files written"
 
 
 def check_image(image: bytes) -> str:
@@ -104,8 +106,8 @@ def check_second(rows: list[str]) -> str:
     if any(row.startswith("WOLFOS_DISK_NOT_MOUNTED") for row in rows):
         raise ValueError("the formatted disk did not mount")
     files = [FILES.fullmatch(row) for row in rows if row.startswith("WOLFOS_DESKTOP_FILES ")]
-    if len(files) != 1 or not files[0] or files[0].group(1) != "disk" or files[0].group(3) != "4":
-        raise ValueError(f"second boot must mount the disk with four entries: {files}")
+    if len(files) != 1 or not files[0] or files[0].group(1) != "disk" or files[0].group(3) != "3":
+        raise ValueError(f"second boot must mount the disk with its three files: {files}")
     ready = [READY_LAYOUT.fullmatch(row) for row in rows if row.startswith("WOLFOS_DESKTOP_READY ")]
     if len(ready) != 1 or not ready[0] or ready[0].group(1) != "us":
         raise ValueError(f"the saved US layout was not restored: {ready}")

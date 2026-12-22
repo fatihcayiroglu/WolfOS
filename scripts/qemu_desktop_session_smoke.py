@@ -457,7 +457,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
         "WOLFOS_DESKTOP_COMMAND name=ps",
         "WOLFOS_DESKTOP_COMMAND name=kill",
         "WOLFOS_DESKTOP_COMMAND name=install",
-        "WOLFOS_DESKTOP_FILES_CHANGED files=7 generation_advanced=1",
+        "WOLFOS_DESKTOP_FILES_CHANGED files=6 generation_advanced=1",
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=run",
         "WOLFOS_DESKTOP_COMMAND name=poweroff",
@@ -975,7 +975,7 @@ def main() -> int:
             print("PASS: kill ended spin and returned its frames")
             begin = len(output)
             qmp.keys(*RUN_COMMANDS[6])
-            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=7 ", deadline, start=begin)
+            wait_for(proc, output, b"WOLFOS_DESKTOP_FILES_CHANGED files=6 ", deadline, start=begin)
             begin = len(output)
             qmp.keys(*RUN_COMMANDS[7])
             wait_for(proc, output, b"WOLFOS_APP_EXIT name=hello pid=5 ", deadline, start=begin)
