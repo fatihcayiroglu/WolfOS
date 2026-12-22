@@ -1,0 +1,477 @@
+//! A persistent disk without DMA: ATA PIO on the legacy primary channel
+//! (ADR-0342).
+//!
+//! Production DMA stays denied until the IOMMU requirements are met, and
+//! AHCI and NVMe move data only by DMA. A PCI IDE controller whose primary
+//! channel is in compatibility mode (class 01:01, programming interface
+//! bit 0 clear) still answers port I/O at 0x1F0-0x1F7 and 0x3F6: this
+//! driver reads and writes one 512-byte sector at a time through the data
+//! port, polling the status register with interrupts off (nIEN), and
+//! never touches the controller's bus-master (DMA) registers or its PCI
+//! command register. QEMU's `piix3-ide` is such a controller; so are older
+//! PCs and current ones with legacy IDE enabled in the firmware.
+//!
+//! Register offsets, status bits and command codes are those of Linux
+//! v6.12 `include/linux/ata.h` (refs/ata). LBA28 only: the disk is used up
+//! to 2^28 sectors (128 GiB). Every wait is bounded.
+
+/// Port I/O, so the protocol runs against a model in the host tests.
+pub trait Ports {
+    fn inb(&mut self, port: u16) -> u8;
+    fn outb(&mut self, port: u16, value: u8);
+    fn inw(&mut self, port: u16) -> u16;
+    fn outw(&mut self, port: u16, value: u16);
+}
+
+/// The legacy primary channel: command block and device control.
+pub const PRIMARY: u16 = 0x1f0;
+pub const PRIMARY_CONTROL: u16 = 0x3f6;
+
+// ata.h: ATA_REG_*
+const REG_DATA: u16 = 0x00;
+const REG_ERR: u16 = 0x01;
+const REG_NSECT: u16 = 0x02;
+const REG_LBAL: u16 = 0x03;
+const REG_LBAM: u16 = 0x04;
+const REG_LBAH: u16 = 0x05;
+const REG_DEVICE: u16 = 0x06;
+const REG_STATUS: u16 = 0x07;
+const REG_CMD: u16 = REG_STATUS;
+// ata.h: status and control bits.
+const BUSY: u8 = 1 << 7;
+const DF: u8 = 1 << 5;
+const DRQ: u8 = 1 << 3;
+const ERR: u8 = 1 << 0;
+const NIEN: u8 = 1 << 1;
+const LBA: u8 = 1 << 6;
+/// Bits 7 and 5 of the device register, set by convention (obsolete).
+const DEVICE_OBSOLETE: u8 = 0xa0;
+// ata.h: ATA_CMD_*
+const CMD_ID_ATA: u8 = 0xec;
+const CMD_PIO_READ: u8 = 0x20;
+const CMD_PIO_WRITE: u8 = 0x30;
+const CMD_FLUSH: u8 = 0xe7;
+// ata.h: ATA_ID_LBA_CAPACITY (words 60-61).
+const ID_LBA_CAPACITY: usize = 60;
+
+pub const SECTOR: usize = 512;
+/// The most sectors LBA28 addresses.
+pub const LBA28_SECTORS: u64 = 1 << 28;
+/// Status reads before a wait gives up.
+const SPINS: u32 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtaError {
+    /// The status register floats (0xFF) or reads zero: no device.
+    NoDevice,
+    /// Signature of an ATAPI or SATA bridge device, not an ATA disk.
+    NotAta,
+    /// IDENTIFY data said not ATA, or gave no LBA capacity.
+    BadIdentify,
+    /// A wait ran out.
+    Timeout,
+    /// The device set ERR or DF.
+    Device { status: u8, error: u8 },
+    /// An LBA past the disk or LBA28, or a buffer not one sector.
+    Range,
+}
+
+/// One ATA disk, the master on a channel.
+pub struct Ata<P: Ports> {
+    ports: P,
+    base: u16,
+    control: u16,
+    sectors: u64,
+}
+
+impl<P: Ports> Ata<P> {
+    /// Look for an ATA disk as master on the channel at `base`/`control`
+    /// and read its IDENTIFY data. Only reads status until a device is
+    /// seen; the caller must know the channel exists (PCI says so).
+    pub fn probe(mut ports: P, base: u16, control: u16) -> Result<Self, AtaError> {
+        let status = ports.inb(base + REG_STATUS);
+        if status == 0xff {
+            return Err(AtaError::NoDevice);
+        }
+        // Interrupts off: every command is polled.
+        ports.outb(control, NIEN);
+        ports.outb(base + REG_DEVICE, DEVICE_OBSOLETE);
+        settle(&mut ports, control);
+        for register in [REG_NSECT, REG_LBAL, REG_LBAM, REG_LBAH] {
+            ports.outb(base + register, 0);
+        }
+        ports.outb(base + REG_CMD, CMD_ID_ATA);
+        if ports.inb(base + REG_STATUS) == 0 {
+            return Err(AtaError::NoDevice);
+        }
+        wait_not_busy(&mut ports, base)?;
+        if ports.inb(base + REG_LBAM) != 0 || ports.inb(base + REG_LBAH) != 0 {
+            return Err(AtaError::NotAta);
+        }
+        wait_data(&mut ports, base)?;
+        let mut id = [0u16; 256];
+        for word in id.iter_mut() {
+            *word = ports.inw(base + REG_DATA);
+        }
+        let sectors = identify_sectors(&id)?;
+        Ok(Self { ports, base, control, sectors })
+    }
+
+    /// Sectors this driver may use: the disk's, at most LBA28's.
+    pub fn sectors(&self) -> u64 {
+        self.sectors.min(LBA28_SECTORS)
+    }
+
+    fn select(&mut self, lba: u64, command: u8) -> Result<(), AtaError> {
+        if lba >= self.sectors() {
+            return Err(AtaError::Range);
+        }
+        wait_not_busy(&mut self.ports, self.base)?;
+        self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA | ((lba >> 24) as u8 & 0x0f));
+        settle(&mut self.ports, self.control);
+        self.ports.outb(self.base + REG_NSECT, 1);
+        self.ports.outb(self.base + REG_LBAL, lba as u8);
+        self.ports.outb(self.base + REG_LBAM, (lba >> 8) as u8);
+        self.ports.outb(self.base + REG_LBAH, (lba >> 16) as u8);
+        self.ports.outb(self.base + REG_CMD, command);
+        Ok(())
+    }
+
+    pub fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), AtaError> {
+        if out.len() != SECTOR {
+            return Err(AtaError::Range);
+        }
+        self.select(lba, CMD_PIO_READ)?;
+        wait_data(&mut self.ports, self.base)?;
+        for pair in out.chunks_exact_mut(2) {
+            pair.copy_from_slice(&self.ports.inw(self.base + REG_DATA).to_le_bytes());
+        }
+        finished(&mut self.ports, self.base)
+    }
+
+    pub fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), AtaError> {
+        if data.len() != SECTOR {
+            return Err(AtaError::Range);
+        }
+        self.select(lba, CMD_PIO_WRITE)?;
+        wait_data(&mut self.ports, self.base)?;
+        for pair in data.chunks_exact(2) {
+            self.ports.outw(self.base + REG_DATA, u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        finished(&mut self.ports, self.base)
+    }
+
+    /// FLUSH CACHE: returns once every completed write is on the medium.
+    pub fn flush(&mut self) -> Result<(), AtaError> {
+        wait_not_busy(&mut self.ports, self.base)?;
+        self.ports.outb(self.base + REG_DEVICE, DEVICE_OBSOLETE | LBA);
+        settle(&mut self.ports, self.control);
+        self.ports.outb(self.base + REG_CMD, CMD_FLUSH);
+        finished(&mut self.ports, self.base)
+    }
+}
+
+/// About 400 ns for the device to answer a selection: four reads of the
+/// alternate status register, which has no side effect.
+fn settle<P: Ports>(ports: &mut P, control: u16) {
+    for _ in 0..4 {
+        ports.inb(control);
+    }
+}
+
+fn wait_not_busy<P: Ports>(ports: &mut P, base: u16) -> Result<u8, AtaError> {
+    for _ in 0..SPINS {
+        let status = ports.inb(base + REG_STATUS);
+        if status & BUSY == 0 {
+            return Ok(status);
+        }
+    }
+    Err(AtaError::Timeout)
+}
+
+/// Not busy, and either data ready or a reported failure.
+fn wait_data<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
+    for _ in 0..SPINS {
+        let status = ports.inb(base + REG_STATUS);
+        if status & BUSY != 0 {
+            continue;
+        }
+        if status & (ERR | DF) != 0 {
+            return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
+        }
+        if status & DRQ != 0 {
+            return Ok(());
+        }
+    }
+    Err(AtaError::Timeout)
+}
+
+fn finished<P: Ports>(ports: &mut P, base: u16) -> Result<(), AtaError> {
+    let status = wait_not_busy(ports, base)?;
+    if status & (ERR | DF) != 0 {
+        return Err(AtaError::Device { status, error: ports.inb(base + REG_ERR) });
+    }
+    Ok(())
+}
+
+/// The LBA28 capacity from IDENTIFY DEVICE data. Word 0 bit 15 clear says
+/// an ATA device; words 60-61 hold the addressable sectors.
+pub fn identify_sectors(id: &[u16; 256]) -> Result<u64, AtaError> {
+    if id[0] & 0x8000 != 0 {
+        return Err(AtaError::BadIdentify);
+    }
+    let sectors = u64::from(id[ID_LBA_CAPACITY]) | (u64::from(id[ID_LBA_CAPACITY + 1]) << 16);
+    if sectors == 0 {
+        return Err(AtaError::BadIdentify);
+    }
+    Ok(sectors)
+}
+
+/// Whether a PCI function is an IDE controller whose primary channel is in
+/// compatibility mode, so 0x1F0 and 0x3F6 are its ports.
+pub fn legacy_primary(class: u8, subclass: u8, interface: u8) -> bool {
+    class == 0x01 && subclass == 0x01 && interface & 0x01 == 0
+}
+
+/// Real port I/O on the boot CPU.
+#[cfg(not(test))]
+pub struct LegacyPorts;
+
+#[cfg(not(test))]
+impl Ports for LegacyPorts {
+    fn inb(&mut self, port: u16) -> u8 {
+        let value: u8;
+        // SAFETY: a legacy ATA port of a channel PCI reported, read at CPL0.
+        unsafe { core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags)) };
+        value
+    }
+    fn outb(&mut self, port: u16, value: u8) {
+        // SAFETY: as for `inb`; only ATA task-file and control registers.
+        unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) };
+    }
+    fn inw(&mut self, port: u16) -> u16 {
+        let value: u16;
+        // SAFETY: the ATA data register, read while DRQ is set.
+        unsafe { core::arch::asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags)) };
+        value
+    }
+    fn outw(&mut self, port: u16, value: u16) {
+        // SAFETY: the ATA data register, written while DRQ is set.
+        unsafe { core::arch::asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model of one ATA disk behind the primary channel, as QEMU's IDE
+    /// core answers: commands complete at once, data moves by words.
+    struct Model {
+        disk: Vec<[u8; SECTOR]>,
+        regs: [u8; 8],
+        status: u8,
+        buffer: Vec<u16>,
+        at: usize,
+        writing: Option<u64>,
+        flushes: usize,
+        present: bool,
+        atapi: bool,
+        fail_lba: Option<u64>,
+        control: Vec<u8>,
+    }
+
+    impl Model {
+        fn new(sectors: usize) -> Self {
+            Self {
+                disk: vec![[0; SECTOR]; sectors],
+                regs: [0; 8],
+                status: 0x50,
+                buffer: Vec::new(),
+                at: 0,
+                writing: None,
+                flushes: 0,
+                present: true,
+                atapi: false,
+                fail_lba: None,
+                control: Vec::new(),
+            }
+        }
+        fn lba(&self) -> u64 {
+            u64::from(self.regs[3]) | u64::from(self.regs[4]) << 8 | u64::from(self.regs[5]) << 16
+                | u64::from(self.regs[6] & 0x0f) << 24
+        }
+        fn command(&mut self, command: u8) {
+            match command {
+                CMD_ID_ATA if self.atapi => {
+                    self.regs[4] = 0x14;
+                    self.regs[5] = 0xeb;
+                    self.status = 0x51;
+                }
+                CMD_ID_ATA => {
+                    let mut id = vec![0u16; 256];
+                    id[0] = 0x0040;
+                    id[60] = self.disk.len() as u16;
+                    id[61] = (self.disk.len() >> 16) as u16;
+                    self.buffer = id;
+                    self.at = 0;
+                    self.status = 0x58;
+                }
+                CMD_PIO_READ | CMD_PIO_WRITE if Some(self.lba()) == self.fail_lba => {
+                    self.status = 0x51;
+                    self.regs[1] = 0x10;
+                }
+                CMD_PIO_READ => {
+                    let sector = self.disk[self.lba() as usize];
+                    self.buffer = sector.chunks(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+                    self.at = 0;
+                    self.status = 0x58;
+                }
+                CMD_PIO_WRITE => {
+                    self.buffer.clear();
+                    self.writing = Some(self.lba());
+                    self.status = 0x58;
+                }
+                CMD_FLUSH => {
+                    self.flushes += 1;
+                    self.status = 0x50;
+                }
+                _ => {
+                    self.status = 0x51;
+                    self.regs[1] = 0x04;
+                }
+            }
+        }
+    }
+
+    impl Ports for &mut Model {
+        fn inb(&mut self, port: u16) -> u8 {
+            if !self.present {
+                return 0xff;
+            }
+            match port {
+                0x1f7 | 0x3f6 => self.status,
+                0x1f0..=0x1f6 => self.regs[usize::from(port - 0x1f0)],
+                _ => 0xff,
+            }
+        }
+        fn outb(&mut self, port: u16, value: u8) {
+            match port {
+                0x1f7 => self.command(value),
+                0x3f6 => self.control.push(value),
+                0x1f1..=0x1f6 => self.regs[usize::from(port - 0x1f0)] = value,
+                _ => panic!("write to port {port:#x}"),
+            }
+        }
+        fn inw(&mut self, port: u16) -> u16 {
+            assert_eq!(port, 0x1f0);
+            assert_ne!(self.status & DRQ, 0, "data read without DRQ");
+            let word = self.buffer[self.at];
+            self.at += 1;
+            if self.at == self.buffer.len() {
+                self.status = 0x50;
+            }
+            word
+        }
+        fn outw(&mut self, port: u16, value: u16) {
+            assert_eq!(port, 0x1f0);
+            assert_ne!(self.status & DRQ, 0, "data write without DRQ");
+            self.buffer.push(value);
+            if self.buffer.len() == 256 {
+                let lba = self.writing.take().unwrap() as usize;
+                for (i, word) in self.buffer.iter().enumerate() {
+                    self.disk[lba][2 * i..2 * i + 2].copy_from_slice(&word.to_le_bytes());
+                }
+                self.status = 0x50;
+            }
+        }
+    }
+
+    #[test]
+    fn probe_reads_the_capacity_with_interrupts_off() {
+        let mut model = Model::new(8192);
+        let ata = Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).unwrap();
+        assert_eq!(ata.sectors(), 8192);
+        drop(ata);
+        assert_eq!(model.control, [NIEN]);
+    }
+
+    #[test]
+    fn probe_refuses_a_floating_bus_and_an_atapi_device() {
+        let mut model = Model::new(16);
+        model.present = false;
+        assert_eq!(Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).err(), Some(AtaError::NoDevice));
+        // Nothing is written where nothing answers.
+        assert!(model.control.is_empty());
+        let mut model = Model::new(16);
+        model.atapi = true;
+        assert_eq!(Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).err(), Some(AtaError::NotAta));
+    }
+
+    #[test]
+    fn sectors_round_trip_at_lba28_addresses() {
+        let mut model = Model::new(70_000);
+        let mut ata = Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).unwrap();
+        for lba in [0u64, 1, 255, 256, 65_535, 65_536, 69_999] {
+            let data: Vec<u8> = (0..SECTOR).map(|i| (i as u64 ^ lba) as u8).collect();
+            ata.write_sector(lba, &data).unwrap();
+            let mut back = [0u8; SECTOR];
+            ata.read_sector(lba, &mut back).unwrap();
+            assert_eq!(&back[..], &data[..], "lba {lba}");
+        }
+        ata.flush().unwrap();
+        drop(ata);
+        assert_eq!(model.flushes, 1);
+        assert_eq!(model.disk[65_536][0], 0);
+        assert_eq!(model.disk[1][1], 0);
+        assert_eq!(model.disk[69_999][2], (2u64 ^ 69_999) as u8);
+    }
+
+    #[test]
+    fn out_of_range_bad_buffers_and_device_errors_are_refused() {
+        let mut model = Model::new(100);
+        model.fail_lba = Some(7);
+        let mut ata = Ata::probe(&mut model, PRIMARY, PRIMARY_CONTROL).unwrap();
+        let mut sector = [0u8; SECTOR];
+        assert_eq!(ata.read_sector(100, &mut sector), Err(AtaError::Range));
+        assert_eq!(ata.write_sector(0, &sector[..511]), Err(AtaError::Range));
+        assert_eq!(ata.read_sector(0, &mut [0u8; 1024]), Err(AtaError::Range));
+        assert_eq!(ata.read_sector(7, &mut sector), Err(AtaError::Device { status: 0x51, error: 0x10 }));
+    }
+
+    #[test]
+    fn identify_data_must_be_ata_with_a_capacity() {
+        let mut id = [0u16; 256];
+        assert_eq!(identify_sectors(&id), Err(AtaError::BadIdentify));
+        id[60] = 0x2000;
+        id[61] = 0x0001;
+        assert_eq!(identify_sectors(&id), Ok(0x1_2000));
+        id[0] = 0x8000;
+        assert_eq!(identify_sectors(&id), Err(AtaError::BadIdentify));
+    }
+
+    #[test]
+    fn only_a_compatibility_mode_ide_primary_is_legacy() {
+        assert!(legacy_primary(0x01, 0x01, 0x80));
+        assert!(legacy_primary(0x01, 0x01, 0x8a));
+        assert!(!legacy_primary(0x01, 0x01, 0x8f));
+        assert!(!legacy_primary(0x01, 0x06, 0x01));
+        assert!(!legacy_primary(0x02, 0x01, 0x00));
+    }
+
+    #[test]
+    fn a_device_that_never_finishes_times_out() {
+        struct Stuck;
+        impl Ports for Stuck {
+            fn inb(&mut self, _: u16) -> u8 {
+                BUSY
+            }
+            fn outb(&mut self, _: u16, _: u8) {}
+            fn inw(&mut self, _: u16) -> u16 {
+                0
+            }
+            fn outw(&mut self, _: u16, _: u16) {}
+        }
+        assert_eq!(Ata::probe(Stuck, PRIMARY, PRIMARY_CONTROL).err(), Some(AtaError::Timeout));
+    }
+}

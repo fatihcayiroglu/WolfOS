@@ -860,6 +860,8 @@ pub mod desk {
         ended: u64,
         /// The process row WolfMonitor has selected.
         selected: usize,
+        /// A blank persistent disk found at boot, for `disk format`.
+        spare: Option<&'static mut dyn wolf_files::Disk>,
     }
 
     /// The desktop's size on a `width` x `height` screen.
@@ -948,9 +950,11 @@ pub mod desk {
     }
 
     /// WolfFS as WolfShell's file commands use it.
-    struct ShellVolume<'f, 'a>(&'f mut Files<'a>);
+    /// WolfFiles' volume, and a blank persistent disk waiting for
+    /// `disk format` (ADR-0342).
+    struct ShellVolume<'f>(&'f mut Files<'static>, &'f mut Option<&'static mut dyn wolf_files::Disk>);
 
-    impl super::desktop_shell::Volume for ShellVolume<'_, '_> {
+    impl super::desktop_shell::Volume for ShellVolume<'_> {
         fn list(&mut self, path: &str, each: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
             let mut entries = [None; wolf_files::MAX_LIST];
             let n = self.0.folder(path, &mut entries).map_err(wolf_files::error_name)?;
@@ -979,6 +983,27 @@ pub mod desk {
         }
         fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]> {
             self.0.copy_file(from, to).map_err(wolf_files::error_name)
+        }
+        fn storage(&mut self) -> super::desktop_shell::Storage {
+            super::desktop_shell::Storage {
+                persistent: self.0.on_disk(),
+                kib: self.0.capacity_kib(),
+                spare_sectors: self.1.as_ref().map(|disk| disk.blocks()),
+            }
+        }
+        fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+            let disk = self.1.take().ok_or(&b"no_blank_disk"[..])?;
+            match self.0.format_disk(disk) {
+                Ok(()) => Ok(self.0.capacity_kib()),
+                Err((disk, why)) => {
+                    *self.1 = Some(disk);
+                    Err(match why {
+                        wolf_files::DiskError::BlockSize => b"block_size",
+                        wolf_files::DiskError::NotBlank => b"not_blank_left_untouched",
+                        wolf_files::DiskError::Fs(error) => wolf_files::error_name(error),
+                    })
+                }
+            }
         }
     }
 
@@ -1145,6 +1170,7 @@ pub mod desk {
                 procs: None,
                 ended: 0,
                 selected: 0,
+                spare: None,
             })
         }
 
@@ -1153,6 +1179,16 @@ pub mod desk {
         pub fn set_programs(&mut self, programs: Programs, procs: &'a mut dyn Processes) {
             self.shell.set_programs(programs);
             self.procs = Some(procs);
+        }
+
+        /// A blank persistent disk the shell's `disk format` may use.
+        pub fn set_spare_disk(&mut self, disk: &'static mut dyn wolf_files::Disk) {
+            self.spare = Some(disk);
+        }
+
+        /// Whether WolfFiles' volume is on a persistent disk.
+        pub fn files_on_disk(&self) -> bool {
+            self.files.on_disk()
         }
 
         /// Output a process wrote, shown in WolfTerminal.
@@ -1447,7 +1483,7 @@ pub mod desk {
                                 seen = Some(read);
                                 read
                             },
-                            &mut ShellVolume(&mut *self.files),
+                            &mut ShellVolume(&mut *self.files, &mut self.spare),
                             procs,
                         );
                         self.term.write(&mut self.desktop, reply.as_bytes())?;

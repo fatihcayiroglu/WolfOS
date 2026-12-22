@@ -277,6 +277,9 @@ mod wolf_editor;
 // Ring 3 applications started from WolfShell (ADR-0340).
 #[cfg(wolfos_desktop)]
 mod user_app;
+// A persistent disk without DMA: ATA PIO on a legacy IDE channel (ADR-0342).
+#[cfg(wolfos_desktop)]
+mod ata_pio;
 #[cfg(any(test, wolfos_desktop))]
 mod desktop_shell;
 #[cfg(any(test, wolfos_desktop))]

@@ -153,6 +153,8 @@ jobs:
         run: make ps2-desktop-terminal-smoke
       - name: Normal boot ends in the desktop; QEMU PS/2 keyboard and mouse type, click and drag a window, screendump, poweroff
         run: make desktop-session-smoke
+      - name: Desktop formats a blank QEMU IDE disk only on request, PIO without DMA; files and an installed app survive a second boot
+        run: make desktop-disk-smoke
       - name: Real keyboard input overflow refusal and next command recovery on same QEMU boot
         run: make ps2-graphics-edit-smoke
       - name: Read-only graphical MEM, CPU and cached PCI, three real keyboard QEMU boots

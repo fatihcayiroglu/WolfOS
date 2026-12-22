@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"install",
+    b"run", b"ps", b"kill", b"install", b"disk", b"disk format",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -198,6 +198,25 @@ pub trait Volume {
     fn remove(&mut self, path: &str) -> Result<(), &'static [u8]>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
     fn copy(&mut self, from: &str, to: &str) -> Result<(), &'static [u8]>;
+    /// Where the files live (ADR-0342).
+    fn storage(&mut self) -> Storage {
+        Storage::default()
+    }
+    /// Make the waiting blank disk the volume; its size in KiB.
+    fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+        Err(b"no_disk")
+    }
+}
+
+/// Where the shell's files live, for `disk`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Storage {
+    /// On a persistent disk, not the RAM disk.
+    pub persistent: bool,
+    /// The volume's size.
+    pub kib: u64,
+    /// A disk found at boot and not yet a WolfFS volume: its sectors.
+    pub spare_sectors: Option<u64>,
 }
 
 /// No volume: every file command says so. The desk always has one; tests
@@ -509,6 +528,43 @@ impl Shell {
         volume: &mut dyn Volume,
     ) -> bool {
         match line {
+            b"disk" => {
+                reply.ran = Some("disk");
+                let storage = volume.storage();
+                reply.put(if storage.persistent {
+                    b"files: WolfFS on the persistent disk, "
+                } else {
+                    b"files: WolfFS on the RAM disk (lost at power off), "
+                });
+                reply.number(storage.kib);
+                reply.put(b" KiB\r\n");
+                match storage.spare_sectors {
+                    Some(sectors) => {
+                        reply.put(b"blank disk waiting: ");
+                        reply.number(sectors * 512 / 1024);
+                        reply.put(b" KiB; disk format makes it the volume\r\n");
+                    }
+                    None if !storage.persistent => reply.put(b"no persistent disk attached\r\n"),
+                    None => {}
+                }
+                return true;
+            }
+            b"disk format" => {
+                reply.ran = Some("disk_format");
+                match volume.format_spare() {
+                    Ok(kib) => {
+                        reply.put(b"formatted: files now live on the persistent disk, ");
+                        reply.number(kib);
+                        reply.put(b" KiB\r\n(the RAM disk's files were not copied)\r\n");
+                    }
+                    Err(why) => {
+                        reply.put(b"disk format: ");
+                        reply.put(why);
+                        reply.put(b"\r\n");
+                    }
+                }
+                return true;
+            }
             [b'i', b'n', b's', b't', b'a', b'l', b'l', b' ', rest @ ..] => {
                 reply.ran = Some("install");
                 let name = trim(rest);
@@ -1286,7 +1342,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [&], ps, kill PID,\r\n    install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -2228,7 +2284,7 @@ mod tests {
 
     /// A volume of whole files in memory, for `install` and `run FILE.elf`.
     #[derive(Default)]
-    struct Disk(Vec<(String, Vec<u8>)>);
+    struct Disk(Vec<(String, Vec<u8>)>, Option<Storage>);
 
     impl Volume for Disk {
         fn list(&mut self, _: &str, _: &mut dyn FnMut(&str, bool, u64)) -> Result<(), &'static [u8]> {
@@ -2262,6 +2318,42 @@ mod tests {
             let data = self.0.iter().find(|(p, _)| p == from).ok_or(&b"not_found"[..])?.1.clone();
             self.write(to, &data)
         }
+        fn storage(&mut self) -> Storage {
+            self.1.unwrap_or_default()
+        }
+        fn format_spare(&mut self) -> Result<u64, &'static [u8]> {
+            let storage = self.1.as_mut().ok_or(&b"no_disk"[..])?;
+            let sectors = storage.spare_sectors.take().ok_or(&b"no_blank_disk"[..])?;
+            *storage = Storage { persistent: true, kib: sectors / 2, spare_sectors: None };
+            self.0.clear();
+            Ok(sectors / 2)
+        }
+    }
+
+    #[test]
+    fn disk_shows_where_files_live_and_formats_only_a_waiting_disk() {
+        let mut shell = Shell::new();
+        let mut procs = Fake::new();
+        let mut cmd = |disk: &mut Disk, text: &str| {
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(b'\r');
+            let reply = shell.input_with(&bytes, facts, disk, &mut procs);
+            (reply.ran, String::from_utf8(reply.as_bytes().to_vec()).unwrap())
+        };
+        let mut none = Disk::default();
+        let (ran, shown) = cmd(&mut none, "disk");
+        assert_eq!(ran, Some("disk"));
+        assert!(shown.contains("on the RAM disk (lost at power off), 0 KiB\r\nno persistent disk attached"), "{shown}");
+        assert!(cmd(&mut none, "disk format").1.contains("disk format: no_disk"));
+        let mut waiting = Disk(Vec::new(), Some(Storage { persistent: false, kib: 256, spare_sectors: Some(16384) }));
+        assert!(cmd(&mut waiting, "disk").1.contains("blank disk waiting: 8192 KiB; disk format makes it the volume"));
+        let (ran, shown) = cmd(&mut waiting, "disk format");
+        assert_eq!(ran, Some("disk_format"));
+        assert!(shown.contains("files now live on the persistent disk, 8192 KiB"), "{shown}");
+        let shown = cmd(&mut waiting, "disk").1;
+        assert!(shown.contains("on the persistent disk, 8192 KiB\r\n"), "{shown}");
+        assert!(!shown.contains("no persistent disk"));
+        assert!(cmd(&mut waiting, "disk format").1.contains("disk format: no_blank_disk"));
     }
 
     #[test]

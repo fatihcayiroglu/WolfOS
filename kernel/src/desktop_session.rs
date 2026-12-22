@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use crate::{acpi_walk, ps2_irq, ps2_mouse, serial, user_app};
+use crate::{acpi_walk, ata_pio, ps2_irq, ps2_mouse, serial, user_app};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the shell's facts are read from, fixed at boot.
@@ -34,6 +34,56 @@ pub struct Boot {
     pub power: Option<acpi_walk::PowerPlan>,
     /// Limine's higher-half direct map, for Ring 3 program launches.
     pub hhdm: u64,
+}
+
+/// The persistent disk, when a legacy IDE channel has one (ADR-0342).
+struct AtaDisk(ata_pio::Ata<ata_pio::LegacyPorts>);
+
+impl crate::wolffs::Disk for AtaDisk {
+    fn block_size(&self) -> usize {
+        ata_pio::SECTOR
+    }
+    fn blocks(&self) -> u64 {
+        self.0.sectors()
+    }
+    fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), crate::wolffs::IoError> {
+        self.0.read_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    }
+    fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), crate::wolffs::IoError> {
+        self.0.write_sector(lba, block).map_err(|_| crate::wolffs::IoError)
+    }
+    fn flush(&mut self) -> Result<(), crate::wolffs::IoError> {
+        self.0.flush().map_err(|_| crate::wolffs::IoError)
+    }
+}
+
+static mut ATA_DISK: Option<AtaDisk> = None;
+
+/// A disk on the primary channel of a PCI IDE controller in
+/// compatibility mode. No port is touched unless PCI reports one, and no
+/// DMA or PCI command register is ever written.
+fn find_disk() -> Option<&'static mut AtaDisk> {
+    let mut legacy = false;
+    crate::pci::for_each_function(|address| {
+        let id = crate::pci::function_identity(address);
+        legacy |= ata_pio::legacy_primary(id.class, id.subclass, id.programming_interface);
+    });
+    if !legacy {
+        serial::write_line("WOLFOS_DISK_NONE reason=no_legacy_ide_channel");
+        return None;
+    }
+    match ata_pio::Ata::probe(ata_pio::LegacyPorts, ata_pio::PRIMARY, ata_pio::PRIMARY_CONTROL) {
+        Ok(ata) => {
+            serial::write_fmt(format_args!("WOLFOS_DISK_FOUND bus=ata_pio sectors={} dma=0\n", ata.sectors()));
+            // SAFETY: boot CPU only, once, before the desk exists.
+            let slot = unsafe { &mut *(&raw mut ATA_DISK) };
+            Some(slot.insert(AtaDisk(ata)))
+        }
+        Err(error) => {
+            serial::write_fmt(format_args!("WOLFOS_DISK_NONE reason={error:?}\n"));
+            None
+        }
+    }
 }
 
 /// The HHDM offset launches need; fixed before the desk starts.
@@ -442,9 +492,22 @@ pub fn run(boot: Boot) -> ! {
     // SAFETY: boot CPU only, called once; nothing else refers to BUFFERS.
     let buffers = unsafe { &mut *(&raw mut BUFFERS) };
     let wolf_files = start_files(&mut buffers.ram_disk);
+    // A WolfFS volume on a persistent disk replaces the RAM disk; a blank
+    // disk waits for `disk format`; any other disk is left alone.
+    let mut spare: Option<&'static mut dyn wolf_files::Disk> = None;
+    if let Some(disk) = find_disk() {
+        match wolf_files.use_disk(disk) {
+            Ok(()) => {}
+            Err((disk, why)) => {
+                serial::write_fmt(format_args!("WOLFOS_DISK_NOT_MOUNTED reason={why:?}\n"));
+                spare = Some(disk);
+            }
+        }
+    }
+    let storage = if wolf_files.on_disk() { "disk" } else { "ram" };
     match wolf_files.summary() {
         Some((generation, files, free)) => serial::write_fmt(format_args!(
-            "WOLFOS_DESKTOP_FILES volume=wolffs storage=ram generation={generation} files={files} free_kib={}\n",
+            "WOLFOS_DESKTOP_FILES volume=wolffs storage={storage} generation={generation} files={files} free_kib={}\n",
             free * wolf_files::BLOCK as u64 / 1024
         )),
         None => serial::write_fmt(format_args!(
@@ -481,6 +544,10 @@ pub fn run(boot: Boot) -> ! {
         }
     };
     HHDM.store(boot.hhdm, Ordering::Release);
+    if let Some(disk) = spare {
+        desk.set_spare_disk(disk);
+    }
+    let mut on_disk = desk.files_on_disk();
     desk.set_programs(&user_app::PROGRAMS, &mut kernel);
     let screen = &mut buffers.screen[..(width * height) as usize];
     let mut shown = Shown {
@@ -602,6 +669,10 @@ pub fn run(boot: Boot) -> ! {
         }
         // A command may have ended a process (kill, Ctrl-C): report it.
         pump(&mut desk);
+        if desk.files_on_disk() != on_disk {
+            on_disk = desk.files_on_disk();
+            serial::write_line("WOLFOS_DESKTOP_STORAGE storage=disk formatted=1");
+        }
         // WolfMonitor follows the machine and the desktop as they change.
         let irqs = x86_64::instructions::interrupts::without_interrupts(|| (ps2_irq::evidence().0, ps2_irq::aux_evidence().0));
         match desk.sample(facts(&boot), irqs, screen) {

@@ -396,6 +396,13 @@ desktop-session-smoke:
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
 
+# ADR-0342: a blank QEMU piix3-ide disk is formatted only on the shell's
+# explicit `disk format`; a second boot mounts it and runs the installed app.
+.PHONY: desktop-disk-smoke
+desktop-disk-smoke:
+	$(MAKE) iso FLAVOR=normal
+	python3 scripts/qemu_desktop_disk_smoke.py $(OUT)/wolfos-normal.iso
+
 .PHONY: ps2-desktop-terminal-smoke
 ps2-desktop-terminal-smoke:
 	$(MAKE) iso FLAVOR=ps2-desktop-terminal
@@ -1286,6 +1293,8 @@ test:
 	$(OUT)/wolf_editor_tests --skip unicode_width::
 	rustc --edition=2024 --test kernel/src/desktop_shell.rs -o $(OUT)/desktop_shell_tests
 	$(OUT)/desktop_shell_tests --skip unicode_width::
+	rustc --edition=2024 --test kernel/src/ata_pio.rs -o $(OUT)/ata_pio_tests
+	$(OUT)/ata_pio_tests
 	rustc --edition=2024 --test kernel/src/desktop_cursor.rs -o $(OUT)/desktop_cursor_tests
 	$(OUT)/desktop_cursor_tests
 	rustc --edition=2024 --test kernel/src/ps2_mouse.rs -o $(OUT)/ps2_mouse_tests
@@ -1346,6 +1355,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_session_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_disk_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_user_timer_nonyield_exit_evidence.py' -v
