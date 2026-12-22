@@ -12,7 +12,7 @@
 .equ SYS_WOLFOS_ID, 1      # () -> the WolfOS ABI id
 .equ SYS_U32_ADD, 2        # (a, b) -> a + b, checked
 .equ SYS_EXIT_ZERO, 3      # () -> does not return
-.equ SYS_PUTC, 4           # (byte) -> 0; one byte to WolfTerminal
+.equ SYS_PUTC, 4           # (byte) -> 0; printable ASCII or newline to WolfTerminal
 .equ SYS_EXIT_STATUS, 9    # (status) -> does not return
 
 // Files (ADR-0343, ADR-0345), answered by the desktop.
