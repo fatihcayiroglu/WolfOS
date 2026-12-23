@@ -328,9 +328,9 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             wait_for(proc, output, b"focus=terminal\r\n", deadline)
 
-            def command(text: str, marker: bytes) -> None:
+            def command(text: str, marker: bytes, hold_ms: int | None = None) -> None:
                 start = len(output)
-                qmp.keys(*typed(text))
+                qmp.keys(*typed(text), hold_ms=hold_ms)
                 wait_for(proc, output, marker, deadline, start=start)
 
             command("layout us", b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
@@ -348,11 +348,14 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 command("run simd &", f"WOLFOS_APP_SPAWN name=simd pid={pid} ".encode())
             if moved_simd := simd_move(cpus, stall):
                 # Move it in mid-run: once a slice of it has come back from
-                # an AP. A fixed wait raced its exit on fast runners, where
-                # it has an AP to itself and ends in about two seconds.
+                # an AP. With an AP to itself, simd ends in about a second
+                # on a fast runner, about as long as typing a command at
+                # QEMU's default 100 ms per key, so this one is typed with
+                # 10 ms keys (ADR-0371).
                 pid, mask = moved_simd
                 wait_for(proc, output, f"WOLFOS_APP_ON_AP pid={pid} ".encode(), deadline)
-                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
+                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode(),
+                        hold_ms=10)
             for pid in (spins + 1, spins + 2):
                 wait_for(proc, output, f"WOLFOS_APP_EXIT name=simd pid={pid} ".encode(), deadline)
             # Let the balancer settle once simd is gone: a spin it moved to

@@ -37,3 +37,17 @@ safely, but no `WOLFOS_APP_RECALLED` line is written, so the check failed
 - Two new host tests cover a crossed recall: one on the right AP passes,
   one on another AP fails. A crossed kill recall is not counted as a call
   back by IPI.
+
+## Addendum: typing speed
+
+Main's P0 for `04ade3d` failed the same 16-CPU step again. The new
+`WOLFOS_APP_ON_AP` line came on time, but `simd` still exited before
+`taskset` answered. QEMU's `send-key` holds each key for 100 ms by
+default, so typing `taskset 6 0x1` and Enter takes about 1.4 seconds.
+On a fast runner, `simd` with an AP to itself needs only about that long
+for the rest of its run. The statement above that the move no longer
+depends on runner speed was therefore wrong.
+
+The smoke now types that one command with 10 ms key holds (QMP
+`hold-time`), so it takes about 0.15 seconds. `Qmp.keys` takes an
+optional hold time. Every other command keeps QEMU's default.
