@@ -821,9 +821,12 @@ fn query_display_now(
             *b=unsafe{response_ptr.add(i).read_volatile()};
         }
     }
-    display::validate_index_fenced(
+    // All-scanout validation: a malformed later scanout refuses the
+    // readback instead of letting scanout 0 pass on a partially
+    // trusted response. The caller still consumes scanout 0.
+    display::validate_index_fenced_all(
         index,selected,used_index,head,len,&response,TX_READBACK_FENCE
-    ).map_err(|_|"display_readback")
+    ).map(|all|all.primary()).map_err(|_|"display_readback")
 }
 
 /// The host's answer for the applied-mode stage: the elapsed time the window is
@@ -2107,11 +2110,15 @@ pub fn verify(hhdm:u64,entries:&[&Entry],
                                 ((vas[4]+n as u64)as *const u8).read_volatile()
                             };
                         }
-                        if let Ok(mode)=display::validate(
+                        if let Ok(all)=display::validate_all(
                             layout.selected,used_idx,used_head,used_len,&resp
                         ){
                             completed=true;
-                            display_info=Some(mode);
+                            display_info=Some(all.primary());
+                            serial::write_fmt(format_args!(
+                                "WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled={} total={}\n",
+                                all.enabled_count(),display::MAX_SCANOUTS,
+                            ));
                         }
                     }
                     #[cfg(feature="qemu-virtio-gpu-edid-live-smoke")]

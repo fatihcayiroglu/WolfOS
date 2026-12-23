@@ -261,3 +261,28 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   still needs a per-machine host-target override for the std test bin
   (`.cargo/config.toml` pins `x86_64-unknown-none`); prefer user-level
   `rust-analyzer.cargo.target` over committing a machine-specific value.
+
+## FCC exact-PCI driver selection (PR #390) and multi-scanout contract
+
+- Draft PR #390 (`feat/fcc-exact-pci-driver-selection`, base
+  `integration/evren-convergence` @ `357ffaf`) captures the complete PCI
+  identity tuple (subsystem/revision were previously never read) and adds
+  fail-closed `select_driver`/`authorize_selected_driver` plus the shared
+  `DisplayIdentitySlots` retention store; see ADR-0114. P0 CI passed on
+  head `e4ee09e` in run 48842999067 (build-and-boot). Production registries
+  stay empty and `native_binding=0`; selection binds nothing. Mandatory
+  human review still gates any merge.
+- Stacked follow-up `feat/fcc-virtio-multi-scanout-contract` adds
+  all-sixteen-scanout `validate_all`/`validate_index_fenced_all` to the
+  VirtIO-GPU display-info contract (host-tested; live path still consumes
+  scanout 0 pending QEMU multi-scanout proof). Do not duplicate either
+  slice; coordinate through the remote branches.
+- Draft PR #394 (`feat/fcc-typed-driver-authorization`, base #390):
+  typed authorization + DMA evidence from detection facts + PCI
+  header-type gate (ADR-0115). P0 passed on `144bdc1`, run 48874956233.
+- Branch `feat/fcc-virtio-live-multiscanout` (base #391 `915c857`):
+  live GET_DISPLAY_INFO + fenced readback now validate all 16 scanouts
+  and consume `primary()` (`WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled=N`).
+  Existing QEMU smokes in CI are the acceptance path for real QEMU
+  responses; a true 2-head QEMU proof is still pending (QEMU multi-head
+  property not yet verified locally — do not claim it).
