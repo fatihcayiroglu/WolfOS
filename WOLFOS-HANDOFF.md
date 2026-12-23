@@ -106,3 +106,158 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   built the ELF. [Rust tracking issue](https://github.com/rust-lang/rust/issues/117938)
 - Integration preparation preserves the original branch history. Exact-head
   checks and human review remain prerequisites for integration.
+
+## FCC exact-PCI selection, multi-scanout, typed authorization (PRs #390/#391 + stacked)
+
+- Draft PR #390 (`feat/fcc-exact-pci-driver-selection`, base
+  `integration/evren-convergence` @ `357ffaf`): captures the complete PCI
+  identity tuple and adds fail-closed `select_driver` /
+  `authorize_selected_driver` + `DisplayIdentitySlots`; ADR-0114. P0 CI
+  passed on `e4ee09e`, run 48842999067.
+- Draft PR #391 (`feat/fcc-virtio-multi-scanout-contract`, stacked on
+  #390): all-sixteen-scanout `validate_all`/`validate_index_fenced_all`
+  for the VirtIO-GPU display-info contract (host-tested; live path still
+  scanout 0 pending QEMU proof). P0 passed on `915c857`, run 48851634523.
+- Branch `feat/fcc-typed-driver-authorization` (based on `e4ee09e`):
+  replaces #390's boolean authorization parameters with typed evidence
+  bound to package/device/BDF/domain/release — `DeviceBinding` over a
+  `DiscoveredDevice` discovery record, `ReleaseAuthorization` with
+  anchor-generation freshness, ledger-instance-stamped leases, full
+  registry-manifest equality, `DmaProofBundle` domain backed by a live
+  `DmaDomain` lease. `iommu_detect::detect` returns counters;
+  `from_detection_facts` yields denying evidence + first missing gate
+  from real detection state (firmware-enabled never counts). PCI header
+  type (`pci_header_type`, host-tested) gates subsystem 0x2C reads;
+  non-type-0 functions count as skipped. ADR-0115 (0114 on #390 branch).
+  Host: 92/92 driver-security tests. ECC rust+security reviews: no
+  Critical/High on final tree; the proof-bundle producer seam is
+  caller-counted until the hardware validator stage exists — do not
+  wire a loader to bundles from any other source. Human review gates all.
+  Follow-up (2026-12-12): construction sealed — `DmaProofBundle` now
+  lives in the private `dma_proof` submodule with `pub(super)` gate
+  tokens; domain/segment/ledger-instance/lease-generation are derived
+  from a live ledger claim at collect time and re-verified live at
+  authorization (stale bundles die on domain re-claim). ECC rust +
+  security re-reviews on the sealing diff: no Critical/High (one HIGH
+  claim on `from_validated_runtime` triaged as not a bypass —
+  `AuthorizationEvidence` fields are private with no constructor).
+  Follow-up (2026-12-13, stacked on #394): exact-encoding audit
+  readbacks in `iommu_backend` — `contains_second_level` (VT-d
+  context), `contains_translation` (AMD-Vi DTE, promoted from
+  cfg(test) with alignment/domain guards after a host test caught
+  unaligned-root aliasing through the DTE_VALID bit),
+  `contains_mapping` (both DMA table formats) — wired into both
+  QEMU IOMMU smokes before hardware use. Host: 94/94 driver-security
+  bin tests; both smoke feature builds check clean; live QEMU
+  evidence pending slice-PR CI. Still deferred: OS unit/int-remap
+  enablement readbacks, group isolation audit, in-subtree validator.
+  Follow-up (2026-12-13, stacked on audit slice): in-subtree
+  validator `driver_security::dma_validator` —
+  `validate_vtd`/`validate_amdvi` audit root→context binding,
+  context/DTE entry and every claimed mapping over live table
+  structures and mint sealed tokens from the readbacks (tables
+  2/2 VT-d, 1/1 AMD-Vi; mappings = audited count); unit/int-remap/
+  group arrive as caller `GateCounts` (residual contract, no honest
+  producer yet). Host: 96/96; kernel default + both smoke feature
+  checks clean, no new warnings. No production caller; DMA denied.
+  Follow-up (2026-12-13, stacked on validator): unit-state readback
+  decoders — `VtdUnitState` (GSTS TE/RTPS present state) and
+  `AmdViUnitState::event_log_enabled` (CONTROL bit 2), host-tested
+  with literal-bit and bit-independence cases. Present state only:
+  firmware may have enabled first, so honest `GateCounts` still
+  require a future enable-and-observe-transition producer.
+  Follow-up (2026-12-13, stacked on unit-state): DMAR isolation
+  group audit — `acpi_tables::dmar_isolation_group` resolves the
+  claiming unit per segment (single-hop endpoint scopes only;
+  sub-hierarchy presence blocks weaker outcomes as unresolvable
+  from ACPI; include-all last; cross-unit contradictions return
+  the new `AmbiguousDmarClaim`; malformed scopes fail closed)
+  and enumerates single-hop endpoint members (deduped, cap 64
+  binds the winner only) with a `group_complete` flag.
+  Host: 100/100. ACPI membership only — per-member hardware
+  audits remain the deferred `GateCounts` half. PR #453 CI SUCCESS.
+  Follow-up (2026-12-13, stacked on DMAR): IVRS isolation group —
+  `acpi_tables::ivrs_isolation_group` (per-segment Specific > All,
+  cross-block contradictions return new `AmbiguousIvrsClaim`,
+  malformed entries fail closed anywhere, winning enumeration
+  cap 64 with completeness flag) over a shared entry scan;
+  `contains_device` refactored onto it unchanged in behavior.
+  Host: 102/102. PR #454 (DMAR) CI SUCCESS.
+  Follow-up (2026-12-13, stacked on IVRS): OS-enablement
+  transition counters — `count_vtd_os_enabled` /
+  `count_amdvi_os_enabled` pair before/after unit snapshots by
+  (segment, register_base) and count only disabled→enabled
+  transitions (firmware-on never counts; reverse/unpaired/
+  duplicate keys fail closed). Host: 105/105. Runtime enable
+  writes + QEMU proof remain the deferred producer half.
+  Follow-up (2026-12-13, stacked on transition counters): runtime
+  enable operations — `enable_vtd_unit_os` / `enable_amdvi_unit_os`
+  (identity-bound accessor, fresh disabled readback required,
+  firmware-pre-enabled refuses without writing, GCMD TE / CONTROL
+  write preserving other live bits, bounded readback poll with
+  RTPS/event-log regression and EFR drift checks) and the
+  `GateCounts` units producers `enable_vtd_units_os` /
+  `enable_amdvi_units_os` (completeness derived from
+  `DeclaredUnits` itself — overflow/conflicting repeats refused,
+  base-alone dedupe — preflight before any write, fresh snapshot
+  before each write, final sweep, sealed `OsEnabledUnits` token;
+  partial failure returns no token). Both QEMU smokes enable
+  through the single-unit operations. Host tests + exact-head CI
+  evidence on the PR.
+  Remaining deferred: interrupt-remapping enable readback,
+  per-member group hardware audits, boot-path wiring. No
+  production caller; DMA denied. PR #456 CI SUCCESS.
+  Follow-up (2026-12-13, stacked on runtime enable): AMD-Vi smoke
+  ordering correction — the enable previously ran before the
+  base-verification result was evaluated (regression from the
+  producer wiring); bases are now published and verified by
+  `publish_and_verify_amdvi_bases` into a sealed token, and
+  `enable_amdvi_unit_os_after_bases_verified` re-reads them and
+  refuses with zero CONTROL writes on any mismatch, with a host
+  regression test asserting zero CONTROL reads/writes. Smoke
+  cleanup now bounded-polls STATUS running bits clear before
+  declaring the unit stopped. Parent PR #457 CI SUCCESS; this
+  correction's exact-head CI pending at commit time.
+  Follow-up (2026-12-13, stacked on ordering correction):
+  AMD-Vi bases-token binding — `AmdViBasesVerified` now binds
+  register_base + segment + publication generation (per-unit
+  generation slots; supersede/revoke via
+  `revoke_amdvi_bases_verified`), publish refuses while the unit
+  translates or its command/event engines run (quiescence checked
+  before and after the base writes, heads/tails zero), and the
+  gated enable rejects cross-unit,
+  stale, and revoked tokens with zero CONTROL writes. Host
+  regression scenarios cover each refusal. Parent PR #458 CI
+  SUCCESS.
+  Follow-up (2026-12-13): ADR-0116 records QEMU-header-verified
+  VT-d IR definitions (IRTA fixed 0xB8; GCMD IRE/SIRTP bits
+  25/24; GSTS IRES/IRTPS bits 25/24; ECAP IR bit 3; no ECAP IRTA
+  offset field) with spec references. The earlier 0xF00 candidate
+  is rejected — no speculative register writes. IRTE layout and
+  IRTA size semantics remain pending spec extraction; AMD IR
+  definitions unverified (EFR `0x29d3` recorded as data only).
+
+## Local toolchain findings (2026-12-11, this machine)
+
+- The `curve25519-dalek` 4.1.3 SIMD-backend LLVM crash
+  (`Do not know how to split the result of this operator!`) reproduces in
+  codegen for `x86_64-unknown-none` on BOTH rustc 1.102.0-nightly
+  `522d96a57` and stable 1.100.1 (supersedes the "still needs triage"
+  note above: crash report captured locally). Target-feature flags do
+  not select the backend; dalek's build script defaults x86_64-64 to
+  `simd` and honors env `CARGO_CFG_CURVE25519_DALEK_BACKEND=serial|fiat`.
+  Verified workaround: `cargo clean -p curve25519-dalek` first (build
+  script declares no rerun-if-env-changed, stale cfg survives otherwise)
+  then build with `CARGO_CFG_CURVE25519_DALEK_BACKEND=serial` — full
+  kernel binary builds/links on this nightly. CI's older Linux rustc
+  builds simd fine; no repo config changed for this local workaround.
+- `rust-analyzer` is not shipped in the nightly toolchain (rustup proxy
+  errors `Unknown binary 'rust-analyzer.exe'`). Installed via rustup:
+  `rustup toolchain install stable --profile minimal` +
+  `rustup component add --toolchain stable rust-analyzer` → RA 1.100.1
+  at `~/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin/rust-analyzer.exe`;
+  invoke as `rustup run stable rust-analyzer`. `rust-src` is installed
+  for nightly; repo `rust-toolchain.toml` pins nightly for cargo. RA
+  still needs a per-machine host-target override for the std test bin
+  (`.cargo/config.toml` pins `x86_64-unknown-none`); prefer user-level
+  `rust-analyzer.cargo.target` over committing a machine-specific value.

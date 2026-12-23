@@ -19,7 +19,9 @@ pub enum TableError {
     DuplicateRootEntry,
     InvalidMadtEntry,
     InvalidDmar,
+    AmbiguousDmarClaim,
     InvalidIvrs,
+    AmbiguousIvrsClaim,
     DuplicateProcessorId,
     TooManyProcessors,
     InvalidTpm2,
@@ -446,6 +448,247 @@ impl DmarUnit<'_> {
     }
 }
 
+/// How a DMAR remapping unit claims one PCI function. Staged
+/// API: consumed by the future isolation validator; no production
+/// caller yet. An ACPI claim is a firmware assertion, not
+/// isolation proof — see `dmar_isolation_group`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmarClaimKind {
+    /// A single-hop endpoint scope (type 1, path length 1) on the
+    /// device's segment and start bus naming this exact
+    /// device/function. Multi-hop endpoint scopes describe
+    /// devices behind bridges and cannot be matched to a BDF
+    /// without PCI bridge ancestry, so they never claim here.
+    Endpoint,
+    /// The unit's include-all flag claims every PCI device no
+    /// scope lists (ACPI DMAR DRHD flag semantics).
+    IncludeAll,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmarClaim {
+    pub segment: u16,
+    pub register_base: u64,
+    pub kind: DmarClaimKind,
+}
+
+/// Maximum endpoint-claimed devices enumerated for one unit.
+/// Larger firmware groups fail closed (`InvalidDmar`) rather
+/// than truncating isolation evidence.
+pub const MAX_DMAR_GROUP_DEVICES: usize = 64;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DmarIsolationGroup {
+    pub claim: DmarClaim,
+    /// Single-hop endpoint-claimed `(bus, device, function)`
+    /// triples of the claiming unit, in firmware scope order,
+    /// deduplicated. Only `members[..member_count]` are valid;
+    /// the rest is 0xFF padding (never a real BDF). For an
+    /// `IncludeAll` claim this is empty: the queried device is
+    /// unscoped, so its true group is every unscoped device in
+    /// the segment — not enumerable here.
+    pub members: [(u8, u8, u8); MAX_DMAR_GROUP_DEVICES],
+    pub member_count: usize,
+    /// True only when `members` enumerates the complete
+    /// isolation group: an `Endpoint` claim whose unit carries
+    /// no sub-hierarchy scope, no multi-hop endpoint scope, no
+    /// other-scope-type devices, and no include-all flag (each
+    /// would add unenumerated group members). `member_count`
+    /// must never be consumed as `group_checked` unless this is
+    /// true and every member was also hardware-audited.
+    pub group_complete: bool,
+}
+
+/// Resolve the DMAR remapping unit claiming one PCI function in
+/// `segment` and enumerate that unit's endpoint-claimed group.
+///
+/// Matching is deliberately narrow — an ACPI claim is a firmware
+/// assertion, not isolation proof, and a future `GateCounts`
+/// producer must still verify PCI bridge topology and per-member
+/// hardware state before counting anything:
+///
+/// - Only single-hop endpoint scopes (type 1, path length 1) in
+///   the queried segment on the start bus claim a device, by
+///   exact device/function. Multi-hop endpoint scopes name
+///   devices behind bridges whose downstream buses ACPI alone
+///   cannot resolve; they never claim here and add no members.
+/// - Sub-hierarchy scopes (type 2) are *unresolvable* from ACPI
+///   alone (membership below the bridge needs PCI topology).
+///   Their presence on the queried bus in the queried segment
+///   blocks every weaker outcome (include-all or unclaimed)
+///   with `AmbiguousDmarClaim`, and makes an endpoint winner's
+///   group enumeration incomplete. An explicit endpoint claim
+///   still wins over sub-hierarchy presence.
+/// - Include-all units claim whatever no endpoint scope claims,
+///   per DRHD flag semantics.
+///
+/// Two same-segment units endpoint-claiming one device, or two
+/// include-all units, return `AmbiguousDmarClaim`. Malformed
+/// units/scopes fail the resolution closed (an earlier ambiguity
+/// decision may return first — both outcomes are errors, never
+/// claims). Unclaimed devices return `Ok(None)`.
+#[allow(dead_code)]
+pub fn dmar_isolation_group<'a>(
+    units: impl Iterator<Item = Result<DmarUnit<'a>, TableError>>,
+    segment: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Result<Option<DmarIsolationGroup>, TableError> {
+    if device >= 32 || function >= 8 {
+        return Err(TableError::InvalidDmar);
+    }
+    let mut winner: Option<DmarIsolationGroup> = None;
+    let mut winner_overflow = false;
+    let mut saw_subhierarchy_same_bus = false;
+    for unit in units {
+        let unit = unit?;
+        // Every scope is parse-validated (malformed firmware fails
+        // the whole resolution), but only same-segment units can
+        // claim or contribute members.
+        let same_segment = unit.segment == segment;
+        let mut members = [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES];
+        let mut member_count = 0usize;
+        let mut overflow = false;
+        let mut endpoint_claim = false;
+        // Anything in this unit that could add group members the
+        // single-hop enumeration cannot list: sub-hierarchy
+        // scopes, multi-hop endpoint scopes, other scope types,
+        // or the include-all flag (unscoped devices join too).
+        let mut enumeration_incomplete = unit.include_all_pci_devices;
+        for scope in unit.scopes() {
+            let scope = scope?;
+            match scope.scope_type {
+                2 => {
+                    if scope.path_length == 0 {
+                        return Err(TableError::InvalidDmar);
+                    }
+                    enumeration_incomplete = true;
+                    if same_segment && scope.start_bus == bus {
+                        saw_subhierarchy_same_bus = true;
+                    }
+                }
+                1 => {
+                    if scope.path_length == 0 {
+                        return Err(TableError::InvalidDmar);
+                    }
+                    // Only single-hop endpoint scopes name a full
+                    // BDF resolvable from ACPI alone; multi-hop
+                    // scopes describe devices behind bridges and
+                    // make this unit's enumeration incomplete.
+                    if scope.path_length != 1 {
+                        enumeration_incomplete = true;
+                        continue;
+                    }
+                    if !same_segment {
+                        continue;
+                    }
+                    let only = scope.path[0];
+                    let member = (scope.start_bus, only.device, only.function);
+                    if !members[..member_count].contains(&member) {
+                        if member_count == MAX_DMAR_GROUP_DEVICES {
+                            overflow = true;
+                        } else {
+                            members[member_count] = member;
+                            member_count += 1;
+                        }
+                    }
+                    if scope.start_bus == bus
+                        && only.device == device
+                        && only.function == function
+                    {
+                        endpoint_claim = true;
+                    }
+                }
+                // IOAPIC/HPET/ACPI-namespace scopes (types 3-5)
+                // and any future types: parse-validated above, but
+                // their devices are not enumerable here.
+                _ => {
+                    enumeration_incomplete = true;
+                }
+            }
+        }
+        if !same_segment {
+            continue;
+        }
+        let (kind, group) = if endpoint_claim {
+            (
+                DmarClaimKind::Endpoint,
+                DmarIsolationGroup {
+                    claim: DmarClaim {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        kind: DmarClaimKind::Endpoint,
+                    },
+                    members,
+                    member_count,
+                    group_complete: !enumeration_incomplete,
+                },
+            )
+        } else if unit.include_all_pci_devices {
+            (
+                DmarClaimKind::IncludeAll,
+                DmarIsolationGroup {
+                    claim: DmarClaim {
+                        segment: unit.segment,
+                        register_base: unit.register_base,
+                        kind: DmarClaimKind::IncludeAll,
+                    },
+                    members: [(u8::MAX, u8::MAX, u8::MAX); MAX_DMAR_GROUP_DEVICES],
+                    member_count: 0,
+                    group_complete: false,
+                },
+            )
+        } else {
+            continue;
+        };
+        match &winner {
+            None => {
+                winner = Some(group);
+                winner_overflow = overflow;
+            }
+            Some(existing) => {
+                let existing_strong =
+                    existing.claim.kind == DmarClaimKind::Endpoint;
+                let new_strong = kind == DmarClaimKind::Endpoint;
+                if existing_strong && new_strong {
+                    return Err(TableError::AmbiguousDmarClaim);
+                }
+                if existing_strong {
+                    // Include-all yields to endpoint claims.
+                    continue;
+                }
+                if new_strong {
+                    winner = Some(group);
+                    winner_overflow = overflow;
+                } else {
+                    // Two include-all units both claim everything.
+                    return Err(TableError::AmbiguousDmarClaim);
+                }
+            }
+        }
+    }
+    // The enumeration cap binds the winning group only; losing
+    // units with oversized scope lists do not poison resolution.
+    if winner_overflow
+        && winner
+            .as_ref()
+            .is_some_and(|g| g.claim.kind == DmarClaimKind::Endpoint)
+    {
+        return Err(TableError::InvalidDmar);
+    }
+    // Unresolved sub-hierarchy presence blocks include-all and
+    // unclaimed outcomes; an explicit endpoint claim still wins.
+    match winner {
+        Some(group) if group.claim.kind == DmarClaimKind::Endpoint => Ok(Some(group)),
+        _ if saw_subhierarchy_same_bus => Err(TableError::AmbiguousDmarClaim),
+        other => Ok(other),
+    }
+}
+
 pub struct DmarUnitIter<'a> {
     bytes: &'a [u8],
     cursor: usize,
@@ -662,13 +905,108 @@ pub struct IvrsHardwareBlock<'a> {
     device_entries: &'a [u8],
 }
 
+/// How an IVHD block claims one requester ID. Staged API: see
+/// `ivrs_isolation_group`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IvrsClaimKind {
+    /// A specific/range/alias/special entry names this requester.
+    Specific,
+    /// A type-0x01 entry claims every requester ID.
+    All,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvrsClaim {
+    pub segment: u16,
+    pub register_base: u64,
+    pub kind: IvrsClaimKind,
+}
+
+/// Maximum requester IDs enumerated for one IVHD block's group.
+/// Larger winners fail closed (`InvalidIvrs`).
+pub const MAX_IVRS_GROUP_DEVICES: usize = 64;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvrsIsolationGroup {
+    pub claim: IvrsClaim,
+    /// Specifically listed requester IDs of the claiming block
+    /// (specific entries, expanded ranges and alias ranges,
+    /// special pairs), in firmware order, deduplicated. Only
+    /// `members[..member_count]` are valid; the rest is 0xFFFF
+    /// padding. For an `All` claim the true group is every
+    /// requester in the segment, which is not enumerable here.
+    pub members: [u16; MAX_IVRS_GROUP_DEVICES],
+    pub member_count: usize,
+    /// True only for a `Specific` claim whose unit carries no
+    /// type-0x01 entry, no enumeration overflow, and no
+    /// unenumerated entry kinds (0x05/0x46/0x47/0x48) in *any*
+    /// same-segment block (an alias pair elsewhere could name
+    /// this device). `member_count` must never be consumed as
+    /// `group_checked` unless this is true and every member was
+    /// also hardware-audited.
+    pub group_complete: bool,
+}
+
+#[derive(Clone, Copy)]
+struct IvrsScan {
+    matched: Option<IvrsClaimKind>,
+    members: [u16; MAX_IVRS_GROUP_DEVICES],
+    member_count: usize,
+    overflow: bool,
+    saw_all: bool,
+    saw_unenumerated: bool,
+}
+
+fn ivrs_push_member(
+    members: &mut [u16; MAX_IVRS_GROUP_DEVICES],
+    member_count: &mut usize,
+    overflow: &mut bool,
+    device_id: u16,
+) {
+    // Once overflowed the enumeration state is frozen; skipping
+    // keeps huge firmware ranges O(cap) instead of O(range × cap).
+    if *overflow {
+        return;
+    }
+    if !members[..*member_count].contains(&device_id) {
+        if *member_count == MAX_IVRS_GROUP_DEVICES {
+            *overflow = true;
+        } else {
+            members[*member_count] = device_id;
+            *member_count += 1;
+        }
+    }
+}
+
 impl IvrsHardwareBlock<'_> {
     /// Validate the complete device-entry list and check whether it covers
     /// this requester ID. Unknown, malformed, or unclosed ranges fail closed.
     pub fn contains_device(&self, device_id: u16) -> Result<bool, TableError> {
+        // Validation-only walk: never enumerate ranges here, so
+        // the per-boot iterator validation stays O(entries).
+        Ok(self.scan(Some(device_id), false)?.matched.is_some())
+    }
+
+    /// One validation walk over the complete entry list: match
+    /// classification for `device_id` (when given) plus, only when
+    /// `enumerate` is set, enumeration of every specifically
+    /// listed requester ID. Any malformed or unclosed entry fails
+    /// the whole scan closed.
+    fn scan(&self, device_id: Option<u16>, enumerate: bool) -> Result<IvrsScan, TableError> {
+        let mut scan = IvrsScan {
+            matched: None,
+            members: [u16::MAX; MAX_IVRS_GROUP_DEVICES],
+            member_count: 0,
+            overflow: false,
+            saw_all: false,
+            saw_unenumerated: false,
+        };
+        let mut found_specific = false;
         let mut cursor = 0;
         let mut range_start: Option<(u16, Option<u16>)> = None;
-        let mut found = false;
         while cursor < self.device_entries.len() {
             let remaining = self.device_entries.len() - cursor;
             let entry = &self.device_entries[cursor..];
@@ -681,7 +1019,13 @@ impl IvrsHardwareBlock<'_> {
             if remaining < entry_bytes {
                 return Err(TableError::InvalidIvrs);
             }
-            if matches!(kind, 0x03 | 0x43 | 0x47) {
+            // 0x00 is the End entry: anything after it is padding,
+            // never a live claim. An open range here still fails
+            // the unclosed-range check after the loop.
+            if kind == 0x00 {
+                break;
+            }
+            if matches!(kind, 0x03 | 0x43) {
                 if range_start.is_some() {
                     return Err(TableError::InvalidIvrs);
                 }
@@ -699,24 +1043,87 @@ impl IvrsHardwareBlock<'_> {
                 if start > end {
                     return Err(TableError::InvalidIvrs);
                 }
-                found |= (start..=end).contains(&device_id);
+                if let Some(wanted) = device_id {
+                    found_specific |= (start..=end).contains(&wanted);
+                }
+                if enumerate {
+                    for id in start..=end {
+                        if scan.overflow {
+                            break;
+                        }
+                        ivrs_push_member(
+                            &mut scan.members,
+                            &mut scan.member_count,
+                            &mut scan.overflow,
+                            id,
+                        );
+                    }
+                }
                 if let Some(alias_start) = alias_start {
                     let Some(alias_end) = alias_start.checked_add(end - start) else {
                         return Err(TableError::InvalidIvrs);
                     };
-                    found |= (alias_start..=alias_end).contains(&device_id);
+                    if let Some(wanted) = device_id {
+                        found_specific |= (alias_start..=alias_end).contains(&wanted);
+                    }
+                    if enumerate {
+                        for id in alias_start..=alias_end {
+                            if scan.overflow {
+                                break;
+                            }
+                            ivrs_push_member(
+                                &mut scan.members,
+                                &mut scan.member_count,
+                                &mut scan.overflow,
+                                id,
+                            );
+                        }
+                    }
                 }
             } else {
                 match kind {
-                    0x01 => found = true,
-                    0x02 | 0x46 => {
-                        found |= u16::from_le_bytes([entry[1], entry[2]]) == device_id;
+                    0x01 => scan.saw_all = true,
+                    0x02 => {
+                        let id = u16::from_le_bytes([entry[1], entry[2]]);
+                        if device_id == Some(id) {
+                            found_specific = true;
+                        }
+                        if enumerate {
+                            ivrs_push_member(
+                                &mut scan.members,
+                                &mut scan.member_count,
+                                &mut scan.overflow,
+                                id,
+                            );
+                        }
                     }
                     0x42 => {
                         let source = u16::from_le_bytes([entry[1], entry[2]]);
                         let alias = u16::from_le_bytes([entry[4], entry[5]]);
-                        found |= source == device_id || alias == device_id;
+                        if device_id == Some(source) || device_id == Some(alias) {
+                            found_specific = true;
+                        }
+                        if enumerate {
+                            ivrs_push_member(
+                                &mut scan.members,
+                                &mut scan.member_count,
+                                &mut scan.overflow,
+                                source,
+                            );
+                            ivrs_push_member(
+                                &mut scan.members,
+                                &mut scan.member_count,
+                                &mut scan.overflow,
+                                alias,
+                            );
+                        }
                     }
+                    // 0x05/0x46/0x47/0x48 carry requesters this
+                    // resolver does not interpret (0x46/0x47/0x48
+                    // are the APM variable-range triple; their
+                    // layout is not guessed here). They never
+                    // match and always taint completeness.
+                    0x05 | 0x46 | 0x47 | 0x48 => scan.saw_unenumerated = true,
                     _ => {}
                 }
             }
@@ -725,7 +1132,165 @@ impl IvrsHardwareBlock<'_> {
         if range_start.is_some() {
             return Err(TableError::InvalidIvrs);
         }
-        Ok(found)
+        scan.matched = if found_specific {
+            Some(IvrsClaimKind::Specific)
+        } else if scan.saw_all {
+            Some(IvrsClaimKind::All)
+        } else {
+            None
+        };
+        Ok(scan)
+    }
+}
+
+/// Resolve the IVHD unit claiming one requester ID
+/// (`bus << 8 | device << 3 | function`) in `segment` and
+/// enumerate that unit's specifically listed group.
+///
+/// An IVRS claim is a firmware assertion, not isolation proof:
+/// a future `GateCounts` producer must still verify segment,
+/// topology, and per-member hardware state before counting
+/// anything, and must never consume `member_count` as
+/// `group_checked` unless `group_complete` holds.
+///
+/// Precedence, fail-closed: a `Specific` claim beats an `All`
+/// claim. Two same-segment units with specific claims, or two
+/// with `All` entries matching, return `AmbiguousIvrsClaim`.
+/// Blocks sharing `(segment, register_base)` are one physical
+/// unit split across IVHD headers: their scans merge (members,
+/// overflow, taints) before resolution. Entry kinds this
+/// resolver does not interpret (0x05/0x46/0x47/0x48, including
+/// the APM variable-range triple whose layout is not guessed
+/// here) taint completeness in their own unit; the same kinds
+/// in *any* same-segment unit block `All`/unclaimed outcomes
+/// as `AmbiguousIvrsClaim`, since an alias pair there could
+/// name the queried device. Every block is parse-validated
+/// (foreign segments included); malformed firmware fails the
+/// resolution closed (an ambiguity decision may return before
+/// later blocks are scanned — both outcomes are errors, never
+/// claims), as does a winning specific enumeration over the
+/// device cap. Unclaimed requesters return `Ok(None)`.
+#[allow(dead_code)]
+pub fn ivrs_isolation_group<'a>(
+    blocks: impl Iterator<Item = Result<IvrsHardwareBlock<'a>, TableError>>,
+    segment: u16,
+    device_id: u16,
+) -> Result<Option<IvrsIsolationGroup>, TableError> {
+    const MAX_IVRS_UNITS: usize = 16;
+    let mut units: [Option<(u64, IvrsScan)>; MAX_IVRS_UNITS] = [None; MAX_IVRS_UNITS];
+    let mut saw_unenumerated_same_segment = false;
+    for block in blocks {
+        let block = block?;
+        let scan = block.scan(Some(device_id), true)?;
+        if block.segment != segment {
+            continue;
+        }
+        if scan.saw_unenumerated {
+            saw_unenumerated_same_segment = true;
+        }
+        let existing = units.iter_mut().find_map(|slot| match slot {
+            Some((base, merged)) if *base == block.register_base => Some(merged),
+            _ => None,
+        });
+        if let Some(merged) = existing {
+            for index in 0..scan.member_count {
+                let id = scan.members[index];
+                ivrs_push_member(
+                    &mut merged.members,
+                    &mut merged.member_count,
+                    &mut merged.overflow,
+                    id,
+                );
+            }
+            merged.overflow |= scan.overflow;
+            merged.saw_all |= scan.saw_all;
+            merged.saw_unenumerated |= scan.saw_unenumerated;
+            merged.matched = match (merged.matched, scan.matched) {
+                (Some(IvrsClaimKind::Specific), _)
+                | (_, Some(IvrsClaimKind::Specific)) => Some(IvrsClaimKind::Specific),
+                (Some(IvrsClaimKind::All), _) | (_, Some(IvrsClaimKind::All)) => {
+                    Some(IvrsClaimKind::All)
+                }
+                _ => None,
+            };
+        } else if let Some(empty) = units.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some((block.register_base, scan));
+        } else {
+            return Err(TableError::InvalidIvrs);
+        }
+    }
+
+    let mut winner: Option<IvrsIsolationGroup> = None;
+    let mut winner_overflow = false;
+    for unit in units.into_iter().flatten() {
+        let (register_base, scan) = unit;
+        let Some(kind) = scan.matched else {
+            continue;
+        };
+        // An All winner's true group is every requester in the
+        // segment; listing only its specifically named subset
+        // would invite subset-as-group misuse, so members stay
+        // empty (mirrors the DMAR include-all arm).
+        let (members, member_count) = if kind == IvrsClaimKind::Specific {
+            (scan.members, scan.member_count)
+        } else {
+            ([u16::MAX; MAX_IVRS_GROUP_DEVICES], 0)
+        };
+        let group = IvrsIsolationGroup {
+            claim: IvrsClaim {
+                segment,
+                register_base,
+                kind,
+            },
+            members,
+            member_count,
+            group_complete: kind == IvrsClaimKind::Specific
+                && !scan.saw_all
+                && !scan.saw_unenumerated,
+        };
+        match &winner {
+            None => {
+                winner = Some(group);
+                winner_overflow = scan.overflow;
+            }
+            Some(existing) => {
+                let existing_strong = existing.claim.kind == IvrsClaimKind::Specific;
+                let new_strong = kind == IvrsClaimKind::Specific;
+                if existing_strong && new_strong {
+                    return Err(TableError::AmbiguousIvrsClaim);
+                }
+                if existing_strong {
+                    continue;
+                }
+                if new_strong {
+                    winner = Some(group);
+                    winner_overflow = scan.overflow;
+                } else {
+                    return Err(TableError::AmbiguousIvrsClaim);
+                }
+            }
+        }
+    }
+    if winner_overflow
+        && winner
+            .as_ref()
+            .is_some_and(|g| g.claim.kind == IvrsClaimKind::Specific)
+    {
+        return Err(TableError::InvalidIvrs);
+    }
+    // Cross-unit unenumerated taint: an alias pair in any other
+    // same-segment unit could name this device, so segment-wide
+    // unenumerated presence voids completeness — and blocks
+    // weaker (All/unclaimed) outcomes outright.
+    if let Some(group) = &mut winner {
+        if group.claim.kind == IvrsClaimKind::Specific && saw_unenumerated_same_segment {
+            group.group_complete = false;
+        }
+    }
+    match winner {
+        Some(group) if group.claim.kind == IvrsClaimKind::Specific => Ok(Some(group)),
+        _ if saw_unenumerated_same_segment => Err(TableError::AmbiguousIvrsClaim),
+        other => Ok(other),
     }
 }
 
@@ -1168,6 +1733,301 @@ mod tests {
         assert!(units.next().is_none());
     }
 
+    fn dmar_bytes(units: &[(u16, u64, bool, &[(u8, u8, &[(u8, u8)])])]) -> Vec<u8> {
+        let body: usize = units
+            .iter()
+            .map(|u| 16 + u.3.iter().map(|s| 6 + 2 * s.2.len()).sum::<usize>())
+            .sum();
+        let total = 48 + body;
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(b"DMAR");
+        bytes[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        bytes[36] = 39;
+        let mut off = 48;
+        for (segment, base, include_all, scopes) in units {
+            let len = 16 + scopes.iter().map(|s| 6 + 2 * s.2.len()).sum::<usize>();
+            bytes[off..off + 2].copy_from_slice(&0u16.to_le_bytes());
+            bytes[off + 2..off + 4].copy_from_slice(&(len as u16).to_le_bytes());
+            bytes[off + 4] = if *include_all { 1 } else { 0 };
+            bytes[off + 6..off + 8].copy_from_slice(&segment.to_le_bytes());
+            bytes[off + 8..off + 16].copy_from_slice(&base.to_le_bytes());
+            let mut cur = off + 16;
+            for (kind, bus, path) in *scopes {
+                bytes[cur] = *kind;
+                bytes[cur + 1] = (6 + 2 * path.len()) as u8;
+                bytes[cur + 5] = *bus;
+                for (index, (dev, fun)) in path.iter().enumerate() {
+                    bytes[cur + 6 + 2 * index] = *dev;
+                    bytes[cur + 7 + 2 * index] = *fun;
+                }
+                cur += 6 + 2 * path.len();
+            }
+            off += len;
+        }
+        checksum(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn dmar_group_resolves_endpoint_and_include_all_claims() {
+        // Endpoint claim with deduplicated group enumeration.
+        let bytes = dmar_bytes(&[(
+            0,
+            0xfed9_0000,
+            false,
+            &[
+                (1, 0x40, &[(3, 1)][..]),
+                (1, 0x40, &[(3, 2)][..]),
+                (1, 0x40, &[(3, 1)][..]),
+                (1, 0x41, &[(1, 0)][..]),
+            ],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            group.claim,
+            DmarClaim {
+                segment: 0,
+                register_base: 0xfed9_0000,
+                kind: DmarClaimKind::Endpoint,
+            }
+        );
+        assert_eq!(group.member_count, 3);
+        assert_eq!(
+            group.members[..3],
+            [(0x40, 3, 1), (0x40, 3, 2), (0x41, 1, 0)]
+        );
+        assert!(group.group_complete);
+        assert_eq!(group.members[3], (u8::MAX, u8::MAX, u8::MAX));
+        // Wrong bus and wrong segment are not claimed by this unit.
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x42, 3, 1).unwrap(),
+            None
+        );
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1).unwrap(),
+            None
+        );
+
+        // Multi-hop endpoint scopes never claim a root-bus device
+        // and contribute no fabricated members.
+        let bytes = dmar_bytes(&[(
+            0,
+            0x1000,
+            false,
+            &[(1, 0x40, &[(5, 0), (3, 1)][..]), (1, 0x40, &[(3, 2)][..])],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1).unwrap(),
+            None
+        );
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 1);
+        assert_eq!(group.members[0], (0x40, 3, 2));
+        // The multi-hop device is in the unit's group but not
+        // enumerable, so the enumeration is incomplete.
+        assert!(!group.group_complete);
+
+        // Include-all yields to a same-segment endpoint claim and
+        // claims everything else in its segment with an empty,
+        // explicitly incomplete member list. The segment-1
+        // endpoint scope claims only in segment 1.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (1, 0x3000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert_eq!(group.claim.register_base, 0x2000);
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 7, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::IncludeAll);
+        assert_eq!(group.claim.register_base, 0x1000);
+        assert_eq!(group.member_count, 0);
+        assert!(!group.group_complete);
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+    }
+
+    #[test]
+    fn dmar_group_refuses_ambiguous_invalid_and_unresolved_claims() {
+        // Two same-segment units endpoint-claiming one device
+        // contradict; the segment-1 claimant is unaffected.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (1, 0x3000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+
+        // Sub-hierarchy presence blocks include-all/unclaimed
+        // outcomes: membership below the bridge is unresolvable
+        // from ACPI alone.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(2, 0x40, &[(5, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        // ...but an explicit endpoint claim still wins, and the
+        // other unit's sub-hierarchy scope does not taint the
+        // winning unit's (complete) enumeration.
+        let bytes = dmar_bytes(&[
+            (0, 0x2000, false, &[(2, 0x40, &[(5, 0)][..])]),
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert!(group.group_complete);
+
+        // Sub-hierarchy scope in the winning unit itself makes
+        // its enumeration incomplete (subtree siblings missing).
+        let bytes = dmar_bytes(&[(
+            0,
+            0x1000,
+            false,
+            &[(1, 0x40, &[(3, 1)][..]), (2, 0x40, &[(5, 0)][..])],
+        )]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::Endpoint);
+        assert!(!group.group_complete);
+
+        // Two include-all units in one segment contradict; in
+        // different segments each claims only its own.
+        let bytes = dmar_bytes(&[(0, 0x1000, true, &[]), (0, 0x2000, true, &[])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+        let bytes = dmar_bytes(&[(0, 0x1000, true, &[]), (1, 0x2000, true, &[])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 1, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+
+        // Out-of-range device/function refuses before any matching.
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 32, 0),
+            Err(TableError::InvalidDmar)
+        );
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 8),
+            Err(TableError::InvalidDmar)
+        );
+
+        // Endpoint established first: a later include-all yields.
+        let bytes = dmar_bytes(&[
+            (0, 0x2000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x1000, true, &[]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+
+        // Sub-hierarchy alone blocks resolution entirely.
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &[(2, 0x40, &[(5, 0)][..])])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0),
+            Err(TableError::AmbiguousDmarClaim)
+        );
+
+        // Sub-hierarchy on another bus does not block this bus.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, true, &[]),
+            (0, 0x2000, false, &[(2, 0x41, &[(5, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 9, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, DmarClaimKind::IncludeAll);
+
+        // A malformed later unit fails the whole resolution closed
+        // even after a valid endpoint winner exists.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &[(1, 0x40, &[(3, 1)][..])]),
+            (0, 0x2000, false, &[(1, 0x40, &[(32, 0)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 3, 1),
+            Err(TableError::InvalidDmar)
+        );
+    }
+
+    #[test]
+    fn dmar_group_cap_binds_only_the_winning_unit() {
+        let paths: Vec<[(u8, u8); 1]> = (0..65u8).map(|i| [(i / 8, i % 8)]).collect();
+        let scopes: Vec<(u8, u8, &[(u8, u8)])> =
+            paths.iter().map(|p| (1, 0x40, &p[..])).collect();
+        // Winning unit with >64 endpoint scopes: fail closed.
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &scopes[..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 0, 0),
+            Err(TableError::InvalidDmar)
+        );
+        // A losing unit with >64 scopes does not poison resolution:
+        // (31, 7) is outside the generated paths, claimed cleanly
+        // by the second unit.
+        let bytes = dmar_bytes(&[
+            (0, 0x1000, false, &scopes[..]),
+            (0, 0x2000, false, &[(1, 0x40, &[(31, 7)][..])]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 31, 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x2000);
+        assert_eq!(group.member_count, 1);
+
+        // Exactly at the cap: succeeds with a complete group.
+        let paths64: Vec<[(u8, u8); 1]> = (0..64u8).map(|i| [(i / 8, i % 8)]).collect();
+        let scopes64: Vec<(u8, u8, &[(u8, u8)])> =
+            paths64.iter().map(|p| (1, 0x40, &p[..])).collect();
+        let bytes = dmar_bytes(&[(0, 0x1000, false, &scopes64[..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = dmar_isolation_group(dmar_units(&table).unwrap(), 0, 0x40, 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 64);
+        assert!(group.group_complete);
+    }
+
     #[test]
     fn dmar_scope_iterator_rejects_invalid_device_paths_and_reserved_flags() {
         let mut bad_path = sdt(b"DMAR", 48 + 16 + 8);
@@ -1308,6 +2168,298 @@ mod tests {
         assert_eq!(unit.contains_device(0x3001), Ok(true));
         assert_eq!(unit.contains_device(0x4001), Ok(true));
         assert_eq!(unit.contains_device(0x4002), Ok(false));
+    }
+
+    fn ivrs_bytes(blocks: &[(u16, u64, &[u8])]) -> Vec<u8> {
+        let total = 48 + blocks.iter().map(|b| 24 + b.2.len()).sum::<usize>();
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(b"IVRS");
+        bytes[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        let mut off = 48;
+        for (segment, base, entries) in blocks {
+            let len = 24 + entries.len();
+            bytes[off] = 0x10;
+            bytes[off + 2..off + 4].copy_from_slice(&(len as u16).to_le_bytes());
+            bytes[off + 8..off + 16].copy_from_slice(&base.to_le_bytes());
+            bytes[off + 16..off + 18].copy_from_slice(&segment.to_le_bytes());
+            bytes[off + 24..off + len].copy_from_slice(entries);
+            off += len;
+        }
+        checksum(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn ivrs_group_resolves_specific_claim_with_full_enumeration() {
+        let specific_entries: &[u8] = &[
+            0x02, 0x34, 0x12, 0, //
+            0x42, 0x78, 0x56, 0, 0xbc, 0x9a, 0, 0,  //
+            0x03, 0x00, 0x20, 0, 0x04, 0x02, 0x20, 0, //
+            0x43, 0x00, 0x30, 0, 0x00, 0x40, 0, 0, 0x04, 0x01, 0x30, 0,
+        ];
+        let all_entries: &[u8] = &[0x01, 0, 0, 0];
+        for blocks in [
+            &[(0, 0x2000, specific_entries), (0, 0x3000, all_entries)][..],
+            &[(0, 0x3000, all_entries), (0, 0x2000, specific_entries)][..],
+        ] {
+            let bytes = ivrs_bytes(blocks);
+            let table = parse_sdt(&bytes).unwrap();
+            let group =
+                ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x2001)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                group.claim,
+                IvrsClaim {
+                    segment: 0,
+                    register_base: 0x2000,
+                    kind: IvrsClaimKind::Specific,
+                }
+            );
+            assert_eq!(
+                group.members[..group.member_count],
+                [0x1234, 0x5678, 0x9abc, 0x2000, 0x2001, 0x2002, 0x3000, 0x3001, 0x4000, 0x4001]
+            );
+            assert!(group.group_complete);
+            assert_eq!(group.members[group.member_count], u16::MAX);
+            // Unlisted requester falls to the All block: incomplete,
+            // and its (empty) specific list is not the group.
+            let group =
+                ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x9999)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(group.claim.kind, IvrsClaimKind::All);
+            assert_eq!(group.claim.register_base, 0x3000);
+            assert_eq!(group.member_count, 0);
+            assert!(!group.group_complete);
+        }
+    }
+
+    #[test]
+    fn ivrs_group_refuses_ambiguous_malformed_and_overflow_winners() {
+        let specific: &[u8] = &[0x02, 0x34, 0x12, 0];
+        let all: &[u8] = &[0x01, 0, 0, 0];
+
+        // Two specific claimants in one segment contradict; the
+        // other segment's claimant is unaffected.
+        let bytes = ivrs_bytes(&[
+            (0, 0x2000, specific),
+            (0, 0x3000, specific),
+            (1, 0x4000, specific),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234),
+            Err(TableError::AmbiguousIvrsClaim)
+        );
+        let group =
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 1, 0x1234)
+                .unwrap()
+                .unwrap();
+        assert_eq!(group.claim.register_base, 0x4000);
+
+        // Two All blocks in one segment contradict.
+        let bytes = ivrs_bytes(&[(0, 0x2000, all), (0, 0x3000, all)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234),
+            Err(TableError::AmbiguousIvrsClaim)
+        );
+
+        // Segment isolation: a segment-1 specific claim does not
+        // displace the segment-0 All claim, and vice versa.
+        let bytes = ivrs_bytes(&[(1, 0x4000, specific), (0, 0x3000, all)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group =
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+                .unwrap()
+                .unwrap();
+        assert_eq!(group.claim.kind, IvrsClaimKind::All);
+        let group =
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 1, 0x1234)
+                .unwrap()
+                .unwrap();
+        assert_eq!(group.claim.kind, IvrsClaimKind::Specific);
+
+        // Malformed later block fails closed after a winner exists.
+        let bytes = ivrs_bytes(&[(0, 0x2000, specific), (0, 0x3000, &[0xff, 0, 0, 0][..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234),
+            Err(TableError::InvalidIvrs)
+        );
+
+        // An unenumerated entry kind in the winning block makes
+        // the enumeration incomplete (not an error).
+        let with_unenumerated: &[u8] = &[0x02, 0x34, 0x12, 0, 0x05, 0, 0, 0, 0, 0, 0, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, with_unenumerated)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group =
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+                .unwrap()
+                .unwrap();
+        assert_eq!(group.claim.kind, IvrsClaimKind::Specific);
+        assert!(!group.group_complete);
+
+        // Winning enumeration over the cap fails closed; a losing
+        // block's oversized range does not poison resolution.
+        let huge_range: &[u8] = &[0x03, 0x00, 0x00, 0, 0x04, 0xff, 0x00, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, huge_range)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x0080),
+            Err(TableError::InvalidIvrs)
+        );
+        let bytes = ivrs_bytes(&[(0, 0x2000, huge_range), (0, 0x3000, specific)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group =
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+                .unwrap()
+                .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+    }
+
+    #[test]
+    fn ivrs_group_taints_unenumerated_entries_and_merges_duplicate_bases() {
+        // APM variable-range triple (0x46/0x47/0x48): never matched,
+        // never enumerated — completeness is tainted, and with no
+        // other claimant the outcome is blocked as ambiguous.
+        let variable: &[u8] = &[
+            0x46, 0x00, 0x20, 0, 0, 0, 0, 0, //
+            0x47, 0x03, 0x20, 0, 0, 0, 0, 0, //
+            0x48, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let bytes = ivrs_bytes(&[(0, 0x2000, variable)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let block = ivrs_hardware_blocks(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(block.contains_device(0x2000), Ok(false));
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x2000),
+            Err(TableError::AmbiguousIvrsClaim)
+        );
+
+        // A specific winner loses completeness when another
+        // same-segment unit carries unenumerated entries (an
+        // alias pair there could name this device).
+        let specific: &[u8] = &[0x02, 0x34, 0x12, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, specific), (0, 0x3000, variable)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, IvrsClaimKind::Specific);
+        assert!(!group.group_complete);
+
+        // 0x00 terminates the entry list: entries after it are
+        // padding, never live claims or members.
+        let terminated: &[u8] = &[0x02, 0x34, 0x12, 0, 0x00, 0, 0, 0, 0x02, 0x78, 0x56, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, terminated)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let block = ivrs_hardware_blocks(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(block.contains_device(0x1234), Ok(true));
+        assert_eq!(block.contains_device(0x5678), Ok(false));
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.members[..group.member_count], [0x1234]);
+
+        // Duplicate (segment, register_base) headers merge into
+        // one unit's group.
+        let bytes = ivrs_bytes(&[
+            (0, 0x2000, &[0x02, 0x34, 0x12, 0, 0x02, 0x78, 0x56, 0][..]),
+            (0, 0x2000, &[0x02, 0xbc, 0x9a, 0][..]),
+        ]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 3);
+        assert_eq!(
+            group.members[..group.member_count],
+            [0x1234, 0x5678, 0x9abc]
+        );
+        assert!(group.group_complete);
+    }
+
+    #[test]
+    fn ivrs_group_overflow_pairing_and_boundaries() {
+        let specific: &[u8] = &[0x02, 0x34, 0x12, 0];
+        let all_with_range: &[u8] = &[0x01, 0, 0, 0, 0x03, 0x00, 0x00, 0, 0x04, 0xff, 0x00, 0];
+        let all: &[u8] = &[0x01, 0, 0, 0];
+
+        // All claimant whose specific enumeration overflowed,
+        // displaced by a clean Specific claimant: overflow state
+        // resets with the winner, resolution succeeds.
+        let bytes = ivrs_bytes(&[(0, 0x2000, all_with_range), (0, 0x3000, specific)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.register_base, 0x3000);
+        assert!(group.group_complete);
+
+        // Overflowed Specific winner retained against a later
+        // All claimant: still fails closed.
+        let big_range: &[u8] = &[0x03, 0x00, 0x00, 0, 0x04, 0xff, 0x00, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, big_range), (0, 0x3000, all)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x0080),
+            Err(TableError::InvalidIvrs)
+        );
+
+        // Exactly at the cap succeeds complete; one past fails.
+        let range64: &[u8] = &[0x03, 0x00, 0x00, 0, 0x04, 0x3f, 0x00, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, range64)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x0020)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 64);
+        assert!(group.group_complete);
+        let range65: &[u8] = &[0x03, 0x00, 0x00, 0, 0x04, 0x40, 0x00, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, range65)]);
+        let table = parse_sdt(&bytes).unwrap();
+        assert_eq!(
+            ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x0020),
+            Err(TableError::InvalidIvrs)
+        );
+
+        // Duplicates at the cap never set overflow.
+        let mut dup_entries = Vec::new();
+        for _ in 0..70 {
+            dup_entries.extend_from_slice(&[0x02, 0x34, 0x12, 0]);
+        }
+        let bytes = ivrs_bytes(&[(0, 0x2000, &dup_entries[..])]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.member_count, 1);
+        assert!(group.group_complete);
+
+        // Same-block Specific + All: specific wins the claim but
+        // the group is incomplete (the All entry covers peers).
+        let both: &[u8] = &[0x01, 0, 0, 0, 0x02, 0x34, 0x12, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, both)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let group = ivrs_isolation_group(ivrs_hardware_blocks(&table).unwrap(), 0, 0x1234)
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.claim.kind, IvrsClaimKind::Specific);
+        assert!(!group.group_complete);
+
+        // contains_device locks: All-only matches anything; a
+        // standalone 0x46 never matches.
+        let bytes = ivrs_bytes(&[(0, 0x2000, all)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let block = ivrs_hardware_blocks(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(block.contains_device(0x7777), Ok(true));
+        let variable_one: &[u8] = &[0x46, 0x34, 0x12, 0, 0, 0, 0, 0];
+        let bytes = ivrs_bytes(&[(0, 0x2000, variable_one)]);
+        let table = parse_sdt(&bytes).unwrap();
+        let block = ivrs_hardware_blocks(&table).unwrap().next().unwrap().unwrap();
+        assert_eq!(block.contains_device(0x1234), Ok(false));
     }
 
     #[test]

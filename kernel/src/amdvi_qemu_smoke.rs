@@ -27,10 +27,13 @@ use crate::iommu_backend::{
     AMDVI_CONTROL_EVENT_LOG_ENABLE, AMDVI_REG_COMMAND_BUFFER_BASE, AMDVI_REG_COMMAND_BUFFER_HEAD,
     AMDVI_REG_COMMAND_BUFFER_TAIL, AMDVI_REG_CONTROL, AMDVI_REG_DEVICE_TABLE_BASE,
     AMDVI_REG_EVENT_LOG_BASE, AMDVI_REG_EVENT_LOG_HEAD, AMDVI_REG_EVENT_LOG_TAIL,
-    AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_EVENT_LOG_RUNNING,
+    AMDVI_REG_EXTENDED_FEATURES, AMDVI_REG_STATUS, AMDVI_STATUS_COMMAND_BUFFER_RUNNING,
+    AMDVI_STATUS_EVENT_LOG_RUNNING,
     AMDVI_STATUS_EVENT_OVERFLOW, AmdViCommandBuffer, AmdViCommandPage, AmdViDeviceTable,
-    AmdViEvent, AmdViEventLog, AmdViEventPage, DmaPageTables, DmaPermissions, DmaTableFormat,
-    IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    AmdViEvent, AmdViEventLog, AmdViEventPage, DeclaredUnit, DmaPageTables, DmaPermissions,
+    DmaTableFormat, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
+    enable_amdvi_unit_os_after_bases_verified, publish_and_verify_amdvi_bases,
+    revoke_amdvi_bases_verified,
 };
 use crate::pmm_frame_batch::{FrameBatch, FrameSource};
 use crate::{pci, pmm, serial};
@@ -41,7 +44,6 @@ const EDU_TEST_SLOT: u64 = TEST_SLOT + REGISTER_BYTES as u64;
 const PAGE_BYTES: u64 = 4096;
 const AMDVI_CONTROL_ENABLE: u64 = 1;
 const AMDVI_CONTROL_COMMAND_BUFFER_ENABLE: u64 = 1 << 12;
-const AMDVI_STATUS_COMMAND_BUFFER_RUNNING: u64 = 1 << 4;
 const MAX_REGISTER_POLLS: usize = 1_000_000;
 const DOMAIN_ID: u16 = 1;
 const COMPLETION_MARKER: u64 = 0x574f_4c46_414d_4456;
@@ -442,6 +444,13 @@ fn prove_dma_revocation(
     .and_then(|mut tables| {
         tables.map_page(device, REVOKED_IOVA, target_phys, read_write)?;
         tables.map_page(device, OBSERVER_IOVA, target_phys, read_write)?;
+        // Audit readbacks: both walks must end at exactly the leaves
+        // map_page just wrote.
+        if !tables.contains_mapping(device, REVOKED_IOVA, target_phys, read_write)
+            || !tables.contains_mapping(device, OBSERVER_IOVA, target_phys, read_write)
+        {
+            return Err(IommuError::CorruptTable);
+        }
         Ok(tables)
     }) {
         Ok(tables) => tables,
@@ -458,6 +467,12 @@ fn prove_dma_revocation(
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL dte_prepare={error:?}\n"
         ));
+        return false;
+    }
+    // Audit readback: the installed DTE must exactly match the
+    // encoding for this device, domain, root and permissions.
+    if !device_table.contains_translation(device, DOMAIN_ID, tables.root_address(), read_write) {
+        serial::write_line("WOLFOS_QEMU_AMDVI_FAIL dte_prepare=CorruptTable");
         return false;
     }
 
@@ -493,31 +508,48 @@ fn prove_dma_revocation(
     let device_table_base = device_table.register_value();
     let command_buffer_base = commands.register_value();
     let event_log_base = event_log.register_value();
-    let probe_control = original.control
-        | AMDVI_CONTROL_ENABLE
-        | AMDVI_CONTROL_COMMAND_BUFFER_ENABLE
-        | AMDVI_CONTROL_EVENT_LOG_ENABLE;
     // Once a frame address can be visible to the IOMMU, keep every frame
     // allocated until the unit is stopped and the original registers verified.
     let frames = ManuallyDrop::new(frames);
-    let bases_ok = window
-        .write64(AMDVI_REG_DEVICE_TABLE_BASE, device_table_base)
-        .is_ok()
-        && window
-            .write64(AMDVI_REG_COMMAND_BUFFER_BASE, command_buffer_base)
-            .is_ok()
-        && window
-            .write64(AMDVI_REG_EVENT_LOG_BASE, event_log_base)
-            .is_ok()
-        && window.read64(AMDVI_REG_DEVICE_TABLE_BASE) == Ok(device_table_base)
-        && window.read64(AMDVI_REG_COMMAND_BUFFER_BASE) == Ok(command_buffer_base)
-        && window.read64(AMDVI_REG_EVENT_LOG_BASE) == Ok(event_log_base);
+    let unit = DeclaredUnit {
+        segment: device.segment,
+        register_base: window.physical_base(),
+        physical_address_width: 52,
+    };
+    let bases = publish_and_verify_amdvi_bases(
+        window,
+        unit,
+        device_table_base,
+        command_buffer_base,
+        event_log_base,
+    );
+    let bases_ok = bases.is_ok();
     serial::write_fmt(format_args!(
         "WOLFOS_QEMU_AMDVI_RING device_table={device_table_base:#x} command_base={command_buffer_base:#x} event_log_base={event_log_base:#x} readback={}\n",
         u8::from(bases_ok),
     ));
+    // Runtime enable through the production producer, gated on
+    // the sealed base-verification token: fresh disabled CONTROL
+    // readback (preserved verbatim apart from the enable bits),
+    // bounded IommuEn readback poll. The gated producer re-reads
+    // the bases and refuses with zero CONTROL writes if they no
+    // longer match, restoring the fail-closed ordering (never
+    // enable against unverified bases).
+    let enable = match &bases {
+        Ok(verified) => enable_amdvi_unit_os_after_bases_verified(
+            window,
+            unit,
+            AMDVI_CONTROL_COMMAND_BUFFER_ENABLE | AMDVI_CONTROL_EVENT_LOG_ENABLE,
+            MAX_REGISTER_POLLS,
+            *verified,
+        ),
+        Err(error) => Err(*error),
+    };
+    if let Err(error) = &enable {
+        serial::write_fmt(format_args!("WOLFOS_QEMU_AMDVI_FAIL enable={error:?}\n"));
+    }
     let setup_ok = bases_ok
-        && window.write64(AMDVI_REG_CONTROL, probe_control).is_ok()
+        && enable.is_ok()
         && matches!(
             window.read64(AMDVI_REG_STATUS),
             Ok(status) if status & AMDVI_STATUS_COMMAND_BUFFER_RUNNING != 0
@@ -636,20 +668,37 @@ fn prove_dma_revocation(
         || (pci::qemu_edu_write_command(edu_address, edu_command)
             && pci::qemu_edu_config(edu_address)
                 .is_ok_and(|current| current.command == edu_command));
+    // Token dies at teardown even on the early-return path
+    // below (frames then stay retained, fail-closed).
+    revoke_amdvi_bases_verified(unit);
     if !quiesced {
         serial::write_fmt(format_args!(
             "WOLFOS_QEMU_AMDVI_FAIL bus_master_still_enabled iommu_left_enabled=1 frames_retained={PROBE_FRAME_COUNT}\n"
         ));
         return false;
     }
-    let stopped = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
-        && window.read64(AMDVI_REG_CONTROL) == Ok(original.control)
-        && matches!(
-            window.read64(AMDVI_REG_STATUS),
-            Ok(status) if status
-                & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
-                == 0
-        );
+    let control_restored = window.write64(AMDVI_REG_CONTROL, original.control).is_ok()
+        && window.read64(AMDVI_REG_CONTROL) == Ok(original.control);
+    let mut stopped = control_restored;
+    if stopped {
+        // Bounded poll for the running bits to clear: a slow unit
+        // must not be declared stopped on a single sample, and
+        // exhausting the budget still fails closed (frames stay
+        // retained below).
+        stopped = false;
+        for _ in 0..MAX_REGISTER_POLLS {
+            if matches!(
+                window.read64(AMDVI_REG_STATUS),
+                Ok(status) if status
+                    & (AMDVI_STATUS_COMMAND_BUFFER_RUNNING | AMDVI_STATUS_EVENT_LOG_RUNNING)
+                    == 0
+            ) {
+                stopped = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
     // The snapshot requires zero heads and tails. Restore them after the
     // unit is disabled, since resetting a base need not reset MMIO readback.
     let restore_ok = stopped

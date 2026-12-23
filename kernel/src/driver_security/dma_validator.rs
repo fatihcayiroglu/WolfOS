@@ -1,0 +1,577 @@
+//! In-subtree DMA validator: converts exact-encoding audit readbacks
+//! over VT-d/AMD-Vi translation tables into sealed
+//! [`super::dma_proof::DmaProofBundle`] gate tokens.
+//!
+//! This module is the producer the sealing in `dma_proof` was built
+//! for. The tables and mappings gates are *measured*: every count
+//! minted here comes from `contains_*` audit readbacks over the
+//! actual table structures (`iommu_backend`), and the domain,
+//! segment, ledger instance and lease generation are derived from
+//! the live ledger claim by `collect` — never from caller values.
+//! A tampered or partially programmed table refuses.
+//!
+//! Residual producer contract: the unit-enablement,
+//! interrupt-remapping and isolation-group counts cannot be observed
+//! from the translation tables. The units count is now produced
+//! inside the subtree by measured runtime operations
+//! (`iommu_backend::enable_vtd_units_os` /
+//! `enable_amdvi_units_os`: fresh disabled readbacks, OS enable
+//! writes, bounded transition polls over the complete declared
+//! set) returning a sealed `iommu_backend::OsEnabledUnits` token;
+//! the interrupt-remapping and isolation-group counts still
+//! arrive as caller-supplied [`GateCounts`] fields, and there is
+//! deliberately no production caller — DMA stays denied.
+//! Pre-wiring blocker (independent security review): `validate_*`
+//! must not be wired to a loader until it consumes the producers'
+//! sealed token for the units pair — today `GateCounts.units_*`
+//! is still a plain caller-supplied pair, indistinguishable from
+//! literal counts at this boundary — and every remaining count is
+//! likewise produced by a measured reader inside this subtree;
+//! passing literal counts would fabricate gates in every bundle.
+//!
+//! Live-table precondition: audits prove the *encodings* in the
+//! table structures handed in. The caller must separately prove
+//! each claimed physical address is the pinned, identity-correct
+//! frame actually published to the IOMMU registers — table
+//! constructors take page and claimed physical address
+//! independently and never tie them together (see `iommu_backend`).
+//!
+//! Completeness contract: audits prove every *claimed* mapping is
+//! installed exactly (claimed ⊆ installed). They cannot prove no
+//! *extra* mapping exists — `DmaPageTables` exposes no leaf
+//! enumeration. Wiring must therefore construct the tables itself
+//! and install exactly the claimed set (no other `map_page`
+//! calls), treating any other installed leaf as disqualifying at
+//! the caller level; an omitted rogue leaf is otherwise
+//! undetectable by this validator.
+//!
+//! Build note: the table types are imported from
+//! `crate::iommu_backend` in the kernel build and from the
+//! `#[cfg(test)]` path module of the same name in the
+//! `driver-security-tests` bin (which is only ever built via
+//! `cargo test`, as in the Makefile/CI).
+
+#[cfg(test)]
+use super::iommu_backend::{
+    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, PciFunction,
+    VtdContextTable, VtdRootTable,
+};
+#[cfg(not(test))]
+use crate::iommu_backend::{
+    AmdViDeviceTable, DmaPageTables, DmaPermissions, DmaTableFormat, PciFunction,
+    VtdContextTable, VtdRootTable,
+};
+
+use super::dma_proof::{
+    DmaProofBundle, GroupIsolationProof, InterruptRemapProof, MappingsValidated,
+    TablesValidated, UnitEnableProof,
+};
+use super::{DriverError, PciLocation, ResourceLedger, ResourceLease};
+
+/// Register-readback counts for the gates translation-table audits
+/// cannot observe. Every pair must cover fully and non-zero, or no
+/// token is minted. Firmware-enabled state must never be reported
+/// here: `units_enabled` counts only units this OS enabled.
+/// Transition rule: counting *present-state* readbacks (e.g.
+/// `VtdUnitState::translation_enabled`, whose bit firmware may
+/// have set first) is not sufficient — a unit counts only when
+/// this OS performed the enable operation and then observed the
+/// disabled→enabled transition in readback. Present-state
+/// snapshots alone fabricate OS enablement. Both halves now exist
+/// in `iommu_backend`: the pure counters
+/// (`count_vtd_os_enabled` / `count_amdvi_os_enabled`) and the
+/// runtime operations performing the writes with bounded readback
+/// polls (`enable_vtd_units_os` / `enable_amdvi_units_os`, which
+/// count over their own bracketing snapshots and refuse
+/// firmware-pre-enabled units). A `units_*` pair not produced by
+/// those operations remains caller assertion, not evidence; the
+/// interrupt-remapping and isolation-group pairs have no measured
+/// producer yet and still block loader wiring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct GateCounts {
+    pub(super) units_enabled: u32,
+    pub(super) units_declared: u32,
+    pub(super) int_remap_enabled: u32,
+    pub(super) int_remap_required: u32,
+    pub(super) group_isolated: u32,
+    pub(super) group_checked: u32,
+}
+
+fn location_of(device: PciFunction) -> PciLocation {
+    PciLocation {
+        segment: device.segment,
+        bus: device.bus,
+        device: device.device,
+        function: device.function,
+    }
+}
+
+/// Audit every claimed mapping; returns the audited count. Any
+/// mapping whose walk does not end at exactly the installed leaf
+/// refuses the whole validation.
+fn mappings_audited(
+    tables: &DmaPageTables<'_>,
+    device: PciFunction,
+    mappings: &[(u64, u64, DmaPermissions)],
+) -> Result<u32, DriverError> {
+    let count = u32::try_from(mappings.len()).map_err(|_| DriverError::IsolationUnavailable)?;
+    for (index, &(iova, physical, permissions)) in mappings.iter().enumerate() {
+        // One claim per IOVA: duplicates would re-audit the same
+        // leaf and inflate the minted count without measuring
+        // anything new.
+        if mappings[..index].iter().any(|&(seen, _, _)| seen == iova) {
+            return Err(DriverError::IsolationUnavailable);
+        }
+        if !tables.contains_mapping(device, iova, physical, permissions) {
+            return Err(DriverError::IsolationUnavailable);
+        }
+    }
+    Ok(count)
+}
+
+/// Mint the bundle from audited counts. `collect` re-derives the
+/// domain/segment from the live ledger claim and re-checks every
+/// token, so this helper cannot widen what `validate_*` audited.
+fn collect<const N: usize>(
+    segment: u16,
+    ledger: &ResourceLedger<N>,
+    domain_lease: ResourceLease,
+    tables_verified: u32,
+    mappings_verified: u32,
+    counts: GateCounts,
+) -> Result<DmaProofBundle, DriverError> {
+    DmaProofBundle::collect(
+        ledger,
+        domain_lease,
+        TablesValidated::validate(tables_verified, tables_verified)?,
+        UnitEnableProof::validate(counts.units_enabled, counts.units_declared)?,
+        InterruptRemapProof::validate(counts.int_remap_enabled, counts.int_remap_required)?,
+        GroupIsolationProof::validate(segment, counts.group_isolated, counts.group_checked)?,
+        MappingsValidated::validate(mappings_verified, mappings_verified)?,
+    )
+}
+
+/// Validate Intel VT-d translation state for one device and mint a
+/// proof bundle. The ledger claim is the authority for domain and
+/// segment; the root→context binding for the device's bus, the
+/// context entry for this device/domain/root, and every claimed
+/// mapping must audit exactly, or validation refuses.
+pub(super) fn validate_vtd<const N: usize>(
+    root: &VtdRootTable<'_>,
+    context: &VtdContextTable<'_>,
+    tables: &DmaPageTables<'_>,
+    device: PciFunction,
+    mappings: &[(u64, u64, DmaPermissions)],
+    ledger: &ResourceLedger<N>,
+    domain_lease: ResourceLease,
+    counts: GateCounts,
+) -> Result<DmaProofBundle, DriverError> {
+    let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    if location_of(device) != domain_lease.owner() {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    // The page tables must be encoded for this backend, and the
+    // root table must belong to the ledger claim's segment: audits
+    // are only meaningful within one backend's encoding.
+    if tables.format() != DmaTableFormat::VtdSecondLevel || root.segment() != segment {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    if !root.contains_context_table(device.bus, context.physical_address())
+        || !context.contains_second_level(device, domain, tables.root_address())
+    {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    let mapping_count = mappings_audited(tables, device, mappings)?;
+    // Two table structures audited: the root entry binding this
+    // bus to the context page, and the context entry binding this
+    // device to the domain's second-level root.
+    collect(segment, ledger, domain_lease, 2, mapping_count, counts)
+}
+
+/// Validate AMD-Vi translation state for one device and mint a
+/// proof bundle. The device-table entry for this
+/// device/domain/root/permissions and every claimed mapping must
+/// audit exactly, or validation refuses.
+/// `device_permissions` is the expected DTE permission set; the
+/// audit proves the DTE matches it exactly, while least-privilege
+/// policy for the value itself remains the caller's contract.
+pub(super) fn validate_amdvi<const N: usize>(
+    device_table: &AmdViDeviceTable<'_>,
+    tables: &DmaPageTables<'_>,
+    device: PciFunction,
+    device_permissions: DmaPermissions,
+    mappings: &[(u64, u64, DmaPermissions)],
+    ledger: &ResourceLedger<N>,
+    domain_lease: ResourceLease,
+    counts: GateCounts,
+) -> Result<DmaProofBundle, DriverError> {
+    let Some((segment, domain)) = ledger.domain_of(domain_lease) else {
+        return Err(DriverError::IsolationUnavailable);
+    };
+    if location_of(device) != domain_lease.owner() {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    if tables.format() != DmaTableFormat::AmdViMode4 {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    if !device_table.contains_translation(
+        device,
+        domain,
+        tables.root_address(),
+        device_permissions,
+    ) {
+        return Err(DriverError::IsolationUnavailable);
+    }
+    let mapping_count = mappings_audited(tables, device, mappings)?;
+    // One table structure audited: the device-table entry.
+    collect(segment, ledger, domain_lease, 1, mapping_count, counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::iommu_backend::{DmaPermissions, IommuTablePage, PciFunction};
+    use super::super::{DmaIsolationEvidence, HardwareResource, PciLocation, ResourceLedger};
+    use super::{validate_amdvi, validate_vtd, GateCounts};
+
+    const DEVICE: PciFunction = PciFunction {
+        segment: 2,
+        bus: 0x40,
+        device: 3,
+        function: 1,
+    };
+    const LOCATION: PciLocation = PciLocation {
+        segment: 2,
+        bus: 0x40,
+        device: 3,
+        function: 1,
+    };
+    const READ_WRITE: DmaPermissions = DmaPermissions {
+        device_read: true,
+        device_write: true,
+    };
+    const COUNTS: GateCounts = GateCounts {
+        units_enabled: 1,
+        units_declared: 1,
+        int_remap_enabled: 1,
+        int_remap_required: 1,
+        group_isolated: 1,
+        group_checked: 1,
+    };
+
+    #[test]
+    fn vtd_validator_mints_from_audited_tables_and_refuses_drift() {
+        use super::super::iommu_backend::{DmaPageTables, VtdContextTable, VtdRootTable};
+
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::new(DEVICE, &mut frames, &physical, 48).unwrap();
+        tables
+            .map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
+            .unwrap();
+
+        let mut context_page = IommuTablePage::zeroed();
+        let mut context = VtdContextTable::new(&mut context_page, 0x2000, 2, 48).unwrap();
+        context
+            .install_second_level(DEVICE, 3, tables.root_address())
+            .unwrap();
+
+        let mut root_page = IommuTablePage::zeroed();
+        let mut root = VtdRootTable::new(&mut root_page, 0x1000, 2, 48).unwrap();
+        root.install_context_table(DEVICE.bus, &context).unwrap();
+
+        let mut ledger = ResourceLedger::<4>::new();
+        let lease = ledger
+            .claim(
+                LOCATION,
+                HardwareResource::DmaDomain {
+                    segment: 2,
+                    domain: 3,
+                },
+            )
+            .unwrap();
+        let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
+
+        let bundle = validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+        )
+        .unwrap();
+        assert_eq!(bundle.location(), LOCATION);
+        assert_eq!(bundle.domain(), 3);
+        assert_eq!(bundle.ledger_id(), lease.ledger_id());
+        assert_eq!(bundle.domain_generation(), lease.generation());
+        assert!(bundle.counts_complete());
+        assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
+            .unwrap()
+            .permits_dma());
+
+        // No claimed mappings: the mappings token refuses zero coverage.
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &[], &ledger, lease, COUNTS,
+        )
+        .is_err());
+        // Duplicate IOVA claims refuse instead of inflating the count.
+        assert!(validate_vtd(
+            &root,
+            &context,
+            &tables,
+            DEVICE,
+            &[mappings[0], mappings[0]],
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .is_err());
+        // AMD-encoded tables under the VT-d validator refuse on
+        // format, even though every encoding audit would pass.
+        let mut amd_pages = [const { IommuTablePage::zeroed() }; 4];
+        let mut amd_frames = amd_pages.each_mut();
+        let amd_tables = DmaPageTables::with_format(
+            super::super::iommu_backend::DmaTableFormat::AmdViMode4,
+            DEVICE,
+            &mut amd_frames,
+            &physical,
+            48,
+        )
+        .unwrap();
+        assert!(validate_vtd(
+            &root, &context, &amd_tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+        )
+        .is_err());
+
+        // Incomplete register-readback counts refuse at mint time.
+        assert!(validate_vtd(
+            &root,
+            &context,
+            &tables,
+            DEVICE,
+            &mappings,
+            &ledger,
+            lease,
+            GateCounts {
+                units_enabled: 1,
+                units_declared: 2,
+                ..COUNTS
+            },
+        )
+        .is_err());
+        // A device that is not the lease owner refuses.
+        assert!(validate_vtd(
+            &root,
+            &context,
+            &tables,
+            PciFunction {
+                function: 2,
+                ..DEVICE
+            },
+            &mappings,
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .is_err());
+        // A claimed mapping that is not installed refuses.
+        assert!(validate_vtd(
+            &root,
+            &context,
+            &tables,
+            DEVICE,
+            &[(0x20_000, 0x9_0000, READ_WRITE)],
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .is_err());
+        // Domain binding: a same-owner lease for domain 4 refuses
+        // against the context installed for domain 3.
+        let mut ledger_c = ResourceLedger::<4>::new();
+        let lease_c = ledger_c
+            .claim(
+                LOCATION,
+                HardwareResource::DmaDomain {
+                    segment: 2,
+                    domain: 4,
+                },
+            )
+            .unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger_c, lease_c, COUNTS,
+        )
+        .is_err());
+        // Owner binding, isolated: context/table state audits clean
+        // for DEVICE under domain 4, but the lease is owned by
+        // function 2, so validation refuses on ownership alone.
+        let mut pages_b = [const { IommuTablePage::zeroed() }; 4];
+        let mut frames_b = pages_b.each_mut();
+        let mut tables_b = DmaPageTables::new(DEVICE, &mut frames_b, &physical, 48).unwrap();
+        tables_b
+            .map_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
+            .unwrap();
+        let mut context_page_b = IommuTablePage::zeroed();
+        let mut context_b = VtdContextTable::new(&mut context_page_b, 0x3000, 2, 48).unwrap();
+        context_b
+            .install_second_level(DEVICE, 4, tables_b.root_address())
+            .unwrap();
+        let mut root_page_b = IommuTablePage::zeroed();
+        let mut root_b = VtdRootTable::new(&mut root_page_b, 0x1000, 2, 48).unwrap();
+        root_b.install_context_table(DEVICE.bus, &context_b).unwrap();
+        let mut ledger_b = ResourceLedger::<4>::new();
+        let lease_b = ledger_b
+            .claim(
+                PciLocation {
+                    function: 2,
+                    ..LOCATION
+                },
+                HardwareResource::DmaDomain {
+                    segment: 2,
+                    domain: 4,
+                },
+            )
+            .unwrap();
+        assert!(validate_vtd(
+            &root_b, &context_b, &tables_b, DEVICE, &mappings, &ledger_b, lease_b, COUNTS,
+        )
+        .is_err());
+        // Removing the mapping makes the audit — and validation — refuse.
+        tables
+            .unmap_page(DEVICE, 0x20_000, 0x8_0000, READ_WRITE)
+            .unwrap();
+        assert!(validate_vtd(
+            &root, &context, &tables, DEVICE, &mappings, &ledger, lease, COUNTS,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn amdvi_validator_mints_from_audited_dte_and_refuses_drift() {
+        use super::super::iommu_backend::{AmdViDeviceTable, DmaPageTables, DmaTableFormat};
+
+        let amd_device = PciFunction {
+            segment: 2,
+            bus: 0,
+            device: 3,
+            function: 1,
+        };
+        let location = PciLocation {
+            segment: 2,
+            bus: 0,
+            device: 3,
+            function: 1,
+        };
+
+        let mut pages = [const { IommuTablePage::zeroed() }; 4];
+        let physical = [0x10_000, 0x11_000, 0x12_000, 0x13_000];
+        let mut frames = pages.each_mut();
+        let mut tables = DmaPageTables::with_format(
+            DmaTableFormat::AmdViMode4,
+            amd_device,
+            &mut frames,
+            &physical,
+            48,
+        )
+        .unwrap();
+        tables
+            .map_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE)
+            .unwrap();
+
+        let mut dte_page = IommuTablePage::zeroed();
+        let mut device_table =
+            AmdViDeviceTable::new(core::slice::from_mut(&mut dte_page), &[0x20_000], 2, 48)
+                .unwrap();
+        device_table
+            .install_translation(amd_device, 5, tables.root_address(), READ_WRITE)
+            .unwrap();
+
+        let mut ledger = ResourceLedger::<4>::new();
+        let lease = ledger
+            .claim(
+                location,
+                HardwareResource::DmaDomain {
+                    segment: 2,
+                    domain: 5,
+                },
+            )
+            .unwrap();
+        let mappings = [(0x20_000, 0x8_0000, READ_WRITE)];
+
+        let bundle = validate_amdvi(
+            &device_table,
+            &tables,
+            amd_device,
+            READ_WRITE,
+            &mappings,
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .unwrap();
+        assert_eq!(bundle.location(), location);
+        assert_eq!(bundle.domain(), 5);
+        assert_eq!(bundle.ledger_id(), lease.ledger_id());
+        assert_eq!(bundle.domain_generation(), lease.generation());
+        assert!(bundle.counts_complete());
+        assert!(DmaIsolationEvidence::from_validated_runtime(&bundle)
+            .unwrap()
+            .permits_dma());
+
+        // Permissions the DTE was not installed with refuse.
+        assert!(validate_amdvi(
+            &device_table,
+            &tables,
+            amd_device,
+            DmaPermissions {
+                device_read: true,
+                device_write: false,
+            },
+            &mappings,
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .is_err());
+        // Owner binding, isolated: the DTE audits clean for
+        // amd_device under domain 5, but the lease is owned by
+        // function 2, so validation refuses on ownership alone.
+        let mut ledger_b = ResourceLedger::<4>::new();
+        let lease_b = ledger_b
+            .claim(
+                PciLocation {
+                    function: 2,
+                    ..location
+                },
+                HardwareResource::DmaDomain {
+                    segment: 2,
+                    domain: 5,
+                },
+            )
+            .unwrap();
+        assert!(validate_amdvi(
+            &device_table,
+            &tables,
+            amd_device,
+            READ_WRITE,
+            &mappings,
+            &ledger_b,
+            lease_b,
+            COUNTS,
+        )
+        .is_err());
+        // Removing the mapping makes the audit — and validation — refuse.
+        tables
+            .unmap_page(amd_device, 0x20_000, 0x8_0000, READ_WRITE)
+            .unwrap();
+        assert!(validate_amdvi(
+            &device_table,
+            &tables,
+            amd_device,
+            READ_WRITE,
+            &mappings,
+            &ledger,
+            lease,
+            COUNTS,
+        )
+        .is_err());
+    }
+}

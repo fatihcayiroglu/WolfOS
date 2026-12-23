@@ -272,16 +272,19 @@ fn report_reject(index: usize, backend: FirmwareIommuBackend, unit: DeclaredUnit
 
 /// Confirm every declared unit of the selected backend and print the
 /// selection. A platform without a usable IOMMU still boots, with `ready=0`.
-/// Returns false, stopping the boot, only when detection cannot run safely:
-/// interrupts are enabled, CR3 or the HHDM is unusable, or a transient
-/// mapping could not be removed.
+/// Returns the structured detection counters so callers can generate DMA
+/// evidence from actual runtime state. Returns `Err(())`, stopping the
+/// boot, only when detection cannot run safely: interrupts are enabled,
+/// CR3 or the HHDM is unusable, or a transient mapping could not be
+/// removed. Detection counters never establish DMA isolation by
+/// themselves; see `DmaIsolationEvidence::from_detection_facts`.
 pub fn detect(
     hhdm: u64,
     entries: &[&Entry],
     backend: FirmwareIommuBackend,
     dmar: &DeclaredUnits,
     ivrs: &DeclaredUnits,
-) -> bool {
+) -> Result<IommuDetection, ()> {
     let (units, declared) = match backend {
         FirmwareIommuBackend::IntelVtd => (dmar, dmar.declared()),
         FirmwareIommuBackend::AmdVi => (ivrs, ivrs.declared()),
@@ -297,7 +300,7 @@ pub fn detect(
             ));
             detection.record_rejected();
         } else if !probe_units(hhdm, entries, &mut detection, units) {
-            return false;
+            return Err(());
         }
     }
     serial::write_fmt(format_args!(
@@ -310,7 +313,7 @@ pub fn detect(
         u8::from(detection.ready()),
         detection.reason(),
     ));
-    true
+    Ok(detection)
 }
 
 fn probe_units(

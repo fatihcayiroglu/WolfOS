@@ -23,9 +23,10 @@ use crate::dma_protection::{
     InvalidationRequest, PciDevice, RevokedDmaRange,
 };
 use crate::iommu_backend::{
-    DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage, PciFunction,
-    VtdCapabilities, VtdContextTable, VtdRootTable, VTD_REG_CAP, VTD_REG_CCMD, VTD_REG_ECAP,
-    VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_RTADDR, VTD_REG_VERSION,
+    DeclaredUnit, DmaPageTables, DmaPermissions, IommuError, IommuMmioWindow, IommuTablePage,
+    PciFunction, VtdCapabilities, VtdContextTable, VtdRootTable, enable_vtd_unit_os, VTD_REG_CAP,
+    VTD_REG_CCMD, VTD_REG_ECAP, VTD_REG_FSTS, VTD_REG_GCMD, VTD_REG_GSTS, VTD_REG_RTADDR,
+    VTD_REG_VERSION,
 };
 use crate::{pci, pmm, serial};
 
@@ -290,6 +291,7 @@ fn verify_mapping_revocation(
     edu_mmio: *mut u8,
     tables: &mut DmaPageTables<'_>,
     window: &mut IommuMmioWindow<'_>,
+    width: u8,
 ) -> Result<(), SetupError> {
     if !pci::qemu_edu_config(address).is_ok_and(|current| current.command == config.command) {
         return Err(SetupError::Device);
@@ -326,12 +328,23 @@ fn verify_mapping_revocation(
         )?;
         complete_test_invalidation(&mut domain, publish, || {
             tables.map_page(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)?;
-            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
-            wait_register32(
+            // Audit readback before translation is enabled: the walk
+            // must end at exactly the leaf map_page just wrote.
+            if !tables.contains_mapping(device, TEST_MAPPING_IOVA, target.physical, pte_permissions)
+            {
+                return Err(SetupError::Register(IommuError::CorruptTable));
+            }
+            // Runtime enable through the production producer:
+            // identity-bound fresh disabled GSTS readback, GCMD TE
+            // write, bounded GSTS poll — the operation the
+            // `GateCounts` producers perform.
+            enable_vtd_unit_os(
                 window,
-                VTD_REG_GSTS,
-                GCMD_TRANSLATION_ENABLE,
-                true,
+                DeclaredUnit {
+                    segment: device.segment,
+                    register_base: window.physical_base(),
+                    physical_address_width: width,
+                },
                 MAX_REGISTER_POLLS,
             )?;
             invalidate_test_domain(window)
@@ -514,6 +527,8 @@ fn program_root_and_invalidate(
         config: pci::QemuEduConfig,
         edu_mmio: *mut u8,
         window: &mut IommuMmioWindow<'_>,
+        device: PciFunction,
+        width: u8,
     ) -> bool {
         let initial_fsts = match window.read32(VTD_REG_FSTS) {
             Ok(status) => status,
@@ -544,12 +559,13 @@ fn program_root_and_invalidate(
         let mut timeout_bus_master = false;
         let timeout_attempt = (|| -> Result<(), SetupError> {
             timeout_translation = true;
-            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
-            wait_register32(
+            enable_vtd_unit_os(
                 window,
-                VTD_REG_GSTS,
-                GCMD_TRANSLATION_ENABLE,
-                true,
+                DeclaredUnit {
+                    segment: device.segment,
+                    register_base: window.physical_base(),
+                    physical_address_width: width,
+                },
                 MAX_REGISTER_POLLS,
             )?;
             timeout_bus_master = true;
@@ -593,12 +609,13 @@ fn program_root_and_invalidate(
         let mut bus_master_may_be_enabled = false;
         let attempt = (|| -> Result<(u32, u64, u64, u8), SetupError> {
             translation_may_be_enabled = true;
-            window.write32(VTD_REG_GCMD, GCMD_TRANSLATION_ENABLE)?;
-            wait_register32(
+            enable_vtd_unit_os(
                 window,
-                VTD_REG_GSTS,
-                GCMD_TRANSLATION_ENABLE,
-                true,
+                DeclaredUnit {
+                    segment: device.segment,
+                    register_base: window.physical_base(),
+                    physical_address_width: width,
+                },
                 MAX_REGISTER_POLLS,
             )?;
 
@@ -739,6 +756,11 @@ fn program_root_and_invalidate(
         if !root_table.contains_context_table(device.bus, context.physical) {
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
+        // Audit readback: the installed context entry must exactly
+        // match the second-level encoding for this device/domain.
+        if !context_table.contains_second_level(device, TEST_DOMAIN, tables.root_address()) {
+            return Err(SetupError::Register(IommuError::CorruptTable));
+        }
         drop(root_table);
         drop(context_table);
 
@@ -774,7 +796,7 @@ fn program_root_and_invalidate(
             return Err(SetupError::Register(IommuError::CorruptTable));
         }
         verify_mapping_revocation(
-            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window,
+            hhdm, device, edu_address, edu_config, edu_mmio, &mut tables, window, width,
         )?;
         Ok((root.physical, context.physical, status))
     })();
@@ -791,7 +813,7 @@ fn program_root_and_invalidate(
                 device.function,
             ));
             status & GCMD_TRANSLATION_ENABLE == 0
-                && verify_edu_dma_fault(edu_address, edu_config, edu_mmio, window)
+                && verify_edu_dma_fault(edu_address, edu_config, edu_mmio, window, device, width)
         }
         Err(error) => {
             serial::write_fmt(format_args!(
