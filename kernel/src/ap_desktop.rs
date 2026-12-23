@@ -9,11 +9,13 @@
 //! registers back. The BSP alone serves the call, keeps the process's
 //! owner ledger, and frees anything.
 //!
-//! - A process is pinned to one CPU for its life (placement balances the
-//!   load at spawn), so only that CPU ever loads its root and the owner's
-//!   one-CPU retirement stays exact. Every slice on an AP ends with a write
-//!   of the boot CR3 there: with PCID off, that drops every user
-//!   translation the AP held.
+//! - A process is placed on one CPU at spawn and may move between its
+//!   slices (ADR-0361). Every slice on an AP ends with a write of the boot
+//!   CR3 there: with PCID off, that drops every user translation the AP
+//!   held. A process that ran on more than one CPU ends with a retirement
+//!   TLB round: each AP it ran on, while idle, reloads its boot CR3 again
+//!   after the round is published and records that in the round itself
+//!   (`FLUSH`), before any frame goes back.
 //! - Mailbox ownership moves with its state: the BSP writes an order only
 //!   while the mailbox is idle, the AP writes the registers back only
 //!   before it says done, each side publishing with Release and reading
@@ -36,7 +38,16 @@ use x86_64::{
     structures::paging::{FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate},
 };
 
-use crate::{lapic_layout, lapic_mmio, lapic_probe, pmm, smp::MAX_BOOT_CPUS, user_syscall_abi::UserSyscallFrame};
+use crate::{
+    lapic_layout, lapic_mmio, lapic_probe, pmm,
+    smp::MAX_BOOT_CPUS,
+    tlb_shootdown::{Round, ShootdownBarrier},
+    user_syscall_abi::UserSyscallFrame,
+};
+
+/// A retirement round an AP is asked to acknowledge, and the barrier it
+/// belongs to: the BSP's until it says FLUSH, the AP's until FLUSHED.
+type FlushRequest = Option<(*mut ShootdownBarrier<CPUS>, Round)>;
 
 /// Application processors the desktop uses at most.
 pub const MAX_APS: usize = 3;
@@ -74,6 +85,10 @@ pub const LOADED: u8 = 2;
 pub const GO: u8 = 3;
 pub const ABORT: u8 = 4;
 pub const DONE: u8 = 5;
+/// The BSP asks the idle AP to flush its TLB for a published retirement
+/// round and record it there; the AP says it did.
+pub const FLUSH: u8 = 6;
+pub const FLUSHED: u8 = 7;
 
 /// Why a slice on an AP ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +143,10 @@ struct Mailbox {
     per_tick: UnsafeCell<u32>,
     user_cs: AtomicU64,
     user_ss: AtomicU64,
+    /// The round to acknowledge, written by the BSP before FLUSH.
+    flush: UnsafeCell<FlushRequest>,
+    /// Whether the AP flushed and the round took its acknowledgement.
+    flushed_ok: AtomicBool,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -153,6 +172,8 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         per_tick: UnsafeCell::new(0),
         user_cs: AtomicU64::new(0),
         user_ss: AtomicU64::new(0),
+        flush: UnsafeCell::new(None),
+        flushed_ok: AtomicBool::new(false),
     }
 }; MAX_APS];
 
@@ -298,10 +319,11 @@ pub fn secondary(index: usize) {
     unsafe { *mailbox.per_tick.get() = per_tick };
     mailbox.online.store(true, Ordering::Release);
     loop {
-        while mailbox.state.load(Ordering::Acquire) != ORDERED {
-            core::hint::spin_loop();
+        match mailbox.state.load(Ordering::Acquire) {
+            ORDERED => slice(mailbox),
+            FLUSH => flush(mailbox, cpu_of(slot)),
+            _ => core::hint::spin_loop(),
         }
-        slice(mailbox);
     }
 }
 
@@ -384,6 +406,30 @@ fn slice(mailbox: &Mailbox) {
     crate::user_app::kernel_segments();
     let kind = mailbox.kind.load(Ordering::Relaxed);
     finish(mailbox, kind);
+}
+
+/// Acknowledge the retirement round the BSP published, as CPU `cpu`, after
+/// a local flush: this AP is on the boot root between slices, and writing
+/// CR3 again drops every non-global translation it holds (PCID is off).
+fn flush(mailbox: &Mailbox, cpu: usize) {
+    // SAFETY: the BSP wrote the request before FLUSH and does not touch it,
+    // or the barrier it names, until FLUSHED.
+    let request = unsafe { (*mailbox.flush.get()).take() };
+    let boot = BOOT_CR3.load(Ordering::Relaxed);
+    let (root, flags) = Cr3::read();
+    let mut ok = false;
+    if let Some((barrier, round)) = request {
+        if root.start_address().as_u64() == boot {
+            // SAFETY: the boot root maps the whole kernel; rewriting it is
+            // the local flush.
+            unsafe { Cr3::write(root, flags) };
+            // SAFETY: this code runs on AP `cpu`, after observing this
+            // round and the flush above; the BSP holds off the barrier.
+            ok = unsafe { (*barrier).acknowledge_after_local_flush(round, cpu) }.is_ok();
+        }
+    }
+    mailbox.flushed_ok.store(ok, Ordering::Relaxed);
+    mailbox.state.store(FLUSHED, Ordering::Release);
 }
 
 fn finish(mailbox: &Mailbox, kind: u8) {
@@ -536,6 +582,35 @@ pub fn reported_cr3(cpu: usize) -> u64 {
 /// Clock ticks AP `cpu` has spent running programs so far.
 pub fn busy_ticks(cpu: usize) -> u64 {
     mailbox(cpu).map_or(0, |m| m.busy_ticks.load(Ordering::Relaxed))
+}
+
+/// Ask idle AP `cpu` to flush its TLB and acknowledge `round` in
+/// `barrier`. False if the AP is not idle and online.
+///
+/// # Safety
+/// `barrier` must stay where it is, untouched by the BSP, until
+/// `flushed(cpu)` returns.
+pub unsafe fn request_flush(cpu: usize, barrier: *mut ShootdownBarrier<CPUS>, round: Round) -> bool {
+    let Some(m) = mailbox(cpu) else { return false };
+    if !m.online.load(Ordering::Acquire) || m.state.load(Ordering::Acquire) != IDLE {
+        return false;
+    }
+    // SAFETY: the mailbox is idle: the BSP owns the request.
+    unsafe { *m.flush.get() = Some((barrier, round)) };
+    m.state.store(FLUSH, Ordering::Release);
+    true
+}
+
+/// Whether AP `cpu` acknowledged the round it was asked to, once it has
+/// answered; its mailbox is idle again.
+pub fn flushed(cpu: usize) -> Option<bool> {
+    let m = mailbox(cpu)?;
+    if m.state.load(Ordering::Acquire) != FLUSHED {
+        return None;
+    }
+    let ok = m.flushed_ok.load(Ordering::Relaxed);
+    m.state.store(IDLE, Ordering::Release);
+    Some(ok)
 }
 
 /// Let a loaded slice run, or take it back.

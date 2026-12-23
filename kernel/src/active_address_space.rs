@@ -13,10 +13,8 @@ use crate::{
         ContextTicket, Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot,
     },
 };
-// The desktop's Ring 3 processes (ADR-0341) run on the boot CPU only: no
-// cross-CPU TLB round, so that part of the owner exists only in the
-// flavors that use it.
-#[cfg(not(wolfos_desktop))]
+// The desktop's processes may run on more than one CPU over their life
+// (ADR-0361): their owners publish retirement TLB rounds too.
 use crate::{
     retirement_tlb_round::{begin_retirement_shootdown, Error as RoundError},
     tlb_shootdown::{Round, ShootdownBarrier},
@@ -47,7 +45,6 @@ pub struct ActiveAddressSpace<'a, S: FrameSource, const N: usize, const CPUS: us
     contexts: SavedContextGate<64>,
     // The only round minted through this owner. Once armed, legacy finish
     // cannot bypass its outstanding per-CPU flush acknowledgements.
-    #[cfg(not(wolfos_desktop))]
     retirement_round: Option<Round>,
 }
 
@@ -94,7 +91,6 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
             batch: ManuallyDrop::new(batch),
             gate,
             contexts,
-            #[cfg(not(wolfos_desktop))]
             retirement_round: None,
         })
     }
@@ -109,6 +105,17 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Exact physical ownership, safe for counted batches and audits.
     pub fn leased_frames(&self) -> &[u64] {
         self.batch.leased_frames()
+    }
+
+    /// Every CPU ever granted this root: the CPUs a retirement TLB round
+    /// must cover. Metadata only, as the gate's own.
+    pub fn potential_tlb_users(&self) -> u64 {
+        self.gate.potential_tlb_users()
+    }
+
+    /// The address-space generation a retirement barrier is minted for.
+    pub fn generation(&self) -> u64 {
+        self.gate.generation()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -212,7 +219,6 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// This is serialized METADATA ONLY. The caller holds the common external
     /// coordinator lock; remote CPUs still need authenticated local flushes,
     /// and completion is never by itself permission to reclaim frames.
-    #[cfg(not(wolfos_desktop))]
     pub fn begin_retirement_shootdown(
         &mut self,
         barrier: &mut ShootdownBarrier<CPUS>,
@@ -238,7 +244,6 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// This remains metadata only; a one-CPU caller still owes hardware proof
     /// before invoking unsafe reclaim.
     pub fn finish_retirement(&mut self) -> Result<(), Error> {
-        #[cfg(not(wolfos_desktop))]
         if self.retirement_round.is_some() {
             return Err(Error::OutstandingShootdown);
         }
@@ -260,7 +265,6 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// shootdown round is complete and covers every historical CPU user.
     /// The caller still authenticates real CPU-local invalidations and all
     /// other references; barrier metadata alone never permits unsafe reclaim.
-    #[cfg(not(wolfos_desktop))]
     pub fn finish_retirement_after_shootdown(
         &mut self,
         barrier: &ShootdownBarrier<CPUS>,

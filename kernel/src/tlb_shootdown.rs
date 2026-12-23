@@ -108,6 +108,8 @@ impl<const CPUS: usize> ShootdownBarrier<CPUS> {
     /// Legacy round start: every requested CPU is mandatory, but callers
     /// are responsible for deriving a complete, authenticated target set.
     /// See begin_covering() when a separate required target mask is known.
+    /// The desktop always knows its required mask (ADR-0361).
+    #[cfg(not(wolfos_desktop))]
     pub fn begin(&mut self, targets: u64) -> Result<Round, Error> {
         self.begin_covering(targets, targets)
     }

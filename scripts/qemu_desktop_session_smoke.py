@@ -346,15 +346,23 @@ APP_FAULT = re.compile(r"WOLFOS_APP_FAULT name=fault pid=(\d+) vector=14 error=0
 
 SMP_PREPARED = "WOLFOS_SMP_DESKTOP_PREPARED ok=1 cpus=2 aps=1"
 SMP_ONLINE = "WOLFOS_SMP_DESKTOP_AP cpu=1 online=1"
-APP_CPU = re.compile(r"WOLFOS_APP_CPU name=([a-z]+) pid=(\d+) cpu=(\d+) slices=(\d+)")
+APP_CPU = re.compile(
+    r"WOLFOS_APP_CPU name=([a-z]+) pid=(\d+) cpu=([0-3]) ran=0x([0-9a-f]+) slices=(\d+) migrations=(\d+)"
+)
+APP_MIGRATE = re.compile(r"WOLFOS_APP_MIGRATE pid=(\d+) from=([0-3]) to=([0-3])")
+APP_SHOOTDOWN = re.compile(r"WOLFOS_APP_SHOOTDOWN pid=(\d+) targets=0x([0-9a-f]+) acked=0x([0-9a-f]+)")
 
 
 def check_smp(rows: list[str]) -> str:
-    """ADR-0360: with -smp 2 the desktop prepares its one AP, which comes
-    online before the first program starts; then every program runs at
-    CPL3 on that AP, each exit preceded by where it ran, and spin, which
-    never yields, gets more than one slice there: the AP's own timer
-    preempts it."""
+    """ADR-0360, ADR-0361: with -smp 2 the desktop prepares its one AP,
+    which comes online before the first program starts. Every program is
+    placed on that AP and runs there at CPL3; spin, which never yields,
+    gets more than one slice there, preempted by the AP's own timer. When
+    the AP holds two programs and the BSP none, one moves to the BSP between
+    its slices, and back once the AP is free: at least one program moves.
+    Each exit is preceded by where its program ran and how it moved, and a
+    program that ran on more than one CPU by the retirement TLB round every
+    one of them acknowledged before its frames went back."""
     if rows.count(SMP_PREPARED) != 1:
         raise ValueError(f"expected {SMP_PREPARED!r} once")
     online = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_SMP_DESKTOP_AP ")]
@@ -363,22 +371,52 @@ def check_smp(rows: list[str]) -> str:
     spawns = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SPAWN ")]
     if not spawns or online[0] > spawns[0]:
         raise ValueError("AP 1 must come online before the first program starts")
+    moves: dict[str, list[tuple[int, int]]] = {}
+    for row in rows:
+        if row.startswith("WOLFOS_APP_MIGRATE "):
+            match = APP_MIGRATE.fullmatch(row)
+            if not match or match.group(2) == match.group(3):
+                raise ValueError(f"malformed move: {row}")
+            moves.setdefault(match.group(1), []).append((int(match.group(2)), int(match.group(3))))
     exits = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_EXIT ")]
     cpus = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_CPU ")]
-    if [i + 1 for i in cpus] != exits:
-        raise ValueError("expected one WOLFOS_APP_CPU line right before each exit")
-    slices = {}
-    for i in cpus:
+    shootdowns = [i for i, row in enumerate(rows) if row.startswith("WOLFOS_APP_SHOOTDOWN ")]
+    if len(cpus) != len(exits):
+        raise ValueError("expected one WOLFOS_APP_CPU line for each exit")
+    slices, moved, rounds = {}, 0, 0
+    for i, exit_at in zip(cpus, exits):
         match = APP_CPU.fullmatch(rows[i])
-        exit_match = APP_EXIT.fullmatch(rows[i + 1])
+        exit_match = APP_EXIT.fullmatch(rows[exit_at])
         if not match or not exit_match or match.groups()[:2] != exit_match.groups()[:2]:
             raise ValueError(f"malformed or mismatched placement: {rows[i]}")
-        if match.group(3) != "1" or int(match.group(4)) < 1:
-            raise ValueError(f"{match.group(1)} did not run on AP 1: {rows[i]}")
-        slices[match.group(1)] = max(slices.get(match.group(1), 0), int(match.group(4)))
+        name, pid, cpu, ran, count, migrations = match.groups()
+        ran, migrations = int(ran, 16), int(migrations)
+        if ran & 0b10 == 0 or ran & ~0b11 or int(count) < 1:
+            raise ValueError(f"{name} did not run on AP 1: {rows[i]}")
+        chain = moves.get(pid, [])
+        # Placed on AP 1; each move starts where the last one ended.
+        path = [1] + [to for _, to in chain]
+        if (len(chain) != migrations or any(f != path[k] for k, (f, _) in enumerate(chain))
+                or path[-1] != int(cpu) or any(ran >> c & 1 and c not in path for c in range(2))):
+            raise ValueError(f"{name}'s moves {chain} do not match {rows[i]}")
+        between = [k for k in shootdowns if i < k < exit_at]
+        if ran == 0b11:
+            want = f"WOLFOS_APP_SHOOTDOWN pid={pid} targets=0x3 acked=0x3"
+            if [rows[k] for k in between] != [want] or exit_at != between[0] + 1 or between[0] != i + 1:
+                raise ValueError(f"{name} ran on two CPUs: expected {want!r} between its placement and exit")
+            rounds += 1
+        elif between or exit_at != i + 1:
+            raise ValueError(f"{name} ran on one CPU: its exit must follow its placement directly")
+        moved += migrations > 0
+        slices[name] = max(slices.get(name, 0), int(count))
+    if len(shootdowns) != rounds or set(moves) - {APP_CPU.fullmatch(rows[i]).group(2) for i in cpus}:
+        raise ValueError("every TLB round and move must belong to a program that exited")
+    if moved < 1 or rounds < 1:
+        raise ValueError("expected a program to move between the AP and the BSP and run on both")
     if slices.get("spin", 0) < 2:
         raise ValueError("spin never yields: it must get more than one slice on AP 1")
-    return f"all {len(cpus)} programs ran on AP 1, spin in {slices['spin']} preempted slices"
+    return (f"all {len(cpus)} programs ran on AP 1, {moved} moved between CPUs, {rounds} ran on both and "
+            f"each CPU acknowledged its TLB round, spin in {slices['spin']} preempted slices")
 
 
 def reader_run(pid: int, size: int) -> tuple[str, int, int, int]:

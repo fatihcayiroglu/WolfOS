@@ -300,6 +300,8 @@ mod ipc_ports;
 // Desktop programs on the application processors (ADR-0360).
 #[cfg(wolfos_desktop)]
 mod ap_desktop;
+#[cfg(wolfos_desktop)]
+mod smp_balance;
 // Memory shared between desktop programs (ADR-0357).
 #[cfg(wolfos_desktop)]
 mod shared_memory;
@@ -581,13 +583,14 @@ mod amdvi_qemu_smoke;
     feature = "user-vfs-smoke",
 ))]
 mod address_space_retirement;
-#[cfg(any(test, feature = "tlb-shootdown-hardware-smoke",
+#[cfg(any(test, wolfos_desktop, feature = "tlb-shootdown-hardware-smoke",
     feature = "address-space-retirement-smoke", feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke", feature = "user-process-smoke",
     feature = "user-copy-smoke", feature = "user-file-io-smoke",
     feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod tlb_shootdown;
 #[cfg(any(
+    wolfos_desktop,
     feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke",

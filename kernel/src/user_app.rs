@@ -40,7 +40,8 @@ use x86_64::{
 
 use crate::{
     address_space_retirement::{Phase, Ticket},
-    ap_desktop, app_files, ipc_ports, shared_memory, user_heap, win_calls,
+    ap_desktop, app_files, ipc_ports, shared_memory, smp_balance, user_heap, win_calls,
+    tlb_shootdown::{Round, ShootdownBarrier},
     desktop_shell::{Priority, ProcName},
     run_queue::RoundRobin,
     elf64_page_image::{self, PAGE_SIZE},
@@ -219,11 +220,18 @@ pub struct Info {
     pub shared_freed: usize,
     /// Slices it runs in a row each round (ADR-0346).
     pub priority: Priority,
-    /// The CPU it runs on for its whole life: 0 the BSP, 1 and up an AP
-    /// (ADR-0360).
+    /// The CPU it runs on now: 0 the BSP, 1 and up an AP (ADR-0360). It
+    /// may move between slices (ADR-0361).
     pub cpu: usize,
     /// Slices it ran.
     pub slices: u64,
+    /// Times it moved to another CPU.
+    pub migrations: u32,
+    /// Once ended: each CPU that was ever given its root, bit per CPU.
+    pub ran: u64,
+    /// Once ended: the CPUs that acknowledged its retirement TLB round, or
+    /// 0 when it ran on one CPU only and needed none.
+    pub flushed: u64,
 }
 
 type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, { ap_desktop::CPUS }>;
@@ -252,6 +260,21 @@ struct Proc {
     /// Not ordered on its AP before this tick: a call that changes its
     /// page tables (a shared-memory grant to it) waits for it to be off.
     hold_until: u64,
+    /// The tick it last moved to another CPU.
+    moved_at: u64,
+    /// Ended after running on more than one CPU: its owner keeps every
+    /// frame until each of them acknowledges this round (ADR-0361).
+    retiring: Option<Retiring>,
+}
+
+/// A retirement TLB round in progress: the barrier the CPUs acknowledge in
+/// (it stays in the process's slot, which does not move, until the round
+/// is complete) and the round the owner published.
+struct Retiring {
+    barrier: ShootdownBarrier<{ ap_desktop::CPUS }>,
+    round: Round,
+    /// Whether an acknowledgement was refused: the frames are then kept.
+    failed: bool,
 }
 
 /// Why a slice ended, set by the trap that ended it.
@@ -289,6 +312,8 @@ struct Table {
     ap_current: [Option<(usize, Ticket, u64)>; ap_desktop::MAX_APS],
     /// Whether each AP was last logged online.
     ap_announced: [bool; ap_desktop::MAX_APS],
+    /// The slot whose retirement round each AP is acknowledging.
+    ap_flushing: [Option<usize>; ap_desktop::MAX_APS],
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -311,6 +336,7 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     ap_queues: [const { RoundRobin::new() }; ap_desktop::MAX_APS],
     ap_current: [None; ap_desktop::MAX_APS],
     ap_announced: [false; ap_desktop::MAX_APS],
+    ap_flushing: [None; ap_desktop::MAX_APS],
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -702,6 +728,9 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             shared_freed: 0,
             cpu: 0,
             slices: 0,
+            migrations: 0,
+            ran: 0,
+            flushed: 0,
             priority: Priority::Normal,
         },
         owner: Some(owner),
@@ -726,6 +755,8 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         request: None,
         kill: false,
         hold_until: 0,
+        moved_at: 0,
+        retiring: None,
     })
 }
 
@@ -757,7 +788,8 @@ pub fn runnable() -> bool {
     without_interrupts(|| {
         let t = table();
         // A ready process on an AP counts too: `run_aps` orders its slice.
-        t.ap_current.iter().any(Option::is_some) || t.slots.iter().flatten().any(|p| ready(p, now))
+        t.ap_current.iter().any(Option::is_some)
+            || t.slots.iter().flatten().any(|p| ready(p, now) || p.retiring.is_some())
     })
 }
 
@@ -851,10 +883,48 @@ pub fn step() -> bool {
 /// work; never waits for an AP.
 pub fn run_aps() {
     without_interrupts(|| {
+        advance_retirements();
+        balance();
         for slot in 0..ap_desktop::MAX_APS {
             serve_ap(slot + 1);
         }
     })
+}
+
+/// Ticks a process stays where it was moved before it may move again.
+const MOVE_TICKS: u64 = 50;
+
+/// Move one process to another CPU when the loads are uneven (ADR-0361),
+/// as `smp_balance::plan` says: one that is between slices, has run at
+/// least one where it is, and has not moved in the last `MOVE_TICKS`.
+/// Its next slice reserves the new CPU on its owner; the old one already
+/// dropped its translations when the last slice there ended.
+fn balance() {
+    let t = table();
+    let now = ticks();
+    let mut load = [0usize; ap_desktop::CPUS];
+    for proc in t.slots.iter().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
+        load[proc.info.cpu] += 1;
+    }
+    let online: [bool; ap_desktop::CPUS] = core::array::from_fn(|cpu| cpu == 0 || ap_online(t, cpu));
+    let Some(smp_balance::Move { from, to }) = smp_balance::plan(&load, &online) else { return };
+    let Some(index) = (0..MAX).find(|&i| {
+        !on_ap(t, i)
+            && t.slots[i].as_ref().is_some_and(|p| {
+                p.info.cpu == from
+                    && !matches!(p.info.state, State::Ended(_))
+                    && p.owner.is_some()
+                    && p.info.slices > 0
+                    && now >= p.moved_at + MOVE_TICKS
+            })
+    }) else {
+        return;
+    };
+    let Some(proc) = t.slots[index].as_mut() else { return };
+    proc.info.cpu = to;
+    proc.info.migrations += 1;
+    proc.moved_at = now;
+    crate::serial::write_fmt(format_args!("WOLFOS_APP_MIGRATE pid={} from={from} to={to}\n", proc.info.pid));
 }
 
 fn serve_ap(cpu: usize) {
@@ -883,8 +953,8 @@ fn serve_ap(cpu: usize) {
         }
         ap_desktop::IDLE => {
             let online = ap_online(t, cpu);
-            // An AP never goes offline once online, so a process placed
-            // on it stays there: each address space has one CPU user.
+            // An AP never goes offline once online: a process on it moves
+            // only when `balance` moves it, between its slices.
             // The AP loads the root at once: confirm it in the same pass.
             let mut budget = SETTLE_SPINS;
             if online && order_on_ap(cpu) && settle(cpu, ap_desktop::LOADED, &mut budget) {
@@ -1068,25 +1138,147 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
 }
 
 /// End the process in `index` (not running): revoke any saved context,
-/// retire its owner and return its frames. True: a slice was used.
+/// retire its owner and return its frames. One that ran on more than one
+/// CPU first needs each of them to acknowledge a TLB round (ADR-0361): its
+/// frames go back once they have, in `advance_retirements`. True: a slice
+/// was used.
 fn end(index: usize, exit: Exit) -> bool {
     let t = table();
     let Some(proc) = t.slots[index].as_mut() else { return true };
     proc.info.state = State::Ended(exit);
-    let Some(mut owner) = proc.owner.take() else { return true };
+    let Some(owner) = proc.owner.as_mut() else { return true };
     if let Some(context) = proc.context.take() {
         // SAFETY: the process is not running; its saved frame is dropped
         // with it and never resumed.
         let _ = unsafe { owner.revoke_saved_context(context) };
     }
-    if owner.begin_retirement().is_err()
-        || owner.finish_retirement().is_err()
-        || owner.snapshot().phase != Phase::Retired
-        || owner.context_snapshot().pending != 0
-    {
+    if owner.begin_retirement().is_err() {
+        return leak(index);
+    }
+    let users = owner.potential_tlb_users();
+    proc.info.ran = users;
+    if users.count_ones() <= 1 {
+        if owner.finish_retirement().is_err() {
+            return leak(index);
+        }
+        reclaim_ended(index);
+        return true;
+    }
+    // More than one CPU held its root: publish a round covering each.
+    let Ok(mut barrier) = ShootdownBarrier::new(owner.generation()) else { return leak(index) };
+    let Ok(round) = owner.begin_retirement_shootdown(&mut barrier, users) else { return leak(index) };
+    proc.retiring = Some(Retiring { barrier, round, failed: false });
+    // The BSP acknowledges its own share here and now.
+    if users & 1 != 0 {
+        flush_bsp(index);
+    }
+    advance_retirements();
+    true
+}
+
+/// Keep the ended process's frames for good: a leak, never a use after
+/// free. True, as `end`.
+fn leak(index: usize) -> bool {
+    if let Some(proc) = table().slots[index].as_mut() {
+        proc.retiring = None;
+        if let Some(owner) = proc.owner.take() {
+            core::mem::forget(owner);
+        }
+    }
+    true
+}
+
+/// Acknowledge the round of the process in `index` as the BSP, after a
+/// local flush: rewriting the boot CR3 drops every non-global translation
+/// (PCID is off).
+fn flush_bsp(index: usize) {
+    let t = table();
+    let boot = t.boot_cr3;
+    let Some(retiring) = t.slots[index].as_mut().and_then(|p| p.retiring.as_mut()) else { return };
+    let (root, flags) = Cr3::read();
+    // SAFETY: the BSP runs no program now, so it is on the boot root, which
+    // maps the whole kernel; writing it again is the flush.
+    let flushed = root.start_address().as_u64() == boot && {
+        unsafe { Cr3::write(root, flags) };
+        // SAFETY: this is the BSP (CPU 0), after the round was published
+        // and the flush above.
+        unsafe { retiring.barrier.acknowledge_after_local_flush(retiring.round, 0) }.is_ok()
+    };
+    retiring.failed |= !flushed;
+}
+
+/// Carry each retirement round on: ask idle APs it still waits for to
+/// acknowledge it, and once it is complete, close the owner and return
+/// the frames. A refused acknowledgement keeps the frames for good.
+fn advance_retirements() {
+    let t = table();
+    for slot in 0..ap_desktop::MAX_APS {
+        let cpu = slot + 1;
+        if let Some(index) = t.ap_flushing[slot] {
+            let Some(ok) = ap_desktop::flushed(cpu) else { continue };
+            t.ap_flushing[slot] = None;
+            if let Some(retiring) = t.slots[index].as_mut().and_then(|p| p.retiring.as_mut()) {
+                retiring.failed |= !ok;
+            }
+        }
+    }
+    for index in 0..MAX {
+        let Some(proc) = t.slots[index].as_mut() else { continue };
+        let Some(retiring) = proc.retiring.as_mut() else { continue };
+        // An AP may be writing to the barrier: leave it alone until that AP
+        // answers. One AP acknowledges a round at a time.
+        if t.ap_flushing.contains(&Some(index)) {
+            continue;
+        }
+        if retiring.failed {
+            leak(index);
+            continue;
+        }
+        let snapshot = retiring.barrier.snapshot();
+        if !retiring.barrier.completed(retiring.round) {
+            for slot in 0..ap_desktop::MAX_APS {
+                let cpu = slot + 1;
+                let waits = snapshot.pending & 1 << cpu != 0;
+                if !waits || t.ap_flushing[slot].is_some() || t.ap_current[slot].is_some() {
+                    continue;
+                }
+                let barrier: *mut ShootdownBarrier<{ ap_desktop::CPUS }> = &mut retiring.barrier;
+                // SAFETY: the barrier stays in this slot, which is freed only
+                // once the round is over, and the BSP touches it again only
+                // after the AP answers (`ap_flushing`).
+                if unsafe { ap_desktop::request_flush(cpu, barrier, retiring.round) } {
+                    t.ap_flushing[slot] = Some(index);
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some(retiring) = proc.retiring.take() else { continue };
+        let done = proc
+            .owner
+            .as_mut()
+            .is_some_and(|owner| owner.finish_retirement_after_shootdown(&retiring.barrier, retiring.round).is_ok());
+        if !done {
+            leak(index);
+            continue;
+        }
+        // Each CPU whose acknowledgement the round recorded.
+        let snapshot = retiring.barrier.snapshot();
+        proc.info.flushed = snapshot.targets & !snapshot.pending;
+        reclaim_ended(index);
+    }
+}
+
+/// The ended process in `index` is Retired: return its heap, its shared
+/// pages no one else can reach, and its lease.
+fn reclaim_ended(index: usize) {
+    let t = table();
+    let Some(proc) = t.slots[index].as_mut() else { return };
+    let Some(owner) = proc.owner.take() else { return };
+    if owner.snapshot().phase != Phase::Retired || owner.context_snapshot().pending != 0 {
         // The owner keeps its frames: a leak, never a use after free.
         core::mem::forget(owner);
-        return true;
+        return;
     }
     // Retired: no CPU can load the root, so the heap's pages and table go
     // back now, while the page directory they hang from is still owned.
@@ -1095,15 +1287,14 @@ fn end(index: usize, exit: Exit) -> bool {
     // Its window no longer holds any shared page: its attachments and
     // grants go, and so does any region no one can reach now.
     proc.info.shared_freed = t.regions.ended(frames, proc.info.pid);
-    // SAFETY: the only CPU that loaded the root has restored the boot CR3
-    // and acknowledged it; that load flushed the root's non-global
-    // translations; no saved context, queue or device refers to it.
+    // SAFETY: every CPU that loaded the root has restored the boot CR3 and
+    // acknowledged it, and, when there was more than one, flushed again for
+    // the published round; no saved context, queue or device refers to it.
     if let Ok(report) = unsafe { owner.reclaim() } {
         if report.failed == 0 {
             proc.info.freed = report.released;
         }
     }
-    true
 }
 
 /// How much of the CPU `pid` gets from now on.
@@ -1420,7 +1611,8 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
                     proc.len = 0;
                     proc.dropped = false;
                 }
-                if matches!(proc.info.state, State::Ended(_)) {
+                // Reported once its frames are back, or kept for good.
+                if matches!(proc.info.state, State::Ended(_)) && proc.retiring.is_none() {
                     f(Drained::Ended(&proc.info));
                     *slot = None;
                 }
