@@ -1313,7 +1313,6 @@ impl DmaTableFormat {
         }
     }
 
-    #[cfg(test)]
     fn leaf_allows(self, leaf: u64, access: DmaAccess) -> bool {
         let (read, write) = match self {
             Self::VtdSecondLevel => (ENTRY_READ, ENTRY_WRITE),
@@ -1532,6 +1531,17 @@ impl<'a> DmaPageTables<'a> {
 
     #[cfg(test)]
     pub fn translate_for_test(
+        &self,
+        device: PciFunction,
+        iova: u64,
+        access: DmaAccess,
+    ) -> Result<Option<u64>, IommuError> {
+        self.translate(device, iova, access)
+    }
+
+    /// Walk the tables as the unit would: the physical address `device`
+    /// reaches at `iova` with `access`, or None where it would fault.
+    pub fn translate(
         &self,
         device: PciFunction,
         iova: u64,

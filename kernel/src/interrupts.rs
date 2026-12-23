@@ -192,7 +192,7 @@ pub fn initialize_secondary(index: usize) -> bool {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
     {
         idt[crate::ap_ipi_smoke::VECTOR].set_handler_fn(crate::ap_ipi_smoke::irq);
         idt[crate::ap_ipi_smoke::SPURIOUS]
@@ -211,6 +211,14 @@ pub fn initialize_secondary(index: usize) -> bool {
         idt[*vector].set_handler_fn(handler);
     }
     // HPET comparator proof: FSB messages aimed at the APs only.
+    // NVMe MSI-X proof: admin and I/O completion vectors, on the APs only.
+    #[cfg(feature = "nvme-msix-ap-smoke")]
+    {
+        idt[crate::nvme_msix_ap_smoke::ADMIN_VECTOR]
+            .set_handler_fn(crate::nvme_msix_ap_smoke::admin_irq);
+        idt[crate::nvme_msix_ap_smoke::IO_VECTOR]
+            .set_handler_fn(crate::nvme_msix_ap_smoke::io_irq);
+    }
     #[cfg(feature = "hpet-ap-timer-smoke")]
     idt[crate::hpet_ap_timer_smoke::VECTOR].set_handler_fn(crate::hpet_ap_timer_smoke::irq);
     #[cfg(feature = "ap-local-timer-smoke")]
@@ -365,7 +373,7 @@ pub fn initialize() {
     #[cfg(feature = "timer-smoke")]
     idt[crate::timer::TIMER_VECTOR].set_handler_fn(crate::timer::irq0);
     // Only the dedicated QEMU BSP PS/2 IRQ experiment owns PIC IRQ1.
-    #[cfg(feature = "ps2-graphics-irq-smoke")]
+    #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
     idt[crate::ps2_irq::VECTOR].set_handler_fn(crate::ps2_irq::irq1);
     // The I/O APIC keyboard flavor enables the LAPIC, so it owns 0xff too.
     #[cfg(feature = "ps2-graphics-ioapic-smoke")]
@@ -389,6 +397,12 @@ pub fn initialize() {
         idt[crate::ioapic_irq_smoke::VECTOR].set_handler_fn(crate::ioapic_irq_smoke::irq);
         idt[crate::ioapic_irq_smoke::SPURIOUS_VECTOR]
             .set_handler_fn(crate::ioapic_irq_smoke::spurious);
+    }
+    // The xHCI proof's MSI-X entry 0, aimed at the BSP while a line is typed.
+    #[cfg(feature = "xhci-smoke")]
+    {
+        idt[crate::xhci_smoke::VECTOR].set_handler_fn(crate::xhci_smoke::msi);
+        idt[crate::xhci_smoke::SPURIOUS_VECTOR].set_handler_fn(crate::xhci_smoke::spurious);
     }
     // Only the isolated PCI MSI delivery proof owns this vector pair.
     #[cfg(feature = "edu-msi-smoke")]

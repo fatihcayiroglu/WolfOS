@@ -9,7 +9,7 @@
 //! Never use these paths on physical devices.
 
 use core::arch::asm;
-use crate::{display_driver_policy::DisplayIdentity, serial};
+use crate::{display_driver_policy::DisplayIdentity, driver_security::PciIdentity, serial};
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
 use crate::virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
@@ -102,7 +102,14 @@ pub(crate) fn qemu_single_function_on_bus0(identity: u32) -> Option<PciAddress> 
 /// QEMU-only driver proofs: the single function on bus 0 whose class,
 /// subclass and programming interface are `class` (as the top 24 bits of
 /// configuration dword 0x08). None if absent or if more than one matches.
-#[cfg(any(feature = "nvme-driver-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    feature = "nvme-driver-smoke",
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "xhci-smoke"
+))]
 pub(crate) fn qemu_single_class_on_bus0(class: u32) -> Option<PciAddress> {
     let mut found = None;
     for device in 0..32u8 {
@@ -130,7 +137,16 @@ pub(crate) fn qemu_edu_on_bus0() -> Option<PciAddress> {
 
 /// QEMU-only interrupt proofs: the function's whole legacy configuration
 /// header.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    feature = "edu-msi-smoke",
+    feature = "msix-affinity-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "xhci-smoke"
+))]
 pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
     let mut config = [0u8; 256];
     for offset in (0..256).step_by(4) {
@@ -141,13 +157,22 @@ pub(crate) fn config_snapshot(address: PciAddress) -> [u8; 256] {
 }
 
 /// QEMU-only interrupt proofs: read one aligned dword of configuration space.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    feature = "edu-msi-smoke",
+    feature = "msix-affinity-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "xhci-smoke"
+))]
 pub(crate) fn config_read_u32(address: PciAddress, offset: u8) -> u32 {
     read_u32(address.bus, address.device, address.function, offset)
 }
 
 /// QEMU-only interrupt proofs: the aligned 16-bit field at `offset`.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "xhci-smoke"))]
 pub(crate) fn config_read_u16(address: PciAddress, offset: u8) -> u16 {
     (config_read_u32(address, offset & !3) >> (8 * u32::from(offset & 2))) as u16
 }
@@ -424,6 +449,50 @@ fn prove_qemu_common_bar_aperture(
         common_length: region_length,
         is_memory: kind != BarKind::Io,
     })
+}
+
+/// Visit every present function in the same order as `discover`: 256 buses,
+/// 32 slots, and functions 1..7 only for multifunction devices. Read-only.
+pub fn for_each_function(mut visit: impl FnMut(PciAddress)) {
+    for bus in 0u16..=255 {
+        for slot in 0u8..32 {
+            let b = bus as u8;
+            if probe(b, slot, 0).is_none() { continue; }
+            visit(PciAddress { bus: b, device: slot, function: 0 });
+            let header = (read_u32(b, slot, 0, 0x0c) >> 16) as u8;
+            if header & 0x80 == 0 { continue; }
+            for function in 1u8..8 {
+                if probe(b, slot, function).is_some() {
+                    visit(PciAddress { bus: b, device: slot, function });
+                }
+            }
+        }
+    }
+}
+
+/// The full identity the driver registry pins, read from configuration
+/// space. Only a type 0 header carries subsystem IDs; bridges report zero.
+pub fn function_identity(address: PciAddress) -> PciIdentity {
+    let PciAddress { bus, device, function } = address;
+    let ids = read_u32(bus, device, function, 0x00);
+    let class = read_u32(bus, device, function, 0x08);
+    let header = (read_u32(bus, device, function, 0x0c) >> 16) as u8;
+    let subsystem = if header & 0x7f == 0 { read_u32(bus, device, function, 0x2c) } else { 0 };
+    PciIdentity {
+        vendor_id: ids as u16,
+        device_id: (ids >> 16) as u16,
+        subsystem_vendor_id: subsystem as u16,
+        subsystem_device_id: (subsystem >> 16) as u16,
+        revision: class as u8,
+        class: (class >> 24) as u8,
+        subclass: (class >> 16) as u8,
+        programming_interface: (class >> 8) as u8,
+    }
+}
+
+/// The function's COMMAND register, read-only.
+pub fn command_register(address: PciAddress) -> u16 {
+    read_u32(address.bus, address.device, address.function, 0x04) as u16
 }
 
 fn probe(bus: u8, slot: u8, function: u8) -> Option<(u16, u16)> {

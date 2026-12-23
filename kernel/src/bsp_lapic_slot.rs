@@ -21,6 +21,7 @@ pub const ISR_BASE: usize = 0x100;
 pub const IRR_BASE: usize = 0x200;
 
 /// The live page tables, for the BSP while it is the only page-table writer.
+#[cfg_attr(feature = "xhci-smoke", allow(dead_code))]
 pub fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
     let (cr3_frame, _) = Cr3::read();
     let pml4_va = hhdm

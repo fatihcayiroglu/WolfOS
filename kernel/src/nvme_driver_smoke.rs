@@ -24,6 +24,12 @@
 //! without an IOMMU domain, so `driver_security::native_binding_available`
 //! stays false. Completions are polled; one command is in flight except in
 //! the batch.
+//!
+//! The NVMe MSI-X flavor (`nvme_msix_ap_smoke`) reuses the queue, frame and
+//! register code here, with completions reaped by an AP's interrupt handler.
+
+// Shared with the MSI-X flavor, which does not use the polled proof itself.
+#![cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 
 use core::sync::atomic::{Ordering, fence};
 use limine::memmap::Entry;
@@ -41,38 +47,38 @@ use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
 
 /// Register page and doorbell page; distinct from every other proof slot.
-const REGISTER_SLOT: u64 = 0x0000_4000_0018_0000;
-const DOORBELL_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
-const NVME_CLASS: u32 = 0x01_08_02;
-const PCI_COMMAND: u8 = 0x04;
-const COMMAND_MEMORY: u16 = 1 << 1;
-const COMMAND_BUS_MASTER: u16 = 1 << 2;
-const COMMAND_INTX_DISABLE: u16 = 1 << 10;
-const ADMIN_ENTRIES: u16 = 8;
-const IO_ENTRIES: u16 = 16;
-const IO_QID: u16 = 1;
-const NSID: u32 = 1;
+pub(crate) const REGISTER_SLOT: u64 = 0x0000_4000_0018_0000;
+pub(crate) const DOORBELL_SLOT: u64 = REGISTER_SLOT + PAGE_BYTES as u64;
+pub(crate) const NVME_CLASS: u32 = 0x01_08_02;
+pub(crate) const PCI_COMMAND: u8 = 0x04;
+pub(crate) const COMMAND_MEMORY: u16 = 1 << 1;
+pub(crate) const COMMAND_BUS_MASTER: u16 = 1 << 2;
+pub(crate) const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+pub(crate) const ADMIN_ENTRIES: u16 = 8;
+pub(crate) const IO_ENTRIES: u16 = 16;
+pub(crate) const IO_QID: u16 = 1;
+pub(crate) const NSID: u32 = 1;
 /// Pages the namespace must hold: first, written, and last.
-const MIN_PAGES: u64 = 3;
+pub(crate) const MIN_PAGES: u64 = 3;
 const BATCH: usize = 4;
 /// Reads that wrap the 16-entry I/O completion ring at least twice.
-const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
+pub(crate) const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
-const WAIT_SPINS: u64 = 400_000_000;
-const FATAL_CHECK_EVERY: u64 = 1 << 16;
-const MARK: u8 = 0xee;
+pub(crate) const WAIT_SPINS: u64 = 400_000_000;
+pub(crate) const FATAL_CHECK_EVERY: u64 = 1 << 16;
+pub(crate) const MARK: u8 = 0xee;
 
 /// Frame roles.
-const ASQ: usize = 0;
-const ACQ: usize = 1;
-const IOSQ: usize = 2;
-const IOCQ: usize = 3;
-const IDENTIFY: usize = 4;
-const DATA_A: usize = 5;
-const DATA_B: usize = 6;
-const DATA_C: usize = 7;
-const FRAMES: usize = 8;
+pub(crate) const ASQ: usize = 0;
+pub(crate) const ACQ: usize = 1;
+pub(crate) const IOSQ: usize = 2;
+pub(crate) const IOCQ: usize = 3;
+pub(crate) const IDENTIFY: usize = 4;
+pub(crate) const DATA_A: usize = 5;
+pub(crate) const DATA_B: usize = 6;
+pub(crate) const DATA_C: usize = 7;
+pub(crate) const FRAMES: usize = 8;
 
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_NVME_ERROR reason={}\n", reason));
@@ -84,7 +90,7 @@ fn none<T>(reason: &str) -> Option<T> {
     None
 }
 
-fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
+pub(crate) fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
     let (cr3_frame, _) = Cr3::read();
     let pml4_va = hhdm
         .checked_add(cr3_frame.start_address().as_u64())
@@ -99,7 +105,7 @@ fn mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
 /// The controller's register page and doorbell page.
 #[derive(Clone, Copy)]
 pub(crate) struct Regs {
-    stride: usize,
+    pub(crate) stride: usize,
 }
 
 impl Regs {
@@ -111,31 +117,31 @@ impl Regs {
         }
     }
 
-    fn read32(offset: usize) -> u32 {
+    pub(crate) fn read32(offset: usize) -> u32 {
         // SAFETY: both slots are mapped uncached for the whole proof and
         // the offsets stay inside them (checked by `Capabilities::check`).
         unsafe { (Self::address(offset) as *const u32).read_volatile() }
     }
 
-    fn write32(offset: usize, value: u32) {
+    pub(crate) fn write32(offset: usize, value: u32) {
         // SAFETY: as in `read32`.
         unsafe { (Self::address(offset) as *mut u32).write_volatile(value) }
     }
 
-    fn read64(offset: usize) -> u64 {
+    pub(crate) fn read64(offset: usize) -> u64 {
         u64::from(Self::read32(offset)) | (u64::from(Self::read32(offset + 4)) << 32)
     }
 
-    fn write64(offset: usize, value: u64) {
+    pub(crate) fn write64(offset: usize, value: u64) {
         Self::write32(offset, value as u32);
         Self::write32(offset + 4, (value >> 32) as u32);
     }
 
-    fn csts() -> u32 {
+    pub(crate) fn csts() -> u32 {
         Self::read32(layout::REG_CSTS)
     }
 
-    fn ring_submission(self, qid: u16, tail: u16) {
+    pub(crate) fn ring_submission(self, qid: u16, tail: u16) {
         // Entries are ordinary stores to write-back memory; the fence keeps
         // them ahead of the uncached doorbell store.
         fence(Ordering::SeqCst);
@@ -145,7 +151,7 @@ impl Regs {
         );
     }
 
-    fn ring_completion(self, qid: u16, head: u16) {
+    pub(crate) fn ring_completion(self, qid: u16, head: u16) {
         Self::write32(
             layout::completion_doorbell(qid, self.stride),
             u32::from(head),
@@ -155,7 +161,7 @@ impl Regs {
 
 /// Wait for `done` on CSTS; None if the controller reports a fatal status
 /// first or the wait runs out.
-fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
+pub(crate) fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
     for _ in 0..WAIT_SPINS / 64 {
         let csts = Regs::csts();
         if done(csts) {
@@ -171,15 +177,19 @@ fn wait_status(done: impl Fn(u32) -> bool) -> Option<u32> {
 
 /// Kernel-owned frames for queues and buffers, reached through the HHDM.
 pub(crate) struct Frames {
-    phys: [u64; FRAMES],
+    pub(crate) phys: [u64; FRAMES],
+    /// The address the controller uses for each frame. Equal to `phys`
+    /// unless an IOMMU domain translates the function's DMA.
+    pub(crate) dma: [u64; FRAMES],
     count: usize,
-    hhdm: u64,
+    pub(crate) hhdm: u64,
 }
 
 impl Frames {
-    fn allocate(hhdm: u64) -> Option<Self> {
+    pub(crate) fn allocate(hhdm: u64) -> Option<Self> {
         let mut frames = Self {
             phys: [0; FRAMES],
+            dma: [0; FRAMES],
             count: 0,
             hhdm,
         };
@@ -189,19 +199,20 @@ impl Frames {
                 return None;
             };
             frames.phys[frames.count] = frame;
+            frames.dma[frames.count] = frame;
             frames.count += 1;
             frames.page(frames.count - 1).fill(0);
         }
         Some(frames)
     }
 
-    fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
+    pub(crate) fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
         // SAFETY: the frame was allocated for this proof and is mapped by
         // the HHDM; callers never hold two references to one role at once.
         unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
     }
 
-    fn release(&mut self) -> bool {
+    pub(crate) fn release(&mut self) -> bool {
         let mut released = true;
         while self.count > 0 {
             self.count -= 1;
@@ -216,13 +227,13 @@ pub(crate) struct Queue {
     qid: u16,
     sq: u64,
     cq: u64,
-    pair: QueuePair,
+    pub(crate) pair: QueuePair,
     next_cid: u16,
-    commands: u64,
+    pub(crate) commands: u64,
 }
 
 impl Queue {
-    fn new(qid: u16, frames: &Frames, sq: usize, cq: usize, entries: u16) -> Self {
+    pub(crate) fn new(qid: u16, frames: &Frames, sq: usize, cq: usize, entries: u16) -> Self {
         Self {
             qid,
             sq: frames.hhdm + frames.phys[sq],
@@ -233,14 +244,14 @@ impl Queue {
         }
     }
 
-    fn cid(&mut self) -> u16 {
+    pub(crate) fn cid(&mut self) -> u16 {
         let cid = self.next_cid;
         self.next_cid = self.next_cid.wrapping_add(1).max(1);
         cid
     }
 
     /// Place one command; the doorbell is written by `ring`.
-    fn push(&mut self, command: Command) -> Result<u16, &'static str> {
+    pub(crate) fn push(&mut self, command: Command) -> Result<u16, &'static str> {
         let (slot, tail) = self.pair.submit().ok_or("queue_full")?;
         let entry = (self.sq + u64::from(slot) * layout::SQ_ENTRY_BYTES as u64) as *mut u32;
         for (index, dword) in command.0.iter().enumerate() {
@@ -252,7 +263,7 @@ impl Queue {
     }
 
     /// Wait for the next completion and hand its slot back.
-    fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
+    pub(crate) fn reap(&mut self, regs: Regs) -> Result<Completion, &'static str> {
         let entry = self.cq + u64::from(self.pair.cq_head) * layout::CQ_ENTRY_BYTES as u64;
         for spin in 0..WAIT_SPINS {
             // SAFETY: the entry is inside the completion frame.
@@ -286,7 +297,7 @@ impl Queue {
     }
 
     /// Submit one command and wait for its completion.
-    fn execute(
+    pub(crate) fn execute(
         &mut self,
         regs: Regs,
         build: impl FnOnce(u16) -> Command,
@@ -301,7 +312,7 @@ impl Queue {
         Ok(completion)
     }
 
-    fn require(
+    pub(crate) fn require(
         &mut self,
         regs: Regs,
         what: &'static str,
@@ -315,21 +326,21 @@ impl Queue {
     }
 }
 
-struct Evidence {
-    version: u32,
-    controller: ControllerIdentity,
-    namespace: NamespaceIdentity,
-    blocks_per_page: u32,
-    tail_lba: u64,
-    write_lba: u64,
-    out_of_range_status: u16,
-    admin_commands: u64,
-    io_commands: u64,
-    io_wraps: u32,
-    shutdown: bool,
+pub(crate) struct Evidence {
+    pub(crate) version: u32,
+    pub(crate) controller: ControllerIdentity,
+    pub(crate) namespace: NamespaceIdentity,
+    pub(crate) blocks_per_page: u32,
+    pub(crate) tail_lba: u64,
+    pub(crate) write_lba: u64,
+    pub(crate) out_of_range_status: u16,
+    pub(crate) admin_commands: u64,
+    pub(crate) io_commands: u64,
+    pub(crate) io_wraps: u32,
+    pub(crate) shutdown: bool,
 }
 
-fn layout_error(error: LayoutError) -> &'static str {
+pub(crate) fn layout_error(error: LayoutError) -> &'static str {
     error.reason()
 }
 
@@ -348,12 +359,12 @@ fn read_and_check(
 ) -> Result<(), &'static str> {
     frames.page(role).fill(MARK);
     io.require(regs, what, |cid| {
-        layout::transfer(layout::NVM_READ, cid, NSID, frames.phys[role], lba, blocks)
+        layout::transfer(layout::NVM_READ, cid, NSID, frames.dma[role], lba, blocks)
     })?;
     check_pattern(frames, role, lba, tag, what)
 }
 
-fn check_pattern(
+pub(crate) fn check_pattern(
     frames: &Frames,
     role: usize,
     lba: u64,
@@ -369,20 +380,27 @@ fn check_pattern(
     }
 }
 
-/// A reset, enabled and identified controller with one polled I/O queue.
+/// A reset, enabled and identified controller. Polled callers own its I/O
+/// queue; interrupt-driven flavors create their own queue after programming
+/// MSI-X or an IOMMU domain.
 pub(crate) struct Controller {
-    regs: Regs,
-    version: u32,
-    controller: ControllerIdentity,
-    namespace: NamespaceIdentity,
-    blocks: u32,
-    admin: Queue,
-    io: Queue,
+    pub(crate) regs: Regs,
+    pub(crate) version: u32,
+    pub(crate) admin: Queue,
+    pub(crate) controller: ControllerIdentity,
+    pub(crate) namespace: NamespaceIdentity,
+    pub(crate) blocks: u32,
+    pub(crate) io: Option<Queue>,
 }
 
+/// Reset whatever firmware left running, build the admin queues in
+/// `frames`, enable the controller and identify it and namespace 1.
+/// `mask_pin` also creates a polled I/O queue; with MSI-X enabled it must be
+/// false so the caller can create an interrupt-driven queue instead.
 pub(crate) fn bring_up(
     frames: &Frames,
     controller_was_enabled: &mut bool,
+    mask_pin: bool,
 ) -> Result<Controller, &'static str> {
     let caps = layout::decode_capabilities(Regs::read64(layout::REG_CAP));
     caps.check(u32::from(IO_ENTRIES), IO_QID)
@@ -402,20 +420,22 @@ pub(crate) fn bring_up(
         layout::REG_AQA,
         layout::admin_queue_attributes(u32::from(ADMIN_ENTRIES)),
     );
-    Regs::write64(layout::REG_ASQ, frames.phys[ASQ]);
-    Regs::write64(layout::REG_ACQ, frames.phys[ACQ]);
-    if Regs::read64(layout::REG_ASQ) != frames.phys[ASQ]
-        || Regs::read64(layout::REG_ACQ) != frames.phys[ACQ]
+    Regs::write64(layout::REG_ASQ, frames.dma[ASQ]);
+    Regs::write64(layout::REG_ACQ, frames.dma[ACQ]);
+    if Regs::read64(layout::REG_ASQ) != frames.dma[ASQ]
+        || Regs::read64(layout::REG_ACQ) != frames.dma[ACQ]
     {
         return Err("admin_queue_readback");
     }
-    // Pin-based vector 0 stays masked: completions are polled.
-    Regs::write32(layout::REG_INTMS, 1);
+    if mask_pin {
+        // Pin-based vector 0 stays masked: completions are polled.
+        Regs::write32(layout::REG_INTMS, 1);
+    }
     Regs::write32(layout::REG_CC, layout::enable_configuration());
     wait_status(layout::ready).ok_or("enable_timeout")?;
 
     let mut admin = Queue::new(0, frames, ASQ, ACQ, ADMIN_ENTRIES);
-    let identify = frames.phys[IDENTIFY];
+    let identify = frames.dma[IDENTIFY];
     admin.require(regs, "identify_controller_failed", |cid| {
         layout::identify(cid, 0, layout::CNS_CONTROLLER, identify)
     })?;
@@ -426,60 +446,95 @@ pub(crate) fn bring_up(
     })?;
     let namespace = layout::parse_namespace(frames.page(IDENTIFY)).map_err(layout_error)?;
     let blocks = namespace.blocks_per_page(MIN_PAGES).map_err(layout_error)?;
-
-    let (iocq, iosq) = (frames.phys[IOCQ], frames.phys[IOSQ]);
-    admin.require(regs, "create_io_cq_failed", |cid| {
-        layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
-    })?;
-    admin.require(regs, "create_io_sq_failed", |cid| {
-        layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
-    })?;
-    let io = Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES);
+    let mut io = None;
+    if mask_pin {
+        let (iocq, iosq) = (frames.dma[IOCQ], frames.dma[IOSQ]);
+        admin.require(regs, "create_io_cq_failed", |cid| {
+            layout::create_io_cq(cid, IO_QID, u32::from(IO_ENTRIES), iocq, false, 0)
+        })?;
+        admin.require(regs, "create_io_sq_failed", |cid| {
+            layout::create_io_sq(cid, IO_QID, u32::from(IO_ENTRIES), iosq, IO_QID)
+        })?;
+        io = Some(Queue::new(IO_QID, frames, IOSQ, IOCQ, IO_ENTRIES));
+    }
     Ok(Controller {
         regs,
         version,
+        admin,
         controller,
         namespace,
         blocks,
-        admin,
         io,
     })
 }
 
-impl Controller {
-    /// Delete the I/O queues and perform a normal shutdown.
-    pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
-        let (regs, admin) = (self.regs, &mut self.admin);
-        admin.require(regs, "delete_io_sq_failed", |cid| {
-            layout::delete_io_sq(cid, IO_QID)
-        })?;
-        admin.require(regs, "delete_io_cq_failed", |cid| {
-            layout::delete_io_cq(cid, IO_QID)
-        })?;
-
-        Regs::write32(
-            layout::REG_CC,
-            layout::enable_configuration() | layout::CC_SHN_NORMAL,
-        );
-        let shutdown = wait_status(layout::shutdown_complete).is_some();
-        if !shutdown {
-            return Err("shutdown_timeout");
-        }
+fn shutdown_controller() -> Result<(), &'static str> {
+    Regs::write32(
+        layout::REG_CC,
+        layout::enable_configuration() | layout::CC_SHN_NORMAL,
+    );
+    if wait_status(layout::shutdown_complete).is_some() {
         Ok(())
+    } else {
+        Err("shutdown_timeout")
+    }
+}
+
+/// Delete I/O queue `IO_QID` and perform a normal shutdown.
+pub(crate) fn delete_io_and_shut_down(
+    admin: &mut Queue,
+    regs: Regs,
+) -> Result<(), &'static str> {
+    admin.require(regs, "delete_io_sq_failed", |cid| {
+        layout::delete_io_sq(cid, IO_QID)
+    })?;
+    admin.require(regs, "delete_io_cq_failed", |cid| {
+        layout::delete_io_cq(cid, IO_QID)
+    })?;
+    shutdown_controller()
+}
+
+impl Controller {
+    /// Delete the controller-owned I/O queue, if present, and shut down.
+    pub(crate) fn shut_down(&mut self) -> Result<(), &'static str> {
+        let has_io = self.io.take().is_some();
+        let (regs, admin) = (self.regs, &mut self.admin);
+        if has_io {
+            delete_io_and_shut_down(admin, regs)
+        } else {
+            shutdown_controller()
+        }
     }
 }
 
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
-    let mut c = bring_up(frames, controller_was_enabled)?;
-    let (regs, version, controller, namespace, blocks) =
-        (c.regs, c.version, c.controller, c.namespace, c.blocks);
-    let io = &mut c.io;
+    run_with(frames, controller_was_enabled, |_, _, _, _| Ok(()))
+}
 
+/// The polled proof. `extra` runs on the live I/O queue after every other
+/// check passed and before the queues are deleted; it gets the queue, the
+/// doorbells, the frames and the blocks per page.
+pub(crate) fn run_with(
+    frames: &Frames,
+    controller_was_enabled: &mut bool,
+    extra: impl FnOnce(&mut Queue, Regs, &Frames, u32) -> Result<(), &'static str>,
+) -> Result<Evidence, &'static str> {
+    let mut controller = bring_up(frames, controller_was_enabled, true)?;
+    let regs = controller.regs;
+    let Some(mut io) = controller.io.take() else {
+        return Err("polled_io_queue_missing");
+    };
+    let (version, controller_identity, namespace, blocks) = (
+        controller.version,
+        controller.controller,
+        controller.namespace,
+        controller.blocks,
+    );
     let per_page = u64::from(blocks);
     let tail_lba = namespace.size_blocks - per_page;
     let write_lba = per_page;
     read_and_check(
-        io,
+        &mut io,
         regs,
         frames,
         DATA_A,
@@ -489,7 +544,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         "first_page_mismatch",
     )?;
     read_and_check(
-        io,
+        &mut io,
         regs,
         frames,
         DATA_B,
@@ -506,14 +561,14 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
             layout::NVM_WRITE,
             cid,
             NSID,
-            frames.phys[DATA_C],
+            frames.dma[DATA_C],
             write_lba,
             blocks,
         )
     })?;
     io.require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
     read_and_check(
-        io,
+        &mut io,
         regs,
         frames,
         DATA_A,
@@ -535,7 +590,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
         [
             (
                 a,
-                layout::transfer(layout::NVM_READ, a, NSID, frames.phys[DATA_A], 0, blocks),
+                layout::transfer(layout::NVM_READ, a, NSID, frames.dma[DATA_A], 0, blocks),
             ),
             (
                 b,
@@ -543,7 +598,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
                     layout::NVM_READ,
                     b,
                     NSID,
-                    frames.phys[DATA_B],
+                    frames.dma[DATA_B],
                     tail_lba,
                     blocks,
                 ),
@@ -555,7 +610,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
                     layout::NVM_READ,
                     c,
                     NSID,
-                    frames.phys[DATA_C],
+                    frames.dma[DATA_C],
                     write_lba,
                     blocks,
                 ),
@@ -610,7 +665,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
             layout::NVM_READ,
             cid,
             NSID,
-            frames.phys[DATA_B],
+            frames.dma[DATA_B],
             namespace.size_blocks,
             blocks,
         )
@@ -624,7 +679,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 
     for _ in 0..RING_READS {
         read_and_check(
-            io,
+            &mut io,
             regs,
             frames,
             DATA_A,
@@ -637,27 +692,28 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
     if io.pair.wraps < 2 {
         return Err("io_ring_did_not_wrap");
     }
+    extra(&mut io, regs, frames, blocks)?;
 
-    c.shut_down()?;
+    delete_io_and_shut_down(&mut controller.admin, regs)?;
     let shutdown = true;
     Ok(Evidence {
         version,
-        controller,
+        controller: controller_identity,
         namespace,
         blocks_per_page: blocks,
         tail_lba,
         write_lba,
         out_of_range_status: refused.status,
-        admin_commands: c.admin.commands,
-        io_commands: c.io.commands,
-        io_wraps: c.io.pair.wraps,
+        admin_commands: controller.admin.commands,
+        io_commands: io.commands,
+        io_wraps: io.pair.wraps,
         shutdown,
     })
 }
 
 /// Disable the controller and stop it mastering the bus, whatever `run`
 /// reached.
-fn quiesce(function: PciAddress, original_command: u16) -> bool {
+pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     Regs::write32(layout::REG_CC, 0);
     let disabled = wait_status(|csts| !layout::ready(csts)).is_some();
     let command = original_command & !COMMAND_BUS_MASTER;
@@ -665,7 +721,7 @@ fn quiesce(function: PciAddress, original_command: u16) -> bool {
     disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
-fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
+pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     let len = layout::text_field(field, out);
     core::str::from_utf8(&out[..len]).unwrap_or("?")
 }
@@ -853,13 +909,14 @@ impl crate::boot_volume::BlockDevice for Volume<'_> {
         }
         let page = self.frames.page(DATA_A);
         page.fill(MARK);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
-        self.controller
-            .io
-            .require(regs, "read_failed", |cid| {
-                layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
-            })
-            .map_err(|_| IoError)?;
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_A]);
+        let Some(io) = self.controller.io.as_mut() else {
+            return Err(IoError);
+        };
+        io.require(regs, "read_failed", |cid| {
+            layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
+        })
+        .map_err(|_| IoError)?;
         block.copy_from_slice(&page[..size]);
         self.reads += 1;
         Ok(())
@@ -913,8 +970,11 @@ impl<'a> Writable<'a> {
         }
         let page = self.frames.page(DATA_A);
         page.fill(MARK);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_A]);
-        self.controller.io.require(regs, "read_failed", |cid| {
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_A]);
+        let Some(io) = self.controller.io.as_mut() else {
+            return Err("polled_io_queue_missing");
+        };
+        io.require(regs, "read_failed", |cid| {
             layout::transfer(layout::NVM_READ, cid, NSID, buffer, lba, 1)
         })?;
         block.copy_from_slice(&page[..block.len()]);
@@ -929,8 +989,11 @@ impl<'a> Writable<'a> {
         let page = self.frames.page(DATA_C);
         page.fill(MARK);
         page[..block.len()].copy_from_slice(block);
-        let (regs, buffer) = (self.controller.regs, self.frames.phys[DATA_C]);
-        self.controller.io.require(regs, "write_failed", |cid| {
+        let (regs, buffer) = (self.controller.regs, self.frames.dma[DATA_C]);
+        let Some(io) = self.controller.io.as_mut() else {
+            return Err("polled_io_queue_missing");
+        };
+        io.require(regs, "write_failed", |cid| {
             layout::transfer(layout::NVM_WRITE, cid, NSID, buffer, lba, 1)
         })?;
         self.writes += 1;
@@ -939,9 +1002,10 @@ impl<'a> Writable<'a> {
 
     pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
         let regs = self.controller.regs;
-        self.controller
-            .io
-            .require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
+        let Some(io) = self.controller.io.as_mut() else {
+            return Err("polled_io_queue_missing");
+        };
+        io.require(regs, "flush_failed", |cid| layout::flush(cid, NSID))?;
         self.flushes += 1;
         Ok(())
     }

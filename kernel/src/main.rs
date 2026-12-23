@@ -143,6 +143,42 @@ compile_error!("ap-steal-smoke must be built alone: it owns the AP time after bo
     )
 ))]
 compile_error!("hpet-ap-timer-smoke must be built alone: it owns vector 0x61, the HPET slot and comparator, and the AP wait loop");
+// The NVMe MSI-X proof owns vectors 0x55 and 0x56, the NVMe function and its
+// four device slots, and the AP time after boot through the same continuation.
+#[cfg(all(
+    feature = "nvme-msix-ap-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "hpet-ap-timer-smoke",
+        feature = "ap-steal-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "ioapic-ap-irq-smoke",
+        feature = "ioapic-irq-smoke",
+        feature = "edu-msi-smoke",
+        feature = "ps2-graphics-ioapic-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke",
+        feature = "ap-ipi-smoke",
+        feature = "tlb-shootdown-hardware-smoke",
+        feature = "smp-retirement-ipi-hardware-smoke",
+        feature = "user-elf-smp-ipi-retire-smoke",
+        feature = "ap-local-timer-smoke",
+        feature = "ap-smp-preempt-smoke",
+        feature = "ap-remote-work-smoke",
+        feature = "ap-handoff-smoke",
+        feature = "ap-stack-migrate-smoke",
+        feature = "ap-irq-migrate-smoke",
+        feature = "ap-runqueue-smoke",
+        feature = "ap-ring3-hardware-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "timer-smoke",
+        feature = "ps2-graphics-irq-smoke",
+        feature = "qemu-virtio-gpu-desktop-scanout-smoke"
+    )
+))]
+compile_error!("nvme-msix-ap-smoke must be built alone: it owns vectors 0x55 and 0x56, the NVMe function and the AP wait loop");
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -162,17 +198,19 @@ mod recovery;
 mod wolffs;
 // The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
 mod vfs_data;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke"))]
+// The live desktop flavor uses only the IRQ path's checked byte read.
+#[cfg_attr(not(feature = "ps2-graphics-demo"), allow(dead_code, unused_imports))]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_graphics_demo;
 #[cfg(feature = "ps2-graphics-demo")]
 mod graphical_diagnostics;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
 mod graphical_line_editor;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_scancode_queue;
-#[cfg(feature = "ps2-graphics-irq-smoke")]
+#[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke"))]
 mod ps2_irq;
 #[cfg(feature = "serial-shell")]
 mod serial_shell;
@@ -209,7 +247,7 @@ mod legacy_pit;
 #[cfg(feature = "edu-msi-smoke")]
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "xhci-smoke"))]
 #[allow(dead_code)]
 mod msi_layout;
 #[cfg(any(
@@ -217,35 +255,33 @@ mod msi_layout;
     feature = "msix-affinity-smoke",
     feature = "nvme-driver-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "xhci-smoke"
 ))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "nvme-driver-smoke",
     any(
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
         feature = "edu-msi-smoke",
         feature = "msix-affinity-smoke",
         feature = "qemu-iommu-smoke",
         feature = "qemu-amdvi-smoke"
     )
 ))]
-compile_error!("nvme-driver-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
-#[cfg(all(
-    feature = "nvme-boot-volume-smoke",
-    any(
-        feature = "nvme-driver-smoke",
-        feature = "edu-msi-smoke",
-        feature = "msix-affinity-smoke",
-        feature = "qemu-iommu-smoke",
-        feature = "qemu-amdvi-smoke"
-    )
-))]
-compile_error!("nvme-boot-volume-smoke must be built without the NVMe driver proof and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+compile_error!("nvme-driver-smoke must be built without the other NVMe, PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
 #[cfg(all(
     feature = "nvme-wolffs-smoke",
     any(
         feature = "nvme-driver-smoke",
         feature = "nvme-boot-volume-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
         feature = "edu-msi-smoke",
         feature = "msix-affinity-smoke",
         feature = "qemu-iommu-smoke",
@@ -253,19 +289,49 @@ compile_error!("nvme-boot-volume-smoke must be built without the NVMe driver pro
     )
 ))]
 compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(all(
+    feature = "nvme-boot-volume-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "nvme-iommu-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-boot-volume-smoke must be built without the other NVMe proofs and the other PCI and IOMMU proofs: it owns the NVMe function's COMMAND register and bus mastering");
+#[cfg(all(
+    feature = "nvme-iommu-smoke",
+    any(
+        feature = "nvme-driver-smoke",
+        feature = "nvme-boot-volume-smoke",
+        feature = "nvme-wolffs-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("nvme-iommu-smoke must be built without the other PCI and IOMMU proofs: it owns the NVMe function, its bus mastering and the VT-d unit");
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_driver_smoke;
 #[cfg(any(
     feature = "nvme-driver-smoke",
     feature = "nvme-boot-volume-smoke",
-    feature = "nvme-wolffs-smoke"
+    feature = "nvme-wolffs-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-iommu-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
 #[cfg(feature = "nvme-wolffs-smoke")]
 mod nvme_wolffs_smoke;
@@ -275,9 +341,43 @@ mod line_input;
 mod prefixed_lines;
 #[cfg(feature = "nvme-boot-volume-smoke")]
 mod nvme_boot_volume_smoke;
+#[cfg(feature = "nvme-iommu-smoke")]
+mod nvme_iommu_smoke;
+#[cfg(feature = "nvme-msix-ap-smoke")]
+mod nvme_msix_ap_smoke;
+// The xHCI proof owns the xHCI function, its bus mastering and three device
+// slots. Its DMA goes to physical frames, so no remapping unit may translate.
+#[cfg(all(
+    feature = "xhci-smoke",
+    any(
+        feature = "nvme-iommu-smoke",
+        feature = "qemu-iommu-smoke",
+        feature = "qemu-amdvi-smoke"
+    )
+))]
+compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings live at untranslated physical addresses");
+// The xHCI proof takes its MSI-X messages on the BSP, on its own vector and
+// the shared spurious vector 0xff, with the BSP's xAPIC page at the test slot.
+#[cfg(all(
+    feature = "xhci-smoke",
+    any(feature = "edu-msi-smoke", feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke")
+))]
+compile_error!("xhci-smoke must be built without the other BSP interrupt proofs: it owns the spurious vector and the BSP xAPIC slot");
+#[cfg(feature = "xhci-smoke")]
+mod xhci_layout;
+#[cfg(feature = "xhci-smoke")]
+mod hid_report;
+#[cfg(feature = "xhci-smoke")]
+mod usb_keyboard;
+#[cfg(feature = "xhci-smoke")]
+mod input_event;
+#[cfg(feature = "xhci-smoke")]
+mod xhci_device;
+#[cfg(feature = "xhci-smoke")]
+mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;
-#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke"))]
+#[cfg(any(feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "xhci-smoke"))]
 mod bsp_lapic_slot;
 #[cfg(feature = "qemu-iommu-smoke")]
 mod iommu_qemu_smoke;
@@ -388,7 +488,25 @@ mod ramfs_smoke;
 mod pci;
 mod display_driver_policy;
 mod driver_security;
+mod driver_boot_admission;
 mod display_mode_policy;
+// WolfTerminal core; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal;
+#[allow(dead_code)]
+mod terminal_render;
+// Keyboard encoding for the terminal: key presses to the bytes a program
+// reads. Host-tested; used once the terminal has a live keyboard.
+#[allow(dead_code)]
+mod terminal_keys;
+#[cfg(feature = "qemu-stdvga-terminal-smoke")]
+mod terminal_smoke;
+#[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+mod desktop_terminal_smoke;
+#[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+mod desktop_terminal_live;
+#[cfg(feature = "usb-desktop-terminal-smoke")]
+mod usb_boot_hid;
 mod display_mode_catalog;
 mod display_mode_transaction;
 mod hpet_clock;
@@ -469,6 +587,27 @@ mod qemu_vbe_mode_rollback_contract;
 #[cfg(feature = "qemu-stdvga-mode-rollback-smoke")]
 mod qemu_vbe_mode_rollback_smoke;
 mod gpu_sw_queue_contract;
+// WolfGFX software reference rasterizer; host-tested, no caller yet.
+mod gfx_raster;
+#[cfg(feature = "qemu-stdvga-raster-smoke")]
+mod gfx_raster_smoke;
+// WolfDisplay reference compositor over gfx_raster; host-tested, no caller yet.
+mod compositor;
+// WolfDesktop input routing over the compositor; host-tested, no caller yet.
+#[allow(dead_code)]
+mod desktop_input;
+// Keyboard layouts (US, Turkish Q) from HID usages; host-tested, no caller yet.
+#[allow(dead_code)]
+mod hid_keymap;
+// PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
+// layouts as USB; host-tested, no caller yet.
+#[allow(dead_code)]
+mod ps2_set1_hid;
+// WolfTerminal as an editable desktop window; host-tested, no caller yet.
+#[allow(dead_code)]
+mod terminal_window;
+#[cfg(feature = "qemu-stdvga-compositor-smoke")]
+mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
@@ -527,12 +666,12 @@ mod ap_ring3_hardware_smoke;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
 mod ipi_layout;
 #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
            feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
            feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
 mod ap_ipi_smoke;
 #[cfg(feature = "tlb-shootdown-hardware-smoke")]
 mod tlb_shootdown_hardware_smoke;
@@ -594,7 +733,7 @@ mod lapic_timer_plan;
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
            feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ioapic-irq-smoke", feature = "edu-msi-smoke", feature = "ps2-graphics-ioapic-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke", feature = "xhci-smoke"))]
 mod lapic_irq_layout;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]
@@ -907,6 +1046,7 @@ pub extern "C" fn kmain() -> ! {
         "WOLFOS_DRIVER_POLICY_OK trusted={} native_binding={} dma={}\n",
         trusted_drivers, u8::from(native_binding), u8::from(dma_enabled)
     ));
+    driver_boot_admission::run();
     #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
     if pci_summary.virtio_gpu_caps_verified != 1 {
         serial::write_line("WOLFOS_VIRTIO_GPU_PCI_TEST_FAILED");
@@ -1226,6 +1366,31 @@ pub extern "C" fn kmain() -> ! {
             serial::write_line("WOLFOS_GPU_SW_QUEUE_TEST_FAILED");
             halt_forever();
         }
+        #[cfg(feature = "qemu-stdvga-raster-smoke")]
+        if !gfx_raster_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_GFX_RASTER_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-compositor-smoke")]
+        if !compositor_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_COMPOSITOR_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-terminal-smoke")]
+        if !terminal_smoke::prove(fb.width, fb.height, fb.pitch, fb.address().cast::<u8>()) {
+            serial::write_line("WOLFOS_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
+        #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
+        if !desktop_terminal_smoke::prove(
+            fb.width,
+            fb.height,
+            fb.pitch,
+            fb.address().cast::<u8>(),
+        ) {
+            serial::write_line("WOLFOS_DESKTOP_TERMINAL_TEST_FAILED");
+            halt_forever();
+        }
     }
     for y in 0..height {
         for x in 0..width {
@@ -1361,7 +1526,7 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", feature = "ap-local-timer-smoke",
                feature = "ap-smp-preempt-smoke", feature = "ap-remote-work-smoke",
                feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
-           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke"))]
+           feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
     if !ap_ipi_smoke::prepare_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
         serial::write_line("WOLFOS_AP_IPI_ERROR cannot_prepare_xapic");
         halt_forever();
@@ -1393,6 +1558,11 @@ pub extern "C" fn kmain() -> ! {
     #[cfg(feature = "ap-steal-smoke")]
     if !ap_steal_smoke::verify_bsp(mp.bsp_lapic_id, mp.cpus()) {
         serial::write_line("WOLFOS_AP_STEAL_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "nvme-msix-ap-smoke")]
+    if !nvme_msix_ap_smoke::verify_bsp(mp.bsp_lapic_id, hhdm.offset, entries, mp.cpus()) {
+        serial::write_line("WOLFOS_NVME_MSIX_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "hpet-ap-timer-smoke")]
@@ -1504,6 +1674,25 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_WOLFFS_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(feature = "nvme-iommu-smoke")]
+    if !nvme_iommu_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_NVME_IOMMU_TEST_FAILED");
+        halt_forever();
+    }
+    // QEMU-only: the desktop the USB keyboard types into, shown first.
+    #[cfg(feature = "usb-desktop-terminal-smoke")]
+    xhci_smoke::desktop::show(desktop_terminal_live::open(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    ));
+    #[cfg(feature = "xhci-smoke")]
+    if !xhci_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+        serial::write_line("WOLFOS_XHCI_TEST_FAILED");
+        halt_forever();
+    }
     #[cfg(not(feature = "smoke-exit"))]
     serial::write_line("WOLFOS_BOOT_SELFTESTS_SKIPPED mode=non_smoke");
     serial::write_line("WOLFOS_BOOT_OK");
@@ -1522,6 +1711,16 @@ pub extern "C" fn kmain() -> ! {
         serial::write_line("WOLFOS_PS2_IOAPIC_TEST_FAILED stage=install");
         halt_forever();
     }
+    // QEMU-only: the desktop terminal typed on the emulated PS/2 keyboard.
+    #[cfg(feature = "ps2-desktop-terminal-smoke")]
+    desktop_terminal_live::run(
+        fb.width,
+        fb.height,
+        fb.pitch,
+        (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        fb.address().cast::<u8>(),
+    );
+
     #[cfg(feature = "ps2-graphics-demo")]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
 

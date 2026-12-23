@@ -315,7 +315,7 @@ struct Evidence {
 }
 
 fn prove(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
-    let mut controller = nvme_driver_smoke::bring_up(frames, controller_was_enabled)?;
+    let mut controller = nvme_driver_smoke::bring_up(frames, controller_was_enabled, true)?;
     let outcome = (|| {
         let dev = Writable::new(&mut controller, frames);
         let (block_bytes, namespace_blocks) = (dev.block_bytes(), dev.blocks());
