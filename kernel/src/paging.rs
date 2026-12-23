@@ -76,6 +76,15 @@ pub(crate) enum LiveMapperError {
 /// page-table page below it for the life of the kernel; that is why the
 /// lifetime is `'static`, and the rules above are what keep the borrow
 /// unique.
+static LIVE_MAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many live mappers were made so far: the kernel's mappings may have
+/// changed whenever this did.
+#[cfg(wolfos_desktop)]
+pub(crate) fn live_maps() -> u64 {
+    LIVE_MAPS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 pub(crate) unsafe fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> {
     // SAFETY: the caller upholds the contract above, which is the same one.
     unsafe { live_mapper_checked(hhdm) }.ok()
@@ -89,6 +98,9 @@ pub(crate) unsafe fn live_mapper(hhdm: u64) -> Option<OffsetPageTable<'static>> 
 pub(crate) unsafe fn live_mapper_checked(
     hhdm: u64,
 ) -> Result<OffsetPageTable<'static>, LiveMapperError> {
+    // A live mapper may change the kernel's own mappings: programs' kept
+    // translations (PCID, ADR-0368) are dropped before their next slice.
+    LIVE_MAPS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     let (root, _) = Cr3::read();
     let root_virtual = hhdm_virtual(hhdm, root.start_address().as_u64())
         .ok_or(LiveMapperError::Root)?;

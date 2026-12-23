@@ -265,9 +265,10 @@ fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
     println!("cargo::rustc-check-cfg=cfg(wolfos_desktop)");
+    // The AP stall test (ADR-0367) is the desktop with one fault added.
     let flavor = env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();
-        name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT"
+        name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");

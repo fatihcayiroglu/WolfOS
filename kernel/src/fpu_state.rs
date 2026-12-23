@@ -72,7 +72,7 @@ impl Mode {
         match self {
             Mode::Off => "off",
             Mode::Fxsr => "fxsr",
-            Mode::Xsave { xcr0, .. } if xcr0 & XCR0_AVX != 0 => "xsave avx",
+            Mode::Xsave { xcr0, .. } if xcr0 & XCR0_AVX != 0 => "xsave+avx",
             Mode::Xsave { .. } => "xsave",
         }
     }
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn avx_is_kept_when_leaf_0xd_places_it_in_the_area() {
         assert_eq!(choose(&intel_avx()), Mode::Xsave { xcr0: 7, bytes: 832 });
-        assert_eq!(choose(&intel_avx()).name(), "xsave avx");
+        assert_eq!(choose(&intel_avx()).name(), "xsave+avx");
     }
 
     #[test]

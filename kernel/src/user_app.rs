@@ -39,7 +39,7 @@ use x86_64::{
 };
 
 use crate::{
-    fpu_state,
+    fpu_state, paging, pcid,
     address_space_retirement::{Phase, Ticket},
     ap_desktop, app_files, ipc_ports, shared_memory, smp_balance, user_heap, win_calls,
     tlb_shootdown::{Round, ShootdownBarrier},
@@ -165,6 +165,8 @@ pub enum Exit {
     Killed,
     /// A trap frame that did not belong to the running program.
     BadFrame,
+    /// Its slice was on an AP that stopped answering (ADR-0367).
+    CpuLost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +287,13 @@ struct Proc {
     retiring: Option<Retiring>,
     /// Its x87, SSE and AVX registers between slices (ADR-0369).
     fpu: fpu_state::Area,
+    /// Its process-context identifier and where its translations are kept.
+    tlb: pcid::Tlb,
+    /// Its slice was on an AP that stopped answering (ADR-0367): it may
+    /// still run there, so its slot, frames and identifier are kept for
+    /// good; it was reported ended once.
+    stranded: bool,
+    reported: bool,
 }
 
 /// A retirement TLB round in progress: the barrier the CPUs acknowledge in
@@ -335,11 +344,18 @@ struct Table {
     /// The slot whose retirement round each AP is acknowledging.
     ap_flushing: [Option<usize>; ap_desktop::MAX_APS],
     /// Whether the slice each AP runs was already called back.
-    ap_recalled: [bool; ap_desktop::MAX_APS],    /// What the balancer measured (ADR-0364).
+    ap_recalled: [bool; ap_desktop::MAX_APS],
+    /// Each AP's heartbeat as last seen, and whether it was taken out of
+    /// use for not answering (ADR-0367).
+    watch: [Watch; ap_desktop::MAX_APS],
+    quarantined: [bool; ap_desktop::MAX_APS],
+    /// What the balancer measured (ADR-0364).
     balance: Balance,
     /// Moves, recalls, completed retirement TLB rounds and their
     /// acknowledgements so far (ADR-0366).
     stats: Stats,
+    /// Identifiers of live programs (ADR-0368).
+    pcids: pcid::Pool,
 }
 
 #[derive(Clone, Copy)]
@@ -348,6 +364,12 @@ struct Stats {
     recalls: u64,
     rounds: u64,
     acks: u64,
+    /// Slices that kept their program's translations (PCID, ADR-0368),
+    /// and those that dropped them first.
+    warm: u64,
+    cold: u64,
+    /// APs taken out of use (ADR-0367).
+    faults: u64,
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -372,8 +394,11 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     ap_announced: [false; ap_desktop::MAX_APS],
     ap_flushing: [None; ap_desktop::MAX_APS],
     ap_recalled: [false; ap_desktop::MAX_APS],
+    watch: [Watch { beat: 0, since: 0, called: false }; ap_desktop::MAX_APS],
+    quarantined: [false; ap_desktop::MAX_APS],
     balance: Balance::new(),
-    stats: Stats { moves: 0, recalls: 0, rounds: 0, acks: 0 },
+    stats: Stats { moves: 0, recalls: 0, rounds: 0, acks: 0, warm: 0, cold: 0, faults: 0 },
+    pcids: pcid::Pool::new(),
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -549,17 +574,18 @@ fn source_owner() -> &'static mut PmmSource {
 pub fn start_clock() {
     // Program registers are set up before the clock starts: each AP waits
     // for the first tick, then sets up the same mode (ADR-0369).
+    let tlb = pcid::setup_bsp();
+    crate::serial::write_fmt(format_args!(
+        "WOLFOS_APP_PCID cpuid_pcid={} cpuid_invpcid={} enabled={} invpcid={}\n",
+        u8::from(tlb.pcid), u8::from(tlb.invpcid), u8::from(pcid::enabled()), u8::from(pcid::invpcid()),
+    ));
     let mode = fpu_state::setup_bsp();
     let (xcr0, bytes) = match mode {
         fpu_state::Mode::Xsave { xcr0, bytes } => (xcr0, bytes),
         fpu_state::Mode::Fxsr => (0, 512),
         fpu_state::Mode::Off => (0, 0),
     };
-    let name = match mode {
-        fpu_state::Mode::Xsave { xcr0, .. } if xcr0 & fpu_state::XCR0_AVX != 0 => "xsave_avx",
-        other => other.name(),
-    };
-    crate::serial::write_fmt(format_args!("WOLFOS_APP_FPU mode={name} xcr0={xcr0:#x} bytes={bytes}\n"));
+    crate::serial::write_fmt(format_args!("WOLFOS_APP_FPU mode={} xcr0={xcr0:#x} bytes={bytes}\n", mode.name()));
     legacy_pit::set(legacy_pit::MODE2_RATE, legacy_pit::divisor(TICK_HZ));
 }
 
@@ -590,6 +616,10 @@ pub fn spawn(name: &str, image: &[u8], hhdm: u64, args: &[u8]) -> Result<u64, Er
         let mut proc = launch(ProcName::new(name), image, hhdm, args)?;
         let pid = proc.info.pid;
         proc.info.cpu = place(t);
+        // No identifier free: its slices drop their translations, as
+        // without PCID.
+        let id = if pcid::enabled() { t.pcids.take().unwrap_or(0) } else { 0 };
+        proc.tlb = pcid::Tlb::new(id);
         t.slots[free] = Some(proc);
         Ok(pid)
     })
@@ -612,7 +642,7 @@ fn place(t: &mut Table) -> usize {
 /// when the desktop first sees it: at the latest before a program is
 /// placed.
 fn ap_online(t: &mut Table, cpu: usize) -> bool {
-    let online = ap_desktop::online(cpu, t.user_cs, t.user_ss);
+    let online = ap_desktop::online(cpu, t.user_cs, t.user_ss) && !t.quarantined[cpu - 1];
     if online && !t.ap_announced[cpu - 1] {
         t.ap_announced[cpu - 1] = true;
         crate::serial::write_fmt(format_args!("WOLFOS_SMP_DESKTOP_AP cpu={cpu} online=1\n"));
@@ -828,6 +858,9 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         moved_at: 0,
         retiring: None,
         fpu: fpu_state::Area::initial(),
+        tlb: pcid::Tlb::new(0),
+        stranded: false,
+        reported: false,
     })
 }
 
@@ -900,13 +933,17 @@ pub fn step() -> bool {
     proc.info.state = State::Ready;
     proc.info.slices += 1;
     let root = proc.root;
+    let (cr3, warm) = proc.tlb.enter(root, 0, pcid::enabled(), paging::live_maps());
+    count_entry(t, cr3 != root, warm);
     t.current = index;
     t.leave = None;
     t.entered = ticks();
     compiler_fence(Ordering::SeqCst);
     // SAFETY: the published root maps the kernel half exactly as the boot
     // root does, so this code, its stack and the RSP0 stack stay mapped.
-    unsafe { load_cr3(root) };
+    // With PCID, `cr3` adds the program's identifier, and the no-flush bit
+    // only while this CPU's translations for it are right.
+    unsafe { load_cr3(cr3) };
     let (now_cr3, _) = Cr3::read();
     let owner = t.slots[index].as_mut().and_then(|p| p.owner.as_mut()).expect("owner");
     if now_cr3.start_address().as_u64() != root || owner.confirm_active(ticket, root).is_err() {
@@ -965,16 +1002,112 @@ pub fn step() -> bool {
 /// work; never waits for an AP.
 pub fn run_aps() {
     without_interrupts(|| {
+        watch_aps();
         advance_retirements();
         balance();
         // One budget for every AP's handovers in this pass, so that more
         // APs never keep interrupts off longer.
         let mut budget = SETTLE_SPINS;
-        for slot in 0..ap_desktop::MAX_APS {
+        for slot in (0..ap_desktop::MAX_APS).filter(|&slot| !table().quarantined[slot]) {
             serve_ap(slot + 1, &mut budget);
         }
         keep_slices();
     })
+}
+
+/// Ticks an AP's heartbeat may stand still before the BSP calls its
+/// slice back, and again before it takes the AP out of use: far longer
+/// than any slice (2 ticks) or handover, so that an emulated CPU the host
+/// was slow to run is not mistaken for a dead one.
+const STALL_TICKS: u64 = 300;
+
+#[derive(Clone, Copy)]
+struct Watch {
+    beat: u64,
+    since: u64,
+    /// The slice was called back because the heartbeat stood still.
+    called: bool,
+}
+
+/// Watch each AP's heartbeat (ADR-0367). An AP beats in its idle loop, at
+/// each slice and at each clock interrupt it takes from a program, so a
+/// live one beats at least every two ticks. One that stands still for
+/// `STALL_TICKS` has its slice called back; still standing after as long
+/// again, it is taken out of use.
+fn watch_aps() {
+    let t = table();
+    let now = ticks();
+    for slot in 0..ap_desktop::MAX_APS {
+        let cpu = slot + 1;
+        if t.quarantined[slot] || !t.ap_announced[slot] {
+            continue;
+        }
+        let beat = ap_desktop::beat(cpu);
+        let w = &mut t.watch[slot];
+        if beat != w.beat {
+            *w = Watch { beat, since: now, called: false };
+            continue;
+        }
+        if now.saturating_sub(w.since) < STALL_TICKS {
+            continue;
+        }
+        if !w.called && ap_desktop::state(cpu) == ap_desktop::GO {
+            w.called = true;
+            w.since = now;
+            crate::serial::write_fmt(format_args!("WOLFOS_SMP_CORE_STALL cpu={cpu} state=running\n"));
+            ap_desktop::recall(cpu);
+            continue;
+        }
+        quarantine(cpu);
+    }
+}
+
+/// Take AP `cpu` out of use: nothing new goes to it, the programs placed
+/// there that are between slices move to CPUs their affinity allows, and
+/// the one whose slice it held is ended without freeing anything it
+/// used, for that AP may still run it. A TLB round waiting for this AP
+/// never completes: its program's frames are kept for good.
+fn quarantine(cpu: usize) {
+    let t = table();
+    let slot = cpu - 1;
+    t.quarantined[slot] = true;
+    t.stats.faults += 1;
+    ap_desktop::keep(cpu, false);
+    let held = t.ap_current[slot].map(|(index, _, _)| index);
+    let pid = held.and_then(|i| t.slots[i].as_ref()).map_or(0, |p| p.info.pid);
+    crate::serial::write_fmt(format_args!(
+        "WOLFOS_SMP_CORE_FAULT cpu={cpu} state={} pid={pid}\n",
+        ap_desktop::state(cpu),
+    ));
+    if let Some(index) = held {
+        if let Some(proc) = t.slots[index].as_mut() {
+            proc.info.state = State::Ended(Exit::CpuLost);
+            proc.stranded = true;
+            // Its ticket stays reserved and its frames leased: the AP may
+            // still be in its address space.
+            if let Some(owner) = proc.owner.take() {
+                proc.info.ran = owner.potential_tlb_users();
+                core::mem::forget(owner);
+            }
+            proc.context = None;
+            crate::serial::write_fmt(format_args!(
+                "WOLFOS_APP_LEAKED pid={} frames={} why=cpu_fault\n",
+                proc.info.pid, proc.info.frames,
+            ));
+        }
+    }
+    let now = ticks();
+    let runnable = queues(t, now);
+    for index in 0..MAX {
+        let Some(p) = t.slots[index].as_ref() else { continue };
+        if p.info.cpu != cpu || Some(index) == held || matches!(p.info.state, State::Ended(_)) {
+            continue;
+        }
+        let affinity = p.info.affinity;
+        if let Some(to) = least_loaded(t, affinity, &runnable) {
+            move_to(index, to, now);
+        }
+    }
 }
 
 /// Let each AP's running slice go straight on when its time runs out,
@@ -1288,7 +1421,10 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     };
     proc.info.state = State::Ready;
     proc.info.slices += 1;
-    if ap_desktop::order(cpu, proc.root, &proc.frame, &proc.fpu) {
+    let (cr3, warm) = proc.tlb.enter(proc.root, cpu, pcid::enabled(), paging::live_maps());
+    let tagged = cr3 != proc.root;
+    if ap_desktop::order(cpu, cr3, &proc.frame, &proc.fpu) {
+        count_entry(t, tagged, warm);
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
         true
@@ -1298,6 +1434,17 @@ fn order_slot(cpu: usize, index: usize) -> bool {
         let _ = proc.owner.as_mut().map(|o| o.acknowledge_quiescent(ticket, boot));
         end(index, Exit::BadFrame);
         false
+    }
+}
+
+/// Count a slice's CR3 load with an identifier: kept translations or not.
+fn count_entry(t: &mut Table, tagged: bool, warm: bool) {
+    if tagged {
+        if warm {
+            t.stats.warm += 1;
+        } else {
+            t.stats.cold += 1;
+        }
     }
 }
 
@@ -1441,11 +1588,11 @@ fn flush_bsp(index: usize) {
     let t = table();
     let boot = t.boot_cr3;
     let Some(retiring) = t.slots[index].as_mut().and_then(|p| p.retiring.as_mut()) else { return };
-    let (root, flags) = Cr3::read();
-    // SAFETY: the BSP runs no program now, so it is on the boot root, which
-    // maps the whole kernel; writing it again is the flush.
+    let (root, _) = Cr3::read();
+    // The BSP runs no program now, so it is on the boot root; the flush
+    // drops every identifier's translations, not only the boot root's.
     let flushed = root.start_address().as_u64() == boot && {
-        unsafe { Cr3::write(root, flags) };
+        pcid::flush_all();
         // SAFETY: this is the BSP (CPU 0), after the round was published
         // and the flush above.
         unsafe { retiring.barrier.acknowledge_after_local_flush(retiring.round, 0) }.is_ok()
@@ -1460,6 +1607,11 @@ fn advance_retirements() {
     let t = table();
     for slot in 0..ap_desktop::MAX_APS {
         let cpu = slot + 1;
+        // A quarantined AP may still write to the barrier it was given:
+        // that barrier, and its program's slot, stay for good.
+        if t.quarantined[slot] {
+            continue;
+        }
         if let Some(index) = t.ap_flushing[slot] {
             let Some(ok) = ap_desktop::flushed(cpu) else { continue };
             t.ap_flushing[slot] = None;
@@ -1481,6 +1633,17 @@ fn advance_retirements() {
             continue;
         }
         let snapshot = retiring.barrier.snapshot();
+        let lost = (0..ap_desktop::MAX_APS).any(|slot| t.quarantined[slot] && snapshot.pending & 1 << (slot + 1) != 0);
+        if lost && !retiring.barrier.completed(retiring.round) {
+            // A CPU that may hold its translations will never acknowledge:
+            // its frames are never freed.
+            crate::serial::write_fmt(format_args!(
+                "WOLFOS_APP_LEAKED pid={} frames={} why=cpu_fault\n",
+                proc.info.pid, proc.info.frames,
+            ));
+            leak(index);
+            continue;
+        }
         if !retiring.barrier.completed(retiring.round) {
             for slot in 0..ap_desktop::MAX_APS {
                 let cpu = slot + 1;
@@ -1566,6 +1729,8 @@ pub fn smp_report() -> crate::desktop_shell::SmpReport {
                 CoreState::Boot
             } else if cpu >= present.min(ap_desktop::CPUS) {
                 CoreState::Absent
+            } else if t.quarantined[cpu - 1] {
+                CoreState::Quarantined
             } else if ap_online(t, cpu) {
                 CoreState::Online
             } else {
@@ -1584,7 +1749,13 @@ pub fn smp_report() -> crate::desktop_shell::SmpReport {
             recalls: t.stats.recalls,
             rounds: t.stats.rounds,
             acks: t.stats.acks,
-            tlb: "flush",
+            tlb: match (pcid::enabled(), pcid::invpcid()) {
+                (true, true) => "pcid+invpcid",
+                (true, false) => "pcid",
+                _ => "flush",
+            },
+            warm: t.stats.warm,
+            cold: t.stats.cold,
             fpu: fpu_state::mode().map_or("off", fpu_state::Mode::name),
         }
     })
@@ -1743,7 +1914,8 @@ fn recount(slots: &mut [Option<Proc>; MAX]) {
 /// SHM_GRANT(region, pid, prot), SHM_ATTACH(region, prot) or
 /// SHM_DETACH(address). No process is running while the desktop serves
 /// calls, so a changed window is seen from its process's next slice on:
-/// that CR3 load flushes its translations.
+/// that CR3 load drops its translations (with PCID, `memory_call` marks
+/// them stale everywhere first).
 fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
     let t = table();
     let Some(index) = t.slots.iter().position(|p| {
@@ -1803,14 +1975,22 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
 /// Serve `pid`'s waiting heap call (ADR-0350): MEM_MAP(count, prot),
 /// MEM_UNMAP(addr, count) or MEM_PROTECT(addr, count, prot), or a shared
 /// memory call (ADR-0357). The process is not running, so the change is
-/// seen from its next slice on: that CR3 load flushes its translations.
+/// seen from its next slice on: that CR3 load drops its translations.
 /// None: the call waits, to be served again later.
 pub fn memory_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
     without_interrupts(|| {
-        if shared_memory::is_shared_call(number) {
-            return shared_call(pid, number, args);
+        let answer = if shared_memory::is_shared_call(number) {
+            shared_call(pid, number, args)
+        } else {
+            Some(heap_call(pid, number, args))
+        };
+        // Page tables may have changed, the caller's or a grantee's: every
+        // CPU drops what it kept for them before their next slice (PCID,
+        // ADR-0368). None of them runs now.
+        for proc in table().slots.iter_mut().flatten() {
+            proc.tlb.changed();
         }
-        Some(heap_call(pid, number, args))
+        answer
     })
 }
 
@@ -1925,8 +2105,19 @@ pub fn drain(mut f: impl FnMut(Drained<'_>)) {
                     proc.dropped = false;
                 }
                 // Reported once its frames are back, or kept for good.
+                if proc.stranded {
+                    // Reported once; its slot is never reused.
+                    if !proc.reported {
+                        proc.reported = true;
+                        f(Drained::Ended(&proc.info));
+                    }
+                    continue;
+                }
                 if matches!(proc.info.state, State::Ended(_)) && proc.retiring.is_none() {
                     f(Drained::Ended(&proc.info));
+                    // Its identifier is free again: the next program to
+                    // take it starts cold on every CPU.
+                    t.pcids.give_back(proc.tlb.pcid);
                     *slot = None;
                 }
             }

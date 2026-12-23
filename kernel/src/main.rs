@@ -280,6 +280,9 @@ mod user_app;
 // Each desktop program's own x87, SSE and AVX registers (ADR-0369).
 #[cfg(any(test, wolfos_desktop))]
 mod fpu_state;
+// Process-context identifiers for desktop programs (ADR-0368).
+#[cfg(any(test, wolfos_desktop))]
+mod pcid;
 // The file calls desktop programs make (ADR-0343).
 #[cfg(wolfos_desktop)]
 mod app_files;

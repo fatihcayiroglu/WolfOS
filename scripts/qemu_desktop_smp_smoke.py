@@ -43,7 +43,7 @@ TIMEOUT = 300.0
 CPU = r"([0-9]|1[0-5])"
 PREPARED = re.compile(r"WOLFOS_SMP_DESKTOP_PREPARED ok=([01]) cpus=(\d+) aps=(\d+)")
 ONLINE = re.compile(rf"WOLFOS_SMP_DESKTOP_AP cpu={CPU} online=1")
-FPU = re.compile(r"WOLFOS_APP_FPU mode=(off|fxsr|xsave|xsave_avx) xcr0=0x([0-9a-f]+) bytes=(\d+)")
+FPU = re.compile(r"WOLFOS_APP_FPU mode=(off|fxsr|xsave|xsave\+avx) xcr0=0x([0-9a-f]+) bytes=(\d+)")
 SPAWN = re.compile(r"WOLFOS_APP_SPAWN name=(spin|simd) pid=(\d+) frames=(\d+)")
 CPU_LINE = re.compile(rf"WOLFOS_APP_CPU name=(spin|simd) pid=(\d+) cpu={CPU} ran=0x([0-9a-f]+) slices=(\d+) migrations=(\d+)")
 EXIT = re.compile(r"WOLFOS_APP_EXIT name=(spin|simd) pid=(\d+) exit=(-?\d+) cpl3=1 own_cr3=1 preemptive=1 "
@@ -53,19 +53,28 @@ RECALLED = re.compile(rf"WOLFOS_APP_RECALLED pid=(\d+) cpu={CPU}")
 MIGRATE = re.compile(rf"WOLFOS_APP_MIGRATE pid=(\d+) from={CPU} to={CPU}")
 SHOOTDOWN = re.compile(r"WOLFOS_APP_SHOOTDOWN pid=(\d+) targets=0x([0-9a-f]+) acked=0x([0-9a-f]+)")
 AFFINITY = re.compile(r"WOLFOS_APP_AFFINITY pid=(\d+) mask=0x([0-9a-f]+)")
+PCID = re.compile(r"WOLFOS_APP_PCID cpuid_pcid=([01]) cpuid_invpcid=([01]) enabled=([01]) invpcid=([01])")
+STALL = re.compile(rf"WOLFOS_SMP_CORE_STALL cpu={CPU} state=running")
+FAULT = re.compile(rf"WOLFOS_SMP_CORE_FAULT cpu={CPU} state=(\d+) pid=(\d+)")
+LEAKED = re.compile(r"WOLFOS_APP_LEAKED pid=(\d+) frames=(\d+) why=cpu_fault")
+CORE = re.compile(rf"WOLFOS_SMP_CORE cpu={CPU} state=(boot|online|parked|fault) queue=(\d+) busy=(\d+) waiting=(\d+)")
+STALLED = 2  # the AP the stall flavor stops (ADR-0367)
+REPORT = re.compile(r"WOLFOS_SMP_REPORT moves=(\d+) recalls=(\d+) rounds=(\d+) acks=(\d+) "
+                    r"tlb=(flush|pcid|pcid\+invpcid) warm=(\d+) cold=(\d+) fpu=(off|fxsr|xsave|xsave\+avx)")
 MAX_SPINS = 5
 PIN = (1, 0x4, 2)  # pid, mask, the CPU it must end on
 AMP = "shift-7"
 
 
-def plan(cpus: int) -> tuple[int, bool]:
-    """Spins to start, and whether one is pinned."""
-    return min(max(cpus - 1, 1), MAX_SPINS), cpus >= 3
+def plan(cpus: int, stall: bool = False) -> tuple[int, bool]:
+    """Spins to start, and whether one is pinned (never to the AP the
+    stall test stops)."""
+    return min(max(cpus - 1, 1), MAX_SPINS), cpus >= 3 and not stall
 
 
-def simd_move(cpus: int) -> tuple[int, int] | None:
+def simd_move(cpus: int, stall: bool = False) -> tuple[int, int] | None:
     """The simd moved to the BSP while it runs, and its mask."""
-    return (plan(cpus)[0] + 1, 0x1) if cpus >= 2 else None
+    return (plan(cpus)[0] + 1, 0x1) if cpus >= 2 and not stall else None
 
 
 def typed(text: str) -> list[str]:
@@ -94,9 +103,12 @@ class Run:
     freed_all: bool
 
 
-def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
-    """Raise ValueError unless the log shows what the module says."""
-    spins, pinned = plan(cpus)
+def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = False) -> str:
+    """Raise ValueError unless the log shows what the module says. With
+    `stall`, AP 2 stops answering (the desktop-ap-stall flavor): the log
+    must show it called back, then taken out of use, the spin it held
+    ended with its frames kept, and nothing placed on it after."""
+    spins, pinned = plan(cpus, stall)
     prepared = [m for m in map(PREPARED.fullmatch, rows) if m]
     if len(prepared) != 1:
         raise ValueError("expected one PREPARED line")
@@ -112,6 +124,26 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
     mode = fpu[0].group(1)
     if expect_fpu is not None and mode != expect_fpu:
         raise ValueError(f"FPU mode {mode}, expected {expect_fpu}")
+    # PCID: on whenever CPUID reports it; then the report says so, some
+    # slices kept their entries, and INVPCID is used only if reported.
+    pcid = [m for m in map(PCID.fullmatch, rows) if m]
+    if len(pcid) != 1:
+        raise ValueError("expected one PCID line")
+    has_pcid, has_invpcid, on, invpcid = (g == "1" for g in pcid[0].groups())
+    if on != has_pcid or invpcid != (on and has_invpcid):
+        raise ValueError(f"PCID line {pcid[0].group(0)}")
+    report = [m for m in map(REPORT.fullmatch, rows) if m]
+    if len(report) != 1:
+        raise ValueError("expected one SMP report line")
+    tlb, warm, cold = report[0].group(5), int(report[0].group(6)), int(report[0].group(7))
+    if report[0].group(8) != mode:
+        raise ValueError("the report's FPU mode differs from the boot's")
+    if tlb != ("pcid+invpcid" if invpcid else "pcid" if on else "flush"):
+        raise ValueError(f"report says tlb={tlb}")
+    if on and (warm == 0 or cold == 0):
+        raise ValueError(f"PCID on, but {warm} slices kept entries and {cold} dropped them")
+    if not on and warm + cold:
+        raise ValueError("PCID off, yet slices were counted")
 
     cpu_lines = {int(m.group(2)): m for m in map(CPU_LINE.fullmatch, rows) if m}
     runs: dict[int, Run] = {}
@@ -128,10 +160,36 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
     want = [("spin", pid) for pid in range(1, spins + 1)] + [("simd", spins + 1), ("simd", spins + 2)]
     if spawned != want:
         raise ValueError(f"spawned {spawned}, expected {want}")
+    stranded = None
+    if stall:
+        stalls = [int(m.group(1)) for m in map(STALL.fullmatch, rows) if m]
+        faults = [(int(m.group(1)), int(m.group(2)), int(m.group(3))) for m in map(FAULT.fullmatch, rows) if m]
+        if stalls != [STALLED] or len(faults) != 1 or faults[0][0] != STALLED or faults[0][1] != 3:
+            raise ValueError(f"expected AP {STALLED} called back and then taken out of use while running: "
+                             f"stalls {stalls}, faults {faults}")
+        stranded = faults[0][2]
+        fault_at = next(i for i, r in enumerate(rows) if FAULT.fullmatch(r))
+        if next(i for i, r in enumerate(rows) if STALL.fullmatch(r)) > fault_at:
+            raise ValueError("taken out of use before its slice was called back")
+        leaked = [int(m.group(1)) for m in map(LEAKED.fullmatch, rows) if m]
+        if stranded == 0 or stranded not in leaked:
+            raise ValueError(f"the program on AP {STALLED} (pid {stranded}) was not kept: leaked {leaked}")
+        run = runs.get(stranded)
+        if run is None or run.exit != -2 or run.freed_all:
+            raise ValueError(f"pid {stranded} should end as lost with its frames kept: {run}")
+        # Nothing ran there after the fault: programs started after it.
+        for m in map(SPAWN.fullmatch, rows[fault_at:]):
+            if m and runs.get(int(m.group(2))) and runs[int(m.group(2))].ran & 1 << STALLED:
+                raise ValueError(f"pid {m.group(2)} ran on AP {STALLED} after it was taken out of use")
+        cores = {int(m.group(1)): m.group(2) for m in map(CORE.fullmatch, rows) if m}
+        if cores.get(STALLED) != "fault":
+            raise ValueError(f"the report shows AP {STALLED} as {cores.get(STALLED)}")
     for name, pid in want:
         run = runs.get(pid)
         if run is None:
             raise ValueError(f"{name} pid {pid} never exited")
+        if pid == stranded:
+            continue
         if not run.freed_all:
             raise ValueError(f"{name} pid {pid} left frames behind")
         if name == "simd" and run.exit != 0:
@@ -144,14 +202,19 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
         if run.ran & (1 << run.cpu) == 0:
             raise ValueError(f"pid {pid} ended on CPU {run.cpu} without running there")
 
-    # Spread: the spins between them ran on as many APs as there were.
+    # Spread: the spins between them ran on as many APs as there were (the
+    # stopped AP and its spin aside).
     aps_used = 0
     for pid in range(1, spins + 1):
-        aps_used |= runs[pid].ran & ~1
-    if cpus > 1 and bin(aps_used).count("1") < min(spins, cpus - 1):
+        if pid != stranded:
+            aps_used |= runs[pid].ran & ~1
+    usable = cpus - 1 - int(stall)
+    if cpus > 1 and bin(aps_used).count("1") < min(spins - int(stall), usable):
         raise ValueError(f"the spins ran on APs {aps_used:#x} only")
 
-    # A spin killed while on an AP was called back there first.
+    # A kill of a spin whose slice ran on an AP called it back by IPI, and
+    # the AP took the recall before the spin exited. One between slices
+    # needs none.
     recalls = []
     for i, row in enumerate(rows):
         if m := RECALL.fullmatch(row):
@@ -161,23 +224,28 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
     killed_on_ap = 0
     for pid in range(1, spins + 1):
         run = runs[pid]
-        if run.cpu == 0:
+        if run.cpu == 0 or pid == stranded:
             continue
-        killed_on_ap += 1
         exit_at = next(i for i, r in enumerate(rows) if (m := EXIT.fullmatch(r)) and int(m.group(2)) == pid)
-        kill = [i for i, p, c, why in recalls if p == pid and c == run.cpu and why == "kill" and i < exit_at]
-        if len(kill) != 1 or not any(p == pid and c == run.cpu and kill[0] < i < exit_at for i, p, c in taken):
-            raise ValueError(f"spin pid {pid} was killed on CPU {run.cpu} without a recall taken there")
+        kill = [i for i, p, c, why in recalls if p == pid and why == "kill" and i < exit_at]
+        if len(kill) > 1:
+            raise ValueError(f"spin pid {pid} was called back twice for its kill")
+        if not kill:
+            continue
+        cpu = next(c for i, p, c, why in recalls if i == kill[0])
+        if cpu != run.cpu or not any(p == pid and c == cpu and kill[0] < i < exit_at for i, p, c in taken):
+            raise ValueError(f"spin pid {pid}'s kill recall to CPU {cpu} was not taken there before its exit")
+        killed_on_ap += 1
     if cpus > 1 and killed_on_ap == 0:
-        raise ValueError("no spin was on an AP when killed")
+        raise ValueError("no kill called a running spin back by IPI")
 
     pins = [(int(m.group(1)), int(m.group(2), 16)) for m in map(AFFINITY.fullmatch, rows) if m]
-    want_pins = ([simd_move(cpus)] if simd_move(cpus) else []) + ([PIN[:2]] if pinned else [])
+    want_pins = ([simd_move(cpus, stall)] if simd_move(cpus, stall) else []) + ([PIN[:2]] if pinned else [])
     if pins != want_pins:
         raise ValueError(f"affinity lines {pins}, expected {want_pins}")
     # The first simd went from an AP to the BSP in mid-run, its registers
     # intact (it exited 0 above).
-    if moved_simd := simd_move(cpus):
+    if moved_simd := simd_move(cpus, stall):
         run = runs[moved_simd[0]]
         if run.cpu != 0 or run.ran & 1 == 0 or run.ran & ~1 == 0 or run.migrations == 0:
             raise ValueError(f"simd pid {run.pid} did not move from an AP to the BSP: "
@@ -197,21 +265,36 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None) -> str:
     downs = {int(m.group(1)): (int(m.group(2), 16), int(m.group(3), 16)) for m in map(SHOOTDOWN.fullmatch, rows) if m}
     rounds = 0
     for run in runs.values():
-        if bin(run.ran).count("1") > 1:
+        if run.pid != stranded and bin(run.ran).count("1") > 1:
             got = downs.get(run.pid)
             if got is None or got[0] != run.ran or got[1] != run.ran:
                 raise ValueError(f"pid {run.pid} ran on {run.ran:#x} without a full TLB round: {got}")
             rounds += 1
     moved = sum(1 for run in runs.values() if run.migrations)
-    return (f"{cpus} CPUs: {len(online)} APs online, FPU {mode}, {spins} spins on APs {aps_used:#x}, "
+    # Moves of a running program: a recall for the move, the slice taken
+    # back on that CPU, then the move from it.
+    live = 0
+    for i, pid, cpu, why in recalls:
+        if why not in ("move", "affinity"):
+            continue
+        took = next((j for j, p, c in taken if p == pid and c == cpu and j > i), None)
+        if took is not None and any((m := MIGRATE.fullmatch(r)) and int(m.group(1)) == pid and int(m.group(2)) == cpu
+                                    for r in rows[took:]):
+            live += 1
+    return (f"{cpus} CPUs: {len(online)} APs online, FPU {mode}, TLB {tlb}"
+            + (f" ({warm} slices kept their entries, {cold} dropped them)" if on
+               else " (the CPU reports no PCID)" if not has_pcid else " (CR3 did not allow PCID)")
+            + f", {spins} spins on APs {aps_used:#x}, "
             f"both simd runs kept their registers"
-            + (" (one moved to the BSP in mid-run)" if simd_move(cpus) else "")
+            + (" (one moved to the BSP in mid-run)" if simd_move(cpus, stall) else "")
             + f", {killed_on_ap} kills called back by IPI, "
-            f"{moved} programs moved, {rounds} TLB rounds acknowledged"
-            + (", spin 1 pinned to CPU 2" if pinned else ""))
+            f"{moved} programs moved ({live} while running, by recall IPI), {rounds} TLB rounds acknowledged"
+            + (", spin 1 pinned to CPU 2" if pinned else "")
+            + (f"; AP {STALLED} stopped answering: called back, taken out of use, pid {stranded}'s frames kept "
+               "and nothing placed there after" if stall else ""))
 
 
-def boot(iso: Path, cpus: int, model: str) -> list[str]:
+def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-smp-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         cmd = ["qemu-system-x86_64", "-M", "q35", "-cpu", model, "-m", "512M", "-smp", str(cpus),
@@ -234,12 +317,19 @@ def boot(iso: Path, cpus: int, model: str) -> list[str]:
                 wait_for(proc, output, marker, deadline, start=start)
 
             command("layout us", b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
-            spins, pinned = plan(cpus)
+            spins, pinned = plan(cpus, stall)
             for pid in range(1, spins + 1):
                 command("run spin &", f"WOLFOS_APP_SPAWN name=spin pid={pid} ".encode())
+            lost = 0
+            if stall:
+                # AP 2 stops; the watchdog calls it back, then gives up.
+                wait_for(proc, output, f"WOLFOS_SMP_CORE_FAULT cpu={STALLED} ".encode(), deadline)
+                wait_for(proc, output, b"\r\n", deadline, start=bytes(output).index(b"WOLFOS_SMP_CORE_FAULT"))
+                found = re.search(rb"WOLFOS_SMP_CORE_FAULT cpu=\d+ state=\d+ pid=(\d+)", bytes(output))
+                lost = int(found.group(1)) if found else 0
             for pid in (spins + 1, spins + 2):
                 command("run simd &", f"WOLFOS_APP_SPAWN name=simd pid={pid} ".encode())
-            if moved_simd := simd_move(cpus):
+            if moved_simd := simd_move(cpus, stall):
                 # Let it run on its AP first: it moves in mid-run.
                 time.sleep(2.0)
                 pid, mask = moved_simd
@@ -254,6 +344,8 @@ def boot(iso: Path, cpus: int, model: str) -> list[str]:
             time.sleep(2.0)
             command("smp", b"WOLFOS_DESKTOP_COMMAND name=smp\r\n")
             for pid in range(1, spins + 1):
+                if pid == lost:
+                    continue
                 command(f"kill {pid}", f"WOLFOS_APP_EXIT name=spin pid={pid} ".encode())
             start = len(output)
             qmp.keys(*typed("poweroff"))
@@ -274,7 +366,8 @@ def main() -> int:
     parser.add_argument("iso", type=Path)
     parser.add_argument("--cpus", default="1,2,4,8,16")
     parser.add_argument("--cpu-model", default="max")
-    parser.add_argument("--fpu", default="xsave_avx", help="FPU mode the CPU model must give; 'any' for none")
+    parser.add_argument("--fpu", default="xsave+avx", help="FPU mode the CPU model must give; 'any' for none")
+    parser.add_argument("--stall", action="store_true", help="the desktop-ap-stall flavor: AP 2 stops answering")
     args = parser.parse_args()
     if not args.iso.is_file():
         print(f"no ISO at {args.iso}")
@@ -283,8 +376,8 @@ def main() -> int:
     for cpus in (int(c) for c in args.cpus.split(",")):
         rows: list[str] = []
         try:
-            rows = boot(args.iso, cpus, args.cpu_model)
-            print("PASS: " + check(rows, cpus, None if args.fpu == "any" else args.fpu))
+            rows = boot(args.iso, cpus, args.cpu_model, args.stall)
+            print("PASS: " + check(rows, cpus, None if args.fpu == "any" else args.fpu, args.stall))
         except (ValueError, TimeoutError, RuntimeError, subprocess.TimeoutExpired) as error:
             failed += 1
             print(f"FAIL: {cpus} CPUs: {error}")

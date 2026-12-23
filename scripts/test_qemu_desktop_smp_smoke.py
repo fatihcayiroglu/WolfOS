@@ -4,12 +4,13 @@ import unittest
 from qemu_desktop_smp_smoke import check, plan, simd_move, typed
 
 
-def log(cpus: int, *, fpu: str = "xsave_avx", simd_exit: int = 0, recall: bool = True,
+def log(cpus: int, *, fpu: str = "xsave+avx", simd_exit: int = 0, recall: bool = True,
         pinned_end: int = 2, spread: bool = True, leak: bool = False, round_ok: bool = True,
-        simd_moved: bool = True) -> list[str]:
+        simd_moved: bool = True, pcid: bool = True, warm: int = 30) -> list[str]:
     spins, pinned = plan(cpus)
     rows = [f"WOLFOS_SMP_DESKTOP_PREPARED ok={int(cpus > 1)} cpus={cpus} aps={cpus - 1}",
-            f"WOLFOS_APP_FPU mode={fpu} xcr0=0x7 bytes=832"]
+            f"WOLFOS_APP_FPU mode={fpu} xcr0=0x7 bytes=832",
+            f"WOLFOS_APP_PCID cpuid_pcid={int(pcid)} cpuid_invpcid=0 enabled={int(pcid)} invpcid=0"]
     rows += [f"WOLFOS_SMP_DESKTOP_AP cpu={c} online=1" for c in range(1, cpus)]
     home = {}
     for pid in range(1, spins + 1):
@@ -44,6 +45,8 @@ def log(cpus: int, *, fpu: str = "xsave_avx", simd_exit: int = 0, recall: bool =
             rows.append(f"WOLFOS_APP_SHOOTDOWN pid={pid} targets={ran:#x} acked={acked:#x}")
         rows.append(f"WOLFOS_APP_EXIT name=spin pid={pid} exit=-9 cpl3=1 own_cr3=1 preemptive=1 "
                     f"syscalls=0 ticks=99 frames_freed=7 pmm_no_leak={int(not leak)}")
+    rows.append(f"WOLFOS_SMP_REPORT moves=1 recalls=1 rounds=1 acks=2 tlb={'pcid' if pcid else 'flush'} "
+                f"warm={warm if pcid else 0} cold={4 if pcid else 0} fpu={fpu}")
     return rows
 
 
@@ -51,7 +54,7 @@ class SmpSmokeTests(unittest.TestCase):
     def test_every_cpu_count_passes_when_the_log_shows_it_all(self):
         for cpus in (1, 2, 4, 8, 16):
             with self.subTest(cpus=cpus):
-                self.assertIn(f"{cpus} CPUs", check(log(cpus), cpus, "xsave_avx"))
+                self.assertIn(f"{cpus} CPUs", check(log(cpus), cpus, "xsave+avx"))
 
     def test_spins_and_pinning_follow_the_cpu_count(self):
         self.assertEqual(plan(1), (1, False))
@@ -65,13 +68,16 @@ class SmpSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             check(log(4, simd_exit=4), 4, None)
 
-    def test_a_kill_on_an_ap_needs_a_recall_taken_there(self):
-        with self.assertRaisesRegex(ValueError, "without a recall"):
+    def test_a_kill_recall_must_be_taken_and_at_least_one_happen(self):
+        with self.assertRaisesRegex(ValueError, "no kill called a running spin back"):
             check(log(4, recall=False), 4, None)
+        rows = [r for r in log(4) if r != "WOLFOS_APP_RECALLED pid=3 cpu=3"]
+        with self.assertRaisesRegex(ValueError, "was not taken there"):
+            check(rows, 4, None)
 
     def test_the_fpu_mode_is_the_one_the_cpu_model_gives(self):
         with self.assertRaisesRegex(ValueError, "FPU mode fxsr"):
-            check(log(2, fpu="fxsr"), 2, "xsave_avx")
+            check(log(2, fpu="fxsr"), 2, "xsave+avx")
         self.assertIn("FPU fxsr", check(log(2, fpu="fxsr"), 2, "fxsr"))
 
     def test_the_first_simd_must_move_from_an_ap_to_the_bsp(self):
@@ -79,6 +85,12 @@ class SmpSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not move from an AP"):
             check(log(4, simd_moved=False), 4, None)
         self.assertIsNone(simd_move(1))
+
+    def test_pcid_must_keep_some_entries_when_on(self):
+        self.assertIn("TLB pcid (30 slices kept", check(log(4), 4, None))
+        self.assertIn("TLB flush", check(log(4, pcid=False), 4, None))
+        with self.assertRaisesRegex(ValueError, "0 slices kept"):
+            check(log(4, warm=0), 4, None)
 
     def test_the_pinned_spin_ends_on_its_cpu(self):
         with self.assertRaisesRegex(ValueError, "pinned spin ended on CPU 3"):

@@ -9,6 +9,8 @@ LIMINE_BRANCH := v10.x-binary
 
 ifeq ($(FLAVOR),smoke)
 FEATURES := --features smoke-exit
+else ifeq ($(FLAVOR),desktop-ap-stall)
+FEATURES := --features desktop-ap-stall
 else ifeq ($(FLAVOR),pmm-high-memory)
 FEATURES := --features pmm-high-memory-smoke
 else ifeq ($(FLAVOR),qemu-stdvga-dispi)
@@ -395,6 +397,18 @@ desktop-session-smoke:
 	# The desktop runs on the 128 KiB boot stack (ADR-0145, ADR-0333).
 	python3 scripts/kernel_stack_frames.py $(OUT)/wolfos-kernel-normal --max-kib 32
 	python3 scripts/qemu_desktop_session_smoke.py $(OUT)/wolfos-normal.iso
+
+# The desktop's programs on 1, 2, 4, 8 and 16 CPUs (ADR-0363 to ADR-0369),
+# with XSAVE and AVX (-cpu max), then FXSAVE only (-cpu qemu64); then the
+# stall test's flavor, whose AP 2 stops answering (ADR-0367).
+.PHONY: desktop-smp-smoke
+desktop-smp-smoke:
+	$(MAKE) iso FLAVOR=normal
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p test_qemu_desktop_smp_smoke.py
+	PYTHONPATH=scripts python3 scripts/qemu_desktop_smp_smoke.py $(OUT)/wolfos-normal.iso --cpus 1,2,4,8,16
+	PYTHONPATH=scripts python3 scripts/qemu_desktop_smp_smoke.py $(OUT)/wolfos-normal.iso --cpus 2 --cpu-model qemu64 --fpu fxsr
+	$(MAKE) iso FLAVOR=desktop-ap-stall
+	PYTHONPATH=scripts python3 scripts/qemu_desktop_smp_smoke.py $(OUT)/wolfos-desktop-ap-stall.iso --cpus 4 --stall
 
 # ADR-0342: a blank QEMU piix3-ide disk is formatted only on the shell's
 # explicit `disk format`; a second boot mounts it and runs the installed app.
@@ -1357,6 +1371,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_terminal_live_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_session_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_smp_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_desktop_disk_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_terminal_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_usb_desktop_pointer_smoke.py' -v

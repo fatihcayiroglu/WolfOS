@@ -88,6 +88,8 @@ pub enum RunEnd {
     Killed,
     /// A trap frame that was not its own.
     BadFrame,
+    /// The CPU it was running on stopped answering (ADR-0367).
+    CpuLost,
 }
 
 /// Where a process stands.
@@ -260,6 +262,10 @@ pub struct SmpReport {
     /// How the TLB is kept (ADR-0368) and the FPU state saved (ADR-0369).
     pub tlb: &'static str,
     pub fpu: &'static str,
+    /// Slices that kept their program's TLB entries, and those that
+    /// dropped them first (PCID only).
+    pub warm: u64,
+    pub cold: u64,
 }
 
 /// Processors WolfMonitor shows: the boot processor, then up to fifteen
@@ -646,6 +652,7 @@ impl Shell {
             }
             ProcState::Ended(RunEnd::Killed) => reply.put(b"was killed"),
             ProcState::Ended(RunEnd::BadFrame) => reply.put(b"stopped: a trap frame was not its own"),
+            ProcState::Ended(RunEnd::CpuLost) => reply.put(b"stopped: its CPU stopped answering"),
             ProcState::Ready | ProcState::Sleeping => reply.put(b"is still running"),
         }
         reply.put(b"\r\n  ");
@@ -813,6 +820,13 @@ impl Shell {
                 reply.number(report.acks);
                 reply.put(b" acks)\r\n  tlb ");
                 reply.put(report.tlb.as_bytes());
+                if report.warm + report.cold > 0 {
+                    reply.put(b" (");
+                    reply.number(report.warm);
+                    reply.put(b" slices kept entries, ");
+                    reply.number(report.cold);
+                    reply.put(b" dropped)");
+                }
                 reply.put(b", fpu ");
                 reply.put(report.fpu.as_bytes());
                 reply.put(b"\r\n");
@@ -2468,7 +2482,7 @@ mod tests {
             p.map(|p| p.affinity = mask).ok_or("no such process")
         }
         fn smp(&mut self) -> Option<SmpReport> {
-            let mut report = SmpReport { moves: 3, recalls: 2, rounds: 1, acks: 2, tlb: "flush", fpu: "fxsave", ..SmpReport::default() };
+            let mut report = SmpReport { moves: 3, recalls: 2, rounds: 1, acks: 2, tlb: "pcid", fpu: "fxsr", warm: 40, cold: 3, ..SmpReport::default() };
             report.cores[0] = CoreReport { state: CoreState::Boot, runnable: 0, busy: 5, waiting: 0 };
             report.cores[1] = CoreReport { state: CoreState::Online, runnable: 2, busy: 100, waiting: 75 };
             report.cores[2] = CoreReport { state: CoreState::Quarantined, runnable: 0, busy: 0, waiting: 0 };
@@ -2499,7 +2513,7 @@ mod tests {
             "    1 online      2 100%  75%\r\n",
             "    2 fault       0   0%   0%\r\n",
             "  moves 3, recalls 2, tlb rounds 1 (2 acks)\r\n",
-            "  tlb flush, fpu fxsave\r\n",
+            "  tlb pcid (40 slices kept entries, 3 dropped), fpu fxsr\r\n",
         )), "{}", text(&reply));
         // A desktop without processors to report says so.
         let reply = shell.input_with(b"smp\r", facts, &mut NoVolume, &mut NoProcesses);
@@ -2669,6 +2683,7 @@ mod tests {
             (ProcState::Ended(RunEnd::Fault { vector: 0, rip: 1 }), "divide error"),
             (ProcState::Ended(RunEnd::Fault { vector: 3, rip: 1 }), "CPU exception"),
             (ProcState::Ended(RunEnd::BadFrame), "not its own"),
+            (ProcState::Ended(RunEnd::CpuLost), "its CPU stopped answering"),
         ] {
             info.state = state;
             let reply = shell.ended(&info);

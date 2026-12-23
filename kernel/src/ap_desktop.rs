@@ -162,6 +162,10 @@ struct Mailbox {
     /// The program's x87, SSE and AVX registers, handed over like `frame`
     /// (ADR-0369).
     fpu: UnsafeCell<crate::fpu_state::Area>,
+    /// The AP's heartbeat (ADR-0367): it counts in its idle loop, while
+    /// it waits for a slice to be let run, and at each slice and clock
+    /// interrupt.
+    beat: AtomicU64,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -191,6 +195,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         flushed_ok: AtomicBool::new(false),
         keep: AtomicBool::new(false),
         fpu: UnsafeCell::new(crate::fpu_state::Area::initial()),
+        beat: AtomicU64::new(0),
     }
 }; MAX_APS];
 
@@ -340,14 +345,16 @@ pub fn secondary(index: usize) {
         core::hint::spin_loop();
     }
     let Some(per_tick) = calibrate() else { return };
-    // Programs' registers are kept the BSP's way, or this AP runs none.
-    if !crate::fpu_state::setup_ap() {
+    // Programs' registers and identifiers are kept the BSP's way, or this
+    // AP runs none.
+    if !crate::fpu_state::setup_ap() || !crate::pcid::setup_ap() {
         return;
     }
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
     mailbox.online.store(true, Ordering::Release);
     loop {
+        mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
             ORDERED => slice(mailbox),
             FLUSH => flush(mailbox, cpu_of(slot)),
@@ -410,6 +417,7 @@ fn slice(mailbox: &Mailbox) {
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
     mailbox.state.store(LOADED, Ordering::Release);
     loop {
+        mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
             GO => break,
             ABORT => {
@@ -443,20 +451,20 @@ fn slice(mailbox: &Mailbox) {
 }
 
 /// Acknowledge the retirement round the BSP published, as CPU `cpu`, after
-/// a local flush: this AP is on the boot root between slices, and writing
-/// CR3 again drops every non-global translation it holds (PCID is off).
+/// a local flush of every non-global translation of every identifier
+/// (ADR-0368): this AP is on the boot root between slices.
 fn flush(mailbox: &Mailbox, cpu: usize) {
     // SAFETY: the BSP wrote the request before FLUSH and does not touch it,
     // or the barrier it names, until FLUSHED.
     let request = unsafe { (*mailbox.flush.get()).take() };
     let boot = BOOT_CR3.load(Ordering::Relaxed);
-    let (root, flags) = Cr3::read();
+    let (root, _) = Cr3::read();
     let mut ok = false;
     if let Some((barrier, round)) = request {
         if root.start_address().as_u64() == boot {
-            // SAFETY: the boot root maps the whole kernel; rewriting it is
-            // the local flush.
-            unsafe { Cr3::write(root, flags) };
+            // The local flush: every identifier's translations (ADR-0368),
+            // or a reload of the boot root without PCID.
+            crate::pcid::flush_all();
             // SAFETY: this code runs on AP `cpu`, after observing this
             // round and the flush above; the BSP holds off the barrier.
             ok = unsafe { (*barrier).acknowledge_after_local_flush(round, cpu) }.is_ok();
@@ -502,6 +510,19 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     if entry != ENTRY_INT80 {
         write(EOI, 0);
     }
+    // The stall test (ADR-0367): AP 2 stops answering at its twentieth
+    // trap from CPL3, with interrupts off, as a CPU that hangs while it
+    // holds a program.
+    #[cfg(feature = "desktop-ap-stall")]
+    {
+        static TRAPS: AtomicU32 = AtomicU32::new(0);
+        if slot == 1 && TRAPS.fetch_add(1, Ordering::Relaxed) >= 20 {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    mailbox.beat.fetch_add(1, Ordering::Relaxed);
     if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
         // Only CPL3 code runs with interrupts on here.
         crate::halt_forever();
@@ -727,6 +748,11 @@ fn icr_idle() -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// AP `cpu`'s heartbeat so far (ADR-0367).
+pub fn beat(cpu: usize) -> u64 {
+    mailbox(cpu).map_or(0, |m| m.beat.load(Ordering::Relaxed))
 }
 
 /// Let the slice on AP `cpu` go straight on when its time runs out
