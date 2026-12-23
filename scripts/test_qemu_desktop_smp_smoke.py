@@ -99,6 +99,22 @@ class SmpSmokeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "without a recall taken there first"):
             check(log(4, pin_recall=False), 4, None)
 
+    def test_a_slice_that_ended_as_the_recall_arrived_counts_as_taken_back(self):
+        rows = [r.replace("WOLFOS_APP_RECALLED pid=1 cpu=1", "WOLFOS_APP_RECALL_CROSSED pid=1 cpu=1 by=timer")
+                for r in log(8)]
+        self.assertIn("WOLFOS_APP_RECALL_CROSSED pid=1 cpu=1 by=timer", rows)
+        self.assertTrue(check(rows, 8, None).startswith("8 CPUs"))
+        # Crossed or taken, it must come back on the AP it was called from.
+        rows = [r.replace("WOLFOS_APP_RECALLED pid=1 cpu=1", "WOLFOS_APP_RECALL_CROSSED pid=1 cpu=3 by=timer")
+                for r in log(8)]
+        with self.assertRaisesRegex(ValueError, "without a recall taken there first"):
+            check(rows, 8, None)
+
+    def test_a_crossed_kill_recall_is_not_counted_as_a_call_back_by_ipi(self):
+        rows = [r.replace("WOLFOS_APP_RECALLED pid=3 cpu=3", "WOLFOS_APP_RECALL_CROSSED pid=3 cpu=3 by=timer")
+                for r in log(4)]
+        self.assertIn("2 kills called back by IPI", check(rows, 4, None))
+
     def test_the_pinned_spin_ends_on_its_cpu(self):
         with self.assertRaisesRegex(ValueError, "pinned spin ended on CPU 3"):
             check(log(4, pinned_end=3), 4, None)
