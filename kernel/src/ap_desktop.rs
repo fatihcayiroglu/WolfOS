@@ -49,9 +49,10 @@ use crate::{
 /// belongs to: the BSP's until it says FLUSH, the AP's until FLUSHED.
 type FlushRequest = Option<(*mut ShootdownBarrier<CPUS>, Round)>;
 
-/// Application processors the desktop uses at most.
-pub const MAX_APS: usize = 3;
-/// CPUs a process may be placed on: the BSP (0) and the APs (1 to 3).
+/// Application processors the desktop uses at most: with the BSP, sixteen
+/// CPUs (ADR-0363). Further APs stay parked as before.
+pub const MAX_APS: usize = 15;
+/// CPUs a process may be placed on: the BSP (0) and the APs (1 to 15).
 pub const CPUS: usize = MAX_APS + 1;
 
 // WolfMonitor shows exactly these processors.
@@ -189,6 +190,7 @@ static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; M
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicU64 = AtomicU64::new(0);
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+static PRESENT: AtomicUsize = AtomicUsize::new(0);
 static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
 static ALL_TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -256,8 +258,15 @@ pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo])
         next += 1;
     }
     BOOT_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
+    PRESENT.store(cpus.len(), Ordering::Relaxed);
     PREPARED.store(true, Ordering::Release);
     true
+}
+
+/// How many CPUs the bootloader reported, the BSP included: 1 until
+/// `prepare_bsp` succeeds.
+pub fn present() -> usize {
+    PRESENT.load(Ordering::Relaxed).max(1)
 }
 
 /// How many APs were given mailboxes: 0 until `prepare_bsp` succeeds.

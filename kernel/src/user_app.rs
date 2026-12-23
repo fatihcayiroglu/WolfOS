@@ -145,6 +145,12 @@ pub const SYS_YIELD: u64 = 20;
 pub const SYS_GETPID: u64 = 21;
 pub const SYS_TICKS: u64 = 22;
 pub const SYS_SLEEP: u64 = 23;
+/// CPU affinity (ADR-0365): AFFINITY_GET() is the caller's mask;
+/// AFFINITY_SET(pid, mask) changes it, for the caller only (pid 0 or its
+/// own); CPU() is the CPU the caller runs on.
+pub const SYS_AFFINITY_GET: u64 = 60;
+pub const SYS_AFFINITY_SET: u64 = 61;
+pub const SYS_CPU: u64 = 62;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -171,6 +177,9 @@ pub enum Error {
     Publish,
     NoSuchProcess,
     Args,
+    /// A CPU mask that allows no CPU taking programs, or names one that is
+    /// not there (ADR-0365).
+    Affinity,
 }
 
 impl Error {
@@ -187,6 +196,7 @@ impl Error {
             Error::Publish => "its address space could not be published",
             Error::NoSuchProcess => "no such process",
             Error::Args => "too many or too long arguments",
+            Error::Affinity => "that mask allows no CPU that runs programs",
         }
     }
 }
@@ -232,7 +242,12 @@ pub struct Info {
     /// Once ended: the CPUs that acknowledged its retirement TLB round, or
     /// 0 when it ran on one CPU only and needed none.
     pub flushed: u64,
+    /// The CPUs it may run on, bit per CPU (ADR-0365).
+    pub affinity: u64,
 }
+
+/// Every CPU the desktop can use: a new process's affinity.
+pub const ALL_CPUS: u64 = (1 << ap_desktop::CPUS) - 1;
 
 type Owner = crate::active_address_space::ActiveAddressSpace<'static, PmmSource, FRAMES, { ap_desktop::CPUS }>;
 
@@ -315,7 +330,19 @@ struct Table {
     /// The slot whose retirement round each AP is acknowledging.
     ap_flushing: [Option<usize>; ap_desktop::MAX_APS],
     /// Whether the slice each AP runs was already called back.
-    ap_recalled: [bool; ap_desktop::MAX_APS],
+    ap_recalled: [bool; ap_desktop::MAX_APS],    /// What the balancer measured (ADR-0364).
+    balance: Balance,
+    /// Moves, recalls, completed retirement TLB rounds and their
+    /// acknowledgements so far (ADR-0366).
+    stats: Stats,
+}
+
+#[derive(Clone, Copy)]
+struct Stats {
+    moves: u64,
+    recalls: u64,
+    rounds: u64,
+    acks: u64,
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -340,6 +367,8 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     ap_announced: [false; ap_desktop::MAX_APS],
     ap_flushing: [None; ap_desktop::MAX_APS],
     ap_recalled: [false; ap_desktop::MAX_APS],
+    balance: Balance::new(),
+    stats: Stats { moves: 0, recalls: 0, rounds: 0, acks: 0 },
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -585,6 +614,7 @@ fn recall(index: usize, why: &str) {
         }
         if ap_desktop::recall(cpu) {
             t.ap_recalled[slot] = true;
+            t.stats.recalls += 1;
             let pid = t.slots[index].as_ref().map_or(0, |p| p.info.pid);
             crate::serial::write_fmt(format_args!("WOLFOS_APP_RECALL pid={pid} cpu={cpu} why={why}\n"));
         }
@@ -752,6 +782,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
             migrations: 0,
             ran: 0,
             flushed: 0,
+            affinity: ALL_CPUS,
             priority: Priority::Normal,
         },
         owner: Some(owner),
@@ -821,7 +852,10 @@ pub fn step() -> bool {
     let now = ticks();
     let t = table();
     let weights: [Option<u8>; MAX] = core::array::from_fn(|i| {
-        t.slots[i].as_ref().filter(|p| p.info.cpu == 0 && ready(p, now)).map(|p| p.info.priority.weight())
+        t.slots[i]
+            .as_ref()
+            .filter(|p| p.info.cpu == 0 && p.info.affinity & 1 != 0 && ready(p, now))
+            .map(|p| p.info.priority.weight())
     });
     let Some(index) = t.queue.pick(&weights) else {
         return false;
@@ -906,58 +940,178 @@ pub fn run_aps() {
     without_interrupts(|| {
         advance_retirements();
         balance();
+        // One budget for every AP's handovers in this pass, so that more
+        // APs never keep interrupts off longer.
+        let mut budget = SETTLE_SPINS;
         for slot in 0..ap_desktop::MAX_APS {
-            serve_ap(slot + 1);
+            serve_ap(slot + 1, &mut budget);
         }
     })
 }
 
 /// Ticks a process stays where it was moved before it may move again.
 const MOVE_TICKS: u64 = 50;
+/// Ticks in one balancing window: each CPU's use and waiting are measured
+/// over the last full one, and at most one process moves in each.
+const WINDOW_TICKS: u64 = 25;
 
-/// Move one process to another CPU when the loads are uneven (ADR-0361),
-/// as `smp_balance::plan` says: one that is between slices, has run at
-/// least one where it is, and has not moved in the last `MOVE_TICKS`; a
-/// waiting one first, and one that is running only by calling it back.
-/// Its next slice reserves the new CPU on its owner; the old one already
-/// dropped its translations when the last slice there ended.
+/// What the balancer measures (ADR-0364): per CPU, ticks spent running
+/// programs and ticks ready programs spent waiting, over the window in
+/// progress and the last full one.
+struct Balance {
+    window_start: u64,
+    last_pass: u64,
+    busy_start: [u64; ap_desktop::CPUS],
+    waited: [u64; ap_desktop::CPUS],
+    /// The last full window's use and waiting, in percent.
+    busy: [u8; ap_desktop::CPUS],
+    waiting: [u16; ap_desktop::CPUS],
+    /// Whether this window has had its move.
+    moved: bool,
+}
+
+impl Balance {
+    const fn new() -> Self {
+        Self {
+            window_start: 0,
+            last_pass: 0,
+            busy_start: [0; ap_desktop::CPUS],
+            waited: [0; ap_desktop::CPUS],
+            busy: [0; ap_desktop::CPUS],
+            waiting: [0; ap_desktop::CPUS],
+            moved: false,
+        }
+    }
+}
+
+/// Each CPU's queue now: its programs that are ready or running.
+fn queues(t: &Table, now: u64) -> [usize; ap_desktop::CPUS] {
+    let mut runnable = [0usize; ap_desktop::CPUS];
+    for (i, proc) in t.slots.iter().enumerate() {
+        if let Some(p) = proc.as_ref().filter(|p| !matches!(p.info.state, State::Ended(_))) {
+            if ready(p, now) || on_ap(t, i) {
+                runnable[p.info.cpu] += 1;
+            }
+        }
+    }
+    runnable
+}
+
+/// Count the waiting since the last pass and close the window when it is
+/// full: every ready program beyond the one a CPU runs waited.
+fn measure(t: &mut Table, now: u64, runnable: &[usize; ap_desktop::CPUS]) {
+    let elapsed = now.saturating_sub(t.balance.last_pass);
+    t.balance.last_pass = now;
+    for (cpu, &queue) in runnable.iter().enumerate() {
+        t.balance.waited[cpu] += elapsed * queue.saturating_sub(1) as u64;
+    }
+    let window = now.saturating_sub(t.balance.window_start);
+    if window < WINDOW_TICKS {
+        return;
+    }
+    let (_, busy) = ap_desktop::usage();
+    for cpu in 0..ap_desktop::CPUS {
+        let ticks = busy[cpu].unwrap_or(0);
+        let used = ticks.saturating_sub(t.balance.busy_start[cpu]);
+        t.balance.busy[cpu] = (used * 100 / window).min(100) as u8;
+        t.balance.waiting[cpu] = (t.balance.waited[cpu] * 100 / window).min(u64::from(u16::MAX)) as u16;
+        t.balance.busy_start[cpu] = ticks;
+        t.balance.waited[cpu] = 0;
+    }
+    t.balance.window_start = now;
+    t.balance.moved = false;
+}
+
+/// Whether CPU `cpu` may run the process: its affinity allows it, and it
+/// is the BSP or an online AP (ADR-0365).
+fn allowed(t: &mut Table, affinity: u64, cpu: usize) -> bool {
+    affinity >> cpu & 1 != 0 && (cpu == 0 || ap_online(t, cpu))
+}
+
+/// The CPU a process with `affinity` goes to: the allowed one with the
+/// shortest queue, an AP before the BSP (it runs the desktop), the lowest
+/// number on a tie. None if it allows no CPU that takes programs.
+fn least_loaded(t: &mut Table, affinity: u64, runnable: &[usize; ap_desktop::CPUS]) -> Option<usize> {
+    let allowed: [bool; ap_desktop::CPUS] = core::array::from_fn(|cpu| allowed(t, affinity, cpu));
+    (1..ap_desktop::CPUS)
+        .filter(|&cpu| allowed[cpu])
+        .min_by_key(|&cpu| (runnable[cpu], cpu))
+        .or(allowed[0].then_some(0))
+}
+
+/// Move one process between CPUs, as `smp_balance::plan` says (ADR-0364),
+/// at most once a window: one that is between slices, has run at least one
+/// where it is, has not moved in the last `MOVE_TICKS` and whose affinity
+/// allows the new CPU. If only a running one could move, it is called back
+/// (ADR-0362) and moves on a later pass. A process on a CPU its affinity no
+/// longer allows moves first, whatever the plan (ADR-0365).
 fn balance() {
     let t = table();
     let now = ticks();
-    let mut load = [0usize; ap_desktop::CPUS];
-    for proc in t.slots.iter().flatten().filter(|p| !matches!(p.info.state, State::Ended(_))) {
-        load[proc.info.cpu] += 1;
+    let runnable = queues(t, now);
+    measure(t, now, &runnable);
+    // Affinity first: a process its own CPU no longer allows.
+    for i in 0..MAX {
+        let Some(p) = t.slots[i].as_ref().filter(|p| !matches!(p.info.state, State::Ended(_)) && p.owner.is_some()) else {
+            continue;
+        };
+        let (cpu, affinity) = (p.info.cpu, p.info.affinity);
+        if allowed(t, affinity, cpu) {
+            continue;
+        }
+        if on_ap(t, i) {
+            recall(i, "affinity");
+            continue;
+        }
+        if let Some(to) = least_loaded(t, affinity, &runnable) {
+            move_to(i, to, now);
+        }
     }
-    let online: [bool; ap_desktop::CPUS] = core::array::from_fn(|cpu| cpu == 0 || ap_online(t, cpu));
-    let Some(smp_balance::Move { from, to }) = smp_balance::plan(&load, &online) else { return };
+    if t.balance.moved {
+        return;
+    }
+    let cpus: [smp_balance::Cpu; ap_desktop::CPUS] = core::array::from_fn(|cpu| smp_balance::Cpu {
+        online: cpu == 0 || ap_online(t, cpu),
+        runnable: runnable[cpu],
+        busy: t.balance.busy[cpu],
+        waiting: t.balance.waiting[cpu],
+    });
+    let Some(smp_balance::Move { from, to }) = smp_balance::plan(&cpus) else { return };
     let movable = |i: usize| {
         t.slots[i].as_ref().is_some_and(|p| {
             p.info.cpu == from
                 && !matches!(p.info.state, State::Ended(_))
                 && p.owner.is_some()
                 && p.info.slices > 0
+                && p.info.affinity >> to & 1 != 0
                 && now >= p.moved_at + MOVE_TICKS
+                && ready(p, now)
         })
     };
-    // A process that waits (asleep, or on a call) moves for nothing; then
-    // one that is ready between its slices. With neither, the one running
-    // on that AP is called back (ADR-0362) and moves on the next pass.
-    let waiting = |i: usize| t.slots[i].as_ref().is_some_and(|p| !ready(p, now));
-    let between = |i: usize| movable(i) && !on_ap(t, i);
-    let Some(index) = (0..MAX).find(|&i| between(i) && waiting(i)).or_else(|| (0..MAX).find(|&i| between(i))) else {
-        if let Some(index) = (0..MAX).find(|&i| movable(i) && on_ap(t, i)) {
-            recall(index, "move");
-        }
+    if let Some(index) = (0..MAX).find(|&i| movable(i) && !on_ap(t, i)) {
+        move_to(index, to, now);
+        t.balance.moved = true;
+    } else if let Some(index) = (0..MAX).find(|&i| movable(i) && on_ap(t, i)) {
+        recall(index, "move");
+    }
+}
+
+/// Move the process in `index`, which runs nowhere now, to CPU `to`: its
+/// next slice reserves that CPU on its owner.
+fn move_to(index: usize, to: usize, now: u64) {
+    let Some(proc) = table().slots[index].as_mut() else { return };
+    let from = proc.info.cpu;
+    if from == to {
         return;
-    };
-    let Some(proc) = t.slots[index].as_mut() else { return };
+    }
     proc.info.cpu = to;
     proc.info.migrations += 1;
     proc.moved_at = now;
+    table().stats.moves += 1;
     crate::serial::write_fmt(format_args!("WOLFOS_APP_MIGRATE pid={} from={from} to={to}\n", proc.info.pid));
 }
 
-fn serve_ap(cpu: usize) {
+fn serve_ap(cpu: usize, budget: &mut u32) {
     let t = table();
     match ap_desktop::state(cpu) {
         ap_desktop::LOADED => confirm_on_ap(cpu),
@@ -967,15 +1121,14 @@ fn serve_ap(cpu: usize) {
         // that waits for a process to be off its AP (a shared-memory grant
         // to it) is served while it is.
         ap_desktop::DONE => {
-            let mut budget = SETTLE_SPINS;
             let mut next = done_on_ap(cpu);
             for _ in 0..INLINE_ROUNDS {
                 let Some(index) = next else { break };
-                if !order_slot(cpu, index) || !settle(cpu, ap_desktop::LOADED, &mut budget) {
+                if !order_slot(cpu, index) || !settle(cpu, ap_desktop::LOADED, budget) {
                     break;
                 }
                 confirm_on_ap(cpu);
-                if !settle(cpu, ap_desktop::DONE, &mut budget) {
+                if !settle(cpu, ap_desktop::DONE, budget) {
                     break;
                 }
                 next = done_on_ap(cpu);
@@ -986,8 +1139,7 @@ fn serve_ap(cpu: usize) {
             // An AP never goes offline once online: a process on it moves
             // only when `balance` moves it, between its slices.
             // The AP loads the root at once: confirm it in the same pass.
-            let mut budget = SETTLE_SPINS;
-            if online && order_on_ap(cpu) && settle(cpu, ap_desktop::LOADED, &mut budget) {
+            if online && order_on_ap(cpu) && settle(cpu, ap_desktop::LOADED, budget) {
                 confirm_on_ap(cpu);
             }
         }
@@ -1004,7 +1156,7 @@ impl Table {
 /// System calls in a row served at once for one process on an AP before
 /// the desktop's own work runs again.
 const INLINE_ROUNDS: usize = 64;
-/// How long, in all, the BSP waits for one AP in one pass, with
+/// How long, in all, the BSP waits for the APs in one pass, with
 /// interrupts off: well under a clock tick.
 const SETTLE_SPINS: u32 = 200_000;
 
@@ -1060,7 +1212,11 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     if t.ap_current[slot].is_some() || ap_desktop::state(cpu) != ap_desktop::IDLE {
         return false;
     }
-    let Some(proc) = t.slots[index].as_mut().filter(|p| ticks() >= p.hold_until) else { return false };
+    // Held for a grant, or not allowed here any more (ADR-0365).
+    let Some(proc) = t.slots[index].as_mut().filter(|p| ticks() >= p.hold_until && p.info.affinity >> cpu & 1 != 0)
+    else {
+        return false;
+    };
     let Some(owner) = proc.owner.as_mut() else { return false };
     let ticket = match proc.context.take() {
         Some(context) => match owner.reserve_saved_resume(context, cpu) {
@@ -1303,6 +1459,8 @@ fn advance_retirements() {
         // Each CPU whose acknowledgement the round recorded.
         let snapshot = retiring.barrier.snapshot();
         proc.info.flushed = snapshot.targets & !snapshot.pending;
+        t.stats.rounds += 1;
+        t.stats.acks += u64::from(proc.info.flushed.count_ones());
         reclaim_ended(index);
     }
 }
@@ -1341,6 +1499,65 @@ pub fn set_priority(pid: u64, priority: Priority) -> Result<(), Error> {
         live(pid).ok_or(Error::NoSuchProcess)?.info.priority = priority;
         Ok(())
     })
+}
+
+/// What each CPU is doing and what moved between them (ADR-0366), for
+/// `smp` and WolfMonitor.
+pub fn smp_report() -> crate::desktop_shell::SmpReport {
+    use crate::desktop_shell::{CoreReport, CoreState, SmpReport};
+    without_interrupts(|| {
+        let t = table();
+        let runnable = queues(t, ticks());
+        let present = ap_desktop::present();
+        let cores = core::array::from_fn(|cpu| {
+            let state = if cpu == 0 {
+                CoreState::Boot
+            } else if cpu >= present.min(ap_desktop::CPUS) {
+                CoreState::Absent
+            } else if ap_online(t, cpu) {
+                CoreState::Online
+            } else {
+                CoreState::Parked
+            };
+            CoreReport {
+                state,
+                runnable: runnable[cpu].min(255) as u8,
+                busy: t.balance.busy[cpu],
+                waiting: t.balance.waiting[cpu],
+            }
+        });
+        SmpReport {
+            cores,
+            moves: t.stats.moves,
+            recalls: t.stats.recalls,
+            rounds: t.stats.rounds,
+            acks: t.stats.acks,
+            tlb: "flush",
+            fpu: "none",
+        }
+    })
+}
+
+/// Which CPUs `pid` may run on from now on (ADR-0365), from the desktop.
+/// If its CPU is not among them it moves on the next pass, called back
+/// first if it is running.
+pub fn set_affinity(pid: u64, mask: u64) -> Result<(), Error> {
+    without_interrupts(|| {
+        if !runnable_mask(mask) {
+            return Err(Error::Affinity);
+        }
+        live(pid).ok_or(Error::NoSuchProcess)?.info.affinity = mask;
+        Ok(())
+    })
+}
+
+/// Whether `mask` names only CPUs the desktop has, and at least one of
+/// them takes programs now: the BSP, or an online AP.
+fn runnable_mask(mask: u64) -> bool {
+    let t = table();
+    mask != 0
+        && mask & !ALL_CPUS == 0
+        && (mask & 1 != 0 || (1..ap_desktop::CPUS).any(|cpu| mask >> cpu & 1 != 0 && ap_online(t, cpu)))
 }
 
 /// End a process from the desktop.
@@ -1745,6 +1962,28 @@ fn serve_syscall(proc: &mut Proc, frame: &mut UserSyscallFrame) -> Option<Leave>
             proc.request = Some(request);
             proc.frame = *frame;
             return Some(Leave::Request);
+        }
+        SYS_AFFINITY_GET | SYS_CPU => {
+            registers.rax = if arg0 != 0 || arg1 != 0 {
+                user_syscall_abi::EINVAL
+            } else if number == SYS_CPU {
+                proc.info.cpu as u64
+            } else {
+                proc.info.affinity
+            };
+            return None;
+        }
+        SYS_AFFINITY_SET => {
+            // A program sets its own affinity only; the desktop sets any.
+            registers.rax = if arg0 != 0 && arg0 != proc.info.pid {
+                app_files::EACCES
+            } else if registers.rdx != 0 || !runnable_mask(arg1) {
+                user_syscall_abi::EINVAL
+            } else {
+                proc.info.affinity = arg1;
+                0
+            };
+            return None;
         }
         SYS_GETPID | SYS_TICKS => {
             registers.rax = if arg0 != 0 || arg1 != 0 {

@@ -27,6 +27,7 @@ enum {
     SYS_SHM_CREATE = 43, SYS_SHM_GRANT = 44, SYS_SHM_ATTACH = 45, SYS_SHM_DETACH = 46,
     SYS_PORT_CREATE = 50, SYS_PORT_LOOKUP = 51, SYS_PORT_SEND = 52,
     SYS_PORT_RECEIVE = 53, SYS_PORT_CLOSE = 54,
+    SYS_AFFINITY_GET = 60, SYS_AFFINITY_SET = 61, SYS_CPU = 62,
 };
 
 enum {
@@ -57,6 +58,13 @@ static inline u64 wolf_getpid(void) { return (u64)wolf_call(SYS_GETPID, 0, 0, 0)
 static inline u64 wolf_ticks(void) { return (u64)wolf_call(SYS_TICKS, 0, 0, 0); }
 static inline i64 wolf_sleep(u64 ticks) { return wolf_call(SYS_SLEEP, ticks, 0, 0); }
 static inline i64 wolf_yield(void) { return wolf_call(SYS_YIELD, 0, 0, 0); }
+
+/* CPUs (ADR-0365): the CPUs this program may run on, bit per CPU (bit 0
+ * the boot processor); a new mask for itself, which must allow a CPU that
+ * runs programs (-EINVAL otherwise); and the CPU it runs on now. */
+static inline u64 wolf_affinity(void) { return (u64)wolf_call(SYS_AFFINITY_GET, 0, 0, 0); }
+static inline i64 wolf_set_affinity(u64 mask) { return wolf_call(SYS_AFFINITY_SET, 0, mask, 0); }
+static inline u64 wolf_cpu(void) { return (u64)wolf_call(SYS_CPU, 0, 0, 0); }
 
 /* Files: read anywhere, write only in data/PROGRAM/. */
 static inline i64 wolf_open(const char *path, size_t len) { return wolf_call(SYS_OPEN, (u64)path, len, 0); }

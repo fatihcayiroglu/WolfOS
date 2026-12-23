@@ -38,7 +38,7 @@ const COMPLETIONS: &[&[u8]] = &[
     b"help", b"about", b"cpu", b"pci", b"mem", b"status", b"clear",
     b"layout tr", b"layout us", b"layout de", b"font", b"halt", b"poweroff", b"reboot",
     b"pwd", b"ls", b"cd", b"cat", b"mkdir", b"touch", b"rm", b"mv", b"cp", b"edit", b"echo",
-    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format",
+    b"run", b"ps", b"kill", b"nice", b"install", b"disk", b"disk format", b"smp", b"taskset",
 ];
 
 pub const PROMPT: &[u8] = b"\x1b[1;32mwolf\x1b[m:\x1b[1;34m~\x1b[m$ ";
@@ -134,6 +134,11 @@ pub struct ProcInfo {
     /// Frames it holds, or, once ended, the frames it gave back.
     pub frames: usize,
     pub priority: Priority,
+    /// The CPU it runs on now, the CPUs it may run on (bit per CPU) and
+    /// how many times it moved (ADR-0361, ADR-0365).
+    pub cpu: usize,
+    pub affinity: u64,
+    pub migrations: u32,
 }
 
 /// How much of the CPU a process gets (ADR-0346): the slices it runs in
@@ -192,11 +197,74 @@ pub trait Processes {
     fn cores(&mut self) -> Option<CoreTicks> {
         None
     }
+    /// Which CPUs `pid` may run on from now on, bit per CPU (ADR-0365).
+    fn set_affinity(&mut self, _pid: u64, _mask: u64) -> Result<(), &'static str> {
+        Err("no processes on this desktop")
+    }
+    /// What each processor is doing, for `smp` and WolfMonitor's second
+    /// page (ADR-0366). `None` where there is nothing to show.
+    fn smp(&mut self) -> Option<SmpReport> {
+        None
+    }
 }
 
-/// Processors WolfMonitor shows: the boot processor, then up to three
-/// that run programs (ADR-0360).
-pub const CORES: usize = 4;
+/// How a processor stands with the desktop (ADR-0366).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CoreState {
+    /// Not there.
+    #[default]
+    Absent,
+    /// The boot processor: the desktop, and programs when no AP takes them.
+    Boot,
+    /// An AP that runs programs.
+    Online,
+    /// An AP the desktop does not use.
+    Parked,
+    /// An AP that stopped answering: it gets no more work (ADR-0367).
+    Quarantined,
+}
+
+impl CoreState {
+    pub fn name(self) -> &'static str {
+        match self {
+            CoreState::Absent => "-",
+            CoreState::Boot => "boot",
+            CoreState::Online => "online",
+            CoreState::Parked => "parked",
+            CoreState::Quarantined => "fault",
+        }
+    }
+}
+
+/// One processor over the balancer's last window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CoreReport {
+    pub state: CoreState,
+    /// Programs placed on it that are ready or running.
+    pub runnable: u8,
+    /// Percent of the window spent running programs.
+    pub busy: u8,
+    /// Ready programs waiting there, percent of the window (ADR-0364).
+    pub waiting: u16,
+}
+
+/// The processors and what moved between them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SmpReport {
+    pub cores: [CoreReport; CORES],
+    pub moves: u64,
+    pub recalls: u64,
+    /// Retirement TLB rounds completed and the acknowledgements they took.
+    pub rounds: u64,
+    pub acks: u64,
+    /// How the TLB is kept (ADR-0368) and the FPU state saved (ADR-0369).
+    pub tlb: &'static str,
+    pub fpu: &'static str,
+}
+
+/// Processors WolfMonitor shows: the boot processor, then up to fifteen
+/// that run programs (ADR-0360, ADR-0363).
+pub const CORES: usize = 16;
 
 /// Clock ticks so far, and each processor's ticks spent running programs:
 /// `None` for one that is not running programs.
@@ -392,6 +460,23 @@ impl Reply {
         }
         self.put(b"0x");
         self.put(&digits);
+    }
+
+    /// A CPU mask in hexadecimal, as short as it can be: `0x6`.
+    fn mask(&mut self, value: u64) {
+        let mut digits = [0u8; 16];
+        let mut at = digits.len();
+        let mut rest = value;
+        loop {
+            at -= 1;
+            digits[at] = b"0123456789abcdef"[(rest & 0xf) as usize];
+            rest >>= 4;
+            if rest == 0 {
+                break;
+            }
+        }
+        self.put(b"0x");
+        self.put(&digits[at..]);
     }
 
     /// `value` right-aligned in `width` columns.
@@ -694,6 +779,66 @@ impl Shell {
                 });
                 if !any {
                     reply.put(b"  (no processes)\r\n");
+                }
+                return true;
+            }
+            b"smp" => {
+                reply.ran = Some("smp");
+                let Some(report) = procs.smp() else {
+                    reply.put(b"smp: no processor report\r\n");
+                    return true;
+                };
+                reply.put(b"  CPU STATE   QUEUE BUSY WAIT\r\n");
+                for (cpu, core) in report.cores.iter().enumerate().filter(|(_, c)| c.state != CoreState::Absent) {
+                    reply.put(b"  ");
+                    reply.padded(cpu as u64, 3);
+                    reply.put(b" ");
+                    reply.put(core.state.name().as_bytes());
+                    for _ in core.state.name().len()..8 {
+                        reply.put(b" ");
+                    }
+                    reply.padded(u64::from(core.runnable), 5);
+                    reply.padded(u64::from(core.busy), 4);
+                    reply.put(b"%");
+                    reply.padded(u64::from(core.waiting), 4);
+                    reply.put(b"%\r\n");
+                }
+                reply.put(b"  moves ");
+                reply.number(report.moves);
+                reply.put(b", recalls ");
+                reply.number(report.recalls);
+                reply.put(b", tlb rounds ");
+                reply.number(report.rounds);
+                reply.put(b" (");
+                reply.number(report.acks);
+                reply.put(b" acks)\r\n  tlb ");
+                reply.put(report.tlb.as_bytes());
+                reply.put(b", fpu ");
+                reply.put(report.fpu.as_bytes());
+                reply.put(b"\r\n");
+                return true;
+            }
+            [b't', b'a', b's', b'k', b's', b'e', b't', b' ', rest @ ..] => {
+                reply.ran = Some("taskset");
+                let mut parts = words(rest);
+                let pid = parts.next().and_then(|w| core::str::from_utf8(w).ok()).and_then(|t| t.parse::<u64>().ok());
+                let mask = parts.next().and_then(parse_mask);
+                match (pid, mask, parts.next()) {
+                    (Some(pid), Some(mask), None) => match procs.set_affinity(pid, mask) {
+                        Ok(()) => {
+                            reply.put(b"[");
+                            reply.number(pid);
+                            reply.put(b"] affinity ");
+                            reply.mask(mask);
+                            reply.put(b"\r\n");
+                        }
+                        Err(why) => {
+                            reply.put(b"taskset: ");
+                            reply.put(why.as_bytes());
+                            reply.put(b"\r\n");
+                        }
+                    },
+                    _ => reply.put(b"taskset: give a process id and a CPU mask, like 0x6\r\n"),
                 }
                 return true;
             }
@@ -1447,7 +1592,7 @@ impl Shell {
         match command {
             Command::Empty => {}
             Command::Help => reply.put(
-                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
+                b"commands:\r\n  help about cpu pci mem status clear\r\n  layout tr | us | de, font\r\n  files: pwd ls cd cat mkdir touch rm mv cp edit echo\r\n  programs: run, run NAME|FILE.elf [ARG...] [&], ps,\r\n    kill PID, nice PID low|normal|high, install NAME\r\n  cpus: smp, taskset PID MASK\r\n  storage: disk, disk format\r\n  halt poweroff reboot\r\n  keys: arrows/Home/End, Delete, Backspace, Tab completes\r\n  Up/Down recalls, Ctrl-C cancels, Ctrl-L clears\r\n",
             ),
             Command::About => reply.put(
                 b"WolfOS: an independent Rust kernel for x86-64.\r\nThis terminal runs in the kernel on the boot CPU;\r\nrun starts built-in programs in Ring 3. Files live\r\non a RAM disk; no network yet.\r\n",
@@ -1530,6 +1675,16 @@ pub const fn name(command: Command) -> &'static str {
         Command::Reboot => "reboot",
         Command::Unknown => "unknown",
         Command::TooLong => "too_long",
+    }
+}
+
+/// A CPU mask: decimal, or hexadecimal after `0x`.
+fn parse_mask(word: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(word).ok()?;
+    match text.strip_prefix("0x") {
+        Some(hex) if !hex.is_empty() => u64::from_str_radix(hex, 16).ok(),
+        Some(_) => None,
+        None => text.parse().ok(),
     }
 }
 
@@ -2280,6 +2435,9 @@ mod tests {
                 syscalls: 0,
                 frames: 7,
                 priority: Priority::Normal,
+                cpu: 0,
+                affinity: 1,
+                migrations: 0,
             });
             Ok(pid)
         }
@@ -2302,6 +2460,20 @@ mod tests {
             let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
             p.map(|p| p.priority = priority).ok_or("no such process")
         }
+        fn set_affinity(&mut self, pid: u64, mask: u64) -> Result<(), &'static str> {
+            if mask == 0 || mask >> 2 != 0 {
+                return Err("that mask allows no CPU that runs programs");
+            }
+            let p = self.list.iter_mut().find(|p| p.pid == pid && !matches!(p.state, ProcState::Ended(_)));
+            p.map(|p| p.affinity = mask).ok_or("no such process")
+        }
+        fn smp(&mut self) -> Option<SmpReport> {
+            let mut report = SmpReport { moves: 3, recalls: 2, rounds: 1, acks: 2, tlb: "flush", fpu: "fxsave", ..SmpReport::default() };
+            report.cores[0] = CoreReport { state: CoreState::Boot, runnable: 0, busy: 5, waiting: 0 };
+            report.cores[1] = CoreReport { state: CoreState::Online, runnable: 2, busy: 100, waiting: 75 };
+            report.cores[2] = CoreReport { state: CoreState::Quarantined, runnable: 0, busy: 0, waiting: 0 };
+            Some(report)
+        }
         fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
             for p in &self.list {
                 each(p);
@@ -2313,6 +2485,52 @@ mod tests {
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\r');
         shell.input_with(&bytes, facts, &mut NoVolume, procs)
+    }
+
+    #[test]
+    fn smp_shows_each_processor_and_what_moved() {
+        let mut shell = Shell::new();
+        let mut procs = Fake::new();
+        let reply = line(&mut shell, &mut procs, "smp");
+        assert_eq!(reply.ran, Some("smp"));
+        assert!(text(&reply).contains(concat!(
+            "  CPU STATE   QUEUE BUSY WAIT\r\n",
+            "    0 boot        0   5%   0%\r\n",
+            "    1 online      2 100%  75%\r\n",
+            "    2 fault       0   0%   0%\r\n",
+            "  moves 3, recalls 2, tlb rounds 1 (2 acks)\r\n",
+            "  tlb flush, fpu fxsave\r\n",
+        )), "{}", text(&reply));
+        // A desktop without processors to report says so.
+        let reply = shell.input_with(b"smp\r", facts, &mut NoVolume, &mut NoProcesses);
+        assert!(text(&reply).contains("smp: no processor report"));
+    }
+
+    #[test]
+    fn taskset_sets_a_processs_cpus() {
+        let mut shell = Shell::new();
+        shell.set_programs(PROGRAMS);
+        let mut procs = Fake::new();
+        line(&mut shell, &mut procs, "run spin &");
+        for (cmd, mask, words) in [("taskset 1 0x2", 2, "[1] affinity 0x2"), ("taskset 1 3", 3, "[1] affinity 0x3")] {
+            let reply = line(&mut shell, &mut procs, cmd);
+            assert_eq!(reply.ran, Some("taskset"));
+            assert!(text(&reply).contains(words), "{}", text(&reply));
+            assert_eq!(procs.list[0].affinity, mask);
+        }
+        for (cmd, words) in [
+            ("taskset 1 0x4", "taskset: that mask allows no CPU"),
+            ("taskset 1 0", "taskset: that mask allows no CPU"),
+            ("taskset 9 1", "taskset: no such process"),
+            ("taskset 1 0x", "give a process id and a CPU mask"),
+            ("taskset 1 zz", "give a process id and a CPU mask"),
+            ("taskset 1", "give a process id and a CPU mask"),
+            ("taskset 1 1 1", "give a process id and a CPU mask"),
+        ] {
+            let reply = line(&mut shell, &mut procs, cmd);
+            assert!(text(&reply).contains(words), "{cmd}: {}", text(&reply));
+        }
+        assert_eq!(procs.list[0].affinity, 3);
     }
 
     #[test]

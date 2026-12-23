@@ -13,7 +13,7 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, CoreTicks, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreTicks, Facts, SmpReport, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -115,6 +115,9 @@ fn info(info: &user_app::Info) -> ProcInfo {
         syscalls: info.syscalls,
         frames,
         priority: info.priority,
+        cpu: info.cpu,
+        affinity: info.affinity,
+        migrations: info.migrations,
     }
 }
 
@@ -252,6 +255,14 @@ impl Processes for KernelProcs {
     fn cores(&mut self) -> Option<CoreTicks> {
         let (clock, busy) = ap_desktop::usage();
         Some(CoreTicks { clock, busy })
+    }
+    fn set_affinity(&mut self, pid: u64, mask: u64) -> Result<(), &'static str> {
+        user_app::set_affinity(pid, mask).map_err(user_app::Error::reason)?;
+        serial::write_fmt(format_args!("WOLFOS_APP_AFFINITY pid={pid} mask={mask:#x}\n"));
+        Ok(())
+    }
+    fn smp(&mut self) -> Option<SmpReport> {
+        Some(user_app::smp_report())
     }
 }
 

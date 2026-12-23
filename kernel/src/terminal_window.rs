@@ -2530,15 +2530,27 @@ pub mod desk {
             text.put(b"\x1b[H\x1b[2J CPUs          ");
             text.number(facts.cpus as u64);
             // Each processor's share of the last sample running programs
-            // (ADR-0360), boot processor first: "2  40/100%".
-            let mut first = true;
-            for percent in self.cores.shown.iter().flatten() {
-                text.put(if first { b"  " } else { b"/" });
-                text.number(u64::from(*percent));
-                first = false;
-            }
-            if !first {
+            // (ADR-0360), boot processor first: "2  40/100%". More than four
+            // do not fit: then their mean and the busiest (ADR-0363).
+            let shown = self.cores.shown.iter().flatten();
+            let count = shown.clone().count();
+            if count > 4 {
+                let sum: u64 = shown.clone().map(|p| u64::from(*p)).sum();
+                text.put(b"  avg ");
+                text.number(sum / count as u64);
+                text.put(b"% max ");
+                text.number(u64::from(shown.max().copied().unwrap_or(0)));
                 text.put(b"%");
+            } else {
+                let mut first = true;
+                for percent in shown {
+                    text.put(if first { b"  " } else { b"/" });
+                    text.number(u64::from(*percent));
+                    first = false;
+                }
+                if !first {
+                    text.put(b"%");
+                }
             }
             text.put(b"\r\n Memory free   ");
             text.number(free_mib(facts));
@@ -4533,6 +4545,9 @@ pub mod desk {
                     syscalls: 0,
                     frames: 7,
                     priority: super::super::desktop_shell::Priority::Normal,
+                    cpu: 0,
+                    affinity: 1,
+                    migrations: 0,
                 });
                 Ok(pid)
             }
@@ -4616,7 +4631,11 @@ pub mod desk {
             assert_eq!(mon_row(&desk, 0), " CPUs          2");
             // The first count is only a start; the second shows each
             // processor's share of the ticks between them.
-            let at = |clock, bsp, ap: Option<u64>| Some(CoreTicks { clock, busy: [Some(bsp), ap, None, None] });
+            let at = |clock, bsp, ap: Option<u64>| {
+                let mut busy = [None; CORES];
+                (busy[0], busy[1]) = (Some(bsp), ap);
+                Some(CoreTicks { clock, busy })
+            };
             ticks.set(at(100, 5, Some(0)));
             desk.after_processes(20, &mut b.screen).unwrap();
             assert_eq!(mon_row(&desk, 0), " CPUs          2");
@@ -4632,12 +4651,29 @@ pub mod desk {
             desk.after_processes(40, &mut b.screen).unwrap();
             assert_eq!(mon_row(&desk, 0), " CPUs          2  0%");
             // Four processors, all busy, still fit the window's width.
-            let all = |clock| Some(CoreTicks { clock, busy: [Some(clock); CORES] });
+            let all = |clock| {
+                let mut busy = [None; CORES];
+                busy[..4].fill(Some(clock));
+                Some(CoreTicks { clock, busy })
+            };
             ticks.set(all(200));
             desk.after_processes(50, &mut b.screen).unwrap();
             ticks.set(all(300));
             desk.after_processes(60, &mut b.screen).unwrap();
             assert_eq!(mon_row(&desk, 0), " CPUs          2  100/100/100/100%");
+            // More than four: their mean and the busiest (ADR-0363).
+            let many = |clock, busy: u64| {
+                let mut ticks = [None; CORES];
+                for (core, slot) in ticks.iter_mut().enumerate().take(8) {
+                    *slot = Some(if core == 3 { clock } else { busy });
+                }
+                Some(CoreTicks { clock, busy: ticks })
+            };
+            ticks.set(many(1000, 0));
+            desk.after_processes(70, &mut b.screen).unwrap();
+            ticks.set(many(1100, 50));
+            desk.after_processes(80, &mut b.screen).unwrap();
+            assert_eq!(mon_row(&desk, 0), " CPUs          2  avg 56% max 100%");
         }
 
         #[test]

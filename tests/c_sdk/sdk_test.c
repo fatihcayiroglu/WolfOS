@@ -18,6 +18,7 @@ static _Alignas(4096) u8 pool[64 * 4096];
 static int pages_used, maps, unmaps;
 static char out[256];
 static int out_len;
+static u64 affinity = 0xffff;
 
 i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
     switch (number) {
@@ -42,6 +43,14 @@ i64 wolf_call(u64 number, u64 a, u64 b, u64 c) {
         memcpy((char *)c, p, n);
         return (i64)n;
     }
+    case SYS_AFFINITY_GET:
+    case SYS_CPU:
+        return (a || b || c) ? -EINVAL : (number == SYS_CPU ? 3 : (i64)affinity);
+    case SYS_AFFINITY_SET:
+        if (a != 0 || c != 0) return -EACCES;
+        if (b == 0) return -EINVAL;
+        affinity = b;
+        return 0;
     default:
         return -ENOSYS;
     }
@@ -133,6 +142,10 @@ int main(void) {
     gfx_triangle(&l, 0, v);
     gfx_texture(&l, 0, 17, 1, texels);
     assert(l.len == sizeof l.bytes - 30);
+    /* CPU affinity (ADR-0365): the calls and their arguments. */
+    assert(wolf_affinity() == 0xffff && wolf_cpu() == 3);
+    assert(wolf_set_affinity(0x6) == 0 && wolf_affinity() == 0x6);
+    assert(wolf_set_affinity(0) == -EINVAL && wolf_affinity() == 0x6);
     const char *ok = "c_sdk: all tests passed\n";
     write(1, ok, strlen(ok));
     return 0;
