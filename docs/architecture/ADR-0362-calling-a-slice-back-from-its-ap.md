@@ -41,6 +41,21 @@ balancer happened to look between two of its slices.
   one recall taken at CPL3, and spin, killed while running on AP 1, to be
   called back for the kill and take it before its exit.
 
+- **A slice alone on its AP goes on.** The first CI run showed why a
+  recall rarely found a slice running: an AP ended each two-tick slice
+  and then waited, idle, for the BSP to order the next one, and the BSP
+  orders only between its own work (a repaint under emulation takes far
+  longer than a slice). Spin ran 6 ticks in its whole life. Now the BSP
+  sets the mailbox's `keep` flag on each pass while nothing else needs
+  that AP: no other process placed on it is ready, no retirement round
+  waits (rounds take the AP between slices), the slice was not called
+  back and its process is not being killed or held. With `keep` set, the
+  AP's timer stub re-arms the timer and returns to CPL3 through `iretq`
+  on the same root and ticket, without coming back to the BSP. Anything
+  that needs the AP clears the flag (the slice then ends at its next
+  clock interrupt) or recalls it (it ends at once). Spin now runs for the
+  whole time it lives, and its kill always finds it running.
+
 ## Consequences
 
 The desktop no longer waits for a slice to end to kill, grant to or move

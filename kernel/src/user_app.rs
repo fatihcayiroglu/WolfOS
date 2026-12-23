@@ -909,7 +909,30 @@ pub fn run_aps() {
         for slot in 0..ap_desktop::MAX_APS {
             serve_ap(slot + 1);
         }
+        keep_slices();
     })
+}
+
+/// Let each AP's running slice go straight on when its time runs out,
+/// while nothing else needs that AP: no other process placed on it is
+/// ready, no retirement round waits (rounds need it between slices), and
+/// the slice was not called back. Otherwise it comes back to the BSP at
+/// its next clock interrupt, as before.
+fn keep_slices() {
+    let t = table();
+    let now = ticks();
+    let rounds = t.slots.iter().flatten().any(|p| p.retiring.is_some());
+    for slot in 0..ap_desktop::MAX_APS {
+        let cpu = slot + 1;
+        let alone = t.ap_current[slot].is_some_and(|(index, _, _)| {
+            !t.ap_recalled[slot]
+                && t.slots[index].as_ref().is_some_and(|p| !p.kill && p.request.is_none() && now >= p.hold_until)
+                && !t.slots.iter().enumerate().any(|(i, p)| {
+                    i != index && p.as_ref().is_some_and(|p| p.info.cpu == cpu && ready(p, now))
+                })
+        });
+        ap_desktop::keep(cpu, alone && !rounds);
+    }
 }
 
 /// Ticks a process stays where it was moved before it may move again.
