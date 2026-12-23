@@ -280,9 +280,17 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
 - Draft PR #394 (`feat/fcc-typed-driver-authorization`, base #390):
   typed authorization + DMA evidence from detection facts + PCI
   header-type gate (ADR-0115). P0 passed on `144bdc1`, run 48874956233.
-- Branch `feat/fcc-virtio-live-multiscanout` (base #391 `915c857`):
-  live GET_DISPLAY_INFO + fenced readback now validate all 16 scanouts
-  and consume `primary()` (`WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled=N`).
-  Existing QEMU smokes in CI are the acceptance path for real QEMU
-  responses; a true 2-head QEMU proof is still pending (QEMU multi-head
-  property not yet verified locally — do not claim it).
+- Draft PR #397 (`feat/fcc-virtio-live-multiscanout`, base #391
+  `915c857`): live GET_DISPLAY_INFO + fenced readback now validate all
+  16 scanouts and consume `primary()`
+  (`WOLFOS_VIRTIO_GPU_SCANOUTS_OK enabled=N`). P0 passed on `921411c`,
+  run 48881044093. Existing QEMU smokes in CI are the acceptance path for
+  real QEMU responses; a true 2-head QEMU proof is still pending (QEMU
+  multi-head property not yet verified locally — do not claim it).
+- Draft PR #399 (`feat/fcc-edid-vic-expansion`, base #391):
+  eight more CTA VICs with exact refresh (160/160 EDID host tests).
+- Next in queue: native backend work. QEMU has no Intel/AMD/NVIDIA GPU
+  device models, so the only additional CI-verifiable emulated backend
+  is QXL (1b36:0100, today identity-only). Research exact QXLRom/QXLModes
+  layout from QEMU source before any code; do not write register
+  sequences from memory. True 2-head VirtIO proof also still pending.
