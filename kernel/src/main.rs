@@ -509,6 +509,9 @@ mod desktop_terminal_live;
 mod usb_boot_hid;
 mod display_mode_catalog;
 mod display_multi_connector;
+mod qxl_rom_contract;
+#[cfg(feature = "qemu-qxl-rom-smoke")]
+mod qxl_rom_live;
 mod display_mode_transaction;
 mod hpet_clock;
 mod virtio_gpu_desktop_wire;
@@ -529,7 +532,10 @@ mod virtio_gpu_scanout_contract;
 mod virtio_gpu_pci_caps;
 #[cfg(feature = "qemu-virtio-gpu-bars-smoke")]
 mod virtio_gpu_pci_bars;
-#[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+#[cfg(any(
+    feature = "qemu-virtio-gpu-bar-size-smoke",
+    feature = "qemu-qxl-rom-smoke"
+))]
 mod virtio_gpu_bar_size_contract;
 #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
 mod virtio_gpu_mmio_contract;
@@ -1097,6 +1103,21 @@ pub extern "C" fn kmain() -> ! {
         halt_forever();
     } else {
         serial::write_line("WOLFOS_VIRTIO_GPU_BAR_SIZE_TEST_OK");
+    }
+    #[cfg(feature = "qemu-qxl-rom-smoke")]
+    {
+        let Some(qxl_window) = pci_summary.qxl_rom_window else {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
+            halt_forever();
+        };
+        if pci_summary.qemu_qxl_count != 1
+            || !crate::qxl_rom_live::verify(hhdm.offset, entries, qxl_window)
+        {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_FAILED");
+            halt_forever();
+        } else {
+            serial::write_line("WOLFOS_QXL_ROM_TEST_OK");
+        }
     }
     #[cfg(feature = "qemu-virtio-gpu-common-mmio-smoke")]
     {

@@ -294,3 +294,31 @@ a pre-boot bus error. Ring3 timer preemption passed on QEMU 8.2.2.
   is QXL (1b36:0100, today identity-only). Research exact QXLRom/QXLModes
   layout from QEMU source before any code; do not write register
   sequences from memory. True 2-head VirtIO proof also still pending.
+- PR #400 QXL ROM contract: producer-semantics fixes landed (`ab0256b`:
+  offset-4 is channel id not revision, current mode resolves by index,
+  x_mili are truncated-mm sizes); CI passed on that head, run 48902541532.
+- PR #402 (`feat/fcc-qxl-rom-bar`, base #400): live ROM BAR2 sizing
+  stage (mem32, 4096..8192 pinned, exact restore) + QEMU smoke/CI step.
+  Next QXL stage: transient-map ROM BAR (follow
+  `virtio_gpu_common_mmio::verify` mapping pattern, do NOT assume HHDM
+  covers the MMIO aperture), copy bounded bytes, run
+  `qxl_rom_contract::parse_rom_modes`, log enumerated modes; only then
+  consider mode application on a later stage.
+- PR #401 multi-connector manager (`186b11b` incl. scanout-binding fix):
+  P0 passed, run 48896527585.
+- PR #402 QXL ROM BAR (`6a8d025`): first CI run exposed CI QEMU lacking
+  the modular `qxl-vga` device; wrong package guess
+  `qemu-system-modules-x86` failed apt (does not exist on noble);
+  correct noble package is `qemu-system-modules-spice`
+  (packages.ubuntu.com content search), installed by `b554f9e`.
+  CI rerun after `b554f9e` is the exact-head evidence to check.
+- PR #403 (`feat/fcc-qxl-rom-live`, base #402): stage-2 live ROM read —
+  transient UC mapping at slot 0xd000, volatile copy, contract parse,
+  `WOLFOS_QXL_ROM_MODES_OK`. ECC rust review clean (LOWs fixed).
+- Next QXL stages, in order: (a) confirm stage-2 boot evidence in CI;
+  (b) research QXL I/O-port mode-set protocol from QEMU `qxl.c`
+  (`io_port_to_string` offsets: SET_MODE etc.) before any write code;
+  (c) primary surface creation + command ring is a separate large
+  stage — do not rush it blind. Intel/AMD/NVIDIA native backends
+  remain blocked on hardware evidence: QEMU has no such device
+  models, and register sequences must not be written from memory.
