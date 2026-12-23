@@ -589,15 +589,13 @@ mod amdvi_qemu_smoke;
     feature = "user-vfs-smoke",
 ))]
 mod address_space_retirement;
-#[cfg(any(test, wolfos_desktop, feature = "tlb-shootdown-hardware-smoke",
-    feature = "address-space-retirement-smoke", feature = "smp-address-space-retirement-smoke",
+#[cfg(any(test, wolfos_desktop, feature = "tlb-shootdown-hardware-smoke", feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke", feature = "user-process-smoke",
     feature = "user-copy-smoke", feature = "user-file-io-smoke",
     feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
 mod tlb_shootdown;
 #[cfg(any(
     wolfos_desktop,
-    feature = "address-space-retirement-smoke",
     feature = "smp-address-space-retirement-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-process-smoke",
@@ -687,7 +685,7 @@ mod ramfs;
 mod vfs;
 #[cfg(feature = "user-vfs-smoke")]
 mod vfs_smoke;
-#[cfg(any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke"))]
+#[cfg(feature = "user-ramfs-smoke")]
 mod ramfs_smoke;
 mod pci;
 mod display_driver_policy;
@@ -946,9 +944,9 @@ mod tlb_shootdown_hardware_smoke;
 #[cfg(feature = "user-elf-smp-ipi-retire-smoke")]
 mod user_elf_smp_ipi_retire_smoke;
 #[cfg(any(feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke",
-           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+           feature = "ap-irq-migrate-smoke"))]
 mod task_handoff;
-#[cfg(any(feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke"))]
+#[cfg(any(feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke"))]
 mod migrating_stack_contract;
 #[cfg(feature = "ap-stack-migrate-smoke")]
 mod ap_stack_migrate_smoke;
@@ -961,7 +959,7 @@ mod ap_handoff_smoke;
 #[cfg(feature = "ap-handoff-smoke")]
 mod ap_handoff_validation;
 #[cfg(any(feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke",
-           feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke"))]
+           feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke"))]
 mod remote_runqueue;
 #[cfg(feature = "ap-remote-work-smoke")]
 mod ap_remote_work_smoke;
@@ -1001,14 +999,13 @@ mod lapic_mmio_layout;
 #[cfg(any(test, feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke",
     feature = "p2-ring3-timer-preempt-smoke", feature = "apic-calibration-smoke",
     feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
-    feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke",
-    feature = "ap-runqueue-smoke", feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke",
     feature = "ap-ring3-timer-migration-smoke"))]
 mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
-           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-timer-migration-smoke"))]
+           feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-timer-migration-smoke"))]
 mod lapic_timer_plan;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-ipi-smoke",
@@ -1024,7 +1021,7 @@ mod apic_timer_smoke;
 mod irq_frame_observation;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke", feature = "ap-smp-preempt-smoke",
-           feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-context-migration-smoke"))]
+           feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-context-migration-smoke"))]
 mod kernel_trap_frame;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
            feature = "apic-preempt-smoke"))]

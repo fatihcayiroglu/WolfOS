@@ -16,8 +16,10 @@ pub mod damage;
 pub mod window_scene;
 #[path = "virtio_gpu_opaque_scene.rs"]
 pub mod opaque_scene;
+#[cfg(not(feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[path = "virtio_gpu_surface_pixels.rs"]
 pub mod surface_pixels;
+#[cfg(not(feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[path = "virtio_gpu_surface_ledger.rs"]
 pub mod surface_ledger;
 // The production process registry is feature-gated; never force it into
