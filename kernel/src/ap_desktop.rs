@@ -155,6 +155,10 @@ struct Mailbox {
     flush: UnsafeCell<FlushRequest>,
     /// Whether the AP flushed and the round took its acknowledgement.
     flushed_ok: AtomicBool,
+    /// Set by the BSP while nothing else waits for this AP: a slice that
+    /// runs out of time goes straight on, rather than waiting for the
+    /// BSP to order the same process again.
+    keep: AtomicBool,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -182,6 +186,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         user_ss: AtomicU64::new(0),
         flush: UnsafeCell::new(None),
         flushed_ok: AtomicBool::new(false),
+        keep: AtomicBool::new(false),
     }
 }; MAX_APS];
 
@@ -471,9 +476,11 @@ fn back(mailbox: &Mailbox, kind: u8) -> ! {
     unsafe { crate::user_app::resume(*mailbox.resume.get()) }
 }
 
-/// The trap entries' Rust half: INT 0x80 or the timer from CPL3.
+/// The trap entries' Rust half: INT 0x80, the timer or the recall IPI
+/// from CPL3. It returns only for a timer interrupt in a slice the BSP
+/// lets go on: the timer stub then resumes the program where it was.
 #[unsafe(no_mangle)]
-extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) -> ! {
+extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     let Some(slot) = this_slot() else { crate::halt_forever() };
     let mailbox = &MAILBOXES[slot];
     // SAFETY: the entry passes the frame it pushed on this AP's RSP0 stack.
@@ -485,6 +492,16 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) -> 
     if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
         // Only CPL3 code runs with interrupts on here.
         crate::halt_forever();
+    }
+    // Nothing waits for this AP and the BSP has not called the slice
+    // back: the same program goes on with a fresh slice, on the same root
+    // and ticket. The BSP clears `keep` before it needs the AP between
+    // slices, and a recall still ends this slice.
+    if entry == ENTRY_TIMER && mailbox.keep.load(Ordering::Acquire) && mailbox.state.load(Ordering::Acquire) == GO {
+        // SAFETY: AP-only field, set once before this AP went online.
+        let per_tick = unsafe { *mailbox.per_tick.get() };
+        write(INITIAL_COUNT, per_tick.saturating_mul(SLICE_TICKS as u32));
+        return;
     }
     // SAFETY: the AP owns the frame until it says done.
     unsafe { (*mailbox.frame.get()).write(*frame) };
@@ -539,10 +556,16 @@ global_asm!(
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "mov rdi, rsp",
     "mov esi, 1",
+    // RBX is callee-saved and its program value is on the stack: it keeps
+    // the frame's address across the call, for the way straight back.
+    "mov rbx, rsp",
     "and rsp, -16",
     "cld",
     "call wolfos_ap_desktop_trap",
-    "ud2",
+    "mov rsp, rbx",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "iretq",
     ".size wolfos_ap_desktop_timer, .-wolfos_ap_desktop_timer",
     ".global wolfos_ap_desktop_recall",
     ".type wolfos_ap_desktop_recall, @function",
@@ -688,6 +711,14 @@ fn icr_idle() -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// Let the slice on AP `cpu` go straight on when its time runs out
+/// (`on`), or come back to the BSP then.
+pub fn keep(cpu: usize, on: bool) {
+    if let Some(m) = mailbox(cpu) {
+        m.keep.store(on, Ordering::Release);
+    }
 }
 
 /// Let a loaded slice run, or take it back.
