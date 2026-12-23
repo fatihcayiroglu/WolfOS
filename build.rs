@@ -20,7 +20,7 @@ fn desktop_apps() {
     fs::create_dir_all(&path).expect("make OUT_DIR");
     println!("cargo:rerun-if-changed=user/hello.ld");
     println!("cargo:rerun-if-changed=user/sdk/wolfos.inc");
-    for name in ["hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"] {
+    for name in ["hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping", "simd"] {
         let source = format!("user/apps/{name}.S");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));

@@ -277,6 +277,9 @@ mod wolf_editor;
 // Ring 3 applications started from WolfShell (ADR-0340).
 #[cfg(wolfos_desktop)]
 mod user_app;
+// Each desktop program's own x87, SSE and AVX registers (ADR-0369).
+#[cfg(any(test, wolfos_desktop))]
+mod fpu_state;
 // The file calls desktop programs make (ADR-0343).
 #[cfg(wolfos_desktop)]
 mod app_files;

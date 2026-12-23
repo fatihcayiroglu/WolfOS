@@ -1,0 +1,109 @@
+"""The SMP smoke's log checks (ADR-0363 to ADR-0369), on made-up logs."""
+import unittest
+
+from qemu_desktop_smp_smoke import check, plan, simd_move, typed
+
+
+def log(cpus: int, *, fpu: str = "xsave_avx", simd_exit: int = 0, recall: bool = True,
+        pinned_end: int = 2, spread: bool = True, leak: bool = False, round_ok: bool = True,
+        simd_moved: bool = True) -> list[str]:
+    spins, pinned = plan(cpus)
+    rows = [f"WOLFOS_SMP_DESKTOP_PREPARED ok={int(cpus > 1)} cpus={cpus} aps={cpus - 1}",
+            f"WOLFOS_APP_FPU mode={fpu} xcr0=0x7 bytes=832"]
+    rows += [f"WOLFOS_SMP_DESKTOP_AP cpu={c} online=1" for c in range(1, cpus)]
+    home = {}
+    for pid in range(1, spins + 1):
+        rows.append(f"WOLFOS_APP_SPAWN name=spin pid={pid} frames=7")
+        home[pid] = (pid if spread else 1) if cpus > 1 else 0
+    for pid in (spins + 1, spins + 2):
+        rows.append(f"WOLFOS_APP_SPAWN name=simd pid={pid} frames=7")
+    moved = simd_move(cpus)
+    if moved:
+        rows.append(f"WOLFOS_APP_AFFINITY pid={moved[0]} mask=0x1")
+    if pinned:
+        rows.append("WOLFOS_APP_AFFINITY pid=1 mask=0x4")
+        if home[1] != 2:
+            rows.append(f"WOLFOS_APP_MIGRATE pid=1 from={home[1]} to={pinned_end}")
+    for pid in (spins + 1, spins + 2):
+        if moved and pid == moved[0] and simd_moved:
+            rows.append(f"WOLFOS_APP_CPU name=simd pid={pid} cpu=0 ran={1 | 1 << (cpus - 1):#x} slices=26 migrations=1")
+            rows.append(f"WOLFOS_APP_SHOOTDOWN pid={pid} targets={1 | 1 << (cpus - 1):#x} acked={1 | 1 << (cpus - 1):#x}")
+        else:
+            rows.append(f"WOLFOS_APP_CPU name=simd pid={pid} cpu=0 ran=0x1 slices=26 migrations=0")
+        rows.append(f"WOLFOS_APP_EXIT name=simd pid={pid} exit={simd_exit} cpl3=1 own_cr3=1 preemptive=1 "
+                    "syscalls=26 ticks=40 frames_freed=7 pmm_no_leak=1")
+    for pid in range(1, spins + 1):
+        cpu = pinned_end if pinned and pid == 1 else home[pid]
+        ran = 1 << cpu | (1 << home[pid])
+        if cpu and recall:
+            rows.append(f"WOLFOS_APP_RECALL pid={pid} cpu={cpu} why=kill")
+            rows.append(f"WOLFOS_APP_RECALLED pid={pid} cpu={cpu}")
+        rows.append(f"WOLFOS_APP_CPU name=spin pid={pid} cpu={cpu} ran={ran:#x} slices=9 migrations={int(ran != 1 << cpu)}")
+        if bin(ran).count("1") > 1:
+            acked = ran if round_ok else 1 << cpu
+            rows.append(f"WOLFOS_APP_SHOOTDOWN pid={pid} targets={ran:#x} acked={acked:#x}")
+        rows.append(f"WOLFOS_APP_EXIT name=spin pid={pid} exit=-9 cpl3=1 own_cr3=1 preemptive=1 "
+                    f"syscalls=0 ticks=99 frames_freed=7 pmm_no_leak={int(not leak)}")
+    return rows
+
+
+class SmpSmokeTests(unittest.TestCase):
+    def test_every_cpu_count_passes_when_the_log_shows_it_all(self):
+        for cpus in (1, 2, 4, 8, 16):
+            with self.subTest(cpus=cpus):
+                self.assertIn(f"{cpus} CPUs", check(log(cpus), cpus, "xsave_avx"))
+
+    def test_spins_and_pinning_follow_the_cpu_count(self):
+        self.assertEqual(plan(1), (1, False))
+        self.assertEqual(plan(2), (1, False))
+        self.assertEqual(plan(4), (3, True))
+        self.assertEqual(plan(16), (5, True))
+
+    def test_simd_that_saw_another_programs_registers_fails(self):
+        with self.assertRaisesRegex(ValueError, "not initial"):
+            check(log(4, simd_exit=3), 4, None)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            check(log(4, simd_exit=4), 4, None)
+
+    def test_a_kill_on_an_ap_needs_a_recall_taken_there(self):
+        with self.assertRaisesRegex(ValueError, "without a recall"):
+            check(log(4, recall=False), 4, None)
+
+    def test_the_fpu_mode_is_the_one_the_cpu_model_gives(self):
+        with self.assertRaisesRegex(ValueError, "FPU mode fxsr"):
+            check(log(2, fpu="fxsr"), 2, "xsave_avx")
+        self.assertIn("FPU fxsr", check(log(2, fpu="fxsr"), 2, "fxsr"))
+
+    def test_the_first_simd_must_move_from_an_ap_to_the_bsp(self):
+        self.assertIn("moved to the BSP in mid-run", check(log(4), 4, None))
+        with self.assertRaisesRegex(ValueError, "did not move from an AP"):
+            check(log(4, simd_moved=False), 4, None)
+        self.assertIsNone(simd_move(1))
+
+    def test_the_pinned_spin_ends_on_its_cpu(self):
+        with self.assertRaisesRegex(ValueError, "pinned spin ended on CPU 3"):
+            check(log(4, pinned_end=3), 4, None)
+
+    def test_spins_must_spread_over_the_aps(self):
+        with self.assertRaisesRegex(ValueError, "ran on APs"):
+            check(log(8, spread=False), 8, None)
+
+    def test_leaks_and_missing_acknowledgements_fail(self):
+        with self.assertRaisesRegex(ValueError, "left frames"):
+            check(log(4, leak=True), 4, None)
+        with self.assertRaisesRegex(ValueError, "TLB round"):
+            check(log(4, round_ok=False), 4, None)
+
+    def test_missing_aps_fail(self):
+        rows = [r for r in log(8) if r != "WOLFOS_SMP_DESKTOP_AP cpu=7 online=1"]
+        with self.assertRaisesRegex(ValueError, "APs online"):
+            check(rows, 8, None)
+
+    def test_typing_uses_the_us_layout(self):
+        self.assertEqual(typed("run spin &"), ["r", "u", "n", "spc", "s", "p", "i", "n", "spc", "shift-7", "ret"])
+        with self.assertRaises(ValueError):
+            typed("a|b")
+
+
+if __name__ == "__main__":
+    unittest.main()

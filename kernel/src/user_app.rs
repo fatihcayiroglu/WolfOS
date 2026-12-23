@@ -39,6 +39,7 @@ use x86_64::{
 };
 
 use crate::{
+    fpu_state,
     address_space_retirement::{Phase, Ticket},
     ap_desktop, app_files, ipc_ports, shared_memory, smp_balance, user_heap, win_calls,
     tlb_shootdown::{Round, ShootdownBarrier},
@@ -57,7 +58,7 @@ use crate::{
 };
 
 /// The programs the shell can start: name and a few words about it.
-pub static PROGRAMS: [(&str, &str); 17] = [
+pub static PROGRAMS: [(&str, &str); 18] = [
     ("hello", "prints a greeting from Ring 3"),
     ("fault", "reads kernel memory and is stopped"),
     ("count", "counts to 5, sleeping between lines"),
@@ -75,10 +76,11 @@ pub static PROGRAMS: [(&str, &str); 17] = [
     ("board", "shares a page with whoever asks (C)"),
     ("peek", "reads board's page, read-only (Rust)"),
     ("cube", "a textured cube turning in 3D (Rust)"),
+    ("simd", "checks its SSE and AVX registers stay its own"),
 ];
 
 /// Their ELF images, in the same order.
-static IMAGES: [&[u8]; 17] = [
+static IMAGES: [&[u8]; 18] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-hello.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-fault.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-count.elf")),
@@ -96,6 +98,7 @@ static IMAGES: [&[u8]; 17] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-board.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-peek.elf")),
     include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-cube.elf")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/wolfos-app-simd.elf")),
 ];
 
 /// Processes that can exist at once (ADR-0352): seven frames each at
@@ -280,6 +283,8 @@ struct Proc {
     /// Ended after running on more than one CPU: its owner keeps every
     /// frame until each of them acknowledges this round (ADR-0361).
     retiring: Option<Retiring>,
+    /// Its x87, SSE and AVX registers between slices (ADR-0369).
+    fpu: fpu_state::Area,
 }
 
 /// A retirement TLB round in progress: the barrier the CPUs acknowledge in
@@ -542,6 +547,19 @@ fn source_owner() -> &'static mut PmmSource {
 /// Start the 100 Hz PIT that ends each time slice. The caller unmasks
 /// IRQ0 once the IDT holds `irq0_address`.
 pub fn start_clock() {
+    // Program registers are set up before the clock starts: each AP waits
+    // for the first tick, then sets up the same mode (ADR-0369).
+    let mode = fpu_state::setup_bsp();
+    let (xcr0, bytes) = match mode {
+        fpu_state::Mode::Xsave { xcr0, bytes } => (xcr0, bytes),
+        fpu_state::Mode::Fxsr => (0, 512),
+        fpu_state::Mode::Off => (0, 0),
+    };
+    let name = match mode {
+        fpu_state::Mode::Xsave { xcr0, .. } if xcr0 & fpu_state::XCR0_AVX != 0 => "xsave_avx",
+        other => other.name(),
+    };
+    crate::serial::write_fmt(format_args!("WOLFOS_APP_FPU mode={name} xcr0={xcr0:#x} bytes={bytes}\n"));
     legacy_pit::set(legacy_pit::MODE2_RATE, legacy_pit::divisor(TICK_HZ));
 }
 
@@ -809,6 +827,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         hold_until: 0,
         moved_at: 0,
         retiring: None,
+        fpu: fpu_state::Area::initial(),
     })
 }
 
@@ -896,12 +915,20 @@ pub fn step() -> bool {
         let _ = owner.acknowledge_quiescent(ticket, boot);
         return end(index, Exit::BadFrame);
     }
+    // Its own registers, never the last program's (ADR-0369).
+    if let Some(proc) = t.slots[index].as_ref() {
+        fpu_state::restore(&proc.fpu);
+    }
     RUNNING.store(true, Ordering::Release);
     // SAFETY: the frame passed the Ring 3 entry contract at launch or was
     // saved from this process's own CPL3 trap; every way back loads the
     // boot CR3 and resumes here through wolfos_app_resume.
     unsafe { wolfos_app_enter(&frame, &raw mut t.resume) };
     compiler_fence(Ordering::SeqCst);
+    // The kernel is soft-float: the registers still hold the program's.
+    if let Some(proc) = table().slots[index].as_mut() {
+        fpu_state::save(&mut proc.fpu);
+    }
     // A CPL3 trap leaves SS null and may clear DS/ES: load them again.
     // SAFETY: KERNEL_DATA is the boot GDT's kernel data descriptor.
     unsafe {
@@ -1261,7 +1288,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     };
     proc.info.state = State::Ready;
     proc.info.slices += 1;
-    if ap_desktop::order(cpu, proc.root, &proc.frame) {
+    if ap_desktop::order(cpu, proc.root, &proc.frame, &proc.fpu) {
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
         t.ap_recalled[slot] = false;
         true
@@ -1289,12 +1316,14 @@ fn user_frame(t: &Table, frame: &UserSyscallFrame) -> bool {
 fn done_on_ap(cpu: usize) -> Option<usize> {
     let t = table();
     let slot = cpu - 1;
-    let (trap, mut frame) = ap_desktop::collect(cpu)?;
+    let mut fpu = fpu_state::Area::initial();
+    let (trap, mut frame) = ap_desktop::collect(cpu, &mut fpu)?;
     let (index, ticket, since) = t.ap_current[slot].take()?;
     let boot = t.boot_cr3;
     let back = ap_desktop::reported_cr3(cpu);
     let user_ok = user_frame(t, &frame);
     let proc = t.slots[index].as_mut()?;
+    proc.fpu = fpu;
     // The ticks the AP spent at CPL3 for it, not the time to serve it.
     proc.info.ticks += ap_desktop::busy_ticks(cpu).saturating_sub(since);
     let quiet = proc.owner.as_mut().is_some_and(|owner| back == boot && owner.acknowledge_quiescent(ticket, back).is_ok());
@@ -1556,7 +1585,7 @@ pub fn smp_report() -> crate::desktop_shell::SmpReport {
             rounds: t.stats.rounds,
             acks: t.stats.acks,
             tlb: "flush",
-            fpu: "none",
+            fpu: fpu_state::mode().map_or("off", fpu_state::Mode::name),
         }
     })
 }

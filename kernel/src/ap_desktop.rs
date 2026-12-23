@@ -159,6 +159,9 @@ struct Mailbox {
     /// runs out of time goes straight on, rather than waiting for the
     /// BSP to order the same process again.
     keep: AtomicBool,
+    /// The program's x87, SSE and AVX registers, handed over like `frame`
+    /// (ADR-0369).
+    fpu: UnsafeCell<crate::fpu_state::Area>,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -187,6 +190,7 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         flush: UnsafeCell::new(None),
         flushed_ok: AtomicBool::new(false),
         keep: AtomicBool::new(false),
+        fpu: UnsafeCell::new(crate::fpu_state::Area::initial()),
     }
 }; MAX_APS];
 
@@ -336,6 +340,10 @@ pub fn secondary(index: usize) {
         core::hint::spin_loop();
     }
     let Some(per_tick) = calibrate() else { return };
+    // Programs' registers are kept the BSP's way, or this AP runs none.
+    if !crate::fpu_state::setup_ap() {
+        return;
+    }
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
     mailbox.online.store(true, Ordering::Release);
@@ -414,6 +422,8 @@ fn slice(mailbox: &Mailbox) {
     }
     // SAFETY: the BSP wrote the frame before ORDERED and waits for DONE.
     let frame = unsafe { (*mailbox.frame.get()).assume_init() };
+    // SAFETY: as the frame: the BSP wrote it before ORDERED.
+    crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
     mailbox.busy.store(true, Ordering::Relaxed);
     write(INITIAL_COUNT, 0);
     write(LVT_TIMER, u32::from(TIMER_VECTOR));
@@ -421,6 +431,9 @@ fn slice(mailbox: &Mailbox) {
     // SAFETY: the frame passed the BSP's checks; every way back loads the
     // boot root and resumes here through wolfos_app_resume.
     unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
+    // The kernel is soft-float: the registers are still the program's.
+    // SAFETY: the AP owns the area until it says done.
+    crate::fpu_state::save(unsafe { &mut *mailbox.fpu.get() });
     mailbox.busy.store(false, Ordering::Relaxed);
     write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
     write(INITIAL_COUNT, 0);
@@ -626,13 +639,16 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
     }
-    // SAFETY: the mailbox is idle: the BSP owns the frame.
-    unsafe { (*m.frame.get()).write(*frame) };
+    // SAFETY: the mailbox is idle: the BSP owns the frame and the area.
+    unsafe {
+        (*m.frame.get()).write(*frame);
+        *m.fpu.get() = *fpu;
+    }
     m.root.store(root, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     m.state.store(ORDERED, Ordering::Release);
@@ -730,13 +746,17 @@ pub fn release(cpu: usize, run: bool) {
     }
 }
 
-/// A done slice: why it ended and the program's registers; the mailbox
-/// is idle again.
-pub fn collect(cpu: usize) -> Option<(Trap, UserSyscallFrame)> {
+/// A done slice: why it ended and the program's registers, with its
+/// x87, SSE and AVX registers copied into `fpu`; the mailbox is idle
+/// again.
+pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, UserSyscallFrame)> {
     let m = mailbox(cpu)?;
     if m.state.load(Ordering::Acquire) != DONE {
         return None;
     }
+    // SAFETY: the AP said done: the BSP owns the area again. A refused
+    // slice never loaded it, so it is still the one ordered.
+    *fpu = unsafe { *m.fpu.get() };
     // SAFETY: the AP said done: the BSP owns the frame again.
     // A zeroed frame is a valid one: it holds only integers.
     let frame = unsafe { (*m.frame.get()).assume_init() };
