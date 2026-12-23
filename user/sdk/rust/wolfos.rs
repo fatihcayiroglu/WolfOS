@@ -6,8 +6,9 @@
 //! and calls `entry!(main)`. Build both for `x86_64-unknown-none` with
 //! `-C code-model=small -C relocation-model=static -C panic=abort` and
 //! link with `user/sdk/c/wolfos.ld` (build.rs does). That target uses no
-//! floating point or vector registers, which the kernel does not keep for
-//! a program.
+//! floating point or vector registers; since ADR-0369 the kernel keeps
+//! each program's x87, SSE and (where enabled) AVX registers across its
+//! slices, so a program built for them would keep its values too.
 
 #![no_std]
 

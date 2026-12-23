@@ -208,8 +208,9 @@ fn link_movable(
 }
 
 /// Flags every C program and the C runtime are built with (ADR-0353):
-/// freestanding, no floating point or vector registers (the kernel does
-/// not keep them for a program), no hidden calls back into a libc; and
+/// freestanding, no floating point or vector registers (the kernel keeps
+/// them per program since ADR-0369, but the SDK does not use them yet), no
+/// hidden calls back into a libc; and
 /// position independent, every reference RIP-relative (ADR-0358).
 const C_FLAGS: &[&str] = &[
     "-std=c11", "-Os", "-ffreestanding", "-fno-builtin", "-fPIE", "-fvisibility=hidden",
