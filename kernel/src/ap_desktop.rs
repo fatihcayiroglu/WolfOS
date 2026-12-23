@@ -49,9 +49,10 @@ use crate::{
 /// belongs to: the BSP's until it says FLUSH, the AP's until FLUSHED.
 type FlushRequest = Option<(*mut ShootdownBarrier<CPUS>, Round)>;
 
-/// Application processors the desktop uses at most.
-pub const MAX_APS: usize = 3;
-/// CPUs a process may be placed on: the BSP (0) and the APs (1 to 3).
+/// Application processors the desktop uses at most: with the BSP, sixteen
+/// CPUs (ADR-0363). Further APs stay parked as before.
+pub const MAX_APS: usize = 15;
+/// CPUs a process may be placed on: the BSP (0) and the APs (1 to 15).
 pub const CPUS: usize = MAX_APS + 1;
 
 // WolfMonitor shows exactly these processors.
@@ -158,6 +159,13 @@ struct Mailbox {
     /// runs out of time goes straight on, rather than waiting for the
     /// BSP to order the same process again.
     keep: AtomicBool,
+    /// The program's x87, SSE and AVX registers, handed over like `frame`
+    /// (ADR-0369).
+    fpu: UnsafeCell<crate::fpu_state::Area>,
+    /// The AP's heartbeat (ADR-0367): it counts in its idle loop, while
+    /// it waits for a slice to be let run, and at each slice and clock
+    /// interrupt.
+    beat: AtomicU64,
 }
 
 // SAFETY: the UnsafeCell fields are handed over by `state` (see the module
@@ -186,6 +194,8 @@ static MAILBOXES: [Mailbox; MAX_APS] = [const {
         flush: UnsafeCell::new(None),
         flushed_ok: AtomicBool::new(false),
         keep: AtomicBool::new(false),
+        fpu: UnsafeCell::new(crate::fpu_state::Area::initial()),
+        beat: AtomicU64::new(0),
     }
 }; MAX_APS];
 
@@ -194,6 +204,7 @@ static SLOT_OF: [AtomicUsize; MAX_BOOT_CPUS] = [const { AtomicUsize::new(0) }; M
 static PREPARED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicU64 = AtomicU64::new(0);
 static BOOT_CR3: AtomicU64 = AtomicU64::new(0);
+static PRESENT: AtomicUsize = AtomicUsize::new(0);
 static BSP_BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
 static ALL_TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -261,8 +272,15 @@ pub fn prepare_bsp(hhdm: u64, bsp_id: u32, entries: &[&Entry], cpus: &[&MpInfo])
         next += 1;
     }
     BOOT_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
+    PRESENT.store(cpus.len(), Ordering::Relaxed);
     PREPARED.store(true, Ordering::Release);
     true
+}
+
+/// How many CPUs the bootloader reported, the BSP included: 1 until
+/// `prepare_bsp` succeeds.
+pub fn present() -> usize {
+    PRESENT.load(Ordering::Relaxed).max(1)
 }
 
 /// How many APs were given mailboxes: 0 until `prepare_bsp` succeeds.
@@ -327,10 +345,16 @@ pub fn secondary(index: usize) {
         core::hint::spin_loop();
     }
     let Some(per_tick) = calibrate() else { return };
+    // Programs' registers and identifiers are kept the BSP's way, or this
+    // AP runs none.
+    if !crate::fpu_state::setup_ap() || !crate::pcid::setup_ap() {
+        return;
+    }
     // SAFETY: AP-only field, written before `online` publishes this AP.
     unsafe { *mailbox.per_tick.get() = per_tick };
     mailbox.online.store(true, Ordering::Release);
     loop {
+        mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
             ORDERED => slice(mailbox),
             FLUSH => flush(mailbox, cpu_of(slot)),
@@ -393,6 +417,7 @@ fn slice(mailbox: &Mailbox) {
     mailbox.cr3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
     mailbox.state.store(LOADED, Ordering::Release);
     loop {
+        mailbox.beat.fetch_add(1, Ordering::Relaxed);
         match mailbox.state.load(Ordering::Acquire) {
             GO => break,
             ABORT => {
@@ -405,6 +430,8 @@ fn slice(mailbox: &Mailbox) {
     }
     // SAFETY: the BSP wrote the frame before ORDERED and waits for DONE.
     let frame = unsafe { (*mailbox.frame.get()).assume_init() };
+    // SAFETY: as the frame: the BSP wrote it before ORDERED.
+    crate::fpu_state::restore(unsafe { &*mailbox.fpu.get() });
     mailbox.busy.store(true, Ordering::Relaxed);
     write(INITIAL_COUNT, 0);
     write(LVT_TIMER, u32::from(TIMER_VECTOR));
@@ -412,6 +439,9 @@ fn slice(mailbox: &Mailbox) {
     // SAFETY: the frame passed the BSP's checks; every way back loads the
     // boot root and resumes here through wolfos_app_resume.
     unsafe { crate::user_app::enter(&frame, mailbox.resume.get()) };
+    // The kernel is soft-float: the registers are still the program's.
+    // SAFETY: the AP owns the area until it says done.
+    crate::fpu_state::save(unsafe { &mut *mailbox.fpu.get() });
     mailbox.busy.store(false, Ordering::Relaxed);
     write(LVT_TIMER, MASKED | u32::from(TIMER_VECTOR));
     write(INITIAL_COUNT, 0);
@@ -421,20 +451,20 @@ fn slice(mailbox: &Mailbox) {
 }
 
 /// Acknowledge the retirement round the BSP published, as CPU `cpu`, after
-/// a local flush: this AP is on the boot root between slices, and writing
-/// CR3 again drops every non-global translation it holds (PCID is off).
+/// a local flush of every non-global translation of every identifier
+/// (ADR-0368): this AP is on the boot root between slices.
 fn flush(mailbox: &Mailbox, cpu: usize) {
     // SAFETY: the BSP wrote the request before FLUSH and does not touch it,
     // or the barrier it names, until FLUSHED.
     let request = unsafe { (*mailbox.flush.get()).take() };
     let boot = BOOT_CR3.load(Ordering::Relaxed);
-    let (root, flags) = Cr3::read();
+    let (root, _) = Cr3::read();
     let mut ok = false;
     if let Some((barrier, round)) = request {
         if root.start_address().as_u64() == boot {
-            // SAFETY: the boot root maps the whole kernel; rewriting it is
-            // the local flush.
-            unsafe { Cr3::write(root, flags) };
+            // The local flush: every identifier's translations (ADR-0368),
+            // or a reload of the boot root without PCID.
+            crate::pcid::flush_all();
             // SAFETY: this code runs on AP `cpu`, after observing this
             // round and the flush above; the BSP holds off the barrier.
             ok = unsafe { (*barrier).acknowledge_after_local_flush(round, cpu) }.is_ok();
@@ -480,6 +510,19 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) {
     if entry != ENTRY_INT80 {
         write(EOI, 0);
     }
+    // The stall test (ADR-0367): AP 2 stops answering at its twentieth
+    // trap from CPL3, with interrupts off, as a CPU that hangs while it
+    // holds a program.
+    #[cfg(feature = "desktop-ap-stall")]
+    {
+        static TRAPS: AtomicU32 = AtomicU32::new(0);
+        if slot == 1 && TRAPS.fetch_add(1, Ordering::Relaxed) >= 20 {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    mailbox.beat.fetch_add(1, Ordering::Relaxed);
     if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
         // Only CPL3 code runs with interrupts on here.
         crate::halt_forever();
@@ -617,13 +660,16 @@ pub fn state(cpu: usize) -> u8 {
 
 /// Order a slice of the process with `root` and registers `frame` on `cpu`.
 /// The mailbox must be idle.
-pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame) -> bool {
+pub fn order(cpu: usize, root: u64, frame: &UserSyscallFrame, fpu: &crate::fpu_state::Area) -> bool {
     let Some(m) = mailbox(cpu) else { return false };
     if m.state.load(Ordering::Acquire) != IDLE {
         return false;
     }
-    // SAFETY: the mailbox is idle: the BSP owns the frame.
-    unsafe { (*m.frame.get()).write(*frame) };
+    // SAFETY: the mailbox is idle: the BSP owns the frame and the area.
+    unsafe {
+        (*m.frame.get()).write(*frame);
+        *m.fpu.get() = *fpu;
+    }
     m.root.store(root, Ordering::Relaxed);
     m.kind.store(0, Ordering::Relaxed);
     m.state.store(ORDERED, Ordering::Release);
@@ -704,6 +750,11 @@ fn icr_idle() -> bool {
     false
 }
 
+/// AP `cpu`'s heartbeat so far (ADR-0367).
+pub fn beat(cpu: usize) -> u64 {
+    mailbox(cpu).map_or(0, |m| m.beat.load(Ordering::Relaxed))
+}
+
 /// Let the slice on AP `cpu` go straight on when its time runs out
 /// (`on`), or come back to the BSP then.
 pub fn keep(cpu: usize, on: bool) {
@@ -721,13 +772,17 @@ pub fn release(cpu: usize, run: bool) {
     }
 }
 
-/// A done slice: why it ended and the program's registers; the mailbox
-/// is idle again.
-pub fn collect(cpu: usize) -> Option<(Trap, UserSyscallFrame)> {
+/// A done slice: why it ended and the program's registers, with its
+/// x87, SSE and AVX registers copied into `fpu`; the mailbox is idle
+/// again.
+pub fn collect(cpu: usize, fpu: &mut crate::fpu_state::Area) -> Option<(Trap, UserSyscallFrame)> {
     let m = mailbox(cpu)?;
     if m.state.load(Ordering::Acquire) != DONE {
         return None;
     }
+    // SAFETY: the AP said done: the BSP owns the area again. A refused
+    // slice never loaded it, so it is still the one ordered.
+    *fpu = unsafe { *m.fpu.get() };
     // SAFETY: the AP said done: the BSP owns the frame again.
     // A zeroed frame is a valid one: it holds only integers.
     let frame = unsafe { (*m.frame.get()).assume_init() };

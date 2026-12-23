@@ -13,7 +13,7 @@
 //! stores inside bounds checked once at the start.
 
 use crate::desktop_cursor as cursor;
-use crate::desktop_shell::{Action, CoreTicks, Facts, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
+use crate::desktop_shell::{Action, CoreState, CoreTicks, Facts, SmpReport, KeyLayout, ProcInfo, ProcState, Processes, RunEnd, Volume};
 use crate::ps2_set1_hid::Set1;
 use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
@@ -104,6 +104,7 @@ fn info(info: &user_app::Info) -> ProcInfo {
             user_app::Exit::Fault { vector, rip, .. } => RunEnd::Fault { vector, rip },
             user_app::Exit::Killed => RunEnd::Killed,
             user_app::Exit::BadFrame => RunEnd::BadFrame,
+            user_app::Exit::CpuLost => RunEnd::CpuLost,
         }),
     };
     let frames = if matches!(info.state, user_app::State::Ended(_)) { info.freed } else { info.frames };
@@ -115,6 +116,9 @@ fn info(info: &user_app::Info) -> ProcInfo {
         syscalls: info.syscalls,
         frames,
         priority: info.priority,
+        cpu: info.cpu,
+        affinity: info.affinity,
+        migrations: info.migrations,
     }
 }
 
@@ -253,6 +257,29 @@ impl Processes for KernelProcs {
         let (clock, busy) = ap_desktop::usage();
         Some(CoreTicks { clock, busy })
     }
+    fn set_affinity(&mut self, pid: u64, mask: u64) -> Result<(), &'static str> {
+        user_app::set_affinity(pid, mask).map_err(user_app::Error::reason)?;
+        serial::write_fmt(format_args!("WOLFOS_APP_AFFINITY pid={pid} mask={mask:#x}\n"));
+        Ok(())
+    }
+    fn smp(&mut self) -> Option<SmpReport> {
+        Some(user_app::smp_report())
+    }
+}
+
+/// The processor report on serial, after the shell's `smp` (ADR-0366).
+fn log_smp() {
+    let report = user_app::smp_report();
+    serial::write_fmt(format_args!(
+        "WOLFOS_SMP_REPORT moves={} recalls={} rounds={} acks={} tlb={} warm={} cold={} fpu={}\n",
+        report.moves, report.recalls, report.rounds, report.acks, report.tlb, report.warm, report.cold, report.fpu,
+    ));
+    for (cpu, core) in report.cores.iter().enumerate().filter(|(_, c)| c.state != CoreState::Absent) {
+        serial::write_fmt(format_args!(
+            "WOLFOS_SMP_CORE cpu={cpu} state={} queue={} busy={} waiting={}\n",
+            core.state.name(), core.runnable, core.busy, core.waiting,
+        ));
+    }
 }
 
 /// Show what processes wrote and how ended ones ended, and log the ends.
@@ -359,6 +386,8 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                 let exit = match p.state {
                     user_app::State::Ended(user_app::Exit::Status(status)) => status as i64,
                     user_app::State::Ended(user_app::Exit::Killed) => -9,
+                    // Its CPU stopped answering (ADR-0367).
+                    user_app::State::Ended(user_app::Exit::CpuLost) => -2,
                     _ => -1,
                 };
                 // Where it ran (ADR-0360, ADR-0361): its last processor,
@@ -851,6 +880,9 @@ pub fn run(boot: Boot) -> ! {
                             shown.show_rect(screen, repaint);
                             if let Some(name) = ran {
                                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                                if name == "smp" {
+                                    log_smp();
+                                }
                             }
                             act(action, &boot, &packets);
                         }

@@ -62,7 +62,7 @@ fn publish(topology: InterruptTopology, units: [Option<VerifiedIoApic>; MAX_IO_A
 }
 
 /// The verified, ready I/O APIC topology, if boot discovery produced one.
-#[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "ioapic-ap-irq-smoke")), allow(dead_code))]
+#[cfg(any(test, feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "ioapic-ap-irq-smoke"))]
 pub fn verified_topology() -> Option<(InterruptTopology, [Option<VerifiedIoApic>; MAX_IO_APICS])> {
     if !VERIFIED.published.load(Ordering::Acquire) {
         return None;
@@ -98,7 +98,7 @@ impl Window {
     }
 
     /// Select `register` through IOREGSEL and write it through IOWIN.
-    #[cfg_attr(not(any(feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "ioapic-ap-irq-smoke")), allow(dead_code))]
+    #[cfg(any(test, feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "ioapic-ap-irq-smoke"))]
     pub(crate) fn write(&mut self, register: u32, value: u32) {
         // SAFETY: as for `read`.
         unsafe {

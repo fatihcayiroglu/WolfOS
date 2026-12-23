@@ -185,7 +185,7 @@ pub struct HpetTable {
     pub minimum_tick: u16,
 }
 
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+#[cfg(any(test, feature = "hpet-ap-timer-smoke"))]
 impl HpetTable {
     pub fn comparators(&self) -> u8 {
         ((self.block_id >> 8) & 0x1f) as u8 + 1
@@ -227,7 +227,7 @@ fn decode_hpet(table: &Sdt<'_>) -> Result<HpetFields, TableError> {
 /// Address space ID of system memory in a Generic Address Structure.
 const GAS_SYSTEM_MEMORY: u8 = 0;
 
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
+#[cfg(any(test, feature = "hpet-ap-timer-smoke"))]
 /// Parse the HPET table. The register window must be in system memory
 /// space (an HPET is never in I/O space), non-zero, page aligned so it can
 /// be mapped alone, and inside the 52-bit physical address space; the block
@@ -349,10 +349,7 @@ impl MadtSummary {
     /// or lists two for `irq`, so the route cannot be known.
     // Read by the AMD-Vi (ADR-0188) and VT-d (ADR-0190) smokes and the
     // host tests.
-    #[cfg_attr(
-        not(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")),
-        allow(dead_code)
-    )]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke"))]
     pub fn isa_irq_route(&self, irq: u8) -> Option<(u32, u16)> {
         if self.isa_overrides_incomplete || irq >= 16 {
             return None;
@@ -378,10 +375,7 @@ impl MadtSummary {
     /// below `gsi`, or two start at the same GSI.
     // Read by the AMD-Vi (ADR-0188) and VT-d (ADR-0190) smokes and the
     // host tests.
-    #[cfg_attr(
-        not(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")),
-        allow(dead_code)
-    )]
+    #[cfg(any(test, feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke"))]
     pub fn io_apic_for_gsi(&self, gsi: u32) -> Option<(usize, u8, u64, u32)> {
         let bases = self.io_apic_bases()?;
         let firsts = &self.io_apic_gsi_bases[..bases.len()];
@@ -1143,12 +1137,14 @@ pub fn dmar_units<'a>(table: &Sdt<'a>) -> Result<DmarUnitIter<'a>, TableError> {
 }
 
 /// I/O APIC device scopes kept from one DMAR.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const MAX_DMAR_IOAPIC_SCOPES: usize = 16;
 
 /// Where a DMAR places one I/O APIC (ADR-0190): the remapping unit
 /// that serves it and the source-id its interrupt requests carry
 /// (bus << 8 | device << 3 | function), as Linux v6.12
 /// `ir_parse_one_ioapic_scope` and `set_ioapic_sid` read it.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmarIoApicSource {
     pub segment: u16,
@@ -1157,6 +1153,7 @@ pub struct DmarIoApicSource {
 }
 
 /// Why no source-id could be given for an I/O APIC.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmarIoApicError {
     /// The DMAR listed more I/O APIC scopes than were kept, so a
@@ -1172,6 +1169,7 @@ pub enum DmarIoApicError {
     BridgedPath,
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DmarIoApicScope {
     enumeration_id: u8,
@@ -1180,6 +1178,7 @@ struct DmarIoApicScope {
 }
 
 /// Every I/O APIC device scope (type 3) of a DMAR, in table order.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmarIoApicScopes {
     scopes: [Option<DmarIoApicScope>; MAX_DMAR_IOAPIC_SCOPES],
@@ -1189,6 +1188,7 @@ pub struct DmarIoApicScopes {
 
 /// ACPI DMAR device scope type 3 (Linux v6.12 `actbl1.h`
 /// `ACPI_DMAR_SCOPE_TYPE_IOAPIC`).
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const DMAR_SCOPE_TYPE_IOAPIC: u8 = 3;
 
 /// Collect the I/O APIC scopes of every DRHD (ADR-0190). The scope's
@@ -1197,7 +1197,7 @@ const DMAR_SCOPE_TYPE_IOAPIC: u8 = 3;
 /// (QEMU 8.2.2 `build_dmar_q35`: bus 0xff, device 0, function 0 for
 /// `Q35_PSEUDO_DEVFN_IOAPIC`). A malformed scope fails the whole table.
 // Read by the VT-d smoke (ADR-0190) and the host tests.
-#[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub fn dmar_ioapic_scopes(units: DmarUnitIter<'_>) -> Result<DmarIoApicScopes, TableError> {
     let mut found = DmarIoApicScopes {
         scopes: [None; MAX_DMAR_IOAPIC_SCOPES],
@@ -1238,11 +1238,11 @@ pub fn dmar_ioapic_scopes(units: DmarUnitIter<'_>) -> Result<DmarIoApicScopes, T
     Ok(found)
 }
 
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 impl DmarIoApicScopes {
     /// The unit and source-id of the I/O APIC whose MADT id is
     /// `ioapic_id`: exactly one scope must name it, with a one-entry
     /// path, and none may have been lost.
-    #[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
     pub fn source_for(&self, ioapic_id: u8) -> Result<DmarIoApicSource, DmarIoApicError> {
         if self.incomplete {
             return Err(DmarIoApicError::Incomplete);
@@ -1262,7 +1262,6 @@ impl DmarIoApicScopes {
     }
 
     /// I/O APIC scopes kept.
-    #[cfg_attr(not(any(test, feature = "qemu-iommu-smoke")), allow(dead_code))]
     pub const fn len(&self) -> usize {
         self.count
     }

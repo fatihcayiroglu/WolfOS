@@ -20,7 +20,7 @@ fn desktop_apps() {
     fs::create_dir_all(&path).expect("make OUT_DIR");
     println!("cargo:rerun-if-changed=user/hello.ld");
     println!("cargo:rerun-if-changed=user/sdk/wolfos.inc");
-    for name in ["hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping"] {
+    for name in ["hello", "fault", "count", "spin", "reader", "note", "paint", "heap", "pingd", "ping", "simd"] {
         let source = format!("user/apps/{name}.S");
         println!("cargo:rerun-if-changed={source}");
         let obj = path.join(format!("wolfos-app-{name}.o"));
@@ -208,8 +208,9 @@ fn link_movable(
 }
 
 /// Flags every C program and the C runtime are built with (ADR-0353):
-/// freestanding, no floating point or vector registers (the kernel does
-/// not keep them for a program), no hidden calls back into a libc; and
+/// freestanding, no floating point or vector registers (the kernel keeps
+/// them per program since ADR-0369, but the SDK does not use them yet), no
+/// hidden calls back into a libc; and
 /// position independent, every reference RIP-relative (ADR-0358).
 const C_FLAGS: &[&str] = &[
     "-std=c11", "-Os", "-ffreestanding", "-fno-builtin", "-fPIE", "-fvisibility=hidden",
@@ -265,9 +266,10 @@ fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
     println!("cargo::rustc-check-cfg=cfg(wolfos_desktop)");
+    // The AP stall test (ADR-0367) is the desktop with one fault added.
     let flavor = env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();
-        name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT"
+        name.starts_with("CARGO_FEATURE_") && name != "CARGO_FEATURE_DEFAULT" && name != "CARGO_FEATURE_DESKTOP_AP_STALL"
     });
     if !flavor {
         println!("cargo::rustc-cfg=wolfos_desktop");

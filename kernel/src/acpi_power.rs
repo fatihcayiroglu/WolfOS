@@ -231,16 +231,19 @@ pub fn pci_config_byte(device: u8, function: u8, offset: u8) -> Option<(u32, u16
 /// Two bytes of battery-backed CMOS RAM (outside what firmware uses) that
 /// the reset smoke sets before it resets the machine, so the next boot can
 /// tell it came back through a reset: (index, value) pairs.
+#[cfg(any(test, feature = "acpi-reset-smoke"))]
 pub const RESET_MARK: [(u8, u8); 2] = [(0x6e, b'W'), (0x6f, b'R')];
 
 /// Whether the two CMOS bytes read back as the reset mark. Both must match:
 /// one stray byte left by firmware or an earlier run is not a mark.
+#[cfg(any(test, feature = "acpi-reset-smoke"))]
 pub fn reset_marked(bytes: [u8; 2]) -> bool {
     bytes[0] == RESET_MARK[0].1 && bytes[1] == RESET_MARK[1].1
 }
 
 /// The CMOS index port value for a register, with NMI kept masked while
 /// the index/data pair is in use.
+#[cfg(any(test, feature = "acpi-reset-smoke"))]
 pub fn cmos_index(register: u8) -> u8 {
     0x80 | (register & 0x7f)
 }

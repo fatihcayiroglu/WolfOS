@@ -6,8 +6,9 @@
 //! and calls `entry!(main)`. Build both for `x86_64-unknown-none` with
 //! `-C code-model=small -C relocation-model=static -C panic=abort` and
 //! link with `user/sdk/c/wolfos.ld` (build.rs does). That target uses no
-//! floating point or vector registers, which the kernel does not keep for
-//! a program.
+//! floating point or vector registers; since ADR-0369 the kernel keeps
+//! each program's x87, SSE and (where enabled) AVX registers across its
+//! slices, so a program built for them would keep its values too.
 
 #![no_std]
 
@@ -43,6 +44,9 @@ pub mod sys {
     pub const SHM_GRANT: u64 = 44;
     pub const SHM_ATTACH: u64 = 45;
     pub const SHM_DETACH: u64 = 46;
+    pub const AFFINITY_GET: u64 = 60;
+    pub const AFFINITY_SET: u64 = 61;
+    pub const CPU: u64 = 62;
 }
 
 /// A system call: the result, or a negative errno.
@@ -70,6 +74,15 @@ pub fn exit(status: i32) -> ! {
 pub fn pid() -> u64 { call(sys::GETPID, 0, 0, 0) as u64 }
 pub fn ticks() -> u64 { call(sys::TICKS, 0, 0, 0) as u64 }
 pub fn sleep(ticks: u64) { call(sys::SLEEP, ticks.clamp(1, 1000), 0, 0); }
+
+/// The CPUs this program may run on, bit per CPU, bit 0 the boot processor
+/// (ADR-0365).
+pub fn affinity() -> u64 { call(sys::AFFINITY_GET, 0, 0, 0) as u64 }
+/// Run only on the CPUs in `mask` from now on; it must allow a CPU that
+/// runs programs. Err is an errno.
+pub fn set_affinity(mask: u64) -> Result<(), u64> { check(call(sys::AFFINITY_SET, 0, mask, 0)).map(|_| ()) }
+/// The CPU this program runs on now.
+pub fn cpu() -> u64 { call(sys::CPU, 0, 0, 0) as u64 }
 
 /// WolfTerminal output, through `core::fmt`.
 pub struct Terminal;

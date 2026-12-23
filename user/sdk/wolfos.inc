@@ -28,6 +28,11 @@
 .equ SYS_TICKS, 22         # () -> 100 Hz ticks since the desktop began
 .equ SYS_SLEEP, 23         # (ticks 1..1000) -> 0
 
+// CPUs (ADR-0365).
+.equ SYS_AFFINITY_GET, 60  # () -> the CPUs this program may run on, bit per CPU
+.equ SYS_AFFINITY_SET, 61  # (0 or own pid, mask) -> 0; another pid: -EACCES
+.equ SYS_CPU, 62           # () -> the CPU it runs on now
+
 // Windows (ADR-0349), answered by the desktop.
 .equ SYS_WIN_CREATE, 30    # (width << 16 | height, title, length) -> handle
 .equ SYS_WIN_DRAW, 31      # (handle, list, length) -> commands drawn

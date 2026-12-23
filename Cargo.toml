@@ -38,6 +38,9 @@ x86_64 = { version = "=0.15.5", features = ["abi_x86_interrupt"] }
 [features]
 default = []
 smoke-exit = []
+# The normal desktop, with AP 2 made to stop answering in its fourth slice
+# so that the BSP's watchdog takes it out of use (ADR-0367). QEMU only.
+desktop-ap-stall = []
 # Isolated QEMU-only Intel VT-d + EDU fault test. Transient test DMA only;
 # production translation, bus mastering, and native driver binding stay off.
 qemu-iommu-smoke = ["smoke-exit"]
