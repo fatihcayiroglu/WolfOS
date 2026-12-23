@@ -39,7 +39,7 @@ use x86_64::{
 };
 
 use crate::{
-    lapic_layout, lapic_mmio, lapic_probe, pmm,
+    ipi_layout, lapic_layout, lapic_mmio, lapic_probe, pmm,
     smp::MAX_BOOT_CPUS,
     tlb_shootdown::{Round, ShootdownBarrier},
     user_syscall_abi::UserSyscallFrame,
@@ -58,6 +58,8 @@ pub const CPUS: usize = MAX_APS + 1;
 const _: () = assert!(CPUS == crate::desktop_shell::CORES);
 /// The local APIC timer's vector on the APs, and the spurious vector.
 pub const TIMER_VECTOR: u8 = 0xe6;
+/// The fixed IPI the BSP sends to end a running slice at once (ADR-0362).
+pub const RECALL_VECTOR: u8 = 0xe8;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 /// Where the local APIC page is mapped, uncached, in the kernel half.
 const VA: u64 = 0xffff_c000_0000_5000;
@@ -77,6 +79,8 @@ const SLICE_TICKS: u64 = 2;
 const RSP0_BYTES: usize = 16 * 1024;
 /// Spins an AP waits for the clock while it calibrates its timer.
 const CALIBRATE_SPINS: u64 = 400_000_000;
+/// How long the BSP waits for its interrupt command register to be free.
+const ICR_SPINS: u32 = 100_000;
 
 /// A mailbox's states.
 pub const IDLE: u8 = 0;
@@ -97,6 +101,8 @@ pub enum Trap {
     Syscall,
     /// The slice's time ran out.
     Timer,
+    /// The BSP called the slice back with an IPI (ADR-0362).
+    Recalled,
     /// A fault at CPL3.
     Fault { vector: u8, error: u64, rip: u64 },
     /// The order was taken back before the program ran, or the AP could
@@ -108,6 +114,7 @@ const KIND_SYSCALL: u8 = 1;
 const KIND_TIMER: u8 = 2;
 const KIND_FAULT: u8 = 3;
 const KIND_REFUSED: u8 = 4;
+const KIND_RECALLED: u8 = 5;
 
 #[repr(C, align(16))]
 struct Stack([u8; RSP0_BYTES]);
@@ -457,12 +464,13 @@ fn back(mailbox: &Mailbox, kind: u8) -> ! {
 
 /// The trap entries' Rust half: INT 0x80 or the timer from CPL3.
 #[unsafe(no_mangle)]
-extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, timer: u64) -> ! {
+extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, entry: u64) -> ! {
     let Some(slot) = this_slot() else { crate::halt_forever() };
     let mailbox = &MAILBOXES[slot];
     // SAFETY: the entry passes the frame it pushed on this AP's RSP0 stack.
     let frame = unsafe { &*raw };
-    if timer != 0 {
+    // The timer and the recall IPI are local APIC interrupts.
+    if entry != ENTRY_INT80 {
         write(EOI, 0);
     }
     if frame.hardware.cs != mailbox.user_cs.load(Ordering::Relaxed) || !mailbox.busy.load(Ordering::Relaxed) {
@@ -471,8 +479,18 @@ extern "C" fn wolfos_ap_desktop_trap(raw: *mut UserSyscallFrame, timer: u64) -> 
     }
     // SAFETY: the AP owns the frame until it says done.
     unsafe { (*mailbox.frame.get()).write(*frame) };
-    back(mailbox, if timer != 0 { KIND_TIMER } else { KIND_SYSCALL })
+    let kind = match entry {
+        ENTRY_TIMER => KIND_TIMER,
+        ENTRY_RECALL => KIND_RECALLED,
+        _ => KIND_SYSCALL,
+    };
+    back(mailbox, kind)
 }
+
+/// Which stub called `wolfos_ap_desktop_trap` (its second argument).
+const ENTRY_INT80: u64 = 0;
+const ENTRY_TIMER: u64 = 1;
+const ENTRY_RECALL: u64 = 2;
 
 /// An exception on an AP: a fault at CPL3 in a desktop program ends its
 /// slice; anything else returns and the caller halts as before.
@@ -517,11 +535,24 @@ global_asm!(
     "call wolfos_ap_desktop_trap",
     "ud2",
     ".size wolfos_ap_desktop_timer, .-wolfos_ap_desktop_timer",
+    ".global wolfos_ap_desktop_recall",
+    ".type wolfos_ap_desktop_recall, @function",
+    "wolfos_ap_desktop_recall:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "mov rdi, rsp",
+    "mov esi, 2",
+    "and rsp, -16",
+    "cld",
+    "call wolfos_ap_desktop_trap",
+    "ud2",
+    ".size wolfos_ap_desktop_recall, .-wolfos_ap_desktop_recall",
 );
 
 unsafe extern "C" {
     fn wolfos_ap_desktop_int80();
     fn wolfos_ap_desktop_timer();
+    fn wolfos_ap_desktop_recall();
 }
 
 /// The IDT addresses of the two entries.
@@ -530,6 +561,9 @@ pub fn int80_address() -> VirtAddr {
 }
 pub fn timer_address() -> VirtAddr {
     VirtAddr::new(wolfos_ap_desktop_timer as *const () as usize as u64)
+}
+pub fn recall_address() -> VirtAddr {
+    VirtAddr::new(wolfos_ap_desktop_recall as *const () as usize as u64)
 }
 
 // ---- The BSP's side ----
@@ -613,6 +647,40 @@ pub fn flushed(cpu: usize) -> Option<bool> {
     Some(ok)
 }
 
+/// BSP: end the slice running on AP `cpu` at once (ADR-0362) with a fixed
+/// IPI to that AP's local APIC. False if no slice runs there or the IPI
+/// was not sent. A recall that lands just after the slice ended ends the
+/// next one early, which costs a slice and nothing else.
+pub fn recall(cpu: usize) -> bool {
+    let Some(m) = mailbox(cpu) else { return false };
+    if !m.online.load(Ordering::Acquire) || m.state.load(Ordering::Acquire) != GO {
+        return false;
+    }
+    if !icr_idle() {
+        return false;
+    }
+    let target = m.lapic_id.load(Ordering::Relaxed);
+    let Ok(ipi) = ipi_layout::directed_fixed_ipi(local_id(), target, RECALL_VECTOR, read(ipi_layout::ICR_LOW_OFFSET))
+    else {
+        return false;
+    };
+    // The destination first: writing the low word sends.
+    write(ipi_layout::ICR_HIGH_OFFSET, ipi.high);
+    write(ipi_layout::ICR_LOW_OFFSET, ipi.low);
+    icr_idle()
+}
+
+/// Whether the BSP's last IPI has left its local APIC, waiting a moment.
+fn icr_idle() -> bool {
+    for _ in 0..ICR_SPINS {
+        if read(ipi_layout::ICR_LOW_OFFSET) & ipi_layout::DELIVERY_PENDING == 0 {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Let a loaded slice run, or take it back.
 pub fn release(cpu: usize, run: bool) {
     if let Some(m) = mailbox(cpu) {
@@ -635,6 +703,7 @@ pub fn collect(cpu: usize) -> Option<(Trap, UserSyscallFrame)> {
     let trap = match m.kind.load(Ordering::Relaxed) {
         KIND_SYSCALL => Trap::Syscall,
         KIND_TIMER => Trap::Timer,
+        KIND_RECALLED => Trap::Recalled,
         KIND_FAULT => Trap::Fault {
             vector: m.fault_vector.load(Ordering::Relaxed),
             error: m.fault_error.load(Ordering::Relaxed),

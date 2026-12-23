@@ -3,12 +3,16 @@
 
 pub const ICR_LOW_OFFSET: usize = 0x300;
 pub const ICR_HIGH_OFFSET: usize = 0x310;
+// The desktop's recall IPI (ADR-0362) reads its own APIC ID elsewhere and
+// uses its own vector: these two belong to the IPI smokes.
+#[cfg(not(wolfos_desktop))]
 pub const APIC_ID_OFFSET: usize = 0x20;
 pub const DELIVERY_PENDING: u32 = 1 << 12;
 const VECTOR_MIN: u8 = 0x20;
 const VECTOR_MAX: u8 = 0xfe;
 const TARGET_MAX: u32 = 0xff;
 const ICR_DEST_SHIFT: u32 = 24;
+#[cfg(not(wolfos_desktop))]
 pub const AP_IPI_VECTOR: u8 = 0xe1;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 
