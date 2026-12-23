@@ -263,18 +263,22 @@ impl Processes for KernelProcs {
         Ok(())
     }
     fn smp(&mut self) -> Option<SmpReport> {
-        let report = user_app::smp_report();
+        Some(user_app::smp_report())
+    }
+}
+
+/// The processor report on serial, after the shell's `smp` (ADR-0366).
+fn log_smp() {
+    let report = user_app::smp_report();
+    serial::write_fmt(format_args!(
+        "WOLFOS_SMP_REPORT moves={} recalls={} rounds={} acks={} tlb={} warm={} cold={} fpu={}\n",
+        report.moves, report.recalls, report.rounds, report.acks, report.tlb, report.warm, report.cold, report.fpu,
+    ));
+    for (cpu, core) in report.cores.iter().enumerate().filter(|(_, c)| c.state != CoreState::Absent) {
         serial::write_fmt(format_args!(
-            "WOLFOS_SMP_REPORT moves={} recalls={} rounds={} acks={} tlb={} warm={} cold={} fpu={}\n",
-            report.moves, report.recalls, report.rounds, report.acks, report.tlb, report.warm, report.cold, report.fpu,
+            "WOLFOS_SMP_CORE cpu={cpu} state={} queue={} busy={} waiting={}\n",
+            core.state.name(), core.runnable, core.busy, core.waiting,
         ));
-        for (cpu, core) in report.cores.iter().enumerate().filter(|(_, c)| c.state != CoreState::Absent) {
-            serial::write_fmt(format_args!(
-                "WOLFOS_SMP_CORE cpu={cpu} state={} queue={} busy={} waiting={}\n",
-                core.state.name(), core.runnable, core.busy, core.waiting,
-            ));
-        }
-        Some(report)
     }
 }
 
@@ -876,6 +880,9 @@ pub fn run(boot: Boot) -> ! {
                             shown.show_rect(screen, repaint);
                             if let Some(name) = ran {
                                 serial::write_fmt(format_args!("WOLFOS_DESKTOP_COMMAND name={name}\n"));
+                                if name == "smp" {
+                                    log_smp();
+                                }
                             }
                             act(action, &boot, &packets);
                         }

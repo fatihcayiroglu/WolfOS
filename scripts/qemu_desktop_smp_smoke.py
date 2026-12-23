@@ -257,9 +257,19 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
         if run.cpu != cpu:
             raise ValueError(f"pinned spin ended on CPU {run.cpu}, not {cpu}")
         after = next(i for i, r in enumerate(rows) if (m := AFFINITY.fullmatch(r)) and int(m.group(1)) == pid)
-        moves = [m for m in map(MIGRATE.fullmatch, rows[after:]) if m and int(m.group(1)) == pid]
-        if any(int(m.group(3)) != cpu for m in moves):
-            raise ValueError("the pinned spin moved somewhere it may not run")
+        moves = [(i, m) for i, m in ((i, MIGRATE.fullmatch(r)) for i, r in enumerate(rows)) if i > after and m and int(m.group(1)) == pid]
+        if not moves or any(int(m.group(3)) != cpu for _, m in moves):
+            raise ValueError("the pinned spin did not move to its CPU, or moved somewhere it may not run")
+        # It was running when pinned: called back by IPI, the slice taken
+        # back on its old AP, then moved, so it never ran in two places.
+        first, move = moves[0]
+        old = int(move.group(2))
+        called = [i for i, p, c, why in recalls if p == pid and c == old and why == "affinity" and after < i < first]
+        took = [i for i, p, c in taken if p == pid and c == old and called and called[0] < i < first]
+        if old != 0 and (len(called) != 1 or not took):
+            raise ValueError(f"the pinned spin moved off AP {old} without a recall taken there first")
+        if run.ran & (1 << old) == 0 or run.ran & (1 << cpu) == 0:
+            raise ValueError(f"the pinned spin's CPUs {run.ran:#x} miss {old} or {cpu}")
 
     # Each CPU a program ran on acknowledged its retirement round.
     downs = {int(m.group(1)): (int(m.group(2), 16), int(m.group(3), 16)) for m in map(SHOOTDOWN.fullmatch, rows) if m}
@@ -334,14 +344,17 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 time.sleep(2.0)
                 pid, mask = moved_simd
                 command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
-            if pinned:
-                pid, mask, _ = PIN
-                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
             for pid in (spins + 1, spins + 2):
                 wait_for(proc, output, f"WOLFOS_APP_EXIT name=simd pid={pid} ".encode(), deadline)
             # Let the balancer settle once simd is gone: a spin it moved to
-            # the BSP while simd crowded an AP goes back to an idle AP.
+            # the BSP while simd crowded an AP goes back to an idle AP, and
+            # each spin then runs alone, without a break, on its own AP.
             time.sleep(2.0)
+            if pinned:
+                # Spin 1 is running: the pin calls it back by IPI and moves it.
+                pid, mask, cpu = PIN
+                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_MIGRATE pid={pid} from=".encode())
+                time.sleep(1.0)
             command("smp", b"WOLFOS_DESKTOP_COMMAND name=smp\r\n")
             for pid in range(1, spins + 1):
                 if pid == lost:

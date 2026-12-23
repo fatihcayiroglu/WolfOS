@@ -6,7 +6,7 @@ from qemu_desktop_smp_smoke import check, plan, simd_move, typed
 
 def log(cpus: int, *, fpu: str = "xsave+avx", simd_exit: int = 0, recall: bool = True,
         pinned_end: int = 2, spread: bool = True, leak: bool = False, round_ok: bool = True,
-        simd_moved: bool = True, pcid: bool = True, warm: int = 30) -> list[str]:
+        simd_moved: bool = True, pcid: bool = True, warm: int = 30, pin_recall: bool = True) -> list[str]:
     spins, pinned = plan(cpus)
     rows = [f"WOLFOS_SMP_DESKTOP_PREPARED ok={int(cpus > 1)} cpus={cpus} aps={cpus - 1}",
             f"WOLFOS_APP_FPU mode={fpu} xcr0=0x7 bytes=832",
@@ -24,6 +24,9 @@ def log(cpus: int, *, fpu: str = "xsave+avx", simd_exit: int = 0, recall: bool =
     if pinned:
         rows.append("WOLFOS_APP_AFFINITY pid=1 mask=0x4")
         if home[1] != 2:
+            if pin_recall:
+                rows.append(f"WOLFOS_APP_RECALL pid=1 cpu={home[1]} why=affinity")
+                rows.append(f"WOLFOS_APP_RECALLED pid=1 cpu={home[1]}")
             rows.append(f"WOLFOS_APP_MIGRATE pid=1 from={home[1]} to={pinned_end}")
     for pid in (spins + 1, spins + 2):
         if moved and pid == moved[0] and simd_moved:
@@ -91,6 +94,10 @@ class SmpSmokeTests(unittest.TestCase):
         self.assertIn("TLB flush", check(log(4, pcid=False), 4, None))
         with self.assertRaisesRegex(ValueError, "0 slices kept"):
             check(log(4, warm=0), 4, None)
+
+    def test_the_running_spin_is_called_back_before_it_moves(self):
+        with self.assertRaisesRegex(ValueError, "without a recall taken there first"):
+            check(log(4, pin_recall=False), 4, None)
 
     def test_the_pinned_spin_ends_on_its_cpu(self):
         with self.assertRaisesRegex(ValueError, "pinned spin ended on CPU 3"):

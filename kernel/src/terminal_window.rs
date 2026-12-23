@@ -618,7 +618,7 @@ pub mod desk {
     use super::{CELL_H, CELL_W, TerminalWindow};
     use super::compositor::{Compositor, Error, MAX_OFFSET};
     use super::desktop_input::{Delivery, Event, RouteError, Router};
-    use super::desktop_shell::{Action, CORES, CoreTicks, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
+    use super::desktop_shell::{Action, CORES, CoreState, CoreTicks, Facts, KeyLayout, NoProcesses, ProcInfo, ProcState, Processes, Programs, Reply, Shell};
     use super::gfx_raster::{Rect, Surface};
     use super::hid_keymap::Layout;
     use super::launcher::{self, Choice, Entry, Menu};
@@ -732,6 +732,11 @@ pub mod desk {
     const NOTICE_BYTES: usize = 80;
     const NOTICE_TICKS: u64 = 300;
     const K: u16 = 0x0e;
+    /// Left and Right arrows (HID keyboard usages): WolfMonitor's pages.
+    const LEFT: u16 = 0x50;
+    const RIGHT: u16 = 0x4f;
+    /// WolfMonitor's pages.
+    const MONITOR_PAGES: u8 = 3;
     /// Status bar and frames sit this far below the top and apart.
     const STATUS_Y: i32 = 4;
     const BELOW_STATUS: u32 = 4 + 2 * 10 + 8;
@@ -894,6 +899,9 @@ pub mod desk {
         ended: u64,
         /// The process row WolfMonitor has selected.
         selected: usize,
+        /// WolfMonitor's page (ADR-0366): the machine, its processors, or
+        /// where each program runs. Left and Right turn them.
+        monitor_page: u8,
         /// CPU use per process: the ticks each had at the last sample,
         /// the tick that sample was taken at, and the share each used
         /// since the one before, in percent.
@@ -1276,6 +1284,7 @@ pub mod desk {
                 procs: None,
                 ended: 0,
                 selected: 0,
+                monitor_page: 0,
                 cpu: CpuSample::new(),
                 cores: CoreSample::new(),
                 now: 0,
@@ -1386,9 +1395,21 @@ pub mod desk {
             self.compose(screen)
         }
 
-        /// WolfMonitor's keys: Up and Down choose a process, Delete or K
-        /// ends it.
+        /// WolfMonitor's keys: Left and Right turn its pages; on the first,
+        /// Up and Down choose a process and Delete or K ends it.
         fn monitor_key(&mut self, code: u16) -> Result<(), DeskError> {
+            match code {
+                LEFT => {
+                    self.monitor_page = (self.monitor_page + MONITOR_PAGES - 1) % MONITOR_PAGES;
+                    return self.show_monitor();
+                }
+                RIGHT => {
+                    self.monitor_page = (self.monitor_page + 1) % MONITOR_PAGES;
+                    return self.show_monitor();
+                }
+                _ if self.monitor_page != 0 => return Ok(()),
+                _ => {}
+            }
             let mut pids = [0u64; MONITOR_PROCS];
             let mut count = 0;
             if let Some(procs) = self.procs.as_deref_mut() {
@@ -2522,8 +2543,14 @@ pub mod desk {
             Ok(())
         }
 
-        /// WolfMonitor: the machine at a glance, refreshed after commands.
+        /// WolfMonitor: the machine at a glance, refreshed after commands;
+        /// its processors, or where each program runs, on its other pages.
         fn show_monitor(&mut self) -> Result<(), DeskError> {
+            match self.monitor_page {
+                1 => return self.show_processors(),
+                2 => return self.show_placement(),
+                _ => {}
+            }
             let facts = self.facts;
             let facts = &facts;
             let mut text = Line::<768>::new();
@@ -2638,6 +2665,124 @@ pub mod desk {
                 text.put(b"%  ");
                 text.number(info.frames as u64 * 4);
                 text.put(b" KiB");
+            }
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// WolfMonitor's second page (ADR-0366): each processor's state,
+        /// queue, busy and waiting share, two to a row past eight; what
+        /// moved and how the TLB and the FPU state are kept.
+        fn show_processors(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<1024>::new();
+            let report = self.procs.as_deref_mut().and_then(|p| p.smp());
+            let Some(report) = report else {
+                text.put(b"\x1b[H\x1b[2J Processors (Left, Right)\r\n no processor report");
+                self.monitor.write(&mut self.desktop, text.as_bytes())?;
+                return Ok(());
+            };
+            let present = report.cores.iter().filter(|c| c.state != CoreState::Absent).count();
+            let faults = report.cores.iter().filter(|c| c.state == CoreState::Quarantined).count();
+            text.put(b"\x1b[H\x1b[2J Processors ");
+            text.number(present as u64);
+            text.put(b", faults ");
+            text.number(faults as u64);
+            // Past eight, two to a row, without the waiting share.
+            let wide = present > 8;
+            text.put(if wide { b"\r\n  # STATE  Q BUSY  # STATE  Q BUSY" as &[u8] } else { b"\r\n CPU STATE   QUEUE BUSY WAIT" });
+            let half = if wide { present.div_ceil(2) } else { present };
+            for row in 0..half {
+                text.put(b"\r\n");
+                for cpu in [Some(row), wide.then_some(row + half)].into_iter().flatten().filter(|&c| c < present) {
+                    let core = report.cores[cpu];
+                    let name = core.state.name().as_bytes();
+                    if wide {
+                        text.put(b" ");
+                        text.padded(cpu as u64, 2);
+                        text.put(b" ");
+                        text.put(name);
+                        for _ in name.len()..6 {
+                            text.put(b" ");
+                        }
+                        text.padded(u64::from(core.runnable), 2);
+                        text.padded(u64::from(core.busy), 4);
+                        text.put(b"%");
+                    } else {
+                        text.put(b"  ");
+                        text.number(cpu as u64);
+                        text.put(b" ");
+                        text.put(name);
+                        for _ in name.len()..7 {
+                            text.put(b" ");
+                        }
+                        text.padded(u64::from(core.runnable), 5);
+                        text.padded(u64::from(core.busy), 4);
+                        text.put(b"%");
+                        text.padded(u64::from(core.waiting), 4);
+                        text.put(b"%");
+                    }
+                }
+            }
+            text.put(b"\r\n Moves ");
+            text.number(report.moves);
+            text.put(b", recalls ");
+            text.number(report.recalls);
+            text.put(b"\r\n TLB rounds ");
+            text.number(report.rounds);
+            text.put(b" (");
+            text.number(report.acks);
+            text.put(b" acks)\r\n TLB ");
+            text.put(report.tlb.as_bytes());
+            if report.warm + report.cold > 0 {
+                text.put(b" kept ");
+                text.number(report.warm);
+                text.put(b", dropped ");
+                text.number(report.cold);
+            }
+            text.put(b"\r\n FPU ");
+            text.put(report.fpu.as_bytes());
+            self.monitor.write(&mut self.desktop, text.as_bytes())?;
+            Ok(())
+        }
+
+        /// WolfMonitor's third page (ADR-0366): each live program's CPU,
+        /// the CPUs it may run on, how often it moved and its CPU share.
+        fn show_placement(&mut self) -> Result<(), DeskError> {
+            let mut text = Line::<1024>::new();
+            text.put(b"\x1b[H\x1b[2J Programs on CPUs\r\n PID NAME    CPU MASK   MOVES USE");
+            let mut rows = [None; 15];
+            let mut live = 0;
+            if let Some(procs) = self.procs.as_deref_mut() {
+                procs.each(&mut |info| {
+                    if live < rows.len() {
+                        rows[live] = Some(*info);
+                    }
+                    live += 1;
+                });
+            }
+            for info in rows.iter().flatten() {
+                text.put(b"\r\n");
+                text.padded(info.pid, 4);
+                text.put(b" ");
+                text.put(info.name.as_str().as_bytes());
+                for _ in info.name.as_str().len()..7 {
+                    text.put(b" ");
+                }
+                text.padded(info.cpu as u64, 4);
+                text.put(b" ");
+                let mut digits = Line::<20>::new();
+                digits.put(b"0x");
+                digits.hex_minimal(info.affinity);
+                text.put(digits.as_bytes());
+                for _ in digits.as_bytes().len()..7 {
+                    text.put(b" ");
+                }
+                text.padded(u64::from(info.migrations), 5);
+                text.padded(u64::from(self.cpu.percent(info.pid)), 4);
+                text.put(b"%");
+            }
+            if live == 0 {
+                text.put(b"\r\n no programs running");
             }
             self.monitor.write(&mut self.desktop, text.as_bytes())?;
             Ok(())
@@ -2860,6 +3005,24 @@ pub mod desk {
             }
             let digits = digits;
             self.put(&digits[at..]);
+        }
+
+        /// `value` right-aligned in `width` columns.
+        fn padded(&mut self, value: u64, width: usize) {
+            let mut digits = Line::<20>::new();
+            digits.number(value);
+            for _ in digits.len..width {
+                self.put(b" ");
+            }
+            self.put(digits.as_bytes());
+        }
+
+        /// `value` in hex with no leading zeros.
+        fn hex_minimal(&mut self, value: u64) {
+            let nibbles = (64 - value.leading_zeros()).div_ceil(4).max(1);
+            for at in (0..nibbles).rev() {
+                self.put(&[b"0123456789abcdef"[(value >> (at * 4) & 0xf) as usize]]);
+            }
         }
 
         fn as_bytes(&self) -> &[u8] {
@@ -4615,6 +4778,106 @@ pub mod desk {
             fn each(&mut self, _: &mut dyn FnMut(&ProcInfo)) {}
             fn cores(&mut self) -> Option<CoreTicks> {
                 self.0.get()
+            }
+        }
+
+        /// Processes in a shared list, and a processor report of `cores`
+        /// processors, the third taken out of use.
+        struct Reported(Shared, usize);
+
+        impl Processes for Reported {
+            fn spawn(&mut self, name: &str, image: &[u8]) -> Result<u64, &'static str> {
+                self.0.spawn(name, image)
+            }
+            fn spawn_file(
+                &mut self,
+                a: &str,
+                b: &str,
+                v: &mut dyn super::super::desktop_shell::Volume,
+                c: &[u8],
+            ) -> Result<u64, &'static str> {
+                self.0.spawn_file(a, b, v, c)
+            }
+            fn image(&self, name: &str) -> Option<&'static [u8]> {
+                self.0.image(name)
+            }
+            fn kill(&mut self, pid: u64) -> Result<(), &'static str> {
+                self.0.kill(pid)
+            }
+            fn set_priority(&mut self, pid: u64, p: super::super::desktop_shell::Priority) -> Result<(), &'static str> {
+                self.0.set_priority(pid, p)
+            }
+            fn each(&mut self, each: &mut dyn FnMut(&ProcInfo)) {
+                self.0.each(each)
+            }
+            fn smp(&mut self) -> Option<super::super::desktop_shell::SmpReport> {
+                use super::super::desktop_shell::{CoreReport, SmpReport};
+                let mut report = SmpReport { moves: 4, recalls: 2, rounds: 3, acks: 5, tlb: "pcid", fpu: "xsave+avx", warm: 9, cold: 2, ..SmpReport::default() };
+                for cpu in 0..self.1 {
+                    let state = match cpu {
+                        0 => CoreState::Boot,
+                        2 => CoreState::Quarantined,
+                        _ => CoreState::Online,
+                    };
+                    report.cores[cpu] = CoreReport { state, runnable: cpu as u8 % 3, busy: (cpu * 6) as u8, waiting: 0 };
+                }
+                Some(report)
+            }
+        }
+
+        #[test]
+        fn wolfmonitor_turns_to_its_processors_and_programs() {
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Reported(Shared(list.clone()), 4);
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            procs.spawn("spin", &[]).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            list.borrow_mut()[0].cpu = 3;
+            list.borrow_mut()[0].affinity = 0xc;
+            list.borrow_mut()[0].migrations = 2;
+            assert!(mon_row(&desk, 0).starts_with(" CPUs"));
+            desk.monitor_key(RIGHT).unwrap();
+            let page: Vec<String> = (0..10).map(|r| mon_row(&desk, r).trim_end().to_string()).collect();
+            assert_eq!(page[0], " Processors 4, faults 1");
+            assert_eq!(page[1], " CPU STATE   QUEUE BUSY WAIT");
+            assert_eq!(page[2], "  0 boot       0   0%   0%");
+            assert_eq!(page[4], "  2 fault      2  12%   0%");
+            assert_eq!(page[6], " Moves 4, recalls 2");
+            assert_eq!(page[7], " TLB rounds 3 (5 acks)");
+            assert_eq!(page[8], " TLB pcid kept 9, dropped 2");
+            assert_eq!(page[9], " FPU xsave+avx");
+            // Up and Down select nothing here.
+            desk.monitor_key(DOWN).unwrap();
+            assert_eq!(mon_row(&desk, 0).trim_end(), " Processors 4, faults 1");
+            desk.monitor_key(RIGHT).unwrap();
+            assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
+            assert_eq!(mon_row(&desk, 1).trim_end(), " PID NAME    CPU MASK   MOVES USE");
+            assert_eq!(mon_row(&desk, 2).trim_end(), "   1 spin      3 0xc        2   0%");
+            desk.monitor_key(RIGHT).unwrap();
+            assert!(mon_row(&desk, 0).starts_with(" CPUs"));
+            desk.monitor_key(LEFT).unwrap();
+            assert_eq!(mon_row(&desk, 0).trim_end(), " Programs on CPUs");
+        }
+
+        #[test]
+        fn sixteen_processors_fit_two_to_a_row() {
+            let list = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut procs = Reported(Shared(list), 16);
+            let mut b = bufs();
+            let mut desk = open!(800, 600, b).unwrap();
+            desk.start(facts(), &mut b.screen).unwrap();
+            desk.set_programs(PROGS, &mut procs);
+            desk.monitor_key(RIGHT).unwrap();
+            assert_eq!(mon_row(&desk, 0).trim_end(), " Processors 16, faults 1");
+            assert_eq!(mon_row(&desk, 1).trim_end(), "  # STATE  Q BUSY  # STATE  Q BUSY");
+            assert_eq!(mon_row(&desk, 2).trim_end(), "  0 boot   0   0%  8 online 2  48%");
+            assert_eq!(mon_row(&desk, 4).trim_end(), "  2 fault  2  12% 10 online 1  60%");
+            assert_eq!(mon_row(&desk, 9).trim_end(), "  7 online 1  42% 15 online 0  90%");
+            assert_eq!(mon_row(&desk, 13).trim_end(), " FPU xsave+avx");
+            for row in 0..MONITOR_ROWS {
+                assert!(mon_row(&desk, row).trim_end().len() <= MONITOR_COLS, "row {row}");
             }
         }
 
