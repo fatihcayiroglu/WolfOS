@@ -419,6 +419,37 @@ def check_smp(rows: list[str]) -> str:
             f"each CPU acknowledged its TLB round, spin in {slices['spin']} preempted slices")
 
 
+APP_RECALL = re.compile(r"WOLFOS_APP_RECALL pid=(\d+) cpu=([1-3]) why=(kill|grant|move)")
+APP_RECALLED = re.compile(r"WOLFOS_APP_RECALLED pid=(\d+) cpu=([1-3])")
+
+
+def check_recall(rows: list[str]) -> str:
+    """ADR-0362: the desktop calls a slice back from its AP with an IPI.
+    Every recall line is well formed and every program that took one
+    exited; at least one AP took a recall at CPL3; and spin, killed while
+    it ran on AP 1, was called back for the kill and took it there before
+    its exit, rather than running out its slice."""
+    recalls = [APP_RECALL.fullmatch(r) for r in rows if r.startswith("WOLFOS_APP_RECALL ")]
+    taken = [APP_RECALLED.fullmatch(r) for r in rows if r.startswith("WOLFOS_APP_RECALLED ")]
+    if not all(recalls) or not all(taken):
+        raise ValueError("malformed recall line")
+    exited = {m.group(2) for m in (APP_EXIT.fullmatch(r) for r in rows) if m}
+    if any(m.group(1) not in exited for m in recalls + taken):
+        raise ValueError("a recall names a program that never exited")
+    if not taken:
+        raise ValueError("no AP took a recall IPI")
+    spin_cpu = [APP_CPU.fullmatch(r) for r in rows if r.startswith("WOLFOS_APP_CPU name=spin ")]
+    if len(spin_cpu) != 1 or not spin_cpu[0]:
+        raise ValueError("expected spin's placement once")
+    if spin_cpu[0].group(3) == "1":
+        exit_at = next(i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_EXIT name=spin "))
+        kill = [i for i, r in enumerate(rows[:exit_at]) if r == "WOLFOS_APP_RECALL pid=3 cpu=1 why=kill"]
+        took = [i for i, r in enumerate(rows[:exit_at]) if r == "WOLFOS_APP_RECALLED pid=3 cpu=1"]
+        if len(kill) != 1 or not any(i > kill[0] for i in took):
+            raise ValueError("spin was killed on AP 1 without being called back there first")
+    return f"{len(recalls)} recall IPIs sent and {len(taken)} taken at CPL3"
+
+
 def reader_run(pid: int, size: int) -> tuple[str, int, int, int]:
     """A reader exit: status 0, and its system calls for a `size`-byte
     file: OPEN, a READ per 64 bytes and one at the end, PUTC each byte,
@@ -827,6 +858,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     ]
     apps = check_apps(rows, readme, today + len(EDITED))
     smp = check_smp(rows)
+    recall = check_recall(rows)
     inputs = [m for m in marks if m.startswith("WOLFOS_DESKTOP_INPUT ")]
     others = [m for m in marks if not m.startswith("WOLFOS_DESKTOP_INPUT ")]
     if others != expected:
@@ -857,7 +889,7 @@ def validate(output: str, events: list[dict], returncode: int) -> str:
     if returncode != 0:
         raise ValueError(f"QEMU exited with {returncode}")
     return (f"desktop {r.width}x{r.height}: mem/editing/completion/history/font ran, focus moved by clicks, terminal dragged to "
-            f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, {apps}, {smp}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
+            f"{r.tx + DRAG[0]},{r.ty + DRAG[1]}, {apps}, {smp}, {recall}, poweroff after {kirq} keyboard and {mirq} mouse IRQs")
 
 
 def ppm(data: bytes) -> tuple[int, int, bytes]:

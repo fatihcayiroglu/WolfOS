@@ -314,6 +314,8 @@ struct Table {
     ap_announced: [bool; ap_desktop::MAX_APS],
     /// The slot whose retirement round each AP is acknowledging.
     ap_flushing: [Option<usize>; ap_desktop::MAX_APS],
+    /// Whether the slice each AP runs was already called back.
+    ap_recalled: [bool; ap_desktop::MAX_APS],
 }
 
 struct TableCell(UnsafeCell<Table>);
@@ -337,6 +339,7 @@ static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
     ap_current: [None; ap_desktop::MAX_APS],
     ap_announced: [false; ap_desktop::MAX_APS],
     ap_flushing: [None; ap_desktop::MAX_APS],
+    ap_recalled: [false; ap_desktop::MAX_APS],
 }));
 /// True only while a process's CR3 is loaded and it may trap.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -568,6 +571,24 @@ fn ap_online(t: &mut Table, cpu: usize) -> bool {
         crate::serial::write_fmt(format_args!("WOLFOS_SMP_DESKTOP_AP cpu={cpu} online=1\n"));
     }
     online
+}
+
+/// Call the slice of the process in slot `index` back from its AP at once
+/// with an IPI (ADR-0362), once per slice; logged with `why`. Nothing if it
+/// does not run on an AP now.
+fn recall(index: usize, why: &str) {
+    let t = table();
+    for slot in 0..ap_desktop::MAX_APS {
+        let cpu = slot + 1;
+        if !matches!(t.ap_current[slot], Some((at, _, _)) if at == index) || t.ap_recalled[slot] {
+            continue;
+        }
+        if ap_desktop::recall(cpu) {
+            t.ap_recalled[slot] = true;
+            let pid = t.slots[index].as_ref().map_or(0, |p| p.info.pid);
+            crate::serial::write_fmt(format_args!("WOLFOS_APP_RECALL pid={pid} cpu={cpu} why={why}\n"));
+        }
+    }
 }
 
 /// Whether the process in slot `index` runs on an AP now.
@@ -888,7 +909,30 @@ pub fn run_aps() {
         for slot in 0..ap_desktop::MAX_APS {
             serve_ap(slot + 1);
         }
+        keep_slices();
     })
+}
+
+/// Let each AP's running slice go straight on when its time runs out,
+/// while nothing else needs that AP: no other process placed on it is
+/// ready, no retirement round waits (rounds need it between slices), and
+/// the slice was not called back. Otherwise it comes back to the BSP at
+/// its next clock interrupt, as before.
+fn keep_slices() {
+    let t = table();
+    let now = ticks();
+    let rounds = t.slots.iter().flatten().any(|p| p.retiring.is_some());
+    for slot in 0..ap_desktop::MAX_APS {
+        let cpu = slot + 1;
+        let alone = t.ap_current[slot].is_some_and(|(index, _, _)| {
+            !t.ap_recalled[slot]
+                && t.slots[index].as_ref().is_some_and(|p| !p.kill && p.request.is_none() && now >= p.hold_until)
+                && !t.slots.iter().enumerate().any(|(i, p)| {
+                    i != index && p.as_ref().is_some_and(|p| p.info.cpu == cpu && ready(p, now))
+                })
+        });
+        ap_desktop::keep(cpu, alone && !rounds);
+    }
 }
 
 /// Ticks a process stays where it was moved before it may move again.
@@ -896,7 +940,8 @@ const MOVE_TICKS: u64 = 50;
 
 /// Move one process to another CPU when the loads are uneven (ADR-0361),
 /// as `smp_balance::plan` says: one that is between slices, has run at
-/// least one where it is, and has not moved in the last `MOVE_TICKS`.
+/// least one where it is, and has not moved in the last `MOVE_TICKS`; a
+/// waiting one first, and one that is running only by calling it back.
 /// Its next slice reserves the new CPU on its owner; the old one already
 /// dropped its translations when the last slice there ended.
 fn balance() {
@@ -908,16 +953,24 @@ fn balance() {
     }
     let online: [bool; ap_desktop::CPUS] = core::array::from_fn(|cpu| cpu == 0 || ap_online(t, cpu));
     let Some(smp_balance::Move { from, to }) = smp_balance::plan(&load, &online) else { return };
-    let Some(index) = (0..MAX).find(|&i| {
-        !on_ap(t, i)
-            && t.slots[i].as_ref().is_some_and(|p| {
-                p.info.cpu == from
-                    && !matches!(p.info.state, State::Ended(_))
-                    && p.owner.is_some()
-                    && p.info.slices > 0
-                    && now >= p.moved_at + MOVE_TICKS
-            })
-    }) else {
+    let movable = |i: usize| {
+        t.slots[i].as_ref().is_some_and(|p| {
+            p.info.cpu == from
+                && !matches!(p.info.state, State::Ended(_))
+                && p.owner.is_some()
+                && p.info.slices > 0
+                && now >= p.moved_at + MOVE_TICKS
+        })
+    };
+    // A process that waits (asleep, or on a call) moves for nothing; then
+    // one that is ready between its slices. With neither, the one running
+    // on that AP is called back (ADR-0362) and moves on the next pass.
+    let waiting = |i: usize| t.slots[i].as_ref().is_some_and(|p| !ready(p, now));
+    let between = |i: usize| movable(i) && !on_ap(t, i);
+    let Some(index) = (0..MAX).find(|&i| between(i) && waiting(i)).or_else(|| (0..MAX).find(|&i| between(i))) else {
+        if let Some(index) = (0..MAX).find(|&i| movable(i) && on_ap(t, i)) {
+            recall(index, "move");
+        }
         return;
     };
     let Some(proc) = t.slots[index].as_mut() else { return };
@@ -1054,6 +1107,7 @@ fn order_slot(cpu: usize, index: usize) -> bool {
     proc.info.slices += 1;
     if ap_desktop::order(cpu, proc.root, &proc.frame) {
         t.ap_current[slot] = Some((index, ticket, ap_desktop::busy_ticks(cpu)));
+        t.ap_recalled[slot] = false;
         true
     } else {
         // The mailbox was idle a moment ago; never leave a reservation.
@@ -1097,6 +1151,13 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
         // Nothing ran: the frame is as ordered, and runs next time.
         ap_desktop::Trap::Refused => Leave::Yield,
         _ if !user_ok => Leave::Exit(Exit::BadFrame),
+        ap_desktop::Trap::Recalled => {
+            // The AP took the recall IPI at CPL3 (ADR-0362).
+            crate::serial::write_fmt(format_args!("WOLFOS_APP_RECALLED pid={} cpu={cpu}\n", proc.info.pid));
+            proc.frame = frame;
+            Leave::Preempted
+        }
+        // Out of time: preempted.
         ap_desktop::Trap::Timer => {
             proc.frame = frame;
             Leave::Preempted
@@ -1313,10 +1374,12 @@ pub fn kill(pid: u64) -> Result<(), Error> {
             slot.as_ref().is_some_and(|p| p.info.pid == pid && !matches!(p.info.state, State::Ended(_)))
         }).ok_or(Error::NoSuchProcess)?;
         if on_ap(t, index) {
-            // It ends when its slice on the AP comes back: at most a slice.
+            // It ends when its slice on the AP comes back, which the
+            // recall IPI makes at once (ADR-0362), or at most a slice.
             if let Some(proc) = t.slots[index].as_mut() {
                 proc.kill = true;
             }
+            recall(index, "kill");
             return Ok(());
         }
         end(index, Exit::Killed);
@@ -1464,6 +1527,10 @@ fn shared_call(pid: u64, number: u64, args: [u64; 3]) -> Option<u64> {
                 }
             }
             if busy {
+                let grantee = t.slots.iter().position(|p| p.as_ref().is_some_and(|p| p.info.pid == b));
+                if let Some(index) = grantee {
+                    recall(index, "grant");
+                }
                 return None;
             }
             t.regions.grant(frames, &mut Spaces(&mut t.slots), pid, a, b, c).map(|()| 0)

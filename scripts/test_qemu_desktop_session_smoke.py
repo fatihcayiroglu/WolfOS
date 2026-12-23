@@ -9,7 +9,7 @@ from qemu_desktop_session_smoke import (
     check_launcher, launcher_corner, start_point, SELECTED,
     check_files_line, seeded_size, WOLF_FILES_SOURCE, launcher_entries, LAUNCHER_SOURCE, EDITED,
     plan, ppm, ready, taskbar_point, validate, check_apps, check_paint_screen, PAINT_BLUE, PAINT_STRIP,
-    check_cube_screen, cube_colours, CUBE_BACKGROUND, check_smp, SMP_ONLINE, SMP_PREPARED,
+    check_cube_screen, cube_colours, CUBE_BACKGROUND, check_smp, check_recall, SMP_ONLINE, SMP_PREPARED,
 )
 
 READY_LINE = ("WOLFOS_DESKTOP_READY width=800 height=600 at=112,84 terminal=100,116 monitor=587,52 settings=320,185 "
@@ -97,6 +97,8 @@ HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptiv
 
 
 MOVE = "WOLFOS_APP_MIGRATE pid=4 from=1 to=0"
+SPIN_RECALL = "WOLFOS_APP_RECALL pid=3 cpu=1 why=kill"
+SPIN_RECALLED = "WOLFOS_APP_RECALLED pid=3 cpu=1"
 COUNT_ROUND = "WOLFOS_APP_SHOOTDOWN pid=4 targets=0x3 acked=0x3"
 
 
@@ -122,6 +124,9 @@ def with_placement(rows):
             out.append(SMP_PREPARED)
         if row.startswith("WOLFOS_APP_SPAWN ") and SMP_ONLINE not in out:
             out.append(SMP_ONLINE)
+        if row.startswith("WOLFOS_APP_EXIT name=spin "):
+            # Killed while it ran on AP 1: called back first (ADR-0362).
+            out += [SPIN_RECALL, SPIN_RECALLED]
         if row.startswith("WOLFOS_APP_EXIT "):
             out += placed(row)
         out.append(row)
@@ -972,6 +977,44 @@ class SmpPlacementTests(unittest.TestCase):
         rows[at] = rows[at].replace("slices=5", "slices=1")
         with self.assertRaises(ValueError):
             check_smp(rows)
+
+class RecallTests(unittest.TestCase):
+    """ADR-0362: a slice is called back from its AP with an IPI."""
+
+    def rows(self):
+        return [row.rstrip("\r") for row in log().splitlines()]
+
+    def test_spin_is_called_back_for_its_kill(self):
+        self.assertEqual(check_recall(self.rows()), "1 recall IPIs sent and 1 taken at CPL3")
+        self.assertIn("1 recall IPIs sent", validate(log(), SHUTDOWN, 0))
+
+    def test_a_kill_on_the_ap_without_a_recall_fails(self):
+        rows = self.rows()
+        for bad in ([r for r in rows if r != SPIN_RECALL], [r for r in rows if r != SPIN_RECALLED]):
+            with self.assertRaises(ValueError):
+                check_recall(bad)
+        # Taken before it was sent is no recall.
+        swapped = list(rows)
+        a, b = swapped.index(SPIN_RECALL), swapped.index(SPIN_RECALLED)
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        with self.assertRaises(ValueError):
+            check_recall(swapped)
+
+    def test_spin_ending_on_the_bsp_needs_no_kill_recall_but_some_recall(self):
+        rows = self.rows()
+        at = next(i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_CPU name=spin "))
+        rows[at] = rows[at].replace("cpu=1", "cpu=0")
+        moved = [r.replace("why=kill", "why=move") for r in rows]
+        self.assertIn("1 taken", check_recall(moved))
+        with self.assertRaises(ValueError):
+            check_recall([r for r in moved if not r.startswith("WOLFOS_APP_RECALLED ")])
+
+    def test_recall_lines_must_be_well_formed_and_name_exited_programs(self):
+        rows = self.rows()
+        for extra in ("WOLFOS_APP_RECALL pid=3 cpu=0 why=kill", "WOLFOS_APP_RECALL pid=3 cpu=1 why=fun",
+                      "WOLFOS_APP_RECALLED pid=99 cpu=1", "WOLFOS_APP_RECALL pid=99 cpu=1 why=move"):
+            with self.assertRaises(ValueError, msg=extra):
+                check_recall(rows + [extra])
 
 if __name__ == "__main__":
     unittest.main()
