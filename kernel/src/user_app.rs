@@ -294,6 +294,9 @@ struct Proc {
     /// good; it was reported ended once.
     stranded: bool,
     reported: bool,
+    /// A slice of it came back from an AP: logged once, so a test can
+    /// act on a program known to be running on an AP.
+    seen_on_ap: bool,
 }
 
 /// A retirement TLB round in progress: the barrier the CPUs acknowledge in
@@ -861,6 +864,7 @@ fn launch(name: ProcName, image: &[u8], hhdm: u64, args: &[u8]) -> Result<Proc, 
         tlb: pcid::Tlb::new(0),
         stranded: false,
         reported: false,
+        seen_on_ap: false,
     })
 }
 
@@ -1477,6 +1481,22 @@ fn done_on_ap(cpu: usize) -> Option<usize> {
     if !quiet {
         end(index, Exit::BadFrame);
         return None;
+    }
+    // A recall IPI crossed a slice that ended another way first: the
+    // slice is still back on this AP before the process moves or ends.
+    if t.ap_recalled[slot] && !matches!(trap, ap_desktop::Trap::Recalled) {
+        let by = match trap {
+            ap_desktop::Trap::Syscall => "call",
+            ap_desktop::Trap::Timer => "timer",
+            ap_desktop::Trap::Fault { .. } => "fault",
+            ap_desktop::Trap::Refused => "refused",
+            ap_desktop::Trap::Recalled => "recall",
+        };
+        crate::serial::write_fmt(format_args!("WOLFOS_APP_RECALL_CROSSED pid={} cpu={cpu} by={by}\n", proc.info.pid));
+    }
+    if !proc.seen_on_ap && !matches!(trap, ap_desktop::Trap::Refused) {
+        proc.seen_on_ap = true;
+        crate::serial::write_fmt(format_args!("WOLFOS_APP_ON_AP pid={} cpu={cpu}\n", proc.info.pid));
     }
     let mut inline = false;
     let why = match trap {

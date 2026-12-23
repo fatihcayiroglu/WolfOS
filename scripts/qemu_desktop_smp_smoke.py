@@ -50,6 +50,9 @@ EXIT = re.compile(r"WOLFOS_APP_EXIT name=(spin|simd) pid=(\d+) exit=(-?\d+) cpl3
                   r"syscalls=(\d+) ticks=(\d+) frames_freed=(\d+) pmm_no_leak=([01])")
 RECALL = re.compile(rf"WOLFOS_APP_RECALL pid=(\d+) cpu={CPU} why=(kill|grant|move|affinity)")
 RECALLED = re.compile(rf"WOLFOS_APP_RECALLED pid=(\d+) cpu={CPU}")
+# The slice ended another way (a timer tick, a call, a fault) just before
+# the recall IPI arrived: it is still back on that AP before anything else.
+CROSSED = re.compile(rf"WOLFOS_APP_RECALL_CROSSED pid=(\d+) cpu={CPU} by=(call|timer|fault|refused)")
 MIGRATE = re.compile(rf"WOLFOS_APP_MIGRATE pid=(\d+) from={CPU} to={CPU}")
 SHOOTDOWN = re.compile(r"WOLFOS_APP_SHOOTDOWN pid=(\d+) targets=0x([0-9a-f]+) acked=0x([0-9a-f]+)")
 AFFINITY = re.compile(r"WOLFOS_APP_AFFINITY pid=(\d+) mask=0x([0-9a-f]+)")
@@ -221,6 +224,10 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
             recalls.append((i, int(m.group(1)), int(m.group(2)), m.group(3)))
     taken = [(i, int(m.group(1)), int(m.group(2))) for i, m in
              ((i, RECALLED.fullmatch(r)) for i, r in enumerate(rows)) if m]
+    # Back on its AP either way: by the recall, or by a slice end the
+    # recall crossed. Only the first counts as a call back by IPI.
+    back = sorted(taken + [(i, int(m.group(1)), int(m.group(2))) for i, m in
+                           ((i, CROSSED.fullmatch(r)) for i, r in enumerate(rows)) if m])
     killed_on_ap = 0
     for pid in range(1, spins + 1):
         run = runs[pid]
@@ -233,9 +240,9 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
         if not kill:
             continue
         cpu = next(c for i, p, c, why in recalls if i == kill[0])
-        if cpu != run.cpu or not any(p == pid and c == cpu and kill[0] < i < exit_at for i, p, c in taken):
+        if cpu != run.cpu or not any(p == pid and c == cpu and kill[0] < i < exit_at for i, p, c in back):
             raise ValueError(f"spin pid {pid}'s kill recall to CPU {cpu} was not taken there before its exit")
-        killed_on_ap += 1
+        killed_on_ap += any(p == pid and c == cpu and kill[0] < i < exit_at for i, p, c in taken)
     if cpus > 1 and killed_on_ap == 0:
         raise ValueError("no kill called a running spin back by IPI")
 
@@ -265,7 +272,7 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
         first, move = moves[0]
         old = int(move.group(2))
         called = [i for i, p, c, why in recalls if p == pid and c == old and why == "affinity" and after < i < first]
-        took = [i for i, p, c in taken if p == pid and c == old and called and called[0] < i < first]
+        took = [i for i, p, c in back if p == pid and c == old and called and called[0] < i < first]
         if old != 0 and (len(called) != 1 or not took):
             raise ValueError(f"the pinned spin moved off AP {old} without a recall taken there first")
         if run.ran & (1 << old) == 0 or run.ran & (1 << cpu) == 0:
@@ -340,9 +347,11 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
             for pid in (spins + 1, spins + 2):
                 command("run simd &", f"WOLFOS_APP_SPAWN name=simd pid={pid} ".encode())
             if moved_simd := simd_move(cpus, stall):
-                # Let it run on its AP first: it moves in mid-run.
-                time.sleep(2.0)
+                # Move it in mid-run: once a slice of it has come back from
+                # an AP. A fixed wait raced its exit on fast runners, where
+                # it has an AP to itself and ends in about two seconds.
                 pid, mask = moved_simd
+                wait_for(proc, output, f"WOLFOS_APP_ON_AP pid={pid} ".encode(), deadline)
                 command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
             for pid in (spins + 1, spins + 2):
                 wait_for(proc, output, f"WOLFOS_APP_EXIT name=simd pid={pid} ".encode(), deadline)
