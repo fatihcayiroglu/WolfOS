@@ -361,12 +361,20 @@ fn pump(desk: &mut Desk<'_>) -> bool {
                     user_app::State::Ended(user_app::Exit::Killed) => -9,
                     _ => -1,
                 };
-                // Where it ran (ADR-0360): its processor and how many
-                // slices it was given there.
+                // Where it ran (ADR-0360, ADR-0361): its last processor,
+                // every one that held its root, its slices and its moves,
+                // and, if it ran on more than one, the TLB round each
+                // acknowledged before its frames went back.
                 serial::write_fmt(format_args!(
-                    "WOLFOS_APP_CPU name={} pid={} cpu={} slices={}\n",
-                    p.name.as_str(), p.pid, p.cpu, p.slices,
+                    "WOLFOS_APP_CPU name={} pid={} cpu={} ran={:#x} slices={} migrations={}\n",
+                    p.name.as_str(), p.pid, p.cpu, p.ran, p.slices, p.migrations,
                 ));
+                if p.flushed != 0 {
+                    serial::write_fmt(format_args!(
+                        "WOLFOS_APP_SHOOTDOWN pid={} targets={:#x} acked={:#x}\n",
+                        p.pid, p.ran, p.flushed,
+                    ));
+                }
                 serial::write_fmt(format_args!(
                     "WOLFOS_APP_EXIT name={} pid={} exit={exit} cpl3=1 own_cr3=1 preemptive=1 syscalls={} ticks={} frames_freed={} pmm_no_leak={}\n",
                     p.name.as_str(), p.pid, p.syscalls, p.ticks, p.freed, u8::from(p.freed == p.leased),

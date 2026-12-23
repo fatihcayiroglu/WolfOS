@@ -96,17 +96,26 @@ HEAP_EXIT = ("WOLFOS_APP_EXIT name=heap pid=11 exit=0 cpl3=1 own_cr3=1 preemptiv
              "frames_freed=7 pmm_no_leak=1")
 
 
-def placed(exit_row, slices=None):
-    """The WOLFOS_APP_CPU line the desktop logs right before `exit_row`:
-    on AP 1, spin in five slices and every other program in three."""
+MOVE = "WOLFOS_APP_MIGRATE pid=4 from=1 to=0"
+COUNT_ROUND = "WOLFOS_APP_SHOOTDOWN pid=4 targets=0x3 acked=0x3"
+
+
+def placed(exit_row):
+    """The lines the desktop logs right before `exit_row` (ADR-0361): where
+    the program ran, then, for count, which moved from AP 1 to the BSP while
+    spin held the AP and ran on both, the TLB round both acknowledged. spin
+    ran in five slices, every other program in three."""
     name, pid = exit_row.split()[1:3]
-    count = slices if slices is not None else 5 if name == "name=spin" else 3
-    return f"WOLFOS_APP_CPU {name} {pid} cpu=1 slices={count}"
+    count = 5 if name == "name=spin" else 3
+    if pid == "pid=4":
+        return [f"WOLFOS_APP_CPU {name} {pid} cpu=0 ran=0x3 slices={count} migrations=1", COUNT_ROUND]
+    return [f"WOLFOS_APP_CPU {name} {pid} cpu=1 ran=0x2 slices={count} migrations=0"]
 
 
 def with_placement(rows):
-    """`rows` as an SMP desktop logs them (ADR-0360): its one AP prepared
-    at boot and online before the first program, and each exit placed."""
+    """`rows` as an SMP desktop logs them (ADR-0360, ADR-0361): its one AP
+    prepared at boot and online before the first program, count moved to
+    the BSP after it started, and each exit placed."""
     out = []
     for row in rows:
         if row == "WOLFOS_BOOT_OK":
@@ -114,8 +123,10 @@ def with_placement(rows):
         if row.startswith("WOLFOS_APP_SPAWN ") and SMP_ONLINE not in out:
             out.append(SMP_ONLINE)
         if row.startswith("WOLFOS_APP_EXIT "):
-            out.append(placed(row))
+            out += placed(row)
         out.append(row)
+        if row == "WOLFOS_APP_SPAWN name=count pid=4 frames=7":
+            out.append(MOVE)
     return out
 
 
@@ -871,15 +882,17 @@ class CubeScreenEvidenceTests(unittest.TestCase):
 
 
 class SmpPlacementTests(unittest.TestCase):
-    """ADR-0360: every program runs at CPL3 on the AP, each exit logged
-    with where it ran."""
+    """ADR-0360, ADR-0361: every program runs at CPL3 on the AP, one moves
+    to the BSP and back, and a program that ran on both is retired only
+    after both acknowledged its TLB round."""
 
     def rows(self):
         return [row.rstrip("\r") for row in log().splitlines()]
 
-    def test_every_program_runs_on_the_ap(self):
+    def test_every_program_runs_on_the_ap_and_count_moves(self):
         summary = check_smp(self.rows())
-        self.assertEqual(summary, "all 20 programs ran on AP 1, spin in 5 preempted slices")
+        self.assertEqual(summary, "all 20 programs ran on AP 1, 1 moved between CPUs, 1 ran on both and each "
+                                  "CPU acknowledged its TLB round, spin in 5 preempted slices")
         self.assertIn(summary, validate(log(), SHUTDOWN, 0))
 
     def test_the_ap_must_be_prepared_and_online_before_programs(self):
@@ -897,28 +910,61 @@ class SmpPlacementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_smp(late)
 
-    def test_each_exit_needs_its_placement_on_the_ap(self):
+    def test_each_exit_needs_its_placement(self):
         rows = self.rows()
         cpu_rows = [i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_CPU ")]
         self.assertEqual(len(cpu_rows), 20)
         for i in cpu_rows:
-            missing = rows[:i] + rows[i + 1:]
             with self.assertRaises(ValueError, msg=rows[i]):
-                check_smp(missing)
-            for wrong in (rows[i].replace("cpu=1", "cpu=0"), re.sub(r"slices=\d+", "slices=0", rows[i]),
-                          rows[i].replace(" pid=", " pid=9"), rows[i].replace("slices=", "slices=x")):
-                if wrong == rows[i]:
-                    continue
+                check_smp(rows[:i] + rows[i + 1:])
+            for wrong in (re.sub(r"cpu=\d", "cpu=2", rows[i]), re.sub(r"ran=0x\d", "ran=0x1", rows[i]),
+                          re.sub(r"slices=\d+", "slices=0", rows[i]), re.sub(r"migrations=\d+", "migrations=2", rows[i]),
+                          rows[i].replace(" pid=", " pid=9"), rows[i].replace("ran=0x", "ran=0x1")):
                 changed = list(rows)
                 changed[i] = wrong
                 with self.assertRaises(ValueError, msg=wrong):
                     check_smp(changed)
-        # Placement after its exit, not before, fails.
+        # A placement after its exit fails.
         swapped = list(rows)
         first = cpu_rows[0]
         swapped[first], swapped[first + 1] = swapped[first + 1], swapped[first]
         with self.assertRaises(ValueError):
             check_smp(swapped)
+
+    def test_a_program_on_two_cpus_needs_both_acknowledgements(self):
+        rows = self.rows()
+        for wrong in (COUNT_ROUND.replace("acked=0x3", "acked=0x2"), COUNT_ROUND.replace("targets=0x3", "targets=0x2"),
+                      COUNT_ROUND.replace("pid=4", "pid=3")):
+            changed = [wrong if r == COUNT_ROUND else r for r in rows]
+            with self.assertRaises(ValueError, msg=wrong):
+                check_smp(changed)
+        with self.assertRaises(ValueError):
+            check_smp([r for r in rows if r != COUNT_ROUND])
+        # A program that ran on one CPU has no round.
+        hello = next(i for i, r in enumerate(rows) if r.startswith("WOLFOS_APP_CPU name=hello pid=1 "))
+        with self.assertRaises(ValueError):
+            check_smp(rows[:hello + 1] + ["WOLFOS_APP_SHOOTDOWN pid=1 targets=0x3 acked=0x3"] + rows[hello + 1:])
+
+    def test_moves_must_match_where_a_program_ended(self):
+        rows = self.rows()
+        for bad in ([r for r in rows if r != MOVE],
+                    [MOVE.replace("from=1", "from=0") if r == MOVE else r for r in rows],
+                    [MOVE.replace("to=0", "to=1") if r == MOVE else r for r in rows],
+                    rows + ["WOLFOS_APP_MIGRATE pid=99 from=1 to=0"]):
+            with self.assertRaises(ValueError):
+                check_smp(bad)
+        # Back to the AP: count ends on AP 1 after two moves.
+        back = list(rows)
+        back.insert(back.index(MOVE) + 1, "WOLFOS_APP_MIGRATE pid=4 from=0 to=1")
+        at = next(i for i, r in enumerate(back) if r.startswith("WOLFOS_APP_CPU name=count "))
+        back[at] = back[at].replace("cpu=0", "cpu=1").replace("migrations=1", "migrations=2")
+        self.assertIn("1 moved", check_smp(back))
+        # No program moving at all fails: the move is required evidence.
+        still = [r for r in rows if r not in (MOVE, COUNT_ROUND)]
+        at = next(i for i, r in enumerate(still) if r.startswith("WOLFOS_APP_CPU name=count "))
+        still[at] = "WOLFOS_APP_CPU name=count pid=4 cpu=1 ran=0x2 slices=3 migrations=0"
+        with self.assertRaises(ValueError):
+            check_smp(still)
 
     def test_spin_must_be_preempted_on_the_ap(self):
         rows = self.rows()
