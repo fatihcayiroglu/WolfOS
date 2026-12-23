@@ -508,6 +508,7 @@ mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
 mod display_mode_catalog;
+mod display_multi_connector;
 mod display_mode_transaction;
 mod hpet_clock;
 mod virtio_gpu_desktop_wire;
