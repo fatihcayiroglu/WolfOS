@@ -76,6 +76,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// never a syscall, EXIT, BLOCK or wakeup dispatch.
     #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke")))]
     pub fn timer_switches(&self) -> u64 { self.switches }
+    #[cfg(any(test, feature = "p3-ring3-four-elf-live-smoke"))]
     pub fn current_slice_ticks(&self) -> u64 { self.slice_ticks }
     /// Identifies the most recent timer/yield cross-PID policy decision.
     /// Any subsequent successful admission, wake, cancel, reap, block, exit
