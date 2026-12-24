@@ -579,6 +579,7 @@ struct MsixDelivery {
 impl MsixDelivery {
     /// One message per report, each acknowledged once, nothing spurious,
     /// nothing left pending or in service, and every register put back.
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     fn check(&self) -> Result<(), &'static str> {
         if !self.restored {
             return Err("msix_state_not_restored");
