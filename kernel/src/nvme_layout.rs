@@ -11,6 +11,7 @@
 pub const REG_CAP: usize = 0x00;
 pub const REG_VS: usize = 0x08;
 pub const REG_INTMS: usize = 0x0c;
+#[cfg(test)]
 pub const REG_INTMC: usize = 0x10;
 pub const REG_CC: usize = 0x14;
 pub const REG_CSTS: usize = 0x1c;
@@ -186,14 +187,17 @@ impl Command {
         self
     }
 
+    #[cfg(test)]
     pub const fn opcode(self) -> u8 {
         self.0[0] as u8
     }
 
+    #[cfg(test)]
     pub const fn cid(self) -> u16 {
         (self.0[0] >> 16) as u16
     }
 
+    #[cfg(test)]
     pub fn bytes(self) -> [u8; SQ_ENTRY_BYTES] {
         let mut bytes = [0u8; SQ_ENTRY_BYTES];
         for (chunk, dword) in bytes.chunks_exact_mut(4).zip(self.0) {
@@ -428,6 +432,7 @@ pub fn parse_controller(data: &[u8; PAGE_BYTES]) -> Result<ControllerIdentity, L
 
 impl ControllerIdentity {
     /// Largest transfer in bytes with 4 KiB pages, or None when unlimited.
+    #[cfg(test)]
     pub fn max_transfer_bytes(&self) -> Option<u64> {
         (self.mdts != 0).then(|| {
             (PAGE_BYTES as u64)
