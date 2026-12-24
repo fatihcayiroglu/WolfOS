@@ -473,6 +473,7 @@ pub mod scene {
         }
 
         /// Move the pointer to `(x, y)`, repainting whatever that changes.
+        #[cfg(any(test, any(feature = "usb-desktop-pointer-smoke", wolfos_desktop)))]
         pub fn pointer_to(&mut self, x: i32, y: i32, screen: &mut [u32]) -> Result<(), SceneError> {
             self.router
                 .handle(&mut self.desktop, Event::PointerTo { x, y })?;
