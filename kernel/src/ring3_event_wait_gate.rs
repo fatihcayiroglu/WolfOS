@@ -342,6 +342,7 @@ pub enum IrqEventError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct IrqEventTotals {
     pub entered: u64,
     pub acknowledged: u64,
