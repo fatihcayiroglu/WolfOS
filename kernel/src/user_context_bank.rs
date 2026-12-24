@@ -100,6 +100,7 @@ pub struct StoredUserFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-context-smoke")))]
 pub struct ResumePlan {
     pub pid: u64,
     pub cr3_root: u64,
@@ -376,6 +377,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Does not mutate process state or activate any context. It refuses a
     /// still-live user CR3 to avoid authorizing an unsafe return.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-context-smoke")))]
     pub fn plan_next<const N: usize>(
         &self, table: &ProcessTable<SLOTS,N>, current_pid: u64,
         actual_kernel_cr3: u64,
