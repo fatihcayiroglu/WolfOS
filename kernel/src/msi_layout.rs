@@ -473,6 +473,7 @@ pub const fn msix_entry_field(entry: u16, field: u32) -> u32 {
 
 /// (byte offset from the PBA start, bit) of `entry`'s pending bit, read as
 /// a dword.
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const fn msix_pending_bit(entry: u16) -> (u32, u32) {
     ((entry as u32 / 32) * 4, 1 << (entry % 32))
 }
