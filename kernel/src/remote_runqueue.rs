@@ -168,6 +168,7 @@ impl RemoteMailbox {
 
 /// A deterministic, nontrivial *new* job that can be independently
 /// verified by BSP without running any AP code or reading AP stacks.
+#[cfg(any(test, feature = "ap-remote-work-smoke"))]
 pub fn compute_digest(cpu: usize, generation: u64, token: u64) -> u64 {
     let mut value = token
         ^ (cpu as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
