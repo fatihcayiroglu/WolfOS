@@ -233,6 +233,7 @@ impl<'a> Sched<'a> {
     /// policy. The victim queue is consumed with the same exact-token
     /// claim as ordinary local-first picking. Does not bypass admission,
     /// generation, capacity or the caller's CPU ownership contract.
+    #[cfg(any(test, feature = "ap-ring3-repeated-scheduler-smoke"))]
     pub fn steal_from(&self, cpu: usize, source: usize) -> Result<Option<Pick>, SchedError> {
         self.check_cpu(cpu)?;
         self.check_cpu(source)?;
