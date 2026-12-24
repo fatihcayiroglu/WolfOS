@@ -77,6 +77,7 @@ fn entries(frames: [u64; FRAME_COUNT], write: bool, exec: bool) -> [u64; 4] {
     ]
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn only_entry(table: &[u64; ENTRY_COUNT], at: usize, value: u64) -> bool {
     table.iter().enumerate().all(|(i, found)|
         *found == if i == at { value } else { 0 })
