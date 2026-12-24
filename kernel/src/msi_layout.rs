@@ -362,6 +362,7 @@ pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
 
 /// One MSI-X structure placed on a single physical page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub struct MsixWindow {
     /// Page-aligned physical address of the page that holds it.
     pub page: u64,
