@@ -520,6 +520,7 @@ impl PolledController {
 }
 
 #[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke"))]
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
     run_with(frames, controller_was_enabled, |_, _, _, _| Ok(()))
 }
@@ -845,6 +846,7 @@ pub(crate) fn session<T>(
 
 /// BSP only, interrupts disabled, after the APs park.
 #[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke"))]
 pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let Some((evidence, controller_was_enabled)) = session(hhdm, entries, run) else {
         return false;
