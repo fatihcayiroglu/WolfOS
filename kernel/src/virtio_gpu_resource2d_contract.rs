@@ -105,6 +105,7 @@ pub const PROBE_MAX_INDEX: u16 = 14;
 /// second-geometry discovery (8), the transactional change (8 + readback) and,
 /// when the confirmation window really elapsed, the verified rollback (8).
 /// 46 is the worst case; anything above it is not a legal desktop command.
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-desktop-scanout-smoke", not(feature = "qemu-virtio-gpu-damage-live-smoke"))))]
 pub const DESKTOP_MAX_INDEX: u16 = 46;
 /// 32x32 changed and restored: two fenced transfer/flush pairs (four extra).
 pub const DAMAGE_LIVE_MAX_INDEX: u16 = 50;
