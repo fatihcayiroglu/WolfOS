@@ -37,11 +37,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from qemu_desktop_session_smoke import Qmp, wait_for
+from qemu_desktop_session_smoke import INPUT, Qmp, key, wait_for
 
 TIMEOUT = 300.0
-MOVE_TRIES = 4  # typings of the simd move (ADR-0371)
-MOVE_WAIT = 30.0  # seconds each typing has to show its affinity line
+# Long enough for QEMU to send the key releases it still holds (100 ms
+# each) before the last Enter goes down alone.
+KEYS_DRAIN = 2.0
 CPU = r"([0-9]|1[0-5])"
 PREPARED = re.compile(r"WOLFOS_SMP_DESKTOP_PREPARED ok=([01]) cpus=(\d+) aps=(\d+)")
 ONLINE = re.compile(rf"WOLFOS_SMP_DESKTOP_AP cpu={CPU} online=1")
@@ -80,6 +81,34 @@ def plan(cpus: int, stall: bool = False) -> tuple[int, bool]:
 def simd_move(cpus: int, stall: bool = False) -> tuple[int, int] | None:
     """The simd moved to the BSP while it runs, and its mask."""
     return (plan(cpus)[0] + 1, 0x1) if cpus >= 2 and not stall else None
+
+
+def key_bytes(name: str) -> int:
+    """Bytes the PS/2 keyboard sends for one QMP send-key: a make and a
+    break code for each key, the modifier's too in a chord. Every key that
+    `typed` gives is one byte each way in scan code set 1."""
+    parts = name.split("-") if name.startswith("shift-") else [name]
+    for part in parts:
+        if not (part in ("spc", "ret", "shift") or (len(part) == 1 and part.isalnum())):
+            raise ValueError(f"no byte count for key {part!r}")
+    return 2 * len(parts)
+
+
+def check_keys(rows: list[str], sent: int) -> str:
+    """Raise ValueError unless every keyboard byte sent raised its IRQ1
+    and reached the desktop's queue (ADR-0373). QEMU's PS/2 controller
+    drops bytes, without a word, once its 16-byte queue is full; a typed
+    line that then runs wrong is input lost, never a reason to type it
+    again."""
+    inputs = [m for m in map(INPUT.fullmatch, rows) if m]
+    if len(inputs) != 1:
+        raise ValueError("expected one input count line")
+    irqs, eois, dropped, lost = (int(v) for v in inputs[0].groups()[:4])
+    if irqs != eois or dropped or lost:
+        raise ValueError(f"keyboard counts {irqs}/{eois} dropped={dropped} lost={lost}")
+    if irqs != sent:
+        raise ValueError(f"the keyboard delivered {irqs} of the {sent} bytes typed")
+    return f"all {sent} key bytes arrived"
 
 
 def typed(text: str) -> list[str]:
@@ -313,7 +342,8 @@ def check(rows: list[str], cpus: int, expect_fpu: str | None, stall: bool = Fals
                "and nothing placed there after" if stall else ""))
 
 
-def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
+def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> tuple[list[str], int]:
+    """The serial log, and the keyboard bytes typed."""
     with tempfile.TemporaryDirectory(prefix="wolfos-desktop-smp-") as tmp:
         qmp_path = Path(tmp) / "qmp.sock"
         cmd = ["qemu-system-x86_64", "-M", "q35", "-cpu", model, "-m", "512M", "-smp", str(cpus),
@@ -325,14 +355,21 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
         deadline = time.monotonic() + TIMEOUT
         output = bytearray()
         qmp = None
+        sent = 0
         try:
             qmp = Qmp(qmp_path, deadline)
+
+            def keys(*names: str) -> None:
+                nonlocal sent
+                sent += sum(key_bytes(name) for name in names)
+                qmp.keys(*names)
+
             wait_for(proc, output, b"WOLFOS_DESKTOP_READY ", deadline)
             wait_for(proc, output, b"focus=terminal\r\n", deadline)
 
             def command(text: str, marker: bytes) -> None:
                 start = len(output)
-                qmp.keys(*typed(text))
+                keys(*typed(text))
                 wait_for(proc, output, marker, deadline, start=start)
 
             command("layout us", b"WOLFOS_DESKTOP_COMMAND name=layout_us\r\n")
@@ -358,20 +395,8 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 # an AP.
                 pid, mask = moved_simd
                 wait_for(proc, output, f"WOLFOS_APP_ON_AP pid={pid} ".encode(), deadline)
-                # With 16 vCPUs busy, the desktop has been seen to take in
-                # this line wrong ("taskset" ran, no affinity changed).
-                # simd m waits for its move, so type it again; a stray
-                # affinity line from a wrong one fails the check below.
-                marker = f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode()
-                for attempt in range(MOVE_TRIES):
-                    start = len(output)
-                    qmp.keys(*typed(f"taskset {pid} 0x{mask:x}"))
-                    try:
-                        wait_for(proc, output, marker, min(deadline, time.monotonic() + MOVE_WAIT), start=start)
-                        break
-                    except TimeoutError:
-                        if attempt == MOVE_TRIES - 1:
-                            raise
+                # Typed once: a key lost on the way fails `check_keys`.
+                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
             for pid in (spins + 1, spins + 2):
                 wait_for(proc, output, f"WOLFOS_APP_EXIT name=simd pid={pid} ".encode(), deadline)
             # Let the balancer settle once simd is gone: a spin it moved to
@@ -388,8 +413,14 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 if pid == lost:
                     continue
                 command(f"kill {pid}", f"WOLFOS_APP_EXIT name=spin pid={pid} ".encode())
+            # The count line comes as Enter goes down, so that key's break
+            # code is never sent: every byte sent is then one the count
+            # must hold.
             start = len(output)
-            qmp.keys(*typed("poweroff"))
+            keys(*typed("poweroff")[:-1])
+            time.sleep(KEYS_DRAIN)
+            qmp.send(key("ret", True))
+            sent += 1
             wait_for(proc, output, b"WOLFOS_ACPI_POWEROFF ", deadline, start=start)
             proc.wait(timeout=max(1.0, deadline - time.monotonic()))
             output.extend(proc.stdout.read())
@@ -399,7 +430,7 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        return [row.rstrip("\r") for row in bytes(output).decode(errors="replace").splitlines()]
+        return [row.rstrip("\r") for row in bytes(output).decode(errors="replace").splitlines()], sent
 
 
 def main() -> int:
@@ -417,8 +448,9 @@ def main() -> int:
     for cpus in (int(c) for c in args.cpus.split(",")):
         rows: list[str] = []
         try:
-            rows = boot(args.iso, cpus, args.cpu_model, args.stall)
-            print("PASS: " + check(rows, cpus, None if args.fpu == "any" else args.fpu, args.stall))
+            rows, sent = boot(args.iso, cpus, args.cpu_model, args.stall)
+            print("PASS: " + check(rows, cpus, None if args.fpu == "any" else args.fpu, args.stall)
+                  + ", " + check_keys(rows, sent))
         except (ValueError, TimeoutError, RuntimeError, subprocess.TimeoutExpired) as error:
             failed += 1
             print(f"FAIL: {cpus} CPUs: {error}")
