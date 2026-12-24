@@ -12,6 +12,7 @@ use core::mem::{align_of, size_of};
 
 pub const IMAGE_BYTES:usize=512;
 pub const XMM0_OFFSET:usize=160;
+#[cfg(any(test, all(any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-fx-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
 pub const BANK_CAPACITY:usize=2;
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_BANK_CAPACITY:usize=4;
@@ -70,6 +71,7 @@ pub struct FxBank<const CAPACITY:usize>{
     active:Option<usize>,
 }
 /// Retain the existing, QEMU-verified two-PID hardware path without a change.
+#[cfg(any(test, all(any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-fx-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
 pub type UserFxBank=FxBank<BANK_CAPACITY>;
 /// Four-PID candidate bank for the next isolated Ring3 hardware milestone.
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
