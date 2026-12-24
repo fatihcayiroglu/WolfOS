@@ -187,6 +187,7 @@ pub const MSIX_ENTRY_ADDRESS_LOW: u32 = 0x0;
 pub const MSIX_ENTRY_ADDRESS_HIGH: u32 = 0x4;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_ENTRY_DATA: u32 = 0x8;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_ENTRY_VECTOR_CONTROL: u32 = 0xc;
 pub const MSIX_VECTOR_MASKED: u32 = 1;
 const PAGE_BYTES: u64 = 4096;
