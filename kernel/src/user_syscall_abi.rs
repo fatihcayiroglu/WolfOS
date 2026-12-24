@@ -44,9 +44,11 @@ pub const FRAME_BYTES: usize = GPR_BYTES + 5 * 8;
 /// AF, ZF, SF and OF. The kernel must allow these bits to vary, but a
 /// bootstrap QEMU syscall must keep IF, IOPL, DF, TF, NT, RF, VM, AC and all
 /// undefined/reserved flags clear. Bit 1 must always be set.
+#[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-yield-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "p3-ring3-irq-event-wake-smoke"))))]
 const ALLOWED_USER_RFLAGS: u64 = 0x2 | (1 << 0) | (1 << 2)
     | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
 
+#[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-yield-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "p3-ring3-irq-event-wake-smoke"))))]
 pub fn valid_user_rflags(flags: u64) -> bool {
     flags & 0x2 != 0 && flags & !ALLOWED_USER_RFLAGS == 0
 }
