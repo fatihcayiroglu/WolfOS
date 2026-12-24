@@ -400,6 +400,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn cancel_blocked_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<FRAMES>, TableError>
     {
@@ -409,6 +410,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// Legacy full-array return refuses a partial lease before mutation.
+    #[cfg(test)]
     pub fn cancel_blocked(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; FRAMES], TableError>
     {

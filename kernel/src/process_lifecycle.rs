@@ -73,6 +73,7 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Backwards-compatible, *full* PMM lease admission.
+    #[cfg(test)]
     pub fn admit(&mut self, pid: u64, root: u64, frames: [u64; N])
         -> Result<(), ProcessError>
     {
@@ -317,6 +318,7 @@ impl<const N: usize> ProcessRecord<N> {
 
     /// Count-aware teardown of a BLOCKED owner. Wait and CPU/FX references
     /// must already have been independently retired by the trusted caller.
+    #[cfg(test)]
     pub fn cancel_blocked_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<N>, ProcessError>
     {
@@ -392,6 +394,7 @@ impl<const N: usize> ProcessRecord<N> {
         self.cancel_ready_counted(pid, supervisor_cr3).map(|lease| lease.frames)
     }
 
+    #[cfg(test)]
     pub fn cancel_blocked(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; N], ProcessError>
     {
@@ -451,24 +454,30 @@ impl<const N: usize> ProcessRecord<N> {
     }
 }
 
+#[cfg(test)]
 pub struct ProcessCell<const N: usize> {
     lock: AtomicBool,
     record: UnsafeCell<ProcessRecord<N>>,
 }
 // SAFETY: record is only accessed after acquiring the AtomicBool lock;
 // the guard releases on all ordinary exits, no bare reference escapes.
+#[cfg(test)]
 unsafe impl<const N: usize> Sync for ProcessCell<N> {}
 
+#[cfg(test)]
 struct Unlock<'a>(&'a AtomicBool);
+#[cfg(test)]
 impl Drop for Unlock<'_> {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+#[cfg(test)]
 impl<const N: usize> ProcessCell<N> {
     pub const fn new() -> Self {
         Self { lock: AtomicBool::new(false),
             record: UnsafeCell::new(ProcessRecord::empty()) }
     }
+    #[cfg(test)]
     pub fn with<R>(&self, f: impl FnOnce(&mut ProcessRecord<N>) -> R)
         -> Result<R, ProcessError>
     {
