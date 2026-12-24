@@ -175,6 +175,7 @@ impl<'a> Live<'a> {
     }
 
     /// One byte from the PS/2 keyboard.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn byte(&mut self, byte: u8, screen: &mut [u32]) -> Result<Step, SceneError> {
         let mut step = Step::Nothing;
         for event in self.set1.feed(byte).as_slice() {
@@ -316,6 +317,7 @@ mod kernel {
         }
 
         /// One byte from the PS/2 keyboard; what the program read is shown.
+        #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", wolfos_desktop)))]
         pub fn byte(&mut self, byte: u8) -> Step {
             match self.live.byte(byte, self.screen) {
                 Ok(step) => self.after(step),
