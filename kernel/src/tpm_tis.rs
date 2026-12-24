@@ -120,6 +120,7 @@ pub enum LocalityGrant {
 
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 impl LocalityGrant {
+    #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
     pub const fn name(self) -> &'static str {
         match self {
             Self::AlreadyActive => "already_active",
