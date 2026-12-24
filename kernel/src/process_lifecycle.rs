@@ -116,6 +116,7 @@ impl<const N: usize> ProcessRecord<N> {
         Ok(())
     }
 
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn owned_frames(&self) -> &[u64] { &self.frames[..self.frame_count] }
 
     /// Called ONLY once the hardware CR3 has switched into this root.

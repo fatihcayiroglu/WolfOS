@@ -122,6 +122,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// at the process PML4 root could wrongly authorize a handoff/reap under
     /// another page of the same live PMM lease. READY/BLOCKED/EXITED owners
     /// keep those frames pinned until their exact lease is relinquished.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn owns_live_cr3(&self, root: u64) -> bool {
         root != 0 && self.slots.iter().any(|p|
             Self::live(p.state) && p.owned_frames().contains(&root)
@@ -412,6 +413,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// One supervisor root may never be any physical page of any live PID.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     fn verify_supervisor_cr3(&self, root: u64) -> Result<(), TableError> {
         if root == 0 || root & (PAGE - 1) != 0
             || root >= (1 << 52) || self.owns_live_cr3(root)
