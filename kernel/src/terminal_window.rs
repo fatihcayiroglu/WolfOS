@@ -336,6 +336,7 @@ pub mod scene {
     #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const READ: &[u8] = "İş çağıx\x7f\r".as_bytes();
     /// The screen after the session, composed incrementally.
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const FNV: u64 = 0xbbd8_6d71_ccf5_fa79;
     /// Pixels written by every incremental repaint together, the first
     /// full one included.
