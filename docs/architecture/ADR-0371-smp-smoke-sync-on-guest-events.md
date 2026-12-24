@@ -69,3 +69,12 @@ itself: its first call after its first AP slice can come after the move.
 The smoke's `WOLFOS_APP_ON_AP` wait and the kernel's CPU mask (`ran`)
 show that it ran on an AP first. Without an argument, `simd` runs its 96
 rounds as before.
+
+On this change's P0 at 16 vCPUs, the desktop logged
+`WOLFOS_DESKTOP_COMMAND name=taskset` but changed no affinity: the line
+it took in was not the one typed. Since `simd m` waits for its move, the
+smoke now types the move again when no affinity line follows within 30
+seconds, at most four times. A wrong line that does change an affinity
+logs a different `WOLFOS_APP_AFFINITY` line, and the check's exact list
+of affinity lines fails on it. Why the busy desktop took in a different
+line is not yet known.

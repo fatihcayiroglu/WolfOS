@@ -40,6 +40,8 @@ from pathlib import Path
 from qemu_desktop_session_smoke import Qmp, wait_for
 
 TIMEOUT = 300.0
+MOVE_TRIES = 4  # typings of the simd move (ADR-0371)
+MOVE_WAIT = 30.0  # seconds each typing has to show its affinity line
 CPU = r"([0-9]|1[0-5])"
 PREPARED = re.compile(r"WOLFOS_SMP_DESKTOP_PREPARED ok=([01]) cpus=(\d+) aps=(\d+)")
 ONLINE = re.compile(rf"WOLFOS_SMP_DESKTOP_AP cpu={CPU} online=1")
@@ -356,7 +358,20 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 # an AP.
                 pid, mask = moved_simd
                 wait_for(proc, output, f"WOLFOS_APP_ON_AP pid={pid} ".encode(), deadline)
-                command(f"taskset {pid} 0x{mask:x}", f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode())
+                # With 16 vCPUs busy, the desktop has been seen to take in
+                # this line wrong ("taskset" ran, no affinity changed).
+                # simd m waits for its move, so type it again; a stray
+                # affinity line from a wrong one fails the check below.
+                marker = f"WOLFOS_APP_AFFINITY pid={pid} mask=0x{mask:x}\r\n".encode()
+                for attempt in range(MOVE_TRIES):
+                    start = len(output)
+                    qmp.keys(*typed(f"taskset {pid} 0x{mask:x}"))
+                    try:
+                        wait_for(proc, output, marker, min(deadline, time.monotonic() + MOVE_WAIT), start=start)
+                        break
+                    except TimeoutError:
+                        if attempt == MOVE_TRIES - 1:
+                            raise
             for pid in (spins + 1, spins + 2):
                 wait_for(proc, output, f"WOLFOS_APP_EXIT name=simd pid={pid} ".encode(), deadline)
             # Let the balancer settle once simd is gone: a spin it moved to
