@@ -13,6 +13,7 @@
 use super::damage::Rect;
 use super::surface_pixels::{Error as PixelError, Identity};
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
 use super::surface_pixels::{compose, CompositionReport, SurfacePixels};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,6 +294,7 @@ impl<const N: usize> SurfaceLedger<N> {
     /// No GPU submission or hardware visibility is implied.
     #[allow(clippy::too_many_arguments)]
     #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
     pub fn compose_live(
         &self,
         destination: &mut [u32],

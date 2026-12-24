@@ -11,6 +11,7 @@ use super::damage::Rect;
 use super::surface_ledger::{Error as LedgerError, SurfaceLedger};
 use super::surface_pixels::Identity;
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
 use super::surface_pixels::{CompositionReport, SurfacePixels};
 
 #[cfg(test)]
@@ -64,6 +65,7 @@ pub fn open_registered<const S: usize, const F: usize, const N: usize>(
     ledger.open(pid,pid).map_err(Error::Ledger)
 }
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
 fn authorize_surface<const S: usize, const F: usize>(
     registry: &ProcessTable<S,F>, identity: Identity
 ) -> Result<(), Error> {
@@ -80,6 +82,7 @@ fn authorize_surface<const S: usize, const F: usize>(
 /// The caller must hold one lock throughout; this does NOT map user pages.
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
 pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &SurfaceLedger<N>,
