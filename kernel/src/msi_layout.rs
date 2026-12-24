@@ -201,6 +201,7 @@ const BAR_COUNT: u8 = 6;
 const BAR_IO_SPACE: u32 = 1;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_MEMORY_TYPE_MASK: u32 = 0b110;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_MEMORY_ADDRESS_MASK: u32 = !0xf;
 
 /// Where one function's MSI-X capability lives and what it declares.
