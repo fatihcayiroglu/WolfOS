@@ -114,6 +114,7 @@ pub const DAMAGE_LIVE_MAX_INDEX: u16 = 50;
 #[cfg(any(test, all(feature = "qemu-virtio-gpu-two-dirty-rects-smoke", not(feature = "qemu-virtio-gpu-window-move-smoke"))))]
 pub const TWO_DIRTY_MAX_INDEX: u16 = 58;
 /// Three two-window surface states, 12 additional distinct fenced commands.
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-window-move-smoke", not(feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))))]
 pub const WINDOW_MOVE_MAX_INDEX: u16 = 70;
 /// Five opaque z-order frames, 7 bounded transfer+flush pairs.
 #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
