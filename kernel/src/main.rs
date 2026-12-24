@@ -744,6 +744,7 @@ mod hpet_clock;
     feature = "user-surface-pf-retire-smoke",
     feature = "user-surface-fault-recovery-smoke",
 ))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 mod virtio_gpu_desktop_wire;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_edid_base;
