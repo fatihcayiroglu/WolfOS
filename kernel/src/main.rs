@@ -693,6 +693,7 @@ mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
 #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_policy;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_scale;
@@ -718,6 +719,7 @@ mod desktop_terminal_smoke;
 mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_catalog;
 #[cfg(test)]
@@ -804,6 +806,7 @@ mod virtio_gpu_notify_ro;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
 mod virtio_gpu_display_info_contract;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod virtio_gpu_display_info;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]
 mod qemu_dispi_contract;
