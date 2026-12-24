@@ -48,6 +48,33 @@ On a fast runner, `simd` with an AP to itself needs only about that long
 for the rest of its run. The statement above that the move no longer
 depends on runner speed was therefore wrong.
 
-The smoke now types that one command with 10 ms key holds (QMP
-`hold-time`), so it takes about 0.15 seconds. `Qmp.keys` takes an
-optional hold time. Every other command keeps QEMU's default.
+The first attempt typed that one command with 10 ms key holds. Main's P0
+for `ebd881e` showed that this loses keys: the desktop logged
+`WOLFOS_DESKTOP_COMMAND name=unknown`, and the move never happened.
+Commands are typed with QEMU's default hold again.
+
+Next, the moved `simd` ran four times its checks (`run simd 4 &`). That
+failed too: on a 16-vCPU runner the desktop took more than four seconds
+to take in the typed command while seven programs kept the other vCPUs
+busy. Any fixed length races the desktop's speed.
+
+So the moved `simd` now waits for its move. Run as `simd m`, it checks
+its registers as before. At every fourth round it also asks for its CPU
+mask (call 60) and, once that mask is the BSP alone, for the CPU it runs
+on (call 62). It finishes only when the mask is the BSP alone and it runs
+there, and after at least its usual 96 rounds. If no move comes within
+3072 rounds, it exits 5 ("simd not moved"), which the smoke reports as a
+failure, so a missing move cannot pass. It does not watch for the AP
+itself: its first call after its first AP slice can come after the move.
+The smoke's `WOLFOS_APP_ON_AP` wait and the kernel's CPU mask (`ran`)
+show that it ran on an AP first. Without an argument, `simd` runs its 96
+rounds as before.
+
+On this change's P0 at 16 vCPUs, the desktop logged
+`WOLFOS_DESKTOP_COMMAND name=taskset` but changed no affinity: the line
+it took in was not the one typed. Since `simd m` waits for its move, the
+smoke now types the move again when no affinity line follows within 30
+seconds, at most four times. A wrong line that does change an affinity
+logs a different `WOLFOS_APP_AFFINITY` line, and the check's exact list
+of affinity lines fails on it. Why the busy desktop took in a different
+line is not yet known.
