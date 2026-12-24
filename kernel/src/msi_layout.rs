@@ -19,6 +19,7 @@ const MAX_CAPABILITIES: usize = 48;
 const CONTROL_ENABLE: u16 = 1 << 0;
 #[cfg(any(test, feature = "edu-msi-smoke"))]
 const CONTROL_MULTIPLE_CAPABLE_SHIFT: u16 = 1;
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
 const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
 const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
@@ -113,10 +114,12 @@ impl MsiCapability {
         (self.control >> CONTROL_MULTIPLE_CAPABLE_SHIFT) & 0b111
     }
     /// Control value enabling exactly one vector, other bits preserved.
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn single_vector_enable(&self) -> u16 {
         (self.control & !CONTROL_MULTIPLE_ENABLE_MASK) | CONTROL_ENABLE
     }
     /// Control value with MSI disabled and one vector, other bits preserved.
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn disabled(&self) -> u16 {
         self.control & !(CONTROL_MULTIPLE_ENABLE_MASK | CONTROL_ENABLE)
     }
