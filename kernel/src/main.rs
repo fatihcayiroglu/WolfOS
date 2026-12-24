@@ -999,6 +999,7 @@ mod lapic_mmio_layout;
     feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
     feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke",
     feature = "ap-ring3-timer-migration-smoke"))]
+#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-local-timer-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
