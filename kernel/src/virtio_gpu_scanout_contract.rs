@@ -5,6 +5,7 @@ pub const CMD_SET_SCANOUT:u32=0x0103;
 #[cfg(any(test, all(feature = "qemu-virtio-gpu-scanout-live-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const CMD_RESOURCE_FLUSH:u32=0x0104;
 pub const REQUEST_BYTES:usize=48;
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-scanout-live-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const WIDTH:u32=64;
 pub const HEIGHT:u32=64;
 pub const SCANOUT_ID:u32=0;
@@ -28,6 +29,7 @@ pub fn unique_fences<const N:usize>(f:[u64;N])->Result<(),Error>{
     }
     Ok(())
 }
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-scanout-live-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub fn set(resource:u32,transfer_ack:bool,x:u32,y:u32,w:u32,h:u32,
            fence:u64)->Result<Request,Error>{
     if !transfer_ack{return Err(Error::NoTransferAck);}
