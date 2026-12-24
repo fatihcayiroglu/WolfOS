@@ -304,6 +304,7 @@ const BAR_MEMORY_TYPE_64: u32 = 0b100;
 /// records it. A 64-bit BAR takes the next register as its high dword, so
 /// it may not start in the last register; I/O BARs and the reserved memory
 /// type are refused.
+#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     let raw = bar_low(config, bir)?;
     if raw & BAR_IO_SPACE != 0 {
@@ -397,6 +398,7 @@ pub fn msix_pba_window(
 
 /// Like `msix_table_window`, for a function whose table BAR may be 64-bit
 /// (`memory_bar`), as NVMe controllers' BAR0 is.
+#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub fn msix_table_window_any_bar(
     config: &[u8; 256],
     cap: MsixCapability,
@@ -413,6 +415,7 @@ pub fn msix_table_window_any_bar(
 }
 
 /// Like `msix_pba_window`, for a function whose PBA BAR may be 64-bit.
+#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub fn msix_pba_window_any_bar(
     config: &[u8; 256],
     cap: MsixCapability,
