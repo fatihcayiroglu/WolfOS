@@ -20,7 +20,9 @@
 /// Register offsets inside one locality's 4 KiB page.
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_ACCESS: u16 = 0x00;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_STS: u16 = 0x18;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_DATA_FIFO: u16 = 0x24;
 
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
@@ -30,10 +32,15 @@ pub const ACCESS_ACTIVE_LOCALITY: u8 = 0x20;
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_REQUEST_USE: u8 = 0x02;
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_VALID: u8 = 0x80;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_COMMAND_READY: u8 = 0x40;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_GO: u8 = 0x20;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_DATA_AVAIL: u8 = 0x10;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const STS_DATA_EXPECT: u8 = 0x08;
 
 pub const ST_NO_SESSIONS: u16 = 0x8001;
