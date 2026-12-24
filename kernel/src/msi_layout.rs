@@ -15,6 +15,7 @@ pub const CAP_ID_MSIX: u8 = 0x11;
 const MAX_CAPABILITIES: usize = 48;
 
 const CONTROL_ENABLE: u16 = 1 << 0;
+#[cfg(any(test, feature = "edu-msi-smoke"))]
 const CONTROL_MULTIPLE_CAPABLE_SHIFT: u16 = 1;
 const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
@@ -104,6 +105,7 @@ impl MsiCapability {
         self.control & CONTROL_ENABLE != 0
     }
     /// log2 of the number of vectors the function requests.
+    #[cfg(any(test, feature = "edu-msi-smoke"))]
     pub const fn multiple_capable(&self) -> u16 {
         (self.control >> CONTROL_MULTIPLE_CAPABLE_SHIFT) & 0b111
     }
