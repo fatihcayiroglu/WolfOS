@@ -207,6 +207,7 @@ pub fn materialize_bounded<const MAX: usize>(
 /// a PTE may have the correct flags while its PMM-backed *bytes* do not
 /// match the immutable ELF source, including the zeroed BSS and page tails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "ap-ring3-elf-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
 pub enum PageAuditError {
     InvalidRequest(MaterializeError),
     ContentMismatch { index: usize, offset: usize },
@@ -222,6 +223,7 @@ pub enum PageAuditError {
 /// The desktop's launches use the runtime-length `audit_materialized_bounded`
 /// (ADR-0355); the fixed-length smoke flavors use this.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(test, any(feature = "ap-ring3-elf-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
 pub fn audit_materialized_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
