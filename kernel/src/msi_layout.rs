@@ -22,6 +22,7 @@ const CONTROL_MULTIPLE_CAPABLE_SHIFT: u16 = 1;
 #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
 const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
 const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
 
 #[cfg(test)]
@@ -102,6 +103,7 @@ impl MsiCapability {
     pub const fn is_64bit(&self) -> bool {
         self.control & CONTROL_64BIT != 0
     }
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn per_vector_masking(&self) -> bool {
         self.control & CONTROL_PER_VECTOR_MASK != 0
     }
