@@ -600,12 +600,14 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
 
 /// Bounded nonreentrant lock for the table. Callers must disable local IRQs
 /// before this lock until kernel preemption and lock ordering are designed.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 pub struct ProcessTableCell<const SLOTS: usize, const FRAMES: usize> {
     held: AtomicBool,
     table: UnsafeCell<ProcessTable<SLOTS, FRAMES>>,
 }
 // SAFETY: with() accesses the table exclusively while the AtomicBool is
 // held; no references escape the closure, and the guard unlocks on unwind.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 unsafe impl<const SLOTS: usize, const FRAMES: usize> Sync
     for ProcessTableCell<SLOTS, FRAMES> {}
 
@@ -614,6 +616,7 @@ impl Drop for Release<'_> {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 impl<const SLOTS: usize, const FRAMES: usize> ProcessTableCell<SLOTS, FRAMES> {
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), table: UnsafeCell::new(ProcessTable::new()) }
