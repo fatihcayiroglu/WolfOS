@@ -14,6 +14,7 @@ pub struct WaitTicket { handle: Handle, event: u64, sequence: u64 }
 impl WaitTicket {
     /// Identifies the queue incarnation named by this ticket. It does NOT
     /// authenticate event origin or authorize wakeup without queue validation.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn handle(self) -> Handle { self.handle }
 }
 
@@ -298,6 +299,7 @@ impl<const N: usize> Ring3RunQueue<N> {
 
     /// Involuntary cancellation is limited to non-running tasks.
     /// Active tasks must exit through their own trusted trap path.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn cancel(&mut self, handle: Handle) -> Result<(), Error> {
         let i = self.locate(handle)?;
         if !matches!(self.slots[i].state, State::Blocked | State::Ready) {

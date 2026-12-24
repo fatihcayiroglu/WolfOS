@@ -484,6 +484,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// but cannot itself prove CPU-local trap provenance, FXSAVE ownership,
     /// locked scheduling, mapped user pages, or that the caller really saved
     /// the frame from Ring3. Those proofs belong to the trusted trap path.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn verify_saved_binding<const N: usize>(
         &self,
         table: &ProcessTable<SLOTS, N>,

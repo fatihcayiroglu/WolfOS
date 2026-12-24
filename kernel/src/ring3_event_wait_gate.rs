@@ -273,6 +273,7 @@ impl<const N: usize> EventWaitGate<N> {
     /// Cancel a parked queue task without resurrecting an old notification.
     /// Caller remains responsible for separately coordinated ProcessTable
     /// cancellation and quiesced physical resource retirement.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked(
         &mut self, queue: &mut Ring3RunQueue<N>, token: EventToken,
     ) -> Result<(), Error> {
@@ -297,6 +298,7 @@ impl<const N: usize> EventWaitGate<N> {
     ///
     /// The returned frames are still the caller's PMM lease. The queue's
     /// Exited tombstone must not be reaped until PMM reclamation succeeds.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked_with_process<const FRAMES: usize>(
         &mut self, queue: &mut Ring3RunQueue<N>,
         table: &mut ProcessTable<N, FRAMES>,

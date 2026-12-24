@@ -74,6 +74,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
 
     /// Count-preserving saved binding for future owner/CPU-context integration.
     /// Legacy saved_binding_lease() deliberately fails closed on partial leases.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn saved_binding_lease_counted(&self, pid: u64, blocked: bool)
         -> Option<(u64, CountedFrames<FRAMES>)>
     {
