@@ -370,6 +370,7 @@ mod ap_steal_smoke;
 #[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
 mod steal_deque;
 #[cfg(any(feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
+#[cfg(any(test, any(feature = "ap-ring3-repeated-scheduler-smoke", feature = "ap-sched-smoke")))]
 mod smp_sched;
 #[cfg(feature = "ap-sched-smoke")]
 mod ap_sched_smoke;
