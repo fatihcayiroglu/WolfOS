@@ -117,6 +117,7 @@ fn commit(input: &[u8], target: &mut [u8; PAGE_SIZE], page: CheckedPage) {
 
 /// Strict single-page copy. No destination mutation on any error.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(test, any(feature = "elf64-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", wolfos_desktop)))]
 pub fn materialize(
     input: &[u8],
     segment: &LoadSegment,
