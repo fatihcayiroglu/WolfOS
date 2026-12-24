@@ -346,6 +346,7 @@ mod vtd_ir;
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
+#[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")))]
 mod ioapic_rte;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_ioapic_uart;
