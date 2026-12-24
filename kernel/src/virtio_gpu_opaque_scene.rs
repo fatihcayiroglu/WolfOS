@@ -51,7 +51,9 @@ impl OpaqueScene {
     pub fn first(&self)->Surface {self.first}
     #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn second(&self)->Surface {self.second}
+    #[cfg(test)]
     pub fn top(&self)->u32 {self.top}
+    #[cfg(test)]
     pub fn pending(&self)->Option<Transaction> {self.pending}
 
     /// An actual on-screen move into the *other surface's* geometry is valid;
@@ -97,6 +99,7 @@ impl OpaqueScene {
 
     /// Reject a proposal without inventing a successful screen update.
     /// GPU backing remains pinned until real completions/device reset.
+    #[cfg(test)]
     pub fn reject(&mut self,tx:Transaction)->Result<(),Error>{
         if self.pending!=Some(tx){return Err(Error::NoPending);}
         self.pending=None;
