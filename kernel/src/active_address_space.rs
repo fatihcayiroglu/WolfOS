@@ -98,6 +98,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Fixed-capacity backing array for legacy full-size owners; unused
     /// counted-lease tail slots are zeros and are NOT owned physical frames.
     #[cfg(not(wolfos_desktop))]
+    #[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
     pub fn frames(&self) -> &[u64; N] {
         self.batch.frames()
     }
