@@ -164,6 +164,7 @@ pub struct ModeChangePlan {
     pub confirmation_deadline_ms: u64,
 }
 
+#[cfg(test)]
 pub const CONFIRM_WINDOW_MS: u64 = 15_000;
 
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
@@ -200,6 +201,7 @@ impl ModeChangePlan {
 }
 
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
+#[cfg(test)]
 pub fn plan_change(
     current: DisplayMode,
     advertised: &[DisplayMode],

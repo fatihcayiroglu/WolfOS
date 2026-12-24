@@ -174,6 +174,7 @@ impl VerifiedScanout {
     /// Produces a rollback *plan* only. A future modeset driver must apply
     /// the requested timing, read it back, then really restore previous on
     /// failed readback/hotplug/15-second confirmation expiry.
+    #[cfg(test)]
     pub fn plan_with_gpu_evidence(
         &self,
         current_generation: u64,
