@@ -59,7 +59,13 @@ builds in the configurations that use it and in the host tests.
      uses `cfg!`, because the code after it is live in the other flavor.
    - **Redundant halt.** One `halt_forever()` that followed a diverging
      `qemu_exit_success()` is removed.
-4. Each cfg is written one condition per line. Conditions that another
+4. **Launch contract.** `make test` also builds a `no_std` library from the
+   launch-contract files (`tests/elf_launch_transaction_no_std.rs`). It is
+   built with no features and no `test`, and its public API is the whole
+   contract. That build now passes `--cfg wolfos_contract`, `build.rs`
+   declares the name, and the gates in those files include it, so the
+   contract keeps every item it had.
+5. Each cfg is written one condition per line. Conditions that another
    gate on the same item already implies are dropped.
 
 ## Results
@@ -69,7 +75,10 @@ builds in the configurations that use it and in the host tests.
 | Configurations | 158 | 158 |
 | Errors | 0 | 0 |
 | Default build warnings | 0 | 0 |
-| All warnings | 4856 | see the PR |
+| All warnings | 4856 | 1594 |
+| Dead code | 4781 | 1589 |
+| Unreachable code | 53 | 5 |
+| Unused variables, imports, `mut` | 22 | 0 |
 
 ## Not done yet
 
