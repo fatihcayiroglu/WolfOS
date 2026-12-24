@@ -25,6 +25,7 @@ const VIRTUAL_ADDRESS: u64 = lapic_mmio::XAPIC_TEST_VIRTUAL_ADDRESS;
 const TICKS_REQUIRED: u64 = 4;
 const MAX_SPINS: u64 = 300_000_000;
 // The counter is intentionally NOT treated as a calibrated frequency.
+#[cfg(any(test, any(feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 const INITIAL_COUNT: u32 = 65_536;
 const DIVISOR: u32 = 16;
 const PIC_MASTER_DATA: u16 = 0x21;
