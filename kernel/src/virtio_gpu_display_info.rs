@@ -52,12 +52,14 @@ struct EdidProof{
 /// Real driver observations handed to the display mode catalog stage. None of
 /// these fields is GPU timing evidence by itself; the catalog grades each one.
 #[derive(Clone,Copy)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 struct CatalogFacts{
     device_width:u32, device_height:u32,
     edid_mode_count:usize, edid_refresh_millihz:u32,
     edid_geometries:[(u32,u32);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
     edid_geometry_len:usize,
 }
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 impl CatalogFacts{
     #[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
     const EMPTY:Self=Self{

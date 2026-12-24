@@ -63,24 +63,29 @@ impl PipelineLimits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub enum ResolutionChoice {
     Automatic,
     Exact { width: u32, height: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub enum RefreshChoice {
     Automatic,
     ExactMilliHz(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub struct UserChoice {
     pub resolution: ResolutionChoice,
     pub refresh: RefreshChoice,
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 impl UserChoice {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
     pub const AUTOMATIC: Self = Self {
         resolution: ResolutionChoice::Automatic,
         refresh: RefreshChoice::Automatic,

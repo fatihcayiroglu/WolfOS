@@ -21,9 +21,11 @@
 //! QEMU native-rollback scenario only; dead-code warnings would otherwise
 //! report this staged API as broken.
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 use crate::display_mode_policy::{RefreshChoice, ResolutionChoice, UserChoice};
 
 /// Bounded so a broken or hostile device cannot exhaust kernel memory.
+#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub const MAX_CATALOG_ENTRIES: usize = 16;
 /// VirtIO-GPU exposes at most sixteen scanouts.
 #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
