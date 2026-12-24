@@ -694,6 +694,7 @@ mod process_table_smoke;
 #[cfg(any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
 mod ramfs;
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
+#[cfg(any(test, any(feature = "user-file-io-smoke", feature = "user-vfs-smoke")))]
 mod vfs;
 #[cfg(feature = "user-vfs-smoke")]
 mod vfs_smoke;
