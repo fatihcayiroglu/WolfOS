@@ -206,6 +206,7 @@ const BAR_MEMORY_ADDRESS_MASK: u32 = !0xf;
 
 /// Where one function's MSI-X capability lives and what it declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub struct MsixCapability {
     pub offset: u8,
     pub control: u16,
@@ -215,6 +216,7 @@ pub struct MsixCapability {
     pub pba: u32,
 }
 
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 impl MsixCapability {
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
