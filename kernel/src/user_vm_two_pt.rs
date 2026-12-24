@@ -107,6 +107,7 @@ fn leaf(page: &UserPage) -> u64 {
         | if page.executable { 0 } else { NX }
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn table_index(layout: &Layout, va: u64) -> usize {
     layout.regions.iter().position(|region| *region == Some(va >> 21))
         .expect("validated region must have a PT")
@@ -115,6 +116,7 @@ fn table_index(layout: &Layout, va: u64) -> usize {
 /// Write all five EMPTY tables only after validating every frame, user leaf,
 /// permission, shared 1-GiB directory and destination entry. A failed call
 /// must not modify any table or physical allocation.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn populate(
     pml4: &mut [u64; ENTRY_COUNT],
     pdpt: &mut [u64; ENTRY_COUNT],
