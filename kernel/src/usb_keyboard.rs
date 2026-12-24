@@ -13,6 +13,7 @@ pub const BOOT_KEYS: usize = 6;
 
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const ERROR_ROLL_OVER: u8 = 0x01;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const MODIFIER_SHIFT: u8 = (1 << 1) | (1 << 5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
