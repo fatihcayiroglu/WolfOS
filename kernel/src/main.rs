@@ -618,6 +618,7 @@ mod retirement_tlb_round;
     feature = "user-ramfs-smoke",
     feature = "user-vfs-smoke",
 ))]
+#[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 mod active_address_space;
 #[cfg(feature = "smp-address-space-retirement-smoke")]
 mod ring3_context_retirement;
