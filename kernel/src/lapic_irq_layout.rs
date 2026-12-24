@@ -2,6 +2,7 @@
 //! No MMIO, no EOI writes, no IRQ enablement.
 pub const EOI_OFFSET: usize = 0xB0;
 pub const SPURIOUS_VECTOR_OFFSET: usize = 0xF0;
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "ioapic-ap-irq-smoke", feature = "ioapic-irq-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "virtio-net-msix-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke")))]
 pub const EOI_VALUE: u32 = 0;
 pub const SOFTWARE_ENABLE: u32 = 1 << 8;
 pub const SPURIOUS_VECTOR_MASK: u32 = 0xff;
