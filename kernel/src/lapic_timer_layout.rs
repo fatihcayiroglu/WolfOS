@@ -8,6 +8,7 @@ pub const CURRENT_COUNT_OFFSET: usize = 0x390;
 pub const DIVIDE_CONFIG_OFFSET: usize = 0x3e0;
 #[cfg(test)]
 pub const APIC_REGISTER_BYTES: usize = 4;
+#[cfg(test)]
 pub const APIC_PAGE_BYTES: usize = 4096;
 
 pub const LVT_VECTOR_MASK: u32 = 0xff;
