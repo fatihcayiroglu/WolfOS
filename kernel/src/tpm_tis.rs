@@ -25,6 +25,7 @@ pub const REG_DATA_FIFO: u16 = 0x24;
 
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_VALID: u8 = 0x80;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_ACTIVE_LOCALITY: u8 = 0x20;
 pub const ACCESS_REQUEST_USE: u8 = 0x02;
 
