@@ -378,6 +378,8 @@ struct Stats {
 struct TableCell(UnsafeCell<Table>);
 // SAFETY: only the BSP touches it, with interrupts off; the trap paths run
 // while RUNNING, inside step(), which is itself called with interrupts off.
+// The interrupt windows in `settle` are not RUNNING: the clock, keyboard
+// and mouse handlers then touch only their own atomics and queues.
 unsafe impl Sync for TableCell {}
 
 static TABLE: TableCell = TableCell(UnsafeCell::new(Table {
@@ -1343,19 +1345,34 @@ impl Table {
 /// System calls in a row served at once for one process on an AP before
 /// the desktop's own work runs again.
 const INLINE_ROUNDS: usize = 64;
-/// How long, in all, the BSP waits for the APs in one pass, with
-/// interrupts off: well under a clock tick.
+/// How long, in all, the BSP waits for the APs in one pass.
 const SETTLE_SPINS: u32 = 200_000;
+/// Spins between two moments with interrupts on while the BSP waits
+/// (ADR-0373). A spin count says nothing about time: under QEMU's TCG a
+/// spin takes microseconds, and 200 000 of them with interrupts off kept
+/// IRQ1 waiting long enough for the emulated PS/2 controller's 16-byte
+/// queue to fill and drop keys.
+const INTERRUPT_WINDOW: u32 = 1024;
 
 /// Wait a moment for AP `cpu` to reach `state`, from `budget` spins.
-/// False if it has not: the next pass picks it up.
+/// False if it has not: the next pass picks it up. Every
+/// `INTERRUPT_WINDOW` spins the clock and the PS/2 ports are served: their
+/// handlers touch only their own counters and queues, never the table.
 fn settle(cpu: usize, state: u8, budget: &mut u32) -> bool {
     while *budget > 0 {
         if ap_desktop::state(cpu) == state {
             return true;
         }
         *budget -= 1;
-        core::hint::spin_loop();
+        if *budget % INTERRUPT_WINDOW == 0 {
+            // `sti` holds interrupts for one more instruction: the pause
+            // after it is where a pending IRQ is taken.
+            x86_64::instructions::interrupts::enable();
+            core::hint::spin_loop();
+            x86_64::instructions::interrupts::disable();
+        } else {
+            core::hint::spin_loop();
+        }
     }
     ap_desktop::state(cpu) == state
 }

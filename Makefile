@@ -1539,8 +1539,6 @@ test:
 	$(OUT)/ramfs_tests
 	rustc --edition=2024 --test kernel/src/user_xapic_high.rs -o $(OUT)/user_xapic_high_tests
 	$(OUT)/user_xapic_high_tests
-	rustc --edition=2024 --test kernel/src/ring3_round_robin.rs -o $(OUT)/ring3_round_robin_tests
-	$(OUT)/ring3_round_robin_tests
 	rustc --edition=2024 --test kernel/src/ring3_runqueue.rs -o $(OUT)/ring3_runqueue_tests
 	$(OUT)/ring3_runqueue_tests
 	rustc --edition=2024 --test kernel/src/ring3_event_wait_gate.rs -o $(OUT)/ring3_event_wait_gate_tests

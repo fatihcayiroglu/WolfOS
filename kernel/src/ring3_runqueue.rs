@@ -564,6 +564,73 @@ mod tests {
         assert_eq!(q, before);
     }
 
+    // The two-slot scenarios of the retired ring3_round_robin policy
+    // (ADR-0372), on the queue that replaced it in #122.
+    #[test]
+    fn two_slot_eight_timer_rotations_without_yield() {
+        let mut q = Ring3RunQueue::<2>::new();
+        let h = [11, 22].map(|pid| q.admit(pid).unwrap());
+        assert_eq!(q.start_next(), Ok(h[0]));
+        for n in 0..8 {
+            let (from, to) = if n % 2 == 0 { (h[0], h[1]) } else { (h[1], h[0]) };
+            assert_eq!(q.timer_tick(from), Ok(to));
+        }
+        assert_eq!(q.timer_switches(), 8);
+        assert_eq!(q.running(), Some(h[0]));
+        assert_eq!(q.slots().map(|s| s.ticks), [4, 4]);
+        assert_eq!(q.exit_current(h[0]), Ok(Some(h[1])));
+        assert_eq!(q.exit_current(h[1]), Ok(None));
+    }
+
+    #[test]
+    fn two_slot_wrong_owner_duplicates_and_full_ledger_never_mutate() {
+        let mut q = Ring3RunQueue::<2>::new();
+        assert_eq!(q.admit(0), Err(Error::InvalidPid));
+        let a = q.admit(11).unwrap();
+        assert_eq!(q.admit(11), Err(Error::DuplicatePid));
+        let b = q.admit(22).unwrap();
+        let before = q;
+        assert_eq!(q.admit(33), Err(Error::Full));
+        assert_eq!(q, before);
+        assert_eq!(q.start_next(), Ok(a));
+        let before = q;
+        assert_eq!(q.timer_tick(b), Err(Error::Stale));
+        assert_eq!(q.exit_current(b), Err(Error::Stale));
+        assert_eq!(q, before);
+    }
+
+    #[test]
+    fn two_slot_lone_runnable_keeps_running_until_a_peer_arrives() {
+        let mut q = Ring3RunQueue::<2>::new();
+        let a = q.admit(1).unwrap();
+        assert_eq!(q.start_next(), Ok(a));
+        for _ in 0..3 {
+            assert_eq!(q.timer_tick(a), Ok(a));
+        }
+        assert_eq!(q.timer_switches(), 0);
+        let b = q.admit(2).unwrap();
+        assert_eq!(q.timer_tick(a), Ok(b));
+        assert_eq!(q.timer_switches(), 1);
+        assert_eq!(q.exit_current(b), Ok(Some(a)));
+        assert_eq!(q.exit_current(a), Ok(None));
+    }
+
+    #[test]
+    fn two_slot_timer_ticks_and_yields_stay_separate() {
+        let mut q = Ring3RunQueue::<2>::new();
+        let h = [1, 2].map(|pid| q.admit(pid).unwrap());
+        assert_eq!(q.start_next(), Ok(h[0]));
+        assert_eq!(q.timer_tick(h[0]), Ok(h[1]));
+        assert_eq!(q.timer_tick(h[1]), Ok(h[0]));
+        for k in 0..8 {
+            let (from, to) = if k % 2 == 0 { (h[0], h[1]) } else { (h[1], h[0]) };
+            assert_eq!(q.voluntary_yield(from), Ok(to));
+        }
+        // Only the two timer rotations count: a yield is never a timer switch.
+        assert_eq!(q.timer_switches(), 2);
+        assert_eq!(q.slots().map(|s| s.ticks), [1, 1]);
+    }
+
     #[test]
     fn four_task_cooperative_handoffs_do_not_forge_timer_switches() {
         let mut q = Ring3RunQueue::<4>::new();

@@ -1,7 +1,7 @@
 """The SMP smoke's log checks (ADR-0363 to ADR-0369), on made-up logs."""
 import unittest
 
-from qemu_desktop_smp_smoke import check, plan, simd_move, typed
+from qemu_desktop_smp_smoke import check, check_keys, key_bytes, plan, simd_move, typed
 
 
 def log(cpus: int, *, fpu: str = "xsave+avx", simd_exit: int = 0, recall: bool = True,
@@ -138,6 +138,33 @@ class SmpSmokeTests(unittest.TestCase):
         self.assertEqual(typed("run spin &"), ["r", "u", "n", "spc", "s", "p", "i", "n", "spc", "shift-7", "ret"])
         with self.assertRaises(ValueError):
             typed("a|b")
+
+    def test_key_bytes_count_make_and_break_codes(self):
+        self.assertEqual([key_bytes(k) for k in typed("run spin &")], [2] * 9 + [4, 2])
+        with self.assertRaisesRegex(ValueError, "no byte count"):
+            key_bytes("up")
+
+    @staticmethod
+    def counts(irqs: int, eois: int | None = None, dropped: int = 0, lost: int = 0) -> list[str]:
+        return [f"WOLFOS_DESKTOP_INPUT keyboard_irqs={irqs} keyboard_eois={irqs if eois is None else eois} "
+                f"keyboard_dropped={dropped} keyboard_lost={lost} mouse_irqs=0 mouse_eois=0 mouse_dropped=0 "
+                "mouse_lost=0 mouse_resync=0 mouse_overflow=0"]
+
+    def test_every_key_byte_typed_must_arrive(self):
+        self.assertEqual(check_keys(self.counts(344), 344), "all 344 key bytes arrived")
+        # Three keys QEMU dropped: "taskset 6 0x1" ran as "taskset x1".
+        with self.assertRaisesRegex(ValueError, "delivered 338 of the 344"):
+            check_keys(self.counts(338), 344)
+        with self.assertRaisesRegex(ValueError, "delivered 345 of the 344"):
+            check_keys(self.counts(345), 344)
+        with self.assertRaisesRegex(ValueError, "dropped=1"):
+            check_keys(self.counts(344, dropped=1), 344)
+        with self.assertRaisesRegex(ValueError, "lost=1"):
+            check_keys(self.counts(344, lost=1), 344)
+        with self.assertRaisesRegex(ValueError, "344/343"):
+            check_keys(self.counts(344, eois=343), 344)
+        with self.assertRaisesRegex(ValueError, "one input count line"):
+            check_keys([], 344)
 
 
 if __name__ == "__main__":
