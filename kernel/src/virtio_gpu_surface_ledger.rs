@@ -10,6 +10,7 @@
 //! Callers must serialize all entrypoints with process teardown and rendering.
 
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 use super::damage::Rect;
 use super::surface_pixels::{Error as PixelError, Identity};
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]

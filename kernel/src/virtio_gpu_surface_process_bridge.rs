@@ -7,6 +7,7 @@
 //! user-memory lifetime and cancellation. No CPU or GPU hardware is accessed.
 
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 use super::damage::Rect;
 use super::surface_ledger::{Error as LedgerError, SurfaceLedger};
 use super::surface_pixels::Identity;

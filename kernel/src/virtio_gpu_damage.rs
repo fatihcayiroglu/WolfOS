@@ -6,7 +6,9 @@
 //! A failed or missing reply leaves the backing/resource pinned: never free
 //! anything based on a merely submitted request.
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 pub const WIDTH: u32 = 1024;
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 pub const HEIGHT: u32 = 768;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BYTES_PER_PIXEL: u64 = 4;
@@ -29,6 +31,7 @@ const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 pub enum Error {
     Empty,
     OutOfBounds,
@@ -43,6 +46,7 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -50,7 +54,9 @@ pub struct Rect {
     pub height: u32,
 }
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 impl Rect {
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
     pub fn checked(x: u32, y: u32, width: u32, height: u32) -> Result<Self, Error> {
         if width == 0 || height == 0 {
             return Err(Error::Empty);

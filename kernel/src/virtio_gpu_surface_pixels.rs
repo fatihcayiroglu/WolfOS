@@ -5,6 +5,7 @@
 //! process/handle identities and verify real GPU fences before presenting.
 //! On any validation failure the destination is left byte-for-byte unchanged.
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
 use super::damage::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
