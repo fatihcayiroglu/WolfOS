@@ -505,10 +505,12 @@ fn wait(mut f: impl FnMut() -> bool, limit: usize) -> bool {
     }
     f()
 }
+#[cfg(any(test, any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-stack-migrate-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", wolfos_desktop)))]
 fn icr_idle() -> bool {
     wait(|| unsafe { read(ipi_layout::ICR_LOW_OFFSET) }
         & ipi_layout::DELIVERY_PENDING == 0, DELIVERY_SPINS)
 }
+#[cfg(any(test, any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-stack-migrate-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", wolfos_desktop)))]
 pub(crate) fn send(bsp: u32, target: u32) -> bool {
     if !icr_idle() { return false; }
     let icr = unsafe { read(ipi_layout::ICR_LOW_OFFSET) };
@@ -524,6 +526,7 @@ pub(crate) fn send(bsp: u32, target: u32) -> bool {
 }
 
 /// BSP IF=0, after smp::boot_aps() and all previously tested AP work.
+#[cfg(any(test, any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-stack-migrate-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", wolfos_desktop)))]
 pub fn verify_bsp(bsp_id: u32, cpus: &[&MpInfo]) -> bool {
     if !PREPARED.load(Ordering::Acquire)
         || x86_64::instructions::interrupts::are_enabled()
