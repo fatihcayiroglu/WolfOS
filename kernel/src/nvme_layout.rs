@@ -50,6 +50,7 @@ pub const CNS_NAMESPACE: u32 = 0x00;
 pub const CNS_CONTROLLER: u32 = 0x01;
 
 /// Generic command status: LBA Out of Range (status code type 0).
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub const STATUS_LBA_OUT_OF_RANGE: u16 = 0x80;
 
 pub const PAGE_BYTES: usize = 4096;
@@ -504,6 +505,7 @@ pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
 /// The 4 KiB test pattern for page `seed`: a 16-byte tag, the seed as a
 /// little-endian u64, then bytes from a 32-bit xorshift stream. The host
 /// validator writes and checks the same pattern in the disk image.
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
     out[..16].copy_from_slice(tag);
     out[16..24].copy_from_slice(&seed.to_le_bytes());
@@ -519,8 +521,11 @@ pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
     }
 }
 
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub const TAG_FIRST: &[u8; 16] = b"WOLFOS-NVME-HEAD";
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub const TAG_LAST: &[u8; 16] = b"WOLFOS-NVME-TAIL";
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub const TAG_WRITE: &[u8; 16] = b"WOLFOS-NVME-WROT";
 
 #[cfg(test)]

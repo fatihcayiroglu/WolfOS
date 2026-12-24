@@ -361,6 +361,7 @@ fn read_and_check(
     check_pattern(frames, role, lba, tag, what)
 }
 
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
 pub(crate) fn check_pattern(
     frames: &Frames,
     role: usize,
