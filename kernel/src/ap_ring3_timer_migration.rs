@@ -18,9 +18,13 @@ const TPR: usize = 0x80;
 const ISR: usize = 0x100 + ((TIMER_VECTOR as usize / 32) * 16);
 const ISR_BIT: u32 = 1 << (TIMER_VECTOR % 32);
 static BASE: AtomicU64 = AtomicU64::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static ARMED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static ACKED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static IRQ_RIP: [AtomicU64; GUESTS] = [const { AtomicU64::new(0) }; GUESTS];
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static IRQ_FLAGS: [AtomicU64; GUESTS] = [const { AtomicU64::new(0) }; GUESTS];
 
 struct Tables;
@@ -67,6 +71,7 @@ pub extern "x86-interrupt" fn timer_spurious(_frame: x86_64::structures::idt::In
     // Unexpected in isolated fixture. Never EOI a spurious vector.
     fail_ap(60)
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn arm(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
     let bit = 1 << slot;
     if !identity_ok() || frame.hardware.rip != p.base() + FIRST_RIP || frame.hardware.rflags != 3
@@ -105,6 +110,7 @@ pub(super) fn start_local() -> bool {
     write(plan.start.offset, plan.start.value);
     read(layout::LVT_TIMER_OFFSET) == plan.arm.value
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn capture_valid(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
     let rip = frame.hardware.rip;
     let flags = frame.hardware.rflags;
@@ -119,6 +125,7 @@ pub(super) fn capture_valid(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bo
     };
     flag_ok && release_byte(p, slot) == Some(0)
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn capture(p: Plan, slot: usize, frame: &KernelTrapFrame) -> bool {
     let bit = 1 << slot;
     if !identity_ok() || !capture_valid(p, slot, frame) || ARMED.load(Ordering::Acquire) & bit == 0
@@ -150,9 +157,11 @@ pub(super) fn stopped_local() -> bool {
         && read(layout::CURRENT_COUNT_OFFSET) == 0 && read(layout::INITIAL_COUNT_OFFSET) == 0
         && read(layout::LVT_TIMER_OFFSET) & layout::LVT_MASKED != 0
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 fn release_byte(p: Plan, slot: usize) -> Option<u8> {
     ptr(p.hhdm, p.guests[slot].frames[4]).map(|v| unsafe { v.add(1).read_volatile() })
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn release_peer(p: Plan, slot: usize, frame: &mut KernelTrapFrame) -> bool {
     if ACKED.load(Ordering::Acquire) != BOTH || frame.hardware.rip != IRQ_RIP[slot].load(Ordering::Acquire)
         || frame.hardware.rflags != IRQ_FLAGS[slot].load(Ordering::Acquire) || !capture_valid(p, slot, frame)
@@ -163,14 +172,17 @@ pub(super) fn release_peer(p: Plan, slot: usize, frame: &mut KernelTrapFrame) ->
     unsafe { data.add(1).write_volatile(1); }
     release_byte(p, slot) == Some(1)
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn terminal_ok(p: Plan, slot: usize) -> bool {
     identity_ok() && release_byte(p, slot) == Some(1) && ACKED.load(Ordering::Acquire) == BOTH
         && read(ISR) & ISR_BIT == 0 && read(layout::CURRENT_COUNT_OFFSET) == 0
         && read(layout::LVT_TIMER_OFFSET) & layout::LVT_MASKED != 0
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn gap_ok() -> bool {
     ARMED.load(Ordering::Acquire) == BOTH && ACKED.load(Ordering::Acquire) == BOTH
 }
+#[cfg(any(test, all(feature = "ap-ring3-timer-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 pub(super) fn evidence(slot: usize) -> (u64, u64) {
     (IRQ_RIP[slot].load(Ordering::Acquire), IRQ_FLAGS[slot].load(Ordering::Acquire))
 }
