@@ -219,6 +219,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// mappings, queue admission and real CPU state remain caller-owned.
     /// Staging only copies a bounded fixed-size no-heap context bank.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn prepare_bootstrap_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &ProcessTable<SLOTS, N>,
@@ -243,6 +244,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Invoke with local IRQs masked and externally serialized ledgers.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn admit_bootstrap_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
@@ -281,6 +283,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// transaction used for arbitrary bootstrap admission.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn admit_elf_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
