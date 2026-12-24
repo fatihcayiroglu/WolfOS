@@ -74,6 +74,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     }
     /// Count only genuine policy-requested timer-origin cross-PID switches,
     /// never a syscall, EXIT, BLOCK or wakeup dispatch.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke")))]
     pub fn timer_switches(&self) -> u64 { self.switches }
     pub fn current_slice_ticks(&self) -> u64 { self.slice_ticks }
     /// Identifies the most recent timer/yield cross-PID policy decision.
@@ -207,6 +208,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// Callers must first validate the syscall owner and saved Ring3 frames;
     /// the policy never performs CR3, TSS, FX, or IRET operations.
     /// If no peer is READY or the handle is stale, every field is unchanged.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke")))]
     pub fn voluntary_yield(&mut self, running: Handle) -> Result<Handle, Error> {
         let i = self.active.ok_or(Error::NoRunnable)?;
         if self.slots[i].state != State::Running || self.slots[i].handle != running {
@@ -313,6 +315,7 @@ impl<const N: usize> Ring3RunQueue<N> {
         Ok(())
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke")))]
     pub fn exit_current(&mut self, running: Handle) -> Result<Option<Handle>, Error> {
         let i = self.active.ok_or(Error::NoRunnable)?;
         if self.slots[i].handle != running || self.slots[i].state != State::Running {
