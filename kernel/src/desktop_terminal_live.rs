@@ -79,12 +79,17 @@ pub const POINTER_PANEL_KEY: &str = "a";
 pub const POINTER_TERMINAL_KEY: &str = "b";
 /// The bytes the program reads: the line, then the key typed after the
 /// click back into the terminal.
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub const POINTER_READ: &[u8] = "İş günü@x\x7f\rb".as_bytes();
 /// The screen once the second key is read, composed incrementally.
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub const POINTER_FNV: u64 = 0x9055_d2fb_1f59_7d5b;
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub const POINTER_WRITTEN: u64 = 183_700;
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub const POINTER_REPAINTS: u32 = 17;
 
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub const POINTER: Expected = Expected {
     read: POINTER_READ,
     fnv: POINTER_FNV,
@@ -94,6 +99,7 @@ pub const POINTER: Expected = Expected {
 
 /// An absolute pointer value, `0..=max`, as a coordinate on a desktop axis
 /// `span` pixels long: the device's whole range covers the desktop.
+#[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
 pub fn scale(value: i32, max: i32, span: u32) -> Option<i32> {
     if max <= 0 || value < 0 || value > max || span == 0 {
         return None;
@@ -144,6 +150,7 @@ impl<'a> Live<'a> {
     /// if the position changed, then a press or release for each button
     /// that changed, lowest first. Buttons are bits 0..8. Returns the
     /// window that has the keys afterwards.
+    #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
     pub fn pointer(
         &mut self,
         buttons: u32,
@@ -170,6 +177,7 @@ impl<'a> Live<'a> {
     }
 
     /// Incremental repaints so far.
+    #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
     pub fn repaints(&self) -> u32 {
         self.session.repaints()
     }
@@ -352,6 +360,7 @@ mod kernel {
         }
 
         /// Reads so far.
+        #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
         pub fn reads(&self) -> u32 {
             self.reads
         }
