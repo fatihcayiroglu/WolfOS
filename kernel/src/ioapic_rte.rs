@@ -59,6 +59,7 @@ mod inti_flags;
 pub const IOAPIC_RTE_VECTOR_MASK: u64 = 0xff;
 pub const IOAPIC_RTE_DELIVERY_MODE_MASK: u64 = 0x7 << 8;
 // Never set; the tests use it to show a logical entry is not decoded.
+#[cfg(test)]
 pub const IOAPIC_RTE_DEST_LOGICAL: u64 = 1 << 11;
 pub const IOAPIC_RTE_DELIVERY_STATUS: u64 = 1 << 12;
 pub const IOAPIC_RTE_ACTIVE_LOW: u64 = 1 << 13;
