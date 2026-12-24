@@ -3,16 +3,34 @@
 
 use crate::shell_command::Command;
 
-#[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+        not(feature = "usb-desktop-terminal-smoke"),
+    ),
+))]
 pub struct LineEditor<const CAP: usize> {
     bytes: [u8; CAP],
     len: usize,
     overflow: bool,
 }
 
-#[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+        not(feature = "usb-desktop-terminal-smoke"),
+    ),
+))]
 impl<const CAP: usize> LineEditor<CAP> {
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "usb-desktop-terminal-smoke"),
+        ),
+    ))]
     pub const fn new() -> Self {
         Self { bytes: [0; CAP], len: 0, overflow: false }
     }
@@ -25,7 +43,13 @@ impl<const CAP: usize> LineEditor<CAP> {
             not(feature = "ps2-graphics-overflow-smoke"),
         ),
     ))]
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "usb-desktop-terminal-smoke"),
+        ),
+    ))]
     pub fn push(&mut self, byte: u8) -> bool {
         if !(0x20..=0x7e).contains(&byte) || self.overflow {
             return false;
@@ -48,7 +72,13 @@ impl<const CAP: usize> LineEditor<CAP> {
             not(feature = "ps2-graphics-overflow-smoke"),
         ),
     ))]
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "usb-desktop-terminal-smoke"),
+        ),
+    ))]
     pub fn backspace(&mut self) -> bool {
         if self.overflow || self.len == 0 {
             return false;
@@ -60,7 +90,13 @@ impl<const CAP: usize> LineEditor<CAP> {
 
     /// The line as typed so far (empty once it overflowed).
     #[cfg(any(test, feature = "xhci-smoke"))]
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "usb-desktop-terminal-smoke"),
+        ),
+    ))]
     pub fn text(&self) -> &[u8] {
         if self.overflow { &[] } else { &self.bytes[..self.len] }
     }
@@ -72,7 +108,13 @@ impl<const CAP: usize> LineEditor<CAP> {
             not(feature = "ps2-graphics-overflow-smoke"),
         ),
     ))]
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "usb-desktop-terminal-smoke"),
+        ),
+    ))]
     pub fn submit(&mut self) -> Command {
         let command = if self.overflow {
             Command::TooLong

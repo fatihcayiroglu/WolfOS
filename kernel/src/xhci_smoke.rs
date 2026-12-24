@@ -69,7 +69,13 @@ use x86_64::structures::idt::InterruptStackFrame;
 use x86_64::structures::paging::OffsetPageTable;
 
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
-#[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+        not(feature = "usb-desktop-terminal-smoke"),
+    ),
+))]
 use crate::graphical_line_editor::LineEditor;
 use crate::hid_report::{self, PointerLayout, PointerState};
 #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
