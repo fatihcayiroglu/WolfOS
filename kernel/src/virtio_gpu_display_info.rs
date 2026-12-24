@@ -509,9 +509,11 @@ fn await_host_attestation(
 }
 
 /// How many late decision lines may be skipped before giving up.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 const MAX_LATE_VERDICTS:u32=4;
 
 /// Reads the nonce field of a reply line without accepting or rejecting it.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn reply_nonce(line:&[u8])->Option<u64>{
     let line=match line.last(){
         Some(b'\n')=>&line[..line.len()-1],
@@ -541,6 +543,7 @@ fn reply_nonce(line:&[u8])->Option<u64>{
     (value!=0).then_some(value)
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn replies_to_older_stage(line:&[u8],nonce:u64)->bool{
     matches!(reply_nonce(line),Some(got) if got<nonce)
 }
