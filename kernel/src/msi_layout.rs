@@ -435,6 +435,7 @@ pub const fn msix_pending_bit(entry: u16) -> (u32, u32) {
 
 /// Encode a fixed, edge-triggered message to one xAPIC in physical
 /// destination mode: (address low, address high, data).
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub fn xapic_message(vector: u8, destination_apic_id: u32) -> Result<(u32, u32, u16), MsiError> {
     match msi_address::fixed_physical(vector, destination_apic_id) {
         Ok((address, vector)) => Ok((address, 0, u16::from(vector))),

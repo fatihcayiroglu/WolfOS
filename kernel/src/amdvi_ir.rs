@@ -114,6 +114,7 @@ use crate::msi_address;
 /// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
 /// smoke uses it to show that such a message is dropped by the blocking
 /// table.
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS

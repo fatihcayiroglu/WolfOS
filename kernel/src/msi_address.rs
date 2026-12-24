@@ -21,6 +21,7 @@ pub const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
 /// interrupt message at all.
 pub const MSI_WINDOW_MASK: u32 = 0xfff0_0000;
 
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const DESTINATION_SHIFT: u32 = 12;
 #[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 const INTERRUPT_FORMAT_REMAPPABLE: u32 = 1 << 4;
@@ -29,6 +30,7 @@ const SUBHANDLE_VALID: u32 = 1 << 3;
 
 /// Why a fixed physical message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub enum MessageError {
     /// Vectors 0..=0x1f are exceptions and 0xff is spurious.
     InvalidVector,
@@ -38,6 +40,7 @@ pub enum MessageError {
 
 /// A fixed, edge, physical-destination message to one xAPIC ID:
 /// (address, vector).
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const fn fixed_physical(vector: u8, destination_apic_id: u32) -> Result<(u32, u8), MessageError> {
     if vector < 0x20 || vector > 0xfe {
         return Err(MessageError::InvalidVector);
