@@ -53,6 +53,7 @@ pub const PERSISTENT_STATUS: u32 = GSTS_TES | GSTS_QIES | GSTS_IRES | GSTS_CFIS;
 pub const ECAP_QI: u64 = 1 << 1;
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const ECAP_IR: u64 = 1 << 3;
+#[cfg(test)]
 pub const ECAP_EIM: u64 = 1 << 4;
 
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
@@ -80,8 +81,11 @@ pub const REASON_REQUEST_RESERVED: u8 = 0x20;
 pub const REASON_INDEX_OVER: u8 = 0x21;
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_NOT_PRESENT: u8 = 0x22;
+#[cfg(test)]
 pub const REASON_ROOT_INVALID: u8 = 0x23;
+#[cfg(test)]
 pub const REASON_IRTE_RESERVED: u8 = 0x24;
+#[cfg(test)]
 pub const REASON_COMPATIBILITY: u8 = 0x25;
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_SOURCE_ID: u8 = 0x26;
@@ -322,7 +326,9 @@ pub fn remappable_handle(address: u32) -> Option<u16> {
     msi_address::remappable_handle(address)
 }
 
+#[cfg(test)]
 const DESC_IOTLB: u64 = 0x2;
+#[cfg(test)]
 const IOTLB_DOMAIN_SELECTIVE: u64 = 2 << 4;
 
 /// A 128-bit invalidation descriptor, low and high quadwords.
@@ -351,6 +357,7 @@ pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
 /// IOTLB invalidation of every entry tagged with `domain` (descriptor type
 /// 2, granularity 10). The drain bits stay clear; domain 0 is reserved.
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
+#[cfg(test)]
 pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
     if domain == 0 {
         return Err(LayoutError::FieldOverflow);
