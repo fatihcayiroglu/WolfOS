@@ -368,6 +368,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         self.reap_with_status(pid, supervisor_cr3).map(|(_, frames)| frames)
     }
 
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn cancel_ready_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<FRAMES>, TableError>
     {
