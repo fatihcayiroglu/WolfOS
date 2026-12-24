@@ -13,6 +13,7 @@ use core::mem::{align_of, size_of};
 pub const IMAGE_BYTES:usize=512;
 pub const XMM0_OFFSET:usize=160;
 pub const BANK_CAPACITY:usize=2;
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_BANK_CAPACITY:usize=4;
 
 #[repr(C,align(16))]
@@ -70,6 +71,7 @@ pub struct FxBank<const CAPACITY:usize>{
 /// Retain the existing, QEMU-verified two-PID hardware path without a change.
 pub type UserFxBank=FxBank<BANK_CAPACITY>;
 /// Four-PID candidate bank for the next isolated Ring3 hardware milestone.
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub type FourPidFxBank=FxBank<FOUR_PID_BANK_CAPACITY>;
 impl<const CAPACITY:usize> FxBank<CAPACITY>{
     pub const fn new()->Self{

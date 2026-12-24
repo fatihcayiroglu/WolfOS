@@ -80,10 +80,12 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// or dispatch invalidates it; a failed operation leaves it unchanged.
     /// This is metadata only: never a substitute for IRQ/syscall provenance
     /// or independently authenticated CPU/FX/CR3/TSS state.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn last_policy_handoff(&self) -> Option<(Handle, Handle)> { self.last_handoff }
     /// The last policy-only BLOCK dispatch, if it has not been superseded.
     /// A trusted caller must still prove a real trap and saved CPU state.
     pub fn last_block_handoff(&self) -> Option<(Handle, Handle)> { self.last_block_handoff }
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn occupied(&self) -> usize {
         self.slots.iter().filter(|s| s.state != State::Empty).count()
     }
@@ -326,6 +328,7 @@ impl<const N: usize> Ring3RunQueue<N> {
 
     /// Must only be invoked after the hardware context and PMM frames have
     /// already been quiesced and fully reclaimed by the owning kernel code.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn reap(&mut self, handle: Handle) -> Result<(), Error> {
         let i = self.locate(handle)?;
         if self.slots[i].state != State::Exited { return Err(Error::WrongState); }

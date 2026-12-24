@@ -425,6 +425,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Validate the *whole* resident bank first (including a stale unrelated
     /// context), then refuse the current PID or any non-READY destination.
     /// A policy may choose a different READY PID than the PID-order fallback.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn plan_selected<const N: usize>(
         &self, table: &ProcessTable<SLOTS,N>,
         current_pid: u64, selected_pid: u64, actual_kernel_cr3: u64,
@@ -451,6 +452,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// surviving process registry and have matching saved CR3 ownership.
     /// This shared audit is policy-only: it cannot authenticate a hardware
     /// trap, detect a physical IRQ or prove a saved FPU image.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     fn audit_live_queue_members<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
@@ -525,6 +527,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// one policy RUNNING target, then audit every READY/RUNNING/BLOCKED
     /// queue member against resident PID/context ownership. EXITED queue
     /// tombstones need no live process record. This never attributes an IRQ.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn plan_queue_handoff<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
@@ -561,6 +564,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// read the active kernel CR3 and ensure that the source has been
     /// parked/blocked BEFORE using this read-only metadata authorization.
     /// The output is not itself permission to perform a hardware IRETQ.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn plan_blocked_handoff<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,

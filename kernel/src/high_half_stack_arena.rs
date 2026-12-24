@@ -16,7 +16,9 @@ pub const SLOTS: usize = 2;
 pub const PT_ENTRIES: usize = 512;
 pub const TABLE_PAGES: usize = 3;
 pub const OWNED: usize = TABLE_PAGES + SLOTS * STACK_PAGES;
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_STACKS: usize = 4;
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_OWNED: usize = TABLE_PAGES + FOUR_PID_STACKS * STACK_PAGES;
 pub const BASE: u64 = 0xffff_d000_0000_0000;
 pub const ROOT_INDEX: usize = ((BASE >> 39) & 511) as usize;
@@ -64,6 +66,7 @@ pub struct GuardedArenaN<const N:usize> {
 /// Existing two-PID QEMU stack arena ABI is preserved exactly.
 pub type GuardedArena=GuardedArenaN<SLOTS>;
 /// Future four real Ring3 user RSP0 contexts use this candidate type.
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub type FourPidGuardedArena=GuardedArenaN<FOUR_PID_STACKS>;
 impl<const N:usize> GuardedArenaN<N> {
     pub fn new(tables: [u64; TABLE_PAGES], root: u64) -> Result<Self,ArenaError> {
