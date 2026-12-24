@@ -7,6 +7,7 @@
 pub const PCI_STATUS: usize = 0x06;
 pub const PCI_STATUS_CAPABILITIES: u16 = 1 << 4;
 pub const PCI_CAPABILITIES_POINTER: usize = 0x34;
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "vtd-ir-smoke")))]
 pub const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 pub const CAP_ID_MSI: u8 = 0x05;
 pub const CAP_ID_MSIX: u8 = 0x11;
