@@ -143,6 +143,7 @@ pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchEr
 /// that PT boundary, or needs more than three independently backed LOADs.
 /// Return metadata only; no data or hardware state is changed on error.
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
+#[cfg(any(test, all(any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop), not(feature = "user-elf-two-pt-run-smoke"))))]
 pub fn plan_static_image(input: &[u8]) -> Result<StaticLaunchLayout, LaunchError> {
     plan_with_table_limit(input, 1, MAX_LOAD_PAGES)
 }
