@@ -112,6 +112,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// No success here proves a saved IRET/FX frame or grants CPU residency:
     /// the trap path must authenticate those independently and serialize
     /// this check with the eventual hardware handoff.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn validate_ready_resume_lease(
         &self, pid: u64, expected_cr3: u64, expected_frames: &[u64],
     ) -> Result<(), TableError> {
@@ -259,6 +260,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// Stop the sole RUNNING PID after a real hardware user trap and
     /// before activating a different private address space. The handler
     /// must already have saved all GPR, IRET and FPU state.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn park_running(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -321,6 +323,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn exit_zero(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -341,6 +344,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         self.reap_with_status_counted(pid, supervisor_cr3).map(|(_, lease)| lease)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn reap_with_status(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, [u64; FRAMES]), TableError>
     {
@@ -349,6 +353,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn reap(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; FRAMES], TableError>
     {

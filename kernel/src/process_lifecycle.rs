@@ -120,6 +120,7 @@ impl<const N: usize> ProcessRecord<N> {
     /// CPL3-to-CPL0 trap, while its real CR3 remains active. The saved
     /// full GPR/IRET and FPU context must already be retained by caller.
     /// No resource is released, and the monotonic PID identity is intact.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn park_running(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -273,6 +274,7 @@ impl<const N: usize> ProcessRecord<N> {
         self.cancel_blocked_counted(pid, supervisor_cr3).map(|lease| lease.frames)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn reap_with_status(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, [u64; N]), ProcessError>
     {
@@ -282,6 +284,7 @@ impl<const N: usize> ProcessRecord<N> {
             .map(|(status, lease)| (status, lease.frames))
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn reap(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; N], ProcessError>
     {
