@@ -719,6 +719,7 @@ mod terminal_smoke;
 #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
 mod desktop_terminal_smoke;
 #[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
+#[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke")))]
 mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
