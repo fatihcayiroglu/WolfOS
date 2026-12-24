@@ -168,6 +168,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         Ok(())
     }
 
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     fn record_mut(&mut self, pid: u64) -> Result<&mut ProcessRecord<FRAMES>, TableError> {
         if pid == 0 { return Err(TableError::UnknownPid) }
         self.slots.iter_mut()
