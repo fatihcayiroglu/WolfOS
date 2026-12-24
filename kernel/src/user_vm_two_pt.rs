@@ -205,6 +205,7 @@ pub enum TwoPtElfError {
 
 /// Check each LOAD leaf and the sole RW+NX stack against the immutable ELF.
 /// Does not allocate any frames or touch the proposed destination tables.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn validate_elf_bindings(
     image: &[u8],
     frames: [u64; TABLE_FRAMES],
@@ -367,6 +368,7 @@ pub fn audit_relocated_elf_bindings(
 /// Require both the byte-derived ELF contract and ALL real shadow PTEs.
 /// Caller retains full exclusive PMM frame ownership and must independently
 /// check HHDM pointer provenance, exact staged byte contents and stack zero.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_elf_bindings(
     image: &[u8],
     pml4: &[u64; ENTRY_COUNT],

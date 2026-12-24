@@ -113,6 +113,7 @@ pub enum TwoPtAdmissionError {
 /// frames before accepting any HHDM/PMM provenance claim. After an optional
 /// high-half graft the PML4 differs by design; this entire strict check
 /// must be rerun on a new ungrafted root, not on a live CR3.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_two_pt_staged_image(
     image: &[u8],
     tables: [u64; crate::user_vm_two_pt::TABLE_FRAMES],
