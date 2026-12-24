@@ -23,6 +23,7 @@ pub const REG_ACCESS: u16 = 0x00;
 pub const REG_STS: u16 = 0x18;
 pub const REG_DATA_FIFO: u16 = 0x24;
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const ACCESS_VALID: u8 = 0x80;
 pub const ACCESS_ACTIVE_LOCALITY: u8 = 0x20;
 pub const ACCESS_REQUEST_USE: u8 = 0x02;
@@ -143,6 +144,7 @@ fn wait_status<B: TisBus>(bus: &mut B, mask: u8, want: u8, budget: u32) -> Optio
     None
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn locality_active(access: u8) -> bool {
     access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY) == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
 }
