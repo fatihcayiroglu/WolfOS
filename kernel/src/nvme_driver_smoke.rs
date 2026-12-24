@@ -75,6 +75,7 @@ pub(crate) const IOCQ: usize = 3;
 pub(crate) const IDENTIFY: usize = 4;
 pub(crate) const DATA_A: usize = 5;
 pub(crate) const DATA_B: usize = 6;
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-wolffs-smoke")))]
 pub(crate) const DATA_C: usize = 7;
 pub(crate) const FRAMES: usize = 8;
 
