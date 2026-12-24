@@ -110,6 +110,7 @@ pub enum WireError {
 
 /// How a locality was obtained, for the report line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub enum LocalityGrant {
     /// It was already active when the kernel looked (firmware left it).
     AlreadyActive,
@@ -117,6 +118,7 @@ pub enum LocalityGrant {
     Requested,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 impl LocalityGrant {
     pub const fn name(self) -> &'static str {
         match self {
@@ -368,6 +370,7 @@ pub enum ExchangeError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub struct RandomReport {
     pub grant: LocalityGrant,
     pub startup_sent: bool,
