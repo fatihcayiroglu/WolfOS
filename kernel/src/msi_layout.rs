@@ -87,6 +87,7 @@ impl MsiCapability {
         self.offset + 4
     }
     /// Present only for 64-bit capable functions.
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn address_high_offset(&self) -> Option<u8> {
         if self.is_64bit() {
             Some(self.offset + 8)
