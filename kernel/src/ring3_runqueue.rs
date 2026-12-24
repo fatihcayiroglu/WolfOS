@@ -288,6 +288,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// wait with the same PID/event ID fail closed on sequence mismatch.
     /// The ticket alone is not evidence of real event provenance.
     #[cfg(any(test, any(feature = "p3-ring3-event-wait-hardware-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke")))]
+    #[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke"), not(feature = "p3-ring3-four-elf-preflight-smoke"))))]
     pub fn wake_for_event(&mut self, ticket: WaitTicket, event: u64) -> Result<(), Error> {
         if event == 0 { return Err(Error::InvalidEvent) }
         let i = self.locate(ticket.handle)?;
