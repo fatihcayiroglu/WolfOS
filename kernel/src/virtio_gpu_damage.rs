@@ -148,6 +148,7 @@ pub struct Submission {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 struct InFlight {
     transfer_fence: u64,
     flush_fence: u64,
@@ -158,12 +159,15 @@ struct InFlight {
 /// caller must validate used-index/head/length/type/fence from hardware before
 /// calling ack_transfer or ack_flush. Unsettled submissions keep their damage.
 #[derive(Default, Debug)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 pub struct DamageTracker {
     pending: Option<Rect>,
     in_flight: Option<InFlight>,
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
 impl DamageTracker {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn new() -> Self { Self::default() }
 
     #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
@@ -177,11 +181,14 @@ impl DamageTracker {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn pending(&self) -> Option<Rect> { self.pending }
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn must_keep_resource_pinned(&self) -> bool { self.in_flight.is_some() }
 
     /// Returns both immutable commands; does not submit either one.
     #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn begin(&mut self, transfer_fence: u64, flush_fence: u64)
         -> Result<Submission, Error>
     {
@@ -197,6 +204,7 @@ impl DamageTracker {
     }
 
     /// Call only after a genuine, validated transfer reply from the device.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn ack_transfer(&mut self, fence: u64) -> Result<(), Error> {
         let state = self.in_flight.as_mut().ok_or(Error::UnexpectedAck)?;
         if state.transfer_fence != fence || state.transfer_acked {
@@ -207,6 +215,7 @@ impl DamageTracker {
     }
 
     /// Clear damage only after *both* distinct hardware fence completions.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn ack_flush(&mut self, fence: u64) -> Result<(), Error> {
         let state = self.in_flight.ok_or(Error::UnexpectedAck)?;
         if state.flush_fence != fence { return Err(Error::UnexpectedAck); }
