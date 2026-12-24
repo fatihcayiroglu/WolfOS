@@ -29,6 +29,7 @@ const FRAMES: usize = 6; // PDPT, PD, PT, user RX, user RW+NX, user stack RW+NX
 const LEAF_CODE: u64 = 0x401000;
 const LEAF_DATA: u64 = 0x402000;
 const LEAF_STACK: u64 = 0x403000;
+#[cfg(test)]
 const SEGMENT_OFFSET: u64 = 0x400000;
 const FIRST_RETURN: u64 = 9;
 const SECOND_RETURN: u64 = 18;
