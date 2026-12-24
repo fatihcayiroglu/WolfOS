@@ -160,6 +160,7 @@ const CONFIG_MAX: u16 = 256;
 /// The typed line's capacity, and the most keyboard reports read while
 /// waiting for its Enter.
 const TYPED_LINE_CAP: usize = 16;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const TYPED_MAX_REPORTS: u32 = 48;
 /// Entries in each interrupt IN ring: small, so that the keyboard's
 /// reports wrap it through its Link TRB several times.
