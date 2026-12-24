@@ -340,6 +340,7 @@ pub mod scene {
     pub const FNV: u64 = 0xbbd8_6d71_ccf5_fa79;
     /// Pixels written by every incremental repaint together, the first
     /// full one included.
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const WRITTEN: u64 = 148_600;
     pub const REPAINTS: u32 = 13;
 
