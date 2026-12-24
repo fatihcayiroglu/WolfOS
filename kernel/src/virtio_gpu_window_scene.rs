@@ -103,6 +103,7 @@ impl Scene {
 
     /// May be used if submission fails; the caller MUST keep the GPU backing
     /// pinned until reset or separately proven DMA completion.
+    #[cfg(test)]
     pub fn reject_move(&mut self, plan: MovePlan) -> Result<(), Error> {
         if self.pending != Some(plan) { return Err(Error::NoPendingMove); }
         self.pending = None;
