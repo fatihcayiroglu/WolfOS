@@ -382,6 +382,7 @@ mod legacy_pit;
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke")))]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
 mod qemu_pci_write;
