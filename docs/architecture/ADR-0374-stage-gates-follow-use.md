@@ -67,6 +67,16 @@ builds in the configurations that use it and in the host tests.
    contract keeps every item it had.
 5. Each cfg is written one condition per line. Conditions that another
    gate on the same item already implies are dropped.
+6. **Items no stage uses.** In 18 files, items that rustc reported dead
+   in every kernel configuration that compiles them are now compiled for
+   the host tests only (`test`, plus `wolfos_contract` in the contract
+   files). The same exact-line check applied. Four files failed it and
+   were left as they were.
+7. **Warning audit.** The repository's compiler warning audit keys each
+   warning on its message text. Gating only some of the items that one
+   message lists ("methods `a`, `b` and `c`") shortens the message, which
+   the audit counts as a new warning. Each such list was finished instead,
+   so the message disappears, and the audit itself is unchanged.
 
 ## Results
 
@@ -75,17 +85,17 @@ builds in the configurations that use it and in the host tests.
 | Configurations | 158 | 158 |
 | Errors | 0 | 0 |
 | Default build warnings | 0 | 0 |
-| All warnings | 4856 | 1594 |
-| Dead code | 4781 | 1589 |
-| Unreachable code | 53 | 5 |
+| All warnings | 4856 | 1197 |
+| Dead code | 4781 | 1193 |
+| Unreachable code | 53 | 4 |
 | Unused variables, imports, `mut` | 22 | 0 |
 
 ## Not done yet
 
-- **Items used nowhere.** About 80 items are reported dead in every
-  configuration that compiles them. Many are register layouts and
-  contracts that only the host tests exercise. They need a decision per
-  item, not a mechanical gate.
+- **Items used nowhere, in four files.** `lapic_timer_layout`,
+  `ap_smp_preempt_smoke`, `ap_stack_migrate_smoke` and `user_context_smoke`
+  still have items that no kernel configuration uses. Gating them to the
+  host tests failed the exact-line check, so they need a decision per item.
 - **Files included twice.** Some files are included both as a top-level
   module and through `#[path]` in another module. Per-file analysis
   cannot tell those copies apart.
