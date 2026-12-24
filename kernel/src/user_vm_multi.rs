@@ -97,6 +97,7 @@ fn parent_flags(any_writable: bool) -> u64 {
     PRESENT | USER | if any_writable { WRITABLE } else { 0 }
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn leaf_flags(page: &UserPage) -> u64 {
     PRESENT | USER
         | if page.writable { WRITABLE } else { 0 }
