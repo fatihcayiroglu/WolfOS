@@ -16,17 +16,25 @@
 #[cfg(test)]
 use core::mem::{align_of, offset_of, size_of};
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const SYS_WOLFOS_ID: u64 = 1;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const SYS_U32_ADD: u64 = 2;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const SYS_EXIT_ZERO: u64 = 3;
 /// Minimal single-byte ASCII console output; RDI=byte, RSI=0.
 /// This is intentionally not a user-pointer or POSIX write syscall.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const SYS_PUTC: u64 = 4;
 /// RDI=u32 exit status, RSI=0. Nonzero status is process data,
 /// not a successful syscall return or a QEMU failure.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const SYS_EXIT_STATUS: u64 = 9;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const WOLFOS_ID: u64 = 0x574f_4c46;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const ENOSYS: u64 = (-38i64) as u64;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const EINVAL: u64 = (-22i64) as u64;
 
 pub const GPR_BYTES: usize = 15 * 8;
@@ -82,6 +90,7 @@ pub struct UserSyscallFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub enum Outcome {
     Return(u64),
     ExitZero,
@@ -90,6 +99,7 @@ pub enum Outcome {
 }
 
 /// Pure, deterministic, nonallocating and strict. Never follows a user ptr.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub fn dispatch(number: u64, arg0: u64, arg1: u64) -> Outcome {
     match number {
         SYS_WOLFOS_ID => {
