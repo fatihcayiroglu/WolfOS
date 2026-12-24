@@ -378,6 +378,7 @@ mod kernel {
         /// The line is done: compare with the host's result, scanout memory
         /// included, put back what was on the screen, and print the
         /// evidence line. Halts on any difference.
+        #[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
         pub fn finish(self, input: &Evidence) {
             self.finish_with(input, &LIVE)
         }
