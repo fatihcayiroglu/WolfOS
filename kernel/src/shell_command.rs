@@ -7,6 +7,7 @@ pub enum Command {
 }
 
 impl Command {
+    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "serial-shell", feature = "xhci-smoke", wolfos_desktop), not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn parse(input: &[u8]) -> Self {
         match input {
             b"" => Self::Empty,
