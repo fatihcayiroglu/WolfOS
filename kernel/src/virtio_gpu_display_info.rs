@@ -302,6 +302,7 @@ fn send_resource_command(
 
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *const u8;
@@ -316,6 +317,7 @@ fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
 }
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 fn paint_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *mut u8;
@@ -584,6 +586,7 @@ impl Image{
         match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::HEIGHT,
                    Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_HEIGHT}
     }
+    #[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
     const fn bands(self)->usize{
         match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::BANDS,
                    Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_BANDS}
@@ -1654,6 +1657,7 @@ fn verify_mode_catalog(
 
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 fn query_resource2d(
     vas:&[u64;FRAMES], frames:&[u64;FRAMES], notify_port:u64, selected:u16,
     _facts:CatalogFacts,
