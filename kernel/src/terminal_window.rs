@@ -498,6 +498,7 @@ pub mod scene {
         }
 
         /// Incremental repaints so far.
+        #[cfg(any(test, any(feature = "usb-desktop-pointer-smoke", wolfos_desktop)))]
         pub fn repaints(&self) -> u32 {
             self.repaints
         }
