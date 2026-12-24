@@ -45,7 +45,7 @@ impl TextConsole {
         self.scrolls
     }
 
-    #[cfg(any(test, feature = "framebuffer-console-smoke", feature = "ps2-graphics-demo"))]
+    #[cfg(any(test, feature = "framebuffer-console-smoke", all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
     pub fn cell(&self, col: usize, row: usize) -> Option<u8> {
         if col >= self.cols || row >= self.rows {
             None
@@ -66,7 +66,7 @@ impl TextConsole {
         self.scrolls = self.scrolls.saturating_add(1);
     }
 
-    #[cfg(any(test, feature = "ps2-graphics-demo"))]
+    #[cfg(any(test, all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
     pub fn backspace(&mut self) -> bool {
         if self.cursor_col == 0 { return false; }
         self.cursor_col -= 1;

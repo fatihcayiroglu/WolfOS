@@ -221,7 +221,13 @@ use limine::request::{FramebufferRequest, HhdmRequest, MemmapRequest, MpRequest,
 mod serial;
 mod framebuffer_text;
 mod framebuffer_console;
-#[cfg(any(test, feature = "serial-shell", feature = "ps2-graphics-demo", feature = "xhci-smoke", wolfos_desktop))]
+#[cfg(any(
+    test,
+    feature = "serial-shell",
+    all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")),
+    feature = "xhci-smoke",
+    wolfos_desktop,
+))]
 mod shell_command;
 // WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
 mod boot_image_check;
@@ -238,14 +244,12 @@ mod wolffs;
 // The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
 mod vfs_data;
 #[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
-// The live desktop flavor uses only the IRQ path's checked byte read.
-#[cfg_attr(not(any(feature = "ps2-graphics-demo", wolfos_desktop)), allow(dead_code, unused_imports))]
 mod ps2_keyboard;
 #[cfg(feature = "ps2-graphics-demo")]
 mod ps2_graphics_demo;
-#[cfg(feature = "ps2-graphics-demo")]
+#[cfg(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")))]
 mod graphical_diagnostics;
-#[cfg(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"))]
+#[cfg(any(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")), feature = "xhci-smoke"))]
 mod graphical_line_editor;
 #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_scancode_queue;
@@ -2172,8 +2176,10 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         fb.address().cast::<u8>(),
     );
 
-    #[cfg(feature = "ps2-graphics-demo")]
+    #[cfg(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")))]
     ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white, pci_summary);
+    #[cfg(feature = "ps2-graphics-overflow-smoke")]
+    ps2_graphics_demo::run(layout, fb.address().cast::<u8>(), white);
 
     // The normal boot ends in the desktop, typed on the PS/2 keyboard and
     // pointed at with the PS/2 mouse (ADR-0328). The FADT and \_S5 are read
@@ -2259,10 +2265,30 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "p2-handoff-preflight-smoke")]
     handoff_preflight_smoke::verify(hhdm.offset);
 
-    #[cfg(feature = "smoke-exit")]
+    // The entries above that never return end their flavors there; only
+    // the flavors that come back reach this exit (ADR-0374).
+    #[cfg(all(feature = "smoke-exit", not(any(
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-ring3-isolation-smoke",
+        feature = "user-ring3-smoke",
+        feature = "user-syscall-smoke",
+        feature = "user-vfs-smoke",
+    ))))]
     serial::qemu_exit_success();
 
-    #[cfg(not(any(feature = "smoke-exit", wolfos_desktop)))]
+    #[cfg(not(any(
+        feature = "smoke-exit",
+        wolfos_desktop,
+        feature = "ps2-desktop-terminal-smoke",
+        feature = "ps2-graphics-demo",
+        feature = "serial-shell",
+    )))]
     halt_forever()
 }
 

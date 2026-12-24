@@ -1486,8 +1486,9 @@ pub extern "C" fn wolfos_int80_syscall_dispatch(
                 }
                 s.event_wait=Some(token);
             }else{
-                #[cfg(feature="p3-ring3-irq-event-wake-smoke")]
-                fail("IRQ_wake_mode_must_not_execute_user_signal");
+                if cfg!(feature="p3-ring3-irq-event-wake-smoke"){
+                    fail("IRQ_wake_mode_must_not_execute_user_signal")
+                }
                 // Only PID2's authenticated SIGNAL syscall can reach this
                 // branch. The trusted event and exact nonreused ticket must
                 // both match; this signal is not a timer IRQ and writes no EOI.
