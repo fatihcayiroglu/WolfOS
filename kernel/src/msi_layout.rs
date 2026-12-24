@@ -329,6 +329,7 @@ pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     Ok(base)
 }
 
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_MEMORY_TYPE_64: u32 = 0b100;
 
 /// Base of the assigned memory BAR `bir`, 32-bit or 64-bit, as the header
