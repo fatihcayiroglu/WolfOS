@@ -270,6 +270,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// Legacy untagged wake. It cannot bypass event-bound waits.
     /// The caller still MUST independently authenticate wake provenance.
     #[cfg(any(test, any(feature = "p3-ring3-event-wait-hardware-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke")))]
+    #[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "process-table-smoke", feature = "user-context-smoke"), not(feature = "p3-ring3-four-elf-preflight-smoke"))))]
     pub fn wake(&mut self, handle: Handle) -> Result<(), Error> {
         let i = self.locate(handle)?;
         if self.slots[i].state != State::Blocked { return Err(Error::WrongState); }
