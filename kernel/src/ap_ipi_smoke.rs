@@ -35,6 +35,7 @@ const TIMER_LVT: usize = 0x320;
 const TIMER_MASK: u32 = 1 << 16;
 #[cfg(any(test, feature = "ap-ipi-smoke"))]
 const PER_AP: u64 = 3;
+#[cfg(any(test, any(feature = "ap-ipi-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke")))]
 const WAIT_SPINS: usize = 200_000_000;
 #[cfg(any(test, any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-stack-migrate-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke")))]
 const DELIVERY_SPINS: usize = 1_000_000;
