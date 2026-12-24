@@ -199,6 +199,7 @@ impl<const N: usize> ProcessRecord<N> {
 
     /// Compatibility path for the existing hardware EXIT(0) syscall.
     #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn exit_zero(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -259,6 +260,7 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn reap_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<N>, ProcessError>
     {
