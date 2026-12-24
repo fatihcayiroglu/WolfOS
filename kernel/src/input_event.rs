@@ -16,6 +16,7 @@
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub enum Key {
     Character(u8),
     Enter,
@@ -23,18 +24,21 @@ pub enum Key {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub enum Source {
     Ps2,
     Usb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub struct KeyEvent {
     pub source: Source,
     pub key: Key,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub enum Event {
     Key(KeyEvent),
     /// This many keys were dropped here because the queue was full.
@@ -44,13 +48,20 @@ pub enum Event {
 // One slot: bit 15 marks a loss record (low 15 bits ignored; the count
 // travels in `lost_at`), otherwise bit 8 is the source, bits 10..9 the kind
 // and bits 7..0 the character.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const LOSS: u16 = 1 << 15;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const USB: u16 = 1 << 8;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_SHIFT: u16 = 9;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_CHARACTER: u16 = 0;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_ENTER: u16 = 1;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_BACKSPACE: u16 = 2;
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn encode(event: KeyEvent) -> u16 {
     let source = match event.source {
         Source::Ps2 => 0,
@@ -64,6 +75,7 @@ fn encode(event: KeyEvent) -> u16 {
     source | (kind << KIND_SHIFT) | u16::from(byte)
 }
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn decode(slot: u16) -> Option<KeyEvent> {
     let source = if slot & USB != 0 {
         Source::Usb
@@ -83,6 +95,7 @@ fn decode(slot: u16) -> Option<KeyEvent> {
 ///
 /// A loss record and the key after it go in together, so the record takes
 /// its place before that key even when the consumer is slow.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub struct EventQueue<const CAP: usize> {
     slots: [AtomicU16; CAP],
     /// Count of the loss record in each slot (valid while that slot holds
@@ -96,12 +109,15 @@ pub struct EventQueue<const CAP: usize> {
     dropped: AtomicU32,
 }
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 impl<const CAP: usize> EventQueue<CAP> {
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     const CAPACITY: u32 = {
         assert!(CAP >= 2 && CAP <= 1 << 16, "queue needs 2..=65536 slots");
         CAP as u32
     };
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub const fn new() -> Self {
         let _ = Self::CAPACITY;
         Self {
@@ -114,6 +130,7 @@ impl<const CAP: usize> EventQueue<CAP> {
         }
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     fn put(&self, tail: u32, slot: u16, lost: u32) -> u32 {
         let index = tail as usize % CAP;
         self.lost_at[index].store(lost, Ordering::Relaxed);
@@ -125,6 +142,7 @@ impl<const CAP: usize> EventQueue<CAP> {
 
     /// Producer. False when the key was dropped; the consumer will see the
     /// loss before any later key.
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn push(&self, event: KeyEvent) -> bool {
         let tail = self.tail.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(self.head.load(Ordering::Acquire));
@@ -147,6 +165,7 @@ impl<const CAP: usize> EventQueue<CAP> {
     }
 
     /// Consumer: the oldest event, if any.
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn pop(&self) -> Option<Event> {
         let head = self.head.load(Ordering::Relaxed);
         if head == self.tail.load(Ordering::Acquire) {

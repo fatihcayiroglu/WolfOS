@@ -11,7 +11,9 @@
 /// Keys a boot report can hold at once.
 pub const BOOT_KEYS: usize = 6;
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const ERROR_ROLL_OVER: u8 = 0x01;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const MODIFIER_SHIFT: u8 = (1 << 1) | (1 << 5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,7 @@ pub struct Presses {
 }
 
 impl Presses {
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     const fn none() -> Self {
         Self {
             keys: [Key::Enter; BOOT_KEYS],
@@ -36,6 +39,7 @@ impl Presses {
         }
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn as_slice(&self) -> &[Key] {
         &self.keys[..self.len]
     }
@@ -70,6 +74,7 @@ impl BootKeyboardDecoder {
         self.caps_lock
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn feed(&mut self, modifiers: u8, keys: [u8; BOOT_KEYS]) -> Outcome {
         if keys.contains(&ERROR_ROLL_OVER) {
             return Outcome::RollOver;
@@ -98,6 +103,7 @@ impl BootKeyboardDecoder {
 }
 
 /// One keyboard-page usage under the US layout.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub fn translate(usage: u8, shift: bool, caps_lock: bool) -> Option<Key> {
     const DIGITS: &[u8; 10] = b"1234567890";
     const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
