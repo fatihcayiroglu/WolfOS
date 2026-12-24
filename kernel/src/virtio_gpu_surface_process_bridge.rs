@@ -137,6 +137,7 @@ pub fn close_exited<const S: usize, const F: usize, const N: usize>(
 /// The real scheduler must have quiesced saved contexts/CPU handoffs and must
 /// acquire its coordinator lock BEFORE using the ProcessTable cancel path.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn close_for_cancel<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &mut SurfaceLedger<N>, pid: u64,
@@ -152,6 +153,7 @@ pub fn close_for_cancel<const S: usize, const F: usize, const N: usize>(
 /// has left CR3, that a saved IRET context has been invalidated, or that
 /// the VirtIO device is quiescent.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn ready_to_cancel<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>, ledger: &SurfaceLedger<N>, pid: u64,
 ) -> Result<(), Error> {
@@ -193,6 +195,7 @@ pub fn reap_counted_guarded<const S: usize, const F: usize, const N: usize>(
 /// cancellation may return an owned PMM frame lease. No implicit success or
 /// fake GPU flush is manufactured when genuine acknowledgements are absent.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn cancel_ready_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
@@ -211,6 +214,7 @@ pub fn cancel_ready_counted_guarded<const S: usize, const F: usize, const N: usi
 /// BLOCKED state has an independent cancellation entry point: never allow a
 /// ready-process cancel call to silently consume a blocked saved IRET owner.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn cancel_blocked_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
