@@ -1097,17 +1097,11 @@ class Qmp:
         except (OSError, ValueError):
             pass
 
-    def keys(self, *names: str, hold_ms: int | None = None) -> None:
+    def keys(self, *names: str) -> None:
         for name in names:
             # "shift-7" is one chord: the modifier held with the key.
             parts = name.split("-") if name.startswith(("shift-", "ctrl-", "alt-")) else [name]
-            keys = [{"type": "qcode", "data": part} for part in parts]
-            if hold_ms is None:
-                self.execute("send-key", keys=keys)
-            else:
-                # QEMU holds each key 100 ms by default; a shorter hold
-                # types a command in a fraction of the time.
-                self.execute("send-key", keys=keys, **{"hold-time": hold_ms})
+            self.execute("send-key", keys=[{"type": "qcode", "data": part} for part in parts])
 
     def send(self, *events: dict) -> None:
         self.execute("input-send-event", events=list(events))

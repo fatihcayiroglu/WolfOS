@@ -19,10 +19,29 @@ cur:    .skip 512    # FXSAVE image at each check
 want:   .skip 512    # XMM patterns, then the YMM upper halves
 hi:     .skip 256    # YMM upper halves read back
 scratch:.skip 8
+rounds: .skip 4    # checks to run: 96, or 96 times the argument
 
 .section .text
 .global _start
 _start:
+    // RDI = argc, RSI = argv (ADR-0344): a first argument of one digit,
+    // 2 to 9, runs that many times the 96 checks (ADR-0371), so a test
+    // can move it between CPUs while it still runs.
+    mov dword ptr [rip + rounds], 96
+    cmp rdi, 2
+    jb 0f
+    mov rax, [rsi + 8]
+    movzx ecx, byte ptr [rax]
+    cmp byte ptr [rax + 1], 0
+    jne 0f
+    sub ecx, 48    # '0'
+    cmp ecx, 2
+    jb 0f
+    cmp ecx, 9
+    ja 0f
+    imul ecx, ecx, 96
+    mov [rip + rounds], ecx
+0:
     mov eax, 21
     xor edi, edi
     xor esi, esi
@@ -132,7 +151,7 @@ _start:
     fldpi
     fxsave64 [rip + ref]
 
-    mov r12d, 96    # checks
+    mov r12d, [rip + rounds]    # checks, a multiple of 4
 round:
     mov ecx, 6000000
 5:

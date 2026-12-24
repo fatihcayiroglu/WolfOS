@@ -48,6 +48,14 @@ On a fast runner, `simd` with an AP to itself needs only about that long
 for the rest of its run. The statement above that the move no longer
 depends on runner speed was therefore wrong.
 
-The smoke now types that one command with 10 ms key holds (QMP
-`hold-time`), so it takes about 0.15 seconds. `Qmp.keys` takes an
-optional hold time. Every other command keeps QEMU's default.
+The first attempt typed that one command with 10 ms key holds. Main's P0
+for `ebd881e` showed that this loses keys: the desktop logged
+`WOLFOS_DESKTOP_COMMAND name=unknown`, and the move never happened.
+Commands are typed with QEMU's default hold again.
+
+Instead, `simd` takes an optional first argument of one digit, 2 to 9.
+It runs that many times its 96 checks, still a multiple of four, so a
+system call and a sleep still end every fourth round. The smoke starts
+the simd it moves as `run simd 4 &`. On a fast runner that gives about
+four seconds, against about 1.5 seconds for the wait and the typed move.
+The other simd runs the default 96 checks.
