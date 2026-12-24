@@ -31,6 +31,7 @@ pub struct Presses {
 }
 
 impl Presses {
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     const fn none() -> Self {
         Self {
             keys: [Key::Enter; BOOT_KEYS],
