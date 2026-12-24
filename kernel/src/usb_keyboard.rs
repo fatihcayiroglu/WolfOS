@@ -39,6 +39,7 @@ impl Presses {
         }
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn as_slice(&self) -> &[Key] {
         &self.keys[..self.len]
     }
