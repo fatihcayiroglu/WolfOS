@@ -76,6 +76,7 @@ fn check_plain_header(selected:u16,used_idx:u16,head:u32,written:u32,
 }
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live path uses validate_all / validate_index_fenced_all.
+#[cfg(test)]
 pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayOne,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
@@ -96,7 +97,9 @@ pub struct DisplayInfoAll{
     entries:[DisplayOne;MAX_SCANOUTS],
 }
 impl DisplayInfoAll{
+    #[cfg(test)]
     pub fn entries(&self)->&[DisplayOne;MAX_SCANOUTS]{&self.entries}
+    #[cfg(test)]
     pub fn entry(&self,index:usize)->Option<DisplayOne>{
         self.entries.get(index).copied()
     }
@@ -104,6 +107,7 @@ impl DisplayInfoAll{
     pub fn enabled_count(&self)->usize{
         self.entries.iter().filter(|e|e.enabled==1).count()
     }
+    #[cfg(test)]
     pub fn enabled_indices(&self)->[Option<u8>;MAX_SCANOUTS]{
         let mut out=[None;MAX_SCANOUTS];
         for (i,e) in self.entries.iter().enumerate(){
