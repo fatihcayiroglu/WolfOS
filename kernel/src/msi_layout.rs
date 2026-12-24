@@ -195,6 +195,7 @@ pub const MSIX_VECTOR_MASKED: u32 = 1;
 const PAGE_BYTES: u64 = 4096;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR0: usize = 0x10;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_COUNT: u8 = 6;
 const BAR_IO_SPACE: u32 = 1;
 const BAR_MEMORY_TYPE_MASK: u32 = 0b110;
