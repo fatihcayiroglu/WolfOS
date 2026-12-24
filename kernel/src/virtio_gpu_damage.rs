@@ -88,6 +88,7 @@ impl Rect {
         Self::checked(x0, y0, x1 - x0, y1 - y0)
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn overlaps(self, other: Self) -> bool {
         self.x < other.x + other.width && other.x < self.x + self.width
             && self.y < other.y + other.height && other.y < self.y + self.height
@@ -221,6 +222,7 @@ impl DamageTracker {
 /// retires one rectangle after *two* separately validated GPU completions.
 /// No heap, implicit retry or DMA access happens here.
 #[derive(Debug)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
 pub struct DamageQueue<const N: usize> {
     slots: [Option<Rect>; N],
     head: usize,
@@ -228,12 +230,16 @@ pub struct DamageQueue<const N: usize> {
     active: DamageTracker,
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
 impl<const N: usize> DamageQueue<N> {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn new() -> Self {
         Self { slots: [None; N], head: 0, count: 0, active: DamageTracker::new() }
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn count(&self) -> usize { self.count }
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn must_keep_resource_pinned(&self) -> bool {
         self.count != 0 || self.active.must_keep_resource_pinned()
     }
@@ -263,10 +269,12 @@ impl<const N: usize> DamageQueue<N> {
         self.active.begin(transfer_fence,flush_fence)
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn ack_transfer(&mut self, fence:u64)->Result<(),Error>{
         self.active.ack_transfer(fence)
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))]
     pub fn ack_flush(&mut self,fence:u64)->Result<(),Error>{
         self.active.ack_flush(fence)?;
         self.slots[self.head]=None;
