@@ -141,6 +141,7 @@ impl<const N: usize> SurfaceLedger<N> {
 
     /// A pure authorization gate, NOT proof that a userspace address remains
     /// mapped or that an underlying GPU command has completed.
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
     pub fn require_live(&self, identity: Identity) -> Result<(), Error> {
         if self.state(identity)? != State::Live {
             return Err(Error::NotLive);
@@ -290,6 +291,7 @@ impl<const N: usize> SurfaceLedger<N> {
     /// process teardown cannot invalidate backing while these slices are read.
     /// No GPU submission or hardware visibility is implied.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
     pub fn compose_live(
         &self,
         destination: &mut [u32],

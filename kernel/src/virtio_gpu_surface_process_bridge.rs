@@ -74,6 +74,7 @@ fn authorize_surface<const S: usize, const F: usize>(
 /// ledger handles, then only the requested rectangle's pixels are written.
 /// The caller must hold one lock throughout; this does NOT map user pages.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
 pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &SurfaceLedger<N>,
