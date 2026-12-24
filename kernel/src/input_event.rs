@@ -48,6 +48,7 @@ pub enum Event {
 // One slot: bit 15 marks a loss record (low 15 bits ignored; the count
 // travels in `lost_at`), otherwise bit 8 is the source, bits 10..9 the kind
 // and bits 7..0 the character.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const LOSS: u16 = 1 << 15;
 const USB: u16 = 1 << 8;
 const KIND_SHIFT: u16 = 9;
