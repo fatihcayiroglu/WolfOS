@@ -537,18 +537,22 @@ pub struct Attestation {
 
 #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl Attestation {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub const fn nonce(self) -> u64 {
         self.nonce
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub const fn width(self) -> u32 {
         self.width
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub const fn height(self) -> u32 {
         self.height
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
     pub const fn digest(self) -> u32 {
         self.digest
     }
@@ -744,6 +748,7 @@ pub fn decode_attestation_reply(
 /// Stable summary of the attested-desktop selection proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub struct DesktopSelection {
     /// The geometry the primary attestation proved.
     pub width: u32,
@@ -763,8 +768,10 @@ pub struct DesktopSelection {
 }
 
 /// The catalog's own transaction token for "this mode is already applied".
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const APPLIED_CHANGE_TOKEN: u64 = 0x574f_4c46_4d4f_4446;
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn exact_geometry(width: u32, height: u32) -> UserChoice {
     UserChoice {
         resolution: ResolutionChoice::Exact { width, height },
@@ -783,6 +790,7 @@ fn exact_geometry(width: u32, height: u32) -> UserChoice {
 /// attestation therefore leaves the catalog empty and automatic selection
 /// fails closed instead of silently falling back to a claimed mode.
 #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn prove_desktop_selection(
     generation: u64,
     scanout: u8,
