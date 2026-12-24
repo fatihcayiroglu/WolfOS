@@ -25,6 +25,7 @@ const PAGE_BYTES: u64 = 4096;
 
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_ACCESS: u64 = 0x00;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_INTF_CAPABILITY: u64 = 0x14;
 const REG_STS: u64 = 0x18;
 const REG_INTERFACE_ID: u64 = 0x30;
