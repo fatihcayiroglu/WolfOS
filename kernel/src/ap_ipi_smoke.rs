@@ -177,6 +177,7 @@ pub(crate) fn is_offline(index: usize) -> bool {
 #[cfg(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
            feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(test, any(feature = "ap-ipi-smoke", feature = "ap-local-timer-smoke", feature = "ap-sched-smoke", feature = "ap-smp-preempt-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke")))]
 pub(crate) fn ipi_count() -> u64 {
     (0..COUNT.load(Ordering::Acquire))
         .map(|i| SEEN[i].load(Ordering::Acquire))
