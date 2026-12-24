@@ -141,6 +141,7 @@ impl<const N: usize> ProcessRecord<N> {
     /// GPR/IRET and FPU state. The supplied root must be the actual user CR3.
     /// All private PMM frames and the PID generation remain owned; this does
     /// not yet implement a wait event or any hardware scheduling.
+    #[cfg(any(test, feature = "p3-ring3-event-wait-hardware-smoke"))]
     pub fn block_running(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -161,6 +162,7 @@ impl<const N: usize> ProcessRecord<N> {
     /// every other resident process's lease before a hardware handoff.
     /// Caller must independently verify the actual supervisor CR3 and event;
     /// this metadata check alone cannot authenticate an interrupt/wakeup.
+    #[cfg(any(test, feature = "p3-ring3-event-wait-hardware-smoke"))]
     pub fn wake_blocked(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(), ProcessError>
     {

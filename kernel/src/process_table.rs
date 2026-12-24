@@ -276,6 +276,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
 
     /// Block only the active RUNNING owner after the trusted CPL3 trap has
     /// saved its registers, IRET frame and FX state. Retain PMM/CR3 ownership.
+    #[cfg(any(test, feature = "p3-ring3-event-wait-hardware-smoke"))]
     pub fn block_running(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -287,6 +288,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// authenticates the event and reads the actual supervisor CR3 separately.
     /// Reject a supervisor CR3 that aliases ANY still-resident userspace root.
     /// No runtime scheduling, IRQ dispatch or frame handoff occurs here.
+    #[cfg(any(test, feature = "p3-ring3-event-wait-hardware-smoke"))]
     pub fn wake_blocked(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(), TableError>
     {
