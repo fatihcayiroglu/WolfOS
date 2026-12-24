@@ -331,6 +331,7 @@ impl<const N: usize> EventWaitGate<N> {
 /// Opaque receipt for exactly one independently authenticated BSP device IRQ.
 /// Its private identity prevents replaying an earlier callback's EOI marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct IrqEventReceipt { sequence: u64, vector: u8 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +350,7 @@ pub struct IrqEventTotals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IrqPhase { Entered, EoiAcknowledged }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 struct InFlightIrq {
     receipt: IrqEventReceipt,
     token: EventToken,
@@ -367,6 +369,7 @@ struct InFlightIrq {
 /// EventWaitGate. Replayed, mismatched and nested IRQ receipts fail closed.
 /// This is BSP policy/evidence plumbing ONLY, not general IF=1 device wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub struct BspIrqEventBridge {
     active: Option<InFlightIrq>,
     next_sequence: u64,
@@ -375,6 +378,7 @@ pub struct BspIrqEventBridge {
     delivered: u64,
     discarded: u64,
 }
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 impl BspIrqEventBridge {
     pub const fn new() -> Self {
         Self {
@@ -386,6 +390,7 @@ impl BspIrqEventBridge {
     /// The caller guarantees that the observed vector and pending token were
     /// independently authenticated; this rejects mismatches but cannot
     /// authenticate physical APIC ISR or its MMIO mapping by itself.
+    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn capture<const N: usize>(
         &mut self, gate: &EventWaitGate<N>, token: EventToken,
         observed_vector: u8, expected_vector: u8, delivered_event: u64,
@@ -418,6 +423,7 @@ impl BspIrqEventBridge {
 
     /// Must be called ONLY AFTER the trusted handler writes real xAPIC EOI.
     /// This is evidence bookkeeping, never hardware access.
+    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn acknowledge_physical_eoi(
         &mut self, receipt: IrqEventReceipt,
     ) -> Result<(), IrqEventError> {
@@ -465,6 +471,7 @@ impl BspIrqEventBridge {
     /// This is BSP policy plumbing ONLY. The caller must validate the physical
     /// IRQ source, saved frame, CPU/CR3/TSS/FX and actual EOI independently,
     /// and serialize all operations under the same IRQ-disabled section.
+    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn deliver_after_eoi_with_process<const N: usize, const FRAMES: usize>(
         &mut self, gate: &mut EventWaitGate<N>,
         queue: &mut Ring3RunQueue<N>,
