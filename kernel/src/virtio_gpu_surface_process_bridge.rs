@@ -176,6 +176,7 @@ pub fn ready_to_cancel<const S: usize, const F: usize, const N: usize>(
 /// callers invoking ProcessTable::reap directly; it is not hooked to an
 /// actual Ring3 EXIT handler or PMM release yet.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 pub fn reap_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,

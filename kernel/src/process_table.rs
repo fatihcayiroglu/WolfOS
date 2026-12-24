@@ -248,6 +248,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// Current phase admits multiple READY entries but only ONE running
     /// task. A CPU scheduler requires separately saved user GPR/FPU/TSS
     /// context and explicit per-CPU CR3 before relaxing this restriction.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn mark_running(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -317,6 +318,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn exit_with_status(&mut self, pid: u64, actual_cr3: u64, status: u32)
         -> Result<(), TableError>
     {
@@ -331,6 +333,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         self.exit_with_status(pid, actual_cr3, 0)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reap_with_status_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, CountedFrames<FRAMES>), TableError>
     {
@@ -339,6 +342,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reap_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<FRAMES>, TableError>
     {

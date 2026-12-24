@@ -102,6 +102,7 @@ impl<const N: usize> ProcessRecord<N> {
     pub fn owned_frames(&self) -> &[u64] { &self.frames[..self.frame_count] }
 
     /// Called ONLY once the hardware CR3 has switched into this root.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn mark_running(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -177,6 +178,7 @@ impl<const N: usize> ProcessRecord<N> {
     /// remains active. This is ownership metadata only: the caller must
     /// authenticate the trap, quiesce saved contexts and switch back to a
     /// distinct supervisor CR3 before releasing physical pages.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn exit_with_status(&mut self, pid: u64, active_cr3: u64, status: u32)
         -> Result<(), ProcessError>
     {
@@ -193,6 +195,7 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Compatibility path for the existing hardware EXIT(0) syscall.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn exit_zero(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -242,6 +245,7 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Count-aware reap, preserving the actual process exit code.
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reap_with_status_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, CountedFrames<N>), ProcessError>
     {
@@ -250,6 +254,7 @@ impl<const N: usize> ProcessRecord<N> {
         Ok((status, owned))
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reap_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<N>, ProcessError>
     {
