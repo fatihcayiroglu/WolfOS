@@ -229,9 +229,13 @@ mod framebuffer_console;
     wolfos_desktop,
 ))]
 mod shell_command;
-// WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
+// WolfUpdate/Recovery boot-slot policy. Only the NVMe boot-volume runtime
+// and its recovery console use it; the host tests build it directly.
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_image_check;
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_slots;
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_volume;
 // The recovery console is reached by the NVMe boot-volume runtime. Host
 // recovery tests also compile their modules directly as separate binaries.
@@ -241,7 +245,9 @@ mod recovery;
 mod recovery_data;
 // WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
 mod wolffs;
-// The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
+// The VFS /data/ mount over WolfFS. Only the NVMe WolfFS runtime mounts it;
+// the host tests build it directly.
+#[cfg(feature = "nvme-wolffs-smoke")]
 mod vfs_data;
 #[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_keyboard;
