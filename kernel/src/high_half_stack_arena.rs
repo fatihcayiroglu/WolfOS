@@ -136,6 +136,7 @@ impl<const N:usize> GuardedArenaN<N> {
     pub fn occupied(&self) -> usize {
         self.entries.iter().filter(|e| e.stack.is_some()).count()
     }
+    #[cfg(test)]
     pub fn table_frames(&self) -> [u64;TABLE_PAGES] { self.tables }
 
     pub fn reserve(&mut self,pid:u64,frames:[u64;STACK_PAGES])
