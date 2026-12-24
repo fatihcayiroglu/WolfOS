@@ -222,6 +222,7 @@ pub struct SignatureCheck<'a> {
 
 impl<'a> SignatureCheck<'a> {
     /// The production check: only provisioned keys.
+    #[cfg(test)]
     pub fn trusted(a: Option<SlotEvidence>, b: Option<SlotEvidence>) -> SignatureCheck<'static> {
         SignatureCheck {
             keys: &TRUSTED_IMAGE_KEYS,
