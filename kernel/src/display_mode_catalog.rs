@@ -26,12 +26,15 @@ use crate::display_mode_policy::{RefreshChoice, ResolutionChoice, UserChoice};
 /// Bounded so a broken or hostile device cannot exhaust kernel memory.
 pub const MAX_CATALOG_ENTRIES: usize = 16;
 /// VirtIO-GPU exposes at most sixteen scanouts.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub const MAX_SCANOUTS: u8 = 16;
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub const CONFIRM_WINDOW_MS: u64 = 15_000;
 
 /// A late *decision* has exactly two fields: X/E and decimal elapsed ms.
 /// Do not confuse the E-stage pixel attestation (four fields) with an expiry.
 /// This classifier never accepts an attestation, even one beginning with E.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub fn is_elapsed_verdict_line(input: &[u8]) -> bool {
     let line = input.strip_suffix(b"\n").unwrap_or(input);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -45,6 +48,7 @@ pub fn is_elapsed_verdict_line(input: &[u8]) -> bool {
 
 /// What actually happened, not what a device claims it can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub enum ScanoutProof {
     /// The driver created a resource, set this scanout geometry, and an
     /// independent host capture verified every pixel at exactly this geometry.
@@ -55,6 +59,7 @@ pub enum ScanoutProof {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub enum RefreshEvidence {
     /// No pixel clock can be programmed or measured through this device, so no
     /// hertz value may be reported to the user for this mode.
@@ -64,6 +69,7 @@ pub enum RefreshEvidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct ModeEntry {
     pub scanout: u8,
     pub width: u32,
@@ -74,7 +80,9 @@ pub struct ModeEntry {
     pub refresh: RefreshEvidence,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl ModeEntry {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const EMPTY: Self = Self {
         scanout: 0,
         width: 0,
@@ -84,6 +92,7 @@ impl ModeEntry {
     };
 
     /// The only entry a device or EDID reading may produce. Never selectable.
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn device_reported(
         scanout: u8,
         width: u32,
@@ -99,20 +108,24 @@ impl ModeEntry {
         }
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn selectable(self) -> bool {
         matches!(self.proof, ScanoutProof::HostVerifiedApplied)
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn area(self) -> u64 {
         self.width as u64 * self.height as u64
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn same_geometry(self, other: Self) -> bool {
         self.scanout == other.scanout
             && self.width == other.width
             && self.height == other.height
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn same_timing(self, other: Self) -> bool {
         self.same_geometry(other)
             && self.refresh == other.refresh
@@ -124,7 +137,9 @@ impl ModeEntry {
     }
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl RefreshEvidence {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unavailable => "unavailable",
@@ -134,6 +149,7 @@ impl RefreshEvidence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub enum CatalogError {
     InvalidGeneration,
     StaleConnector,
@@ -151,7 +167,9 @@ pub enum CatalogError {
     ConfirmationExpired,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl CatalogError {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::InvalidGeneration => "invalid_generation",
@@ -172,6 +190,7 @@ impl CatalogError {
 
 /// A rollback *plan*, not an assertion that the device already switched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct ModeChangePlan {
     pub previous: ModeEntry,
     pub requested: ModeEntry,
@@ -180,11 +199,14 @@ pub struct ModeChangePlan {
     pub confirmation_deadline_ms: u64,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl ModeChangePlan {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn rollback_target(self) -> ModeEntry {
         self.previous
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn timed_out(self, now_ms: u64) -> bool {
         now_ms >= self.confirmation_deadline_ms
     }
@@ -192,6 +214,7 @@ impl ModeChangePlan {
     /// Only an actual observed scanout readback for the matching connector
     /// before the deadline acknowledges the switch. Anything else keeps the
     /// previous mode as the rollback target.
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn confirm(
         self,
         token: u64,
@@ -216,13 +239,16 @@ impl ModeChangePlan {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct ModeCatalog {
     generation: u64,
     len: usize,
     entries: [ModeEntry; MAX_CATALOG_ENTRIES],
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl ModeCatalog {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn new(generation: u64) -> Result<Self, CatalogError> {
         if generation == 0 {
             return Err(CatalogError::InvalidGeneration);
@@ -238,10 +264,12 @@ impl ModeCatalog {
         self.generation
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn entries(&self) -> &[ModeEntry] {
         &self.entries[..self.len]
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn selectable_count(self) -> usize {
         self.entries().iter().filter(|e| e.selectable()).count()
     }
@@ -253,6 +281,7 @@ impl ModeCatalog {
     /// Records one observation. A later host-verified proof may upgrade a
     /// device-reported claim, but a claim never overwrites a proven scanout,
     /// and two different proofs for one geometry are refused.
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn record(&mut self, entry: ModeEntry) -> Result<(), CatalogError> {
         if entry.width == 0
             || entry.height == 0
@@ -290,6 +319,7 @@ impl ModeCatalog {
         Ok(())
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     fn check_generation(self, current_generation: u64) -> Result<(), CatalogError> {
         if current_generation == 0 || self.generation == 0 {
             return Err(CatalogError::InvalidGeneration);
@@ -302,6 +332,7 @@ impl ModeCatalog {
 
     /// Selects one entry from host-verified scanouts only. The caller may pass
     /// EDID-derived geometry and rate; nothing unproven is ever returned.
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn choose(
         &self,
         current_generation: u64,
@@ -386,6 +417,7 @@ impl ModeCatalog {
     /// A plan only. The display manager must really apply the requested
     /// geometry, read the scanout back, and restore `previous` on failed
     /// readback, hotplug or an expired user confirmation.
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn plan_change(
         &self,
         current_generation: u64,
@@ -425,6 +457,7 @@ impl ModeCatalog {
     }
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 const fn refresh_rank(refresh: RefreshEvidence) -> u32 {
     match refresh {
         RefreshEvidence::Unavailable => 0,
@@ -453,11 +486,14 @@ const fn refresh_rank(refresh: RefreshEvidence) -> u32 {
 // selection fails closed instead of silently trusting the driver.
 
 /// Offset basis of FNV-1a over the canonical RGB bytes.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub const DIGEST_SEED: u32 = 0x811c_9dc5;
 /// A hostile or broken peer must not be able to stall the driver forever.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub const MAX_REPLY_BYTES: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub enum AttestationError {
     EmptyReply,
     ReplyTooLong,
@@ -469,7 +505,9 @@ pub enum AttestationError {
     InvalidRequest,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl AttestationError {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn label(self) -> &'static str {
         match self {
             Self::EmptyReply => "empty_reply",
@@ -489,6 +527,7 @@ impl AttestationError {
 /// Fields stay private: `decode_attestation_reply` is the only producer, so a
 /// driver cannot fabricate the evidence that makes a mode selectable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct Attestation {
     nonce: u64,
     width: u32,
@@ -496,6 +535,7 @@ pub struct Attestation {
     digest: u32,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl Attestation {
     pub const fn nonce(self) -> u64 {
         self.nonce
@@ -513,6 +553,7 @@ impl Attestation {
         self.digest
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub const fn entry(self, scanout: u8) -> ModeEntry {
         ModeEntry {
             scanout,
@@ -539,6 +580,7 @@ impl Attestation {
 /// FNV-1a over width*height canonical `(r, g, b)` triples in scanline order.
 /// Both the driver (over its source pixels) and the host (over the captured
 /// screenshot) compute this same value, so any corruption diverges.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub fn rgb_digest(width: u32, height: u32, pixel: &dyn Fn(u32, u32) -> [u8; 3]) -> u32 {
     let mut hash = DIGEST_SEED;
     for y in 0..height {
@@ -551,6 +593,7 @@ pub fn rgb_digest(width: u32, height: u32, pixel: &dyn Fn(u32, u32) -> [u8; 3]) 
     }
     hash
 }
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -559,6 +602,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn parse_hex(bytes: &[u8], max_digits: usize) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > max_digits {
         return None;
@@ -570,6 +614,7 @@ fn parse_hex(bytes: &[u8], max_digits: usize) -> Option<u64> {
     Some(value)
 }
 /// Geometry is decimal in the attestation line; nonce and digest are hex.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn parse_dec(bytes: &[u8], max_digits: usize) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > max_digits {
         return None;
@@ -583,6 +628,7 @@ fn parse_dec(bytes: &[u8], max_digits: usize) -> Option<u32> {
     }
     Some(value)
 }
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 fn parse_geometry(bytes: &[u8]) -> Option<(u32, u32)> {
     let split = bytes.iter().position(|b| *b == b'x')?;
     let width = parse_dec(&bytes[..split], 5)?;
@@ -597,6 +643,7 @@ fn parse_geometry(bytes: &[u8]) -> Option<(u32, u32)> {
 /// nonce and the driver's own source digest so the reply can be bound to this
 /// exact stage instead of being replayed from an earlier one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct StageChallenge {
     pub token: u8,
     pub nonce: u64,
@@ -605,7 +652,9 @@ pub struct StageChallenge {
     pub source_digest: u32,
 }
 
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 impl StageChallenge {
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn new(
         token: u8,
         nonce: u64,
@@ -619,6 +668,7 @@ impl StageChallenge {
         Ok(Self { token, nonce, width, height, source_digest })
     }
 
+    #[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
     pub fn stage_label(&self) -> &'static str {
         match self.token {
             b'A' => "active",
@@ -636,6 +686,7 @@ impl StageChallenge {
 /// `"<token> <w>x<h> <nonce-hex> <digest-hex>"`, one line, ASCII only.
 /// Rejects anything else: extra fields, wrong token, wrong nonce, wrong
 /// geometry, wrong digest, trailing garbage or oversized input.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub fn decode_attestation_reply(
     line: &[u8],
     challenge: StageChallenge,
@@ -692,6 +743,7 @@ pub fn decode_attestation_reply(
 
 /// Stable summary of the attested-desktop selection proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub struct DesktopSelection {
     /// The geometry the primary attestation proved.
     pub width: u32,
@@ -730,6 +782,7 @@ fn exact_geometry(width: u32, height: u32) -> UserChoice {
 /// `ModeEntry::device_reported`, which is never selectable. A rejected
 /// attestation therefore leaves the catalog empty and automatic selection
 /// fails closed instead of silently falling back to a claimed mode.
+#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
 pub fn prove_desktop_selection(
     generation: u64,
     scanout: u8,
