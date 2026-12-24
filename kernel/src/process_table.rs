@@ -611,7 +611,9 @@ pub struct ProcessTableCell<const SLOTS: usize, const FRAMES: usize> {
 unsafe impl<const SLOTS: usize, const FRAMES: usize> Sync
     for ProcessTableCell<SLOTS, FRAMES> {}
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 struct Release<'a>(&'a AtomicBool);
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 impl Drop for Release<'_> {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
