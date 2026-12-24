@@ -93,6 +93,7 @@ impl From<ProcessError> for TableError {
 
 /// A joint metadata admission did not mutate the owning process table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "process-table-smoke"))]
 pub enum GuardedBatchError<E> {
     Table(TableError),
     Validate(E),
