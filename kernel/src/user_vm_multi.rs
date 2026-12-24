@@ -225,6 +225,7 @@ pub fn audit_elf_bindings(
 /// actual shadow PTE bytes, exact source-derived LOAD page coverage, exact
 /// owned PMM page contents, and zeroed one-page user stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub enum ReadyImageError {
     Mappings(ElfBindingError),
     MissingOrUnexpectedLoadPage,
