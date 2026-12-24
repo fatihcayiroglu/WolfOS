@@ -52,6 +52,7 @@ pub fn flush(resource:u32,set_ack:bool,x:u32,y:u32,w:u32,h:u32,
 }
 // QEMU-only native scanout rectangle change. A 32x32 view is fully covered
 // by the one pinned 64x64 resource; no new DMA mapping or backing lifetime.
+#[cfg(any(test, feature = "qemu-virtio-gpu-native-rollback-smoke"))]
 pub fn set_32(resource:u32,transfer_ack:bool,fence:u64)->Result<Request,Error>{
     if !transfer_ack{return Err(Error::NoTransferAck);}
     if resource==0{return Err(Error::InvalidResource);}
@@ -62,6 +63,7 @@ pub fn set_32(resource:u32,transfer_ack:bool,fence:u64)->Result<Request,Error>{
     b[44..48].copy_from_slice(&resource.to_le_bytes());
     Ok(Request{bytes:b,fence})
 }
+#[cfg(any(test, feature = "qemu-virtio-gpu-native-rollback-smoke"))]
 pub fn flush_32(resource:u32,set_ack:bool,fence:u64)->Result<Request,Error>{
     if !set_ack{return Err(Error::NoSetAck);}
     if resource==0{return Err(Error::InvalidResource);}
