@@ -15,6 +15,7 @@
 
 #[cfg(test)]
 #[path = "app_files.rs"]
+#[allow(dead_code)]
 mod app_files;
 
 #[cfg(not(test))]
