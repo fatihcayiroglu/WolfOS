@@ -179,6 +179,7 @@ const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_BIR_MASK: u32 = 0x7;
 /// One MSI-X table entry: address low, address high, data, vector control.
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_ENTRY_BYTES: u32 = 16;
 pub const MSIX_ENTRY_ADDRESS_LOW: u32 = 0x0;
 pub const MSIX_ENTRY_ADDRESS_HIGH: u32 = 0x4;
@@ -447,6 +448,7 @@ pub fn msix_pba_window_any_bar(
 }
 
 /// Byte offset of `field` of table entry `entry`, from the table start.
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const fn msix_entry_field(entry: u16, field: u32) -> u32 {
     entry as u32 * MSIX_ENTRY_BYTES + field
 }
