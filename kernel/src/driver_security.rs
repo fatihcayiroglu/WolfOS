@@ -29,18 +29,22 @@ mod dma_protection;
 #[cfg(test)]
 #[path = "acpi_tables.rs"]
 mod acpi_tables;
+#[allow(dead_code)]
 #[cfg(test)]
 #[path = "iommu_backend.rs"]
 mod iommu_backend;
 #[cfg(test)]
 #[path = "iommu_probe_plan.rs"]
 mod iommu_probe_plan;
+#[allow(dead_code)]
 #[cfg(test)]
 #[path = "vtd_ir.rs"]
 mod vtd_ir;
+#[allow(dead_code)]
 #[cfg(test)]
 #[path = "amdvi_ir.rs"]
 mod amdvi_ir;
+#[allow(dead_code)]
 #[cfg(test)]
 #[path = "ioapic_rte.rs"]
 mod ioapic_rte;

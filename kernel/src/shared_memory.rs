@@ -21,6 +21,7 @@
 
 #[cfg(test)]
 #[path = "user_heap.rs"]
+#[allow(dead_code)]
 mod user_heap;
 
 #[cfg(not(test))]

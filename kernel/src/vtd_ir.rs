@@ -330,6 +330,7 @@ pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
     (msi_address::remappable(index), 0)
 }
 
+#[allow(dead_code)]
 #[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
