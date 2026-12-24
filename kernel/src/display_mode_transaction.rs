@@ -67,6 +67,7 @@ impl State {
     }
 
     /// An open transaction keeps its scanout resources owned.
+    #[cfg(test)]
     pub const fn open(self) -> bool {
         matches!(self, Self::Pending | Self::RollingBack)
     }
