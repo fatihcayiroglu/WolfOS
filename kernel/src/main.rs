@@ -654,6 +654,7 @@ mod user_copy;
 mod user_file_io;
 // `/data/` (WolfFS) behind the user file calls; built wherever they are.
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
+#[cfg(test)]
 mod data_file_io;
 #[cfg(feature = "user-file-io-smoke")]
 mod user_file_io_smoke;
