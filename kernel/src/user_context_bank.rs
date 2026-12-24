@@ -71,6 +71,7 @@ use elf_preflight_for_admission::{preflight as validate_elf, PAGE_BYTES};
 /// No PID, PMM lease or saved IRET frame is published if the ELF-to-frame
 /// validation fails, even for a late member of a multi-process batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "process-table-smoke"))]
 pub enum ElfAdmissionError {
     Image { index: usize, reason: ElfError },
     EntryMismatch { index: usize },
