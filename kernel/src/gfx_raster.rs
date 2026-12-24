@@ -362,6 +362,7 @@ fn visit(
 /// Every pixel of one triangle, with interpolated depth and colour, before
 /// any depth test. For callers that do their own blending, and for tests.
 #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+#[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
 pub fn fragments(
     width: u32,
     height: u32,
@@ -459,6 +460,7 @@ pub fn draw_textured(
 /// The texel is multiplied by the vertex colour as there; colour and
 /// depth stay screen-space linear, as in `draw`.
 #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+#[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
 pub fn draw_textured_perspective(
     surface: &mut Surface<'_>,
     state: &State,

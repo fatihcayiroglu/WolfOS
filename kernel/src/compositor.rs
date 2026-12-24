@@ -65,6 +65,7 @@ impl Pixels<'_> {
     }
 
     /// The image, if its owner handed it over to be changed.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     fn editable(&mut self) -> Option<&mut [u32]> {
         match self {
             #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
@@ -251,6 +252,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// Like [`add`](Self::add), but the compositor holds the image
     /// mutably, so the owner can change it later with
     /// [`edit`](Self::edit) while the window is on screen.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn add_editable(
         &mut self,
         id: u32,
@@ -409,11 +411,13 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// A window's top-left corner and size.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn bounds(&self, id: u32) -> Result<(i32, i32, u32, u32), Error> {
         let window = self.window(self.find(id)?);
         Ok((window.x, window.y, window.width, window.height))
     }
 
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -428,6 +432,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// The window's pixels in `part` (window coordinates) have changed.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn changed(&mut self, id: u32, part: Rect) -> Result<(), Error> {
         let window = self.window(self.find(id)?);
         let area = Area {
@@ -446,6 +451,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// off screen until the window is next damaged. If the change left a
     /// pixel inside that part translucent, the window stops counting as
     /// opaque and is blended from then on.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn edit(
         &mut self,
         id: u32,
@@ -492,11 +498,13 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// The window that receives keyboard input.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn focused(&self) -> Option<u32> {
         self.focus
     }
 
     /// Give a window the keyboard and bring it to the top.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn focus(&mut self, id: u32) -> Result<(), Error> {
         #[cfg(any(test, wolfos_desktop))]
         if self.hidden(id)? {
@@ -510,6 +518,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     /// The top window whose pixel at screen point `(x, y)` is not fully
     /// transparent. Fully transparent pixels let the pointer through to
     /// what is under them.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn hit(&self, x: i32, y: i32) -> Option<u32> {
         (0..self.count)
             .rev()
@@ -527,6 +536,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
 
     /// A press at screen point `(x, y)`: the window hit gets the keyboard
     /// and comes to the top. A press on the background clears the focus.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn press(&mut self, x: i32, y: i32) -> Option<u32> {
         match self.hit(x, y) {
             Some(id) => {
@@ -541,6 +551,7 @@ impl<'a, const N: usize> Compositor<'a, N> {
     }
 
     /// Mark the whole screen for repainting.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn damage_all(&mut self) {
         self.damage = self.screen();
     }
@@ -753,6 +764,7 @@ pub mod scene {
     }
 
     /// Both checkpoints, composed into `target`.
+    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn run(images: &[u32], target: &mut Surface<'_>) -> Result<(Repaint, Repaint), Error> {
         let mut compositor = build(images)?;
         let first = compositor.compose(target)?.ok_or(Error::WrongTarget)?;
