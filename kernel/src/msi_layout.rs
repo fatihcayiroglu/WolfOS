@@ -199,6 +199,7 @@ const BAR0: usize = 0x10;
 const BAR_COUNT: u8 = 6;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_IO_SPACE: u32 = 1;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR_MEMORY_TYPE_MASK: u32 = 0b110;
 const BAR_MEMORY_ADDRESS_MASK: u32 = !0xf;
 
