@@ -144,6 +144,7 @@ pub(super) fn ack_local() -> bool {
     { return false; }
     true
 }
+#[cfg(any(test, feature = "ap-ring3-repeated-scheduler-smoke"))]
 pub(super) fn stopped_local() -> bool {
     local_ok() && identity_ok() && read(ISR) & ISR_BIT == 0
         && read(layout::CURRENT_COUNT_OFFSET) == 0 && read(layout::INITIAL_COUNT_OFFSET) == 0
