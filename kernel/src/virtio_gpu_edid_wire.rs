@@ -9,6 +9,7 @@ pub const VIRTIO_GPU_F_EDID: u64 = 1 << 1;
 pub const VIRTIO_GPU_CMD_GET_EDID: u32 = 0x010a;
 pub const VIRTIO_GPU_RESP_OK_EDID: u32 = 0x1104;
 pub const VIRTIO_GPU_FLAG_FENCE: u32 = 1;
+#[cfg(test)]
 pub const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
 pub const MAX_SCANOUTS: u32 = 16;
 pub const REQUEST_LEN: usize = 32;
@@ -106,6 +107,7 @@ impl VerifiedScanout {
     /// Re-check generation immediately before using this list. Downstream
     /// modeset code must still validate GPU link limits and real register
     /// readback, and must apply its own 15-second rollback on user changes.
+    #[cfg(test)]
     pub fn choose(
         &self,
         current_generation: u64,
@@ -259,6 +261,7 @@ pub fn decode_get_edid(
 /// Every previously issued GET_EDID response and manual mode confirmation
 /// from that connector becomes stale. The real driver must re-query
 /// GET_DISPLAY_INFO + GET_EDID on the control queue.
+#[cfg(test)]
 pub fn generation_after_event(
     current_generation: u64,
     events_read: u32,
