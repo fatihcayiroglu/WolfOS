@@ -33,6 +33,7 @@ static PROBE_A_FRAME: AtomicU64 = AtomicU64::new(0);
 static PROBE_B_FRAME: AtomicU64 = AtomicU64::new(0);
 const TIMER_LVT: usize = 0x320;
 const TIMER_MASK: u32 = 1 << 16;
+#[cfg(any(test, feature = "ap-ipi-smoke"))]
 const PER_AP: u64 = 3;
 const WAIT_SPINS: usize = 200_000_000;
 const DELIVERY_SPINS: usize = 1_000_000;
@@ -527,6 +528,7 @@ pub(crate) fn send(bsp: u32, target: u32) -> bool {
 
 /// BSP IF=0, after smp::boot_aps() and all previously tested AP work.
 #[cfg(any(test, any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-stack-migrate-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke", wolfos_desktop)))]
+#[cfg(any(test, feature = "ap-ipi-smoke"))]
 pub fn verify_bsp(bsp_id: u32, cpus: &[&MpInfo]) -> bool {
     if !PREPARED.load(Ordering::Acquire)
         || x86_64::instructions::interrupts::are_enabled()
