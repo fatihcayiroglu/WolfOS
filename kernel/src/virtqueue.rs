@@ -174,6 +174,7 @@ impl Queue {
         self.layout.size - self.free_count
     }
 
+    #[cfg(test)]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
