@@ -31,8 +31,10 @@ use crate::{
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
 use crate::virtio_gpu_resource2d_contract as resource;
 #[cfg(feature="qemu-virtio-gpu-attach-backing-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 use crate::virtio_gpu_backing_contract as backing;
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 use crate::virtio_gpu_transfer2d_contract as transfer;
 #[cfg(feature="qemu-virtio-gpu-scanout-live-smoke")]
 use crate::virtio_gpu_scanout_contract as scanout;
@@ -299,6 +301,7 @@ fn send_resource_command(
 }
 
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *const u8;
@@ -312,6 +315,7 @@ fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     Ok(())
 }
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn paint_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *mut u8;
@@ -1645,6 +1649,7 @@ fn verify_mode_catalog(
 }
 
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn query_resource2d(
     vas:&[u64;FRAMES], frames:&[u64;FRAMES], notify_port:u64, selected:u16,
     _facts:CatalogFacts,

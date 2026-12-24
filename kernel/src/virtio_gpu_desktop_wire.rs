@@ -12,8 +12,12 @@
 
 #[path = "virtio_gpu_damage.rs"]
 pub mod damage;
+// Each scene is compiled for the stages that draw it (ADR-0374): windows
+// from the window move on, opaque windows for occlusion only.
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 #[path = "virtio_gpu_window_scene.rs"]
 pub mod window_scene;
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 #[path = "virtio_gpu_opaque_scene.rs"]
 pub mod opaque_scene;
 #[cfg(not(feature = "qemu-virtio-gpu-display-info-smoke"))]

@@ -753,8 +753,10 @@ mod virtio_gpu_edid_live_contract;
 #[cfg(feature = "qemu-virtio-gpu-resource2d-smoke")]
 mod virtio_gpu_resource2d_contract;
 #[cfg(feature = "qemu-virtio-gpu-attach-backing-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 mod virtio_gpu_backing_contract;
 #[cfg(feature = "qemu-virtio-gpu-transfer2d-smoke")]
+#[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 mod virtio_gpu_transfer2d_contract;
 #[cfg(feature = "qemu-virtio-gpu-scanout-live-smoke")]
 mod virtio_gpu_scanout_contract;
