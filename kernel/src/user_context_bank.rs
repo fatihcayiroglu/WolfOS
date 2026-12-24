@@ -12,7 +12,9 @@ mod standalone_abi;
 #[cfg(test)]
 use standalone_abi::{valid_user_rflags, UserSyscallFrame, FRAME_BYTES};
 #[cfg(not(test))]
-use crate::user_syscall_abi::{valid_user_rflags, UserSyscallFrame, FRAME_BYTES};
+use crate::user_syscall_abi::{valid_user_rflags, UserSyscallFrame};
+#[cfg(all(not(test), any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+use crate::user_syscall_abi::FRAME_BYTES;
 #[cfg(test)]
 #[path = "process_table.rs"]
 mod standalone_table;
@@ -26,6 +28,7 @@ mod standalone_runqueue;
 #[cfg(test)]
 use standalone_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState, Error as RunError};
 #[cfg(not(test))]
+#[cfg(any(feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke"))]
 use crate::ring3_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState};
 #[cfg(test)]
 use standalone_table::standalone_process::ProcessState;
@@ -36,7 +39,9 @@ use crate::process_lifecycle::ProcessState;
 // policy module remains independently rustc --test-able across QEMU flavors.
 #[path = "elf64_preflight.rs"]
 mod elf_preflight_for_admission;
-use elf_preflight_for_admission::{preflight as validate_elf, ElfError, PAGE_BYTES};
+use elf_preflight_for_admission::ElfError;
+#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+use elf_preflight_for_admission::{preflight as validate_elf, PAGE_BYTES};
 
 /// No PID, PMM lease or saved IRET frame is published if the ELF-to-frame
 /// validation fails, even for a late member of a multi-process batch.

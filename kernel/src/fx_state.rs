@@ -15,6 +15,7 @@ use core::arch::{asm, x86_64::__cpuid};
 use core::cell::UnsafeCell;
 #[cfg(test)]
 use core::mem::align_of;
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 use core::mem::size_of;
 
 pub const FX_BYTES: usize = 512;

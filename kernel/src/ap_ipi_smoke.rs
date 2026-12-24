@@ -15,8 +15,10 @@ use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
-use crate::{ipi_layout, lapic_irq_layout, lapic_mmio, lapic_probe, pmm, serial,
-            smp::MAX_BOOT_CPUS};
+use crate::{ipi_layout, lapic_irq_layout, lapic_mmio, lapic_probe, pmm, smp::MAX_BOOT_CPUS};
+// Only the IPI and TLB-shootdown proofs report from here.
+#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke"))]
+use crate::serial;
 
 pub const VECTOR: u8 = ipi_layout::AP_IPI_VECTOR;
 pub const SPURIOUS: u8 = ipi_layout::SPURIOUS_VECTOR;

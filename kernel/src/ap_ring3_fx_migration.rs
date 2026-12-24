@@ -3,6 +3,7 @@
 //! The assembly entry saves into a zeroed, aligned local RSP0 scratch
 //! before calling Rust. Destination replaces the scratch before FXRSTOR64.
 use super::*;
+#[cfg(all(feature = "ap-ring3-fx-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke")))]
 use core::sync::atomic::AtomicU64;
 
 pub(super) const BYTES: usize = 512;

@@ -6,9 +6,12 @@
 //! Every operation requires one trusted external lock covering BOTH tables,
 //! user-memory lifetime and cancellation. No CPU or GPU hardware is accessed.
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
 use super::damage::Rect;
 use super::surface_ledger::{Error as LedgerError, SurfaceLedger};
-use super::surface_pixels::{CompositionReport, Identity, SurfacePixels};
+use super::surface_pixels::Identity;
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+use super::surface_pixels::{CompositionReport, SurfacePixels};
 
 #[cfg(test)]
 #[path = "process_table.rs"]
@@ -20,7 +23,9 @@ use standalone_registry::standalone_process::{CountedFrames, ProcessState};
 #[cfg(not(test))]
 use crate::process_table::{ProcessTable, TableError};
 #[cfg(not(test))]
-use crate::process_lifecycle::{CountedFrames, ProcessState};
+use crate::process_lifecycle::ProcessState;
+#[cfg(all(not(test), any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+use crate::process_lifecycle::CountedFrames;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

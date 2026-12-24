@@ -8,7 +8,9 @@
 use crate::elf64_preflight::PAGE_BYTES;
 use crate::user_vm_layout::{indices, ENTRY_COUNT, NX, PRESENT, USER, WRITABLE};
 use crate::user_vm_multi::UserPage;
-use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunchLayout, MAX_LEAVES, TWO_PT_TABLE_FRAMES};
+use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunchLayout, TWO_PT_TABLE_FRAMES};
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
+use crate::user_elf_launch_layout::MAX_LEAVES;
 
 pub const TABLE_FRAMES: usize = TWO_PT_TABLE_FRAMES;
 pub const MAX_PAGES: usize = 8;

@@ -9,10 +9,11 @@
 //! This contract is NOT a thread-safe lock or userspace capability table.
 //! Callers must serialize all entrypoints with process teardown and rendering.
 
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
 use super::damage::Rect;
-use super::surface_pixels::{
-    compose, CompositionReport, Error as PixelError, Identity, SurfacePixels,
-};
+use super::surface_pixels::{Error as PixelError, Identity};
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
+use super::surface_pixels::{compose, CompositionReport, SurfacePixels};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
