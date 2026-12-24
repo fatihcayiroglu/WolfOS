@@ -93,6 +93,7 @@ impl<const N: usize> Ring3RunQueue<N> {
         self.slots.iter().filter(|s| s.state != State::Empty).count()
     }
 
+    #[cfg(any(test, any(feature = "p3-ring3-event-wait-hardware-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke")))]
     fn locate(&self, handle: Handle) -> Result<usize, Error> {
         self.slots.iter().position(|s| {
             s.state != State::Empty && s.handle == handle
@@ -268,6 +269,7 @@ impl<const N: usize> Ring3RunQueue<N> {
 
     /// Legacy untagged wake. It cannot bypass event-bound waits.
     /// The caller still MUST independently authenticate wake provenance.
+    #[cfg(any(test, any(feature = "p3-ring3-event-wait-hardware-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn wake(&mut self, handle: Handle) -> Result<(), Error> {
         let i = self.locate(handle)?;
         if self.slots[i].state != State::Blocked { return Err(Error::WrongState); }
@@ -284,6 +286,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// named in the kernel-issued ticket. Delayed signals from a previous
     /// wait with the same PID/event ID fail closed on sequence mismatch.
     /// The ticket alone is not evidence of real event provenance.
+    #[cfg(any(test, any(feature = "p3-ring3-event-wait-hardware-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn wake_for_event(&mut self, ticket: WaitTicket, event: u64) -> Result<(), Error> {
         if event == 0 { return Err(Error::InvalidEvent) }
         let i = self.locate(ticket.handle)?;
