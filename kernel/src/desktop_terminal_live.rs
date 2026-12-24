@@ -337,6 +337,7 @@ mod kernel {
 
         /// One press or release of a HID usage; what the program read is
         /// shown.
+        #[cfg(any(test, feature = "usb-desktop-terminal-smoke"))]
         pub fn hid(&mut self, usage: u16, down: bool) -> Step {
             match self.live.hid(usage, down, self.screen) {
                 Ok(step) => self.after(step),
