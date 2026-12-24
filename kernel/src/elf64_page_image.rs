@@ -301,6 +301,7 @@ pub fn audit_materialized_bounded<const MAX: usize>(
 
 /// A user stack is intentionally NOT an ELF PT_LOAD page. Check all 4 KiB,
 /// including bytes that would otherwise leak a previous PMM owner's data.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
 pub fn audit_zeroed_stack(page: &[u8; PAGE_SIZE]) -> Result<(), usize> {
     match page.iter().position(|byte| *byte != 0) {
         Some(offset) => Err(offset),
