@@ -455,6 +455,7 @@ impl<const N: usize> ProcessRecord<N> {
         self.reap_with_status(pid, supervisor_cr3).map(|(_, frames)| frames)
     }
 
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     fn identity(&self, pid: u64) -> Result<(), ProcessError> {
         if pid == 0 { return Err(ProcessError::InvalidPid) }
         if pid != self.pid { return Err(ProcessError::StalePid) }
