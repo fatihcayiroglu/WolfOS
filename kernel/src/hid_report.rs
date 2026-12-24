@@ -27,6 +27,7 @@ pub const MAX_REPORT_BITS: u32 = 64 * 8;
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
 pub const PAGE_KEYBOARD: u16 = 0x07;
+#[cfg(test)]
 pub const PAGE_LED: u16 = 0x08;
 pub const PAGE_BUTTON: u16 = 0x09;
 
