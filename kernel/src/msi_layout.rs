@@ -191,6 +191,7 @@ pub const MSIX_ENTRY_DATA: u32 = 0x8;
 pub const MSIX_ENTRY_VECTOR_CONTROL: u32 = 0xc;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_VECTOR_MASKED: u32 = 1;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const PAGE_BYTES: u64 = 4096;
 const BAR0: usize = 0x10;
 const BAR_COUNT: u8 = 6;
@@ -363,6 +364,7 @@ fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWi
     place(memory_bar32(config, bir)?, offset, bytes)
 }
 
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 fn place(base: u64, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
     let start = base.checked_add(u64::from(offset)).ok_or(MsiError::AddressOverflow)?;
     // Check the last byte as well as the first. An overflowing address
