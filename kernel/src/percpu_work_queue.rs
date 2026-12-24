@@ -127,6 +127,7 @@ impl CpuWorkQueue {
     /// Conservative convenience observation. Never report free capacity on
     /// a malformed or unstable snapshot; admission paths use try_len() and
     /// handle errors explicitly.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.try_len().unwrap_or(CAPACITY)
     }

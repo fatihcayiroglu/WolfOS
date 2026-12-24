@@ -17,6 +17,7 @@
 //! `Routed` pair that sends one path prefix (such as `/data/`) to a second
 //! table. Every handle names its table, slot and generation, and every
 //! operation is checked again by the table that owns it.
+#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
 use crate::user_copy::{self, MAX_COPY};
 use crate::vfs::{Mode, Vfs, VfsError, MAX_OPEN};
 pub use crate::vfs::Descriptor;
@@ -184,6 +185,7 @@ fn decode_fd<T: FileTable + ?Sized>(handle: u64) -> Option<Descriptor> {
 /// Copy an explicitly counted user pathname through the #76 4-level
 /// page-table walker, then open read-only in the PID-owned table.
 /// A failed descriptor encoding is rolled back instead of leaking a slot.
+#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
 pub fn open_read_only<T: FileTable + ?Sized>(
     fs: &mut T,
     pid: u64,
@@ -238,6 +240,7 @@ pub fn read_target_path<T: FileTable + ?Sized>(
 /// to avoid consuming bytes from a rejected user destination.
 /// No partial-copy guarantee can be made if caller permits concurrent
 /// page-table remapping; this contract explicitly forbids that.
+#[cfg(any(test, feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop))]
 pub fn read_into_user<T: FileTable + ?Sized>(
     fs: &mut T,
     pid: u64,

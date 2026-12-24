@@ -261,6 +261,7 @@ impl<const N: usize> EventWaitGate<N> {
 
     /// Abort only a not-yet-parked registration. A parked user needs
     /// coordinated ProcessTable, saved-stack and PMM teardown instead.
+    #[cfg(test)]
     pub fn disarm_unparked(&mut self, token: EventToken) -> Result<(), Error> {
         let i = self.locate(token)?;
         if !matches!(self.records[i].phase, Phase::Armed | Phase::Pending) {
@@ -273,6 +274,7 @@ impl<const N: usize> EventWaitGate<N> {
     /// Cancel a parked queue task without resurrecting an old notification.
     /// Caller remains responsible for separately coordinated ProcessTable
     /// cancellation and quiesced physical resource retirement.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked(
         &mut self, queue: &mut Ring3RunQueue<N>, token: EventToken,
     ) -> Result<(), Error> {
@@ -297,6 +299,7 @@ impl<const N: usize> EventWaitGate<N> {
     ///
     /// The returned frames are still the caller's PMM lease. The queue's
     /// Exited tombstone must not be reaped until PMM reclamation succeeds.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn retire_parked_with_process<const FRAMES: usize>(
         &mut self, queue: &mut Ring3RunQueue<N>,
         table: &mut ProcessTable<N, FRAMES>,
@@ -434,6 +437,7 @@ impl BspIrqEventBridge {
     /// Deliver only an acknowledged IRQ. An invalid event/ticket leaves the
     /// IRQ envelope and both scheduler structures unchanged; its owner may
     /// explicitly discard the acknowledged envelope before processing more.
+    #[cfg(test)]
     pub fn deliver_after_eoi<const N: usize>(
         &mut self, gate: &mut EventWaitGate<N>,
         queue: &mut Ring3RunQueue<N>, receipt: IrqEventReceipt,
@@ -485,6 +489,7 @@ impl BspIrqEventBridge {
     /// An already acknowledged IRQ can be explicitly discarded if its wait
     /// was canceled or its event was rejected. The caller retains responsibility
     /// for safely handling the originating physical device interrupt.
+    #[cfg(test)]
     pub fn discard_after_eoi(
         &mut self, receipt: IrqEventReceipt,
     ) -> Result<(), IrqEventError> {

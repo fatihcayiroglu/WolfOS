@@ -134,12 +134,24 @@ global_asm!(
 );
 
 unsafe extern "C" {
+    #[cfg(any(
+        test,
+        feature = "apic-calibration-smoke",
+        feature = "apic-preempt-smoke",
+        feature = "apic-timer-smoke",
+    ))]
     fn wolfos_apic_gpr_probe() -> u64;
 }
 
 /// # Safety
 /// Only call on the BSP in the APIC smoke with hardware timer IRQs enabled,
 /// PROBE_SPINS initialized, and other CPUs parked with maskable IRQs off.
+#[cfg(any(
+    test,
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+))]
 pub unsafe fn run_gpr_probe() -> bool {
     unsafe { wolfos_apic_gpr_probe() == 1 }
 }

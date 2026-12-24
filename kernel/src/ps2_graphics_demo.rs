@@ -5,15 +5,25 @@
 use crate::{
     framebuffer_console::TextConsole,
     framebuffer_text::Layout,
+    serial,
+};
+// The overflow proof holds the foreground and decodes nothing: it stops
+// before the line editor and the commands (ADR-0374).
+#[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+use crate::{
     graphical_diagnostics,
     graphical_line_editor::LineEditor,
     pci::PciSummary,
     ps2_keyboard::{Key, Set1Decoder},
-    serial,
     shell_command::Command,
 };
 
-pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary) -> ! {
+pub fn run(
+    layout: Layout,
+    address: *mut u8,
+    white: u32,
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))] pci_summary: PciSummary,
+) -> ! {
     let info_mode = cfg!(feature = "ps2-graphics-info-smoke");
     let edit_mode = cfg!(feature = "ps2-graphics-edit-smoke");
     let columns = if info_mode { 26 } else { 16 };
@@ -28,11 +38,7 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
         // Caller supplied Limine-mapped aligned 32-bpp framebuffer.
         unsafe { address.add(offset).cast::<u32>().write_volatile(color); }
     });
-    let mut decoder = Set1Decoder::new();
-    let mut accepted = 0usize;
-    let mut stage = if cfg!(feature = "ps2-graphics-help-smoke") || info_mode || edit_mode { 1u8 } else { 0u8 };
-    let mut editor = LineEditor::<12>::new();
-    let mut rejected_overlong = false;
+    let prompt = cfg!(feature = "ps2-graphics-help-smoke") || info_mode || edit_mode;
     #[cfg(feature = "ps2-graphics-irq-smoke")]
     {
         // Install PIC IRQ1 only after BSP's IDT and mapped framebuffer exist.
@@ -44,7 +50,7 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
         ));
     }
     serial::write_line("WOLFOS_PS2_READY mode=polling keyboard=set1 graphical=1");
-    if stage == 1 {
+    if prompt {
         console.write("> ");
         console.render(white, 0, |offset, color| {
             // SAFETY: bounded mapped framebuffer from validated Layout.
@@ -76,7 +82,7 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
                     // SAFETY: validated mapped framebuffer pixel of '>'.
                     unsafe { address.add(offset).cast::<u32>().read_volatile() }
                 });
-                if accepted != 0 || first != Some(white) || second != Some(0) {
+                if first != Some(white) || second != Some(0) {
                     serial::write_line("WOLFOS_PS2_OVERFLOW_FAILED foreground_or_display");
                     crate::halt_forever();
                 }
@@ -89,6 +95,16 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
             core::hint::spin_loop();
         }
     }
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+    let mut decoder = Set1Decoder::new();
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+    let mut accepted = 0usize;
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+    let mut stage = if prompt { 1u8 } else { 0u8 };
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+    let mut editor = LineEditor::<12>::new();
+    #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
+    let mut rejected_overlong = false;
     #[cfg(not(feature = "ps2-graphics-overflow-smoke"))]
     loop {
         // Foreground input consumer. In the IRQ flavor all hardware 0x60/0x64
@@ -280,7 +296,11 @@ pub fn run(layout: Layout, address: *mut u8, white: u32, pci_summary: PciSummary
                                 ));
                                 crate::halt_forever();
                             }
-                            stage = 2;
+                            // The IRQ proofs end at their help screen.
+                            #[cfg(not(feature = "ps2-graphics-irq-smoke"))]
+                            {
+                                stage = 2;
+                            }
                         } else {
                             serial::write_line("WOLFOS_PS2_FAILED help_render");
                             crate::halt_forever();

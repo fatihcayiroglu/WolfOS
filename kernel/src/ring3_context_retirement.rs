@@ -10,12 +10,14 @@
 
 use crate::{
     active_address_space::{ActiveAddressSpace, ResumeError},
-    address_space_retirement::Ticket as CpuTicket,
     pmm_frame_batch::FrameSource,
     process_table::{ProcessTable, TableError},
     ring3_runqueue::{Error as QueueError, Handle, Ring3RunQueue, State, WaitTicket},
     saved_context_retirement::{ContextTicket, Error as ContextError},
 };
+// Only the desktop's dispatch path hands out a CPU ticket.
+#[cfg(any(test, wolfos_desktop))]
+use crate::address_space_retirement::Ticket as CpuTicket;
 
 #[cfg(not(test))]
 use crate::user_context_bank::{ContextError as FrameEvidenceError, UserContextBank};
@@ -205,6 +207,7 @@ impl Ring3SavedBinding {
     /// MUST belong to the suspended CPU and this owner; a caller-supplied
     /// CR3 value is not hardware proof. This function performs no trap,
     /// lock, TLB, event-source, or scheduler hardware operation.
+    #[cfg(test)]
     pub unsafe fn park_for_event<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -260,6 +263,7 @@ impl Ring3SavedBinding {
     /// This is still metadata: the event source, real saved GPR/IRET/FX
     /// frame, actual CPU CR3 and exclusive scheduler lock must be proven by
     /// the trusted caller. It performs no hardware operation or IPI.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn wake_for_event_with_registry<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -287,6 +291,7 @@ impl Ring3SavedBinding {
     /// Any pre-commit failure leaves the queue unchanged. A successful
     /// reservation still pins its CPU until acknowledged by its real owner;
     /// this function does not perform a hardware switch.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn start_next<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -313,6 +318,7 @@ impl Ring3SavedBinding {
     /// The caller must still authenticate the stored hardware trap frame,
     /// then perform CR3/TSS/FX/IRET handoff and mark the process RUNNING
     /// under its single external coordinator lock. This does none of that.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn start_next_with_registry<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -335,6 +341,7 @@ impl Ring3SavedBinding {
     /// The caller must have actually canceled every saved user frame,
     /// event/timer wakeup, in-flight CPU handoff, and future dispatch path.
     /// An EXITED policy snapshot is not itself proof of hardware quiescence.
+    #[cfg(test)]
     pub unsafe fn retire_exited<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,

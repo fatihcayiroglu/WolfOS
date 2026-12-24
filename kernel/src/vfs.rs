@@ -163,6 +163,7 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
             fd.cursor.checked_add(n).ok_or(VfsError::InvalidSeek)?;
         Ok(n)
     }
+    #[cfg(any(test, feature = "user-vfs-smoke"))]
     pub fn write(&mut self, pid: u64, token: Descriptor, src: &[u8])
         -> Result<usize, VfsError>
     {
@@ -173,6 +174,7 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
             fd.cursor.checked_add(n).ok_or(VfsError::InvalidSeek)?;
         Ok(n)
     }
+    #[cfg(any(test, feature = "user-vfs-smoke"))]
     pub fn unlink(&mut self, path: &str) -> Result<(), VfsError> {
         let vol = Self::volume(path)?;
         let id = self.backend(vol).open(path)?;

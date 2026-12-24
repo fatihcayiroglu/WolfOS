@@ -8,7 +8,9 @@
 use crate::elf64_preflight::PAGE_BYTES;
 use crate::user_vm_layout::{indices, ENTRY_COUNT, NX, PRESENT, USER, WRITABLE};
 use crate::user_vm_multi::UserPage;
-use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunchLayout, MAX_LEAVES, TWO_PT_TABLE_FRAMES};
+use crate::user_elf_launch_layout::{plan_two_pt_image, LaunchError, StaticLaunchLayout, TWO_PT_TABLE_FRAMES};
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
+use crate::user_elf_launch_layout::MAX_LEAVES;
 
 pub const TABLE_FRAMES: usize = TWO_PT_TABLE_FRAMES;
 pub const MAX_PAGES: usize = 8;
@@ -283,14 +285,18 @@ pub fn validate_relocated_elf_bindings(
 /// PMM-backed relocated page set. Only `pages()` is a valid mapping slice;
 /// unused array slots are intentionally inaccessible to PTE consumers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
 pub struct RelocatedElfPages {
     pub layout: RelocatedLaunchLayout,
     pages: [UserPage; MAX_LEAVES],
     len: usize,
 }
 
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
 impl RelocatedElfPages {
+    #[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
     pub fn pages(&self) -> &[UserPage] { &self.pages[..self.len] }
+    #[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
     pub fn load_pages(&self) -> usize { self.len - 1 }
 }
 
@@ -299,6 +305,7 @@ impl RelocatedElfPages {
 /// Caller never chooses VAs or permissions: only supplies the 5 distinct table
 /// frames and exactly one separately owned data frame for each derived leaf.
 /// Full prevalidation and alias checking occur before any page-table writes.
+#[cfg(any(test, feature = "user-elf-two-pt-run-smoke"))]
 pub fn derive_relocated_elf_pages(
     image: &[u8],
     user_pml4_slot: usize,

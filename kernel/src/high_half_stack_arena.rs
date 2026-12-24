@@ -12,11 +12,45 @@
 //! No CPU uses these as its actual RSP/TSS.RSP0 in this phase.
 pub const PAGE: u64 = 4096;
 pub const STACK_PAGES: usize = 4;
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "high-half-stack-arena-lower-fault-smoke",
+            feature = "high-half-stack-arena-smoke",
+            feature = "high-half-stack-arena-upper-fault-smoke",
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+        ),
+        not(feature = "p3-ring3-four-elf-live-smoke"),
+    ),
+))]
 pub const SLOTS: usize = 2;
 pub const PT_ENTRIES: usize = 512;
 pub const TABLE_PAGES: usize = 3;
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "high-half-stack-arena-lower-fault-smoke",
+            feature = "high-half-stack-arena-smoke",
+            feature = "high-half-stack-arena-upper-fault-smoke",
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+        ),
+        not(feature = "p3-ring3-four-elf-live-smoke"),
+    ),
+))]
 pub const OWNED: usize = TABLE_PAGES + SLOTS * STACK_PAGES;
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_STACKS: usize = 4;
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_OWNED: usize = TABLE_PAGES + FOUR_PID_STACKS * STACK_PAGES;
 pub const BASE: u64 = 0xffff_d000_0000_0000;
 pub const ROOT_INDEX: usize = ((BASE >> 39) & 511) as usize;
@@ -62,8 +96,25 @@ pub struct GuardedArenaN<const N:usize> {
     published: bool,
 }
 /// Existing two-PID QEMU stack arena ABI is preserved exactly.
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "high-half-stack-arena-lower-fault-smoke",
+            feature = "high-half-stack-arena-smoke",
+            feature = "high-half-stack-arena-upper-fault-smoke",
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+        ),
+        not(feature = "p3-ring3-four-elf-live-smoke"),
+    ),
+))]
 pub type GuardedArena=GuardedArenaN<SLOTS>;
 /// Future four real Ring3 user RSP0 contexts use this candidate type.
+#[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub type FourPidGuardedArena=GuardedArenaN<FOUR_PID_STACKS>;
 impl<const N:usize> GuardedArenaN<N> {
     pub fn new(tables: [u64; TABLE_PAGES], root: u64) -> Result<Self,ArenaError> {
@@ -85,6 +136,7 @@ impl<const N:usize> GuardedArenaN<N> {
     pub fn occupied(&self) -> usize {
         self.entries.iter().filter(|e| e.stack.is_some()).count()
     }
+    #[cfg(test)]
     pub fn table_frames(&self) -> [u64;TABLE_PAGES] { self.tables }
 
     pub fn reserve(&mut self,pid:u64,frames:[u64;STACK_PAGES])
@@ -119,6 +171,15 @@ impl<const N:usize> GuardedArenaN<N> {
         entry.stack=Some(stack);
         Ok(stack)
     }
+    #[cfg(any(
+        test,
+        feature = "high-half-stack-arena-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn inspect(&self,h:Handle)->Result<Stack,ArenaError> {
         let e=self.entries.get(h.slot).ok_or(ArenaError::StaleHandle)?;
         if e.generation!=h.generation || h.generation==0 {
@@ -195,6 +256,15 @@ impl<const N:usize> GuardedArenaN<N> {
     }
     /// Unpublish first, then caller MUST flush every mapped/guard VA
     /// before freeing/retiring PMM frames, on an independent supervisor RSP.
+    #[cfg(any(
+        test,
+        feature = "high-half-stack-arena-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn unpublish(
         &mut self,root:&mut [u64;PT_ENTRIES],pdpt:&mut [u64;PT_ENTRIES],
         pd:&mut [u64;PT_ENTRIES],pt:&mut [u64;PT_ENTRIES],
@@ -212,6 +282,15 @@ impl<const N:usize> GuardedArenaN<N> {
     /// Caller must verify the PML4 entry is absent, all CPU TLB entries
     /// invalidated, all tasks/scheduler stopped, no live RSP/TSS use and
     /// owning PID revoked. The returned frames can then be freed once.
+    #[cfg(any(
+        test,
+        feature = "high-half-stack-arena-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub unsafe fn retire_after_quiescence(&mut self,h:Handle)
         ->Result<[u64;STACK_PAGES],ArenaError>{
         if self.published {return Err(ArenaError::Busy)}

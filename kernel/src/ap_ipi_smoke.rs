@@ -15,8 +15,10 @@ use x86_64::structures::paging::{
     FrameAllocator, Mapper, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
-use crate::{ipi_layout, lapic_irq_layout, lapic_mmio, lapic_probe, pmm, serial,
-            smp::MAX_BOOT_CPUS};
+use crate::{ipi_layout, lapic_irq_layout, lapic_mmio, lapic_probe, pmm, smp::MAX_BOOT_CPUS};
+// Only the IPI and TLB-shootdown proofs report from here.
+#[cfg(any(feature = "ap-ipi-smoke", feature = "tlb-shootdown-hardware-smoke"))]
+use crate::serial;
 
 pub const VECTOR: u8 = ipi_layout::AP_IPI_VECTOR;
 pub const SPURIOUS: u8 = ipi_layout::SPURIOUS_VECTOR;
@@ -33,8 +35,28 @@ static PROBE_A_FRAME: AtomicU64 = AtomicU64::new(0);
 static PROBE_B_FRAME: AtomicU64 = AtomicU64::new(0);
 const TIMER_LVT: usize = 0x320;
 const TIMER_MASK: u32 = 1 << 16;
+#[cfg(any(test, feature = "ap-ipi-smoke"))]
 const PER_AP: u64 = 3;
+#[cfg(any(
+    test,
+    feature = "ap-ipi-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 const WAIT_SPINS: usize = 200_000_000;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 const DELIVERY_SPINS: usize = 1_000_000;
 const INVALID_ID: u32 = u32::MAX;
 static PREPARED: AtomicBool = AtomicBool::new(false);
@@ -174,6 +196,21 @@ pub(crate) fn is_offline(index: usize) -> bool {
 #[cfg(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
            feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-runqueue-smoke",
            feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke"))]
+#[cfg(any(
+    test,
+    feature = "ap-ipi-smoke",
+    feature = "ap-local-timer-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "ap-steal-smoke",
+    feature = "hpet-ap-timer-smoke",
+    feature = "ioapic-ap-irq-smoke",
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 pub(crate) fn ipi_count() -> u64 {
     (0..COUNT.load(Ordering::Acquire))
         .map(|i| SEEN[i].load(Ordering::Acquire))
@@ -477,15 +514,18 @@ pub fn secondary_wait(index: usize, expected_id: u32) -> bool {
     }
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     x86_64::instructions::interrupts::enable();
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     READY[index].store(true, Ordering::Release);
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     {
         // Spin rather than HLT to avoid a lost STOP wake-up race.
         while !STOP.load(Ordering::Acquire) { core::hint::spin_loop(); }
@@ -498,6 +538,18 @@ pub fn secondary_wait(index: usize, expected_id: u32) -> bool {
         true
     }
 }
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 fn wait(mut f: impl FnMut() -> bool, limit: usize) -> bool {
     for _ in 0..limit {
         if f() { return true; }
@@ -505,10 +557,34 @@ fn wait(mut f: impl FnMut() -> bool, limit: usize) -> bool {
     }
     f()
 }
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 fn icr_idle() -> bool {
     wait(|| unsafe { read(ipi_layout::ICR_LOW_OFFSET) }
         & ipi_layout::DELIVERY_PENDING == 0, DELIVERY_SPINS)
 }
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+))]
 pub(crate) fn send(bsp: u32, target: u32) -> bool {
     if !icr_idle() { return false; }
     let icr = unsafe { read(ipi_layout::ICR_LOW_OFFSET) };
@@ -524,6 +600,7 @@ pub(crate) fn send(bsp: u32, target: u32) -> bool {
 }
 
 /// BSP IF=0, after smp::boot_aps() and all previously tested AP work.
+#[cfg(any(test, feature = "ap-ipi-smoke"))]
 pub fn verify_bsp(bsp_id: u32, cpus: &[&MpInfo]) -> bool {
     if !PREPARED.load(Ordering::Acquire)
         || x86_64::instructions::interrupts::are_enabled()

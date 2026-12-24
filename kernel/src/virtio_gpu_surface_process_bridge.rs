@@ -6,9 +6,23 @@
 //! Every operation requires one trusted external lock covering BOTH tables,
 //! user-memory lifetime and cancellation. No CPU or GPU hardware is accessed.
 
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 use super::damage::Rect;
 use super::surface_ledger::{Error as LedgerError, SurfaceLedger};
-use super::surface_pixels::{CompositionReport, Identity, SurfacePixels};
+use super::surface_pixels::Identity;
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
+use super::surface_pixels::{CompositionReport, SurfacePixels};
 
 #[cfg(test)]
 #[path = "process_table.rs"]
@@ -20,7 +34,18 @@ use standalone_registry::standalone_process::{CountedFrames, ProcessState};
 #[cfg(not(test))]
 use crate::process_table::{ProcessTable, TableError};
 #[cfg(not(test))]
-use crate::process_lifecycle::{CountedFrames, ProcessState};
+use crate::process_lifecycle::ProcessState;
+#[cfg(all(
+    not(test),
+    any(
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-exit-smoke",
+        feature = "user-surface-fault-recovery-smoke",
+        feature = "user-surface-pf-retire-smoke",
+        feature = "user-surface-ud-retire-smoke",
+    ),
+))]
+use crate::process_lifecycle::CountedFrames;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -59,6 +84,7 @@ pub fn open_registered<const S: usize, const F: usize, const N: usize>(
     ledger.open(pid,pid).map_err(Error::Ledger)
 }
 
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 fn authorize_surface<const S: usize, const F: usize>(
     registry: &ProcessTable<S,F>, identity: Identity
 ) -> Result<(), Error> {
@@ -74,6 +100,7 @@ fn authorize_surface<const S: usize, const F: usize>(
 /// ledger handles, then only the requested rectangle's pixels are written.
 /// The caller must hold one lock throughout; this does NOT map user pages.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &SurfaceLedger<N>,
@@ -95,6 +122,13 @@ pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
 /// Fail closed when an exited process still has a surface. Teardown must
 /// run close_exited() then independently drain/retire all handles *before*
 /// invoking ProcessTable::reap. This check itself does not mutate ProcessTable.
+#[cfg(any(
+    test,
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-ud-retire-smoke",
+))]
 pub fn ready_to_reap<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>, ledger: &SurfaceLedger<N>, pid: u64,
 ) -> Result<(), Error> {
@@ -107,6 +141,14 @@ pub fn ready_to_reap<const S: usize, const F: usize, const N: usize>(
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-ud-retire-smoke",
+))]
 fn close_owner<const N: usize>(
     ledger: &mut SurfaceLedger<N>, pid: u64
 ) -> Result<usize, Error> {
@@ -120,6 +162,13 @@ fn close_owner<const N: usize>(
 
 /// Call under the same lock after ProcessTable has recorded EXITED and
 /// before PMM release. No GPU completion is fabricated.
+#[cfg(any(
+    test,
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-ud-retire-smoke",
+))]
 pub fn close_exited<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &mut SurfaceLedger<N>, pid: u64,
@@ -133,6 +182,7 @@ pub fn close_exited<const S: usize, const F: usize, const N: usize>(
 /// READY/BLOCKED cancellation needs the same surface drain as EXITED reap.
 /// The real scheduler must have quiesced saved contexts/CPU handoffs and must
 /// acquire its coordinator lock BEFORE using the ProcessTable cancel path.
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn close_for_cancel<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &mut SurfaceLedger<N>, pid: u64,
@@ -147,6 +197,7 @@ pub fn close_for_cancel<const S: usize, const F: usize, const N: usize>(
 /// Metadata-only cancellation barrier; it does not establish that an AP
 /// has left CR3, that a saved IRET context has been invalidated, or that
 /// the VirtIO device is quiescent.
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn ready_to_cancel<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>, ledger: &SurfaceLedger<N>, pid: u64,
 ) -> Result<(), Error> {
@@ -170,6 +221,26 @@ pub fn ready_to_cancel<const S: usize, const F: usize, const N: usize>(
 /// trap/CPU quiescence and this invocation. This helper cannot stop legacy
 /// callers invoking ProcessTable::reap directly; it is not hooked to an
 /// actual Ring3 EXIT handler or PMM release yet.
+#[cfg(any(
+    test,
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
+#[cfg(any(
+    test,
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-ud-retire-smoke",
+))]
 pub fn reap_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
@@ -185,6 +256,7 @@ pub fn reap_counted_guarded<const S: usize, const F: usize, const N: usize>(
 /// The exact READY owner must close and drain every surface before a
 /// cancellation may return an owned PMM frame lease. No implicit success or
 /// fake GPU flush is manufactured when genuine acknowledgements are absent.
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
 pub fn cancel_ready_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
@@ -202,6 +274,15 @@ pub fn cancel_ready_counted_guarded<const S: usize, const F: usize, const N: usi
 
 /// BLOCKED state has an independent cancellation entry point: never allow a
 /// ready-process cancel call to silently consume a blocked saved IRET owner.
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
+#[cfg(any(
+    test,
+    feature = "user-surface-copy-hardware-smoke",
+    feature = "user-surface-exit-smoke",
+    feature = "user-surface-fault-recovery-smoke",
+    feature = "user-surface-pf-retire-smoke",
+    feature = "user-surface-ud-retire-smoke",
+))]
 pub fn cancel_blocked_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,

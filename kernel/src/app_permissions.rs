@@ -156,6 +156,7 @@ impl<const SLOTS: usize> AppPermissions<SLOTS> {
 
     /// ONLY an independently authenticated kernel policy decision may call
     /// grant, never a user-provided PID or capability mask.
+    #[cfg(test)]
     pub fn grant(&mut self, pid: u64, permission: Permission)
         -> Result<(), PermissionError>
     {

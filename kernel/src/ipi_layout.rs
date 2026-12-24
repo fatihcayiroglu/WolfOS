@@ -1,22 +1,126 @@
 //! Pure xAPIC fixed-delivery physical-target IPI register encoding.
 //! No MMIO operations and no IRQ enablement happen in this module.
 
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub const ICR_LOW_OFFSET: usize = 0x300;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub const ICR_HIGH_OFFSET: usize = 0x310;
 // The desktop's recall IPI (ADR-0362) reads its own APIC ID elsewhere and
 // uses its own vector: these two belong to the IPI smokes.
 #[cfg(not(wolfos_desktop))]
 pub const APIC_ID_OFFSET: usize = 0x20;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub const DELIVERY_PENDING: u32 = 1 << 12;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 const VECTOR_MIN: u8 = 0x20;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 const VECTOR_MAX: u8 = 0xfe;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 const TARGET_MAX: u32 = 0xff;
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 const ICR_DEST_SHIFT: u32 = 24;
 #[cfg(not(wolfos_desktop))]
 pub const AP_IPI_VECTOR: u8 = 0xe1;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub enum IpiError {
     InvalidVector,
     InvalidTarget,
@@ -25,6 +129,19 @@ pub enum IpiError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub struct FixedIpi {
     pub high: u32,
     pub low: u32,
@@ -32,6 +149,19 @@ pub struct FixedIpi {
 
 /// Physical destination ID, fixed-delivery, edge-triggered, assert,
 /// no destination shorthand. x2APIC destinations are NOT supported.
+#[cfg(any(
+    test,
+    feature = "ap-handoff-smoke",
+    feature = "ap-ipi-smoke",
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-remote-work-smoke",
+    feature = "ap-runqueue-smoke",
+    feature = "ap-stack-migrate-smoke",
+    feature = "smp-retirement-ipi-hardware-smoke",
+    feature = "tlb-shootdown-hardware-smoke",
+    feature = "user-elf-smp-ipi-retire-smoke",
+    wolfos_desktop,
+))]
 pub fn directed_fixed_ipi(
     sender_id: u32, target_id: u32, vector: u8, icr_low_snapshot: u32,
 ) -> Result<FixedIpi, IpiError> {

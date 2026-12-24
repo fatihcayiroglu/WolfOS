@@ -15,12 +15,16 @@ use core::arch::{asm, x86_64::__cpuid};
 use core::cell::UnsafeCell;
 #[cfg(test)]
 use core::mem::align_of;
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 use core::mem::size_of;
 
 pub const FX_BYTES: usize = 512;
 pub const FX_TASKS: usize = 4;
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub const XMM_OFFSET: usize = 160;
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub const XMM_STRIDE: usize = 16;
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub const XMM_COUNT: usize = 16;
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;
@@ -41,6 +45,7 @@ impl FxImage {
     pub const fn empty() -> Self { Self { bytes: [0; FX_BYTES] } }
 
     /// Inspect a low 64-bit lane from an FXSAVE image without changing FPU.
+    #[cfg(any(test, feature = "apic-preempt-smoke"))]
     pub fn xmm_low(&self, index: usize) -> Option<u64> {
         if index >= XMM_COUNT { return None; }
         let offset = XMM_OFFSET + index * XMM_STRIDE;
@@ -106,6 +111,7 @@ pub unsafe fn enter() -> Option<OriginalControl> {
 /// # Safety
 /// BSP IF=0, scheduler inactive and task images exclusively BSP-owned;
 /// the caller must eventually invoke leave() with the returned control.
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub unsafe fn enter_preserving_prepared_images() -> Option<OriginalControl> {
     unsafe { configure_on_bsp(false) }
 }
@@ -142,6 +148,7 @@ unsafe fn configure_on_bsp(initialize_task_images: bool) -> Option<OriginalContr
 ///
 /// Safety: only BSP, IF=0 in the interrupt gate, both task IDs in 0..2,
 /// enter() was called, and no other CPU accesses FX images.
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub unsafe fn switch(current: usize, next: usize) -> Option<u64> {
     if current >= FX_TASKS || next >= FX_TASKS || current == next {
         return None;
@@ -163,6 +170,7 @@ pub unsafe fn switch(current: usize, next: usize) -> Option<u64> {
 /// # Safety
 /// IF=0, x87/SSE enabled by enter(), the indexed task owns a valid image,
 /// and no other CPU or runnable task may reference this FX context.
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub unsafe fn activate_prepared_task(task: usize) -> Option<u64> {
     if task >= FX_TASKS { return None; }
     unsafe {
@@ -182,6 +190,7 @@ pub unsafe fn activate_prepared_task(task: usize) -> Option<u64> {
 /// IF=0, x87/SSE still enabled, and the most recent active task is exactly
 /// the task named here. It has returned to BSP via ABI-only stack switching,
 /// leaving its live x87/SSE registers in the CPU.
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub unsafe fn snapshot_active_task(task: usize) -> Option<u64> {
     if task >= FX_TASKS { return None; }
     unsafe {
@@ -194,6 +203,12 @@ pub unsafe fn snapshot_active_task(task: usize) -> Option<u64> {
 
 /// Load a distinctive low 64-bit XMM0 lane while a task is running.
 /// Unsafe because the caller must own this BSP task's live FX state.
+#[cfg(any(
+    test,
+    feature = "apic-preempt-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "user-fx-smoke",
+))]
 pub unsafe fn set_test_xmm0(value: u64) {
     unsafe {
         asm!("movq xmm0, {}", in(reg) value, options(nostack, preserves_flags));
@@ -201,6 +216,12 @@ pub unsafe fn set_test_xmm0(value: u64) {
 }
 
 /// Read the live low 64-bit XMM0 lane on the current BSP task.
+#[cfg(any(
+    test,
+    feature = "apic-preempt-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "user-fx-smoke",
+))]
 pub unsafe fn read_test_xmm0() -> u64 {
     let result: u64;
     unsafe {
@@ -224,6 +245,7 @@ pub unsafe fn leave(original: OriginalControl) {
 /// not a CPU FXRSTOR: the scheduler has already restored its original BSP
 /// state, and the next occupant of this slot has NOT been made runnable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub struct FxRecycleProof {
     pub old_xmm0: u64,
     pub fully_scrubbed: bool,
@@ -239,6 +261,7 @@ pub struct FxRecycleProof {
 /// disjoint stack, and finished task's xstate image has no remaining users.
 /// The caller MUST verify these conditions before calling. No cross-CPU
 /// reclamation guarantee is provided here.
+#[cfg(any(test, feature = "apic-preempt-smoke"))]
 pub unsafe fn recycle_task_image(task: usize) -> Option<FxRecycleProof> {
     if task >= FX_TASKS { return None; }
     unsafe {

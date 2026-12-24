@@ -2,25 +2,95 @@
 //! The 56-byte request only proves host acceptance, NOT host pixel readback
 //! or scanout. The four PMM-owned pages remain pinned until device reset.
 
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const COMMAND: u32 = 0x0105; // VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const REQUEST_BYTES: usize = 56;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const WIDTH: u32 = 64;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const HEIGHT: u32 = 64;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const PIXEL_BYTES: usize = 4;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const BACKING_PAGES: usize = 4;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const PAGE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub enum Error {
     NoAttachAck, InvalidResource, InvalidFence, RepeatedFence,
     InvalidExtent, InvalidOffset, OutsideBacking,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub struct Request {
     pub bytes: [u8; REQUEST_BYTES],
     pub fence: u64,
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn distinct_fences(fences:[u64;5])->Result<(),Error>{
     for i in 0..fences.len(){
         if fences[i]==0{return Err(Error::InvalidFence);}
@@ -33,6 +103,13 @@ pub fn distinct_fences(fences:[u64;5])->Result<(),Error>{
 
 /// Full-resource transfer only: no out-of-bounds rectangle, offset or stride
 /// is accepted in this deliberately narrow QEMU-only stage.
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn encode(resource:u32,attach_ack:bool,width:u32,height:u32,
               offset:u64,fence:u64)->Result<Request,Error>{
     if !attach_ack{return Err(Error::NoAttachAck);}
@@ -59,6 +136,13 @@ pub fn encode(resource:u32,attach_ack:bool,width:u32,height:u32,
 
 /// Deterministic nonzero byte pattern; no heap, no physical GPU, no DMA writes.
 /// Page 0..3 maps exactly to the four scatter-gather PMM backing entries.
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-transfer2d-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn pattern_byte(page:usize,at:usize)->Result<u8,Error>{
     if page>=BACKING_PAGES||at>=PAGE_BYTES{return Err(Error::OutsideBacking);}
     Ok((((page as u32)*37+(at as u32)*17+1)%251+1) as u8)

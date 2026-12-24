@@ -309,6 +309,20 @@ pub use mmio::{counter, init, period_fs};
 
 /// Milliseconds since the counter started, from the validated device clock.
 #[cfg(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "virtio-net-smoke"))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "acpi-poweroff-smoke",
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-demo",
+            feature = "serial-shell",
+            feature = "smoke-exit",
+            wolfos_desktop,
+        ),
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn now_ms() -> Option<u64> {
     Some(ticks_to_ms(counter()?, period_fs()?))
 }

@@ -117,6 +117,15 @@ fn commit(input: &[u8], target: &mut [u8; PAGE_SIZE], page: CheckedPage) {
 
 /// Strict single-page copy. No destination mutation on any error.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "elf64-preflight-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
+))]
 pub fn materialize(
     input: &[u8],
     segment: &LoadSegment,
@@ -137,6 +146,7 @@ pub fn materialize(
 /// copy runs. The caller still must independently audit page ownership,
 /// map PTEs, pin backing frames and handle PMM rollback before any IRET.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(test, wolfos_contract, feature = "ap-ring3-elf-smoke", feature = "user-vm-shadow-smoke"))]
 pub fn materialize_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
@@ -162,9 +172,31 @@ pub fn materialize_batch<const N: usize>(
 
 /// Exact-size writable 4-KiB backing for atomic ELF staging.
 /// The element type fixes the page size at compile time, without an allocator.
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub trait PageBacking {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE];
 }
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 impl PageBacking for &mut [u8; PAGE_SIZE] {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] { &mut **self }
 }
@@ -174,6 +206,17 @@ impl PageBacking for &mut [u8; PAGE_SIZE] {
 /// before the FIRST backing page is mutated. Unused capacity is inaccessible;
 /// callers may admit one, two or three ELF LOAD leaves without heap allocation.
 /// This does not own frames, map PTEs, or activate a CR3.
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub fn materialize_bounded<const MAX: usize>(
     input: &[u8],
     requests: &[(&LoadSegment, u64)],
@@ -202,6 +245,19 @@ pub fn materialize_bounded<const MAX: usize>(
 /// a PTE may have the correct flags while its PMM-backed *bytes* do not
 /// match the immutable ELF source, including the zeroed BSS and page tails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "ap-ring3-elf-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    feature = "user-vm-shadow-smoke",
+    wolfos_desktop,
+))]
 pub enum PageAuditError {
     InvalidRequest(MaterializeError),
     ContentMismatch { index: usize, offset: usize },
@@ -217,6 +273,18 @@ pub enum PageAuditError {
 /// The desktop's launches use the runtime-length `audit_materialized_bounded`
 /// (ADR-0355); the fixed-length smoke flavors use this.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "ap-ring3-elf-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    feature = "user-vm-shadow-smoke",
+))]
 pub fn audit_materialized_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
@@ -294,6 +362,18 @@ pub fn audit_materialized_bounded<const MAX: usize>(
 
 /// A user stack is intentionally NOT an ELF PT_LOAD page. Check all 4 KiB,
 /// including bytes that would otherwise leak a previous PMM owner's data.
+#[cfg(any(
+    test,
+    wolfos_contract,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    feature = "user-vm-shadow-smoke",
+    wolfos_desktop,
+))]
 pub fn audit_zeroed_stack(page: &[u8; PAGE_SIZE]) -> Result<(), usize> {
     match page.iter().position(|byte| *byte != 0) {
         Some(offset) => Err(offset),

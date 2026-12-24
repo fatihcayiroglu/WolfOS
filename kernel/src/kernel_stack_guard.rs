@@ -117,6 +117,7 @@ impl GuardPlan {
     /// Unpublish all child mappings before releasing their PMM frames.
     /// Caller must perform one architectural TLB invalidation per leaf
     /// after this returns and before any page can reenter the PMM.
+    #[cfg(any(test, feature = "kernel-stack-guard-smoke"))]
     pub fn unpublish(
         &self, root: &mut [u64; ENTRIES],
         pdpt: &mut [u64; ENTRIES],

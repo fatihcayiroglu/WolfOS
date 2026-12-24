@@ -3,6 +3,7 @@
 //! The assembly entry saves into a zeroed, aligned local RSP0 scratch
 //! before calling Rust. Destination replaces the scratch before FXRSTOR64.
 use super::*;
+#[cfg(all(feature = "ap-ring3-fx-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke")))]
 use core::sync::atomic::AtomicU64;
 
 pub(super) const BYTES: usize = 512;
@@ -15,16 +16,65 @@ struct Bank(UnsafeCell<[Image; GUESTS]>);
 // reads and scrubs exactly once after acquiring its peer; BSP reads
 // only after DONE. AP baseline slots have a single AP owner forever.
 unsafe impl Sync for Bank {}
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static SAVED_FX: Bank = Bank(UnsafeCell::new([Image([0; BYTES]); GUESTS]));
 static KERNEL_FX: Bank = Bank(UnsafeCell::new([Image([0; BYTES]); GUESTS]));
 static PREPARED_FX: AtomicUsize = AtomicUsize::new(0);
 static ARM_VALID: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static CAPTURED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static RESTORED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static TERMINAL: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static SCRUBBED: AtomicUsize = AtomicUsize::new(0);
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static CAPTURE_SIG: [AtomicU64; GUESTS] = [const { AtomicU64::new(0) }; GUESTS];
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 static FINAL_SIG: [AtomicU64; GUESTS] = [const { AtomicU64::new(0) }; GUESTS];
 
 pub(crate) fn prepare_fx_cpu(cpu: usize) -> bool {
@@ -97,6 +147,13 @@ pub(super) fn arm_ok(slot: usize, scratch: &Image) -> bool {
     PREPARED_FX.load(Ordering::Acquire) & (1 << slot) != 0 && scratch.expected(slot)
         && ARM_VALID.fetch_or(1 << slot, Ordering::AcqRel) & (1 << slot) == 0
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 pub(super) fn capture(slot: usize, scratch: &Image) -> bool {
     let bit = 1 << slot;
     if ARM_VALID.load(Ordering::Acquire) & bit == 0 || CAPTURED.load(Ordering::Acquire) & bit != 0
@@ -105,6 +162,13 @@ pub(super) fn capture(slot: usize, scratch: &Image) -> bool {
     CAPTURE_SIG[slot].store(scratch.signature(), Ordering::Relaxed);
     CAPTURED.fetch_or(bit, Ordering::AcqRel) & bit == 0
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 pub(super) fn restore(slot: usize, scratch: &mut Image) -> bool {
     let bit = 1 << slot;
     if CAPTURED.load(Ordering::Acquire) != BOTH || RESTORED.load(Ordering::Acquire) & bit != 0 { return false; }
@@ -121,6 +185,13 @@ pub(super) fn restore(slot: usize, scratch: &mut Image) -> bool {
     SCRUBBED.fetch_or(bit, Ordering::AcqRel) & bit == 0
         && RESTORED.fetch_or(bit, Ordering::AcqRel) & bit == 0
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 pub(super) fn terminal(slot: usize, scratch: &Image) -> bool {
     let bit = 1 << slot;
     if RESTORED.load(Ordering::Acquire) & bit == 0 || !scratch.expected(slot)
@@ -150,11 +221,25 @@ pub(super) fn restore_kernel(cpu: usize, scratch: &mut Image) -> bool {
     if scratch.0.iter().any(|&v| v != 0) { return false; }
     BASELINE.fetch_or(1 << cpu, Ordering::AcqRel) & (1 << cpu) == 0
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 pub(super) fn gap_ok() -> bool {
     [PREPARED_FX.load(Ordering::Acquire), ARM_VALID.load(Ordering::Acquire),
         CAPTURED.load(Ordering::Acquire)] == [BOTH; 3]
         && RESTORED.load(Ordering::Acquire) == 0 && TERMINAL.load(Ordering::Acquire) == 0
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "ap-ring3-fx-migration-smoke",
+        not(feature = "ap-ring3-repeated-scheduler-smoke"),
+    ),
+))]
 pub(super) fn verify_log() -> bool {
     if [PREPARED_FX.load(Ordering::Acquire), ARM_VALID.load(Ordering::Acquire), CAPTURED.load(Ordering::Acquire),
         RESTORED.load(Ordering::Acquire), TERMINAL.load(Ordering::Acquire), SCRUBBED.load(Ordering::Acquire),

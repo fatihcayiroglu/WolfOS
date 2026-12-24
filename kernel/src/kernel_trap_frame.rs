@@ -14,12 +14,65 @@
 #[cfg(test)]
 use core::mem::{align_of, offset_of, size_of};
 
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-context-migration-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub const GPR_COUNT: usize = 15;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-context-migration-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub const SAVED_GPR_BYTES: usize = GPR_COUNT * 8;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-context-migration-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub const HARDWARE_FRAME_BYTES: usize = 5 * 8;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-context-migration-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub const TOTAL_FRAME_BYTES: usize = SAVED_GPR_BYTES + HARDWARE_FRAME_BYTES;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub const STACK_CANARY_HEADROOM: u64 = 512;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 const RFLAGS_MUST_BE_ONE: u64 = 1 << 1;
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 const RFLAGS_IF: u64 = 1 << 9;
 
 #[repr(C)]
@@ -63,6 +116,13 @@ pub struct KernelTrapFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub enum ResumeError {
     InvalidStackRange,
     StackOverflowOrCorruption,
@@ -80,6 +140,13 @@ pub enum ResumeError {
 /// registers actually came from an IRQ assembly entry, and any extended
 /// processor state needed by the interrupted code is preserved. No pointers
 /// are dereferenced or CPU state modified by this function.
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-sched-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-preempt-smoke",
+))]
 pub fn validate_kernel_resume(
     frame_address: u64,
     stack_bottom: u64,

@@ -7,12 +7,14 @@
 use core::mem::ManuallyDrop;
 
 use crate::{
-    address_space_retirement::{Error, Phase, RetirementGate, Snapshot, Ticket},
+    address_space_retirement::{Error, Phase, RetirementGate, Ticket},
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
-    saved_context_retirement::{
-        ContextTicket, Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot,
-    },
+    saved_context_retirement::{Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot},
 };
+// Only the owners that save and resume contexts, or report their
+// retirement, name these (ADR-0374).
+#[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
+use crate::{address_space_retirement::Snapshot, saved_context_retirement::ContextTicket};
 // The desktop's processes may run on more than one CPU over their life
 // (ADR-0361): their owners publish retirement TLB rounds too.
 use crate::{
@@ -98,26 +100,57 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Fixed-capacity backing array for legacy full-size owners; unused
     /// counted-lease tail slots are zeros and are NOT owned physical frames.
     #[cfg(not(wolfos_desktop))]
+    #[cfg(any(
+        test,
+        wolfos_contract,
+        feature = "qemu-amdvi-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-vm-shadow-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        wolfos_contract,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn frames(&self) -> &[u64; N] {
         self.batch.frames()
     }
 
     /// Exact physical ownership, safe for counted batches and audits.
+    #[cfg(any(
+        test,
+        wolfos_contract,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn leased_frames(&self) -> &[u64] {
         self.batch.leased_frames()
     }
 
     /// Every CPU ever granted this root: the CPUs a retirement TLB round
     /// must cover. Metadata only, as the gate's own.
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn potential_tlb_users(&self) -> u64 {
         self.gate.potential_tlb_users()
     }
 
     /// The address-space generation a retirement barrier is minted for.
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn generation(&self) -> u64 {
         self.gate.generation()
     }
 
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     pub fn snapshot(&self) -> Snapshot {
         self.gate.snapshot()
     }
@@ -134,6 +167,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Compare a separately authenticated CPU/supervisor root to the root
     /// registered before publishing this owner. Metadata identity alone
     /// cannot prove an actual hardware CR3 transition.
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn matches_trusted_supervisor_root(&self, root: u64) -> bool {
         self.gate.matches_supervisor_root(root)
     }
@@ -141,6 +175,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Compatibility check for legacy callers declaring every slot leased.
     /// A counted short owner never matches a zero-padded full array.
     #[cfg(not(wolfos_desktop))]
+    #[cfg(test)]
     pub fn matches_process_lease(&self, pid: u64, root: u64, frames: &[u64; N]) -> bool {
         self.matches_process_lease_counted(pid, root, &frames[..])
     }
@@ -157,6 +192,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Inspect an exact saved context under the caller's shared coordinator
     /// lock before exposing a queued wakeup or dispatch to another CPU.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub fn validate_saved_context(&self, context: ContextTicket) -> Result<(), ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -167,6 +203,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Metadata admission; register the actual resumable frame and queue entry
     /// before publishing them to any dispatcher. One exclusive owner lock is
     /// needed across scheduler admission, dispatch, and retirement.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub fn register_saved_context(&mut self, slot: usize) -> Result<ContextTicket, ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -176,6 +213,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Validate the exact saved-context incarnation and reserve its CPU under
     /// the same exclusive borrow. This does not load CR3 or dequeue a task.
+        #[cfg(any(test, wolfos_contract, wolfos_desktop))]
         pub fn reserve_saved_resume(
         &mut self,
         context: ContextTicket,
@@ -189,6 +227,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// The caller must first cancel the actual saved execution frame,
     /// dispatch queue, wakeups and pending handoffs for this exact token.
     /// Metadata revocation alone is not proof of cancellation.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub unsafe fn revoke_saved_context(
         &mut self,
         context: ContextTicket,

@@ -267,15 +267,18 @@ pub(crate) fn finish_owner_round<S: FrameSource, const N: usize>(
         // allowed after an unacknowledged hardware shootdown. The hypervisor
         // stops ALL four CPUs; this is not an OS shutdown implementation.
         crate::serial::qemu_exit_success();
-        crate::halt_forever();
     }
-    if !crate::ap_ipi_smoke::send_retirement_ipi(last)
-        || !wait_mask(&FLUSHED, ALL)
-        || !crate::ap_ipi_smoke::stop_retirement_aps(aps) { return false; }
-    with_state(|slot| {
-        let Some(state) = slot.as_ref() else { return false; };
-        state.barrier.completed(state.round)
-            && state.barrier.snapshot().pending == 0
-            && owner.finish_retirement_after_shootdown(&state.barrier, state.round).is_ok()
-    }) == Some(true)
+    // The missing-ack witness ends above; only the full round goes on.
+    #[cfg(not(feature = "user-elf-smp-ipi-missing-ack-smoke"))]
+    {
+        if !crate::ap_ipi_smoke::send_retirement_ipi(last)
+            || !wait_mask(&FLUSHED, ALL)
+            || !crate::ap_ipi_smoke::stop_retirement_aps(aps) { return false; }
+        with_state(|slot| {
+            let Some(state) = slot.as_ref() else { return false; };
+            state.barrier.completed(state.round)
+                && state.barrier.snapshot().pending == 0
+                && owner.finish_retirement_after_shootdown(&state.barrier, state.round).is_ok()
+        }) == Some(true)
+    }
 }

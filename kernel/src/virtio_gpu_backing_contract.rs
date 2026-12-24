@@ -1,24 +1,94 @@
 //! QEMU-only VirtIO-GPU attach/detach of four exclusively owned RAM frames.
 //! No scanout, transfer, host-visible pixels, physical GPU or disk writes.
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const ATTACH: u32 = 0x0106;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const DETACH: u32 = 0x0107;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const FRAME_BYTES: u32 = 4096;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const ENTRIES: usize = 4;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const PIXEL_BYTES: u32 = 64 * 64 * 4;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const ATTACH_BYTES: usize = 32 + ENTRIES * 16;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const DETACH_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub enum Error {
     NoCreateAck, NoAttachAck, InvalidResource, InvalidFence,
     DuplicateFence, InvalidBackingFrame, DuplicateBackingFrame, ExtentMismatch,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub struct Request {
     pub bytes: [u8; ATTACH_BYTES],
     pub len: usize,
     pub fence: u64,
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 fn header(ty:u32, fence:u64)->Result<[u8;ATTACH_BYTES],Error>{
     if fence==0{return Err(Error::InvalidFence);}
     let mut r=[0u8;ATTACH_BYTES];
@@ -27,6 +97,13 @@ fn header(ty:u32, fence:u64)->Result<[u8;ATTACH_BYTES],Error>{
     r[8..16].copy_from_slice(&fence.to_le_bytes());
     Ok(r)
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn distinct_fences(fences:[u64;4])->Result<(),Error>{
     for i in 0..4{
         if fences[i]==0{return Err(Error::InvalidFence);}
@@ -36,6 +113,13 @@ pub fn distinct_fences(fences:[u64;4])->Result<(),Error>{
     }
     Ok(())
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn attach(resource:u32, create_ack:bool, pages:[u64;ENTRIES], fence:u64)
     ->Result<Request,Error>{
     if !create_ack{return Err(Error::NoCreateAck);}
@@ -63,6 +147,13 @@ pub fn attach(resource:u32, create_ack:bool, pages:[u64;ENTRIES], fence:u64)
     }
     Ok(Request{bytes,len:ATTACH_BYTES,fence})
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-attach-backing-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn detach(resource:u32,attach_ack:bool,fence:u64)->Result<Request,Error>{
     if !attach_ack{return Err(Error::NoAttachAck);}
     if resource==0{return Err(Error::InvalidResource);}

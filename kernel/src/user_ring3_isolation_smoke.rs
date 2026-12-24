@@ -45,8 +45,11 @@ const _: () = assert!(
         && matches!(table_indexes(DATA_OFFSET), (0, 2, 2))
         && matches!(table_indexes(STACK_OFFSET), (0, 2, 3))
 );
+#[cfg(test)]
 const FIRST_RETURN: u64 = 9;
+#[cfg(test)]
 const SECOND_RETURN: u64 = 18;
+#[cfg(test)]
 const FAULT_RIP_OFFSET: u64 = 28;
 
 // mov byte ptr [rip+0xff9], 0x11; int 0x80;

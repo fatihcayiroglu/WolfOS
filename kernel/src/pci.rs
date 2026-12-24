@@ -641,7 +641,13 @@ fn probe(bus: u8, slot: u8, function: u8) -> Option<(u16, u16)> {
 }
 
 #[cfg(feature = "qemu-virtio-gpu-pci-smoke")]
-fn inspect_qemu_virtio_gpu(bus: u8, slot: u8, function: u8, summary: &mut PciSummary) -> bool {
+// Only the BAR-size stage and later record windows in the summary.
+fn inspect_qemu_virtio_gpu(
+    bus: u8,
+    slot: u8,
+    function: u8,
+    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")] summary: &mut PciSummary,
+) -> bool {
     // Exactly 64 read-only PCI configuration dwords. CF8 selector writes
     // are NOT writes to any PCI device configuration register.
     let mut cfg = [0u8; 256];
@@ -872,9 +878,13 @@ fn record(
             if let Some(probe) = crate::display_driver_policy::diagnostic_probe(
                 vendor, device, class, subclass,
             ) {
-                if !probe.permits_device_writes()
-                    && inspect_qemu_virtio_gpu(bus,slot,function,summary)
-                {
+                if !probe.permits_device_writes() && {
+                    #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
+                    let inspected = inspect_qemu_virtio_gpu(bus, slot, function, summary);
+                    #[cfg(not(feature = "qemu-virtio-gpu-bar-size-smoke"))]
+                    let inspected = inspect_qemu_virtio_gpu(bus, slot, function);
+                    inspected
+                } {
                     summary.virtio_gpu_caps_verified += 1;
                     #[cfg(feature = "qemu-virtio-gpu-bar-size-smoke")]
                     { summary.virtio_gpu_bar_size_verified += 1; }

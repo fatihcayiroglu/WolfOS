@@ -12,7 +12,18 @@ mod standalone_abi;
 #[cfg(test)]
 use standalone_abi::{valid_user_rflags, UserSyscallFrame, FRAME_BYTES};
 #[cfg(not(test))]
-use crate::user_syscall_abi::{valid_user_rflags, UserSyscallFrame, FRAME_BYTES};
+use crate::user_syscall_abi::{valid_user_rflags, UserSyscallFrame};
+#[cfg(all(
+    not(test),
+    any(
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ),
+))]
+use crate::user_syscall_abi::FRAME_BYTES;
 #[cfg(test)]
 #[path = "process_table.rs"]
 mod standalone_table;
@@ -26,6 +37,10 @@ mod standalone_runqueue;
 #[cfg(test)]
 use standalone_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState, Error as RunError};
 #[cfg(not(test))]
+#[cfg(any(
+    feature = "p3-ring3-four-elf-preflight-smoke",
+    feature = "smp-address-space-retirement-smoke",
+))]
 use crate::ring3_runqueue::{Handle as RunHandle, Ring3RunQueue, State as RunState};
 #[cfg(test)]
 use standalone_table::standalone_process::ProcessState;
@@ -36,7 +51,22 @@ use crate::process_lifecycle::ProcessState;
 // policy module remains independently rustc --test-able across QEMU flavors.
 #[path = "elf64_preflight.rs"]
 mod elf_preflight_for_admission;
-use elf_preflight_for_admission::{preflight as validate_elf, ElfError, PAGE_BYTES};
+use elf_preflight_for_admission::ElfError;
+// Only `admit_elf_batch` validates images: the same gates as it.
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
+    feature = "process-table-smoke",
+    feature = "user-context-smoke",
+    feature = "user-fx-smoke",
+))]
+#[cfg(any(test, feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke"))]
+use elf_preflight_for_admission::{preflight as validate_elf, PAGE_BYTES};
 
 /// No PID, PMM lease or saved IRET frame is published if the ELF-to-frame
 /// validation fails, even for a late member of a multi-process batch.
@@ -52,6 +82,14 @@ pub const KSTACK_BYTES: u64 = 16 * 1024;
 const USER_MIN: u64 = 0x10000;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 const KERNEL_START: u64 = 0xffff_8000_0000_0000;
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p3-ring3-four-elf-preflight-smoke",
+    feature = "process-table-smoke",
+    feature = "user-context-smoke",
+))]
 const PHYS_END: u64 = 1 << 52;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +121,14 @@ impl KernelStack {
             && self.bottom & 15 == 0 && self.top & 15 == 0
             && self.bottom.checked_add(KSTACK_BYTES) == Some(self.top)
     }
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn overlaps(self, other: Self) -> bool {
         self.bottom < other.top && other.bottom < self.top
     }
@@ -98,6 +144,13 @@ pub struct StoredUserFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p3-ring3-four-elf-preflight-smoke",
+    feature = "user-context-smoke",
+))]
 pub struct ResumePlan {
     pub pid: u64,
     pub cr3_root: u64,
@@ -117,6 +170,14 @@ pub struct UserContextBank<const SLOTS: usize> {
 impl<const SLOTS: usize> UserContextBank<SLOTS> {
     pub const fn new() -> Self { Self { entries: [None; SLOTS] } }
 
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn count(&self) -> usize {
         self.entries.iter().filter(|x| x.is_some()).count()
     }
@@ -149,6 +210,14 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
         Ok(())
     }
 
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
     fn insert<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS, N>,
         pid: u64, root: u64, stack: KernelStack, frame: UserSyscallFrame,
@@ -192,6 +261,14 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Seed initial IRETQ-like frame from an audited loader plan. The caller
     /// must ensure lower-half RIP/RSP are backed by this process's own pages;
     /// this metadata check by itself does NOT prove a page is mapped.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn prepare_bootstrap<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>,
         pid: u64, root: u64, stack: KernelStack, frame: UserSyscallFrame,
@@ -207,6 +284,15 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// kernel RSP0 stack exclusivity. Physical PMM stack allocations, ELF
     /// mappings, queue admission and real CPU state remain caller-owned.
     /// Staging only copies a bounded fixed-size no-heap context bank.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
+    #[cfg(any(test, feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke"))]
     pub fn prepare_bootstrap_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &ProcessTable<SLOTS, N>,
@@ -229,6 +315,19 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// This cannot install page tables, enter userspace, dispatch a timer,
     /// enable IRQs or prove the backing of the selected ELF RIP and RSP.
     /// Invoke with local IRQs masked and externally serialized ledgers.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
+    #[cfg(any(test, feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke"))]
     pub fn admit_bootstrap_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
@@ -265,6 +364,19 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// A bad later ELF/entry/stack leaves BOTH registries unmodified;
     /// registry validation itself is performed by the same joint atomic
     /// transaction used for arbitrary bootstrap admission.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
+    #[cfg(any(test, feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke"))]
     pub fn admit_elf_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
@@ -302,6 +414,15 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Snapshot the entire hardware trap, but only from a live PID whose
     /// actual CR3 is independently checked by the caller at the trap site.
     /// This DOES NOT suspend the process or switch the CPU.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn capture_trap<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>,
         pid: u64, actual_cr3: u64, stack: KernelStack, trap_at: u64,
@@ -322,6 +443,15 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// frame are checked BEFORE replacing the existing record. The original
     /// PID, CR3 lease and private kernel stack remain immutable.
     /// A failed update leaves the stored frame and origin unchanged.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn refresh_authenticated_trap<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>,
         pid: u64, actual_cr3: u64, stack: KernelStack, trap_at: u64,
@@ -365,6 +495,13 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// MUST be read from actual hardware on a disjoint supervisor stack.
     /// Does not mutate process state or activate any context. It refuses a
     /// still-live user CR3 to avoid authorizing an unsafe return.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn plan_next<const N: usize>(
         &self, table: &ProcessTable<SLOTS,N>, current_pid: u64,
         actual_kernel_cr3: u64,
@@ -425,6 +562,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// Validate the *whole* resident bank first (including a stale unrelated
     /// context), then refuse the current PID or any non-READY destination.
     /// A policy may choose a different READY PID than the PID-order fallback.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn plan_selected<const N: usize>(
         &self, table: &ProcessTable<SLOTS,N>,
         current_pid: u64, selected_pid: u64, actual_kernel_cr3: u64,
@@ -451,6 +589,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// surviving process registry and have matching saved CR3 ownership.
     /// This shared audit is policy-only: it cannot authenticate a hardware
     /// trap, detect a physical IRQ or prove a saved FPU image.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     fn audit_live_queue_members<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
@@ -482,6 +621,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// but cannot itself prove CPU-local trap provenance, FXSAVE ownership,
     /// locked scheduling, mapped user pages, or that the caller really saved
     /// the frame from Ring3. Those proofs belong to the trusted trap path.
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn verify_saved_binding<const N: usize>(
         &self,
         table: &ProcessTable<SLOTS, N>,
@@ -525,6 +665,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// one policy RUNNING target, then audit every READY/RUNNING/BLOCKED
     /// queue member against resident PID/context ownership. EXITED queue
     /// tombstones need no live process record. This never attributes an IRQ.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn plan_queue_handoff<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
@@ -561,6 +702,15 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// read the active kernel CR3 and ensure that the source has been
     /// parked/blocked BEFORE using this read-only metadata authorization.
     /// The output is not itself permission to perform a hardware IRETQ.
+    #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn plan_blocked_handoff<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
@@ -609,6 +759,14 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
 
     /// A context can be removed only after ProcessTable has revoked that
     /// PID via cancellation/reaping; never free a saved live trap frame.
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn retire<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>, pid: u64,
     ) -> Result<(), ContextError> {
