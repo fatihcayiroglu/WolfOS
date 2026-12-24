@@ -181,6 +181,7 @@ const MSIX_BIR_MASK: u32 = 0x7;
 /// One MSI-X table entry: address low, address high, data, vector control.
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_ENTRY_BYTES: u32 = 16;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const MSIX_ENTRY_ADDRESS_LOW: u32 = 0x0;
 pub const MSIX_ENTRY_ADDRESS_HIGH: u32 = 0x4;
 pub const MSIX_ENTRY_DATA: u32 = 0x8;
