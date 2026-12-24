@@ -18,6 +18,7 @@
 //! bounded by a poll budget and fails closed.
 
 /// Register offsets inside one locality's 4 KiB page.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub const REG_ACCESS: u16 = 0x00;
 pub const REG_STS: u16 = 0x18;
 pub const REG_DATA_FIFO: u16 = 0x24;
@@ -148,6 +149,7 @@ fn locality_active(access: u8) -> bool {
 
 /// Make locality 0 the active locality (Linux `request_locality` /
 /// `check_locality`).
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn request_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<LocalityGrant, TisError> {
     let access = bus.read8(REG_ACCESS);
     if access & ACCESS_VALID == 0 {
@@ -167,6 +169,7 @@ pub fn request_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<LocalityG
 }
 
 /// Give locality 0 up (Linux `release_locality`) and check it is gone.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn release_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     bus.write8(REG_ACCESS, ACCESS_ACTIVE_LOCALITY);
     for _ in 0..budget {
@@ -277,6 +280,7 @@ impl<B: TisBus> Exchange for TisLink<'_, B> {
 
 /// Take locality 0, run `work` over it, and give it back even when `work`
 /// failed. A failed release is reported over `work`'s own result.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn with_locality<B: TisBus, R>(
     bus: &mut B,
     budget: u32,
@@ -363,6 +367,7 @@ pub struct RandomReport {
 /// Request locality 0, read `requested` random bytes (sending
 /// `TPM2_Startup(CLEAR)` first only if the TPM answers
 /// `TPM_RC_INITIALIZE`), then release the locality even on failure.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn get_random<B: TisBus>(bus: &mut B, requested: u16, budget: u32) -> Result<RandomReport, ExchangeError> {
     let grant = request_locality(bus, budget).map_err(ExchangeError::Transport)?;
     let result = get_random_active(bus, requested, budget, grant);
