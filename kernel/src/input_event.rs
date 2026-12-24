@@ -164,6 +164,7 @@ impl<const CAP: usize> EventQueue<CAP> {
         })
     }
 
+    #[cfg(test)]
     pub fn dropped(&self) -> u32 {
         self.dropped.load(Ordering::Relaxed)
     }
