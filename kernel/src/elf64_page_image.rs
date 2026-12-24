@@ -138,6 +138,7 @@ pub fn materialize(
 /// copy runs. The caller still must independently audit page ownership,
 /// map PTEs, pin backing frames and handle PMM rollback before any IRET.
 #[cfg(not(wolfos_desktop))]
+#[cfg(any(test, any(feature = "ap-ring3-elf-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
 pub fn materialize_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
