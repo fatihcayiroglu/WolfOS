@@ -90,15 +90,23 @@ pub(crate) fn timer_address() -> VirtAddr {
 pub(crate) fn migration_address() -> VirtAddr {
     VirtAddr::new(wolfos_ap_user_migration_int80 as *const () as usize as u64)
 }
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 struct Saved(UnsafeCell<[core::mem::MaybeUninit<KernelTrapFrame>; GUESTS]>);
 // SAFETY: each source owns exactly one slot until DETACHED release.
 // No further writes; each destination reads its peer after acquire.
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 unsafe impl Sync for Saved {}
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static SAVED: Saved = Saved(UnsafeCell::new([const { core::mem::MaybeUninit::uninit() }; GUESTS]));
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static DETACHED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static CLAIMED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static GAP_RELEASE: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 static FINAL_CPU: [AtomicUsize; GUESTS] = [const { AtomicUsize::new(usize::MAX) }; GUESTS];
 fn tag(slot: usize) -> u64 { 0x5100_0000 + u64::from(FIRST_NONCE[slot]) * 256 }
 fn expected(slot: usize) -> SavedGprs {
@@ -118,6 +126,7 @@ fn common_frame(p: Plan, slot: usize, raw: &KernelTrapFrame, cs: u16, ss: u16, t
         && raw.registers == expected(slot) && stack_ok(p, slot)
         && nonce(p, slot) == Some(if terminal { SECOND_NONCE[slot] } else { FIRST_NONCE[slot] })
 }
+#[cfg(any(test, all(feature = "ap-ring3-context-migration-smoke", not(feature = "ap-ring3-repeated-scheduler-smoke"))))]
 fn valid_frame(p: Plan, slot: usize, raw: &KernelTrapFrame, cs: u16, ss: u16, terminal: bool) -> bool {
     if !common_frame(p, slot, raw, cs, ss, terminal) { return false; }
     #[cfg(feature = "ap-ring3-timer-migration-smoke")]
