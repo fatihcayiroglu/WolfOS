@@ -43,11 +43,15 @@ pub const LIVE_KEYS: [&str; 11] = [
     "ret",
 ];
 /// The bytes the program reads.
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
 pub const LIVE_READ: &[u8] = "İş günü@x\x7f\r".as_bytes();
 /// The screen once the line is read, composed incrementally.
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
 pub const LIVE_FNV: u64 = 0x772c_8724_8c3d_e0c7;
 /// Pixels written by every incremental repaint together.
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
 pub const LIVE_WRITTEN: u64 = 150_400;
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
 pub const LIVE_REPAINTS: u32 = 14;
 
 /// What the finished session must show: the program's reads and the
@@ -60,6 +64,7 @@ pub struct Expected {
 }
 
 /// The line typed on a keyboard alone.
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
 pub const LIVE: Expected = Expected {
     read: LIVE_READ,
     fnv: LIVE_FNV,
