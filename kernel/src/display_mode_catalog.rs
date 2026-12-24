@@ -132,6 +132,7 @@ impl ModeEntry {
             && self.proof == other.proof
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-native-rollback-smoke"))]
     pub const fn refresh_label(self) -> &'static str {
         self.refresh.label()
     }
@@ -274,6 +275,7 @@ impl ModeCatalog {
         self.entries().iter().filter(|e| e.selectable()).count()
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-native-rollback-smoke"))]
     pub fn device_reported_count(self) -> usize {
         self.len - self.selectable_count()
     }
