@@ -98,6 +98,7 @@ fn stack_ok(id: usize) -> bool {
     unsafe { (base as *const u64).read_volatile() == (CANARY ^ id as u64) }
 }
 
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 fn saved_rsp_ok(id: usize, rsp: usize) -> bool {
     let base = stack_bottom(id);
     rsp >= base + 512 && rsp < base + STACK_BYTES
@@ -115,9 +116,11 @@ global_asm!(
     "ud2",
 );
 unsafe extern "C" {
+    #[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
     fn wolfos_tick_worker_start();
 }
 
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 fn prepare(id: usize) -> bool {
     if id >= WORKERS { return false; }
     let base = stack_bottom(id);
@@ -188,6 +191,7 @@ extern "C" fn wolfos_tick_worker_rust(id: usize) -> ! {
 
 /// BSP-only proof: switch on two independent Rust stacks after a new timer
 /// epoch. Called with interrupts masked while the timer IRQ is configured.
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 pub fn verify() -> bool {
     if x86_64::instructions::interrupts::are_enabled() { return false; }
     if !with_state(|s| {
@@ -235,7 +239,11 @@ pub fn verify() -> bool {
     good && (0..WORKERS).all(stack_ok)
 }
 
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 pub const THREAD_COUNT: usize = WORKERS;
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 pub const DISPATCH_COUNT: usize = EVENTS;
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 pub const SWITCH_COUNT: usize = EVENTS * 2;
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 pub const STACK_KIB: usize = STACK_BYTES / 1024;
