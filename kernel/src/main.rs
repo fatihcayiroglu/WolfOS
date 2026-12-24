@@ -649,13 +649,13 @@ mod user_syscall_smoke;
 mod user_elf_run_smoke;
 #[cfg(any(any(feature = "user-copy-smoke", feature = "user-file-io-smoke"), feature = "user-vfs-smoke", wolfos_desktop))]
 mod user_copy;
-#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-#[cfg(any(test, feature = "user-file-io-smoke"))]
+// The VFS flavor reads files through its own path; only the file-I/O
+// flavor serves the user file calls.
+#[cfg(feature = "user-file-io-smoke")]
 mod user_file_io;
-// `/data/` (WolfFS) behind the user file calls; built wherever they are.
-#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-#[cfg(test)]
-mod data_file_io;
+// `/data/` (WolfFS) behind the user file calls. No kernel stage routes
+// through it yet, so only its host contract test
+// (tests/data_file_io_contract.rs) builds it.
 #[cfg(feature = "user-file-io-smoke")]
 mod user_file_io_smoke;
 #[cfg(feature = "user-file-io-smoke")]
@@ -1071,9 +1071,13 @@ mod task_slot;
 mod lapic_timer_calibration;
 #[cfg(feature = "timer-smoke")]
 mod timer;
-#[cfg(any(feature = "timer-smoke", any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")),
-          feature = "apic-calibration-smoke", feature = "apic-preempt-smoke"))]
-#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
+// Kernel tasks on the timer; the ring-3 timer flavors run none (ADR-0374).
+#[cfg(any(
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+    feature = "timer-smoke",
+))]
 mod timer_tasks;
 
 /// An isolated QEMU std-VGA *host screenshot* acceptance adapter.
