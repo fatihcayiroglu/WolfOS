@@ -178,6 +178,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// remain the caller's responsibility regardless of the outcome. This
     /// does NOT launch ELFs, prepare user GPR/FX/IRET or start a scheduler.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reserve_batch<const COUNT: usize>(
         &mut self, leases: [(u64, [u64; FRAMES]); COUNT],
     ) -> Result<[u64; COUNT], TableError> {
@@ -216,6 +217,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// the monotonic PID allocator. No physical PMM pages are allocated,
     /// mapped, activated or released by this policy-only helper.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn reserve_batch_checked<const COUNT: usize, E>(
         &mut self,
         leases: [(u64, [u64; FRAMES]); COUNT],
