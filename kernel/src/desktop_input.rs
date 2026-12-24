@@ -121,6 +121,7 @@ impl Router {
         }
     }
 
+    #[cfg(any(test, wolfos_desktop))]
     pub fn pointer(&self) -> (i32, i32) {
         (self.x, self.y)
     }

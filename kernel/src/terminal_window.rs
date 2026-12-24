@@ -157,6 +157,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         &self.term
     }
 
+    #[cfg(any(test, wolfos_desktop))]
     pub fn keymap(&mut self) -> &mut Keymap {
         &mut self.keys
     }
