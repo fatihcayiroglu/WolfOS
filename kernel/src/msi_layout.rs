@@ -82,6 +82,7 @@ impl MsiCapability {
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
     }
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn address_low_offset(&self) -> u8 {
         self.offset + 4
     }
