@@ -335,6 +335,7 @@ impl<const N: usize> EventWaitGate<N> {
 pub struct IrqEventReceipt { sequence: u64, vector: u8 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
 pub enum IrqEventError {
     WrongVector, InvalidEvent, Busy, Stale, WrongPhase, Overflow,
     NotDrained, Event(Error), Coordinated(CoordinatedError),
