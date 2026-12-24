@@ -134,6 +134,7 @@ fn status<B: TisBus>(bus: &mut B) -> u32 {
     bus.read32(REG_STS)
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn burst_count(sts: u32) -> u32 {
     (sts >> 8) & 0xffff
 }
