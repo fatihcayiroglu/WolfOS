@@ -17,6 +17,7 @@ pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
+#[cfg(test)]
 const TRB_CYCLE: u32 = 1 << 0;
 pub const TRB_ISP: u32 = 1 << 2;
 pub const TRB_IOC: u32 = 1 << 5;
@@ -51,7 +52,9 @@ pub const MAX_DCI: u8 = 31;
 pub const CONFIGURE_DWORDS: usize = (MAX_DCI as usize + 2) * CONTEXT_BYTES / 4;
 const CERR_MAX: u32 = 3;
 
+#[cfg(test)]
 pub const SLOT_STATE_DISABLED_OR_ENABLED: u32 = 0;
+#[cfg(test)]
 pub const SLOT_STATE_DEFAULT: u32 = 1;
 pub const SLOT_STATE_ADDRESSED: u32 = 2;
 pub const SLOT_STATE_CONFIGURED: u32 = 3;
