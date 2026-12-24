@@ -6,6 +6,7 @@ pub const LVT_TIMER_OFFSET: usize = 0x320;
 pub const INITIAL_COUNT_OFFSET: usize = 0x380;
 pub const CURRENT_COUNT_OFFSET: usize = 0x390;
 pub const DIVIDE_CONFIG_OFFSET: usize = 0x3e0;
+#[cfg(test)]
 pub const APIC_REGISTER_BYTES: usize = 4;
 pub const APIC_PAGE_BYTES: usize = 4096;
 
