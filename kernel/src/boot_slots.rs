@@ -113,6 +113,7 @@ pub struct Record {
 impl Record {
     /// A first install: `manifest` in slot A, already Good, floor at its
     /// version.
+    #[cfg(test)]
     pub fn install(manifest: Manifest) -> Record {
         Record {
             generation: 0,
@@ -260,6 +261,7 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
 /// Before the inactive slot's image is overwritten: record it as Empty,
 /// so no record ever names an image that is half written. Write this
 /// record, then the image, then the one from `stage`.
+#[cfg(test)]
 pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
     if record.slot(record.active).state != SlotState::Good {
         return Err(PolicyError::ActiveUnconfirmed);
@@ -270,6 +272,7 @@ pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
+#[cfg(test)]
 pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError> {
     if manifest.version < record.floor {
         return Err(PolicyError::Rollback);
@@ -290,6 +293,7 @@ pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError>
 }
 
 /// The running system, started from `slot`, has proven itself.
+#[cfg(test)]
 pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     if slot != record.active || !matches!(record.slot(slot).state, SlotState::Pending { .. }) {
         return Err(PolicyError::NotPendingActive);
