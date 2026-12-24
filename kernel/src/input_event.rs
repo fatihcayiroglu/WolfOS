@@ -130,6 +130,7 @@ impl<const CAP: usize> EventQueue<CAP> {
         }
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     fn put(&self, tail: u32, slot: u16, lost: u32) -> u32 {
         let index = tail as usize % CAP;
         self.lost_at[index].store(lost, Ordering::Relaxed);
