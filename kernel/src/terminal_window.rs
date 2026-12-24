@@ -484,6 +484,7 @@ pub mod scene {
         /// Press or release pointer button `button` (0 is the primary) where
         /// the pointer is, repainting whatever that changes: a press on a
         /// window raises and focuses it.
+        #[cfg(any(test, any(feature = "usb-desktop-pointer-smoke", wolfos_desktop)))]
         pub fn button(&mut self, button: u8, down: bool, screen: &mut [u32]) -> Result<(), SceneError> {
             self.router
                 .handle(&mut self.desktop, Event::Button { button, down })?;
