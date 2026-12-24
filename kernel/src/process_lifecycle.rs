@@ -258,6 +258,7 @@ impl<const N: usize> ProcessRecord<N> {
 
     /// Legacy full-array return is forbidden for a partial lease: code
     /// freeing all N entries would attempt to free zero-padded tail slots.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn cancel_ready(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; N], ProcessError>
     {
