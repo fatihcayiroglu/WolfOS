@@ -18,7 +18,22 @@ pub(crate) mod standalone_process;
 #[cfg(test)]
 use standalone_process::{CountedFrames, ProcessError, ProcessRecord, ProcessState, PAGE};
 #[cfg(not(test))]
-use crate::process_lifecycle::{CountedFrames, ProcessError, ProcessRecord, ProcessState, PAGE};
+use crate::process_lifecycle::{ProcessError, ProcessRecord, ProcessState, PAGE};
+// Only the stages that reap or cancel with a frame lease name it.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ),
+))]
+use crate::process_lifecycle::CountedFrames;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableError {

@@ -10,12 +10,14 @@
 
 use crate::{
     active_address_space::{ActiveAddressSpace, ResumeError},
-    address_space_retirement::Ticket as CpuTicket,
     pmm_frame_batch::FrameSource,
     process_table::{ProcessTable, TableError},
     ring3_runqueue::{Error as QueueError, Handle, Ring3RunQueue, State, WaitTicket},
     saved_context_retirement::{ContextTicket, Error as ContextError},
 };
+// Only the desktop's dispatch path hands out a CPU ticket.
+#[cfg(any(test, wolfos_desktop))]
+use crate::address_space_retirement::Ticket as CpuTicket;
 
 #[cfg(not(test))]
 use crate::user_context_bank::{ContextError as FrameEvidenceError, UserContextBank};
