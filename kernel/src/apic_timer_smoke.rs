@@ -23,10 +23,21 @@ pub const TIMER_VECTOR: u8 = 0xe0;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 const VIRTUAL_ADDRESS: u64 = lapic_mmio::XAPIC_TEST_VIRTUAL_ADDRESS;
 const TICKS_REQUIRED: u64 = 4;
-#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+))]
 const MAX_SPINS: u64 = 300_000_000;
 // The counter is intentionally NOT treated as a calibrated frequency.
-#[cfg(any(test, any(feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+))]
 const INITIAL_COUNT: u32 = 65_536;
 const DIVISOR: u32 = 16;
 const PIC_MASTER_DATA: u16 = 0x21;
@@ -332,7 +343,12 @@ fn pit2_calibrated_initial_count() -> Option<(u64, u32)> {
 /// Verify all 15 architectural general-purpose registers survive real
 /// timer IRQ entry and IRETQ. The assembly code itself holds unique sentinels
 /// across the interrupt and checks for at least four acknowledged IRQs.
-#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+))]
 fn prove_all_gprs_preserved() -> bool {
     // The timer has already been enabled, APs have finished/parked.
     if !x86_64::instructions::interrupts::are_enabled() { return false; }
@@ -370,7 +386,12 @@ fn prove_all_gprs_preserved() -> bool {
 /// running function, EOIs and returns to the same frame via hardware IRETQ.
 /// Enters with IF=1; exits with IF=0, including on timeout.
 #[inline(never)]
-#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+))]
 fn prove_read_only_interrupt_frame() -> bool {
     if !x86_64::instructions::interrupts::are_enabled() { return false; }
     BUSY_STEPS.store(1, Ordering::Relaxed);
@@ -633,9 +654,17 @@ pub fn verify(expected_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     drop(mapper);
     let result = if correct_mapping {
         {
-            #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))]
+            #[cfg(any(
+                feature = "p2-ring3-timer-observe-smoke",
+                feature = "p2-ring3-timer-preempt-smoke",
+            ))]
             let passed = run_mapped_test(expected_id, hhdm);
-            #[cfg(not(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+            #[cfg(not(
+                any(
+                    feature = "p2-ring3-timer-observe-smoke",
+                    feature = "p2-ring3-timer-preempt-smoke",
+                ),
+            ))]
             let passed = run_mapped_test(expected_id);
             passed
         }

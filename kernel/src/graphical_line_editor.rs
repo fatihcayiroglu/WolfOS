@@ -15,7 +15,13 @@ impl<const CAP: usize> LineEditor<CAP> {
     }
 
     /// Returns true only if the caller may draw the new character.
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "ps2-graphics-overflow-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "ps2-graphics-overflow-smoke"),
+        ),
+    ))]
     pub fn push(&mut self, byte: u8) -> bool {
         if !(0x20..=0x7e).contains(&byte) || self.overflow {
             return false;
@@ -31,7 +37,13 @@ impl<const CAP: usize> LineEditor<CAP> {
 
     /// Returns true only if a previously rendered character was removed.
     /// Overflow is a terminal error for *this line*, cleared only by Enter.
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "ps2-graphics-overflow-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "ps2-graphics-overflow-smoke"),
+        ),
+    ))]
     pub fn backspace(&mut self) -> bool {
         if self.overflow || self.len == 0 {
             return false;
@@ -47,7 +59,13 @@ impl<const CAP: usize> LineEditor<CAP> {
         if self.overflow { &[] } else { &self.bytes[..self.len] }
     }
 
-    #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "ps2-graphics-overflow-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(feature = "ps2-graphics-demo", feature = "xhci-smoke"),
+            not(feature = "ps2-graphics-overflow-smoke"),
+        ),
+    ))]
     pub fn submit(&mut self) -> Command {
         let command = if self.overflow {
             Command::TooLong

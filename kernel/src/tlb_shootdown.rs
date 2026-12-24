@@ -92,7 +92,17 @@ impl<const CPUS: usize> ShootdownBarrier<CPUS> {
 
     /// Compare an independently minted address-space generation before
     /// using this barrier to certify that address space's shootdown round.
-    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn matches_generation(&self, generation: u64) -> bool {
         self.generation == generation
     }
@@ -111,7 +121,7 @@ impl<const CPUS: usize> ShootdownBarrier<CPUS> {
     /// See begin_covering() when a separate required target mask is known.
     /// The desktop always knows its required mask (ADR-0361).
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, any(feature = "tlb-shootdown-hardware-smoke", wolfos_desktop)))]
+    #[cfg(any(test, feature = "tlb-shootdown-hardware-smoke"))]
     pub fn begin(&mut self, targets: u64) -> Result<Round, Error> {
         self.begin_covering(targets, targets)
     }

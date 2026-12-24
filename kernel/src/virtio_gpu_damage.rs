@@ -6,16 +6,40 @@
 //! A failed or missing reply leaves the backing/resource pinned: never free
 //! anything based on a merely submitted request.
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 pub const WIDTH: u32 = 1024;
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 pub const HEIGHT: u32 = 768;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const BYTES_PER_PIXEL: u64 = 4;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const STRIDE_BYTES: u64 = WIDTH as u64 * BYTES_PER_PIXEL;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(test, all(any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke"), not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "qemu-surface-reap-pmm-smoke",
+            feature = "qemu-virtio-gpu-display-info-smoke",
+            feature = "user-surface-copy-hardware-smoke",
+            feature = "user-surface-exit-smoke",
+            feature = "user-surface-fault-recovery-smoke",
+            feature = "user-surface-pf-retire-smoke",
+            feature = "user-surface-ud-retire-smoke",
+        ),
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const RESOURCE_BYTES: u64 = STRIDE_BYTES * HEIGHT as u64;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RESOURCE_ID: u32 = 1;
@@ -31,7 +55,12 @@ const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 pub enum Error {
     Empty,
     OutOfBounds,
@@ -46,7 +75,12 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 pub struct Rect {
     pub x: u32,
     pub y: u32,
@@ -54,9 +88,19 @@ pub struct Rect {
     pub height: u32,
 }
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 impl Rect {
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     pub fn checked(x: u32, y: u32, width: u32, height: u32) -> Result<Self, Error> {
         if width == 0 || height == 0 {
             return Err(Error::Empty);

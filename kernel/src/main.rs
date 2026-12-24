@@ -249,7 +249,10 @@ mod ps2_keyboard;
 mod ps2_graphics_demo;
 #[cfg(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")))]
 mod graphical_diagnostics;
-#[cfg(any(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")), feature = "xhci-smoke"))]
+#[cfg(any(
+    all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")),
+    feature = "xhci-smoke",
+))]
 mod graphical_line_editor;
 #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_scancode_queue;

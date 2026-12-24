@@ -303,7 +303,13 @@ fn send_resource_command(
 
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-display-info-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *const u8;
@@ -318,7 +324,13 @@ fn verify_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
 }
 #[cfg(feature="qemu-virtio-gpu-transfer2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-display-info-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 fn paint_transfer_pattern(vas:&[u64;FRAMES])->Result<(),&'static str>{
     for page in 0..transfer::BACKING_PAGES{
         let ptr=vas[5+page] as *mut u8;
@@ -512,11 +524,19 @@ fn await_host_attestation(
 }
 
 /// How many late decision lines may be skipped before giving up.
-#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "qemu-virtio-gpu-native-rollback-smoke",
+))]
 const MAX_LATE_VERDICTS:u32=4;
 
 /// Reads the nonce field of a reply line without accepting or rejecting it.
-#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "qemu-virtio-gpu-native-rollback-smoke",
+))]
 fn reply_nonce(line:&[u8])->Option<u64>{
     let line=match line.last(){
         Some(b'\n')=>&line[..line.len()-1],
@@ -546,7 +566,11 @@ fn reply_nonce(line:&[u8])->Option<u64>{
     (value!=0).then_some(value)
 }
 
-#[cfg(any(test, any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "qemu-virtio-gpu-native-rollback-smoke",
+))]
 fn replies_to_older_stage(line:&[u8],nonce:u64)->bool{
     matches!(reply_nonce(line),Some(got) if got<nonce)
 }
@@ -587,7 +611,13 @@ impl Image{
         match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::HEIGHT,
                    Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_HEIGHT}
     }
-    #[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            feature = "qemu-virtio-gpu-display-info-smoke",
+            not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+        ),
+    ))]
     const fn bands(self)->usize{
         match self{Self::Desktop=>crate::virtio_gpu_desktop_wire::BANDS,
                    Self::Reduced=>crate::virtio_gpu_desktop_wire::ALT_BANDS}
@@ -1658,7 +1688,13 @@ fn verify_mode_catalog(
 
 #[cfg(feature="qemu-virtio-gpu-resource2d-smoke")]
 #[cfg(not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
-#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-display-info-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 fn query_resource2d(
     vas:&[u64;FRAMES], frames:&[u64;FRAMES], notify_port:u64, selected:u16,
     _facts:CatalogFacts,

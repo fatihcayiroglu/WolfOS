@@ -134,20 +134,50 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// The result is metadata, not authenticated hardware invalidation or
     /// permission to reclaim frames. A caller must account for CPU hotplug,
     /// cached global/PCID translations and a complete IPI/flush protocol.
-    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn potential_tlb_users(&self) -> u64 {
         self.ever_reserved
     }
 
     /// Globally minted address-space generation for cross-ledger matching.
-    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Compare the registry-minted process generation and private CR3 root
     /// against this specific retirement gate. Does not authorize hardware.
-    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn matches_process_identity(&self, pid: u64, root: u64) -> bool {
         self.generation == pid && self.root == root
     }

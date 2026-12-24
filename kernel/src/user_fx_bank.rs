@@ -12,7 +12,20 @@ use core::mem::{align_of, size_of};
 
 pub const IMAGE_BYTES:usize=512;
 pub const XMM0_OFFSET:usize=160;
-#[cfg(any(test, all(any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-fx-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+            feature = "user-fx-smoke",
+        ),
+        not(feature = "p3-ring3-four-elf-live-smoke"),
+    ),
+))]
 pub const BANK_CAPACITY:usize=2;
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_BANK_CAPACITY:usize=4;
@@ -40,7 +53,12 @@ impl FxImage{
         data.copy_from_slice(&self.bytes[XMM0_OFFSET..XMM0_OFFSET+8]);
         u64::from_le_bytes(data)
     }
-    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn set_xmm0(&mut self,v:u64){
         self.bytes[XMM0_OFFSET..XMM0_OFFSET+8].copy_from_slice(&v.to_le_bytes())
     }
@@ -71,7 +89,20 @@ pub struct FxBank<const CAPACITY:usize>{
     active:Option<usize>,
 }
 /// Retain the existing, QEMU-verified two-PID hardware path without a change.
-#[cfg(any(test, all(any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-fx-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+            feature = "user-fx-smoke",
+        ),
+        not(feature = "p3-ring3-four-elf-live-smoke"),
+    ),
+))]
 pub type UserFxBank=FxBank<BANK_CAPACITY>;
 /// Four-PID candidate bank for the next isolated Ring3 hardware milestone.
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
@@ -81,7 +112,15 @@ impl<const CAPACITY:usize> FxBank<CAPACITY>{
         Self{slots:[const{Slot::new()};CAPACITY],active:None}
     }
     pub fn occupied(&self)->usize{self.slots.iter().filter(|s|s.live).count()}
-    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p3-ring3-event-wait-hardware-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn active_pid(&self)->Option<u64>{
         self.active.map(|idx|self.slots[idx].pid)
     }
@@ -112,7 +151,12 @@ impl<const CAPACITY:usize> FxBank<CAPACITY>{
     pub fn image_xmm0(&self,h:FxHandle)->Result<u64,FxError>{
         Ok(self.slots[self.checked(h)?].image.xmm0())
     }
-    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn seed_xmm0(&mut self,h:FxHandle,value:u64)->Result<(),FxError>{
         let idx=self.checked(h)?;
         if self.active==Some(idx){return Err(FxError::ActiveSlot)}

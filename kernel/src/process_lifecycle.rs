@@ -41,7 +41,17 @@ pub struct CountedFrames<const N: usize> {
     pub count: usize,
 }
 impl<const N: usize> CountedFrames<N> {
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn as_slice(&self) -> &[u64] { &self.frames[..self.count] }
 }
 
@@ -103,7 +113,19 @@ impl<const N: usize> ProcessRecord<N> {
     pub fn owned_frames(&self) -> &[u64] { &self.frames[..self.frame_count] }
 
     /// Called ONLY once the hardware CR3 has switched into this root.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn mark_running(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -122,7 +144,13 @@ impl<const N: usize> ProcessRecord<N> {
     /// CPL3-to-CPL0 trap, while its real CR3 remains active. The saved
     /// full GPR/IRET and FPU context must already be retained by caller.
     /// No resource is released, and the monotonic PID identity is intact.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn park_running(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -181,7 +209,19 @@ impl<const N: usize> ProcessRecord<N> {
     /// remains active. This is ownership metadata only: the caller must
     /// authenticate the trap, quiesce saved contexts and switch back to a
     /// distinct supervisor CR3 before releasing physical pages.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn exit_with_status(&mut self, pid: u64, active_cr3: u64, status: u32)
         -> Result<(), ProcessError>
     {
@@ -198,8 +238,28 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Compatibility path for the existing hardware EXIT(0) syscall.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn exit_zero(&mut self, pid: u64, active_cr3: u64)
         -> Result<(), ProcessError>
     {
@@ -234,7 +294,21 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Count-aware rollback of a never-running READY owner.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn cancel_ready_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<N>, ProcessError>
     {
@@ -250,7 +324,19 @@ impl<const N: usize> ProcessRecord<N> {
     }
 
     /// Count-aware reap, preserving the actual process exit code.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reap_with_status_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, CountedFrames<N>), ProcessError>
     {
@@ -259,8 +345,28 @@ impl<const N: usize> ProcessRecord<N> {
         Ok((status, owned))
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn reap_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<N>, ProcessError>
     {
@@ -269,7 +375,15 @@ impl<const N: usize> ProcessRecord<N> {
 
     /// Legacy full-array return is forbidden for a partial lease: code
     /// freeing all N entries would attempt to free zero-padded tail slots.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn cancel_ready(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; N], ProcessError>
     {
@@ -286,7 +400,13 @@ impl<const N: usize> ProcessRecord<N> {
         self.cancel_blocked_counted(pid, supervisor_cr3).map(|lease| lease.frames)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn reap_with_status(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, [u64; N]), ProcessError>
     {
@@ -296,8 +416,28 @@ impl<const N: usize> ProcessRecord<N> {
             .map(|(status, lease)| (status, lease.frames))
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reap(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; N], ProcessError>
     {

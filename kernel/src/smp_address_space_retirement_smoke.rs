@@ -38,7 +38,13 @@ static BSP: AtomicUsize = AtomicUsize::new(CPUS);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static RELEASE: AtomicU64 = AtomicU64::new(0);
 static ACKS: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(test, all(feature = "smp-address-space-retirement-smoke", not(feature = "smp-retirement-ipi-hardware-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        feature = "smp-address-space-retirement-smoke",
+        not(feature = "smp-retirement-ipi-hardware-smoke"),
+    ),
+))]
 static FLUSH_RELEASE: AtomicU64 = AtomicU64::new(0);
 static FLUSH_ACKS: AtomicU64 = AtomicU64::new(0);
 static BAD: AtomicBool = AtomicBool::new(false);

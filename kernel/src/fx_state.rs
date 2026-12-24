@@ -203,7 +203,12 @@ pub unsafe fn snapshot_active_task(task: usize) -> Option<u64> {
 
 /// Load a distinctive low 64-bit XMM0 lane while a task is running.
 /// Unsafe because the caller must own this BSP task's live FX state.
-#[cfg(any(test, any(feature = "apic-preempt-smoke", feature = "p2-handoff-preflight-smoke", feature = "user-fx-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-preempt-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "user-fx-smoke",
+))]
 pub unsafe fn set_test_xmm0(value: u64) {
     unsafe {
         asm!("movq xmm0, {}", in(reg) value, options(nostack, preserves_flags));
@@ -211,7 +216,12 @@ pub unsafe fn set_test_xmm0(value: u64) {
 }
 
 /// Read the live low 64-bit XMM0 lane on the current BSP task.
-#[cfg(any(test, any(feature = "apic-preempt-smoke", feature = "p2-handoff-preflight-smoke", feature = "user-fx-smoke")))]
+#[cfg(any(
+    test,
+    feature = "apic-preempt-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "user-fx-smoke",
+))]
 pub unsafe fn read_test_xmm0() -> u64 {
     let result: u64;
     unsafe {

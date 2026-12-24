@@ -5,7 +5,12 @@
 //! process/handle identities and verify real GPU fences before presenting.
 //! On any validation failure the destination is left byte-for-byte unchanged.
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(
+    test,
+    feature = "qemu-surface-reap-pmm-smoke",
+    feature = "qemu-virtio-gpu-desktop-scanout-smoke",
+    feature = "user-surface-copy-hardware-smoke",
+))]
 use super::damage::Rect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +37,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     fn validate(self) -> Result<(), Error> {
         if self.slot == 0 || self.surface_generation == 0
             || self.pid == 0 || self.process_generation == 0
@@ -47,7 +56,7 @@ impl Identity {
 /// Immutable, application-associated xRGB8888 pixels. No caller obtains a
 /// mutable reference to another surface through this compositor.
 #[derive(Clone, Copy, Debug)]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 pub struct SurfacePixels<'a> {
     identity: Identity,
     rect: Rect,
@@ -55,14 +64,14 @@ pub struct SurfacePixels<'a> {
     pixels: &'a [u32],
 }
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 fn check_rect(rect: Rect) -> Result<(), Error> {
     Rect::checked(rect.x, rect.y, rect.width, rect.height)
         .map(|_| ())
         .map_err(|_| Error::InvalidRect)
 }
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 fn exact_len(stride: usize, width: u32, height: u32, len: usize)
     -> Result<(), Error>
 {
@@ -77,9 +86,13 @@ fn exact_len(stride: usize, width: u32, height: u32, len: usize)
     Ok(())
 }
 
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 impl<'a> SurfacePixels<'a> {
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     pub fn new(identity: Identity, rect: Rect, stride: usize, pixels: &'a [u32])
         -> Result<Self, Error>
     {
@@ -89,17 +102,29 @@ impl<'a> SurfacePixels<'a> {
         Ok(Self { identity, rect, stride, pixels })
     }
 
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     pub fn identity(&self) -> Identity { self.identity }
     pub fn rect(&self) -> Rect { self.rect }
 
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     fn covers(&self, x: u32, y: u32) -> bool {
         x >= self.rect.x && x < self.rect.x + self.rect.width
             && y >= self.rect.y && y < self.rect.y + self.rect.height
     }
 
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-surface-copy-hardware-smoke",
+    ))]
     fn sample(&self, x: u32, y: u32) -> u32 {
         // covers() and validated exact lengths must hold at every call site.
         let offset = (y - self.rect.y) as usize * self.stride
@@ -109,7 +134,7 @@ impl<'a> SurfacePixels<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 pub struct CompositionReport {
     pub background: u32,
     pub first: u32,
@@ -124,7 +149,7 @@ pub struct CompositionReport {
 /// table, NOT from the untrusted image producer. The full identity including
 /// both generations is checked before ANY pixel is changed.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke"))]
 pub fn compose(
     destination: &mut [u32],
     background: &[u32],

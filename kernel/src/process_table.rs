@@ -58,7 +58,21 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         self.slots.iter().filter(|p| Self::live(p.state)).count()
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn running(&self) -> usize {
         self.slots.iter().filter(|p| p.state == ProcessState::Running).count()
     }
@@ -114,7 +128,13 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// No success here proves a saved IRET/FX frame or grants CPU residency:
     /// the trap path must authenticate those independently and serialize
     /// this check with the eventual hardware handoff.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn validate_ready_resume_lease(
         &self, pid: u64, expected_cr3: u64, expected_frames: &[u64],
     ) -> Result<(), TableError> {
@@ -138,7 +158,18 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// Legacy full-count admission. Every frame in this array is owned.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn reserve(&mut self, root: u64, frames: [u64; FRAMES])
         -> Result<u64, TableError>
     {
@@ -177,8 +208,29 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// generation and no altered frame lease. Tentative physical allocations
     /// remain the caller's responsibility regardless of the outcome. This
     /// does NOT launch ELFs, prepare user GPR/FX/IRET or start a scheduler.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
-    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reserve_batch<const COUNT: usize>(
         &mut self, leases: [(u64, [u64; FRAMES]); COUNT],
     ) -> Result<[u64; COUNT], TableError> {
@@ -216,8 +268,29 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// On either error, this table is byte-for-byte unchanged, including
     /// the monotonic PID allocator. No physical PMM pages are allocated,
     /// mapped, activated or released by this policy-only helper.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
-    #[cfg(any(test, any(feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reserve_batch_checked<const COUNT: usize, E>(
         &mut self,
         leases: [(u64, [u64; FRAMES]); COUNT],
@@ -254,7 +327,19 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// Current phase admits multiple READY entries but only ONE running
     /// task. A CPU scheduler requires separately saved user GPR/FPU/TSS
     /// context and explicit per-CPU CR3 before relaxing this restriction.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn mark_running(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -268,7 +353,13 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// Stop the sole RUNNING PID after a real hardware user trap and
     /// before activating a different private address space. The handler
     /// must already have saved all GPR, IRET and FPU state.
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn park_running(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
@@ -326,7 +417,19 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn exit_with_status(&mut self, pid: u64, actual_cr3: u64, status: u32)
         -> Result<(), TableError>
     {
@@ -334,15 +437,47 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn exit_zero(&mut self, pid: u64, actual_cr3: u64)
         -> Result<(), TableError>
     {
         self.exit_with_status(pid, actual_cr3, 0)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reap_with_status_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, CountedFrames<FRAMES>), TableError>
     {
@@ -351,15 +486,41 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn reap_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<FRAMES>, TableError>
     {
         self.reap_with_status_counted(pid, supervisor_cr3).map(|(_, lease)| lease)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn reap_with_status(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<(u32, [u64; FRAMES]), TableError>
     {
@@ -368,14 +529,29 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
-    #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+    ))]
     pub fn reap(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; FRAMES], TableError>
     {
         self.reap_with_status(pid, supervisor_cr3).map(|(_, frames)| frames)
     }
 
-    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "qemu-surface-reap-pmm-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn cancel_ready_counted(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<CountedFrames<FRAMES>, TableError>
     {
@@ -384,7 +560,15 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
             .map_err(TableError::from)
     }
 
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-four-elf-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-fx-smoke",
+    ))]
     pub fn cancel_ready(&mut self, pid: u64, supervisor_cr3: u64)
         -> Result<[u64; FRAMES], TableError>
     {

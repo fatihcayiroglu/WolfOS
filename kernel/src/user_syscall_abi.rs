@@ -16,41 +16,201 @@
 #[cfg(test)]
 use core::mem::{align_of, offset_of, size_of};
 
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const SYS_WOLFOS_ID: u64 = 1;
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const SYS_U32_ADD: u64 = 2;
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const SYS_EXIT_ZERO: u64 = 3;
 /// Minimal single-byte ASCII console output; RDI=byte, RSI=0.
 /// This is intentionally not a user-pointer or POSIX write syscall.
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const SYS_PUTC: u64 = 4;
 /// RDI=u32 exit status, RSI=0. Nonzero status is process data,
 /// not a successful syscall return or a QEMU failure.
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const SYS_EXIT_STATUS: u64 = 9;
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const WOLFOS_ID: u64 = 0x574f_4c46;
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const ENOSYS: u64 = (-38i64) as u64;
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const EINVAL: u64 = (-22i64) as u64;
 
-#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
+    feature = "process-table-smoke",
+    feature = "user-context-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const GPR_BYTES: usize = 15 * 8;
-#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
+    feature = "process-table-smoke",
+    feature = "user-context-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub const FRAME_BYTES: usize = GPR_BYTES + 5 * 8;
 
 /// In a running user task, ordinary arithmetic (XOR, CMP) changes CF, PF,
 /// AF, ZF, SF and OF. The kernel must allow these bits to vary, but a
 /// bootstrap QEMU syscall must keep IF, IOPL, DF, TF, NT, RF, VM, AC and all
 /// undefined/reserved flags clear. Bit 1 must always be set.
-#[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-yield-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "p3-ring3-irq-event-wake-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "kernel-stack-lease-smoke",
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-yield-smoke",
+            feature = "p3-ring3-four-elf-preflight-smoke",
+            feature = "process-table-smoke",
+            feature = "smp-address-space-retirement-smoke",
+            feature = "user-context-smoke",
+            feature = "user-copy-smoke",
+            feature = "user-elf-run-smoke",
+            feature = "user-file-io-smoke",
+            feature = "user-process-smoke",
+            feature = "user-ramfs-smoke",
+            feature = "user-syscall-smoke",
+            feature = "user-vfs-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "p3-ring3-irq-event-wake-smoke"),
+    ),
+))]
 const ALLOWED_USER_RFLAGS: u64 = 0x2 | (1 << 0) | (1 << 2)
     | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
 
-#[cfg(any(test, all(any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-yield-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "p3-ring3-irq-event-wake-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "kernel-stack-lease-smoke",
+            feature = "p2-handoff-preflight-smoke",
+            feature = "p2-ring3-yield-smoke",
+            feature = "p3-ring3-four-elf-preflight-smoke",
+            feature = "process-table-smoke",
+            feature = "smp-address-space-retirement-smoke",
+            feature = "user-context-smoke",
+            feature = "user-copy-smoke",
+            feature = "user-elf-run-smoke",
+            feature = "user-file-io-smoke",
+            feature = "user-process-smoke",
+            feature = "user-ramfs-smoke",
+            feature = "user-syscall-smoke",
+            feature = "user-vfs-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "p3-ring3-irq-event-wake-smoke"),
+    ),
+))]
 pub fn valid_user_rflags(flags: u64) -> bool {
     flags & 0x2 != 0 && flags & !ALLOWED_USER_RFLAGS == 0
 }
@@ -94,7 +254,17 @@ pub struct UserSyscallFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub enum Outcome {
     Return(u64),
     ExitZero,
@@ -103,7 +273,17 @@ pub enum Outcome {
 }
 
 /// Pure, deterministic, nonallocating and strict. Never follows a user ptr.
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-syscall-smoke",
+    feature = "user-vfs-smoke",
+    wolfos_desktop,
+))]
 pub fn dispatch(number: u64, arg0: u64, arg1: u64) -> Outcome {
     match number {
         SYS_WOLFOS_ID => {

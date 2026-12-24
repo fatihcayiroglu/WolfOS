@@ -59,7 +59,12 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     /// loop, all preceding successful allocations are rolled back in reverse
     /// order before returning an error with explicit cleanup evidence.
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "qemu-amdvi-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-vm-shadow-smoke",
+    ))]
     pub fn acquire(source: &'a mut S) -> Result<Self, AcquireError> {
         // The full-capacity constructor must not manufacture an empty
         // success lease. Reuse the counted constructor's pre-allocation
@@ -97,7 +102,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     /// establish PMM provenance, DMA quiescence or absence of stale CR3/TLB
     /// references. Publish via ActiveAddressSpace before any CPU uses them.
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(test)]
     pub unsafe fn adopt_allocated(
         source: &'a mut S,
         frames: [u64; N],
@@ -144,14 +149,29 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     /// Frames remain owned by this guard; borrowed addresses never transfer
     /// the right to free or publish them as a running userspace image.
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "qemu-amdvi-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-vm-shadow-smoke",
+    ))]
     pub fn frames(&self) -> &[u64; N] {
         &self.frames
     }
 
     /// Only the currently leased frames, excluding the unused zero tail.
     /// Ownership and publication checks MUST use this bounded slice.
-    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn leased_frames(&self) -> &[u64] {
         &self.frames[..self.live]
     }

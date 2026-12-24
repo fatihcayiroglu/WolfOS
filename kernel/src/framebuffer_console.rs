@@ -45,7 +45,11 @@ impl TextConsole {
         self.scrolls
     }
 
-    #[cfg(any(test, feature = "framebuffer-console-smoke", all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
+    #[cfg(any(
+        test,
+        feature = "framebuffer-console-smoke",
+        all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")),
+    ))]
     pub fn cell(&self, col: usize, row: usize) -> Option<u8> {
         if col >= self.cols || row >= self.rows {
             None

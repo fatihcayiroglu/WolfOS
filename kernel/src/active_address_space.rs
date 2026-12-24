@@ -98,14 +98,36 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Fixed-capacity backing array for legacy full-size owners; unused
     /// counted-lease tail slots are zeros and are NOT owned physical frames.
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
-    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "qemu-amdvi-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-vm-shadow-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn frames(&self) -> &[u64; N] {
         self.batch.frames()
     }
 
     /// Exact physical ownership, safe for counted batches and audits.
-    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+        wolfos_desktop,
+    ))]
     pub fn leased_frames(&self) -> &[u64] {
         self.batch.leased_frames()
     }
@@ -147,7 +169,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Compatibility check for legacy callers declaring every slot leased.
     /// A counted short owner never matches a zero-padded full array.
     #[cfg(not(wolfos_desktop))]
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(test)]
     pub fn matches_process_lease(&self, pid: u64, root: u64, frames: &[u64; N]) -> bool {
         self.matches_process_lease_counted(pid, root, &frames[..])
     }

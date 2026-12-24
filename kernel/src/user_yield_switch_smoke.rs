@@ -57,7 +57,18 @@ const FOUR_NOYIELD_ELFS:[&[u8];4]=[
 ];
 // The independent event-WAIT QEMU flavor links different native programs
 // into these exact slots without changing historical yield/timer fixtures.
-#[cfg(any(test, all(any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(feature = "p2-ring3-timer-nonyield-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+        ),
+        not(feature = "p2-ring3-timer-nonyield-smoke"),
+    ),
+))]
 const ELFS:[&[u8];2]=[
     include_bytes!(concat!(env!("OUT_DIR"),"/wolfos-yield-1.elf")),
     include_bytes!(concat!(env!("OUT_DIR"),"/wolfos-yield-2.elf")),
@@ -86,7 +97,23 @@ const PHYSICAL:usize=ARENA_FRAMES+COUNT*PER_PID; // 11+14=25
 const P:u64=1;const W:u64=2;const U:u64=4;const NX:u64=1<<63;
 const CODE:u64=0x401000;const DATA:u64=0x403000;
 const STACK:u64=0x404000;const USER_TOP:u64=STACK+PAGE;
-#[cfg(any(test, all(any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(any(feature = "p2-ring3-timer-nonyield-smoke", feature = "p3-ring3-event-wait-hardware-smoke")))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "p2-ring3-irq-ready-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+            feature = "p2-ring3-yield-smoke",
+        ),
+        not(
+            any(
+                feature = "p2-ring3-timer-nonyield-smoke",
+                feature = "p3-ring3-event-wait-hardware-smoke",
+            ),
+        ),
+    ),
+))]
 const TEST_YIELD:u64=9;
 #[cfg(feature = "p3-ring3-event-wait-hardware-smoke")]
 const EVENT_ID:u64=77;

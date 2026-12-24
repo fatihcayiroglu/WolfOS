@@ -14,7 +14,16 @@ pub struct RegisterWrite {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+#[cfg(any(
+    test,
+    feature = "ap-local-timer-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+))]
 pub struct TimerPlan {
     /// Write these in order while interrupts and the local timer are isolated.
     pub preparation: [RegisterWrite; 3],
@@ -25,7 +34,16 @@ pub struct TimerPlan {
     pub mask: RegisterWrite,
 }
 
-#[cfg(any(test, any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+#[cfg(any(
+    test,
+    feature = "ap-local-timer-smoke",
+    feature = "ap-smp-preempt-smoke",
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+))]
 pub fn periodic_timer_plan(
     vector: u8,
     divisor: u32,
@@ -51,7 +69,12 @@ pub fn periodic_timer_plan(
 /// commit must be the FINAL initial-count write, AFTER the LVT is unmasked.
 /// The caller must hold IF=0, finish task/IDT/FX setup, then execute start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke")))]
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-timer-migration-smoke",
+    feature = "ap-sched-smoke",
+))]
 pub struct OneShotTimerPlan {
     pub preparation: [RegisterWrite; 3],
     pub arm: RegisterWrite,
@@ -59,7 +82,12 @@ pub struct OneShotTimerPlan {
     pub mask: RegisterWrite,
 }
 
-#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke")))]
+#[cfg(any(
+    test,
+    feature = "ap-irq-migrate-smoke",
+    feature = "ap-ring3-timer-migration-smoke",
+    feature = "ap-sched-smoke",
+))]
 pub fn one_shot_timer_plan(
     vector: u8,
     divisor: u32,
