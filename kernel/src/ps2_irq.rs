@@ -5,6 +5,7 @@
 //! logs, allocates, locks, changes device config or calls shell commands.
 //! Experimental BSP-only legacy PC; not a production PS/2/USB driver.
 
+#[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "ps2-graphics-irq-smoke", wolfos_desktop), not(feature = "ps2-graphics-ioapic-smoke"))))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::InterruptStackFrame;

@@ -25,7 +25,8 @@ const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
 #[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
-#[cfg(not(test))]
+// The VT-d flavor builds this library for its capability decoder only.
+#[cfg(all(not(test), any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 use crate::msi_address;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

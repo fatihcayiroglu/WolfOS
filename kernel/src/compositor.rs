@@ -681,7 +681,11 @@ fn draw_window(
 /// emulator smoke both compose it and must both produce these numbers.
 #[cfg(any(test, feature = "qemu-stdvga-compositor-smoke"))]
 pub mod scene {
-    use super::{Compositor, Error, Repaint, gfx_raster};
+    use super::{Compositor, Error, gfx_raster};
+    // Only the host tests repaint into a surface of their own.
+    #[cfg(test)]
+    use super::Repaint;
+    #[cfg(test)]
     use gfx_raster::Surface;
     use gfx_raster::scene::Fnv;
 

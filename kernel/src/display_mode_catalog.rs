@@ -17,11 +17,10 @@
 //! mistake: it can only be the result of `decode_attestation_reply`.
 //!
 //! The graphical settings consumer is not wired into the boot path yet, so
-//! these entry points are currently exercised by the host unit tests and the
-//! QEMU native-rollback scenario only; dead-code warnings would otherwise
-//! report this staged API as broken.
+//! these entry points are built only for the host unit tests and the QEMU
+//! scanout and native-rollback scenarios that call them (ADR-0374).
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke"))]
 use crate::display_mode_policy::{RefreshChoice, ResolutionChoice, UserChoice};
 
 /// Bounded so a broken or hostile device cannot exhaust kernel memory.

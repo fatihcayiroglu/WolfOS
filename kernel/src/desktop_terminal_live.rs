@@ -218,7 +218,8 @@ impl<'a> Live<'a> {
     }
 }
 
-#[cfg(not(test))]
+// The USB terminal drives the session itself; the PS/2 one runs `run`.
+#[cfg(all(not(test), feature = "usb-desktop-terminal-smoke"))]
 pub use kernel::{Desk, Evidence, open};
 #[cfg(all(not(test), feature = "ps2-desktop-terminal-smoke"))]
 pub use kernel::run;

@@ -2010,9 +2010,12 @@ pub fn claim_vtd_unit(unit: DeclaredUnit) -> Result<VtdUnitOwner, IommuError> {
 #[path = "vtd_ir_runtime.rs"]
 mod vtd_ir_runtime;
 #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
-pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, VtdIrShutdownVerified, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
+pub use vtd_ir_runtime::{VtdIrEnabled, VtdIrFrames, VtdIrPlatform, disable_vtd_interrupt_remapping, enable_vtd_interrupt_remapping, detach_vtd_domain_queued, disable_vtd_translation_under_ir, enable_vtd_translation_under_ir, flush_vtd_domain_iotlb_queued};
 #[cfg(any(test, feature = "qemu-iommu-smoke"))]
-pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, VtdDomainAttached, attach_vtd_domain_queued};
+pub use vtd_ir_runtime::{VtdIrteInstalled, install_vtd_irte, recheck_vtd_ir_enabled, remove_vtd_irte, attach_vtd_domain_queued};
+// Only the host tests name these proof types.
+#[cfg(test)]
+pub use vtd_ir_runtime::{VtdDomainAttached, VtdIrShutdownVerified};
 #[cfg(any(test, feature = "qemu-iommu-smoke", feature = "nvme-iommu-smoke"))]
 pub use vtd_ir_runtime::VTD_IR_TABLE_ENTRIES;
 #[cfg(test)]

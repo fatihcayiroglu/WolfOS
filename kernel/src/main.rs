@@ -2113,8 +2113,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_WOLFFS_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(all(feature = "virtio-net-smoke", not(feature = "virtio-net-msix-smoke")))]
+    let net_ok = virtio_net_smoke::verify(hhdm.offset, entries);
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let net_ok = virtio_net_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries);
     #[cfg(feature = "virtio-net-smoke")]
-    if !virtio_net_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+    if !net_ok {
         serial::write_line("WOLFOS_VIRTIO_NET_TEST_FAILED");
         halt_forever();
     }

@@ -588,6 +588,8 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
             elf, slot, table_frames, &frames[TABLE_FRAMES..FRAMES],
         ).unwrap_or_else(|_| fail("two_pt_independent_manifest"));
         let (tx, copied) = {
+            // Only the two-table flavor stages a refused probe first.
+            #[cfg(feature = "user-elf-two-pt-run-smoke")]
             let mut tx = tx;
             let mut destinations:
                 [crate::user_elf_page_tables::OwnedLeafPage<'_>; LOAD_LEAVES] =

@@ -12,7 +12,8 @@
 #[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
-#[cfg(not(test))]
+// The NVMe IOMMU proof uses the layout but not the remappable address.
+#[cfg(all(not(test), feature = "vtd-ir-smoke"))]
 use crate::msi_address;
 
 /// Invalidation Queue Head, Tail and Address registers.

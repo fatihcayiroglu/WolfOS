@@ -31,16 +31,24 @@
 // Shared with the MSI-X flavor, which does not use the polled proof itself.
 
 use core::sync::atomic::{Ordering, fence};
+// Only the polled session below maps the controller; the IOMMU and MSI-X
+// proofs bring their own.
+#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
 use limine::memmap::Entry;
 
+#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
     self as layout, Command, Completion, ControllerIdentity, LayoutError, NamespaceIdentity,
     PAGE_BYTES, QueuePair,
 };
-use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::pci::{PciAddress, config_read_u32};
+#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
-use crate::{pmm, serial};
+use crate::pmm;
+#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+use crate::serial;
 
 /// Register page and doorbell page; distinct from every other proof slot.
 pub(crate) const REGISTER_SLOT: u64 = 0x0000_4000_0018_0000;

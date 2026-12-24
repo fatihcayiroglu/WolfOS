@@ -288,12 +288,15 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
         let peer_bit = 1 << peer;
         if CLAIMED.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(43); }
         // Acquire of DETACHED establishes the peer's immutable frame.
-        let mut saved = unsafe { (*SAVED.0.get())[peer].assume_init_read() };
+        let saved = unsafe { (*SAVED.0.get())[peer].assume_init_read() };
         if !valid_frame(p, peer, &saved, cs, ss, false)
             || PHASE[peer].load(Ordering::Acquire) != 1
         { fail_ap(44); }
         install(p.guests[peer].frames[6]);
         if ACTIVE.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(45); }
+        // Only the timer flavor rewrites the frame before release.
+        #[cfg(feature = "ap-ring3-timer-migration-smoke")]
+        let mut saved = saved;
         #[cfg(feature = "ap-ring3-timer-migration-smoke")]
         if !timer::release_peer(p, peer, &mut saved) { fail_ap(64); }
         #[cfg(feature = "ap-ring3-fx-migration-smoke")]
