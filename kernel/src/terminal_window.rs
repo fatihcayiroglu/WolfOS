@@ -333,6 +333,7 @@ pub mod scene {
     ];
 
     /// The bytes the program reads.
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const READ: &[u8] = "İş çağıx\x7f\r".as_bytes();
     /// The screen after the session, composed incrementally.
     pub const FNV: u64 = 0xbbd8_6d71_ccf5_fa79;
