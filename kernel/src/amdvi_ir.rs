@@ -106,13 +106,17 @@ const _: () = assert!(AMDVI_MSI_ADDRESS & 0b100 == 0, "destination mode must be 
 
 // The one MSI address encoder (ADR-0202), shared with msi_layout,
 // hpet_timer_plan and the VT-d layouts.
-#[path = "msi_address.rs"]
 #[allow(dead_code)]
+#[cfg(test)]
+#[path = "msi_address.rs"]
 mod msi_address;
+#[cfg(not(test))]
+use crate::msi_address;
 /// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
 /// smoke uses it to show that such a message is dropped by the blocking
 /// table.
 #[allow(unused_imports)]
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub(crate) use msi_address::fixed_physical as compat_msi;
 /// QEMU reads the delivery mode from MSI data bits 10:8, which overlap
 /// the index; only fixed (0) and arbitrated (1) are remapped. WolfOS

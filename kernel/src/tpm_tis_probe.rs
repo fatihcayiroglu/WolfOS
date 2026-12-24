@@ -23,11 +23,17 @@ use crate::iommu_detect::{TableAllocator, aperture_is_not_ram, pat_uc_mapping_su
 pub const TPM_VIRTUAL_ADDRESS: u64 = 0x0000_4000_0030_0000;
 const PAGE_BYTES: u64 = 4096;
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_ACCESS: u64 = 0x00;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_INTF_CAPABILITY: u64 = 0x14;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_STS: u64 = 0x18;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_INTERFACE_ID: u64 = 0x30;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_DID_VID: u64 = 0xf00;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_RID: u64 = 0xf04;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +52,7 @@ pub enum ProbeError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub struct TisIdentity {
     pub access: u8,
     pub sts: u32,
@@ -61,6 +68,7 @@ pub struct TisIdentity {
 /// page-table writer and the slot is not shared.
 /// The caller must hold no mapper over the live page tables while it calls
 /// this (the rules of `crate::paging::live_mapper`); not compiler-checked.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn probe_locality0(hhdm: u64, entries: &[&Entry], base: u64) -> Result<TisIdentity, ProbeError> {
     with_locality0(hhdm, entries, base, false, |page| {
         let at = |offset: u64| page + offset;

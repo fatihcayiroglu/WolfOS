@@ -15,7 +15,6 @@
 //! User processes get read-only access here: `user_file_io` has no write
 //! call yet. Not connected to an interrupt gate or to boot.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::user_file_io::{
     Descriptor, FileTable, Routed, EACCES, EBADF, EBUSY, EFBIG, EINVAL, EIO, EMFILE,

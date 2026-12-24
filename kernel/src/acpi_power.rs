@@ -11,6 +11,7 @@
 //! byte scan, not an AML interpreter: a `_S5_` that looks like a `Name`
 //! of a package is taken as one.
 
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SDT_HEADER_LEN: usize = 36;
 
 /// FADT field offsets (ACPI 6.5 table 5.9).
@@ -39,14 +40,20 @@ pub const BOOT_ARCH_8042: u16 = 1 << 1;
 const BOOT_ARCH_8042_REVISION: u8 = 3;
 
 /// PM1 control register bits.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SCI_EN: u16 = 1 << 0;
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SLP_TYP_SHIFT: u16 = 10;
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SLP_TYP_MASK: u16 = 0b111 << SLP_TYP_SHIFT;
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SLP_EN: u16 = 1 << 13;
 
 /// Generic Address Structure address spaces.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SPACE_MEMORY: u8 = 0;
 pub const SPACE_IO: u8 = 1;
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub const SPACE_PCI_CONFIG: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +64,21 @@ pub enum PowerError {
     NoPm1a,
     /// A PM1 control block outside system I/O space, or wider than a port.
     UnsupportedPm1,
+    // Only the S5 and reset decoders return these; they are built for the
+    // power-off, reset and shell stages and the desktop.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NotDsdt,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoS5,
     /// `_S5` is not a package of small integers.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     BadS5,
     /// Two `_S5` declarations disagree.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     ConflictingS5,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoResetRegister,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     UnsupportedReset,
 }
 
@@ -91,6 +106,7 @@ impl Gas {
 
 /// Where to write a reset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub enum ResetTarget {
     Port(u16),
     Memory(u64),
@@ -194,6 +210,7 @@ impl Fadt {
     }
 
     /// Where and what to write to reset the machine.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     pub fn reset_target(&self) -> Result<(ResetTarget, u8), PowerError> {
         let (gas, value) = self.reset.ok_or(PowerError::NoResetRegister)?;
         // The reset register is one byte wide, at bit 0.
@@ -217,6 +234,7 @@ impl Fadt {
 /// The legacy PCI configuration mechanism (ports 0xcf8/0xcfc) for a
 /// reset register in PCI config space on bus 0: the address to write to
 /// 0xcf8, and the data port to write the byte to.
+#[cfg(any(test, feature = "acpi-reset-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn pci_config_byte(device: u8, function: u8, offset: u8) -> Option<(u32, u16)> {
     if device > 31 || function > 7 {
         return None;
@@ -250,12 +268,14 @@ pub fn cmos_index(register: u8) -> u8 {
 
 /// The sleep types the DSDT gives for S5, for PM1a and PM1b.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub struct SleepTypes {
     pub a: u8,
     pub b: u8,
 }
 
 /// One AML integer at `at`: (value, bytes used).
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 fn aml_integer(aml: &[u8], at: usize) -> Option<(u64, usize)> {
     Some(match *aml.get(at)? {
         0x00 => (0, 1),
@@ -268,6 +288,7 @@ fn aml_integer(aml: &[u8], at: usize) -> Option<(u64, usize)> {
 }
 
 /// The `PkgLength` at `at`: (length, bytes used).
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 fn pkg_length(aml: &[u8], at: usize) -> Option<(usize, usize)> {
     let lead = *aml.get(at)?;
     let follow = usize::from(lead >> 6);
@@ -283,6 +304,7 @@ fn pkg_length(aml: &[u8], at: usize) -> Option<(usize, usize)> {
 
 /// The package after `_S5_` at `name` (the index of `_`), if it is a
 /// `Name` declaration.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 fn s5_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, PowerError>> {
     // NameOp, optionally with a root prefix: `08 _S5_` or `08 5C _S5_`.
     let named = match name.checked_sub(1).map(|i| aml[i]) {
@@ -328,6 +350,7 @@ fn s5_at(aml: &[u8], name: usize) -> Option<Result<SleepTypes, PowerError>> {
 }
 
 /// Find the S5 sleep types in a whole DSDT (header included).
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn find_s5(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
     if dsdt.get(0..4) != Some(b"DSDT") {
         return Err(PowerError::NotDsdt);
@@ -353,12 +376,14 @@ pub fn find_s5(dsdt: &[u8]) -> Result<SleepTypes, PowerError> {
 /// The PM1 control word that enters a sleep state: `current` with its
 /// sleep type replaced and SLP_EN set. Everything else, SCI_EN included,
 /// is kept.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn sleep_command(current: u16, slp_typ: u8) -> u16 {
     (current & !(SLP_TYP_MASK | SLP_EN)) | (u16::from(slp_typ & 7) << SLP_TYP_SHIFT) | SLP_EN
 }
 
 /// Whether firmware must first be asked to hand ACPI to the OS: SCI_EN is
 /// clear and the FADT names an SMI command port and an enable value.
+#[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
 pub fn needs_acpi_enable(fadt: &Fadt, pm1a_value: u16) -> bool {
     pm1a_value & SCI_EN == 0 && fadt.smi_cmd != 0 && fadt.acpi_enable != 0
 }

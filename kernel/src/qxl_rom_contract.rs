@@ -19,7 +19,6 @@
 //! (producer: pixel pitch in mm truncated to integer mm), not refresh
 //! rates; they are carried as opaque data and never promoted to a
 //! verified timing by this parser.
-#![allow(dead_code)]
 
 pub const ROM_MAGIC: [u8; 4] = *b"QXRO";
 /// Bytes through the `modes_offset` field: the minimum header prefix
@@ -99,11 +98,13 @@ impl QxlModesInfo {
     pub fn len(&self) -> usize {
         self.len
     }
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
     /// The mode the ROM says is current, resolved by array index (the
     /// producer's `rom->mode` is an index, while mode `id`s may gap).
+    #[cfg(test)]
     pub fn current_mode(&self) -> Option<QxlModeInfo> {
         self.modes[..self.len]
             .get(self.current_mode_index as usize)

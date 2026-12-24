@@ -157,6 +157,7 @@ impl<const COLS: usize, const ROWS: usize> TerminalWindow<COLS, ROWS> {
         &self.term
     }
 
+    #[cfg(any(test, wolfos_desktop))]
     pub fn keymap(&mut self) -> &mut Keymap {
         &mut self.keys
     }
@@ -305,6 +306,7 @@ pub mod scene {
     const ANSWER: &[u8] = b"merhaba, d\xc3\xbcnya\r\n";
 
     /// Turkish Q: "İş çağı", a stray "x" rubbed out, then Enter.
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     const TYPED: [(u32, bool); 22] = [
         (SHIFT, true),
         (0x34, true),
@@ -331,12 +333,16 @@ pub mod scene {
     ];
 
     /// The bytes the program reads.
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     pub const READ: &[u8] = "İş çağıx\x7f\r".as_bytes();
     /// The screen after the session, composed incrementally.
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     pub const FNV: u64 = 0xbbd8_6d71_ccf5_fa79;
     /// Pixels written by every incremental repaint together, the first
     /// full one included.
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     pub const WRITTEN: u64 = 148_600;
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     pub const REPAINTS: u32 = 13;
 
     #[derive(Debug)]
@@ -467,7 +473,7 @@ pub mod scene {
         }
 
         /// Move the pointer to `(x, y)`, repainting whatever that changes.
-        #[allow(dead_code)]
+        #[cfg(any(test, feature = "usb-desktop-pointer-smoke", wolfos_desktop))]
         pub fn pointer_to(&mut self, x: i32, y: i32, screen: &mut [u32]) -> Result<(), SceneError> {
             self.router
                 .handle(&mut self.desktop, Event::PointerTo { x, y })?;
@@ -478,7 +484,7 @@ pub mod scene {
         /// Press or release pointer button `button` (0 is the primary) where
         /// the pointer is, repainting whatever that changes: a press on a
         /// window raises and focuses it.
-        #[allow(dead_code)]
+        #[cfg(any(test, feature = "usb-desktop-pointer-smoke", wolfos_desktop))]
         pub fn button(&mut self, button: u8, down: bool, screen: &mut [u32]) -> Result<(), SceneError> {
             self.router
                 .handle(&mut self.desktop, Event::Button { button, down })?;
@@ -487,13 +493,12 @@ pub mod scene {
         }
 
         /// The window that keys go to.
-        #[allow(dead_code)]
         pub fn focused(&self) -> Option<u32> {
             self.desktop.focused()
         }
 
         /// Incremental repaints so far.
-        #[allow(dead_code)]
+        #[cfg(any(test, feature = "usb-desktop-pointer-smoke", wolfos_desktop))]
         pub fn repaints(&self) -> u32 {
             self.repaints
         }
@@ -587,6 +592,7 @@ pub mod scene {
     }
 
     /// Play the scripted session. `screen` is WIDTH x HEIGHT with no padding.
+    #[cfg(any(test, feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop))]
     pub fn play(
         screen: &mut [u32],
         panel: &mut [u32],

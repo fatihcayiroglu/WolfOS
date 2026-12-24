@@ -97,6 +97,7 @@ impl<const N: usize, const CAP: usize> RamFs<N, CAP> {
         Ok(node)
     }
     /// Canonical path of a live generation-checked file, for security policy.
+    #[cfg(any(test, feature = "user-file-io-smoke"))]
     pub fn name(&self, id: FileId) -> Result<&str, FsError> {
         let node = self.get(id)?;
         // Node names only enter through strict ASCII path validation.

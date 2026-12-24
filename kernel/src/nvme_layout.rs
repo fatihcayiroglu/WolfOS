@@ -6,12 +6,12 @@
 //! registers (section 3.1), submission and completion queue entries
 //! (sections 4.2 and 4.6), and the Identify data structures (section 5.17).
 
-#![allow(dead_code)]
 
 /// Controller register offsets inside BAR0.
 pub const REG_CAP: usize = 0x00;
 pub const REG_VS: usize = 0x08;
 pub const REG_INTMS: usize = 0x0c;
+#[cfg(test)]
 pub const REG_INTMC: usize = 0x10;
 pub const REG_CC: usize = 0x14;
 pub const REG_CSTS: usize = 0x1c;
@@ -43,7 +43,21 @@ pub const ADMIN_DELETE_IO_CQ: u8 = 0x04;
 pub const ADMIN_CREATE_IO_CQ: u8 = 0x05;
 pub const ADMIN_IDENTIFY: u8 = 0x06;
 /// NVM command set opcodes.
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 pub const NVM_FLUSH: u8 = 0x00;
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 pub const NVM_WRITE: u8 = 0x01;
 pub const NVM_READ: u8 = 0x02;
 
@@ -51,6 +65,12 @@ pub const CNS_NAMESPACE: u32 = 0x00;
 pub const CNS_CONTROLLER: u32 = 0x01;
 
 /// Generic command status: LBA Out of Range (status code type 0).
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub const STATUS_LBA_OUT_OF_RANGE: u16 = 0x80;
 
 pub const PAGE_BYTES: usize = 4096;
@@ -184,14 +204,17 @@ impl Command {
         self
     }
 
+    #[cfg(test)]
     pub const fn opcode(self) -> u8 {
         self.0[0] as u8
     }
 
+    #[cfg(test)]
     pub const fn cid(self) -> u16 {
         (self.0[0] >> 16) as u16
     }
 
+    #[cfg(test)]
     pub fn bytes(self) -> [u8; SQ_ENTRY_BYTES] {
         let mut bytes = [0u8; SQ_ENTRY_BYTES];
         for (chunk, dword) in bytes.chunks_exact_mut(4).zip(self.0) {
@@ -252,6 +275,13 @@ pub const fn transfer(
         .with(12, blocks - 1)
 }
 
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 pub const fn flush(cid: u16, nsid: u32) -> Command {
     Command::new(NVM_FLUSH, cid, nsid, 0)
 }
@@ -425,6 +455,7 @@ pub fn parse_controller(data: &[u8; PAGE_BYTES]) -> Result<ControllerIdentity, L
 
 impl ControllerIdentity {
     /// Largest transfer in bytes with 4 KiB pages, or None when unlimited.
+    #[cfg(test)]
     pub fn max_transfer_bytes(&self) -> Option<u64> {
         (self.mdts != 0).then(|| {
             (PAGE_BYTES as u64)
@@ -481,6 +512,7 @@ impl NamespaceIdentity {
 
 /// Printable ASCII of an Identify text field without trailing spaces;
 /// anything else, and '"', becomes '?' so the field can be quoted.
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
     let mut end = field.len();
     while end > 0 && matches!(field[end - 1], b' ' | 0) {
@@ -504,6 +536,12 @@ pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
 /// The 4 KiB test pattern for page `seed`: a 16-byte tag, the seed as a
 /// little-endian u64, then bytes from a 32-bit xorshift stream. The host
 /// validator writes and checks the same pattern in the disk image.
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
     out[..16].copy_from_slice(tag);
     out[16..24].copy_from_slice(&seed.to_le_bytes());
@@ -519,8 +557,26 @@ pub fn pattern(tag: &[u8; 16], seed: u64, out: &mut [u8; PAGE_BYTES]) {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub const TAG_FIRST: &[u8; 16] = b"WOLFOS-NVME-HEAD";
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub const TAG_LAST: &[u8; 16] = b"WOLFOS-NVME-TAIL";
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub const TAG_WRITE: &[u8; 16] = b"WOLFOS-NVME-WROT";
 
 #[cfg(test)]

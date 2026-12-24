@@ -2,10 +2,38 @@
 //! This does not assert reversible display state without independent host
 //! before/after QMP PPM pixel comparison.
 pub const CMD_SET_SCANOUT:u32=0x0103;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const CMD_RESOURCE_FLUSH:u32=0x0104;
 pub const REQUEST_BYTES:usize=48;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const WIDTH:u32=64;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const HEIGHT:u32=64;
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub const SCANOUT_ID:u32=0;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{NoTransferAck,NoSetAck,NoFlushAck,InvalidResource,InvalidFence,
@@ -27,6 +55,13 @@ pub fn unique_fences<const N:usize>(f:[u64;N])->Result<(),Error>{
     }
     Ok(())
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn set(resource:u32,transfer_ack:bool,x:u32,y:u32,w:u32,h:u32,
            fence:u64)->Result<Request,Error>{
     if !transfer_ack{return Err(Error::NoTransferAck);}
@@ -39,6 +74,13 @@ pub fn set(resource:u32,transfer_ack:bool,x:u32,y:u32,w:u32,h:u32,
     b[44..48].copy_from_slice(&resource.to_le_bytes());
     Ok(Request{bytes:b,fence})
 }
+#[cfg(any(
+    test,
+    all(
+        feature = "qemu-virtio-gpu-scanout-live-smoke",
+        not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"),
+    ),
+))]
 pub fn flush(resource:u32,set_ack:bool,x:u32,y:u32,w:u32,h:u32,
              fence:u64)->Result<Request,Error>{
     if !set_ack{return Err(Error::NoSetAck);}

@@ -11,9 +11,13 @@
 use crate::elf64_page_image::{
     audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE,
 };
-use crate::elf64_preflight::ImagePlan;
 use crate::user_vm_layout::ENTRY_COUNT;
-use crate::user_vm_multi::{self, ElfBindingError, UserPage, TABLE_FRAMES};
+use crate::user_vm_multi::{ElfBindingError, UserPage};
+// Only the shadow-VM proof binds a whole image plan.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::elf64_preflight::ImagePlan;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::user_vm_multi::{self, TABLE_FRAMES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
@@ -37,6 +41,7 @@ pub struct BackingPage<'a> {
 /// (including full BSS leaves), and the distinct, entirely zeroed user stack.
 /// Missing/extra/duplicate/wrong-frame backing entries are rejected even when
 /// individual page contents are valid. Never mutates any supplied memory.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_staged_image(
     image: &[u8],
     stack_virtual: u64,
@@ -112,6 +117,7 @@ pub enum TwoPtAdmissionError {
 /// frames before accepting any HHDM/PMM provenance claim. After an optional
 /// high-half graft the PML4 differs by design; this entire strict check
 /// must be rerun on a new ungrafted root, not on a live CR3.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_two_pt_staged_image(
     image: &[u8],
     tables: [u64; crate::user_vm_two_pt::TABLE_FRAMES],

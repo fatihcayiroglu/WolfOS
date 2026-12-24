@@ -8,7 +8,6 @@
 //! `pci_regs.h` and QEMU's `hw-pci-pci.h`; no code is copied. The
 //! virtio-gpu files keep their own reader; this one serves other devices.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// `PCI_VENDOR_ID_REDHAT_QUMRANET`.
 pub const VENDOR: u16 = 0x1af4;
@@ -39,12 +38,14 @@ pub mod common {
     pub const DEVICE_FEATURE: usize = 4;
     pub const DRIVER_FEATURE_SELECT: usize = 8;
     pub const DRIVER_FEATURE: usize = 12;
+    #[cfg(any(test, feature = "virtio-net-msix-smoke"))]
     pub const MSIX_CONFIG: usize = 16;
     pub const NUM_QUEUES: usize = 18;
     pub const DEVICE_STATUS: usize = 20;
     pub const CONFIG_GENERATION: usize = 21;
     pub const QUEUE_SELECT: usize = 22;
     pub const QUEUE_SIZE: usize = 24;
+    #[cfg(any(test, feature = "virtio-net-msix-smoke"))]
     pub const QUEUE_MSIX_VECTOR: usize = 26;
     pub const QUEUE_ENABLE: usize = 28;
     pub const QUEUE_NOTIFY_OFF: usize = 30;
@@ -77,6 +78,7 @@ pub mod feature {
 }
 
 /// `VIRTIO_MSI_NO_VECTOR`: no MSI-X vector.
+#[cfg(any(test, feature = "virtio-net-msix-smoke"))]
 pub const NO_VECTOR: u16 = 0xffff;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

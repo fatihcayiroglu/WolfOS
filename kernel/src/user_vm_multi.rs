@@ -9,14 +9,22 @@
 //! ALL 2048 entries, including every unused PT leaf and the high half.
 //! This is not a general multi-PT VMM, a runnable CR3, or Ring 3 execution.
 
-use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
+use crate::elf64_preflight::ElfError;
+// Only the shadow-VM proof builds and audits the tables here; the ELF run
+// flavors use the binding types alone.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::elf64_preflight::{preflight, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::elf64_page_image::{audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE};
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::user_vm_layout::{
     indices, Indices, ENTRY_COUNT, NX, PRESENT, USER, WRITABLE,
 };
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub const MAX_PAGES: usize = 4;
 pub const TABLE_FRAMES: usize = 4;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 const PHYS_END: u64 = 1 << 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,10 +48,12 @@ pub enum MultiError {
     MismatchedLayout,
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn physical_ok(p: u64) -> bool {
     p != 0 && p & (PAGE_BYTES - 1) == 0 && p < PHYS_END
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn validate(
     tables: &[u64; TABLE_FRAMES],
     pages: &[UserPage],
@@ -88,16 +98,19 @@ fn validate(
     Ok((first.expect("nonempty validated pages"), any_writable))
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn parent_flags(any_writable: bool) -> u64 {
     PRESENT | USER | if any_writable { WRITABLE } else { 0 }
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn leaf_flags(page: &UserPage) -> u64 {
     PRESENT | USER
         | if page.writable { WRITABLE } else { 0 }
         | if page.executable { 0 } else { NX }
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn expected(table: usize, index: usize, indices: Indices,
     tables: &[u64; TABLE_FRAMES], pages: &[UserPage], writable: bool,
 ) -> u64 {
@@ -133,6 +146,7 @@ pub enum ElfBindingError {
 /// No table writes, PMM allocations, HHDM copies or CR3 changes.
 /// The caller must map/pin exactly the audited frames and recheck source
 /// bytes before hardware execution.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn validate_elf_bindings(
     image: &[u8],
     stack_page: u64,
@@ -196,6 +210,7 @@ pub fn validate_elf_bindings(
 ///
 /// This is an offline audit of a disconnected root. The hardware CR3,
 /// actual frame contents and loader-byte immutability remain caller-owned.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_elf_bindings(
     image: &[u8],
     stack_page: u64,
@@ -216,6 +231,7 @@ pub fn audit_elf_bindings(
 /// actual shadow PTE bytes, exact source-derived LOAD page coverage, exact
 /// owned PMM page contents, and zeroed one-page user stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub enum ReadyImageError {
     Mappings(ElfBindingError),
     MissingOrUnexpectedLoadPage,
@@ -229,6 +245,7 @@ pub enum ReadyImageError {
 /// The trustworthy caller must serialize/pin original ELF bytes, all owned
 /// PMM frames and the four shadow tables during the audit. A successful
 /// result does NOT authorize a dynamic scheduler or hardware IRET by itself.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_ready_elf_image<const N: usize>(
     image: &[u8],
     stack_page: u64,
@@ -275,6 +292,7 @@ pub fn audit_ready_elf_image<const N: usize>(
 /// Install a fixed set of pages in an EMPTY 4-level shadow hierarchy.
 /// Parent W bit is set if any leaf needs write permission; individual
 /// RX code leaves remain read-only by their *leaf* PTE. No W+X allowed.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn populate(
     pml4: &mut [u64; ENTRY_COUNT],
     pdpt: &mut [u64; ENTRY_COUNT],
@@ -302,6 +320,7 @@ pub fn populate(
 
 /// Fail closed when ANY entry is different, even an unmapped hidden alias.
 /// The audit is intentional O(4*512*MAX_PAGES), bounded at compile time.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit(
     pml4: &[u64; ENTRY_COUNT],
     pdpt: &[u64; ENTRY_COUNT],

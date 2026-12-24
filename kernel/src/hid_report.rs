@@ -11,7 +11,6 @@
 //! keyboard's descriptor really describes the boot keyboard report the
 //! driver reads under the boot protocol, and how to find and decode the
 //! buttons, X, Y and wheel of a pointer.
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// The most Input fields one descriptor may describe.
 pub const MAX_FIELDS: usize = 32;
@@ -28,6 +27,7 @@ pub const MAX_REPORT_BITS: u32 = 64 * 8;
 
 pub const PAGE_GENERIC_DESKTOP: u16 = 0x01;
 pub const PAGE_KEYBOARD: u16 = 0x07;
+#[cfg(test)]
 pub const PAGE_LED: u16 = 0x08;
 pub const PAGE_BUTTON: u16 = 0x09;
 

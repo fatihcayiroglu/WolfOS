@@ -13,11 +13,13 @@
 use crate::elf64_preflight::{PAGE_BYTES, USER_END, USER_MIN};
 
 pub const ENTRY_COUNT: usize = 512;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub const FRAME_COUNT: usize = 5;
 pub const PRESENT: u64 = 1;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 pub const NX: u64 = 1 << 63;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 const PHYSICAL_END: u64 = 1 << 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub fn indices(va: u64) -> Result<Indices, RootError> {
     })
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn check_frames(frames: [u64; FRAME_COUNT]) -> Result<(), RootError> {
     for (at, frame) in frames.iter().copied().enumerate() {
         if frame == 0 || frame % PAGE_BYTES != 0 || frame >= PHYSICAL_END {
@@ -63,6 +66,7 @@ fn check_frames(frames: [u64; FRAME_COUNT]) -> Result<(), RootError> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn entries(frames: [u64; FRAME_COUNT], write: bool, exec: bool) -> [u64; 4] {
     let parent = PRESENT | USER | if write { WRITABLE } else { 0 };
     [
@@ -73,6 +77,7 @@ fn entries(frames: [u64; FRAME_COUNT], write: bool, exec: bool) -> [u64; 4] {
     ]
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn only_entry(table: &[u64; ENTRY_COUNT], at: usize, value: u64) -> bool {
     table.iter().enumerate().all(|(i, found)|
         *found == if i == at { value } else { 0 })
@@ -84,6 +89,7 @@ fn only_entry(table: &[u64; ENTRY_COUNT], at: usize, value: u64) -> bool {
 /// Caller MUST provide five PMM-owned physical frames, all distinct, HHDM
 /// mapped, and four zero-initialized table arrays corresponding exactly to
 /// frames[0..4]. Code pages use R+X; data pages R+W+NX. W+X is forbidden.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn populate_one(
     root: &mut [u64; ENTRY_COUNT],
     pdpt: &mut [u64; ENTRY_COUNT],
@@ -116,6 +122,7 @@ pub fn populate_one(
 /// every non-path leaf and all high-half kernel slots must be empty.
 /// Rejects unexpected global, large-page, supervisor, permission, and
 /// alternate physical-frame aliases by requiring exact entries.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_one(
     root: &[u64; ENTRY_COUNT],
     pdpt: &[u64; ENTRY_COUNT],

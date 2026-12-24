@@ -20,7 +20,6 @@
 //! lowest connector index, deterministically. Extended/mirrored layout
 //! policy, scaling and hotplug hardware events remain future stages:
 //! the live driver feeds generations through attach/detach.
-#![allow(dead_code)]
 
 use crate::display_mode_catalog::{
     CatalogError, ModeCatalog, ModeChangePlan, ModeEntry,

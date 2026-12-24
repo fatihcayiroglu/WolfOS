@@ -5,7 +5,6 @@
 //! No allocation. A line that does not fit the buffer, or that holds
 //! non-ASCII or control characters, is an error: text is never cut or
 //! rewritten silently.
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// Collects `fmt` output and hands each finished line, with its prefix and
 /// newline, to `emit`. A line longer than the buffer, or non-ASCII or

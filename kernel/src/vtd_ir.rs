@@ -330,9 +330,13 @@ pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
     (msi_address::remappable(index), 0)
 }
 
-#[path = "msi_address.rs"]
 #[allow(dead_code)]
+#[cfg(test)]
+#[path = "msi_address.rs"]
 mod msi_address;
+// Only the remapped-MSI encoder above uses it.
+#[cfg(all(not(test), feature = "qemu-iommu-smoke"))]
+use crate::msi_address;
 
 /// IQA value for a 128-bit-descriptor queue of `2^(qs + 8)` entries
 /// at `queue`. The queue must be aligned to its size (at least

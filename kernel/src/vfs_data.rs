@@ -23,7 +23,6 @@
 //! reach it through `data_file_io.rs`, which routes `/data/` beside
 //! `vfs::Vfs`. Not in boot.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(not(test))]
 use crate::wolffs::{self, Volume};
@@ -35,6 +34,7 @@ use wolffs::Volume;
 pub use crate::wolffs::Disk;
 #[cfg(test)]
 pub use wolffs::Disk;
+#[cfg(test)]
 pub type FsError = wolffs::Error;
 
 pub const PREFIX: &str = "/data/";
@@ -172,6 +172,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
 
     /// Read the disk again after `Fs(Remount)`. Open descriptors keep their
     /// copies; the next `sync` of a dirty one stores it again.
+    #[cfg(test)]
     pub fn remount(&mut self, dev: &mut impl Disk) -> Result<u64, DataError> {
         let size = dev.block_size().min(SCRATCH);
         Volume::mount_into(&mut self.volume, dev, &mut self.scratch[..size])?;
@@ -277,6 +278,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
 
     /// The path a live descriptor of `pid` has open, `/data/NAME`, for a
     /// policy check on every read.
+    #[cfg(test)]
     pub fn descriptor_path(&self, pid: u64, token: Descriptor) -> Result<&str, DataError> {
         let slot = self.check(pid, token)?;
         Ok(self.open[slot].path())
@@ -286,6 +288,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
         Ok(self.open[self.check(pid, token)?].len)
     }
 
+    #[cfg(test)]
     pub fn tell(&self, pid: u64, token: Descriptor) -> Result<usize, DataError> {
         Ok(self.open[self.check(pid, token)?].cursor)
     }
@@ -328,6 +331,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
     }
 
     /// Cut the copy to `len` bytes.
+    #[cfg(test)]
     pub fn truncate(&mut self, pid: u64, token: Descriptor, len: usize) -> Result<(), DataError> {
         let slot = self.check(pid, token)?;
         let open = &mut self.open[slot];
@@ -375,6 +379,7 @@ impl<const OPEN: usize, const CAP: usize> DataMount<OPEN, CAP> {
     }
 
     /// Release the descriptor and drop any unsynced change.
+    #[cfg(test)]
     pub fn discard(&mut self, pid: u64, token: Descriptor) -> Result<bool, DataError> {
         let slot = self.check(pid, token)?;
         let dirty = self.open[slot].dirty;

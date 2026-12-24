@@ -6,7 +6,9 @@ pub const LVT_TIMER_OFFSET: usize = 0x320;
 pub const INITIAL_COUNT_OFFSET: usize = 0x380;
 pub const CURRENT_COUNT_OFFSET: usize = 0x390;
 pub const DIVIDE_CONFIG_OFFSET: usize = 0x3e0;
+#[cfg(test)]
 pub const APIC_REGISTER_BYTES: usize = 4;
+#[cfg(test)]
 pub const APIC_PAGE_BYTES: usize = 4096;
 
 pub const LVT_VECTOR_MASK: u32 = 0xff;
@@ -93,6 +95,7 @@ pub fn encode_divisor(divisor: u32) -> Result<u32, TimerError> {
     Ok(code)
 }
 
+#[cfg(test)]
 pub fn decode_divisor(raw: u32) -> Result<u32, TimerError> {
     if raw & !0b1011 != 0 {
         return Err(TimerError::ReservedBits);

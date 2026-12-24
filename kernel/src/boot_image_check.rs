@@ -24,7 +24,6 @@
 //!
 //! No allocation and no I/O: the caller reads the image and feeds it to
 //! `Measure` in whatever chunks it reads.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_slots.rs"]
@@ -223,6 +222,7 @@ pub struct SignatureCheck<'a> {
 
 impl<'a> SignatureCheck<'a> {
     /// The production check: only provisioned keys.
+    #[cfg(test)]
     pub fn trusted(a: Option<SlotEvidence>, b: Option<SlotEvidence>) -> SignatureCheck<'static> {
         SignatureCheck {
             keys: &TRUSTED_IMAGE_KEYS,

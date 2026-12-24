@@ -17,7 +17,6 @@
 //! - Depth test, depth write, winding cull and a scissor rectangle.
 //! - Everything is validated before the first pixel is written: a rejected
 //!   draw leaves both buffers unchanged.
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// Fractional bits of a vertex coordinate (1/16 pixel).
 pub const SUBPIXEL_BITS: u32 = 4;
@@ -41,6 +40,14 @@ pub struct Vertex {
 
 impl Vertex {
     /// Vertex at a whole-pixel corner position (not a pixel centre).
+    #[cfg(any(
+        test,
+        feature = "ps2-desktop-terminal-smoke",
+        feature = "qemu-stdvga-compositor-smoke",
+        feature = "qemu-stdvga-desktop-terminal-smoke",
+        feature = "usb-desktop-terminal-smoke",
+        wolfos_desktop,
+    ))]
     pub const fn at(x: i32, y: i32, z: u16, color: u32) -> Self {
         Self {
             x: x << SUBPIXEL_BITS,
@@ -100,6 +107,14 @@ pub enum Blend {
 
 /// Wrap mode for texture coordinates outside the texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub enum Wrap {
     Clamp,
     #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
@@ -107,13 +122,45 @@ pub enum Wrap {
 }
 
 /// Fractional bits of a texture coordinate (1/256 texel).
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub const UV_BITS: u32 = 8;
 /// Largest texture coordinate magnitude, in texels.
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub const MAX_TEXELS: u32 = 1 << 16;
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 const MAX_UV: i32 = (MAX_TEXELS as i32) << UV_BITS;
 
 /// 0xAARRGGBB texels, rows packed, nearest-texel sampling.
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub struct Texture<'a> {
     pub width: u32,
     pub height: u32,
@@ -121,7 +168,23 @@ pub struct Texture<'a> {
     pub wrap: Wrap,
 }
 
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 impl Texture<'_> {
+    #[cfg(any(
+        test,
+        feature = "ps2-desktop-terminal-smoke",
+        feature = "qemu-stdvga-compositor-smoke",
+        feature = "qemu-stdvga-desktop-terminal-smoke",
+        feature = "usb-desktop-terminal-smoke",
+        wolfos_desktop,
+    ))]
     fn valid(&self) -> bool {
         self.width > 0
             && self.height > 0
@@ -131,6 +194,14 @@ impl Texture<'_> {
     }
 
     /// The texel whose square holds `(u, v)`, in 1/256 texel units.
+    #[cfg(any(
+        test,
+        feature = "ps2-desktop-terminal-smoke",
+        feature = "qemu-stdvga-compositor-smoke",
+        feature = "qemu-stdvga-desktop-terminal-smoke",
+        feature = "usb-desktop-terminal-smoke",
+        wolfos_desktop,
+    ))]
     fn sample(&self, u: i64, v: i64) -> u32 {
         let pick = |t: i64, size: u32| {
             let texel = t.div_euclid(1 << UV_BITS);
@@ -152,6 +223,14 @@ pub fn div255(t: u32) -> u32 {
 }
 
 /// Multiply two colours channel by channel, as if each were in 0..=1.
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn modulate(a: u32, b: u32) -> u32 {
     let mut out = 0;
     for shift in [0, 8, 16, 24] {
@@ -363,6 +442,13 @@ fn visit(
 /// Every pixel of one triangle, with interpolated depth and colour, before
 /// any depth test. For callers that do their own blending, and for tests.
 #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn fragments(
     width: u32,
     height: u32,
@@ -415,6 +501,14 @@ pub fn draw(
 /// multiplied by the vertex colour, so white vertices show the texture
 /// as is. Interpolation is affine (no perspective). As with `draw`,
 /// everything is checked before the first write.
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-compositor-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn draw_textured(
     surface: &mut Surface<'_>,
     state: &State,
@@ -460,6 +554,13 @@ pub fn draw_textured(
 /// The texel is multiplied by the vertex colour as there; colour and
 /// depth stay screen-space linear, as in `draw`.
 #[cfg(any(test, feature = "qemu-stdvga-raster-smoke"))]
+#[cfg(any(
+    test,
+    feature = "ps2-desktop-terminal-smoke",
+    feature = "qemu-stdvga-desktop-terminal-smoke",
+    feature = "usb-desktop-terminal-smoke",
+    wolfos_desktop,
+))]
 pub fn draw_textured_perspective(
     surface: &mut Surface<'_>,
     state: &State,

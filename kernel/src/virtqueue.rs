@@ -18,7 +18,6 @@
 //! Ring memory is reached only through `Memory`, so the kernel can read the
 //! device's writes with volatile accesses while host tests use plain bytes.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -175,6 +174,7 @@ impl Queue {
         self.layout.size - self.free_count
     }
 
+    #[cfg(test)]
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }

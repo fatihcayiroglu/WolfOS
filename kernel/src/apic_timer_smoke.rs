@@ -139,6 +139,12 @@ static PROBE_MISMATCH: AtomicU64 = AtomicU64::new(0);
 
 /// IRQ-published BSP epoch; read by a worker with IRQs enabled.
 /// No timer frequency or wall-clock accuracy is implied.
+#[cfg(any(
+    test,
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+))]
 pub fn ticks() -> u64 { TICKS.load(Ordering::Relaxed) }
 
 struct TableAllocator;

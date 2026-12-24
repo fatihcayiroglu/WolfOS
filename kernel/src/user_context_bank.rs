@@ -30,7 +30,10 @@ mod standalone_table;
 #[cfg(test)]
 use standalone_table::{ProcessTable, GuardedBatchError};
 #[cfg(not(test))]
-use crate::process_table::{ProcessTable, GuardedBatchError};
+use crate::process_table::ProcessTable;
+// Only the process-table proof batches guarded admissions.
+#[cfg(all(not(test), feature = "process-table-smoke"))]
+use crate::process_table::GuardedBatchError;
 #[cfg(test)]
 #[path = "ring3_runqueue.rs"]
 mod standalone_runqueue;
@@ -51,6 +54,7 @@ use crate::process_lifecycle::ProcessState;
 // policy module remains independently rustc --test-able across QEMU flavors.
 #[path = "elf64_preflight.rs"]
 mod elf_preflight_for_admission;
+#[cfg(any(test, feature = "process-table-smoke"))]
 use elf_preflight_for_admission::ElfError;
 // Only `admit_elf_batch` validates images: the same gates as it.
 #[cfg(any(
@@ -71,6 +75,7 @@ use elf_preflight_for_admission::{preflight as validate_elf, PAGE_BYTES};
 /// No PID, PMM lease or saved IRET frame is published if the ELF-to-frame
 /// validation fails, even for a late member of a multi-process batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "process-table-smoke"))]
 pub enum ElfAdmissionError {
     Image { index: usize, reason: ElfError },
     EntryMismatch { index: usize },

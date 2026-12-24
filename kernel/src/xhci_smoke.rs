@@ -1627,7 +1627,6 @@ fn configure_hid(
             let _ = (&session, press_length, release_length, requests);
             desktop::run(controller, port.port, slot, index, dci, &mut ring, length);
         }
-        #[allow(unreachable_code)]
         serial::write_fmt(format_args!(
             "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={} vector={:#x}\n",
             port.port, slot, dci, VECTOR
@@ -1864,7 +1863,6 @@ impl KeyboardService<'_, '_> {
             self.requeue |= self.reports < desktop::MAX_REPORTS;
             return Ok(());
         }
-        #[allow(unreachable_code)]
         let mut enter = false;
         match self.decoder.feed(report.modifiers, report.keys) {
             Outcome::RollOver => self.rollovers += 1,

@@ -369,6 +369,7 @@ impl Keymap {
         self.layout
     }
 
+    #[cfg(any(test, wolfos_desktop))]
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
         self.dead = None;

@@ -1095,8 +1095,12 @@ fn hex(bytes: [u8; 6]) -> [u8; 17] {
 }
 
 /// BSP only, interrupts disabled, after the APs park.
-#[cfg_attr(not(feature = "virtio-net-msix-smoke"), allow(unused_variables))]
-pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
+pub fn verify(
+    // Only the MSI-X flavor routes vectors to the BSP.
+    #[cfg(feature = "virtio-net-msix-smoke")] bsp_lapic_id: u32,
+    hhdm: u64,
+    entries: &[&Entry],
+) -> bool {
     x86_64::instructions::interrupts::disable();
     if !hpet_clock::init(hhdm, entries) {
         return fail("network_hpet");

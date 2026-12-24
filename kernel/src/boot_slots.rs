@@ -35,7 +35,6 @@
 //! is not authentication.
 //!
 //! No allocation, no I/O; the caller reads and writes the copies.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub const RECORD_BYTES: usize = 128;
 pub const DEFAULT_TRIES: u8 = 3;
@@ -114,6 +113,7 @@ pub struct Record {
 impl Record {
     /// A first install: `manifest` in slot A, already Good, floor at its
     /// version.
+    #[cfg(test)]
     pub fn install(manifest: Manifest) -> Record {
         Record {
             generation: 0,
@@ -172,12 +172,17 @@ pub enum Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyError {
+    // Only staging and confirming an update return these; no stage does
+    // either yet.
     /// The version is below the anti-rollback floor.
+    #[cfg(test)]
     Rollback,
     /// The active slot is unconfirmed: it may still need the other slot as
     /// its fallback.
+    #[cfg(test)]
     ActiveUnconfirmed,
     /// Only the active, Pending slot can be confirmed.
+    #[cfg(test)]
     NotPendingActive,
     GenerationExhausted,
 }
@@ -261,6 +266,7 @@ pub fn decide(record: &Record, check: &impl ImageCheck) -> Decision {
 /// Before the inactive slot's image is overwritten: record it as Empty,
 /// so no record ever names an image that is half written. Write this
 /// record, then the image, then the one from `stage`.
+#[cfg(test)]
 pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
     if record.slot(record.active).state != SlotState::Good {
         return Err(PolicyError::ActiveUnconfirmed);
@@ -271,6 +277,7 @@ pub fn clear_inactive(record: &Record) -> Result<Record, PolicyError> {
 }
 
 /// Stage `manifest` into the inactive slot as the next system to start.
+#[cfg(test)]
 pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError> {
     if manifest.version < record.floor {
         return Err(PolicyError::Rollback);
@@ -291,6 +298,7 @@ pub fn stage(record: &Record, manifest: Manifest) -> Result<Record, PolicyError>
 }
 
 /// The running system, started from `slot`, has proven itself.
+#[cfg(test)]
 pub fn confirm(record: &Record, slot: Slot) -> Result<Record, PolicyError> {
     if slot != record.active || !matches!(record.slot(slot).state, SlotState::Pending { .. }) {
         return Err(PolicyError::NotPendingActive);

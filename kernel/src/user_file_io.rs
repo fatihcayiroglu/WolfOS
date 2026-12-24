@@ -35,7 +35,9 @@ pub const EFAULT: i64 = -14;
 pub const EBUSY: i64 = -16;
 pub const EINVAL: i64 = -22;
 pub const EMFILE: i64 = -24;
+#[cfg(test)]
 pub const EFBIG: i64 = -27;
+#[cfg(test)]
 pub const ENODEV: i64 = -19;
 
 /// A PID-owned descriptor table that user file calls can reach.
@@ -95,6 +97,7 @@ impl<const FILES: usize, const CAP: usize> FileTable for Vfs<FILES, CAP> {
 /// Two tables behind one handle space: paths that start with `prefix` go
 /// to `mount`, every other path to `root`. `mount`'s slots are numbered
 /// after `root`'s, so a handle always reaches the table that opened it.
+#[cfg(test)]
 pub struct Routed<'a, R: ?Sized, M: ?Sized> {
     pub root: &'a mut R,
     pub mount: &'a mut M,
@@ -102,7 +105,9 @@ pub struct Routed<'a, R: ?Sized, M: ?Sized> {
     pub prefix: &'static str,
 }
 
+#[cfg(test)]
 impl<R: FileTable + ?Sized, M: FileTable + ?Sized> Routed<'_, R, M> {
+    #[cfg(test)]
     fn split(fd: Descriptor) -> Result<(bool, Descriptor), i64> {
         if fd.slot < R::SLOTS {
             Ok((false, fd))
@@ -114,6 +119,7 @@ impl<R: FileTable + ?Sized, M: FileTable + ?Sized> Routed<'_, R, M> {
     }
 }
 
+#[cfg(test)]
 impl<R: FileTable + ?Sized, M: FileTable + ?Sized> FileTable for Routed<'_, R, M> {
     const SLOTS: usize = R::SLOTS + M::SLOTS;
     fn open_read(&mut self, pid: u64, path: &str) -> Result<Descriptor, i64> {

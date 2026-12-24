@@ -36,7 +36,14 @@ pub fn map(
     Ok(base)
 }
 
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    feature = "edu-msi-smoke",
+    feature = "ioapic-irq-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "vtd-ir-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn unmap(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
     unmap_device_page(mapper, SLOT, base)
 }

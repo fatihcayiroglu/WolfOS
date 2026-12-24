@@ -17,10 +17,13 @@
 //! Pure: no ports, no interrupts.
 
 /// HID usage of the Pause key.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 pub const PAUSE: u16 = 0x48;
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 const PAUSE_SEQUENCE: [u8; 5] = [0x1d, 0x45, 0xe1, 0x9d, 0xc5];
 
 /// Keys without a prefix, by make code.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 const fn plain(code: u8) -> Option<u16> {
     Some(match code {
         0x01 => 0x29,
@@ -98,6 +101,7 @@ const fn plain(code: u8) -> Option<u16> {
 }
 
 /// Keys after an `E0` prefix, by make code.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 const fn extended(code: u8) -> Option<u16> {
     Some(match code {
         0x1c => 0x58,
@@ -125,6 +129,7 @@ const fn extended(code: u8) -> Option<u16> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 pub struct KeyEvent {
     pub usage: u16,
     pub down: bool,
@@ -133,12 +138,15 @@ pub struct KeyEvent {
 /// What one byte produced: nothing, one event, or Pause's press and
 /// release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 pub struct Events {
     list: [KeyEvent; 2],
     len: u8,
 }
 
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 impl Events {
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
     const NONE: Self = Self {
         list: [KeyEvent {
             usage: 0,
@@ -147,6 +155,7 @@ impl Events {
         len: 0,
     };
 
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
     fn one(usage: u16, down: bool) -> Self {
         let mut events = Self::NONE;
         events.list[0] = KeyEvent { usage, down };
@@ -154,6 +163,7 @@ impl Events {
         events
     }
 
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
     pub fn as_slice(&self) -> &[KeyEvent] {
         &self.list[..usize::from(self.len)]
     }
@@ -190,6 +200,7 @@ impl Set1 {
         self.state = State::Ready;
     }
 
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
     pub fn feed(&mut self, byte: u8) -> Events {
         match self.state {
             State::Pause(seen) => {

@@ -2,7 +2,6 @@
 //! clock, retransmission scheduler, or hardware access. The caller chooses
 //! a fresh unpredictable ID and source port, provides the route/next hop,
 //! and owns the transaction lifetime. Endpoint matching is not authentication.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "net.rs"]

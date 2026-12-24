@@ -9,19 +9,26 @@
 //! (5.6), the Supported Protocol extended capability (7.2) and TRBs
 //! (section 6.4).
 
-#![allow(dead_code)]
 
 pub const PAGE_BYTES: usize = 4096;
 pub const TRB_BYTES: usize = 16;
 
 /// Capability register offsets.
+#[cfg(test)]
 pub const CAP_LENGTH_VERSION: usize = 0x00;
+#[cfg(test)]
 pub const CAP_HCSPARAMS1: usize = 0x04;
+#[cfg(test)]
 pub const CAP_HCSPARAMS2: usize = 0x08;
+#[cfg(test)]
 pub const CAP_HCSPARAMS3: usize = 0x0c;
+#[cfg(test)]
 pub const CAP_HCCPARAMS1: usize = 0x10;
+#[cfg(test)]
 pub const CAP_DBOFF: usize = 0x14;
+#[cfg(test)]
 pub const CAP_RTSOFF: usize = 0x18;
+#[cfg(test)]
 pub const CAP_HCCPARAMS2: usize = 0x1c;
 pub const CAP_WORDS: usize = 8;
 
@@ -29,6 +36,7 @@ pub const CAP_WORDS: usize = 8;
 pub const OP_USBCMD: usize = 0x00;
 pub const OP_USBSTS: usize = 0x04;
 pub const OP_PAGESIZE: usize = 0x08;
+#[cfg(test)]
 pub const OP_DNCTRL: usize = 0x14;
 pub const OP_CRCR: usize = 0x18;
 pub const OP_DCBAAP: usize = 0x30;
@@ -48,16 +56,20 @@ pub const INTERRUPTER_BYTES: usize = 0x20;
 pub const USBCMD_RS: u32 = 1 << 0;
 pub const USBCMD_HCRST: u32 = 1 << 1;
 pub const USBCMD_INTE: u32 = 1 << 2;
+#[cfg(test)]
 pub const USBCMD_HSEE: u32 = 1 << 3;
 
 pub const USBSTS_HCH: u32 = 1 << 0;
 pub const USBSTS_HSE: u32 = 1 << 2;
 pub const USBSTS_EINT: u32 = 1 << 3;
+#[cfg(test)]
 pub const USBSTS_PCD: u32 = 1 << 4;
 pub const USBSTS_CNR: u32 = 1 << 11;
 pub const USBSTS_HCE: u32 = 1 << 12;
 
+#[cfg(test)]
 pub const CRCR_RCS: u64 = 1 << 0;
+#[cfg(test)]
 pub const CRCR_CRR: u64 = 1 << 3;
 
 pub const IMAN_IP: u32 = 1 << 0;
@@ -66,6 +78,7 @@ pub const ERDP_EHB: u64 = 1 << 3;
 
 pub const PORTSC_CCS: u32 = 1 << 0;
 pub const PORTSC_PED: u32 = 1 << 1;
+#[cfg(test)]
 pub const PORTSC_OCA: u32 = 1 << 3;
 pub const PORTSC_PR: u32 = 1 << 4;
 pub const PORTSC_PLS_SHIFT: u32 = 5;
@@ -74,6 +87,7 @@ pub const PORTSC_PP: u32 = 1 << 9;
 pub const PORTSC_SPEED_SHIFT: u32 = 10;
 pub const PORTSC_SPEED_MASK: u32 = 0xf;
 pub const PORTSC_PIC_MASK: u32 = 0b11 << 14;
+#[cfg(test)]
 pub const PORTSC_LWS: u32 = 1 << 16;
 pub const PORTSC_CSC: u32 = 1 << 17;
 pub const PORTSC_PEC: u32 = 1 << 18;
@@ -85,6 +99,7 @@ pub const PORTSC_CEC: u32 = 1 << 23;
 pub const PORTSC_WCE: u32 = 1 << 25;
 pub const PORTSC_WDE: u32 = 1 << 26;
 pub const PORTSC_WOE: u32 = 1 << 27;
+#[cfg(test)]
 pub const PORTSC_WPR: u32 = 1 << 31;
 /// Status-change bits, all write-1-to-clear.
 pub const PORTSC_CHANGES: u32 =
@@ -94,7 +109,9 @@ pub const PORTSC_PRESERVE: u32 = PORTSC_PP | PORTSC_PIC_MASK | PORTSC_WCE | PORT
 
 /// Link state U0 (enabled, active).
 pub const PLS_U0: u32 = 0;
+#[cfg(test)]
 pub const PLS_RX_DETECT: u32 = 5;
+#[cfg(test)]
 pub const PLS_POLLING: u32 = 7;
 
 /// Default protocol speed IDs (section 7.2.2.1.1).
@@ -108,9 +125,11 @@ pub const TRB_LINK: u32 = 6;
 pub const TRB_ENABLE_SLOT: u32 = 9;
 pub const TRB_DISABLE_SLOT: u32 = 10;
 pub const TRB_NOOP_COMMAND: u32 = 23;
+#[cfg(test)]
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 pub const TRB_COMMAND_COMPLETION: u32 = 33;
 pub const TRB_PORT_STATUS_CHANGE: u32 = 34;
+#[cfg(test)]
 pub const TRB_HOST_CONTROLLER_EVENT: u32 = 37;
 
 pub const TRB_CYCLE: u32 = 1 << 0;
@@ -120,7 +139,9 @@ pub const TRB_TYPE_MASK: u32 = 0x3f;
 
 /// Completion codes (table 6-90).
 pub const CC_SUCCESS: u8 = 1;
+#[cfg(test)]
 pub const CC_TRB_ERROR: u8 = 5;
+#[cfg(test)]
 pub const CC_NO_SLOTS: u8 = 9;
 pub const CC_SLOT_NOT_ENABLED: u8 = 11;
 

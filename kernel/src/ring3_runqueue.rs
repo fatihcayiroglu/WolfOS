@@ -22,12 +22,30 @@ pub struct Handle { pub pid: u64, pub generation: u64 }
     feature = "p3-ring3-event-wait-hardware-smoke",
     feature = "smp-address-space-retirement-smoke",
 ))]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p3-ring3-event-wait-hardware-smoke",
+    feature = "process-table-smoke",
+    feature = "smp-address-space-retirement-smoke",
+    feature = "user-context-smoke",
+))]
 pub struct WaitTicket { handle: Handle, event: u64, sequence: u64 }
 #[cfg(any(
     test,
     feature = "p2-ring3-timer-preempt-smoke",
     feature = "p3-ring3-event-wait-hardware-smoke",
     feature = "smp-address-space-retirement-smoke",
+))]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-lease-smoke",
+    feature = "p2-handoff-preflight-smoke",
+    feature = "p3-ring3-event-wait-hardware-smoke",
+    feature = "process-table-smoke",
+    feature = "smp-address-space-retirement-smoke",
+    feature = "user-context-smoke",
 ))]
 impl WaitTicket {
     /// Identifies the queue incarnation named by this ticket. It does NOT
@@ -162,6 +180,13 @@ impl<const N: usize> Ring3RunQueue<N> {
         feature = "p2-ring3-timer-preempt-smoke",
         feature = "p3-ring3-event-wait-hardware-smoke",
         feature = "smp-address-space-retirement-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
     ))]
     pub fn last_block_handoff(&self) -> Option<(Handle, Handle)> { self.last_block_handoff }
     #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
@@ -345,6 +370,15 @@ impl<const N: usize> Ring3RunQueue<N> {
         feature = "p3-ring3-event-wait-hardware-smoke",
         feature = "smp-address-space-retirement-smoke",
     ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-event-wait-hardware-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
+    ))]
     pub fn block_current(&mut self, running: Handle) -> Result<Option<Handle>, Error> {
         let i = self.active.ok_or(Error::NoRunnable)?;
         if self.slots[i].handle != running || self.slots[i].state != State::Running {
@@ -373,6 +407,15 @@ impl<const N: usize> Ring3RunQueue<N> {
         feature = "p2-ring3-timer-preempt-smoke",
         feature = "p3-ring3-event-wait-hardware-smoke",
         feature = "smp-address-space-retirement-smoke",
+    ))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p3-ring3-event-wait-hardware-smoke",
+        feature = "process-table-smoke",
+        feature = "smp-address-space-retirement-smoke",
+        feature = "user-context-smoke",
     ))]
     pub fn block_current_for_event(
         &mut self, running: Handle, event: u64,

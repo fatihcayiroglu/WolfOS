@@ -12,7 +12,6 @@
 //! position of the loss, before the next key that was stored, so it can
 //! discard a half-typed line instead of acting on it. No allocation, no locks: one
 //! producer and one consumer at a time, each on its own CPU or context.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
@@ -165,6 +164,7 @@ impl<const CAP: usize> EventQueue<CAP> {
         })
     }
 
+    #[cfg(test)]
     pub fn dropped(&self) -> u32 {
         self.dropped.load(Ordering::Relaxed)
     }

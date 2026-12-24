@@ -46,12 +46,15 @@ mod boot_image_check;
 mod boot_slots;
 
 use crate::boot_image_check::{
-    self as image_check, ImageKey, ImageRefusal, MANIFEST_BYTES, Measure, Measurement,
-    SignatureCheck, SignedImage, SlotEvidence, SystemImageManifest, TRUSTED_IMAGE_KEYS,
+    ImageKey, MANIFEST_BYTES, Measure, SignatureCheck, SignedImage, SlotEvidence,
+    TRUSTED_IMAGE_KEYS,
 };
-use crate::boot_slots::{
-    self as slots, Decision, Manifest, PolicyError, RECORD_BYTES, Record, Slot,
-};
+use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
+// Only the update installer, which no stage runs yet, names these.
+#[cfg(test)]
+use crate::boot_image_check::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
+#[cfg(test)]
+use crate::boot_slots::{Manifest, PolicyError, Slot};
 
 pub trait BlockDevice {
     /// Bytes per block: 512 or 4096.
@@ -564,12 +567,14 @@ pub(crate) fn prepare_boot_with_keys(
 
 /// Where an update's image bytes come from (a download buffer, another
 /// disk, a package).
+#[cfg(test)]
 pub trait ImageSource {
     /// Fill `out` with the image bytes that start at `offset`.
     fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<(), IoError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum UpdateError {
     Volume(VolumeError),
     /// Refused by the slot policy (rollback, unconfirmed active slot,
@@ -593,11 +598,13 @@ pub enum UpdateError {
 /// The slot that now holds the update and the record that stages it,
 /// already stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct Installed {
     pub slot: Slot,
     pub record: Record,
 }
 
+#[cfg(test)]
 const fn slot_index(slot: Slot) -> usize {
     match slot {
         Slot::A => 0,
@@ -607,6 +614,7 @@ const fn slot_index(slot: Slot) -> usize {
 
 /// The production path: only provisioned keys may sign an update, so
 /// with none provisioned every update is refused before any write.
+#[cfg(test)]
 pub fn install_update(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
@@ -616,6 +624,7 @@ pub fn install_update(
     install_update_with_keys(dev, scratch, &TRUSTED_IMAGE_KEYS, signed, source)
 }
 
+#[cfg(test)]
 pub(crate) fn install_update_with_keys(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],
@@ -699,6 +708,7 @@ pub(crate) fn install_update_with_keys(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum ConfirmError {
     Volume(VolumeError),
     /// `slot` is not the active, Pending slot; nothing was written.
@@ -710,6 +720,7 @@ pub enum ConfirmError {
 /// version. Until this write lands, the slot stays Pending and keeps
 /// spending its tries, so a power loss here only means one more boot
 /// before it is confirmed.
+#[cfg(test)]
 pub fn confirm_started(
     dev: &mut impl BlockDevice,
     scratch: &mut [u8],

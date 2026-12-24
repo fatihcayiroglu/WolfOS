@@ -5,6 +5,17 @@
 //! logs, allocates, locks, changes device config or calls shell commands.
 //! Experimental BSP-only legacy PC; not a production PS/2/USB driver.
 
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::structures::idt::InterruptStackFrame;
@@ -17,13 +28,53 @@ use crate::ps2_scancode_queue::ScancodeQueue;
 pub const VECTOR: u8 = 0x21;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 pub const VECTOR: u8 = 0x41;
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 const MASTER_COMMAND: u16 = 0x20;
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 const MASTER_DATA: u16 = 0x21;
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 const SLAVE_COMMAND: u16 = 0xa0;
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 const SLAVE_DATA: u16 = 0xa1;
 
 // The adversarial QEMU flavor alone uses eight slots to force backpressure.
@@ -47,14 +98,34 @@ static AUX_IRQS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(wolfos_desktop)]
 static AUX_EOIS: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
 #[inline]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 fn outb(port: u16, value: u8) {
     // SAFETY: only isolated QEMU legacy PIC command/data ports.
     unsafe { asm!("out dx, al", in("dx") port, in("al") value,
         options(nomem, nostack, preserves_flags)); }
 }
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ps2-desktop-terminal-smoke",
+            feature = "ps2-graphics-irq-smoke",
+            wolfos_desktop,
+        ),
+        not(feature = "ps2-graphics-ioapic-smoke"),
+    ),
+))]
 fn wait_io() { outb(0x80, 0); }
 
 /// The desktop drains bytes from either port into that port's queue, so

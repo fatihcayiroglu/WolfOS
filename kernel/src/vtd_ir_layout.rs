@@ -9,17 +9,24 @@
 //! References are to the Intel VT-d specification (rev. 4.x), chapters 5, 6.5,
 //! 9.9, 9.10 and 11.4.
 
+#[cfg(test)]
 #[path = "msi_address.rs"]
-#[allow(dead_code)]
 mod msi_address;
+// The NVMe IOMMU proof uses the layout but not the remappable address.
+#[cfg(all(not(test), feature = "vtd-ir-smoke"))]
+use crate::msi_address;
 
 /// Invalidation Queue Head, Tail and Address registers.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REG_IQH: u64 = 0x80;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REG_IQT: u64 = 0x88;
 pub const REG_IQA: u64 = 0x90;
 /// Interrupt Remapping Table Address register.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REG_IRTA: u64 = 0xb8;
 /// Fault Event Control register.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REG_FECTL: u64 = 0x38;
 
 /// Global Command/Status bits. Command bits that report state in GSTS are
@@ -27,53 +34,87 @@ pub const REG_FECTL: u64 = 0x38;
 pub const GCMD_TE: u32 = 1 << 31;
 pub const GCMD_QIE: u32 = 1 << 26;
 pub const GCMD_IRE: u32 = 1 << 25;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const GCMD_SIRTP: u32 = 1 << 24;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const GCMD_CFI: u32 = 1 << 23;
 pub const GSTS_TES: u32 = GCMD_TE;
 pub const GSTS_QIES: u32 = GCMD_QIE;
 pub const GSTS_IRES: u32 = GCMD_IRE;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const GSTS_IRTPS: u32 = GCMD_SIRTP;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const GSTS_CFIS: u32 = GCMD_CFI;
 /// The status bits whose command bit must be repeated to keep them on.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const PERSISTENT_STATUS: u32 = GSTS_TES | GSTS_QIES | GSTS_IRES | GSTS_CFIS;
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const ECAP_QI: u64 = 1 << 1;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const ECAP_IR: u64 = 1 << 3;
+#[cfg(test)]
 pub const ECAP_EIM: u64 = 1 << 4;
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FSTS_PFO: u32 = 1;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FSTS_PPF: u32 = 1 << 1;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FSTS_IQE: u32 = 1 << 4;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FSTS_ICE: u32 = 1 << 5;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FSTS_ITE: u32 = 1 << 6;
 /// Fault interrupt mask; set means fault events raise no interrupt.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FECTL_IM: u32 = 1 << 31;
 
 /// Fault record: the F (fault) bit in the record's high quadword.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const FRCD_FAULT: u64 = 1 << 63;
 
 /// Interrupt-remapping fault reasons (spec 7.1.3, table 25).
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_REQUEST_RESERVED: u8 = 0x20;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_INDEX_OVER: u8 = 0x21;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_NOT_PRESENT: u8 = 0x22;
+#[cfg(test)]
 pub const REASON_ROOT_INVALID: u8 = 0x23;
+#[cfg(test)]
 pub const REASON_IRTE_RESERVED: u8 = 0x24;
+#[cfg(test)]
 pub const REASON_COMPATIBILITY: u8 = 0x25;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const REASON_SOURCE_ID: u8 = 0x26;
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const PAGE_MASK: u64 = 0xfff;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IRTA_EIME: u64 = 1 << 11;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IRTA_SIZE_MAX: u8 = 15;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IQA_QS_MAX: u8 = 7;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const DESC_IEC: u64 = 0x4;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const DESC_WAIT: u64 = 0x5;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IEC_INDEX_SELECTIVE: u64 = 1 << 4;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IEC_MASK_MAX: u8 = 0x1f;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const WAIT_STATUS_WRITE: u64 = 1 << 5;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const IRTE_PRESENT: u64 = 1;
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 const SVT_ALL_BITS: u64 = 1 << 18;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub enum LayoutError {
     /// A table, queue or status address that is not suitably aligned.
     Misaligned,
@@ -83,7 +124,9 @@ pub enum LayoutError {
     FieldOverflow,
 }
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 impl LayoutError {
+    #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Misaligned => "misaligned",
@@ -93,6 +136,7 @@ impl LayoutError {
     }
 }
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 fn check_page(base: u64, address_width: u8) -> Result<(), LayoutError> {
     if base & PAGE_MASK != 0 {
         return Err(LayoutError::Misaligned);
@@ -104,16 +148,20 @@ fn check_page(base: u64, address_width: u8) -> Result<(), LayoutError> {
 }
 
 /// Entries in a remapping table whose IRTA size field is `size_field`.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn irt_entries(size_field: u8) -> u32 {
     1 << (size_field as u32 + 1)
 }
 
 /// Bytes of an interrupt remapping table: 16 per entry.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
+#[cfg(any(test, feature = "nvme-iommu-smoke"))]
 pub const fn irt_bytes(size_field: u8) -> u64 {
     irt_entries(size_field) as u64 * 16
 }
 
 /// IRTA value: table base, xAPIC (EIME clear) or x2APIC mode, and size.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn irta(
     base: u64,
     address_width: u8,
@@ -128,11 +176,13 @@ pub fn irta(
 }
 
 /// Descriptors in a 128-bit invalidation queue of queue-size field `qs`.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn iq_entries(qs: u8) -> u32 {
     1 << (qs as u32 + 8)
 }
 
 /// IQA value for a 128-bit-descriptor queue.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn iqa(base: u64, address_width: u8, qs: u8) -> Result<u64, LayoutError> {
     check_page(base, address_width)?;
     if qs > IQA_QS_MAX {
@@ -144,6 +194,7 @@ pub fn iqa(base: u64, address_width: u8, qs: u8) -> Result<u64, LayoutError> {
 /// What an IQA read-back says after the saved value was written back with
 /// queued invalidation off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub enum IqaReadback {
     /// The register reads back exactly the saved value.
     Exact,
@@ -158,6 +209,7 @@ pub enum IqaReadback {
 
 /// Classify an IQA read-back taken after writing `saved` back, where
 /// `programmed` is the IQA value this run wrote before enabling QI.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn iqa_readback(readback: u64, saved: u64, programmed: u64) -> IqaReadback {
     const LOW: u64 = 0xfff;
     if readback == saved {
@@ -170,25 +222,31 @@ pub const fn iqa_readback(readback: u64, saved: u64, programmed: u64) -> IqaRead
 }
 
 /// IQT/IQH value for descriptor `index` (128-bit descriptors).
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn queue_offset(index: u32) -> u64 {
     (index as u64) << 4
 }
 
 /// The descriptor index an IQH/IQT value names.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn queue_index(register: u64) -> u32 {
     ((register >> 4) & 0x7fff) as u32
 }
 
 /// GCMD value that changes only `enable`/`disable`, keeping every other
 /// persistent state the unit reports in GSTS.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn command(status: u32, enable: u32, disable: u32) -> u32 {
     (status & PERSISTENT_STATUS & !disable) | enable
 }
 
 /// How the remapping unit checks a message's requester (source-id).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub enum SourceCheck {
-    /// No check: any requester may use the entry.
+    /// No check: any requester may use the entry. The proof always names
+    /// its requester; only the host tests build an open entry.
+    #[cfg(test)]
     None,
     /// The requester must match this bus/device/function exactly.
     Exact(u16),
@@ -196,19 +254,24 @@ pub enum SourceCheck {
 
 /// A 128-bit interrupt remapping table entry, low and high quadwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub struct Irte {
     pub low: u64,
     pub high: u64,
 }
 
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 impl Irte {
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const NOT_PRESENT: Self = Self { low: 0, high: 0 };
 
     /// A present, remapped (not posted) entry: fixed delivery, edge
     /// triggered, physical destination `apic_id` in xAPIC mode, faults
     /// reported.
+    #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn xapic_fixed(vector: u8, apic_id: u8, source: SourceCheck) -> Self {
         let high = match source {
+            #[cfg(test)]
             SourceCheck::None => 0,
             SourceCheck::Exact(sid) => sid as u64 | SVT_ALL_BITS,
         };
@@ -218,21 +281,25 @@ impl Irte {
         }
     }
 
+    #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn present(&self) -> bool {
         self.low & IRTE_PRESENT != 0
     }
 
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const fn vector(&self) -> u8 {
         (self.low >> 16) as u8
     }
 
     /// The xAPIC destination: bits 15:8 of the destination field.
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const fn xapic_destination(&self) -> u8 {
         (self.low >> 40) as u8
     }
 
     /// The same entry with its present bit clear, for a two-step update of
     /// both halves that never exposes a half-written present entry.
+    #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn withdrawn(&self) -> Self {
         Self {
             low: self.low & !IRTE_PRESENT,
@@ -242,6 +309,7 @@ impl Irte {
 
     /// Reserved bits: 12..=14 and 24..=31 low, 20..=63 high. IM (bit 15)
     /// must stay clear for a remapped entry.
+    #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn reserved_clear(&self) -> bool {
         self.low & (0x7 << 12 | 1 << 15 | 0xff << 24) == 0 && self.high >> 20 == 0
     }
@@ -251,29 +319,36 @@ impl Irte {
 /// set: the message data is then a subhandle added to the handle, and its
 /// upper 16 bits are reserved, so a caller sends data 0 to reach `handle`.
 /// Without SHV the unit would compare the data's vector with the entry's.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn remappable_msi_address(handle: u16) -> u32 {
     msi_address::remappable(handle)
 }
 
 /// The handle a remappable-format MSI address names; None for an address
 /// in compatibility format or outside the interrupt window.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn remappable_handle(address: u32) -> Option<u16> {
     msi_address::remappable_handle(address)
 }
 
+#[cfg(test)]
 const DESC_IOTLB: u64 = 0x2;
+#[cfg(test)]
 const IOTLB_DOMAIN_SELECTIVE: u64 = 2 << 4;
 
 /// A 128-bit invalidation descriptor, low and high quadwords.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub type Descriptor = [u64; 2];
 
 /// Interrupt entry cache invalidation of every entry.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn iec_global() -> Descriptor {
     [DESC_IEC, 0]
 }
 
 /// Interrupt entry cache invalidation of the 2^mask entries starting at
 /// `index` (which must be aligned to that count).
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
     if mask > IEC_MASK_MAX || (mask < 16 && u32::from(index) & ((1 << mask) - 1) != 0) {
         return Err(LayoutError::FieldOverflow);
@@ -286,6 +361,7 @@ pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
 
 /// IOTLB invalidation of every entry tagged with `domain` (descriptor type
 /// 2, granularity 10). The drain bits stay clear; domain 0 is reserved.
+#[cfg(test)]
 pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
     if domain == 0 {
         return Err(LayoutError::FieldOverflow);
@@ -298,6 +374,7 @@ pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
 
 /// Invalidation wait that writes `data` to the dword at `status_address`
 /// once every earlier descriptor has completed.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn wait(data: u32, status_address: u64, address_width: u8) -> Result<Descriptor, LayoutError> {
     if status_address & 3 != 0 {
         return Err(LayoutError::Misaligned);
@@ -313,6 +390,7 @@ pub fn wait(data: u32, status_address: u64, address_width: u8) -> Result<Descrip
 
 /// One interrupt-remapping fault, decoded from a fault record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub struct InterruptFault {
     pub index: u16,
     pub source_id: u16,
@@ -321,6 +399,7 @@ pub struct InterruptFault {
 
 /// The interrupt-remapping fault a record holds; None if the record is
 /// empty or holds a DMA-remapping fault (reason below 0x20).
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn interrupt_fault(low: u64, high: u64) -> Option<InterruptFault> {
     if high & FRCD_FAULT == 0 {
         return None;
@@ -337,6 +416,7 @@ pub fn interrupt_fault(low: u64, high: u64) -> Option<InterruptFault> {
 }
 
 /// PCI requester id of bus/device/function.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn source_id(bus: u8, device: u8, function: u8) -> u16 {
     (bus as u16) << 8 | ((device as u16) & 0x1f) << 3 | (function as u16) & 0x7
 }

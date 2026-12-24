@@ -25,7 +25,6 @@
 //! address-conflict checks and retransmission timing are left to the caller
 //! and to later work.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "net.rs"]
@@ -128,7 +127,9 @@ pub enum Error {
     Incomplete,
     /// The output buffer is too small.
     NoRoom,
-    /// Nothing to send in the client's present state.
+    /// Nothing to send in the client's present state. Only `resend`, which no
+    /// stage calls yet, returns it.
+    #[cfg(test)]
     NotWaiting,
 }
 
@@ -427,6 +428,7 @@ impl Client {
 
     /// The time at which `poll` next has something to do, if any: the next
     /// send, or T1 while bound. Polling earlier is harmless.
+    #[cfg(test)]
     pub fn deadline(&self) -> Option<u64> {
         match self.state {
             State::Idle | State::Refused => None,
@@ -447,6 +449,7 @@ impl Client {
     }
 
     /// Writes the message the client is waiting on an answer to again.
+    #[cfg(test)]
     pub fn resend(&mut self, out: &mut [u8]) -> Result<usize, Error> {
         let message = self.waiting_on().ok_or(Error::NotWaiting)?;
         self.write(out, message)

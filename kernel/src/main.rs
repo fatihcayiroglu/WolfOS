@@ -229,9 +229,13 @@ mod framebuffer_console;
     wolfos_desktop,
 ))]
 mod shell_command;
-// WolfUpdate/Recovery boot-slot policy; host-tested, not yet wired into boot.
+// WolfUpdate/Recovery boot-slot policy. Only the NVMe boot-volume runtime
+// and its recovery console use it; the host tests build it directly.
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_image_check;
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_slots;
+#[cfg(feature = "nvme-boot-volume-smoke")]
 mod boot_volume;
 // The recovery console is reached by the NVMe boot-volume runtime. Host
 // recovery tests also compile their modules directly as separate binaries.
@@ -241,7 +245,9 @@ mod recovery;
 mod recovery_data;
 // WolfFS v0 crash-consistent file store; host-tested, not yet wired into boot.
 mod wolffs;
-// The VFS /data/ mount over WolfFS; host-tested, not yet wired into boot.
+// The VFS /data/ mount over WolfFS. Only the NVMe WolfFS runtime mounts it;
+// the host tests build it directly.
+#[cfg(feature = "nvme-wolffs-smoke")]
 mod vfs_data;
 #[cfg(any(feature = "ps2-graphics-demo", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
 mod ps2_keyboard;
@@ -342,11 +348,13 @@ mod pmm_layout;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 mod dma_protection;
 mod iommu_backend;
+// The one MSI address encoder (ADR-0202). The kernel builds it once; the
+// modules that are also compiled alone for host tests include it there.
+mod msi_address;
 mod vtd_ir;
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
-#[cfg_attr(not(all(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")), allow(dead_code))]
 mod ioapic_rte;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_ioapic_uart;
@@ -368,7 +376,6 @@ mod irq_affinity;
 mod ap_steal_smoke;
 // Each proof uses part of the deque's API; host tests cover all of it.
 #[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
-#[allow(dead_code)]
 mod steal_deque;
 #[cfg(any(feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
 mod smp_sched;
@@ -384,7 +391,6 @@ mod legacy_pit;
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
-#[allow(dead_code)]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
 mod qemu_pci_write;
@@ -483,7 +489,6 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-boot-volume-smoke",
     feature = "nvme-wolffs-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_driver_smoke;
 #[cfg(any(
     feature = "nvme-driver-smoke",
@@ -492,7 +497,6 @@ mod nvme_driver_smoke;
     feature = "nvme-boot-volume-smoke",
     feature = "nvme-wolffs-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
 #[cfg(feature = "nvme-iommu-smoke")]
 mod nvme_iommu_smoke;
@@ -530,7 +534,6 @@ mod vtd_ir_smoke;
 mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
 #[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
-#[allow(dead_code)]
 mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
@@ -655,11 +658,13 @@ mod user_syscall_smoke;
 mod user_elf_run_smoke;
 #[cfg(any(any(feature = "user-copy-smoke", feature = "user-file-io-smoke"), feature = "user-vfs-smoke", wolfos_desktop))]
 mod user_copy;
-#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
+// The VFS flavor reads files through its own path; only the file-I/O
+// flavor serves the user file calls.
+#[cfg(feature = "user-file-io-smoke")]
 mod user_file_io;
-// `/data/` (WolfFS) behind the user file calls; built wherever they are.
-#[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-mod data_file_io;
+// `/data/` (WolfFS) behind the user file calls. No kernel stage routes
+// through it yet, so only its host contract test
+// (tests/data_file_io_contract.rs) builds it.
 #[cfg(feature = "user-file-io-smoke")]
 mod user_file_io_smoke;
 #[cfg(feature = "user-file-io-smoke")]
@@ -706,18 +711,15 @@ mod display_scale;
 // the terminal flavors. Those flavors use only part of it, so the old
 // module-wide allowance stays for them alone (ADR-0328).
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal;
 // Cell widths shared by the terminal and WolfEditor (ADR-0338).
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod unicode_width;
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_render;
 // Keyboard encoding for the terminal: key presses to the bytes a program
 // reads.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
@@ -845,20 +847,16 @@ mod gfx_raster_smoke;
 mod compositor;
 // WolfDesktop input routing over the compositor.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod desktop_input;
 // Keyboard layouts (US, Turkish Q) from HID usages.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod hid_keymap;
 // PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
 // layouts as USB.
 #[cfg(any(wolfos_desktop, feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod ps2_set1_hid;
 // WolfTerminal as an editable desktop window, and the desktop around it.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_window;
 #[cfg(feature = "qemu-stdvga-compositor-smoke")]
 mod compositor_smoke;
@@ -914,7 +912,6 @@ mod acpi;
 mod acpi_layout;
 // FADT/DSDT power-off and reset decoding; host-tested, used by the S5 and
 // reset smokes. The reset flavor (which includes S5) uses all of it.
-#[cfg_attr(not(feature = "acpi-reset-smoke"), allow(dead_code))]
 mod acpi_power;
 mod acpi_tables;
 mod aml;
@@ -1083,8 +1080,13 @@ mod task_slot;
 mod lapic_timer_calibration;
 #[cfg(feature = "timer-smoke")]
 mod timer;
-#[cfg(any(feature = "timer-smoke", any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")),
-          feature = "apic-calibration-smoke", feature = "apic-preempt-smoke"))]
+// Kernel tasks on the timer; the ring-3 timer flavors run none (ADR-0374).
+#[cfg(any(
+    feature = "apic-calibration-smoke",
+    feature = "apic-preempt-smoke",
+    feature = "apic-timer-smoke",
+    feature = "timer-smoke",
+))]
 mod timer_tasks;
 
 /// An isolated QEMU std-VGA *host screenshot* acceptance adapter.
@@ -2111,8 +2113,12 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
         serial::write_line("WOLFOS_WOLFFS_TEST_FAILED");
         halt_forever();
     }
+    #[cfg(all(feature = "virtio-net-smoke", not(feature = "virtio-net-msix-smoke")))]
+    let net_ok = virtio_net_smoke::verify(hhdm.offset, entries);
+    #[cfg(feature = "virtio-net-msix-smoke")]
+    let net_ok = virtio_net_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries);
     #[cfg(feature = "virtio-net-smoke")]
-    if !virtio_net_smoke::verify(mp.bsp_lapic_id, hhdm.offset, entries) {
+    if !net_ok {
         serial::write_line("WOLFOS_VIRTIO_NET_TEST_FAILED");
         halt_forever();
     }
