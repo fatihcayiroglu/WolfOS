@@ -14,6 +14,7 @@ pub struct RegisterWrite {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 pub struct TimerPlan {
     /// Write these in order while interrupts and the local timer are isolated.
     pub preparation: [RegisterWrite; 3],
@@ -24,6 +25,7 @@ pub struct TimerPlan {
     pub mask: RegisterWrite,
 }
 
+#[cfg(any(test, any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 pub fn periodic_timer_plan(
     vector: u8,
     divisor: u32,
