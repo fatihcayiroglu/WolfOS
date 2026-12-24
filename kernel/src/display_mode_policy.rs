@@ -63,29 +63,24 @@ impl PipelineLimits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub enum ResolutionChoice {
     Automatic,
     Exact { width: u32, height: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub enum RefreshChoice {
     Automatic,
     ExactMilliHz(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 pub struct UserChoice {
     pub resolution: ResolutionChoice,
     pub refresh: RefreshChoice,
 }
 
-#[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 impl UserChoice {
-    #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
     pub const AUTOMATIC: Self = Self {
         resolution: ResolutionChoice::Automatic,
         refresh: RefreshChoice::Automatic,
@@ -161,13 +156,6 @@ pub fn choose(
 /// previous, then verify the actual connector/scanout before committing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-display-info-smoke",
-        not(feature = "qemu-virtio-gpu-edid-live-smoke"),
-    ),
-))]
 pub struct ModeChangePlan {
     pub previous: DisplayMode,
     pub requested: DisplayMode,
@@ -180,43 +168,15 @@ pub struct ModeChangePlan {
 pub const CONFIRM_WINDOW_MS: u64 = 15_000;
 
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-#[cfg(any(
-    test,
-    all(
-        feature = "qemu-virtio-gpu-display-info-smoke",
-        not(feature = "qemu-virtio-gpu-edid-live-smoke"),
-    ),
-))]
 impl ModeChangePlan {
     #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-    #[cfg(any(
-        test,
-        all(
-            feature = "qemu-virtio-gpu-display-info-smoke",
-            not(feature = "qemu-virtio-gpu-edid-live-smoke"),
-        ),
-    ))]
     pub fn rollback_target(self) -> DisplayMode { self.previous }
-    #[cfg(any(
-        test,
-        all(
-            feature = "qemu-virtio-gpu-display-info-smoke",
-            not(feature = "qemu-virtio-gpu-edid-live-smoke"),
-        ),
-    ))]
     pub fn timed_out(self, now_ms: u64) -> bool { now_ms >= self.confirmation_deadline_ms }
 
     /// Only user confirmation for the matching connector and actual observed
     /// timing before the deadline can acknowledge success. The display manager
     /// must actually reapply rollback_target on timeout or hotplug.
     #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
-    #[cfg(any(
-        test,
-        all(
-            feature = "qemu-virtio-gpu-display-info-smoke",
-            not(feature = "qemu-virtio-gpu-edid-live-smoke"),
-        ),
-    ))]
     pub fn confirm(
         self,
         token: u64,

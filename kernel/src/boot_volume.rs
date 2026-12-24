@@ -36,6 +36,7 @@
 //! system started from as Good and raises the anti-rollback floor.
 //!
 //! No allocation: the caller supplies one scratch block.
+#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_image_check.rs"]

@@ -403,6 +403,7 @@ pub(crate) struct QemuDeviceWindow {
 /// cap, page-aligned). Sized here with the same decode-off/all-ones/
 /// restore transaction as the VirtIO proof; no MMIO read in this stage.
 #[cfg(feature = "qemu-qxl-rom-smoke")]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QemuQxlRomWindow {
     pub physical_base: u64,

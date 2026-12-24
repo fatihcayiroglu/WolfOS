@@ -29,6 +29,7 @@
 //! register code here, with completions reaped by an AP's interrupt handler.
 
 // Shared with the MSI-X flavor, which does not use the polled proof itself.
+#![cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 
 use core::sync::atomic::{Ordering, fence};
 // Only the polled session below maps the controller; the IOMMU and MSI-X
