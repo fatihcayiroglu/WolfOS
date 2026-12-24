@@ -123,6 +123,7 @@ pub const OPAQUE_OCCLUSION_MAX_INDEX: u16 = 84;
 /// A sent request or plausible 24-byte DMA buffer is never completion.
 /// Require exact used idx/head/len plus the echoed nonzero request fence.
 #[cfg(any(test, all(feature = "qemu-virtio-gpu-resource2d-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub fn validate_completion(
     expected_index: u16, used_index: u16, used_id: u32, used_len: u32,
     response: &[u8], expected_fence: u64,
