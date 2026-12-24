@@ -111,6 +111,7 @@ pub struct EventQueue<const CAP: usize> {
 
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 impl<const CAP: usize> EventQueue<CAP> {
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     const CAPACITY: u32 = {
         assert!(CAP >= 2 && CAP <= 1 << 16, "queue needs 2..=65536 slots");
         CAP as u32
