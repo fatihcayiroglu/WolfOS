@@ -54,6 +54,7 @@ const LOSS: u16 = 1 << 15;
 const USB: u16 = 1 << 8;
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_SHIFT: u16 = 9;
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const KIND_CHARACTER: u16 = 0;
 const KIND_ENTER: u16 = 1;
 const KIND_BACKSPACE: u16 = 2;
