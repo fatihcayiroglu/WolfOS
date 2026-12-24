@@ -81,6 +81,7 @@ impl<const CAPACITY:usize> FxBank<CAPACITY>{
         Self{slots:[const{Slot::new()};CAPACITY],active:None}
     }
     pub fn occupied(&self)->usize{self.slots.iter().filter(|s|s.live).count()}
+    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "user-fx-smoke")))]
     pub fn active_pid(&self)->Option<u64>{
         self.active.map(|idx|self.slots[idx].pid)
     }
