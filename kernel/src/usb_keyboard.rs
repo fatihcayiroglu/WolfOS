@@ -11,6 +11,7 @@
 /// Keys a boot report can hold at once.
 pub const BOOT_KEYS: usize = 6;
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const ERROR_ROLL_OVER: u8 = 0x01;
 const MODIFIER_SHIFT: u8 = (1 << 1) | (1 << 5);
 
@@ -70,6 +71,7 @@ impl BootKeyboardDecoder {
         self.caps_lock
     }
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn feed(&mut self, modifiers: u8, keys: [u8; BOOT_KEYS]) -> Outcome {
         if keys.contains(&ERROR_ROLL_OVER) {
             return Outcome::RollOver;
