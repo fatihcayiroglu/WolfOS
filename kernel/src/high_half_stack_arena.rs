@@ -12,9 +12,11 @@
 //! No CPU uses these as its actual RSP/TSS.RSP0 in this phase.
 pub const PAGE: u64 = 4096;
 pub const STACK_PAGES: usize = 4;
+#[cfg(any(test, all(any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-upper-fault-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
 pub const SLOTS: usize = 2;
 pub const PT_ENTRIES: usize = 512;
 pub const TABLE_PAGES: usize = 3;
+#[cfg(any(test, all(any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-upper-fault-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
 pub const OWNED: usize = TABLE_PAGES + SLOTS * STACK_PAGES;
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
 pub const FOUR_PID_STACKS: usize = 4;
@@ -64,6 +66,7 @@ pub struct GuardedArenaN<const N:usize> {
     published: bool,
 }
 /// Existing two-PID QEMU stack arena ABI is preserved exactly.
+#[cfg(any(test, all(any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-upper-fault-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(feature = "p3-ring3-four-elf-live-smoke"))))]
 pub type GuardedArena=GuardedArenaN<SLOTS>;
 /// Future four real Ring3 user RSP0 contexts use this candidate type.
 #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
