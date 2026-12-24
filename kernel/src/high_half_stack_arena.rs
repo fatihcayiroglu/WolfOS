@@ -122,6 +122,7 @@ impl<const N:usize> GuardedArenaN<N> {
         entry.stack=Some(stack);
         Ok(stack)
     }
+    #[cfg(any(test, any(feature = "high-half-stack-arena-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn inspect(&self,h:Handle)->Result<Stack,ArenaError> {
         let e=self.entries.get(h.slot).ok_or(ArenaError::StaleHandle)?;
         if e.generation!=h.generation || h.generation==0 {
@@ -198,6 +199,7 @@ impl<const N:usize> GuardedArenaN<N> {
     }
     /// Unpublish first, then caller MUST flush every mapped/guard VA
     /// before freeing/retiring PMM frames, on an independent supervisor RSP.
+    #[cfg(any(test, any(feature = "high-half-stack-arena-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub fn unpublish(
         &mut self,root:&mut [u64;PT_ENTRIES],pdpt:&mut [u64;PT_ENTRIES],
         pd:&mut [u64;PT_ENTRIES],pt:&mut [u64;PT_ENTRIES],
@@ -215,6 +217,7 @@ impl<const N:usize> GuardedArenaN<N> {
     /// Caller must verify the PML4 entry is absent, all CPU TLB entries
     /// invalidated, all tasks/scheduler stopped, no live RSP/TSS use and
     /// owning PID revoked. The returned frames can then be freed once.
+    #[cfg(any(test, any(feature = "high-half-stack-arena-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
     pub unsafe fn retire_after_quiescence(&mut self,h:Handle)
         ->Result<[u64;STACK_PAGES],ArenaError>{
         if self.published {return Err(ArenaError::Busy)}
