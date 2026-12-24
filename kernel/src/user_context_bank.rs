@@ -591,6 +591,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// parked/blocked BEFORE using this read-only metadata authorization.
     /// The output is not itself permission to perform a hardware IRETQ.
     #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke")))]
     pub fn plan_blocked_handoff<const N: usize>(
         &self, table: &ProcessTable<SLOTS, N>,
         queue: &Ring3RunQueue<SLOTS>,
