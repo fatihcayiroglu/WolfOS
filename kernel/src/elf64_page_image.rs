@@ -119,6 +119,7 @@ fn commit(input: &[u8], target: &mut [u8; PAGE_SIZE], page: CheckedPage) {
 #[cfg(not(wolfos_desktop))]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "elf64-preflight-smoke",
     feature = "p2-ring3-irq-ready-smoke",
     feature = "p2-ring3-timer-observe-smoke",
@@ -145,7 +146,7 @@ pub fn materialize(
 /// copy runs. The caller still must independently audit page ownership,
 /// map PTEs, pin backing frames and handle PMM rollback before any IRET.
 #[cfg(not(wolfos_desktop))]
-#[cfg(any(test, feature = "ap-ring3-elf-smoke", feature = "user-vm-shadow-smoke"))]
+#[cfg(any(test, wolfos_contract, feature = "ap-ring3-elf-smoke", feature = "user-vm-shadow-smoke"))]
 pub fn materialize_batch<const N: usize>(
     input: &[u8],
     requests: [(&LoadSegment, u64); N],
@@ -173,6 +174,7 @@ pub fn materialize_batch<const N: usize>(
 /// The element type fixes the page size at compile time, without an allocator.
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -186,6 +188,7 @@ pub trait PageBacking {
 }
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -205,6 +208,7 @@ impl PageBacking for &mut [u8; PAGE_SIZE] {
 /// This does not own frames, map PTEs, or activate a CR3.
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -243,6 +247,7 @@ pub fn materialize_bounded<const MAX: usize>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "ap-ring3-elf-smoke",
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
@@ -270,6 +275,7 @@ pub enum PageAuditError {
 #[cfg(not(wolfos_desktop))]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "ap-ring3-elf-smoke",
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
@@ -358,6 +364,7 @@ pub fn audit_materialized_bounded<const MAX: usize>(
 /// including bytes that would otherwise leak a previous PMM owner's data.
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",

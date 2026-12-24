@@ -100,12 +100,14 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     #[cfg(not(wolfos_desktop))]
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "qemu-amdvi-smoke",
         feature = "smp-address-space-retirement-smoke",
         feature = "user-vm-shadow-smoke",
     ))]
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
         feature = "user-file-io-smoke",
@@ -120,6 +122,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Exact physical ownership, safe for counted batches and audits.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
         feature = "user-file-io-smoke",
@@ -134,13 +137,13 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Every CPU ever granted this root: the CPUs a retirement TLB round
     /// must cover. Metadata only, as the gate's own.
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn potential_tlb_users(&self) -> u64 {
         self.gate.potential_tlb_users()
     }
 
     /// The address-space generation a retirement barrier is minted for.
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn generation(&self) -> u64 {
         self.gate.generation()
     }
@@ -161,7 +164,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Compare a separately authenticated CPU/supervisor root to the root
     /// registered before publishing this owner. Metadata identity alone
     /// cannot prove an actual hardware CR3 transition.
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn matches_trusted_supervisor_root(&self, root: u64) -> bool {
         self.gate.matches_supervisor_root(root)
     }
@@ -205,7 +208,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Validate the exact saved-context incarnation and reserve its CPU under
     /// the same exclusive borrow. This does not load CR3 or dequeue a task.
-        #[cfg(any(test, wolfos_desktop))]
+        #[cfg(any(test, wolfos_contract, wolfos_desktop))]
         pub fn reserve_saved_resume(
         &mut self,
         context: ContextTicket,

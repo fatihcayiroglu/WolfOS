@@ -20,6 +20,7 @@ pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
     test,
+    wolfos_contract,
     all(
         any(
             feature = "user-copy-smoke",
@@ -66,6 +67,7 @@ pub struct StaticLaunchLayout {
 impl StaticLaunchLayout {
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
         feature = "user-file-io-smoke",
@@ -83,6 +85,7 @@ impl StaticLaunchLayout {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -101,6 +104,7 @@ pub struct LaunchFrameBudget {
 
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -114,6 +118,7 @@ impl LaunchFrameBudget {
     /// Runtime callers must check this BEFORE asking PMM for any frames.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
         feature = "user-file-io-smoke",
@@ -130,6 +135,7 @@ impl LaunchFrameBudget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -145,6 +151,7 @@ pub struct BudgetedLaunch {
 
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -173,6 +180,7 @@ fn budgeted(layout: StaticLaunchLayout, tables: usize) -> BudgetedLaunch {
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -183,6 +191,7 @@ fn budgeted(layout: StaticLaunchLayout, tables: usize) -> BudgetedLaunch {
 ))]
 #[cfg(any(
     test,
+    wolfos_contract,
     all(
         any(
             feature = "user-copy-smoke",
@@ -204,6 +213,7 @@ pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -214,6 +224,7 @@ pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 ))]
 #[cfg(any(
     test,
+    wolfos_contract,
     all(
         any(
             feature = "user-copy-smoke",
@@ -236,6 +247,7 @@ pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 /// At most two distinct 2-MiB regions inside one 1-GiB directory are supported.
 #[cfg(any(
     test,
+    wolfos_contract,
     feature = "user-copy-smoke",
     feature = "user-elf-run-smoke",
     feature = "user-file-io-smoke",
@@ -268,6 +280,7 @@ pub fn plan_bounded_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchEr
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(
     test,
+    wolfos_contract,
     all(
         any(
             feature = "user-copy-smoke",

@@ -36,7 +36,7 @@ pub enum AcquireError {
 /// array is returned to the caller on every error; the source is untouched.
 #[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, wolfos_desktop))]
+#[cfg(any(test, wolfos_contract, wolfos_desktop))]
 pub enum AdoptError {
     InvalidCount { requested: usize, capacity: usize },
     InvalidFrame { index: usize, frame: u64 },
@@ -61,6 +61,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     #[cfg(not(wolfos_desktop))]
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "qemu-amdvi-smoke",
         feature = "smp-address-space-retirement-smoke",
         feature = "user-vm-shadow-smoke",
@@ -151,6 +152,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     #[cfg(not(wolfos_desktop))]
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "qemu-amdvi-smoke",
         feature = "smp-address-space-retirement-smoke",
         feature = "user-vm-shadow-smoke",
@@ -163,6 +165,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     /// Ownership and publication checks MUST use this bounded slice.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "smp-address-space-retirement-smoke",
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",

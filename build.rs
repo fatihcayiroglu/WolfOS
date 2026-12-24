@@ -266,6 +266,9 @@ fn main() {
     // The normal flavor, built without features, ends its boot in the
     // desktop; every feature flavor keeps its own ending.
     println!("cargo::rustc-check-cfg=cfg(wolfos_desktop)");
+    // Set only for the no_std launch-contract library that `make test`
+    // builds; it keeps the contract's whole public API (ADR-0374).
+    println!("cargo::rustc-check-cfg=cfg(wolfos_contract)");
     // The AP stall test (ADR-0367) is the desktop with one fault added.
     let flavor = env::vars_os().any(|(name, _)| {
         let name = name.to_string_lossy();

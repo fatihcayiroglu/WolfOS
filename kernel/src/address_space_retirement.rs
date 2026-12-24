@@ -136,6 +136,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// cached global/PCID translations and a complete IPI/flush protocol.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "smp-address-space-retirement-smoke",
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
@@ -152,6 +153,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// Globally minted address-space generation for cross-ledger matching.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "smp-address-space-retirement-smoke",
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
@@ -169,6 +171,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// against this specific retirement gate. Does not authorize hardware.
     #[cfg(any(
         test,
+        wolfos_contract,
         feature = "smp-address-space-retirement-smoke",
         feature = "user-copy-smoke",
         feature = "user-elf-run-smoke",
@@ -185,7 +188,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// Read-only identity check for the *registered* trusted supervisor
     /// page-table root. This is not evidence that a CPU loaded that root;
     /// the caller must independently read/authenticate its hardware CR3.
-    #[cfg(any(test, wolfos_desktop))]
+    #[cfg(any(test, wolfos_contract, wolfos_desktop))]
     pub fn matches_supervisor_root(&self, root: u64) -> bool {
         self.supervisor_root == root
     }
