@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
+#[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
 pub enum ResumeError {
     Context(ContextError),
     Cpu(Error),
@@ -307,6 +307,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// other references; barrier metadata alone never permits unsafe reclaim.
     #[cfg(any(
         test,
+        wolfos_contract,
         all(
             any(
                 feature = "smp-address-space-retirement-smoke",
