@@ -108,7 +108,9 @@ pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
 pub const CMD_RESOURCE_UNREF: u32 = 0x0102;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_SET_SCANOUT: u32 = 0x0103;
+#[cfg(test)]
 pub const CMD_RESOURCE_FLUSH: u32 = 0x0104;
+#[cfg(test)]
 pub const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
