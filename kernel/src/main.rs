@@ -526,6 +526,7 @@ mod vtd_ir_smoke;
 mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
 #[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
+#[cfg(any(test, any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke")))]
 mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
