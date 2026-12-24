@@ -23,7 +23,6 @@
 //! reach it through `data_file_io.rs`, which routes `/data/` beside
 //! `vfs::Vfs`. Not in boot.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(not(test))]
 use crate::wolffs::{self, Volume};

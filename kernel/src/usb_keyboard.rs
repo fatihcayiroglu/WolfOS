@@ -7,7 +7,6 @@
 //! ErrorRollOver usage says the device could not tell which keys are down:
 //! it produces nothing and leaves the previous state as it was, as the
 //! specification asks. US layout only; no allocation.
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// Keys a boot report can hold at once.
 pub const BOOT_KEYS: usize = 6;

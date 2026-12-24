@@ -17,7 +17,6 @@
 //! its own address to the caller. It never answers a broadcast or multicast
 //! source, and never answers a packet sent to a broadcast address.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// Octets in an Ethernet address (`ETH_ALEN`).
 pub const MAC_BYTES: usize = 6;

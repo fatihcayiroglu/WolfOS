@@ -10,7 +10,6 @@
 //! 9.9, 9.10 and 11.4.
 
 #[path = "msi_address.rs"]
-#[allow(dead_code)]
 mod msi_address;
 
 /// Invalidation Queue Head, Tail and Address registers.

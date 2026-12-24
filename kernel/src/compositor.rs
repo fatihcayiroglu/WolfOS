@@ -14,7 +14,6 @@
 //! This is a CPU reference for the desktop, not a GPU path or a window
 //! system: there is no client protocol here. Windows added with
 //! `add_editable` can be redrawn in place with `edit`.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "gfx_raster.rs"]

@@ -5,7 +5,6 @@
 //! remove the last byte. A line longer than the buffer, or one holding a
 //! non-ASCII or other control byte, is reported as such once it ends,
 //! never cut or passed on partly.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line<'a> {

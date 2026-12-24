@@ -4,7 +4,6 @@
 
 // Shared pure contract for the VirtIO and QXL BAR-size stages; not
 // every variant is constructed in every feature flavor.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarKind { Io, Memory32, Memory64 }
 impl BarKind {
@@ -12,7 +11,6 @@ impl BarKind {
         match self { Self::Io=>"io", Self::Memory32=>"mem32", Self::Memory64=>"mem64" }
     }
 }
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError { BadType, BadSize, BadAlignment, OutsideAperture, Overflow }
 

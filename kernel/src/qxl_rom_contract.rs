@@ -19,7 +19,6 @@
 //! (producer: pixel pitch in mm truncated to integer mm), not refresh
 //! rates; they are carried as opaque data and never promoted to a
 //! verified timing by this parser.
-#![allow(dead_code)]
 
 pub const ROM_MAGIC: [u8; 4] = *b"QXRO";
 /// Bytes through the `modes_offset` field: the minimum header prefix

@@ -588,7 +588,6 @@ pub extern "C" fn enter(hhdm: u64) -> ! {
             elf, slot, table_frames, &frames[TABLE_FRAMES..FRAMES],
         ).unwrap_or_else(|_| fail("two_pt_independent_manifest"));
         let (tx, copied) = {
-            #[allow(unused_mut)]
             let mut tx = tx;
             let mut destinations:
                 [crate::user_elf_page_tables::OwnedLeafPage<'_>; LOAD_LEAVES] =

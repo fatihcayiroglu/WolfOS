@@ -288,7 +288,6 @@ extern "C" fn wolfos_ap_user_migration_dispatch(raw: *mut KernelTrapFrame, reaso
         let peer_bit = 1 << peer;
         if CLAIMED.fetch_or(peer_bit, Ordering::AcqRel) & peer_bit != 0 { fail_ap(43); }
         // Acquire of DETACHED establishes the peer's immutable frame.
-        #[allow(unused_mut)]
         let mut saved = unsafe { (*SAVED.0.get())[peer].assume_init_read() };
         if !valid_frame(p, peer, &saved, cs, ss, false)
             || PHASE[peer].load(Ordering::Acquire) != 1

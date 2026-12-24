@@ -346,7 +346,6 @@ mod vtd_ir;
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
-#[cfg_attr(not(all(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke")), allow(dead_code))]
 mod ioapic_rte;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_ioapic_uart;
@@ -368,7 +367,6 @@ mod irq_affinity;
 mod ap_steal_smoke;
 // Each proof uses part of the deque's API; host tests cover all of it.
 #[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
-#[allow(dead_code)]
 mod steal_deque;
 #[cfg(any(feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
 mod smp_sched;
@@ -384,7 +382,6 @@ mod legacy_pit;
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
-#[allow(dead_code)]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
 mod qemu_pci_write;
@@ -483,7 +480,6 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-boot-volume-smoke",
     feature = "nvme-wolffs-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_driver_smoke;
 #[cfg(any(
     feature = "nvme-driver-smoke",
@@ -492,7 +488,6 @@ mod nvme_driver_smoke;
     feature = "nvme-boot-volume-smoke",
     feature = "nvme-wolffs-smoke"
 ))]
-#[cfg_attr(not(feature = "nvme-driver-smoke"), allow(dead_code))]
 mod nvme_layout;
 #[cfg(feature = "nvme-iommu-smoke")]
 mod nvme_iommu_smoke;
@@ -530,7 +525,6 @@ mod vtd_ir_smoke;
 mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
 #[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
-#[allow(dead_code)]
 mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
@@ -706,18 +700,15 @@ mod display_scale;
 // the terminal flavors. Those flavors use only part of it, so the old
 // module-wide allowance stays for them alone (ADR-0328).
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal;
 // Cell widths shared by the terminal and WolfEditor (ADR-0338).
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
 mod unicode_width;
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_render;
 // Keyboard encoding for the terminal: key presses to the bytes a program
 // reads.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_keys;
 #[cfg(feature = "qemu-stdvga-terminal-smoke")]
 mod terminal_smoke;
@@ -845,20 +836,16 @@ mod gfx_raster_smoke;
 mod compositor;
 // WolfDesktop input routing over the compositor.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod desktop_input;
 // Keyboard layouts (US, Turkish Q) from HID usages.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod hid_keymap;
 // PS/2 scan code set 1 to HID usages, so a PS/2 keyboard feeds the same
 // layouts as USB.
 #[cfg(any(wolfos_desktop, feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod ps2_set1_hid;
 // WolfTerminal as an editable desktop window, and the desktop around it.
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg_attr(not(wolfos_desktop), allow(dead_code))]
 mod terminal_window;
 #[cfg(feature = "qemu-stdvga-compositor-smoke")]
 mod compositor_smoke;
@@ -914,7 +901,6 @@ mod acpi;
 mod acpi_layout;
 // FADT/DSDT power-off and reset decoding; host-tested, used by the S5 and
 // reset smokes. The reset flavor (which includes S5) uses all of it.
-#[cfg_attr(not(feature = "acpi-reset-smoke"), allow(dead_code))]
 mod acpi_power;
 mod acpi_tables;
 mod aml;

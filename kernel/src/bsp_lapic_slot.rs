@@ -36,7 +36,6 @@ pub fn map(
     Ok(base)
 }
 
-#[cfg_attr(feature = "ps2-graphics-ioapic-smoke", allow(dead_code))]
 pub fn unmap(mapper: &mut OffsetPageTable<'_>, base: u64) -> bool {
     unmap_device_page(mapper, SLOT, base)
 }

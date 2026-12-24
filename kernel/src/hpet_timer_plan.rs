@@ -45,7 +45,6 @@ pub const TN_WRITABLE: u32 =
     TN_LEVEL | TN_ENABLE | TN_PERIODIC | TN_SET_VALUE | TN_32BIT | TN_ROUTE_MASK | TN_FSB_ENABLE;
 
 #[path = "msi_address.rs"]
-#[allow(dead_code)]
 mod msi_address;
 
 const FEMTOSECONDS_PER_MICROSECOND: u128 = 1_000_000_000;

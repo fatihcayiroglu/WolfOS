@@ -17,7 +17,6 @@
 //! - Depth test, depth write, winding cull and a scissor rectangle.
 //! - Everything is validated before the first pixel is written: a rejected
 //!   draw leaves both buffers unchanged.
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// Fractional bits of a vertex coordinate (1/16 pixel).
 pub const SUBPIXEL_BITS: u32 = 4;

@@ -46,7 +46,6 @@ pub struct Sdt<'a> {
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl Sdt<'_> {
     pub const fn signature(&self) -> [u8; 4] {
         self.signature
@@ -168,10 +167,8 @@ pub fn parse_tpm2(table: &Sdt<'_>) -> Result<Tpm2Interface, TableError> {
 }
 
 /// Fixed length of the ACPI HPET description table (IA-PC HPET 1.0a, 3.2.4).
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
 pub const HPET_TABLE_LEN: usize = 56;
 
-#[cfg_attr(not(feature = "hpet-ap-timer-smoke"), allow(dead_code))]
 /// One event timer block as the firmware declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HpetTable {
@@ -605,7 +602,6 @@ pub struct DmarUnit<'a> {
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl DmarUnit<'_> {
     pub const fn segment(&self) -> u16 {
         self.segment
@@ -1410,7 +1406,6 @@ pub enum TpmOwnership {
     Unlisted,
 }
 
-#[cfg_attr(test, allow(dead_code))]
 impl TpmOwnership {
     pub const fn name(self) -> &'static str {
         match self {
@@ -2057,7 +2052,6 @@ fn ivrs_push_member(
 }
 
 // Read by the boot walk; the host tests read the fields directly.
-#[cfg_attr(test, allow(dead_code))]
 impl IvrsHardwareBlock<'_> {
     pub const fn kind(&self) -> u8 {
         self.kind

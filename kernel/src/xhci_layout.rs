@@ -9,7 +9,6 @@
 //! (5.6), the Supported Protocol extended capability (7.2) and TRBs
 //! (section 6.4).
 
-#![allow(dead_code)]
 
 pub const PAGE_BYTES: usize = 4096;
 pub const TRB_BYTES: usize = 16;

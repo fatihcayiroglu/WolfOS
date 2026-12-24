@@ -28,7 +28,6 @@ use terminal_window::scene::{Played, SceneError, Session};
 /// `sendkey` each, on a US-positioned keyboard read as Turkish Q:
 /// "İş günü@", a stray "x" rubbed out, then Enter. Read by the emulator
 /// harness and the host tests, not by the kernel.
-#[allow(dead_code)]
 pub const LIVE_KEYS: [&str; 11] = [
     "shift-apostrophe",
     "semicolon",
@@ -52,7 +51,6 @@ pub const LIVE_REPAINTS: u32 = 14;
 
 /// What the finished session must show: the program's reads and the
 /// screen, composed incrementally.
-#[allow(dead_code)]
 pub struct Expected {
     pub read: &'static [u8],
     pub fnv: u64,
@@ -61,7 +59,6 @@ pub struct Expected {
 }
 
 /// The line typed on a keyboard alone.
-#[allow(dead_code)]
 pub const LIVE: Expected = Expected {
     read: LIVE_READ,
     fnv: LIVE_FNV,
@@ -75,15 +72,10 @@ pub const LIVE: Expected = Expected {
 /// terminal and clicks, and `sendkey b` is read. Positions are the tablet's
 /// absolute values, 0..=POINTER_MAX on each axis, spread over the desktop
 /// (`scale`). Read by the emulator harness and the host tests.
-#[allow(dead_code)]
 pub const POINTER_MAX: i32 = 0x7fff;
-#[allow(dead_code)]
 pub const POINTER_PANEL: (i32, i32) = (4096, 6554);
-#[allow(dead_code)]
 pub const POINTER_TERMINAL: (i32, i32) = (23552, 21300);
-#[allow(dead_code)]
 pub const POINTER_PANEL_KEY: &str = "a";
-#[allow(dead_code)]
 pub const POINTER_TERMINAL_KEY: &str = "b";
 /// The bytes the program reads: the line, then the key typed after the
 /// click back into the terminal.
@@ -93,7 +85,6 @@ pub const POINTER_FNV: u64 = 0x9055_d2fb_1f59_7d5b;
 pub const POINTER_WRITTEN: u64 = 183_700;
 pub const POINTER_REPAINTS: u32 = 17;
 
-#[allow(dead_code)]
 pub const POINTER: Expected = Expected {
     read: POINTER_READ,
     fnv: POINTER_FNV,
@@ -103,7 +94,6 @@ pub const POINTER: Expected = Expected {
 
 /// An absolute pointer value, `0..=max`, as a coordinate on a desktop axis
 /// `span` pixels long: the device's whole range covers the desktop.
-#[allow(dead_code)]
 pub fn scale(value: i32, max: i32, span: u32) -> Option<i32> {
     if max <= 0 || value < 0 || value > max || span == 0 {
         return None;
@@ -154,7 +144,6 @@ impl<'a> Live<'a> {
     /// if the position changed, then a press or release for each button
     /// that changed, lowest first. Buttons are bits 0..8. Returns the
     /// window that has the keys afterwards.
-    #[allow(dead_code)]
     pub fn pointer(
         &mut self,
         buttons: u32,
@@ -181,7 +170,6 @@ impl<'a> Live<'a> {
     }
 
     /// Incremental repaints so far.
-    #[allow(dead_code)]
     pub fn repaints(&self) -> u32 {
         self.session.repaints()
     }
@@ -221,7 +209,6 @@ impl<'a> Live<'a> {
 }
 
 #[cfg(not(test))]
-#[cfg_attr(not(feature = "usb-desktop-terminal-smoke"), allow(unused_imports))]
 pub use kernel::{Desk, Evidence, open};
 #[cfg(all(not(test), feature = "ps2-desktop-terminal-smoke"))]
 pub use kernel::run;
@@ -329,7 +316,6 @@ mod kernel {
         }
 
         /// One byte from the PS/2 keyboard; what the program read is shown.
-        #[cfg_attr(not(feature = "ps2-desktop-terminal-smoke"), allow(dead_code))]
         pub fn byte(&mut self, byte: u8) -> Step {
             match self.live.byte(byte, self.screen) {
                 Ok(step) => self.after(step),
@@ -339,7 +325,6 @@ mod kernel {
 
         /// One press or release of a HID usage; what the program read is
         /// shown.
-        #[cfg_attr(not(feature = "usb-desktop-terminal-smoke"), allow(dead_code))]
         pub fn hid(&mut self, usage: u16, down: bool) -> Step {
             match self.live.hid(usage, down, self.screen) {
                 Ok(step) => self.after(step),
@@ -365,7 +350,6 @@ mod kernel {
         }
 
         /// Reads so far.
-        #[cfg_attr(not(feature = "usb-desktop-pointer-smoke"), allow(dead_code))]
         pub fn reads(&self) -> u32 {
             self.reads
         }
@@ -373,7 +357,6 @@ mod kernel {
         /// The line is done: compare with the host's result, scanout memory
         /// included, put back what was on the screen, and print the
         /// evidence line. Halts on any difference.
-        #[cfg_attr(feature = "usb-desktop-pointer-smoke", allow(dead_code))]
         pub fn finish(self, input: &Evidence) {
             self.finish_with(input, &LIVE)
         }

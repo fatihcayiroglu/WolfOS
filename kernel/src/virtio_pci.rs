@@ -8,7 +8,6 @@
 //! `pci_regs.h` and QEMU's `hw-pci-pci.h`; no code is copied. The
 //! virtio-gpu files keep their own reader; this one serves other devices.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// `PCI_VENDOR_ID_REDHAT_QUMRANET`.
 pub const VENDOR: u16 = 0x1af4;

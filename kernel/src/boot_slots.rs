@@ -35,7 +35,6 @@
 //! is not authentication.
 //!
 //! No allocation, no I/O; the caller reads and writes the copies.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub const RECORD_BYTES: usize = 128;
 pub const DEFAULT_TRIES: u8 = 3;

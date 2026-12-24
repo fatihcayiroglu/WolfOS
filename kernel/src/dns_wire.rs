@@ -3,7 +3,6 @@
 //! the response to the queried server address, UDP ports and live transaction;
 //! matching an ID and name is not authentication. No CNAME following, EDNS,
 //! TCP fallback or DNSSEC. Unknown RDATA is opaque, never used as an answer.
-#![cfg_attr(not(test), allow(dead_code))]
 
 pub const MAX_MESSAGE: usize = 512;
 const HEADER: usize = 12;

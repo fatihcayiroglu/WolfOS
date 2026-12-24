@@ -32,7 +32,6 @@
 //! task, so `new` refuses more tasks than a deque's capacity and a push can
 //! never find its deque full. Host tests: `rustc --edition=2024 --test`.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

@@ -331,7 +331,6 @@ pub const fn vtd_remapped_msi(index: u16) -> (u32, u32) {
 }
 
 #[path = "msi_address.rs"]
-#[allow(dead_code)]
 mod msi_address;
 
 /// IQA value for a 128-bit-descriptor queue of `2^(qs + 8)` entries

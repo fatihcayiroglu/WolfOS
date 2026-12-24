@@ -23,7 +23,6 @@
 //! load is uneven. Everything here is plain atomics and arithmetic and is
 //! host-tested with `rustc --test`; no APIC or device access.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

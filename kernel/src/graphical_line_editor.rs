@@ -54,7 +54,6 @@ impl<const CAP: usize> LineEditor<CAP> {
     }
 
     /// The line as typed so far (empty once it overflowed).
-    #[cfg_attr(not(feature = "xhci-smoke"), allow(dead_code))]
     pub fn text(&self) -> &[u8] {
         if self.overflow { &[] } else { &self.bytes[..self.len] }
     }

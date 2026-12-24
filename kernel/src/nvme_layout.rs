@@ -6,7 +6,6 @@
 //! registers (section 3.1), submission and completion queue entries
 //! (sections 4.2 and 4.6), and the Identify data structures (section 5.17).
 
-#![allow(dead_code)]
 
 /// Controller register offsets inside BAR0.
 pub const REG_CAP: usize = 0x00;

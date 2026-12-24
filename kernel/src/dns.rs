@@ -23,7 +23,6 @@
 //! The authority and additional sections are not read. Caching, retries,
 //! TCP fallback, IPv6 and DNSSEC are left to later work.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "net.rs"]

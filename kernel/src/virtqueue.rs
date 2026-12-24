@@ -18,7 +18,6 @@
 //! Ring memory is reached only through `Memory`, so the kernel can read the
 //! device's writes with volatile accesses while host tests use plain bytes.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 use core::sync::atomic::{fence, Ordering};
 

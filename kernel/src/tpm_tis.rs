@@ -82,20 +82,15 @@ pub enum TisError {
     CommandSize,
     /// CRB (ADR-0163): `INTF_ID.InterfaceType` is not "CRB active". The
     /// CRB variants are built only where `tpm_crb` is.
-    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
     CrbInterface(u8),
     /// CRB: a command or response buffer lies outside the owned locality-0
     /// page, cannot hold a header, or overlaps the other buffer.
-    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
     CrbBuffer,
     /// CRB: `CTRL_STS.tpmSts` reports the TPM in an unrecoverable state.
-    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
     CrbFatal,
     /// CRB: a previous start was still pending.
-    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
     CrbBusy,
     /// CRB: goIdle was not acknowledged within the budget.
-    #[cfg_attr(not(any(test, feature = "qemu-tpm-crb-smoke")), allow(dead_code))]
     CrbIdleTimeout,
 }
 

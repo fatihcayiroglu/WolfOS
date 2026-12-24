@@ -25,7 +25,6 @@
 //! address-conflict checks and retransmission timing are left to the caller
 //! and to later work.
 
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "net.rs"]

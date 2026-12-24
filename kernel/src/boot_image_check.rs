@@ -24,7 +24,6 @@
 //!
 //! No allocation and no I/O: the caller reads the image and feeds it to
 //! `Measure` in whatever chunks it reads.
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(test)]
 #[path = "boot_slots.rs"]

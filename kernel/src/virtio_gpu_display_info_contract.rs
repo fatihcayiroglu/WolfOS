@@ -76,7 +76,6 @@ fn check_plain_header(selected:u16,used_idx:u16,head:u32,written:u32,
 }
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live path uses validate_all / validate_index_fenced_all.
-#[allow(dead_code)]
 pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayOne,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
@@ -92,12 +91,10 @@ pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
 /// path consumes `primary()`/`enabled_count()`; full enumeration
 /// accessors are exercised by host contract tests until the
 /// multi-head consumer lands.
-#[allow(dead_code)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DisplayInfoAll{
     entries:[DisplayOne;MAX_SCANOUTS],
 }
-#[allow(dead_code)]
 impl DisplayInfoAll{
     pub fn entries(&self)->&[DisplayOne;MAX_SCANOUTS]{&self.entries}
     pub fn entry(&self,index:usize)->Option<DisplayOne>{
@@ -127,7 +124,6 @@ fn validate_entries(response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>
 /// Plain (unfenced) all-scanout validation with the same header gates as
 /// `validate`, applied to every entry. Consumed live by the
 /// GET_DISPLAY_INFO stage.
-#[allow(dead_code)]
 pub fn validate_all(selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES])->Result<DisplayInfoAll,Error>{
     check_plain_header(selected,used_idx,head,written,response)?;
@@ -163,7 +159,6 @@ fn check_fenced_header(
 }
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live desktop chain uses validate_index_fenced_all.
-#[allow(dead_code)]
 pub fn validate_index_fenced(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,
@@ -178,7 +173,6 @@ pub fn validate_index_fenced(
 /// `validate_index_fenced`, plus every entry validated. A mode switch
 /// readback for scanout 0 therefore cannot pass on a response whose
 /// other scanouts are malformed.
-#[allow(dead_code)]
 pub fn validate_index_fenced_all(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,

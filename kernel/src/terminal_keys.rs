@@ -14,7 +14,6 @@
 
 #[cfg(test)]
 #[path = "terminal.rs"]
-#[allow(dead_code)]
 mod terminal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

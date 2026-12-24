@@ -8,7 +8,6 @@
 //! USB 2.0 specification, chapter 9 (setup packets and standard
 //! descriptors). Only 32-byte contexts (HCCPARAMS1.CSZ = 0) are built.
 
-#![allow(dead_code)]
 
 pub const TRB_SETUP_STAGE: u32 = 2;
 pub const TRB_DATA_STAGE: u32 = 3;

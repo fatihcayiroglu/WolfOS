@@ -52,7 +52,6 @@ struct EdidProof{
 /// Real driver observations handed to the display mode catalog stage. None of
 /// these fields is GPU timing evidence by itself; the catalog grades each one.
 #[derive(Clone,Copy)]
-#[allow(dead_code)]
 struct CatalogFacts{
     device_width:u32, device_height:u32,
     edid_mode_count:usize, edid_refresh_millihz:u32,
