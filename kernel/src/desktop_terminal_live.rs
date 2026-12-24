@@ -28,6 +28,7 @@ use terminal_window::scene::{Played, SceneError, Session};
 /// `sendkey` each, on a US-positioned keyboard read as Turkish Q:
 /// "İş günü@", a stray "x" rubbed out, then Enter. Read by the emulator
 /// harness and the host tests, not by the kernel.
+#[cfg(test)]
 pub const LIVE_KEYS: [&str; 11] = [
     "shift-apostrophe",
     "semicolon",
@@ -72,10 +73,15 @@ pub const LIVE: Expected = Expected {
 /// terminal and clicks, and `sendkey b` is read. Positions are the tablet's
 /// absolute values, 0..=POINTER_MAX on each axis, spread over the desktop
 /// (`scale`). Read by the emulator harness and the host tests.
+#[cfg(test)]
 pub const POINTER_MAX: i32 = 0x7fff;
+#[cfg(test)]
 pub const POINTER_PANEL: (i32, i32) = (4096, 6554);
+#[cfg(test)]
 pub const POINTER_TERMINAL: (i32, i32) = (23552, 21300);
+#[cfg(test)]
 pub const POINTER_PANEL_KEY: &str = "a";
+#[cfg(test)]
 pub const POINTER_TERMINAL_KEY: &str = "b";
 /// The bytes the program reads: the line, then the key typed after the
 /// click back into the terminal.
