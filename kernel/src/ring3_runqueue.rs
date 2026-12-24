@@ -165,6 +165,7 @@ impl<const N: usize> Ring3RunQueue<N> {
         feature = "p3-ring3-event-wait-hardware-smoke",
         feature = "smp-address-space-retirement-smoke",
     ))]
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
     pub fn last_block_handoff(&self) -> Option<(Handle, Handle)> { self.last_block_handoff }
     #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn occupied(&self) -> usize {
