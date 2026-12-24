@@ -226,6 +226,7 @@ impl Fadt {
 /// The legacy PCI configuration mechanism (ports 0xcf8/0xcfc) for a
 /// reset register in PCI config space on bus 0: the address to write to
 /// 0xcf8, and the data port to write the byte to.
+#[cfg(any(test, any(feature = "acpi-reset-smoke", feature = "serial-shell", wolfos_desktop)))]
 pub fn pci_config_byte(device: u8, function: u8, offset: u8) -> Option<(u32, u16)> {
     if device > 31 || function > 7 {
         return None;
