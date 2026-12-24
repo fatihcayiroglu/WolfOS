@@ -37,7 +37,9 @@ pub const ENOSYS: u64 = (-38i64) as u64;
 #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const EINVAL: u64 = (-22i64) as u64;
 
+#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const GPR_BYTES: usize = 15 * 8;
+#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-syscall-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub const FRAME_BYTES: usize = GPR_BYTES + 5 * 8;
 
 /// In a running user task, ordinary arithmetic (XOR, CMP) changes CF, PF,
