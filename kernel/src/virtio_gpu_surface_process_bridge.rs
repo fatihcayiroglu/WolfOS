@@ -96,6 +96,7 @@ pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
 /// run close_exited() then independently drain/retire all handles *before*
 /// invoking ProcessTable::reap. This check itself does not mutate ProcessTable.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, any(feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 pub fn ready_to_reap<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>, ledger: &SurfaceLedger<N>, pid: u64,
 ) -> Result<(), Error> {
@@ -123,6 +124,7 @@ fn close_owner<const N: usize>(
 /// Call under the same lock after ProcessTable has recorded EXITED and
 /// before PMM release. No GPU completion is fabricated.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+#[cfg(any(test, any(feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 pub fn close_exited<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &mut SurfaceLedger<N>, pid: u64,
@@ -179,6 +181,7 @@ pub fn ready_to_cancel<const S: usize, const F: usize, const N: usize>(
 /// actual Ring3 EXIT handler or PMM release yet.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 #[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(test, any(feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 pub fn reap_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
