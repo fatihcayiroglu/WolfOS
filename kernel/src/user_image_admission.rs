@@ -11,9 +11,13 @@
 use crate::elf64_page_image::{
     audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE,
 };
-use crate::elf64_preflight::ImagePlan;
 use crate::user_vm_layout::ENTRY_COUNT;
-use crate::user_vm_multi::{self, ElfBindingError, UserPage, TABLE_FRAMES};
+use crate::user_vm_multi::{ElfBindingError, UserPage};
+// Only the shadow-VM proof binds a whole image plan.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::elf64_preflight::ImagePlan;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::user_vm_multi::{self, TABLE_FRAMES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {

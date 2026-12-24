@@ -8,9 +8,15 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::{instructions::{interrupts, tlb}, registers::control::Cr3, VirtAddr};
 use crate::{kernel_stack_guard::{
-    GuardPlan, OWNED, ENTRIES, PAGE, BASE, LOWER_GUARD, UPPER_GUARD,
+    GuardPlan, OWNED, ENTRIES, PAGE, BASE,
     STACK_BOTTOM, STACK_TOP, ROOT_INDEX,
 }, pmm, serial};
+// Only the fault flavors touch a guard page.
+#[cfg(any(
+    feature = "kernel-stack-guard-fault-smoke",
+    feature = "kernel-stack-guard-upper-fault-smoke",
+))]
+use crate::kernel_stack_guard::{LOWER_GUARD, UPPER_GUARD};
 
 const LOW_CANARY: u64 = 0x574f_4c46_4752_4431;
 const HIGH_CANARY: u64 = 0x574f_4c46_4752_4432;

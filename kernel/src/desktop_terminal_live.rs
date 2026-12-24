@@ -231,7 +231,10 @@ pub use kernel::run;
 
 #[cfg(not(test))]
 mod kernel {
-    use super::{Expected, LIVE, Live, Step};
+    use super::{Expected, Live, Step};
+    // The pointer flavor checks its own expectation, not the typed line.
+    #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
+    use super::LIVE;
     use crate::{serial, terminal_window::scene};
 
     /// Top-left pixel of the region the desktop is shown in.

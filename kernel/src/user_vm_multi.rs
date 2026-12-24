@@ -9,8 +9,14 @@
 //! ALL 2048 entries, including every unused PT leaf and the high half.
 //! This is not a general multi-PT VMM, a runnable CR3, or Ring 3 execution.
 
-use crate::elf64_preflight::{preflight, ElfError, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
+use crate::elf64_preflight::ElfError;
+// Only the shadow-VM proof builds and audits the tables here; the ELF run
+// flavors use the binding types alone.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
+use crate::elf64_preflight::{preflight, ImagePlan, PAGE_BYTES, USER_MIN, USER_END};
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::elf64_page_image::{audit_materialized_batch, audit_zeroed_stack, PageAuditError, PAGE_SIZE};
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 use crate::user_vm_layout::{
     indices, Indices, ENTRY_COUNT, NX, PRESENT, USER, WRITABLE,
 };

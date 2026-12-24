@@ -9,7 +9,26 @@
 //!
 //! This module does not map pages, launch arbitrary ELF files, schedule
 //! threads, allocate physical frames or free PMM memory.
+// Only the locked table cell, built for the user-program stages, uses these.
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 use core::cell::UnsafeCell;
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(test)]
@@ -18,7 +37,29 @@ pub(crate) mod standalone_process;
 #[cfg(test)]
 use standalone_process::{CountedFrames, ProcessError, ProcessRecord, ProcessState, PAGE};
 #[cfg(not(test))]
-use crate::process_lifecycle::{ProcessError, ProcessRecord, ProcessState, PAGE};
+use crate::process_lifecycle::{ProcessError, ProcessRecord, ProcessState};
+// Only the stages that check a supervisor CR3 use it.
+#[cfg(all(
+    not(test),
+    any(
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ),
+))]
+use crate::process_lifecycle::PAGE;
 // Only the stages that reap or cancel with a frame lease name it.
 #[cfg(all(
     not(test),

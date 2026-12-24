@@ -45,12 +45,15 @@ mod boot_image_check;
 mod boot_slots;
 
 use crate::boot_image_check::{
-    self as image_check, ImageKey, ImageRefusal, MANIFEST_BYTES, Measure, Measurement,
-    SignatureCheck, SignedImage, SlotEvidence, SystemImageManifest, TRUSTED_IMAGE_KEYS,
+    ImageKey, MANIFEST_BYTES, Measure, SignatureCheck, SignedImage, SlotEvidence,
+    TRUSTED_IMAGE_KEYS,
 };
-use crate::boot_slots::{
-    self as slots, Decision, Manifest, PolicyError, RECORD_BYTES, Record, Slot,
-};
+use crate::boot_slots::{self as slots, Decision, RECORD_BYTES, Record};
+// Only the update installer, which no stage runs yet, names these.
+#[cfg(test)]
+use crate::boot_image_check::{self as image_check, ImageRefusal, Measurement, SystemImageManifest};
+#[cfg(test)]
+use crate::boot_slots::{Manifest, PolicyError, Slot};
 
 pub trait BlockDevice {
     /// Bytes per block: 512 or 4096.

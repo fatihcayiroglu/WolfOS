@@ -7,8 +7,14 @@ use core::sync::atomic::{AtomicBool,Ordering};
 use x86_64::{VirtAddr, instructions::{interrupts,tlb}, registers::control::Cr3};
 use crate::{high_half_stack_arena::{
     GuardedArena,PT_ENTRIES,OWNED,TABLE_PAGES,
-    BASE,PAGE,ROOT_INDEX,lower_guard,upper_guard,
+    BASE,PAGE,ROOT_INDEX,
 },pmm,serial};
+// Only the fault flavors touch a guard page.
+#[cfg(any(
+    feature = "high-half-stack-arena-lower-fault-smoke",
+    feature = "high-half-stack-arena-upper-fault-smoke",
+))]
+use crate::high_half_stack_arena::{lower_guard, upper_guard};
 
 const CANARY:u64=0x5753_544b_4152_454e;
 static ARMED:AtomicBool=AtomicBool::new(false);
