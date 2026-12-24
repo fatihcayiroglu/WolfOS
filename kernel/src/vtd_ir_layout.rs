@@ -9,8 +9,11 @@
 //! References are to the Intel VT-d specification (rev. 4.x), chapters 5, 6.5,
 //! 9.9, 9.10 and 11.4.
 
+#[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
+#[cfg(not(test))]
+use crate::msi_address;
 
 /// Invalidation Queue Head, Tail and Address registers.
 pub const REG_IQH: u64 = 0x80;

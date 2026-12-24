@@ -106,8 +106,11 @@ const _: () = assert!(AMDVI_MSI_ADDRESS & 0b100 == 0, "destination mode must be 
 
 // The one MSI address encoder (ADR-0202), shared with msi_layout,
 // hpet_timer_plan and the VT-d layouts.
+#[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
+#[cfg(not(test))]
+use crate::msi_address;
 /// A compatibility-format (non-remappable) MSI to one xAPIC; the AMD-Vi
 /// smoke uses it to show that such a message is dropped by the blocking
 /// table.

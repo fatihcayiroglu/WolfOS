@@ -44,8 +44,11 @@ pub const TN_FSB_CAP: u32 = 1 << 15;
 pub const TN_WRITABLE: u32 =
     TN_LEVEL | TN_ENABLE | TN_PERIODIC | TN_SET_VALUE | TN_32BIT | TN_ROUTE_MASK | TN_FSB_ENABLE;
 
+#[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
+#[cfg(not(test))]
+use crate::msi_address;
 
 const FEMTOSECONDS_PER_MICROSECOND: u128 = 1_000_000_000;
 

@@ -20,8 +20,11 @@ const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
 const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
 
+#[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
+#[cfg(not(test))]
+use crate::msi_address;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsiError {

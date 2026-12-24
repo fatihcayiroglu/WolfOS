@@ -348,6 +348,9 @@ mod pmm_layout;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke", feature = "nvme-iommu-smoke"))]
 mod dma_protection;
 mod iommu_backend;
+// The one MSI address encoder (ADR-0202). The kernel builds it once; the
+// modules that are also compiled alone for host tests include it there.
+mod msi_address;
 mod vtd_ir;
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
