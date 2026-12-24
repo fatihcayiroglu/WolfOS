@@ -53,9 +53,19 @@ for `ebd881e` showed that this loses keys: the desktop logged
 `WOLFOS_DESKTOP_COMMAND name=unknown`, and the move never happened.
 Commands are typed with QEMU's default hold again.
 
-Instead, `simd` takes an optional first argument of one digit, 2 to 9.
-It runs that many times its 96 checks, still a multiple of four, so a
-system call and a sleep still end every fourth round. The smoke starts
-the simd it moves as `run simd 4 &`. On a fast runner that gives about
-four seconds, against about 1.5 seconds for the wait and the typed move.
-The other simd runs the default 96 checks.
+Next, the moved `simd` ran four times its checks (`run simd 4 &`). That
+failed too: on a 16-vCPU runner the desktop took more than four seconds
+to take in the typed command while seven programs kept the other vCPUs
+busy. Any fixed length races the desktop's speed.
+
+So the moved `simd` now waits for its move. Run as `simd m`, it checks
+its registers as before. At every fourth round it also asks for its CPU
+mask (call 60) and, once that mask is the BSP alone, for the CPU it runs
+on (call 62). It finishes only when the mask is the BSP alone and it runs
+there, and after at least its usual 96 rounds. If no move comes within
+3072 rounds, it exits 5 ("simd not moved"), which the smoke reports as a
+failure, so a missing move cannot pass. It does not watch for the AP
+itself: its first call after its first AP slice can come after the move.
+The smoke's `WOLFOS_APP_ON_AP` wait and the kernel's CPU mask (`ran`)
+show that it ran on an AP first. Without an argument, `simd` runs its 96
+rounds as before.

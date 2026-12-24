@@ -346,12 +346,11 @@ def boot(iso: Path, cpus: int, model: str, stall: bool = False) -> list[str]:
                 lost = int(found.group(1)) if found else 0
             moved_simd = simd_move(cpus, stall)
             for pid in (spins + 1, spins + 2):
-                # The simd to be moved runs four times the checks: typing
-                # its taskset takes QEMU about 1.4 s (100 ms per key), and
-                # with an AP to itself a plain simd ends in about a second
-                # on a fast runner (ADR-0371).
-                slow = " 4" if moved_simd and pid == moved_simd[0] else ""
-                command(f"run simd{slow} &", f"WOLFOS_APP_SPAWN name=simd pid={pid} ".encode())
+                # The simd to be moved runs as "simd m": it keeps checking
+                # its registers until it has run on an AP and then on the
+                # BSP, so the move cannot come too late (ADR-0371).
+                follow = " m" if moved_simd and pid == moved_simd[0] else ""
+                command(f"run simd{follow} &", f"WOLFOS_APP_SPAWN name=simd pid={pid} ".encode())
             if moved_simd:
                 # Move it in mid-run: once a slice of it has come back from
                 # an AP.

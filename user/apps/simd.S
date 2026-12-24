@@ -8,7 +8,8 @@
 // change to them comes from outside.
 //   21 GETPID, 4 PUTC, 23 SLEEP(ticks), 9 EXIT_STATUS.
 // Exit 0 "simd sse ok" or "simd avx ok"; 3 "simd dirty" if a register
-// did not start initial; 4 "simd corrupt" if one changed.
+// did not start initial; 4 "simd corrupt" if one changed; 5 "simd not
+// moved" if, run as "simd m", no move to the BSP came in time.
 
 .intel_syntax noprefix
 
@@ -19,28 +20,27 @@ cur:    .skip 512    # FXSAVE image at each check
 want:   .skip 512    # XMM patterns, then the YMM upper halves
 hi:     .skip 256    # YMM upper halves read back
 scratch:.skip 8
-rounds: .skip 4    # checks to run: 96, or 96 times the argument
+rounds: .skip 4    # checks to run: 96, or at most 3072 when followed
+follow: .skip 4    # 1 with the argument "m"
+moved:  .skip 4    # its CPUs became the BSP alone, and it runs there
 
 .section .text
 .global _start
 _start:
-    // RDI = argc, RSI = argv (ADR-0344): a first argument of one digit,
-    // 2 to 9, runs that many times the 96 checks (ADR-0371), so a test
-    // can move it between CPUs while it still runs.
+    // RDI = argc, RSI = argv (ADR-0344). With the argument "m" it is
+    // moved by a test (ADR-0371): it keeps checking, beyond its 96
+    // rounds, until its CPUs are the BSP alone and it runs there, and
+    // exits 5 ("simd not moved") if that has not happened after 3072
+    // rounds.
     mov dword ptr [rip + rounds], 96
+    mov dword ptr [rip + follow], 0
     cmp rdi, 2
     jb 0f
     mov rax, [rsi + 8]
-    movzx ecx, byte ptr [rax]
-    cmp byte ptr [rax + 1], 0
+    cmp word ptr [rax], 0x006d    # "m" and its NUL
     jne 0f
-    sub ecx, 48    # '0'
-    cmp ecx, 2
-    jb 0f
-    cmp ecx, 9
-    ja 0f
-    imul ecx, ecx, 96
-    mov [rip + rounds], ecx
+    mov dword ptr [rip + rounds], 3072
+    mov dword ptr [rip + follow], 1
 0:
     mov eax, 21
     xor edi, edi
@@ -171,9 +171,38 @@ round:
     jnz corrupt
     call check
     jne corrupt
+    cmp dword ptr [rip + follow], 0
+    je 6f
+    // Moved by the test: its CPUs are now the BSP alone, and it runs
+    // there.
+    mov eax, 60
+    xor edi, edi
+    xor esi, esi
+    int 0x80
+    cmp rax, 1
+    jne 9f
+    mov eax, 62
+    xor edi, edi
+    xor esi, esi
+    int 0x80
+    test rax, rax
+    js corrupt
+    jnz 9f
+    mov dword ptr [rip + moved], 1
+9:
+    call check
+    jne corrupt
+    // Moved, and at least its usual 96 rounds done: finish.
+    cmp dword ptr [rip + moved], 0
+    je 6f
+    cmp r12d, 3072 - 96
+    jbe 10f
 6:
     dec r12d
     jnz round
+    cmp dword ptr [rip + follow], 0
+    jne not_moved
+10:
 
     lea rbx, [rip + sse_ok]
     test r14d, r14d
@@ -192,6 +221,15 @@ dirty:
     call print
     mov eax, 9
     mov edi, 3
+    xor esi, esi
+    int 0x80
+    ud2
+
+not_moved:
+    lea rbx, [rip + not_moved_text]
+    call print
+    mov eax, 9
+    mov edi, 5
     xor esi, esi
     int 0x80
     ud2
@@ -282,6 +320,7 @@ print:
 
 .section .data
 sse_ok:       .asciz "simd sse ok\n"
+not_moved_text: .asciz "simd not moved\n"
 avx_ok:       .asciz "simd avx ok\n"
 dirty_text:   .asciz "simd dirty\n"
 corrupt_text: .asciz "simd corrupt\n"
