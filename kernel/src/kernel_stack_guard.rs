@@ -11,9 +11,11 @@ pub const STACK_PAGES: usize = 4;
 pub const OWNED: usize = 7; // new PDPT + PD + PT + four independent stack pages
 pub const ENTRIES: usize = 512;
 pub const BASE: u64 = 0x0000_5000_0000_0000; // distinct from P1 0x4000... slot
+#[cfg(any(test, any(feature = "kernel-stack-guard-fault-smoke", feature = "kernel-stack-guard-upper-fault-smoke")))]
 pub const LOWER_GUARD: u64 = BASE;
 pub const STACK_BOTTOM: u64 = BASE + PAGE;
 pub const STACK_TOP: u64 = BASE + 5 * PAGE;
+#[cfg(any(test, any(feature = "kernel-stack-guard-fault-smoke", feature = "kernel-stack-guard-upper-fault-smoke")))]
 pub const UPPER_GUARD: u64 = STACK_TOP;
 pub const ROOT_INDEX: usize = ((BASE >> 39) & 511) as usize;
 const PRESENT: u64 = 1;
