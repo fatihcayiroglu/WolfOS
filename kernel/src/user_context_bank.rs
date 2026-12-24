@@ -52,14 +52,20 @@ use crate::process_lifecycle::ProcessState;
 #[path = "elf64_preflight.rs"]
 mod elf_preflight_for_admission;
 use elf_preflight_for_admission::ElfError;
+// Only `admit_elf_batch` validates images: the same gates as it.
 #[cfg(any(
     test,
     feature = "kernel-stack-lease-smoke",
     feature = "p2-handoff-preflight-smoke",
-    feature = "p3-ring3-four-elf-preflight-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "p2-ring3-yield-smoke",
     feature = "process-table-smoke",
     feature = "user-context-smoke",
+    feature = "user-fx-smoke",
 ))]
+#[cfg(any(test, feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke"))]
 use elf_preflight_for_admission::{preflight as validate_elf, PAGE_BYTES};
 
 /// No PID, PMM lease or saved IRET frame is published if the ELF-to-frame
