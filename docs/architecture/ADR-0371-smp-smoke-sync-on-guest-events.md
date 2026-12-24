@@ -78,3 +78,8 @@ seconds, at most four times. A wrong line that does change an affinity
 logs a different `WOLFOS_APP_AFFINITY` line, and the check's exact list
 of affinity lines fails on it. Why the busy desktop took in a different
 line is not yet known.
+
+The cause is now known, and the retry is gone. ADR-0373 found that keys
+were lost in QEMU's PS/2 queue while `run_aps` kept IRQ1 off, and fixed
+that in the kernel. The smoke now types the move once and checks that
+every byte it typed arrived.
