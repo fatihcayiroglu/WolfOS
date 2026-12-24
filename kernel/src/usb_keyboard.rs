@@ -103,6 +103,7 @@ impl BootKeyboardDecoder {
 }
 
 /// One keyboard-page usage under the US layout.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub fn translate(usage: u8, shift: bool, caps_lock: bool) -> Option<Key> {
     const DIGITS: &[u8; 10] = b"1234567890";
     const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
