@@ -95,6 +95,7 @@ fn decode(slot: u16) -> Option<KeyEvent> {
 ///
 /// A loss record and the key after it go in together, so the record takes
 /// its place before that key even when the consumer is slow.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub struct EventQueue<const CAP: usize> {
     slots: [AtomicU16; CAP],
     /// Count of the loss record in each slot (valid while that slot holds
@@ -108,6 +109,7 @@ pub struct EventQueue<const CAP: usize> {
     dropped: AtomicU32,
 }
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 impl<const CAP: usize> EventQueue<CAP> {
     const CAPACITY: u32 = {
         assert!(CAP >= 2 && CAP <= 1 << 16, "queue needs 2..=65536 slots");
