@@ -4,13 +4,16 @@
 //! any corresponding real trap/IRQ handoff. Issue #106 (host milestone).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 pub struct Handle { pub pid: u64, pub generation: u64 }
 
 /// Opaque proof of one specific event-bound wait, including a nonreusable
 /// monotonically increasing sequence. Neither a PID nor an event ID alone
 /// can authenticate a later wake. Caller still authenticates event origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 pub struct WaitTicket { handle: Handle, event: u64, sequence: u64 }
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 impl WaitTicket {
     /// Identifies the queue incarnation named by this ticket. It does NOT
     /// authenticate event origin or authorize wakeup without queue validation.
@@ -25,12 +28,15 @@ pub enum State { Empty, Ready, Running, Blocked, Exited }
 pub enum Error { InvalidPid, DuplicatePid, InvalidQuantum, InvalidEvent, WrongEvent, Full, Stale, WrongState, NoRunnable, Overflow }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 pub struct Slot {
     pub handle: Handle,
     pub state: State,
     pub ticks: u64,
 }
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 impl Slot {
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     const EMPTY: Self = Self {
         handle: Handle { pid: 0, generation: 0 },
         state: State::Empty,
@@ -42,6 +48,7 @@ impl Slot {
 /// Distinct handles are never reused until generation exhaustion (fail closed).
 /// Every erroneous operation leaves *all* queue fields unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 pub struct Ring3RunQueue<const N: usize> {
     slots: [Slot; N],
     active: Option<usize>,
@@ -63,12 +70,16 @@ pub struct Ring3RunQueue<const N: usize> {
     next_wait_sequence: u64,
 }
 
+#[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
 impl<const N: usize> Ring3RunQueue<N> {
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub const fn new() -> Self {
         Self { slots: [Slot::EMPTY; N], active: None, switches: 0, generation: 0, slice_ticks: 0, last_handoff: None, last_block_handoff: None, wait_events: [0; N], wait_sequences: [0; N], next_wait_sequence: 0 }
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn slots(&self) -> [Slot; N] { self.slots }
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn running(&self) -> Option<Handle> {
         self.active.map(|i| self.slots[i].handle)
     }
@@ -87,6 +98,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     pub fn last_policy_handoff(&self) -> Option<(Handle, Handle)> { self.last_handoff }
     /// The last policy-only BLOCK dispatch, if it has not been superseded.
     /// A trusted caller must still prove a real trap and saved CPU state.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn last_block_handoff(&self) -> Option<(Handle, Handle)> { self.last_block_handoff }
     #[cfg(any(test, feature = "p3-ring3-four-elf-preflight-smoke"))]
     pub fn occupied(&self) -> usize {
@@ -100,12 +112,14 @@ impl<const N: usize> Ring3RunQueue<N> {
         }).ok_or(Error::Stale)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     fn ready_after(&self, from: usize) -> Option<usize> {
         if N == 0 { return None; }
         (1..=N).map(|step| (from + step) % N)
             .find(|&j| self.slots[j].state == State::Ready)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn admit(&mut self, pid: u64) -> Result<Handle, Error> {
         if pid == 0 { return Err(Error::InvalidPid); }
         if self.slots.iter().any(|s| {
@@ -126,6 +140,7 @@ impl<const N: usize> Ring3RunQueue<N> {
 
     /// Explicit dispatch after initial admission or when all tasks had
     /// blocked; this is NOT a hardware IRQ or a counted timer switch.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn start_next(&mut self) -> Result<Handle, Error> {
         if self.active.is_some() { return Err(Error::WrongState); }
         let i = self.slots.iter().position(|s| s.state == State::Ready)
@@ -228,6 +243,7 @@ impl<const N: usize> Ring3RunQueue<N> {
         Ok(self.slots[j].handle)
     }
 
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn block_current(&mut self, running: Handle) -> Result<Option<Handle>, Error> {
         let i = self.active.ok_or(Error::NoRunnable)?;
         if self.slots[i].handle != running || self.slots[i].state != State::Running {
@@ -251,6 +267,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// Checked sequence allocation happens BEFORE blocking, so exhaustion
     /// leaves all queue fields unchanged. Reusing an event ID for the same PID
     /// will not authorize delayed signals from a previous wait instance.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-event-wait-hardware-smoke", feature = "smp-address-space-retirement-smoke")))]
     pub fn block_current_for_event(
         &mut self, running: Handle, event: u64,
     ) -> Result<(Option<Handle>, WaitTicket), Error> {
