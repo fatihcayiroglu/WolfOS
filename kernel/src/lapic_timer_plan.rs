@@ -49,6 +49,7 @@ pub fn periodic_timer_plan(
 /// commit must be the FINAL initial-count write, AFTER the LVT is unmasked.
 /// The caller must hold IF=0, finish task/IDT/FX setup, then execute start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke")))]
 pub struct OneShotTimerPlan {
     pub preparation: [RegisterWrite; 3],
     pub arm: RegisterWrite,
@@ -56,6 +57,7 @@ pub struct OneShotTimerPlan {
     pub mask: RegisterWrite,
 }
 
+#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke")))]
 pub fn one_shot_timer_plan(
     vector: u8,
     divisor: u32,
