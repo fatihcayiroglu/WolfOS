@@ -103,6 +103,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     }
 
     /// Exact physical ownership, safe for counted batches and audits.
+    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
     pub fn leased_frames(&self) -> &[u64] {
         self.batch.leased_frames()
     }

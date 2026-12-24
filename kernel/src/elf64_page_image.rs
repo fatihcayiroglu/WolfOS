@@ -162,9 +162,11 @@ pub fn materialize_batch<const N: usize>(
 
 /// Exact-size writable 4-KiB backing for atomic ELF staging.
 /// The element type fixes the page size at compile time, without an allocator.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub trait PageBacking {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE];
 }
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 impl PageBacking for &mut [u8; PAGE_SIZE] {
     fn page_bytes_mut(&mut self) -> &mut [u8; PAGE_SIZE] { &mut **self }
 }
@@ -174,6 +176,7 @@ impl PageBacking for &mut [u8; PAGE_SIZE] {
 /// before the FIRST backing page is mutated. Unused capacity is inaccessible;
 /// callers may admit one, two or three ELF LOAD leaves without heap allocation.
 /// This does not own frames, map PTEs, or activate a CR3.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 pub fn materialize_bounded<const MAX: usize>(
     input: &[u8],
     requests: &[(&LoadSegment, u64)],
