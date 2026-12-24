@@ -125,6 +125,7 @@ impl<const FILES: usize, const CAP: usize> Vfs<FILES, CAP> {
     }
     /// Resolve a validated PID-owned descriptor back to the underlying
     /// canonical path. Authorization is checked again on *each* READ.
+    #[cfg(any(test, feature = "user-file-io-smoke"))]
     pub fn descriptor_path(&self, pid: u64, token: Descriptor)
         -> Result<&str, VfsError>
     {
