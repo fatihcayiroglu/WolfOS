@@ -306,6 +306,7 @@ pub mod scene {
     const ANSWER: &[u8] = b"merhaba, d\xc3\xbcnya\r\n";
 
     /// Turkish Q: "İş çağı", a stray "x" rubbed out, then Enter.
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     const TYPED: [(u32, bool); 22] = [
         (SHIFT, true),
         (0x34, true),
@@ -584,6 +585,7 @@ pub mod scene {
     }
 
     /// Play the scripted session. `screen` is WIDTH x HEIGHT with no padding.
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub fn play(
         screen: &mut [u32],
         panel: &mut [u32],
