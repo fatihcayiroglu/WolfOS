@@ -69,6 +69,7 @@ pub fn validate(frame: Ring3Entry) -> Result<(), EntryError> {
 /// RIP/RSP/selector/supervisor RSP0 contract as the historical IF=0
 /// entry, but allow exactly IF=1 and no other additional flag. The
 /// original validate() contract is unchanged for all existing guests.
+#[cfg(any(test, any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", wolfos_desktop)))]
 pub fn validate_interruptible(frame: Ring3Entry)->Result<(),EntryError>{
     if frame.rflags != (RFLAGS_FIXED | (1<<9)){
         return Err(EntryError::InvalidFlags)
