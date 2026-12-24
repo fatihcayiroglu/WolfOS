@@ -79,6 +79,7 @@ pub(crate) fn write(slot: u64, offset: usize, value: u32) {
 }
 
 // The AMD-Vi stage checks whole IRR/ISR banks instead.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub(crate) fn vector_bit(slot: u64, bank: usize, vector: u8) -> bool {
     read(slot, bank + usize::from(vector / 32) * 0x10) & (1 << (vector % 32)) != 0
 }

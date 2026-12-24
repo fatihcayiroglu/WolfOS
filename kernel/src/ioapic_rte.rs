@@ -171,6 +171,7 @@ pub const fn amdvi_remapped_rte_index(entry: u64) -> Option<u32> {
 /// at index_h << 15 | index_l and does not add the subhandle; it only
 /// traces a vector that differs from the IRTE's. The CPU receives the
 /// IRTE's vector.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_remapped_rte(index: u16, subhandle: u8, active_low: bool, level: bool, masked: bool) -> u64 {
     let mut entry = subhandle as u64
         | VTD_RTE_IR_FORMAT
@@ -191,14 +192,18 @@ pub const fn vtd_remapped_rte(index: u16, subhandle: u8, active_low: bool, level
 }
 
 /// IR format bit and index fields of a VT-d remappable entry.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_RTE_IR_FORMAT: u64 = 1 << 48;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_RTE_INDEX_LOW_SHIFT: u32 = 49;
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 const VTD_RTE_INDEX_15: u64 = 1 << 11;
 
 /// The IRTE index QEMU 8.2.2's VT-d unit selects for `entry`, for an
 /// entry in the VT-d remappable format only: `None` unless the
 /// read-write bits are exactly a [`vtd_remapped_rte`] value. The
 /// read-only bits are ignored.
+#[cfg(any(test, feature = "qemu-iommu-smoke"))]
 pub const fn vtd_remapped_rte_index(entry: u64) -> Option<u16> {
     let rw = entry & !IOAPIC_RTE_READ_ONLY;
     let index = ((rw >> VTD_RTE_INDEX_LOW_SHIFT) & 0x7fff) as u16
