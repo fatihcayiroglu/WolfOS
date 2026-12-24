@@ -71,7 +71,9 @@ use x86_64::structures::paging::OffsetPageTable;
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 #[cfg(any(test, all(any(feature = "ps2-graphics-demo", feature = "xhci-smoke"), not(feature = "usb-desktop-terminal-smoke"))))]
 use crate::graphical_line_editor::LineEditor;
-use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
+use crate::hid_report::{self, PointerLayout, PointerState};
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
+use crate::hid_report::KeyboardLayout;
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 use crate::input_event::{self, Event as InputEvent, EventQueue, KeyEvent, Source};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
@@ -83,7 +85,10 @@ use crate::msi_layout::{
 };
 use crate::pci::{self, PciAddress, config_read_u16, config_read_u32, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 use crate::shell_command::Command;
+// Only the typed-line proof decodes keys; the desktop decodes them itself.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 use crate::usb_keyboard::{BootKeyboardDecoder, Key, Outcome};
 use crate::xhci_device::{
     self as device, BootKeyboardReport, ConfigSummary, DeviceDescriptor, TransferRing,
@@ -160,6 +165,7 @@ const IDLE_DURATION: u8 = 1;
 const CONFIG_MAX: u16 = 256;
 /// The typed line's capacity, and the most keyboard reports read while
 /// waiting for its Enter.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 const TYPED_LINE_CAP: usize = 16;
 #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 const TYPED_MAX_REPORTS: u32 = 48;
@@ -560,6 +566,7 @@ struct Session {
 }
 
 /// How a typed line's reports reached the driver.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 #[derive(Clone, Copy, Default)]
 struct MsixDelivery {
     table_size: u16,
@@ -577,6 +584,7 @@ struct MsixDelivery {
     restored: bool,
 }
 
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 impl MsixDelivery {
     /// One message per report, each acknowledged once, nothing spurious,
     /// nothing left pending or in service, and every register put back.
@@ -635,7 +643,7 @@ impl Controller<'_> {
             && msix.set_control(msix.cap.enabled_unmasked())
             && msix.mask(false);
         if !programmed {
-            self.interrupts_off(&session);
+            self.restore_interrupts(&session);
             return Err("msix_programming_readback");
         }
         self.regs.ir_write(layout::IR_IMOD, 0);
@@ -649,17 +657,39 @@ impl Controller<'_> {
             && self.regs.op(layout::OP_USBCMD) & layout::USBCMD_INTE != 0
             && self.regs.ir(layout::IR_IMOD) == 0;
         if !armed {
-            self.interrupts_off(&session);
+            self.restore_interrupts(&session);
             return Err("interrupter_not_armed");
         }
         Ok(session)
     }
 
-    /// Switch interrupter 0 off, let any message in flight land, put the
-    /// entry, MSI-X control, SVR and 8259 masks back and report.
+    /// Switch interrupter 0 off and report how the typed line's reports
+    /// were delivered.
+    #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
     fn interrupts_off(&mut self, session: &Session) -> MsixDelivery {
         let msix = self.msix;
         let enabled = msix.control() == msix.cap.enabled_unmasked();
+        let (pending_after, lapic_idle, restored) = self.restore_interrupts(session);
+        MsixDelivery {
+            table_size: msix.cap.table_size(),
+            apic: msix.apic,
+            enabled,
+            interrupts: MSIS.load(Ordering::Acquire),
+            eois: EOIS.load(Ordering::Acquire),
+            spurious: SPURIOUS.load(Ordering::Acquire),
+            pending_after,
+            lapic_idle,
+            restored,
+            ..MsixDelivery::default()
+        }
+    }
+
+    /// Switch interrupter 0 off, let any message in flight land, put the
+    /// entry, MSI-X control, SVR and 8259 masks back. Returns whether an
+    /// entry was still pending, whether the LAPIC vector is idle, and
+    /// whether every register was put back.
+    fn restore_interrupts(&mut self, session: &Session) -> (bool, bool, bool) {
+        let msix = self.msix;
         self.interrupts = false;
         let usbcmd = self.regs.op(layout::OP_USBCMD);
         self.regs
@@ -684,18 +714,7 @@ impl Controller<'_> {
             && self.regs.ir(layout::IR_IMAN) & layout::IMAN_IE == 0
             && self.regs.op(layout::OP_USBCMD) & layout::USBCMD_INTE == 0
             && self.regs.ir(layout::IR_IMOD) == session.imod;
-        MsixDelivery {
-            table_size: msix.cap.table_size(),
-            apic: msix.apic,
-            enabled,
-            interrupts: MSIS.load(Ordering::Acquire),
-            eois: EOIS.load(Ordering::Acquire),
-            spurious: SPURIOUS.load(Ordering::Acquire),
-            pending_after,
-            lapic_idle,
-            restored,
-            ..MsixDelivery::default()
-        }
+        (pending_after, lapic_idle, restored)
     }
 }
 
@@ -1025,6 +1044,9 @@ struct HidEvidence {
 
 /// What the device's own report descriptor says its reports hold.
 enum HidLayout {
+    /// Only the typed-line proof reports the keyboard's layout; the desktop
+    /// flavors stay on the keyboard.
+    #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
     BootKeyboard(KeyboardLayout),
     /// A pointer, and its idle report decoded through that layout.
     Pointer(PointerLayout, PointerState),
@@ -1032,6 +1054,7 @@ enum HidLayout {
 
 /// A line typed on the USB keyboard, decoded report by report into the
 /// console's line editor until Enter.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 struct TypedLine {
     reports: u32,
     rollovers: u32,
@@ -1058,6 +1081,7 @@ struct TypedLine {
 
 enum HidReports {
     /// A boot keyboard in boot protocol with idle 0: one key down, then up.
+    #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
     Keyboard {
         press: BootKeyboardReport,
         press_length: usize,
@@ -1607,6 +1631,7 @@ fn configure_hid(
             port.port, slot, dci
         ));
         let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
         let press_length = bytes.len();
         let press = device::parse_boot_keyboard(bytes).map_err(reason)?;
         if press.is_empty() || press.rollover() {
@@ -1614,6 +1639,7 @@ fn configure_hid(
         }
         let trb = controller.queue_interrupt_in(slot, index, dci, &mut ring, length)?;
         let bytes = controller.interrupt_report(slot, index, dci, trb, length, KEY_WAIT_SPINS)?;
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
         let release_length = bytes.len();
         let release = device::parse_boot_keyboard(bytes).map_err(reason)?;
         if !release.is_empty() {
@@ -1623,8 +1649,15 @@ fn configure_hid(
         // 0 signals MSI-X entry 0 at the BSP, which waits for each message
         // before it looks at the event ring.
         let session = controller.interrupts_on()?;
-        let key = KeyReports { press, press_length, release, release_length };
-        keyboard_by_interrupt(controller, session, port.port, slot, index, dci, &mut ring, length, key)?
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
+        let reports = {
+            let key = KeyReports { press, press_length, release, release_length };
+            keyboard_by_interrupt(controller, session, port.port, slot, index, dci, &mut ring, length, key)?
+        };
+        #[cfg(feature = "usb-desktop-terminal-smoke")]
+        let reports =
+            keyboard_by_interrupt(controller, session, port.port, slot, index, dci, &mut ring, length)?;
+        reports
     } else {
         controller.control_no_data(
             slot,
@@ -1662,6 +1695,7 @@ fn configure_hid(
         }
     };
     let layout = match (keyboard_layout, pointer_layout, &reports) {
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
         (Some(keyboard), None, HidReports::Keyboard { .. }) => HidLayout::BootKeyboard(keyboard),
         (None, Some(pointer), HidReports::Idle { report, length }) => {
             let state = hid_report::decode_pointer(&pointer, &report[..*length])
@@ -1690,6 +1724,7 @@ fn configure_hid(
 }
 
 /// The boot keyboard's first press and release, read by polling.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 struct KeyReports {
     press: BootKeyboardReport,
     press_length: usize,
@@ -1709,7 +1744,6 @@ fn keyboard_by_interrupt(
     dci: u8,
     ring: &mut TransferRing,
     length: u16,
-    _key: KeyReports,
 ) -> Result<HidReports, &'static str> {
     desktop::run(controller, port, slot, index, dci, ring, length)
 }
@@ -1793,8 +1827,12 @@ struct KeyboardService<'c, 'f> {
     /// The same for the tablet, in the pointer proof.
     #[cfg(feature = "usb-desktop-pointer-smoke")]
     tablet_requeue: bool,
+    /// The typed-line proof decodes reports here; the desktop decodes them itself.
+    #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
     decoder: BootKeyboardDecoder,
     reports: u32,
+    /// The pointer proof reports no rollover count.
+    #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
     rollovers: u32,
     /// Messages served.
     messages: u32,
@@ -2080,8 +2118,7 @@ pub mod desktop {
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use super::{
-        BootKeyboardDecoder, Controller, EOIS, KeyboardService, MSIS, SERVICE, TransferRing,
-        VECTOR, wait_interrupt,
+        Controller, EOIS, KeyboardService, MSIS, SERVICE, TransferRing, VECTOR, wait_interrupt,
     };
     #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
     use crate::desktop_terminal_live::Evidence;
@@ -2229,8 +2266,8 @@ pub mod desktop {
             requeue: false,
             #[cfg(feature = "usb-desktop-pointer-smoke")]
             tablet_requeue: false,
-            decoder: BootKeyboardDecoder::new(),
             reports: 0,
+            #[cfg(not(feature = "usb-desktop-pointer-smoke"))]
             rollovers: 0,
             messages: 0,
             exact: 0,
@@ -2663,6 +2700,7 @@ pub mod desktop {
     }
 }
 
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
 fn command_name(command: Command) -> &'static str {
     match command {
         Command::Empty => "empty",
@@ -2745,6 +2783,7 @@ fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
     ));
     report_layout(device, hid);
     match &hid.reports {
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
         HidReports::Keyboard {
             press,
             press_length,
@@ -2843,6 +2882,7 @@ fn report_layout(device: &DeviceEvidence, hid: &HidEvidence) {
         u8::from(hid.report_ids),
     ));
     match &hid.layout {
+        #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
         HidLayout::BootKeyboard(keyboard) => serial::write_fmt(format_args!(
             "kind=boot_keyboard modifiers_offset={} keys_offset={} key_slots={} key_usage_max={:#04x} led_bits={} input_bytes={} ",
             keyboard.modifiers_offset,

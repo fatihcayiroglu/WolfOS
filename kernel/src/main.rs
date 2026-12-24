@@ -225,7 +225,7 @@ mod framebuffer_console;
     test,
     feature = "serial-shell",
     all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")),
-    feature = "xhci-smoke",
+    all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")),
     wolfos_desktop,
 ))]
 mod shell_command;
@@ -257,7 +257,7 @@ mod ps2_graphics_demo;
 mod graphical_diagnostics;
 #[cfg(any(
     all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke")),
-    feature = "xhci-smoke",
+    all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")),
 ))]
 mod graphical_line_editor;
 #[cfg(any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke", wolfos_desktop))]
@@ -568,9 +568,10 @@ compile_error!("xhci-smoke must be built without the other BSP interrupt proofs:
 mod xhci_layout;
 #[cfg(feature = "xhci-smoke")]
 mod hid_report;
-#[cfg(feature = "xhci-smoke")]
+// The USB desktop flavors decode their keyboard in the desktop itself.
+#[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod usb_keyboard;
-#[cfg(feature = "xhci-smoke")]
+#[cfg(all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke")))]
 mod input_event;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_device;
