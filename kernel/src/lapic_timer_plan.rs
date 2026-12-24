@@ -2,8 +2,13 @@
 //! A future BSP-only MMIO driver must own mapping, synchronization, IDT,
 //! interrupt routing, EOI, calibration and rollback before applying this plan.
 
+// The kernel shares its one register model; only the host test compiles a
+// private copy, so the plan and the smokes read the same layout.
+#[cfg(test)]
 #[path = "lapic_timer_layout.rs"]
 mod layout;
+#[cfg(not(test))]
+use crate::lapic_timer_layout as layout;
 
 use layout::{TimerError, TimerMode};
 

@@ -864,7 +864,24 @@ mod compositor_smoke;
 #[cfg(feature = "qemu-stdvga-software-queue-smoke")]
 mod gpu_sw_queue_smoke;
 mod paging;
-#[cfg(any(wolfos_desktop, feature = "ap-ring3-elf-smoke", any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "elf64-preflight-smoke", feature = "user-vm-shadow-smoke", any(any(any(feature = "user-elf-run-smoke", any(feature = "user-copy-smoke", feature = "user-file-io-smoke")), any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")), feature = "user-process-smoke"))))]
+// user_context_bank admits ELF batches with it in the process-table proof.
+#[cfg(any(
+    wolfos_desktop,
+    feature = "process-table-smoke",
+    feature = "ap-ring3-elf-smoke",
+    feature = "p2-ring3-yield-smoke",
+    feature = "p2-ring3-irq-ready-smoke",
+    feature = "p2-ring3-timer-observe-smoke",
+    feature = "p2-ring3-timer-preempt-smoke",
+    feature = "elf64-preflight-smoke",
+    feature = "user-vm-shadow-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-copy-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+    feature = "user-process-smoke",
+))]
 mod elf64_preflight;
 #[cfg(any(wolfos_desktop, feature = "user-vm-shadow-smoke", feature = "user-elf-run-smoke",
           feature = "user-process-smoke", feature = "user-copy-smoke",

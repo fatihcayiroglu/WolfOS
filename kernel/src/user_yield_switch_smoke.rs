@@ -41,6 +41,8 @@ use crate::{
 #[cfg(any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 use crate::user_irq_preempt_contract::{self,Evidence};
 
+// The non-yield proofs run their own ELFs and read only noyield_sym.
+#[cfg(not(feature = "p2-ring3-timer-nonyield-smoke"))]
 mod sym {include!(concat!(env!("OUT_DIR"),"/wolfos_yield_symbols.rs"));}
 #[cfg(feature = "p2-ring3-timer-preempt-smoke")]
 mod noyield_sym {include!(concat!(env!("OUT_DIR"),"/wolfos_nonyield_symbols.rs"));}
