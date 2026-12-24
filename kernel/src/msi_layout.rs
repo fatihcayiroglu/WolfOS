@@ -193,6 +193,7 @@ pub const MSIX_ENTRY_VECTOR_CONTROL: u32 = 0xc;
 pub const MSIX_VECTOR_MASKED: u32 = 1;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const PAGE_BYTES: u64 = 4096;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const BAR0: usize = 0x10;
 const BAR_COUNT: u8 = 6;
 const BAR_IO_SPACE: u32 = 1;
@@ -286,6 +287,7 @@ fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
 /// Read a BAR's low dword only at a genuine BAR start. A 64-bit
 /// memory BAR consumes two consecutive slots; its upper address word
 /// is not another BAR, regardless of the low bits of that word.
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 fn bar_low(config: &[u8; 256], bir: u8) -> Result<u32, MsiError> {
     if bir >= BAR_COUNT {
         return Err(MsiError::BadBarIndicator);
