@@ -1087,6 +1087,7 @@ mod lapic_timer_calibration;
 mod timer;
 #[cfg(any(feature = "timer-smoke", any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")),
           feature = "apic-calibration-smoke", feature = "apic-preempt-smoke"))]
+#[cfg(any(test, any(feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "timer-smoke")))]
 mod timer_tasks;
 
 /// An isolated QEMU std-VGA *host screenshot* acceptance adapter.
