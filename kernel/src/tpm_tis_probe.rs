@@ -52,6 +52,7 @@ pub enum ProbeError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub struct TisIdentity {
     pub access: u8,
     pub sts: u32,
