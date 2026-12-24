@@ -19,6 +19,7 @@
 pub const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
 /// Bits that must equal [`MSI_ADDRESS_BASE`] for an address to be an
 /// interrupt message at all.
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const MSI_WINDOW_MASK: u32 = 0xfff0_0000;
 
 #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
@@ -66,6 +67,7 @@ pub const fn remappable(handle: u16) -> u32 {
 /// The handle a remappable-format address names; `None` for a
 /// compatibility-format address or one outside the window.
 #[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
+#[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub const fn remappable_handle(address: u32) -> Option<u16> {
     if address & MSI_WINDOW_MASK != MSI_ADDRESS_BASE || address & INTERRUPT_FORMAT_REMAPPABLE == 0 {
         return None;
