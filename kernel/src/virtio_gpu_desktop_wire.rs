@@ -146,6 +146,7 @@ pub enum Error {
 /// The real framebuffer the driver is allowed to present. Field values come
 /// from the bootloader response and are re-validated here, never trusted.
 #[derive(Clone, Copy)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 pub struct Framebuffer {
     pub address: u64,
     pub width: u32,
@@ -157,7 +158,9 @@ pub struct Framebuffer {
     pub blue_shift: u32,
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 impl Framebuffer {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
     pub const NONE: Self = Self {
         address: 0,
         width: 0,
