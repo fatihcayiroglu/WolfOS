@@ -60,6 +60,7 @@ struct CatalogFacts{
     edid_geometry_len:usize,
 }
 impl CatalogFacts{
+    #[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
     const EMPTY:Self=Self{
         device_width:0,device_height:0,edid_mode_count:0,edid_refresh_millihz:0,
         edid_geometries:[(0,0);crate::display_mode_catalog::MAX_CATALOG_ENTRIES],
