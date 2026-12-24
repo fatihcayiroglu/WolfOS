@@ -76,6 +76,7 @@ pub const ALT_HEIGHT: u32 = 384;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const ALT_BANDS: usize = (ALT_HEIGHT / BAND_ROWS) as usize;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke"), not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const ALT_PAGES: usize = ALT_HEIGHT as usize;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const REQUEST_LIMIT: usize = 4096;

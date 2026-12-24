@@ -13,6 +13,7 @@ pub const BYTES_PER_PIXEL: u64 = 4;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const STRIDE_BYTES: u64 = WIDTH as u64 * BYTES_PER_PIXEL;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke"), not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const RESOURCE_BYTES: u64 = STRIDE_BYTES * HEIGHT as u64;
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 pub const RESOURCE_ID: u32 = 1;
