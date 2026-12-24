@@ -57,6 +57,7 @@ const FOUR_NOYIELD_ELFS:[&[u8];4]=[
 ];
 // The independent event-WAIT QEMU flavor links different native programs
 // into these exact slots without changing historical yield/timer fixtures.
+#[cfg(any(test, all(any(feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke"), not(feature = "p2-ring3-timer-nonyield-smoke"))))]
 const ELFS:[&[u8];2]=[
     include_bytes!(concat!(env!("OUT_DIR"),"/wolfos-yield-1.elf")),
     include_bytes!(concat!(env!("OUT_DIR"),"/wolfos-yield-2.elf")),
