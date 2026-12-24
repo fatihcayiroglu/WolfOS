@@ -205,6 +205,7 @@ impl Ring3SavedBinding {
     /// MUST belong to the suspended CPU and this owner; a caller-supplied
     /// CR3 value is not hardware proof. This function performs no trap,
     /// lock, TLB, event-source, or scheduler hardware operation.
+    #[cfg(test)]
     pub unsafe fn park_for_event<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -338,6 +339,7 @@ impl Ring3SavedBinding {
     /// The caller must have actually canceled every saved user frame,
     /// event/timer wakeup, in-flight CPU handoff, and future dispatch path.
     /// An EXITED policy snapshot is not itself proof of hardware quiescence.
+    #[cfg(test)]
     pub unsafe fn retire_exited<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
