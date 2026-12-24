@@ -92,6 +92,7 @@ fn validate(
     Ok((first.expect("nonempty validated pages"), any_writable))
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn parent_flags(any_writable: bool) -> u64 {
     PRESENT | USER | if any_writable { WRITABLE } else { 0 }
 }
@@ -102,6 +103,7 @@ fn leaf_flags(page: &UserPage) -> u64 {
         | if page.executable { 0 } else { NX }
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn expected(table: usize, index: usize, indices: Indices,
     tables: &[u64; TABLE_FRAMES], pages: &[UserPage], writable: bool,
 ) -> u64 {
