@@ -24,6 +24,7 @@ pub enum Error {
 /// Opaque saved-context incarnation. An old token cannot authorize a reused
 /// slot, even if that slot still describes the same address-space generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
 pub struct ContextTicket {
     generation: u64,
     slot: usize,
@@ -66,6 +67,7 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
 
     /// Register an actual saved resumable frame/queue entry before exposing
     /// it to dispatch. A caller must not publish an unregistered resume path.
+    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
     pub fn admit(&mut self, slot: usize) -> Result<ContextTicket, Error> {
         if self.phase != Phase::Live { return Err(Error::WrongPhase); }
         if slot >= SLOTS { return Err(Error::InvalidSlot); }
@@ -78,11 +80,13 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
 
     /// Admission check only. Dispatch must also obtain a fresh CPU reservation
     /// before any private CR3 load, under the SAME external coordinator lock.
+    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
     pub fn validate_resume(&self, ticket: ContextTicket) -> Result<(), Error> {
         if self.phase != Phase::Live { return Err(Error::WrongPhase); }
         self.check_ticket(ticket)
     }
 
+    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
     fn check_ticket(&self, ticket: ContextTicket) -> Result<(), Error> {
         if ticket.generation != self.generation || ticket.slot >= SLOTS
             || ticket.epoch == 0 || self.live[ticket.slot] != ticket.epoch
@@ -104,6 +108,7 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
     /// Caller must have canceled the corresponding actual saved frame, queue
     /// entry, event/timer wakeups and any in-flight CPU handoff. This metadata
     /// change does not perform those operations or prove hardware quiescence.
+    #[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
     pub unsafe fn revoke(&mut self, ticket: ContextTicket) -> Result<(), Error> {
         if self.phase == Phase::Closed { return Err(Error::WrongPhase); }
         self.check_ticket(ticket)?;

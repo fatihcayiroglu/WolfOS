@@ -23,6 +23,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
 pub enum ResumeError {
     Context(ContextError),
     Cpu(Error),
