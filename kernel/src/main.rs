@@ -654,6 +654,7 @@ mod user_elf_run_smoke;
 #[cfg(any(any(feature = "user-copy-smoke", feature = "user-file-io-smoke"), feature = "user-vfs-smoke", wolfos_desktop))]
 mod user_copy;
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
+#[cfg(any(test, feature = "user-file-io-smoke"))]
 mod user_file_io;
 // `/data/` (WolfFS) behind the user file calls; built wherever they are.
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
