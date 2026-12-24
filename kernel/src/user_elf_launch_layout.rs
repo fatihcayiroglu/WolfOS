@@ -18,6 +18,7 @@ pub const MAX_LOAD_PAGES: usize = 3;
 pub const MAX_BOUNDED_LOAD_PAGES: usize = 30;
 pub const MAX_LEAVES: usize = MAX_BOUNDED_LOAD_PAGES + 1;
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
+#[cfg(any(test, all(any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "user-elf-two-pt-run-smoke"))))]
 pub const ONE_PT_TABLE_FRAMES: usize = 4;
 pub const TWO_PT_TABLE_FRAMES: usize = 5;
 
@@ -103,6 +104,7 @@ fn budgeted(layout: StaticLaunchLayout, tables: usize) -> BudgetedLaunch {
 /// One-PT ELF metadata and exact PMM lease count, with no allocation.
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(test, all(any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "user-elf-two-pt-run-smoke"))))]
 pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_static_image(input)?, ONE_PT_TABLE_FRAMES))
 }
@@ -110,6 +112,7 @@ pub fn plan_one_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchErr
 /// Two-PT ELF metadata and exact PMM lease count, with no allocation.
 #[cfg(any(test, feature = "user-vm-shadow-smoke", feature = "user-elf-two-pt-run-smoke"))]
 #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
+#[cfg(any(test, all(any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "user-elf-two-pt-run-smoke"))))]
 pub fn plan_two_pt_with_budget(input: &[u8]) -> Result<BudgetedLaunch, LaunchError> {
     Ok(budgeted(plan_two_pt_image(input)?, TWO_PT_TABLE_FRAMES))
 }
