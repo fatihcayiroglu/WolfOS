@@ -167,6 +167,7 @@ impl<'a> Sched<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn cpus(&self) -> usize {
         self.deques.len()
     }
