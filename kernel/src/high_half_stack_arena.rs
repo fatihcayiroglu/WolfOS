@@ -65,6 +65,7 @@ const MAX_PHYS: u64 = 1 << 52;
 pub fn lower_guard(slot: usize) -> u64 { BASE + slot as u64 * SLOT_STRIDE }
 pub fn bottom(slot: usize) -> u64 { lower_guard(slot) + PAGE }
 pub fn top(slot: usize) -> u64 { bottom(slot) + STACK_PAGES as u64 * PAGE }
+#[cfg(any(test, any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-upper-fault-smoke")))]
 pub fn upper_guard(slot: usize) -> u64 { top(slot) }
 fn at(slot: usize) -> usize { slot * (STACK_PAGES+2) }
 
