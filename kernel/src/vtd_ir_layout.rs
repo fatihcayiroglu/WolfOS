@@ -155,6 +155,7 @@ pub const fn irt_entries(size_field: u8) -> u32 {
 
 /// Bytes of an interrupt remapping table: 16 per entry.
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
+#[cfg(any(test, feature = "nvme-iommu-smoke"))]
 pub const fn irt_bytes(size_field: u8) -> u64 {
     irt_entries(size_field) as u64 * 16
 }
@@ -259,6 +260,7 @@ pub struct Irte {
 
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 impl Irte {
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const NOT_PRESENT: Self = Self { low: 0, high: 0 };
 
     /// A present, remapped (not posted) entry: fixed delivery, edge
@@ -281,11 +283,13 @@ impl Irte {
         self.low & IRTE_PRESENT != 0
     }
 
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const fn vector(&self) -> u8 {
         (self.low >> 16) as u8
     }
 
     /// The xAPIC destination: bits 15:8 of the destination field.
+    #[cfg(any(test, feature = "nvme-iommu-smoke"))]
     pub const fn xapic_destination(&self) -> u8 {
         (self.low >> 40) as u8
     }
@@ -358,6 +362,7 @@ pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
 /// 2, granularity 10). The drain bits stay clear; domain 0 is reserved.
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 #[cfg(test)]
+#[cfg(any(test, feature = "nvme-iommu-smoke"))]
 pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
     if domain == 0 {
         return Err(LayoutError::FieldOverflow);
