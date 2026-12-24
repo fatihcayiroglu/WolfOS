@@ -22,6 +22,7 @@ use crate::{
 const CPU_COUNT: usize = 4;
 const JOB_ROUNDS: u64 = 4;
 const WAIT_SPINS: usize = 200_000_000;
+#[cfg(test)]
 const INVALID_ID: u32 = u32::MAX;
 
 static QUEUES: [RemoteMailbox; CPU_COUNT] = [
