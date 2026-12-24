@@ -53,6 +53,7 @@ struct EdidProof{
 /// these fields is GPU timing evidence by itself; the catalog grades each one.
 #[derive(Clone,Copy)]
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
 struct CatalogFacts{
     device_width:u32, device_height:u32,
     edid_mode_count:usize, edid_refresh_millihz:u32,
@@ -60,6 +61,7 @@ struct CatalogFacts{
     edid_geometry_len:usize,
 }
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
 impl CatalogFacts{
     #[cfg(any(test, feature = "qemu-virtio-gpu-resource2d-smoke"))]
     const EMPTY:Self=Self{
