@@ -623,6 +623,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTableCell<SLOTS, FRAMES> {
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), table: UnsafeCell::new(ProcessTable::new()) }
     }
+    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
     pub fn with<T>(&self, f: impl FnOnce(&mut ProcessTable<SLOTS, FRAMES>) -> T)
         -> Result<T, TableError>
     {
