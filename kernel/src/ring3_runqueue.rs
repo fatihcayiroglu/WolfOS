@@ -140,6 +140,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// provenance, pinned source/destination IRET frames, CR3/TSS and FX.
     /// If no peer is READY the current task continues, with one timer tick
     /// accounted but no cross-PID switch.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-irq-event-wake-smoke")))]
     pub fn timer_tick(&mut self, interrupted: Handle) -> Result<Handle, Error> {
         self.timer_quantum_tick(interrupted, 1)
     }
@@ -156,6 +157,7 @@ impl<const N: usize> Ring3RunQueue<N> {
     /// Every error leaves all fields unchanged, including overflow cases.
     /// This is a no_std, no-heap policy, not an IRQ provenance checker or
     /// hardware EOI, CR3, FX, TSS or IRET implementation.
+    #[cfg(any(test, any(feature = "p2-ring3-timer-preempt-smoke", feature = "p3-ring3-irq-event-wake-smoke")))]
     pub fn timer_quantum_tick(
         &mut self, interrupted: Handle, quantum_ticks: u64,
     ) -> Result<Handle, Error> {
