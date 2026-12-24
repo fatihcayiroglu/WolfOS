@@ -37,6 +37,7 @@ pub struct BackingPage<'a> {
 /// (including full BSS leaves), and the distinct, entirely zeroed user stack.
 /// Missing/extra/duplicate/wrong-frame backing entries are rejected even when
 /// individual page contents are valid. Never mutates any supplied memory.
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub fn audit_staged_image(
     image: &[u8],
     stack_virtual: u64,
