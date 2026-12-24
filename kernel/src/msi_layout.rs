@@ -10,6 +10,7 @@ pub const PCI_CAPABILITIES_POINTER: usize = 0x34;
 #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "vtd-ir-smoke")))]
 pub const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 pub const CAP_ID_MSI: u8 = 0x05;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub const CAP_ID_MSIX: u8 = 0x11;
 /// The capability list may hold at most this many entries in 256 bytes
 /// (each is at least 4 bytes and lies at 0x40 or above); more means a loop.
@@ -238,6 +239,7 @@ impl MsixCapability {
 }
 
 /// Walk the capability list of a 256-byte header to the MSI-X entry.
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 pub fn find_msix(config: &[u8; 256]) -> Result<MsixCapability, MsiError> {
     let pointer = match find_capability(config, CAP_ID_MSIX) {
         Err(MsiError::NoMsiCapability) => return Err(MsiError::NoMsixCapability),
