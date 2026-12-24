@@ -175,6 +175,7 @@ impl ModeChangeTransaction {
         }
     }
 
+    #[cfg(test)]
     pub const fn plan(&self) -> ModeChangePlan {
         self.plan
     }
@@ -191,6 +192,7 @@ impl ModeChangeTransaction {
         self.plan.previous
     }
 
+    #[cfg(test)]
     pub const fn token(&self) -> u64 {
         self.plan.confirmation_token
     }
@@ -205,6 +207,7 @@ impl ModeChangeTransaction {
     }
 
     /// The scanout geometry the device itself reported, when it reports one.
+    #[cfg(test)]
     pub const fn readback(&self) -> Option<ModeEntry> {
         match self.readback {
             Some(Applied::Geometry(entry)) => Some(entry),

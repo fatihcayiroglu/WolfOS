@@ -148,6 +148,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
         self.gate.generation()
     }
 
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     pub fn snapshot(&self) -> Snapshot {
         self.gate.snapshot()
     }
@@ -189,6 +190,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
 
     /// Inspect an exact saved context under the caller's shared coordinator
     /// lock before exposing a queued wakeup or dispatch to another CPU.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub fn validate_saved_context(&self, context: ContextTicket) -> Result<(), ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -199,6 +201,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// Metadata admission; register the actual resumable frame and queue entry
     /// before publishing them to any dispatcher. One exclusive owner lock is
     /// needed across scheduler admission, dispatch, and retirement.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub fn register_saved_context(&mut self, slot: usize) -> Result<ContextTicket, ContextError> {
         if self.gate.snapshot().phase != Phase::Live {
             return Err(ContextError::WrongPhase);
@@ -222,6 +225,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// The caller must first cancel the actual saved execution frame,
     /// dispatch queue, wakeups and pending handoffs for this exact token.
     /// Metadata revocation alone is not proof of cancellation.
+        #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
         pub unsafe fn revoke_saved_context(
         &mut self,
         context: ContextTicket,

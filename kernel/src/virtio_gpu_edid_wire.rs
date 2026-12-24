@@ -3,7 +3,10 @@
 //! QEMU Bochs VGA does not expose a refresh clock; no guessed modes or writes.
 
 use crate::display_edid_cta::{self, ConnectorModes, FullEdidError};
-use crate::display_mode_policy::{self, DisplayMode, ModeChangePlan, ModeError, PipelineLimits, UserChoice};
+use crate::display_mode_policy::{self, DisplayMode, ModeError, PipelineLimits, UserChoice};
+// Only the rollback plan, which no stage drives yet, names it.
+#[cfg(test)]
+use crate::display_mode_policy::ModeChangePlan;
 
 pub const VIRTIO_GPU_F_EDID: u64 = 1 << 1;
 pub const VIRTIO_GPU_CMD_GET_EDID: u32 = 0x010a;

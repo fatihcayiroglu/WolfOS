@@ -16,7 +16,10 @@
 //! QEMU test (interrupts disabled, single BSP). On contention it fails
 //! closed instead of hanging indefinitely or permitting aliasing.
 
+// Only the locked cell uses these; no stage builds it yet.
+#[cfg(test)]
 use core::cell::UnsafeCell;
+#[cfg(test)]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const PAGE: u64 = 4096;

@@ -144,6 +144,7 @@ impl Rect {
             && self.y < other.y + other.height && other.y < self.y + self.height
     }
 
+    #[cfg(any(test, all(any(feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke"), not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
     pub fn pixels(self) -> u64 {
         self.width as u64 * self.height as u64
     }
