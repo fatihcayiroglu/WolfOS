@@ -50,6 +50,7 @@ pub const MAX_RESPONSE_BYTES: usize = 64;
 
 /// One locality's registers. Reads and writes are single accesses of the
 /// stated width; the bus never retries or caches.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub trait TisBus {
     fn read8(&mut self, offset: u16) -> u8;
     fn read32(&mut self, offset: u16) -> u32;
@@ -125,6 +126,7 @@ impl LocalityGrant {
     }
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn status<B: TisBus>(bus: &mut B) -> u32 {
     bus.read32(REG_STS)
 }
@@ -134,6 +136,7 @@ fn burst_count(sts: u32) -> u32 {
 }
 
 /// Poll `REG_STS` until `(sts & mask) == want` with STS_VALID set.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn wait_status<B: TisBus>(bus: &mut B, mask: u8, want: u8, budget: u32) -> Option<u32> {
     for _ in 0..budget {
         let sts = status(bus);
@@ -189,6 +192,7 @@ pub fn release_locality<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisEr
 /// Send one command and read its whole response, in the order of Linux
 /// `tpm_tis_send_data` / `tpm_tis_send_main` / `tpm_tis_recv`. The
 /// locality must already be active. Returns the response length.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub fn transmit<B: TisBus>(
     bus: &mut B,
     command: &[u8],
@@ -209,6 +213,7 @@ pub fn transmit<B: TisBus>(
     result
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn send_and_receive<B: TisBus>(
     bus: &mut B,
     command: &[u8],
@@ -248,6 +253,7 @@ fn send_and_receive<B: TisBus>(
     Ok(size)
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn wait_burst<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     for _ in 0..budget {
         if burst_count(status(bus)) != 0 {
@@ -258,6 +264,7 @@ fn wait_burst<B: TisBus>(bus: &mut B, budget: u32) -> Result<(), TisError> {
     Err(TisError::NoBurst)
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn read_fifo_byte<B: TisBus>(bus: &mut B, budget: u32) -> Result<u8, TisError> {
     wait_status(bus, STS_DATA_AVAIL, STS_DATA_AVAIL, budget).ok_or(TisError::ResponseTimeout)?;
     Ok(bus.read8(REG_DATA_FIFO))
@@ -271,11 +278,13 @@ pub trait Exchange {
 }
 
 /// Commands over an active locality.
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 pub struct TisLink<'a, B: TisBus> {
     bus: &'a mut B,
     budget: u32,
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 impl<B: TisBus> Exchange for TisLink<'_, B> {
     fn exchange(&mut self, command: &[u8], response: &mut [u8; MAX_RESPONSE_BYTES]) -> Result<usize, TisError> {
         transmit(self.bus, command, response, self.budget)
@@ -381,6 +390,7 @@ pub fn get_random<B: TisBus>(bus: &mut B, requested: u16, budget: u32) -> Result
     Ok(report)
 }
 
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 fn get_random_active<B: TisBus>(
     bus: &mut B,
     requested: u16,
