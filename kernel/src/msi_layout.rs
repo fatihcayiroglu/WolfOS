@@ -173,6 +173,7 @@ pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
 
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
 const MSIX_BIR_MASK: u32 = 0x7;
@@ -235,6 +236,7 @@ impl MsixCapability {
         self.control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK
     }
     /// MSI-X on and the function mask off; per-vector masks still apply.
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn enabled_unmasked(&self) -> u16 {
         (self.control | MSIX_CONTROL_ENABLE) & !MSIX_CONTROL_FUNCTION_MASK
     }
