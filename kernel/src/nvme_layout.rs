@@ -480,6 +480,7 @@ impl NamespaceIdentity {
 
 /// Printable ASCII of an Identify text field without trailing spaces;
 /// anything else, and '"', becomes '?' so the field can be quoted.
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub fn text_field(field: &[u8], out: &mut [u8]) -> usize {
     let mut end = field.len();
     while end > 0 && matches!(field[end - 1], b' ' | 0) {

@@ -56,8 +56,10 @@ pub(crate) const IO_QID: u16 = 1;
 pub(crate) const NSID: u32 = 1;
 /// Pages the namespace must hold: first, written, and last.
 pub(crate) const MIN_PAGES: u64 = 3;
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 const BATCH: usize = 4;
 /// Reads that wrap the 16-entry I/O completion ring at least twice.
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub(crate) const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
@@ -319,6 +321,7 @@ impl Queue {
     }
 }
 
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub(crate) struct Evidence {
     pub(crate) version: u32,
     pub(crate) controller: ControllerIdentity,
@@ -340,6 +343,7 @@ pub(crate) fn layout_error(error: LayoutError) -> &'static str {
 /// Read one page at `lba` into `role` and compare it with the pattern for
 /// `tag` and the LBA.
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 fn read_and_check(
     io: &mut Queue,
     regs: Regs,
@@ -514,6 +518,7 @@ impl PolledController {
     }
 }
 
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
     run_with(frames, controller_was_enabled, |_, _, _, _| Ok(()))
 }
@@ -521,6 +526,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 /// The polled proof. `extra` runs on the live I/O queue after every other
 /// check passed and before the queues are deleted; it gets the queue, the
 /// doorbells, the frames and the blocks per page.
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub(crate) fn run_with(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -734,6 +740,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     let len = layout::text_field(field, out);
     core::str::from_utf8(&out[..len]).unwrap_or("?")
@@ -836,6 +843,7 @@ pub(crate) fn session<T>(
 }
 
 /// BSP only, interrupts disabled, after the APs park.
+#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let Some((evidence, controller_was_enabled)) = session(hhdm, entries, run) else {
         return false;
