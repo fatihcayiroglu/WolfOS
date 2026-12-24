@@ -951,6 +951,7 @@ fn read_reply_until(
 }
 
 #[cfg(not(feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
 fn read_reply(capture:&mut [u8])->Result<usize,&'static str>{
     let mut len=0usize;
     for _ in 0..600_000_000u32{
