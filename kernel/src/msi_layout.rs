@@ -103,6 +103,7 @@ impl MsiCapability {
             self.offset + 0x08
         }
     }
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn is_64bit(&self) -> bool {
         self.control & CONTROL_64BIT != 0
     }
