@@ -19,6 +19,7 @@ pub const PRESENT: u64 = 1;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 pub const NX: u64 = 1 << 63;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 const PHYSICAL_END: u64 = 1 << 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
