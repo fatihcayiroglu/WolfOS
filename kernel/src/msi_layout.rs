@@ -283,6 +283,7 @@ fn bar_low(config: &[u8; 256], bir: u8) -> Result<u32, MsiError> {
 
 /// Base of the 32-bit, assigned memory BAR `bir` as the header records it.
 /// 64-bit and I/O BARs are refused rather than half decoded.
+#[cfg(any(test, feature = "msix-affinity-smoke"))]
 pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     let raw = bar_low(config, bir)?;
     if raw & BAR_IO_SPACE != 0 || raw & BAR_MEMORY_TYPE_MASK != 0 {
@@ -333,6 +334,7 @@ pub struct MsixWindow {
     pub offset: u32,
 }
 
+#[cfg(any(test, feature = "msix-affinity-smoke"))]
 fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
     place(memory_bar32(config, bir)?, offset, bytes)
 }
@@ -356,6 +358,7 @@ fn place(base: u64, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
 }
 
 /// The first `entries` table entries, which must exist and share one page.
+#[cfg(any(test, feature = "msix-affinity-smoke"))]
 pub fn msix_table_window(
     config: &[u8; 256],
     cap: MsixCapability,
@@ -373,6 +376,7 @@ pub fn msix_table_window(
 }
 
 /// The pending-bit dwords covering the first `entries` vectors, on one page.
+#[cfg(any(test, feature = "msix-affinity-smoke"))]
 pub fn msix_pba_window(
     config: &[u8; 256],
     cap: MsixCapability,
