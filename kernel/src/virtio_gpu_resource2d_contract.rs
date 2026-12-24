@@ -101,6 +101,7 @@ pub const TWO_DIRTY_MAX_INDEX: u16 = 58;
 /// Three two-window surface states, 12 additional distinct fenced commands.
 pub const WINDOW_MOVE_MAX_INDEX: u16 = 70;
 /// Five opaque z-order frames, 7 bounded transfer+flush pairs.
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 pub const OPAQUE_OCCLUSION_MAX_INDEX: u16 = 84;
 
 /// A sent request or plausible 24-byte DMA buffer is never completion.

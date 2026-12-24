@@ -6,6 +6,7 @@ use super::damage::Rect;
 use super::window_scene::{FIRST_ID, SECOND_ID, Surface};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 pub enum Error {
     InvalidRect,
     InvalidId,
@@ -17,12 +18,14 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 pub enum Transaction {
     Move { old: Rect, new: Rect },
     Raise { old_top: u32, new_top: u32 },
 }
 
 #[derive(Debug)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 pub struct OpaqueScene {
     first: Surface,
     second: Surface,
@@ -31,6 +34,7 @@ pub struct OpaqueScene {
 }
 
 impl OpaqueScene {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn new(first: Rect, second: Rect) -> Result<Self,Error> {
         checked(first)?;
         checked(second)?;
@@ -43,7 +47,9 @@ impl OpaqueScene {
         })
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn first(&self)->Surface {self.first}
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn second(&self)->Surface {self.second}
     pub fn top(&self)->u32 {self.top}
     pub fn pending(&self)->Option<Transaction> {self.pending}
@@ -51,6 +57,7 @@ impl OpaqueScene {
     /// An actual on-screen move into the *other surface's* geometry is valid;
     /// this is why an old/new disjoint rule is retained but no second-surface
     /// overlap restriction is imposed.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn begin_move(&mut self,id:u32,new:Rect)->Result<Transaction,Error>{
         if self.pending.is_some(){return Err(Error::Pending);}
         if id!=FIRST_ID{return Err(Error::InvalidId);}
@@ -65,6 +72,7 @@ impl OpaqueScene {
         Ok(tx)
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn begin_raise(&mut self,id:u32)->Result<Transaction,Error>{
         if self.pending.is_some(){return Err(Error::Pending);}
         if id!=FIRST_ID&&id!=SECOND_ID{return Err(Error::InvalidId);}
@@ -76,6 +84,7 @@ impl OpaqueScene {
 
     /// Must follow the exact affected-rectangle TRANSFER and FLUSH fenced
     /// replies and a host-verified full-screen QMP RGB capture.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn confirm(&mut self,tx:Transaction)->Result<(),Error>{
         if self.pending!=Some(tx){return Err(Error::NoPending);}
         match tx{
@@ -95,6 +104,7 @@ impl OpaqueScene {
     }
 
     /// Which single opaque surface owns the visible pixel after clipping?
+    #[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
     pub fn visible_owner(&self,x:u32,y:u32)->Option<u32>{
         let a=covers(self.first.rect,x,y);
         let b=covers(self.second.rect,x,y);
@@ -107,11 +117,13 @@ impl OpaqueScene {
     }
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 fn checked(rect:Rect)->Result<(),Error>{
     Rect::checked(rect.x,rect.y,rect.width,rect.height)
         .map(|_|()).map_err(|_|Error::InvalidRect)
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-opaque-occlusion-smoke"))]
 fn covers(r:Rect,x:u32,y:u32)->bool {
     x>=r.x&&x<r.x+r.width&&y>=r.y&&y<r.y+r.height
 }
