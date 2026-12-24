@@ -171,6 +171,7 @@ pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
     })
 }
 
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
 const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
@@ -204,6 +205,7 @@ impl MsixCapability {
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
     }
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn table_size(&self) -> u16 {
         (self.control & MSIX_CONTROL_TABLE_SIZE_MASK) + 1
     }
