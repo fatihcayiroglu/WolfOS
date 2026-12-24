@@ -15,6 +15,7 @@ pub enum ApicIrqError {
 /// xAPIC EOI is a write-only acknowledgement of value zero.
 /// Only call from a real interrupt handler after correctly identifying the
 /// interrupt source. Spurious interrupts must not be EOI-acknowledged.
+#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "ioapic-ap-irq-smoke", feature = "ioapic-irq-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "virtio-net-msix-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke")))]
 pub const fn eoi_write() -> (usize, u32) {
     (EOI_OFFSET, EOI_VALUE)
 }
