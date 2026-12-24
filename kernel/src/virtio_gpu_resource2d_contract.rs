@@ -108,6 +108,7 @@ pub const PROBE_MAX_INDEX: u16 = 14;
 #[cfg(any(test, all(feature = "qemu-virtio-gpu-desktop-scanout-smoke", not(feature = "qemu-virtio-gpu-damage-live-smoke"))))]
 pub const DESKTOP_MAX_INDEX: u16 = 46;
 /// 32x32 changed and restored: two fenced transfer/flush pairs (four extra).
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-damage-live-smoke", not(feature = "qemu-virtio-gpu-two-dirty-rects-smoke"))))]
 pub const DAMAGE_LIVE_MAX_INDEX: u16 = 50;
 /// Two disjoint dirty rectangles + exact restoration: 8 fenced commands.
 pub const TWO_DIRTY_MAX_INDEX: u16 = 58;
