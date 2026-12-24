@@ -228,6 +228,7 @@ pub fn cancel_ready_counted_guarded<const S: usize, const F: usize, const N: usi
 /// ready-process cancel call to silently consume a blocked saved IRET owner.
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 #[cfg(any(test, feature = "qemu-surface-reap-pmm-smoke"))]
+#[cfg(any(test, any(feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 pub fn cancel_blocked_counted_guarded<const S: usize, const F: usize, const N: usize>(
     registry: &mut ProcessTable<S,F>,
     surfaces: &mut SurfaceLedger<N>,
