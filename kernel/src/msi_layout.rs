@@ -281,6 +281,7 @@ pub fn find_msix(config: &[u8; 256]) -> Result<MsixCapability, MsiError> {
     })
 }
 
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
     u32::from_le_bytes([
         config[offset],
