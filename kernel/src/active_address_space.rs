@@ -99,6 +99,7 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// counted-lease tail slots are zeros and are NOT owned physical frames.
     #[cfg(not(wolfos_desktop))]
     #[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-vm-shadow-smoke", wolfos_desktop)))]
+    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
     pub fn frames(&self) -> &[u64; N] {
         self.batch.frames()
     }
