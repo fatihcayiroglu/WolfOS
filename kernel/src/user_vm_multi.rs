@@ -23,6 +23,7 @@ use crate::user_vm_layout::{
 
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub const MAX_PAGES: usize = 4;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub const TABLE_FRAMES: usize = 4;
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 const PHYS_END: u64 = 1 << 52;
