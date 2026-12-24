@@ -481,15 +481,18 @@ pub fn secondary_wait(index: usize, expected_id: u32) -> bool {
     }
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     x86_64::instructions::interrupts::enable();
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     READY[index].store(true, Ordering::Release);
     #[cfg(not(any(feature = "ap-local-timer-smoke", feature = "ap-smp-preempt-smoke",
                feature = "ap-remote-work-smoke", feature = "ap-handoff-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-irq-migrate-smoke",
-               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke")))]
+               feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "hpet-ap-timer-smoke", feature = "nvme-msix-ap-smoke",
+               feature = "ap-runqueue-smoke")))]
     {
         // Spin rather than HLT to avoid a lost STOP wake-up race.
         while !STOP.load(Ordering::Acquire) { core::hint::spin_loop(); }

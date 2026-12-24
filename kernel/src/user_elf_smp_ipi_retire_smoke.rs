@@ -267,7 +267,6 @@ pub(crate) fn finish_owner_round<S: FrameSource, const N: usize>(
         // allowed after an unacknowledged hardware shootdown. The hypervisor
         // stops ALL four CPUs; this is not an OS shutdown implementation.
         crate::serial::qemu_exit_success();
-        crate::halt_forever();
     }
     if !crate::ap_ipi_smoke::send_retirement_ipi(last)
         || !wait_mask(&FLUSHED, ALL)

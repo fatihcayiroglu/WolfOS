@@ -403,7 +403,7 @@ fn prove_read_only_interrupt_frame() -> bool {
     ok
 }
 
-fn run_mapped_test(expected_id: u32, hhdm:u64) -> bool {
+fn run_mapped_test(expected_id: u32, #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))] hhdm: u64) -> bool {
     // Enter with IF=0, and leave with IF=0 on every path.
     // SAFETY: called only after the alias exists and is verified to point
     // to the BSP's enabled xAPIC MMIO base.
@@ -494,6 +494,20 @@ fn run_mapped_test(expected_id: u32, hhdm:u64) -> bool {
         serial::write_line("WOLFOS_BOOT_OK");
         crate::user_yield_switch_smoke::enter(hhdm);
     }
+    // The ring-3 timer flavors never come back from the handoff above;
+    // the kernel-task proof runs only in the others (ADR-0374).
+    #[cfg(not(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+    return run_kernel_tasks(&plan, original_svr, original_master, original_slave);
+}
+/// The kernel-mode half of the mapped test: IRQ-driven GPR, frame and task
+/// proofs, then timer teardown. Entered with IF=0; leaves with IF=0.
+#[cfg(not(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+fn run_kernel_tasks(
+    plan: &lapic_timer_plan::TimerPlan,
+    original_svr: u32,
+    original_master: u8,
+    original_slave: u8,
+) -> bool {
     x86_64::instructions::interrupts::enable();
     // Prove *all 15 GPRs* survive involuntary IRQs in a register-only
     // assembly busy loop, then independently observe the Rust worker's frame.
@@ -615,7 +629,13 @@ pub fn verify(expected_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     // builds page tables itself.
     drop(mapper);
     let result = if correct_mapping {
-        run_mapped_test(expected_id,hhdm)
+        {
+            #[cfg(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))]
+            let passed = run_mapped_test(expected_id, hhdm);
+            #[cfg(not(any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
+            let passed = run_mapped_test(expected_id);
+            passed
+        }
     } else {
         serial::write_line("WOLFOS_APIC_TIMER_ERROR map_mismatch");
         false

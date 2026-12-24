@@ -3,7 +3,7 @@
 //! This is NOT a production keyboard driver (USB/HID, layouts, hotplug absent).
 //! The normal boot's desktop uses only the checked read of either port.
 
-#[cfg(any(test, not(wolfos_desktop)))]
+#[cfg(any(test, all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Character(u8),
@@ -11,10 +11,10 @@ pub enum Key {
     Backspace,
 }
 
-#[cfg(any(test, not(wolfos_desktop)))]
+#[cfg(any(test, all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
 const PAUSE_TAIL: [u8; 5] = [0x1d, 0x45, 0xe1, 0x9d, 0xc5];
 
-#[cfg(any(test, not(wolfos_desktop)))]
+#[cfg(any(test, all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
 pub struct Set1Decoder {
     left_shift: bool,
     right_shift: bool,
@@ -24,7 +24,7 @@ pub struct Set1Decoder {
     pause_offset: Option<usize>,
 }
 
-#[cfg(any(test, not(wolfos_desktop)))]
+#[cfg(any(test, all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-overflow-smoke"))))]
 impl Set1Decoder {
     pub const fn new() -> Self {
         Self {
@@ -213,14 +213,18 @@ mod hardware {
 
     // Preserve the original polling-demo interface; the IRQ path uses the
     // checked variant so corrupted keyboard bytes cannot be ignored.
-    #[cfg(not(wolfos_desktop))]
+    #[cfg(all(feature = "ps2-graphics-demo", not(feature = "ps2-graphics-irq-smoke")))]
     pub fn read_scancode() -> Option<u8> {
         read_scancode_checked().ok().flatten()
     }
 }
 
-#[cfg(all(not(test), not(wolfos_desktop)))]
-pub use hardware::{read_scancode, read_scancode_checked};
+// The polling demo reads with `read_scancode`; the IRQ paths take the
+// checked read (ADR-0374).
+#[cfg(all(not(test), feature = "ps2-graphics-demo", not(feature = "ps2-graphics-irq-smoke")))]
+pub use hardware::read_scancode;
+#[cfg(all(not(test), any(feature = "ps2-graphics-irq-smoke", feature = "ps2-desktop-terminal-smoke")))]
+pub use hardware::read_scancode_checked;
 #[cfg(all(not(test), wolfos_desktop))]
 pub use hardware::read_either_checked;
 
