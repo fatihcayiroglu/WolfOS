@@ -319,6 +319,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// actual CR3 is independently checked by the caller at the trap site.
     /// This DOES NOT suspend the process or switch the CPU.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn capture_trap<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>,
         pid: u64, actual_cr3: u64, stack: KernelStack, trap_at: u64,
@@ -340,6 +341,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// PID, CR3 lease and private kernel stack remain immutable.
     /// A failed update leaves the stored frame and origin unchanged.
     #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "user-context-smoke")))]
+    #[cfg(any(test, feature = "smp-address-space-retirement-smoke"))]
     pub fn refresh_authenticated_trap<const N: usize>(
         &mut self, table: &ProcessTable<SLOTS,N>,
         pid: u64, actual_cr3: u64, stack: KernelStack, trap_at: u64,
