@@ -137,6 +137,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// Legacy full-count admission. Every frame in this array is owned.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn reserve(&mut self, root: u64, frames: [u64; FRAMES])
         -> Result<u64, TableError>
     {
@@ -175,6 +176,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// generation and no altered frame lease. Tentative physical allocations
     /// remain the caller's responsibility regardless of the outcome. This
     /// does NOT launch ELFs, prepare user GPR/FX/IRET or start a scheduler.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn reserve_batch<const COUNT: usize>(
         &mut self, leases: [(u64, [u64; FRAMES]); COUNT],
     ) -> Result<[u64; COUNT], TableError> {
@@ -212,6 +214,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// On either error, this table is byte-for-byte unchanged, including
     /// the monotonic PID allocator. No physical PMM pages are allocated,
     /// mapped, activated or released by this policy-only helper.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn reserve_batch_checked<const COUNT: usize, E>(
         &mut self,
         leases: [(u64, [u64; FRAMES]); COUNT],

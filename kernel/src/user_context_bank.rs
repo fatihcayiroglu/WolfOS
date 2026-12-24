@@ -229,6 +229,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// This cannot install page tables, enter userspace, dispatch a timer,
     /// enable IRQs or prove the backing of the selected ELF RIP and RSP.
     /// Invoke with local IRQs masked and externally serialized ledgers.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn admit_bootstrap_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
@@ -265,6 +266,7 @@ impl<const SLOTS: usize> UserContextBank<SLOTS> {
     /// A bad later ELF/entry/stack leaves BOTH registries unmodified;
     /// registry validation itself is performed by the same joint atomic
     /// transaction used for arbitrary bootstrap admission.
+    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-fx-smoke")))]
     pub fn admit_elf_batch<const N: usize, const COUNT: usize>(
         &mut self,
         table: &mut ProcessTable<SLOTS, N>,
