@@ -36,6 +36,7 @@ pub enum AcquireError {
 /// array is returned to the caller on every error; the source is untouched.
 #[cfg(not(wolfos_desktop))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, wolfos_desktop))]
 pub enum AdoptError {
     InvalidCount { requested: usize, capacity: usize },
     InvalidFrame { index: usize, frame: u64 },
@@ -96,6 +97,7 @@ impl<'a, S: FrameSource, const N: usize> FrameBatch<'a, S, N> {
     /// establish PMM provenance, DMA quiescence or absence of stale CR3/TLB
     /// references. Publish via ActiveAddressSpace before any CPU uses them.
     #[cfg(not(wolfos_desktop))]
+    #[cfg(any(test, wolfos_desktop))]
     pub unsafe fn adopt_allocated(
         source: &'a mut S,
         frames: [u64; N],

@@ -155,6 +155,7 @@ impl<const CPUS: usize> RetirementGate<CPUS> {
     /// Read-only identity check for the *registered* trusted supervisor
     /// page-table root. This is not evidence that a CPU loaded that root;
     /// the caller must independently read/authenticate its hardware CR3.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn matches_supervisor_root(&self, root: u64) -> bool {
         self.supervisor_root == root
     }

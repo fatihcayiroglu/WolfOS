@@ -260,6 +260,7 @@ impl Ring3SavedBinding {
     /// This is still metadata: the event source, real saved GPR/IRET/FX
     /// frame, actual CPU CR3 and exclusive scheduler lock must be proven by
     /// the trusted caller. It performs no hardware operation or IPI.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn wake_for_event_with_registry<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -287,6 +288,7 @@ impl Ring3SavedBinding {
     /// Any pre-commit failure leaves the queue unchanged. A successful
     /// reservation still pins its CPU until acknowledged by its real owner;
     /// this function does not perform a hardware switch.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn start_next<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
@@ -313,6 +315,7 @@ impl Ring3SavedBinding {
     /// The caller must still authenticate the stored hardware trap frame,
     /// then perform CR3/TSS/FX/IRET handoff and mark the process RUNNING
     /// under its single external coordinator lock. This does none of that.
+    #[cfg(any(test, wolfos_desktop))]
     pub fn start_next_with_registry<'a, S: FrameSource, const FRAMES: usize,
         const CPUS: usize, const QUEUE: usize>(
         &self,
