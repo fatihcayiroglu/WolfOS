@@ -1619,36 +1619,8 @@ fn configure_hid(
         // 0 signals MSI-X entry 0 at the BSP, which waits for each message
         // before it looks at the event ring.
         let session = controller.interrupts_on()?;
-        // The desktop proof ends the emulator run here: the keyboard stays
-        // served, so the typed-line and teardown evidence below is not
-        // reached.
-        #[cfg(feature = "usb-desktop-terminal-smoke")]
-        {
-            let _ = (&session, press_length, release_length, requests);
-            desktop::run(controller, port.port, slot, index, dci, &mut ring, length);
-        }
-        serial::write_fmt(format_args!(
-            "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={} vector={:#x}\n",
-            port.port, slot, dci, VECTOR
-        ));
-        let typed = type_line(controller, slot, index, dci, &mut ring, length);
-        let delivery = controller.interrupts_off(&session);
-        let mut typed = typed?;
-        typed.delivery = delivery;
-        typed.delivery.reports = typed.reports;
-        typed.delivery.waits = typed.waits;
-        typed.delivery.exact = typed.exact;
-        typed.delivery.ip_on_wake = typed.ip_on_wake;
-        if let Err(reason) = typed.delivery.check() {
-            return Err(reason);
-        }
-        HidReports::Keyboard {
-            press,
-            press_length,
-            release,
-            release_length,
-            typed,
-        }
+        let key = KeyReports { press, press_length, release, release_length };
+        keyboard_by_interrupt(controller, session, port.port, slot, index, dci, &mut ring, length, key)?
     } else {
         controller.control_no_data(
             slot,
@@ -1710,6 +1682,69 @@ fn configure_hid(
         report_ids,
         layout,
         reports,
+    })
+}
+
+/// The boot keyboard's first press and release, read by polling.
+struct KeyReports {
+    press: BootKeyboardReport,
+    press_length: usize,
+    release: BootKeyboardReport,
+    release_length: usize,
+}
+
+/// The desktop proof ends the emulator run here: the keyboard stays served,
+/// so the typed-line and teardown evidence is not reached.
+#[cfg(feature = "usb-desktop-terminal-smoke")]
+fn keyboard_by_interrupt(
+    controller: &mut Controller<'_>,
+    _session: Session,
+    port: u8,
+    slot: u8,
+    index: usize,
+    dci: u8,
+    ring: &mut TransferRing,
+    length: u16,
+    _key: KeyReports,
+) -> Result<HidReports, &'static str> {
+    desktop::run(controller, port, slot, index, dci, ring, length)
+}
+
+/// The typed-line proof: type a line by interrupt, then take MSI-X down
+/// again and check how each report was delivered.
+#[cfg(not(feature = "usb-desktop-terminal-smoke"))]
+fn keyboard_by_interrupt(
+    controller: &mut Controller<'_>,
+    session: Session,
+    port: u8,
+    slot: u8,
+    index: usize,
+    dci: u8,
+    ring: &mut TransferRing,
+    length: u16,
+    key: KeyReports,
+) -> Result<HidReports, &'static str> {
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_TYPE_WAIT port={} slot={} dci={} vector={:#x}\n",
+        port, slot, dci, VECTOR
+    ));
+    let typed = type_line(controller, slot, index, dci, ring, length);
+    let delivery = controller.interrupts_off(&session);
+    let mut typed = typed?;
+    typed.delivery = delivery;
+    typed.delivery.reports = typed.reports;
+    typed.delivery.waits = typed.waits;
+    typed.delivery.exact = typed.exact;
+    typed.delivery.ip_on_wake = typed.ip_on_wake;
+    if let Err(reason) = typed.delivery.check() {
+        return Err(reason);
+    }
+    Ok(HidReports::Keyboard {
+        press: key.press,
+        press_length: key.press_length,
+        release: key.release,
+        release_length: key.release_length,
+        typed,
     })
 }
 
@@ -1852,17 +1887,25 @@ impl KeyboardService<'_, '_> {
             .report_bytes(self.index, self.length, transfer)?;
         self.reports += 1;
         let report = device::parse_boot_keyboard(bytes).map_err(|e| e.reason())?;
-        #[cfg(feature = "usb-desktop-terminal-smoke")]
-        {
-            // The desktop takes whole reports and finds the presses and
-            // releases itself; the service keeps the keyboard served after
-            // the line, up to the proof's report budget.
-            if !desktop::REPORTS.push(desktop::pack(&report)) {
-                return Err("report_queue_full");
-            }
-            self.requeue |= self.reports < desktop::MAX_REPORTS;
-            return Ok(());
+        self.deliver(report)
+    }
+
+    /// The desktop takes whole reports and finds the presses and releases
+    /// itself; the service keeps the keyboard served after the line, up to
+    /// the proof's report budget.
+    #[cfg(feature = "usb-desktop-terminal-smoke")]
+    fn deliver(&mut self, report: BootKeyboardReport) -> Result<(), &'static str> {
+        if !desktop::REPORTS.push(desktop::pack(&report)) {
+            return Err("report_queue_full");
         }
+        self.requeue |= self.reports < desktop::MAX_REPORTS;
+        Ok(())
+    }
+
+    /// The typed-line proof decodes the presses here and stops asking for
+    /// reports after Enter.
+    #[cfg(not(feature = "usb-desktop-terminal-smoke"))]
+    fn deliver(&mut self, report: BootKeyboardReport) -> Result<(), &'static str> {
         let mut enter = false;
         match self.decoder.feed(report.modifiers, report.keys) {
             Outcome::RollOver => self.rollovers += 1,
