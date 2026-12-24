@@ -18,6 +18,7 @@ use crate::user_vm_layout::{
 #[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 pub const MAX_PAGES: usize = 4;
 pub const TABLE_FRAMES: usize = 4;
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 const PHYS_END: u64 = 1 << 52;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub enum MultiError {
     MismatchedLayout,
 }
 
+#[cfg(any(test, feature = "user-vm-shadow-smoke"))]
 fn physical_ok(p: u64) -> bool {
     p != 0 && p & (PAGE_BYTES - 1) == 0 && p < PHYS_END
 }
