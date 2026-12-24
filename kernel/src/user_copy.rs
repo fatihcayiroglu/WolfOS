@@ -13,24 +13,35 @@
 //! The P2 QEMU experiment supplies such a *seven owned frames only*
 //! allowlist and runs BSP-only with interrupts disabled.
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub const MAX_COPY: usize = 256;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const PRESENT: u64 = 1;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const WRITE: u64 = 2;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const USER: u64 = 4;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const HUGE: u64 = 128;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const USER_START: u64 = 0x10000;
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 const USER_END: u64 = 0x0000_8000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub enum CopyError {
     InvalidRange, Oversized, InvalidPageTable, NotPresent,
     Supervisor, ReadOnly, UnsupportedHugePage, BadPhysical,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub enum Access { Read, Write }
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 fn checked_range(addr: u64, len: usize) -> Result<(), CopyError> {
     if len > MAX_COPY { return Err(CopyError::Oversized) }
     if addr < USER_START || addr >= USER_END {
@@ -44,6 +55,7 @@ fn checked_range(addr: u64, len: usize) -> Result<(), CopyError> {
 /// Translate one user byte using current process's already-audited CR3.
 /// Every table read is performed via an externally validated PHYSICAL
 /// provider; the provider must not accept arbitrary unowned frames.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub fn walk(
     root: u64,
     user_addr: u64,
@@ -78,6 +90,7 @@ pub fn walk(
 /// All physical memory reads/writes are performed through a caller owned
 /// provider, never through the raw user VA. Staging prevents a failed later
 /// translation or physical read from partly overwriting the destination.
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub fn copy_from(
     root: u64,
     addr: u64,
@@ -95,6 +108,7 @@ pub fn copy_from(
     Ok(())
 }
 
+#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-file-io-smoke", wolfos_desktop)))]
 pub fn copy_to(
     root: u64,
     addr: u64,
