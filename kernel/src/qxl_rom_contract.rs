@@ -98,11 +98,13 @@ impl QxlModesInfo {
     pub fn len(&self) -> usize {
         self.len
     }
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
     /// The mode the ROM says is current, resolved by array index (the
     /// producer's `rom->mode` is an index, while mode `id`s may gap).
+    #[cfg(test)]
     pub fn current_mode(&self) -> Option<QxlModeInfo> {
         self.modes[..self.len]
             .get(self.current_mode_index as usize)
