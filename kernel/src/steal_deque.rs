@@ -90,6 +90,7 @@ impl StealDeque {
     }
 
     /// Owner only: take the newest job, or None when empty.
+    #[cfg(any(test, feature = "ap-steal-smoke"))]
     pub fn pop(&self, cpu: usize) -> Result<Option<u64>, DequeError> {
         if cpu != self.owner {
             return Err(DequeError::WrongCpu);
@@ -144,6 +145,7 @@ impl StealDeque {
         (bottom - top).max(0) as usize
     }
 
+    #[cfg(any(test, feature = "ap-steal-smoke"))]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
