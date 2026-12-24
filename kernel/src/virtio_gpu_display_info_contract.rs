@@ -166,6 +166,7 @@ fn check_fenced_header(
 // Legacy scanout-0 API retained for contract completeness and host
 // tests; the live desktop chain uses validate_index_fenced_all.
 #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub fn validate_index_fenced(
     expected:u16,selected:u16,used_idx:u16,head:u32,written:u32,
     response:&[u8;RESPONSE_BYTES],fence:u64,
