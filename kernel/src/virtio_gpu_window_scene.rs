@@ -7,10 +7,13 @@
 
 use super::damage::Rect;
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub const FIRST_ID: u32 = 1;
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub const SECOND_ID: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub enum Error {
     InvalidSurface,
     InvalidRect,
@@ -21,12 +24,14 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub struct Surface {
     pub id: u32,
     pub rect: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub struct MovePlan {
     /// Dirty rectangle that must be repainted with the underlying background.
     pub old: Rect,
@@ -35,6 +40,7 @@ pub struct MovePlan {
 }
 
 #[derive(Debug)]
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 pub struct Scene {
     first: Surface,
     second: Surface,
@@ -42,6 +48,7 @@ pub struct Scene {
 }
 
 impl Scene {
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn new(first: Rect, second: Rect) -> Result<Self, Error> {
         validate(first)?;
         validate(second)?;
@@ -55,14 +62,18 @@ impl Scene {
         })
     }
 
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn first(&self) -> Surface { self.first }
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn second(&self) -> Surface { self.second }
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn pending(&self) -> Option<MovePlan> { self.pending }
 
     /// Request a move; the scene remains at its old geometry until confirm().
     /// This first proof intentionally rejects overlap with the other window
     /// AND overlap between old/new dirty rectangles; both updates can then be
     /// transferred by an independent, bounded two-element DamageQueue.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn begin_move(&mut self, id: u32, new: Rect) -> Result<MovePlan, Error> {
         if id != FIRST_ID { return Err(Error::InvalidSurface); }
         if self.pending.is_some() { return Err(Error::PendingMove); }
@@ -82,6 +93,7 @@ impl Scene {
     /// The caller must invoke this only after both dirty rectangles have
     /// received separately validated transfer+flush completions AND the
     /// host's screenshot token. No implicit success or timer fallback.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
     pub fn confirm_move(&mut self, plan: MovePlan) -> Result<(), Error> {
         if self.pending != Some(plan) { return Err(Error::NoPendingMove); }
         self.first.rect = plan.new;
@@ -98,6 +110,7 @@ impl Scene {
     }
 }
 
+#[cfg(any(test, feature = "qemu-virtio-gpu-window-move-smoke"))]
 fn validate(r: Rect) -> Result<(), Error> {
     Rect::checked(r.x, r.y, r.width, r.height)
         .map(|_| ())
