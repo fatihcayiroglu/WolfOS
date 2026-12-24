@@ -5,6 +5,7 @@
 //! NOT a VFS, directory manager, access-control or persistent filesystem.
 
 pub const MAX_NAME: usize = 63;
+#[cfg(any(test, any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
 pub const MAX_FILE_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsError {
