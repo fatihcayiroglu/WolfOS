@@ -95,6 +95,7 @@ pub fn encode_divisor(divisor: u32) -> Result<u32, TimerError> {
     Ok(code)
 }
 
+#[cfg(test)]
 pub fn decode_divisor(raw: u32) -> Result<u32, TimerError> {
     if raw & !0b1011 != 0 {
         return Err(TimerError::ReservedBits);
