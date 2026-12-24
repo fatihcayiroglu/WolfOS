@@ -342,6 +342,7 @@ pub mod scene {
     /// full one included.
     #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const WRITTEN: u64 = 148_600;
+    #[cfg(any(test, any(feature = "qemu-stdvga-desktop-terminal-smoke", wolfos_desktop)))]
     pub const REPAINTS: u32 = 13;
 
     #[derive(Debug)]
