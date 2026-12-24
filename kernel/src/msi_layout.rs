@@ -176,6 +176,7 @@ const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
 #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
 const MSIX_BIR_MASK: u32 = 0x7;
 /// One MSI-X table entry: address low, address high, data, vector control.
 pub const MSIX_ENTRY_BYTES: u32 = 16;
@@ -217,15 +218,19 @@ impl MsixCapability {
     pub const fn function_masked(&self) -> bool {
         self.control & MSIX_CONTROL_FUNCTION_MASK != 0
     }
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn table_bir(&self) -> u8 {
         (self.table & MSIX_BIR_MASK) as u8
     }
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn table_offset(&self) -> u32 {
         self.table & !MSIX_BIR_MASK
     }
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn pba_bir(&self) -> u8 {
         (self.pba & MSIX_BIR_MASK) as u8
     }
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
     pub const fn pba_offset(&self) -> u32 {
         self.pba & !MSIX_BIR_MASK
     }
