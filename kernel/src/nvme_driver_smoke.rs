@@ -78,11 +78,13 @@ pub(crate) const DATA_B: usize = 6;
 pub(crate) const DATA_C: usize = 7;
 pub(crate) const FRAMES: usize = 8;
 
+#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_NVME_ERROR reason={}\n", reason));
     false
 }
 
+#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
 fn none<T>(reason: &str) -> Option<T> {
     fail(reason);
     None
@@ -755,6 +757,7 @@ pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
 /// after printing why.
 ///
 /// BSP only, interrupts disabled, after the APs park.
+#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
 pub(crate) fn session<T>(
     hhdm: u64,
     entries: &[&Entry],
