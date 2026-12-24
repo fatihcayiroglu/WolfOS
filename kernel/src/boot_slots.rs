@@ -172,12 +172,17 @@ pub enum Decision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyError {
+    // Only staging and confirming an update return these; no stage does
+    // either yet.
     /// The version is below the anti-rollback floor.
+    #[cfg(test)]
     Rollback,
     /// The active slot is unconfirmed: it may still need the other slot as
     /// its fallback.
+    #[cfg(test)]
     ActiveUnconfirmed,
     /// Only the active, Pending slot can be confirmed.
+    #[cfg(test)]
     NotPendingActive,
     GenerationExhausted,
 }

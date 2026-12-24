@@ -53,15 +53,29 @@ pub enum MsiError {
     BadCapabilityPointer,
     CapabilityLoop,
     NoMsiCapability,
+    // The message encoder refuses these; the VT-d proof only finds the capability.
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     InvalidVector,
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     InvalidDestination,
+    // Only the MSI-X placement code returns these.
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     NoMsixCapability,
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     BadBarIndicator,
+    // Only the 32-bit BAR reader, used by the affinity proof, refuses one.
+    #[cfg(any(test, feature = "msix-affinity-smoke"))]
     BarNotMemory32,
+    // The affinity proof reads its 32-bit BAR another way.
+    #[cfg(any(test, feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     BarNotMemory,
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     BarUnassigned,
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     TableTooSmall,
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     StructureCrossesPage,
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
     AddressOverflow,
 }
 
@@ -72,15 +86,25 @@ impl MsiError {
             Self::BadCapabilityPointer => "bad_capability_pointer",
             Self::CapabilityLoop => "capability_loop",
             Self::NoMsiCapability => "no_msi_capability",
+            #[cfg(any(test, feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::InvalidVector => "invalid_vector",
+            #[cfg(any(test, feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::InvalidDestination => "invalid_destination",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::NoMsixCapability => "no_msix_capability",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::BadBarIndicator => "bad_bar_indicator",
+            #[cfg(any(test, feature = "msix-affinity-smoke"))]
             Self::BarNotMemory32 => "bar_not_memory32",
+            #[cfg(any(test, feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::BarNotMemory => "bar_not_memory",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::BarUnassigned => "bar_unassigned",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::TableTooSmall => "msix_table_too_small",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::StructureCrossesPage => "msix_structure_crosses_page",
+            #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
             Self::AddressOverflow => "msix_address_overflow",
         }
     }
@@ -94,6 +118,8 @@ pub struct MsiCapability {
 }
 
 impl MsiCapability {
+    // The MSI-X proofs program the MSI-X control word instead.
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
     }
@@ -211,6 +237,7 @@ const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
     feature = "xhci-smoke",
 ))]
 const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
+#[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke"))]
 const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
 #[cfg(any(
     test,

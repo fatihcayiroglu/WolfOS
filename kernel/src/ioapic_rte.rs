@@ -86,7 +86,9 @@ pub const fn ioapic_rte_registers(pin: u32, entries: u32) -> Option<(u32, u32)> 
 /// Why an encoding was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IoApicRteError {
-    /// The index needs delivery-mode bits (256 or above).
+    /// The index needs delivery-mode bits (256 or above). Only the AMD-Vi
+    /// remapped encoder can refuse an index.
+    #[cfg(any(test, feature = "qemu-amdvi-smoke"))]
     InvalidIndex,
     /// The MPS INTI flags use a reserved value or reserved bits.
     InvalidFlags,

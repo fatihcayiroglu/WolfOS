@@ -64,13 +64,21 @@ pub enum PowerError {
     NoPm1a,
     /// A PM1 control block outside system I/O space, or wider than a port.
     UnsupportedPm1,
+    // Only the S5 and reset decoders return these; they are built for the
+    // power-off, reset and shell stages and the desktop.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NotDsdt,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoS5,
     /// `_S5` is not a package of small integers.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     BadS5,
     /// Two `_S5` declarations disagree.
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     ConflictingS5,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     NoResetRegister,
+    #[cfg(any(test, feature = "acpi-poweroff-smoke", feature = "serial-shell", wolfos_desktop))]
     UnsupportedReset,
 }
 

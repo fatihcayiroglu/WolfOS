@@ -27,7 +27,10 @@ pub struct DisplayOne {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{
     QueueTooSmall,BadUsedIndex,BadUsedHead,BadUsedLength,
-    BadResponseType,BadResponseFlags,BadDimensions,BadEnabled,BadFence,
+    BadResponseType,BadResponseFlags,BadDimensions,BadEnabled,
+    // Only the fenced readback, built for the desktop scanout, checks one.
+    #[cfg(any(test,feature="qemu-virtio-gpu-desktop-scanout-smoke"))]
+    BadFence,
 }
 fn u32le(bytes:&[u8;RESPONSE_BYTES],offset:usize)->u32{
     u32::from_le_bytes([

@@ -127,7 +127,9 @@ pub enum Error {
     Incomplete,
     /// The output buffer is too small.
     NoRoom,
-    /// Nothing to send in the client's present state.
+    /// Nothing to send in the client's present state. Only `resend`, which no
+    /// stage calls yet, returns it.
+    #[cfg(test)]
     NotWaiting,
 }
 

@@ -244,7 +244,9 @@ pub const fn command(status: u32, enable: u32, disable: u32) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub enum SourceCheck {
-    /// No check: any requester may use the entry.
+    /// No check: any requester may use the entry. The proof always names
+    /// its requester; only the host tests build an open entry.
+    #[cfg(test)]
     None,
     /// The requester must match this bus/device/function exactly.
     Exact(u16),
@@ -269,6 +271,7 @@ impl Irte {
     #[cfg(any(test, feature = "vtd-ir-smoke"))]
     pub const fn xapic_fixed(vector: u8, apic_id: u8, source: SourceCheck) -> Self {
         let high = match source {
+            #[cfg(test)]
             SourceCheck::None => 0,
             SourceCheck::Exact(sid) => sid as u64 | SVT_ALL_BITS,
         };
