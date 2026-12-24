@@ -95,6 +95,7 @@ impl MsiCapability {
             None
         }
     }
+    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
     pub const fn data_offset(&self) -> u8 {
         if self.is_64bit() {
             self.offset + 0x0c
