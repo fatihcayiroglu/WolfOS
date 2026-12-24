@@ -346,7 +346,6 @@ mod vtd_ir;
 mod amdvi_ir;
 // Shared by both QEMU IOMMU smokes; each uses its own unit's format.
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
-#[cfg(any(test, any(feature = "qemu-amdvi-smoke", feature = "qemu-iommu-smoke")))]
 mod ioapic_rte;
 #[cfg(any(feature = "qemu-iommu-smoke", feature = "qemu-amdvi-smoke"))]
 mod qemu_ioapic_uart;
@@ -368,10 +367,8 @@ mod irq_affinity;
 mod ap_steal_smoke;
 // Each proof uses part of the deque's API; host tests cover all of it.
 #[cfg(any(feature = "ap-steal-smoke", feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
-#[cfg(any(test, any(feature = "ap-ring3-repeated-scheduler-smoke", feature = "ap-sched-smoke", feature = "ap-steal-smoke")))]
 mod steal_deque;
 #[cfg(any(feature = "ap-sched-smoke", feature = "ap-ring3-repeated-scheduler-smoke"))]
-#[cfg(any(test, any(feature = "ap-ring3-repeated-scheduler-smoke", feature = "ap-sched-smoke")))]
 mod smp_sched;
 #[cfg(feature = "ap-sched-smoke")]
 mod ap_sched_smoke;
@@ -385,7 +382,6 @@ mod legacy_pit;
 mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke")))]
 mod msi_layout;
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke"))]
 mod qemu_pci_write;
@@ -484,7 +480,6 @@ compile_error!("nvme-wolffs-smoke must be built without the other NVMe proofs an
     feature = "nvme-boot-volume-smoke",
     feature = "nvme-wolffs-smoke"
 ))]
-#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-wolffs-smoke")))]
 mod nvme_driver_smoke;
 #[cfg(any(
     feature = "nvme-driver-smoke",
@@ -530,7 +525,6 @@ mod vtd_ir_smoke;
 mod vtd_isolation_probe;
 // Pure encoding library; the proof uses only the xAPIC, source-checked subset.
 #[cfg(any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke"))]
-#[cfg(any(test, any(feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke")))]
 mod vtd_ir_layout;
 #[cfg(feature = "nvme-msix-ap-smoke")]
 mod nvme_msix_ap_smoke;
@@ -621,7 +615,6 @@ mod retirement_tlb_round;
     feature = "user-ramfs-smoke",
     feature = "user-vfs-smoke",
 ))]
-#[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop)))]
 mod active_address_space;
 #[cfg(feature = "smp-address-space-retirement-smoke")]
 mod ring3_context_retirement;
@@ -672,7 +665,6 @@ mod process_lifecycle;
 #[cfg(any(feature = "user-elf-run-smoke", feature = "user-process-smoke", feature = "user-copy-smoke", feature = "user-file-io-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "smp-address-space-retirement-smoke", feature = "p3-ring3-event-wait-hardware-smoke", any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "user-fx-smoke", any(feature = "kernel-stack-lease-smoke", any(feature = "process-table-smoke", feature = "user-context-smoke")))))))]
 mod process_table;
 #[cfg(any(feature = "smp-address-space-retirement-smoke", feature = "process-table-smoke", any(feature = "p3-ring3-four-elf-preflight-smoke", feature = "p2-handoff-preflight-smoke", any(feature = "kernel-stack-lease-smoke", feature = "user-context-smoke"))))]
-#[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "process-table-smoke", feature = "smp-address-space-retirement-smoke", feature = "user-context-smoke")))]
 mod user_context_bank;
 #[cfg(feature = "user-context-smoke")]
 mod user_context_smoke;
@@ -685,7 +677,6 @@ mod kernel_stack_guard;
 #[cfg(any(feature = "kernel-stack-guard-smoke", feature = "kernel-stack-guard-fault-smoke", feature = "kernel-stack-guard-upper-fault-smoke"))]
 mod kernel_stack_guard_smoke;
 #[cfg(any(any(feature = "p2-ring3-yield-smoke", any(feature = "p2-ring3-irq-ready-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke"))), any(feature = "p2-handoff-preflight-smoke", any(feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-upper-fault-smoke"))))]
-#[cfg(any(test, any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-upper-fault-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke")))]
 mod high_half_stack_arena;
 #[cfg(any(feature = "high-half-stack-arena-smoke", feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-upper-fault-smoke"))]
 mod high_half_stack_arena_smoke;
@@ -694,7 +685,6 @@ mod process_table_smoke;
 #[cfg(any(feature = "user-ramfs-smoke", feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
 mod ramfs;
 #[cfg(any(feature = "user-vfs-smoke", feature = "user-file-io-smoke"))]
-#[cfg(any(test, any(feature = "user-file-io-smoke", feature = "user-vfs-smoke")))]
 mod vfs;
 #[cfg(feature = "user-vfs-smoke")]
 mod vfs_smoke;
@@ -704,7 +694,6 @@ mod pci;
 mod display_driver_policy;
 mod driver_security;
 mod driver_boot_admission;
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_policy;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
@@ -728,11 +717,9 @@ mod terminal_smoke;
 #[cfg(feature = "qemu-stdvga-desktop-terminal-smoke")]
 mod desktop_terminal_smoke;
 #[cfg(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke")))]
 mod desktop_terminal_live;
 #[cfg(feature = "usb-desktop-terminal-smoke")]
 mod usb_boot_hid;
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 #[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod display_mode_catalog;
 #[cfg(test)]
@@ -754,7 +741,6 @@ mod hpet_clock;
     feature = "user-surface-pf-retire-smoke",
     feature = "user-surface-fault-recovery-smoke",
 ))]
-#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "qemu-virtio-gpu-display-info-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 mod virtio_gpu_desktop_wire;
 #[cfg(any(test, feature = "qemu-virtio-gpu-edid-live-smoke"))]
 mod display_edid_base;
@@ -820,7 +806,6 @@ mod virtio_gpu_notify_ro;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
 mod virtio_gpu_display_info_contract;
 #[cfg(feature = "qemu-virtio-gpu-display-info-smoke")]
-#[cfg(any(test, feature = "qemu-virtio-gpu-display-info-smoke"))]
 mod virtio_gpu_display_info;
 #[cfg(feature = "qemu-stdvga-dispi-smoke")]
 mod qemu_dispi_contract;
@@ -845,7 +830,6 @@ mod gpu_sw_queue_contract;
 // WolfGFX software reference rasterizer, under the compositor; compiled
 // for the desktop and the flavors that draw with it (ADR-0328).
 #[cfg(any(wolfos_desktop, feature = "qemu-stdvga-raster-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"))]
-#[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "qemu-stdvga-raster-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
 mod gfx_raster;
 #[cfg(feature = "qemu-stdvga-raster-smoke")]
 mod gfx_raster_smoke;
@@ -932,7 +916,6 @@ mod tpm_crb;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_nv;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
-#[cfg(any(test, any(feature = "qemu-tpm-crb-smoke", feature = "qemu-tpm-tis-smoke")))]
 mod tpm_tis;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_tis_probe;
@@ -1015,7 +998,6 @@ mod lapic_mmio_layout;
     feature = "apic-preempt-smoke", feature = "ap-local-timer-smoke",
     feature = "ap-smp-preempt-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-sched-smoke",
     feature = "ap-ring3-timer-migration-smoke"))]
-#[cfg(any(test, any(feature = "ap-irq-migrate-smoke", feature = "ap-local-timer-smoke", feature = "ap-ring3-timer-migration-smoke", feature = "ap-sched-smoke", feature = "ap-smp-preempt-smoke", feature = "apic-calibration-smoke", feature = "apic-preempt-smoke", feature = "apic-timer-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")))]
 mod lapic_timer_layout;
 mod lapic_mmio;
 #[cfg(any(any(feature = "apic-timer-smoke", any(feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke")), feature = "apic-calibration-smoke",
