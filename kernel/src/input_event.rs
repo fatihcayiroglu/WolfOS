@@ -117,6 +117,7 @@ impl<const CAP: usize> EventQueue<CAP> {
         CAP as u32
     };
 
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub const fn new() -> Self {
         let _ = Self::CAPACITY;
         Self {
