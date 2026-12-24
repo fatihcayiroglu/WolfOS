@@ -316,7 +316,6 @@ impl Irte {
 /// set: the message data is then a subhandle added to the handle, and its
 /// upper 16 bits are reserved, so a caller sends data 0 to reach `handle`.
 /// Without SHV the unit would compare the data's vector with the entry's.
-#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn remappable_msi_address(handle: u16) -> u32 {
     msi_address::remappable(handle)
@@ -324,7 +323,6 @@ pub fn remappable_msi_address(handle: u16) -> u32 {
 
 /// The handle a remappable-format MSI address names; None for an address
 /// in compatibility format or outside the interrupt window.
-#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 #[cfg(any(test, feature = "vtd-ir-smoke"))]
 pub fn remappable_handle(address: u32) -> Option<u16> {
     msi_address::remappable_handle(address)
@@ -360,9 +358,7 @@ pub fn iec_entries(index: u16, mask: u8) -> Result<Descriptor, LayoutError> {
 
 /// IOTLB invalidation of every entry tagged with `domain` (descriptor type
 /// 2, granularity 10). The drain bits stay clear; domain 0 is reserved.
-#[cfg(any(test, feature = "vtd-ir-smoke"))]
 #[cfg(test)]
-#[cfg(any(test, feature = "nvme-iommu-smoke"))]
 pub fn iotlb_domain(domain: u16) -> Result<Descriptor, LayoutError> {
     if domain == 0 {
         return Err(LayoutError::FieldOverflow);

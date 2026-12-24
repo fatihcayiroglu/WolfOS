@@ -22,7 +22,11 @@ fn hhdm_table(hhdm:u64,phys:u64)->*mut [u64;PT_ENTRIES]{
         .unwrap_or_else(||fail("bad_hhdm"));
     va.as_mut_ptr::<[u64;PT_ENTRIES]>()
 }
-#[cfg(any(test, any(feature = "high-half-stack-arena-lower-fault-smoke", feature = "high-half-stack-arena-upper-fault-smoke")))]
+#[cfg(any(
+    test,
+    feature = "high-half-stack-arena-lower-fault-smoke",
+    feature = "high-half-stack-arena-upper-fault-smoke",
+))]
 fn target()->u64{
     if cfg!(feature="high-half-stack-arena-upper-fault-smoke") {
         upper_guard(1)

@@ -7,10 +7,16 @@
 pub const PCI_STATUS: usize = 0x06;
 pub const PCI_STATUS_CAPABILITIES: u16 = 1 << 4;
 pub const PCI_CAPABILITIES_POINTER: usize = 0x34;
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "vtd-ir-smoke")))]
+#[cfg(any(test, feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "vtd-ir-smoke"))]
 pub const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 pub const CAP_ID_MSI: u8 = 0x05;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const CAP_ID_MSIX: u8 = 0x11;
 /// The capability list may hold at most this many entries in 256 bytes
 /// (each is at least 4 bytes and lies at 0x40 or above); more means a loop.
@@ -19,17 +25,26 @@ const MAX_CAPABILITIES: usize = 48;
 const CONTROL_ENABLE: u16 = 1 << 0;
 #[cfg(any(test, feature = "edu-msi-smoke"))]
 const CONTROL_MULTIPLE_CAPABLE_SHIFT: u16 = 1;
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+#[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
 const CONTROL_MULTIPLE_ENABLE_MASK: u16 = 0b111 << 4;
 const CONTROL_64BIT: u16 = 1 << 7;
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+#[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
 const CONTROL_PER_VECTOR_MASK: u16 = 1 << 8;
 
 #[cfg(test)]
 #[path = "msi_address.rs"]
 mod msi_address;
 // The VT-d flavor builds this library for its capability decoder only.
-#[cfg(all(not(test), any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(all(
+    not(test),
+    any(
+        feature = "edu-msi-smoke",
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ),
+))]
 use crate::msi_address;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +97,12 @@ impl MsiCapability {
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
     }
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn address_low_offset(&self) -> u8 {
         self.offset + 4
     }
     /// Present only for 64-bit capable functions.
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn address_high_offset(&self) -> Option<u8> {
         if self.is_64bit() {
             Some(self.offset + 8)
@@ -95,7 +110,7 @@ impl MsiCapability {
             None
         }
     }
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn data_offset(&self) -> u8 {
         if self.is_64bit() {
             self.offset + 0x0c
@@ -103,11 +118,11 @@ impl MsiCapability {
             self.offset + 0x08
         }
     }
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn is_64bit(&self) -> bool {
         self.control & CONTROL_64BIT != 0
     }
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn per_vector_masking(&self) -> bool {
         self.control & CONTROL_PER_VECTOR_MASK != 0
     }
@@ -120,12 +135,12 @@ impl MsiCapability {
         (self.control >> CONTROL_MULTIPLE_CAPABLE_SHIFT) & 0b111
     }
     /// Control value enabling exactly one vector, other bits preserved.
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn single_vector_enable(&self) -> u16 {
         (self.control & !CONTROL_MULTIPLE_ENABLE_MASK) | CONTROL_ENABLE
     }
     /// Control value with MSI disabled and one vector, other bits preserved.
-    #[cfg(any(test, any(feature = "edu-msi-smoke", feature = "vtd-ir-smoke")))]
+    #[cfg(any(test, feature = "edu-msi-smoke", feature = "vtd-ir-smoke"))]
     pub const fn disabled(&self) -> u16 {
         self.control & !(CONTROL_MULTIPLE_ENABLE_MASK | CONTROL_ENABLE)
     }
@@ -180,42 +195,138 @@ pub fn find_msi(config: &[u8; 256]) -> Result<MsiCapability, MsiError> {
     })
 }
 
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const MSIX_CONTROL_TABLE_SIZE_MASK: u16 = 0x07ff;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const MSIX_CONTROL_FUNCTION_MASK: u16 = 1 << 14;
 const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const MSIX_BIR_MASK: u32 = 0x7;
 /// One MSI-X table entry: address low, address high, data, vector control.
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_ENTRY_BYTES: u32 = 16;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_ENTRY_ADDRESS_LOW: u32 = 0x0;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_ENTRY_ADDRESS_HIGH: u32 = 0x4;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_ENTRY_DATA: u32 = 0x8;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_ENTRY_VECTOR_CONTROL: u32 = 0xc;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const MSIX_VECTOR_MASKED: u32 = 1;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const PAGE_BYTES: u64 = 4096;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR0: usize = 0x10;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR_COUNT: u8 = 6;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR_IO_SPACE: u32 = 1;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR_MEMORY_TYPE_MASK: u32 = 0b110;
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR_MEMORY_ADDRESS_MASK: u32 = !0xf;
 
 /// Where one function's MSI-X capability lives and what it declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub struct MsixCapability {
     pub offset: u8,
     pub control: u16,
@@ -225,12 +336,24 @@ pub struct MsixCapability {
     pub pba: u32,
 }
 
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 impl MsixCapability {
     pub const fn control_offset(&self) -> u8 {
         self.offset + 2
     }
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn table_size(&self) -> u16 {
         (self.control & MSIX_CONTROL_TABLE_SIZE_MASK) + 1
     }
@@ -241,37 +364,73 @@ impl MsixCapability {
     pub const fn function_masked(&self) -> bool {
         self.control & MSIX_CONTROL_FUNCTION_MASK != 0
     }
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn table_bir(&self) -> u8 {
         (self.table & MSIX_BIR_MASK) as u8
     }
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn table_offset(&self) -> u32 {
         self.table & !MSIX_BIR_MASK
     }
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn pba_bir(&self) -> u8 {
         (self.pba & MSIX_BIR_MASK) as u8
     }
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn pba_offset(&self) -> u32 {
         self.pba & !MSIX_BIR_MASK
     }
     /// MSI-X on with every vector held by the function mask; other bits
     /// (the read-only table size) preserved.
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke")))]
+    #[cfg(any(test, feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke"))]
     pub const fn enabled_function_masked(&self) -> u16 {
         self.control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK
     }
     /// MSI-X on and the function mask off; per-vector masks still apply.
-    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "msix-affinity-smoke",
+        feature = "nvme-msix-ap-smoke",
+        feature = "virtio-net-msix-smoke",
+        feature = "xhci-smoke",
+    ))]
     pub const fn enabled_unmasked(&self) -> u16 {
         (self.control | MSIX_CONTROL_ENABLE) & !MSIX_CONTROL_FUNCTION_MASK
     }
 }
 
 /// Walk the capability list of a 256-byte header to the MSI-X entry.
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn find_msix(config: &[u8; 256]) -> Result<MsixCapability, MsiError> {
     let pointer = match find_capability(config, CAP_ID_MSIX) {
         Err(MsiError::NoMsiCapability) => return Err(MsiError::NoMsixCapability),
@@ -290,7 +449,13 @@ pub fn find_msix(config: &[u8; 256]) -> Result<MsixCapability, MsiError> {
     })
 }
 
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
     u32::from_le_bytes([
         config[offset],
@@ -303,7 +468,13 @@ fn read_u32(config: &[u8; 256], offset: usize) -> u32 {
 /// Read a BAR's low dword only at a genuine BAR start. A 64-bit
 /// memory BAR consumes two consecutive slots; its upper address word
 /// is not another BAR, regardless of the low bits of that word.
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 fn bar_low(config: &[u8; 256], bir: u8) -> Result<u32, MsiError> {
     if bir >= BAR_COUNT {
         return Err(MsiError::BadBarIndicator);
@@ -338,14 +509,25 @@ pub fn memory_bar32(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     Ok(base)
 }
 
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 const BAR_MEMORY_TYPE_64: u32 = 0b100;
 
 /// Base of the assigned memory BAR `bir`, 32-bit or 64-bit, as the header
 /// records it. A 64-bit BAR takes the next register as its high dword, so
 /// it may not start in the last register; I/O BARs and the reserved memory
 /// type are refused.
-#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
     let raw = bar_low(config, bir)?;
     if raw & BAR_IO_SPACE != 0 {
@@ -371,7 +553,13 @@ pub fn memory_bar(config: &[u8; 256], bir: u8) -> Result<u64, MsiError> {
 
 /// One MSI-X structure placed on a single physical page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub struct MsixWindow {
     /// Page-aligned physical address of the page that holds it.
     pub page: u64,
@@ -384,7 +572,13 @@ fn window(config: &[u8; 256], bir: u8, offset: u32, bytes: u32) -> Result<MsixWi
     place(memory_bar32(config, bir)?, offset, bytes)
 }
 
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 fn place(base: u64, offset: u32, bytes: u32) -> Result<MsixWindow, MsiError> {
     let start = base.checked_add(u64::from(offset)).ok_or(MsiError::AddressOverflow)?;
     // Check the last byte as well as the first. An overflowing address
@@ -441,7 +635,12 @@ pub fn msix_pba_window(
 
 /// Like `msix_table_window`, for a function whose table BAR may be 64-bit
 /// (`memory_bar`), as NVMe controllers' BAR0 is.
-#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn msix_table_window_any_bar(
     config: &[u8; 256],
     cap: MsixCapability,
@@ -458,7 +657,12 @@ pub fn msix_table_window_any_bar(
 }
 
 /// Like `msix_pba_window`, for a function whose PBA BAR may be 64-bit.
-#[cfg(any(test, any(feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn msix_pba_window_any_bar(
     config: &[u8; 256],
     cap: MsixCapability,
@@ -475,22 +679,40 @@ pub fn msix_pba_window_any_bar(
 }
 
 /// Byte offset of `field` of table entry `entry`, from the table start.
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const fn msix_entry_field(entry: u16, field: u32) -> u32 {
     entry as u32 * MSIX_ENTRY_BYTES + field
 }
 
 /// (byte offset from the PBA start, bit) of `entry`'s pending bit, read as
 /// a dword.
-#[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub const fn msix_pending_bit(entry: u16) -> (u32, u32) {
     ((entry as u32 / 32) * 4, 1 << (entry % 32))
 }
 
 /// Encode a fixed, edge-triggered message to one xAPIC in physical
 /// destination mode: (address low, address high, data).
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "hpet-ap-timer-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "qemu-amdvi-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
-#[cfg(any(test, any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "virtio-net-msix-smoke", feature = "xhci-smoke")))]
+#[cfg(any(
+    test,
+    feature = "edu-msi-smoke",
+    feature = "msix-affinity-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "virtio-net-msix-smoke",
+    feature = "xhci-smoke",
+))]
 pub fn xapic_message(vector: u8, destination_apic_id: u32) -> Result<(u32, u32, u16), MsiError> {
     match msi_address::fixed_physical(vector, destination_apic_id) {
         Ok((address, vector)) => Ok((address, 0, u16::from(vector))),

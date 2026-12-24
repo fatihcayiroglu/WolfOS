@@ -693,7 +693,31 @@ pub(crate) fn send_retirement_ipi(index: usize) -> bool {
 /// Shut down the AP IPI gates before root reclamation and check all IRQs
 /// reached exactly one real remote EOI. The owner already disallows re-entry.
 #[cfg(any(feature = "smp-retirement-ipi-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke"))]
-#[cfg(any(test, all(any(feature = "ap-handoff-smoke", feature = "ap-ipi-smoke", feature = "ap-irq-migrate-smoke", feature = "ap-local-timer-smoke", feature = "ap-remote-work-smoke", feature = "ap-runqueue-smoke", feature = "ap-sched-smoke", feature = "ap-smp-preempt-smoke", feature = "ap-stack-migrate-smoke", feature = "ap-steal-smoke", feature = "hpet-ap-timer-smoke", feature = "ioapic-ap-irq-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "smp-retirement-ipi-hardware-smoke", feature = "tlb-shootdown-hardware-smoke", feature = "user-elf-smp-ipi-retire-smoke"), not(feature = "user-elf-smp-ipi-missing-ack-smoke"))))]
+#[cfg(any(
+    test,
+    all(
+        any(
+            feature = "ap-handoff-smoke",
+            feature = "ap-ipi-smoke",
+            feature = "ap-irq-migrate-smoke",
+            feature = "ap-local-timer-smoke",
+            feature = "ap-remote-work-smoke",
+            feature = "ap-runqueue-smoke",
+            feature = "ap-sched-smoke",
+            feature = "ap-smp-preempt-smoke",
+            feature = "ap-stack-migrate-smoke",
+            feature = "ap-steal-smoke",
+            feature = "hpet-ap-timer-smoke",
+            feature = "ioapic-ap-irq-smoke",
+            feature = "msix-affinity-smoke",
+            feature = "nvme-msix-ap-smoke",
+            feature = "smp-retirement-ipi-hardware-smoke",
+            feature = "tlb-shootdown-hardware-smoke",
+            feature = "user-elf-smp-ipi-retire-smoke",
+        ),
+        not(feature = "user-elf-smp-ipi-missing-ack-smoke"),
+    ),
+))]
 pub(crate) fn stop_retirement_aps(mask: u64) -> bool {
     STOP.store(true, Ordering::Release);
     wait(|| (0..COUNT.load(Ordering::Acquire)).all(|i| {

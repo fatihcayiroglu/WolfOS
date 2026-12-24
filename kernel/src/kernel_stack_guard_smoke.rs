@@ -28,7 +28,11 @@ fn hhdm_ptr(hhdm: u64, physical: u64) -> *mut [u64; ENTRIES] {
     va.as_mut_ptr::<[u64; ENTRIES]>()
 }
 
-#[cfg(any(test, any(feature = "kernel-stack-guard-fault-smoke", feature = "kernel-stack-guard-upper-fault-smoke")))]
+#[cfg(any(
+    test,
+    feature = "kernel-stack-guard-fault-smoke",
+    feature = "kernel-stack-guard-upper-fault-smoke",
+))]
 fn target() -> u64 {
     if cfg!(feature = "kernel-stack-guard-upper-fault-smoke") {
         UPPER_GUARD

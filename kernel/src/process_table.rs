@@ -69,7 +69,24 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         }
     }
 
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn occupied(&self) -> usize {
         self.slots.iter().filter(|p| Self::live(p.state)).count()
     }
@@ -123,7 +140,24 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// at the process PML4 root could wrongly authorize a handoff/reap under
     /// another page of the same live PMM lease. READY/BLOCKED/EXITED owners
     /// keep those frames pinned until their exact lease is relinquished.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn owns_live_cr3(&self, root: u64) -> bool {
         root != 0 && self.slots.iter().any(|p|
             Self::live(p.state) && p.owned_frames().contains(&root)
@@ -168,7 +202,24 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
         Ok(())
     }
 
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     fn record_mut(&mut self, pid: u64) -> Result<&mut ProcessRecord<FRAMES>, TableError> {
         if pid == 0 { return Err(TableError::UnknownPid) }
         self.slots.iter_mut()
@@ -198,7 +249,24 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// Mint an exclusive PID for a counted PMM lease. Only the live prefix
     /// participates in alias validation; unused tail must be all zero.
     /// Refused admissions consume neither a slot nor a PID generation.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn reserve_counted(&mut self, root: u64, frames: [u64; FRAMES], count: usize)
         -> Result<u64, TableError>
     {
@@ -415,7 +483,24 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// One supervisor root may never be any physical page of any live PID.
-    #[cfg(any(test, any(feature = "kernel-stack-lease-smoke", feature = "p2-handoff-preflight-smoke", feature = "p2-ring3-irq-ready-smoke", feature = "p2-ring3-timer-observe-smoke", feature = "p2-ring3-timer-preempt-smoke", feature = "p2-ring3-yield-smoke", feature = "process-table-smoke", feature = "user-context-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-fx-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "kernel-stack-lease-smoke",
+        feature = "p2-handoff-preflight-smoke",
+        feature = "p2-ring3-irq-ready-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+        feature = "p2-ring3-yield-smoke",
+        feature = "process-table-smoke",
+        feature = "user-context-smoke",
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-fx-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     fn verify_supervisor_cr3(&self, root: u64) -> Result<(), TableError> {
         if root == 0 || root & (PAGE - 1) != 0
             || root >= (1 << 52) || self.owns_live_cr3(root)
@@ -605,30 +690,78 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
 
 /// Bounded nonreentrant lock for the table. Callers must disable local IRQs
 /// before this lock until kernel preemption and lock ordering are designed.
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 pub struct ProcessTableCell<const SLOTS: usize, const FRAMES: usize> {
     held: AtomicBool,
     table: UnsafeCell<ProcessTable<SLOTS, FRAMES>>,
 }
 // SAFETY: with() accesses the table exclusively while the AtomicBool is
 // held; no references escape the closure, and the guard unlocks on unwind.
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 unsafe impl<const SLOTS: usize, const FRAMES: usize> Sync
     for ProcessTableCell<SLOTS, FRAMES> {}
 
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 struct Release<'a>(&'a AtomicBool);
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 impl Drop for Release<'_> {
     fn drop(&mut self) { self.0.store(false, Ordering::Release); }
 }
 
-#[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "user-copy-smoke",
+    feature = "user-elf-run-smoke",
+    feature = "user-file-io-smoke",
+    feature = "user-process-smoke",
+    feature = "user-ramfs-smoke",
+    feature = "user-vfs-smoke",
+))]
 impl<const SLOTS: usize, const FRAMES: usize> ProcessTableCell<SLOTS, FRAMES> {
     pub const fn new() -> Self {
         Self { held: AtomicBool::new(false), table: UnsafeCell::new(ProcessTable::new()) }
     }
-    #[cfg(any(test, any(feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "user-copy-smoke",
+        feature = "user-elf-run-smoke",
+        feature = "user-file-io-smoke",
+        feature = "user-process-smoke",
+        feature = "user-ramfs-smoke",
+        feature = "user-vfs-smoke",
+    ))]
     pub fn with<T>(&self, f: impl FnOnce(&mut ProcessTable<SLOTS, FRAMES>) -> T)
         -> Result<T, TableError>
     {

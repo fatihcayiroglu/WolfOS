@@ -33,21 +33,41 @@
 use core::sync::atomic::{Ordering, fence};
 // Only the polled session below maps the controller; the IOMMU and MSI-X
 // proofs bring their own.
-#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 use limine::memmap::Entry;
 
-#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::nvme_layout::{
     self as layout, Command, Completion, ControllerIdentity, LayoutError, NamespaceIdentity,
     PAGE_BYTES, QueuePair,
 };
 use crate::pci::{PciAddress, config_read_u32};
-#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::pmm;
-#[cfg(any(test, feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke"))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 use crate::serial;
 
 /// Register page and doorbell page; distinct from every other proof slot.
@@ -64,10 +84,10 @@ pub(crate) const IO_QID: u16 = 1;
 pub(crate) const NSID: u32 = 1;
 /// Pages the namespace must hold: first, written, and last.
 pub(crate) const MIN_PAGES: u64 = 3;
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 const BATCH: usize = 4;
 /// Reads that wrap the 16-entry I/O completion ring at least twice.
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub(crate) const RING_READS: usize = 2 * IO_ENTRIES as usize + 3;
 /// Spins per wait. QEMU completes commands in its main loop, so the polling
 /// CPU only waits for another host thread.
@@ -83,17 +103,33 @@ pub(crate) const IOCQ: usize = 3;
 pub(crate) const IDENTIFY: usize = 4;
 pub(crate) const DATA_A: usize = 5;
 pub(crate) const DATA_B: usize = 6;
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-wolffs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 pub(crate) const DATA_C: usize = 7;
 pub(crate) const FRAMES: usize = 8;
 
-#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_NVME_ERROR reason={}\n", reason));
     false
 }
 
-#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 fn none<T>(reason: &str) -> Option<T> {
     fail(reason);
     None
@@ -332,7 +368,7 @@ impl Queue {
     }
 }
 
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub(crate) struct Evidence {
     pub(crate) version: u32,
     pub(crate) controller: ControllerIdentity,
@@ -354,7 +390,7 @@ pub(crate) fn layout_error(error: LayoutError) -> &'static str {
 /// Read one page at `lba` into `role` and compare it with the pattern for
 /// `tag` and the LBA.
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 fn read_and_check(
     io: &mut Queue,
     regs: Regs,
@@ -372,7 +408,12 @@ fn read_and_check(
     check_pattern(frames, role, lba, tag, what)
 }
 
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke", feature = "nvme-msix-ap-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-driver-smoke",
+    feature = "nvme-iommu-smoke",
+    feature = "nvme-msix-ap-smoke",
+))]
 pub(crate) fn check_pattern(
     frames: &Frames,
     role: usize,
@@ -530,7 +571,6 @@ impl PolledController {
     }
 }
 
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 #[cfg(any(test, feature = "nvme-driver-smoke"))]
 fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &'static str> {
     run_with(frames, controller_was_enabled, |_, _, _, _| Ok(()))
@@ -539,7 +579,7 @@ fn run(frames: &Frames, controller_was_enabled: &mut bool) -> Result<Evidence, &
 /// The polled proof. `extra` runs on the live I/O queue after every other
 /// check passed and before the queues are deleted; it gets the queue, the
 /// doorbells, the frames and the blocks per page.
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub(crate) fn run_with(
     frames: &Frames,
     controller_was_enabled: &mut bool,
@@ -753,7 +793,7 @@ pub(crate) fn quiesce(function: PciAddress, original_command: u16) -> bool {
     disabled && (config_read_u32(function, PCI_COMMAND) as u16) == command
 }
 
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
+#[cfg(any(test, feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke"))]
 pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
     let len = layout::text_field(field, out);
     core::str::from_utf8(&out[..len]).unwrap_or("?")
@@ -766,7 +806,12 @@ pub(crate) fn text<'a>(field: &[u8], out: &'a mut [u8; 40]) -> &'a str {
 /// after printing why.
 ///
 /// BSP only, interrupts disabled, after the APs park.
-#[cfg(any(test, any(feature = "nvme-boot-volume-smoke", feature = "nvme-driver-smoke", feature = "nvme-wolffs-smoke")))]
+#[cfg(any(
+    test,
+    feature = "nvme-boot-volume-smoke",
+    feature = "nvme-driver-smoke",
+    feature = "nvme-wolffs-smoke",
+))]
 pub(crate) fn session<T>(
     hhdm: u64,
     entries: &[&Entry],
@@ -857,7 +902,6 @@ pub(crate) fn session<T>(
 }
 
 /// BSP only, interrupts disabled, after the APs park.
-#[cfg(any(test, any(feature = "nvme-driver-smoke", feature = "nvme-iommu-smoke")))]
 #[cfg(any(test, feature = "nvme-driver-smoke"))]
 pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
     let Some((evidence, controller_was_enabled)) = session(hhdm, entries, run) else {

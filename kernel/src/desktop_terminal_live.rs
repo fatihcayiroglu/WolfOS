@@ -189,7 +189,6 @@ impl<'a> Live<'a> {
     }
 
     /// One byte from the PS/2 keyboard.
-    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", wolfos_desktop)))]
     #[cfg(any(test, feature = "ps2-desktop-terminal-smoke"))]
     pub fn byte(&mut self, byte: u8, screen: &mut [u32]) -> Result<Step, SceneError> {
         let mut step = Step::Nothing;
@@ -333,7 +332,6 @@ mod kernel {
         }
 
         /// One byte from the PS/2 keyboard; what the program read is shown.
-        #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", wolfos_desktop)))]
         #[cfg(any(test, feature = "ps2-desktop-terminal-smoke"))]
         pub fn byte(&mut self, byte: u8) -> Step {
             match self.live.byte(byte, self.screen) {
@@ -378,7 +376,16 @@ mod kernel {
         /// The line is done: compare with the host's result, scanout memory
         /// included, put back what was on the screen, and print the
         /// evidence line. Halts on any difference.
-        #[cfg(any(test, all(any(feature = "ps2-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke"), not(feature = "usb-desktop-pointer-smoke"))))]
+        #[cfg(any(
+            test,
+            all(
+                any(
+                    feature = "ps2-desktop-terminal-smoke",
+                    feature = "usb-desktop-terminal-smoke",
+                ),
+                not(feature = "usb-desktop-pointer-smoke"),
+            ),
+        ))]
         pub fn finish(self, input: &Evidence) {
             self.finish_with(input, &LIVE)
         }

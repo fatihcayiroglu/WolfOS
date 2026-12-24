@@ -130,15 +130,15 @@ impl Pick {
 /// Identifies one blocked wait. The caller must still authenticate the
 /// event or cancellation request before acting on it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+#[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
 pub struct WaitTicket {
     task: usize,
     slices: u32,
 }
 
-#[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+#[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
 impl WaitTicket {
-    #[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
     pub fn completed_slices(&self) -> u32 { self.slices }
 }
 
@@ -284,14 +284,14 @@ impl<'a> Sched<'a> {
 
     /// Park this exact dispatch after the caller has stopped the task
     /// and saved its context. The ticket names the resulting wait.
-    #[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
     pub fn block(&self, cpu: usize, pick: &Pick) -> Result<WaitTicket, SchedError> {
         let slices = self.give_back(cpu, pick, BLOCKED)?;
         Ok(WaitTicket { task: pick.task, slices })
     }
 
     /// Wake this exact blocked wait. The calling CPU owns its deque.
-    #[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
     pub fn wake_blocked(&self, cpu: usize, ticket: WaitTicket) -> Result<(), SchedError> {
         self.finish_wait(cpu, ticket, QUEUED)
     }
@@ -299,12 +299,12 @@ impl<'a> Sched<'a> {
     /// Retire this exact blocked wait without requeuing it. A cancellation
     /// is not another timer slice. The caller must arrange resource cleanup
     /// separately, after proving that every CPU/device reference is gone.
-    #[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
     pub fn cancel_blocked(&self, cpu: usize, ticket: WaitTicket) -> Result<(), SchedError> {
         self.finish_wait(cpu, ticket, DONE)
     }
 
-    #[cfg(any(test, any(feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-blocking-scheduler-smoke", feature = "ap-sched-smoke"))]
     fn finish_wait(&self, cpu: usize, ticket: WaitTicket, next: u64) -> Result<(), SchedError> {
         self.check_cpu(cpu)?;
         let seen = self.word(ticket.task)?.0.load(Ordering::Acquire);

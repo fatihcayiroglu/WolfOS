@@ -338,7 +338,13 @@ impl<const COLS: usize, const ROWS: usize> Terminal<COLS, ROWS> {
     }
 
     /// Whether the program asked for application cursor keys (`CSI ? 1 h`).
-    #[cfg(any(test, any(feature = "ps2-desktop-terminal-smoke", feature = "qemu-stdvga-desktop-terminal-smoke", feature = "usb-desktop-terminal-smoke", wolfos_desktop)))]
+    #[cfg(any(
+        test,
+        feature = "ps2-desktop-terminal-smoke",
+        feature = "qemu-stdvga-desktop-terminal-smoke",
+        feature = "usb-desktop-terminal-smoke",
+        wolfos_desktop,
+    ))]
     pub fn application_cursor(&self) -> bool {
         self.application_cursor
     }

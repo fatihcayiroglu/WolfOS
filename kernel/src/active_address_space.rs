@@ -23,7 +23,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, any(feature = "smp-address-space-retirement-smoke", wolfos_desktop)))]
+#[cfg(any(test, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
 pub enum ResumeError {
     Context(ContextError),
     Cpu(Error),
@@ -305,7 +305,22 @@ impl<'a, S: FrameSource, const N: usize, const CPUS: usize> ActiveAddressSpace<'
     /// shootdown round is complete and covers every historical CPU user.
     /// The caller still authenticates real CPU-local invalidations and all
     /// other references; barrier metadata alone never permits unsafe reclaim.
-    #[cfg(any(test, all(any(feature = "smp-address-space-retirement-smoke", feature = "user-copy-smoke", feature = "user-elf-run-smoke", feature = "user-file-io-smoke", feature = "user-process-smoke", feature = "user-ramfs-smoke", feature = "user-vfs-smoke", wolfos_desktop), not(feature = "user-elf-smp-ipi-missing-ack-smoke"))))]
+    #[cfg(any(
+        test,
+        all(
+            any(
+                feature = "smp-address-space-retirement-smoke",
+                feature = "user-copy-smoke",
+                feature = "user-elf-run-smoke",
+                feature = "user-file-io-smoke",
+                feature = "user-process-smoke",
+                feature = "user-ramfs-smoke",
+                feature = "user-vfs-smoke",
+                wolfos_desktop,
+            ),
+            not(feature = "user-elf-smp-ipi-missing-ack-smoke"),
+        ),
+    ))]
     pub fn finish_retirement_after_shootdown(
         &mut self,
         barrier: &ShootdownBarrier<CPUS>,

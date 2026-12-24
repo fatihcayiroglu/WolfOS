@@ -108,7 +108,13 @@ impl<'a> SurfacePixels<'a> {
         feature = "user-surface-copy-hardware-smoke",
     ))]
     pub fn identity(&self) -> Identity { self.identity }
-    #[cfg(any(test, any(feature = "user-surface-exit-smoke", feature = "user-surface-fault-recovery-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
+    #[cfg(any(
+        test,
+        feature = "user-surface-exit-smoke",
+        feature = "user-surface-fault-recovery-smoke",
+        feature = "user-surface-pf-retire-smoke",
+        feature = "user-surface-ud-retire-smoke",
+    ))]
     pub fn rect(&self) -> Rect { self.rect }
 
     #[cfg(any(

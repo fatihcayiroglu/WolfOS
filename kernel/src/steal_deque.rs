@@ -64,7 +64,7 @@ impl StealDeque {
     }
 
     /// The CPU that may push and pop.
-    #[cfg(any(test, any(feature = "ap-ring3-repeated-scheduler-smoke", feature = "ap-sched-smoke")))]
+    #[cfg(any(test, feature = "ap-ring3-repeated-scheduler-smoke", feature = "ap-sched-smoke"))]
     pub const fn owner(&self) -> usize {
         self.owner
     }
