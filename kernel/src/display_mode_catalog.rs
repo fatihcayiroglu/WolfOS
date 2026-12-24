@@ -262,6 +262,7 @@ impl ModeCatalog {
         })
     }
 
+    #[cfg(any(test, all(feature = "qemu-virtio-gpu-display-info-smoke", not(any(feature = "qemu-virtio-gpu-desktop-scanout-smoke", feature = "qemu-virtio-gpu-native-rollback-smoke")))))]
     pub const fn generation(self) -> u64 {
         self.generation
     }
