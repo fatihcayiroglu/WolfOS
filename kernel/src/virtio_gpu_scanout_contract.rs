@@ -9,6 +9,7 @@ pub const REQUEST_BYTES:usize=48;
 pub const WIDTH:u32=64;
 #[cfg(any(test, all(feature = "qemu-virtio-gpu-scanout-live-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const HEIGHT:u32=64;
+#[cfg(any(test, all(feature = "qemu-virtio-gpu-scanout-live-smoke", not(feature = "qemu-virtio-gpu-desktop-scanout-smoke"))))]
 pub const SCANOUT_ID:u32=0;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error{NoTransferAck,NoSetAck,NoFlushAck,InvalidResource,InvalidFence,
