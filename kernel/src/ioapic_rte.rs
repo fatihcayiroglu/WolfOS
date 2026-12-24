@@ -69,6 +69,7 @@ pub const IOAPIC_RTE_MASKED: u64 = 1 << 16;
 /// `IOAPIC_RO_BITS`; Linux `delivery_status`, `irr`).
 pub const IOAPIC_RTE_READ_ONLY: u64 = IOAPIC_RTE_DELIVERY_STATUS | IOAPIC_RTE_REMOTE_IRR;
 /// IRTE indices an entry can name with fixed delivery.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const IOAPIC_RTE_INDEX_LIMIT: u32 = 256;
 
 /// The (low, high) register indices of `pin`'s redirection entry.
@@ -111,6 +112,7 @@ pub const fn isa_inti(flags: u16) -> Result<(bool, bool), IoApicRteError> {
 /// delivery, physical destination 0, no IR format, the given polarity,
 /// trigger and mask (Linux `ioapic_setup_msg_from_msi` from
 /// `fill_msi_msg`).
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_remapped_rte(
     index: u32,
     active_low: bool,
@@ -139,6 +141,7 @@ pub const fn amdvi_remapped_rte(
 /// `__amdvi_int_remap_msi`), for an entry in the AMD-Vi format only:
 /// `None` unless the read-write bits are exactly an
 /// [`amdvi_remapped_rte`] value. The read-only bits are ignored.
+#[cfg(any(test, feature = "qemu-amdvi-smoke"))]
 pub const fn amdvi_remapped_rte_index(entry: u64) -> Option<u32> {
     let index = (entry & IOAPIC_RTE_VECTOR_MASK) as u32;
     let rw = entry & !IOAPIC_RTE_READ_ONLY;
