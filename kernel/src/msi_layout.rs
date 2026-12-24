@@ -224,6 +224,7 @@ impl MsixCapability {
     }
     /// MSI-X on with every vector held by the function mask; other bits
     /// (the read-only table size) preserved.
+    #[cfg(any(test, any(feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke")))]
     pub const fn enabled_function_masked(&self) -> u16 {
         self.control | MSIX_CONTROL_ENABLE | MSIX_CONTROL_FUNCTION_MASK
     }
