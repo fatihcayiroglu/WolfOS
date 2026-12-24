@@ -83,6 +83,7 @@ fn authorize_surface<const S: usize, const F: usize>(
 #[allow(clippy::too_many_arguments)]
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
 #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+#[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
 pub fn compose_registered<const S: usize, const F: usize, const N: usize>(
     registry: &ProcessTable<S,F>,
     ledger: &SurfaceLedger<N>,

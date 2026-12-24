@@ -295,6 +295,7 @@ impl<const N: usize> SurfaceLedger<N> {
     #[allow(clippy::too_many_arguments)]
     #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-fault-recovery-smoke")))]
     #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke")))]
+    #[cfg(any(test, any(feature = "qemu-surface-reap-pmm-smoke", feature = "user-surface-copy-hardware-smoke", feature = "user-surface-exit-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-ud-retire-smoke")))]
     pub fn compose_live(
         &self,
         destination: &mut [u32],
