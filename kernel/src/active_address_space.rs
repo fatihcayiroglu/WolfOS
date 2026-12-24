@@ -7,12 +7,14 @@
 use core::mem::ManuallyDrop;
 
 use crate::{
-    address_space_retirement::{Error, Phase, RetirementGate, Snapshot, Ticket},
+    address_space_retirement::{Error, Phase, RetirementGate, Ticket},
     pmm_frame_batch::{FrameBatch, FrameSource, ReleaseReport},
-    saved_context_retirement::{
-        ContextTicket, Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot,
-    },
+    saved_context_retirement::{Error as ContextError, SavedContextGate, Snapshot as ContextSnapshot},
 };
+// Only the owners that save and resume contexts, or report their
+// retirement, name these (ADR-0374).
+#[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
+use crate::{address_space_retirement::Snapshot, saved_context_retirement::ContextTicket};
 // The desktop's processes may run on more than one CPU over their life
 // (ADR-0361): their owners publish retirement TLB rounds too.
 use crate::{
