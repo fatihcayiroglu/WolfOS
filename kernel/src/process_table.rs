@@ -80,6 +80,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// registration gate. The caller must independently authenticate this
     /// registry, preserve the PID generation, and verify the PMM owner; a
     /// snapshot is not hardware CR3 or saved trap-frame evidence.
+    #[cfg(test)]
     pub fn saved_binding_lease(&self, pid: u64, blocked: bool) -> Option<(u64, [u64; FRAMES])> {
         let record = self.snapshot(pid)?;
         let expected = if blocked { ProcessState::Blocked } else { ProcessState::Ready };
@@ -248,6 +249,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     }
 
     /// Mixed-size bounded lease batch with all-or-nothing PID publication.
+    #[cfg(test)]
     pub fn reserve_batch_counted<const COUNT: usize>(
         &mut self, leases: [(u64, [u64; FRAMES], usize); COUNT],
     ) -> Result<[u64; COUNT], TableError> {
@@ -308,6 +310,7 @@ impl<const SLOTS: usize, const FRAMES: usize> ProcessTable<SLOTS, FRAMES> {
     /// published until every lease and the prospective table are accepted.
     /// The validator must keep any external metadata staged and unpublished.
     /// This is not a hardware activation or PMM release operation.
+    #[cfg(test)]
     pub fn reserve_batch_counted_checked<const COUNT: usize, E>(
         &mut self,
         leases: [(u64, [u64; FRAMES], usize); COUNT],
