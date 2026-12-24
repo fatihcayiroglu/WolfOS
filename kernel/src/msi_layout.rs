@@ -209,6 +209,7 @@ impl MsixCapability {
     pub const fn enabled(&self) -> bool {
         self.control & MSIX_CONTROL_ENABLE != 0
     }
+    #[cfg(test)]
     pub const fn function_masked(&self) -> bool {
         self.control & MSIX_CONTROL_FUNCTION_MASK != 0
     }
