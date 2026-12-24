@@ -39,6 +39,7 @@ impl FxImage{
         data.copy_from_slice(&self.bytes[XMM0_OFFSET..XMM0_OFFSET+8]);
         u64::from_le_bytes(data)
     }
+    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-fx-smoke")))]
     pub fn set_xmm0(&mut self,v:u64){
         self.bytes[XMM0_OFFSET..XMM0_OFFSET+8].copy_from_slice(&v.to_le_bytes())
     }
@@ -108,6 +109,7 @@ impl<const CAPACITY:usize> FxBank<CAPACITY>{
     pub fn image_xmm0(&self,h:FxHandle)->Result<u64,FxError>{
         Ok(self.slots[self.checked(h)?].image.xmm0())
     }
+    #[cfg(any(test, any(feature = "p2-handoff-preflight-smoke", feature = "p3-ring3-four-elf-preflight-smoke", feature = "user-fx-smoke")))]
     pub fn seed_xmm0(&mut self,h:FxHandle,value:u64)->Result<(),FxError>{
         let idx=self.checked(h)?;
         if self.active==Some(idx){return Err(FxError::ActiveSlot)}
