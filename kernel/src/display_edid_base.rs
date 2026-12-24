@@ -51,6 +51,7 @@ pub struct BaseModes {
 
 impl BaseModes {
     pub fn modes(&self) -> &[DisplayMode] { &self.modes[..self.len] }
+    #[cfg(test)]
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
 }
@@ -157,6 +158,7 @@ pub(crate) fn detailed_timing(bytes: &[u8]) -> Result<Option<DisplayMode>, EdidE
 /// Only return verified modes when the ENTIRE EDID base block is valid and
 /// has no unparsed extensions. The driver may feed this to the independent
 /// display mode/pipeline selection policy, never directly to register I/O.
+#[cfg(test)]
 pub fn parse_base(edid: &[u8]) -> Result<BaseModes, EdidError> {
     parse_base_inner(edid, false)
 }
