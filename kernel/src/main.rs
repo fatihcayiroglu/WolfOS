@@ -923,6 +923,7 @@ mod tpm_crb;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_nv;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
+#[cfg(any(test, any(feature = "qemu-tpm-crb-smoke", feature = "qemu-tpm-tis-smoke")))]
 mod tpm_tis;
 #[cfg(any(feature = "qemu-tpm-tis-smoke", feature = "qemu-tpm-crb-smoke"))]
 mod tpm_tis_probe;
