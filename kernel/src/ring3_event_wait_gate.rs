@@ -517,6 +517,7 @@ impl BspIrqEventBridge {
 
     /// Source/EOI/finalization accounting. This cannot prove the trusted
     /// caller actually wrote EOI; QEMU hardware must separately test that.
+    #[cfg(any(test, feature = "p3-ring3-irq-event-wake-smoke"))]
     pub fn verify_drained(&self) -> Result<IrqEventTotals, IrqEventError> {
         if self.active.is_some() || self.entered != self.acknowledged {
             return Err(IrqEventError::NotDrained)
