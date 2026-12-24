@@ -22,7 +22,9 @@ pub const MSI_ADDRESS_BASE: u32 = 0xfee0_0000;
 pub const MSI_WINDOW_MASK: u32 = 0xfff0_0000;
 
 const DESTINATION_SHIFT: u32 = 12;
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 const INTERRUPT_FORMAT_REMAPPABLE: u32 = 1 << 4;
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 const SUBHANDLE_VALID: u32 = 1 << 3;
 
 /// Why a fixed physical message was refused.
@@ -48,6 +50,7 @@ pub const fn fixed_physical(vector: u8, destination_apic_id: u32) -> Result<(u32
 
 /// Remappable-format address naming interrupt remapping table entry
 /// `handle`, with the sub-handle-valid bit set (send data 0).
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 pub const fn remappable(handle: u16) -> u32 {
     let handle = handle as u32;
     MSI_ADDRESS_BASE
@@ -59,6 +62,7 @@ pub const fn remappable(handle: u16) -> u32 {
 
 /// The handle a remappable-format address names; `None` for a
 /// compatibility-format address or one outside the window.
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 pub const fn remappable_handle(address: u32) -> Option<u16> {
     if address & MSI_WINDOW_MASK != MSI_ADDRESS_BASE || address & INTERRUPT_FORMAT_REMAPPABLE == 0 {
         return None;

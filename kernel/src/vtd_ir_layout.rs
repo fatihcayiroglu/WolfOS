@@ -253,12 +253,14 @@ impl Irte {
 /// set: the message data is then a subhandle added to the handle, and its
 /// upper 16 bits are reserved, so a caller sends data 0 to reach `handle`.
 /// Without SHV the unit would compare the data's vector with the entry's.
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 pub fn remappable_msi_address(handle: u16) -> u32 {
     msi_address::remappable(handle)
 }
 
 /// The handle a remappable-format MSI address names; None for an address
 /// in compatibility format or outside the interrupt window.
+#[cfg(any(test, any(feature = "qemu-iommu-smoke", feature = "vtd-ir-smoke")))]
 pub fn remappable_handle(address: u32) -> Option<u16> {
     msi_address::remappable_handle(address)
 }
