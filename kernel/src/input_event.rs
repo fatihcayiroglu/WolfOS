@@ -16,6 +16,7 @@
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub enum Key {
     Character(u8),
     Enter,
@@ -29,12 +30,14 @@ pub enum Source {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub struct KeyEvent {
     pub source: Source,
     pub key: Key,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 pub enum Event {
     Key(KeyEvent),
     /// This many keys were dropped here because the queue was full.
@@ -51,6 +54,7 @@ const KIND_CHARACTER: u16 = 0;
 const KIND_ENTER: u16 = 1;
 const KIND_BACKSPACE: u16 = 2;
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn encode(event: KeyEvent) -> u16 {
     let source = match event.source {
         Source::Ps2 => 0,
@@ -64,6 +68,7 @@ fn encode(event: KeyEvent) -> u16 {
     source | (kind << KIND_SHIFT) | u16::from(byte)
 }
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn decode(slot: u16) -> Option<KeyEvent> {
     let source = if slot & USB != 0 {
         Source::Usb
@@ -125,6 +130,7 @@ impl<const CAP: usize> EventQueue<CAP> {
 
     /// Producer. False when the key was dropped; the consumer will see the
     /// loss before any later key.
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn push(&self, event: KeyEvent) -> bool {
         let tail = self.tail.load(Ordering::Relaxed);
         let used = tail.wrapping_sub(self.head.load(Ordering::Acquire));
@@ -147,6 +153,7 @@ impl<const CAP: usize> EventQueue<CAP> {
     }
 
     /// Consumer: the oldest event, if any.
+    #[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
     pub fn pop(&self) -> Option<Event> {
         let head = self.head.load(Ordering::Relaxed);
         if head == self.tail.load(Ordering::Acquire) {

@@ -71,6 +71,7 @@ use x86_64::structures::paging::OffsetPageTable;
 use crate::bsp_lapic_slot::{self as lapic, read as lapic_read, write as lapic_write};
 use crate::graphical_line_editor::LineEditor;
 use crate::hid_report::{self, KeyboardLayout, PointerLayout, PointerState};
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 use crate::input_event::{self, Event as InputEvent, EventQueue, KeyEvent, Source};
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::lapic_irq_layout;
@@ -1751,11 +1752,13 @@ fn keyboard_by_interrupt(
 /// Decoded keys on their way from the interrupt handler to the line editor.
 /// The typed line holds 7 presses, well under the queue's 16 slots; a loss
 /// would still be reported, and fails the proof.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 static KEYS: EventQueue<16> = EventQueue::new();
 
 /// The keyboard service the MSI-X handler runs, while one is published.
 static SERVICE: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn key_event(key: Key) -> KeyEvent {
     KeyEvent {
         source: Source::Usb,
@@ -1938,6 +1941,7 @@ impl KeyboardService<'_, '_> {
 /// Serve the keyboard from the MSI-X handler until a report presses Enter,
 /// and feed the keys it queues, through the device-independent key queue,
 /// to the console's line editor, as the shell's own input path would.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 fn type_line(
     controller: &mut Controller<'_>,
     slot: u8,
@@ -2000,6 +2004,7 @@ fn type_line(
 /// # Safety
 /// `service` is published in `SERVICE` and otherwise unused until this
 /// returns; IF=0 on entry.
+#[cfg(any(test, all(feature = "xhci-smoke", not(feature = "usb-desktop-terminal-smoke"))))]
 unsafe fn edit_line(service: *mut KeyboardService<'_, '_>) -> Result<TypedLine, &'static str> {
     let mut editor = LineEditor::<TYPED_LINE_CAP>::new();
     let mut typed = TypedLine {
