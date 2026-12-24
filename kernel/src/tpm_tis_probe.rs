@@ -31,6 +31,7 @@ const REG_INTF_CAPABILITY: u64 = 0x14;
 const REG_STS: u64 = 0x18;
 #[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_INTERFACE_ID: u64 = 0x30;
+#[cfg(any(test, feature = "qemu-tpm-tis-smoke"))]
 const REG_DID_VID: u64 = 0xf00;
 const REG_RID: u64 = 0xf04;
 
