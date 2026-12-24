@@ -49,26 +49,34 @@ stage or a host test uses was removed.
 | Errors | 0 | 0 |
 | Default build warnings | 0 | 0 |
 | All warnings, with the allows | 1197 | 897 |
-| Lint allows (outside WolfFS and recovery) | 120 | 13 |
+| Lint allows (outside WolfFS and recovery) | 120 | 34 |
 
 The repository's compiler warning audit reports `clean_delta` against
 main: no configuration it checks gained a warning, visible or forced.
 
 ## Kept for now
 
-Thirteen allows stay, each where the remaining dead code needs more than a
-stage gate:
+Thirty-four allows stay, each where the remaining dead code needs more than
+a stage gate.
 
-- `display_mode_catalog` (module) and the `virtio_gpu_display_info`
-  contract and proof structs: variants and fields that only dead helpers
-  construct or read across the scanout flavors. Gating them changes match
-  arms across five display modules.
-- `boot_volume` (module): `VolumeError::RecordIo` is never constructed,
-  but the recovery console matches it, and the recovery modules are out
-  of scope here.
-- `nvme_driver_smoke` (module), `pci` (QXL ROM window) and
-  `virtio_gpu_bar_size_contract`: evidence fields and BAR kinds that some
-  flavors record but never print.
+- **Host-test crates (21).** `driver_security`, `shared_memory`,
+  `ipc_ports` and `win_calls` are compiled alone as host tests and include
+  other modules by `#[path]` for a few of their items; `iommu_backend`,
+  `amdvi_ir`, `vtd_ir`, `acpi_tables` and `xhci_device` carry allows that
+  cover those test crates. Without them the host-test builds gained 38
+  warnings, so they keep main's allows until each test crate includes only
+  what it uses.
+- **Display (8).** `display_mode_catalog` (module) and the
+  `virtio_gpu_display_info` contract and proof structs: variants and
+  fields that only dead helpers construct or read across the scanout
+  flavors. Gating them changes match arms across five display modules, so
+  these files stay as on main.
+- **Boot volume (1).** `VolumeError::RecordIo` is never constructed, but
+  the recovery console matches it, and the recovery modules are out of
+  scope here.
+- **Evidence and BAR kinds (4).** `nvme_driver_smoke` (module), `pci`
+  (QXL ROM window) and `virtio_gpu_bar_size_contract`: fields and BAR
+  kinds that some flavors record but never print.
 
 The four fault-injection flavors that end mid-boot (ADR-0374) and the
 two USB desktop flavors that end inside `xhci_smoke` still report
