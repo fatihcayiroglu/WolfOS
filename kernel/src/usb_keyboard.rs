@@ -65,6 +65,7 @@ impl BootKeyboardDecoder {
         }
     }
 
+    #[cfg(test)]
     pub fn caps_lock(&self) -> bool {
         self.caps_lock
     }
