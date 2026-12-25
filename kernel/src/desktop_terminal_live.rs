@@ -19,8 +19,12 @@ mod terminal_window;
 #[path = "usb_boot_hid.rs"]
 mod usb_boot_hid;
 
+#[cfg(all(not(test), feature = "ps2-desktop-terminal-smoke"))]
+use crate::ps2_set1_hid;
 #[cfg(not(test))]
-use crate::{ps2_set1_hid, terminal_window};
+use crate::terminal_window;
+// Only the PS/2 flavor decodes scan code set 1; USB reports HID usages.
+#[cfg(any(test, feature = "ps2-desktop-terminal-smoke"))]
 use ps2_set1_hid::Set1;
 use terminal_window::scene::{Played, SceneError, Session};
 
@@ -160,11 +164,14 @@ pub enum Step {
 }
 
 pub struct Live<'a> {
+    #[cfg(any(test, feature = "ps2-desktop-terminal-smoke"))]
     set1: Set1,
     session: Session<'a>,
     reads: u32,
     /// The pointer's buttons and position as last reported.
+    #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
     buttons: u32,
+    #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
     at: Option<(i32, i32)>,
 }
 
@@ -179,10 +186,13 @@ impl<'a> Live<'a> {
         session.compose(screen)?;
         session.focus_terminal(screen)?;
         Ok(Self {
+            #[cfg(any(test, feature = "ps2-desktop-terminal-smoke"))]
             set1: Set1::new(),
             session,
             reads: 0,
+            #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
             buttons: 0,
+            #[cfg(any(test, feature = "usb-desktop-pointer-smoke"))]
             at: None,
         })
     }

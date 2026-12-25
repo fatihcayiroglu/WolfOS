@@ -1627,8 +1627,11 @@ pub fn verify() -> bool {
     let recycled = if ok { recycle_quiescent_task2() } else { None };
     if let Some(proof) = &recycled {
         crate::serial::write_fmt(format_args!(
-            "WOLFOS_APIC_RECYCLE_OK task=2 old_gen={} new_gen={} scrubbed_kib=16 fx_bytes=512 fx_scrub={} fx_reseed={} prior_xmm0={:#x} stale={} early_denied={} grace_denied={} frame_valid={} runnable=0 bsp_only=1 executed_new_task=0\n",
+            "WOLFOS_APIC_RECYCLE_OK task=2 old_gen={} new_gen={} scrubbed_kib={} fx_bytes=512 fx_scrub={} fx_reseed={} prior_xmm0={:#x} stale={} early_denied={} grace_denied={} frame_valid={} runnable=0 bsp_only=1 executed_new_task=0\n",
             proof.old_generation, proof.new_generation,
+            // Report the scrub the proof recorded, not a fixed size: the
+            // checker requires the whole 16 KiB stack.
+            if proof.scrubbed_stack { STACK_BYTES / 1024 } else { 0 },
             u8::from(proof.fx.fully_scrubbed),
             u8::from(proof.fx.baseline_reseeded),
             proof.fx.old_xmm0,

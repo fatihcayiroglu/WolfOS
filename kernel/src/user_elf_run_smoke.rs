@@ -184,6 +184,8 @@ struct SurfaceSmoke {
     handle: Option<Identity>,
     /// Last fully retired PID's identity remains for explicit stale-handle
     /// refusal when the next real Ring3 process recycles the same slot.
+    /// Only the fault-recovery proof runs a second owner in that slot.
+    #[cfg(feature = "user-surface-fault-recovery-smoke")]
     last_retired: Option<Identity>,
 }
 #[cfg(any(feature = "user-surface-exit-smoke", feature = "user-surface-ud-retire-smoke", feature = "user-surface-pf-retire-smoke", feature = "user-surface-fault-recovery-smoke"))]
@@ -198,6 +200,7 @@ static SURFACE_SMOKE: SurfaceSmokeCell =
     SurfaceSmokeCell(UnsafeCell::new(SurfaceSmoke {
         ledger: SurfaceLedger::new(),
         handle: None,
+        #[cfg(feature = "user-surface-fault-recovery-smoke")]
         last_retired: None,
     }));
 

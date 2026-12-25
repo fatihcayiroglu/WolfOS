@@ -88,8 +88,9 @@ static STACK_CROSS_AP: AtomicU64 = AtomicU64::new(0);
 static FX_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 fn bottom() -> usize {
-    // SAFETY: stable permanent single stack allocation; raw address only.
-    STACK.0.get().cast::<u8>() as usize
+    // SAFETY: stable permanent single stack allocation; raw address of the
+    // stack bytes only, no reference is created.
+    unsafe { core::ptr::addr_of_mut!((*STACK.0.get()).0) }.cast::<u8>() as usize
 }
 fn top() -> usize { bottom() + STACK_BYTES }
 fn slots() -> *mut (usize, [usize; CORES]) { RSP.0.get() }

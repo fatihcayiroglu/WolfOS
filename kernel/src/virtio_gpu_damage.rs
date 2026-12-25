@@ -127,7 +127,9 @@ impl Rect {
 
     /// Conservative compositor coalescing may transfer unchanged pixels inside
     /// the bounding box, but must never omit a changed pixel.
-    #[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+    // Only the single-rectangle tracker merges damage; the queue keeps
+    // each rectangle apart.
+    #[cfg(any(test, feature = "qemu-virtio-gpu-damage-live-smoke"))]
     pub fn union(self, other: Self) -> Result<Self, Error> {
         self.validate()?;
         other.validate()?;
@@ -189,7 +191,11 @@ pub fn encode_flush(rect: Rect, fence: u64) -> Result<[u8; FLUSH_BYTES], Error> 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "qemu-virtio-gpu-desktop-scanout-smoke"))]
+#[cfg(any(
+    test,
+    feature = "qemu-virtio-gpu-damage-live-smoke",
+    feature = "qemu-virtio-gpu-two-dirty-rects-smoke",
+))]
 pub struct Submission {
     pub rect: Rect,
     pub transfer_fence: u64,
