@@ -33,9 +33,13 @@ DISPLAY_INFO = display_info_pattern(DUAL_HEAD_FRAMES)
 
 FIRST = (1024, 768)
 SECOND = (1024, 768)
+# The second monitor's size while it is changed, then back.
+RESIZED = (800, 600)
 # Commands per head: create, attach, 12 transfer bands, set scanout, flush;
-# then the mirror's set and flush, two scanouts off, two detach and unref.
-DRAW_COMMANDS = 2 * 16 + 2 + 2 + 4
+# the mirror's set and flush; for each of the two display changes a
+# GET_DISPLAY_INFO and a GET_EDID, then scanout 1 off, and on again with a
+# flush; at the end two scanouts off, two detach and unref.
+DRAW_COMMANDS = 2 * 16 + 2 + 2 * 2 + 1 + 2 + 2 + 4
 # The pointer moves 5 pixels right from scanout 0's last column, 10 down.
 POINTER_STEP = 5
 POINTER_Y = 10
@@ -59,9 +63,16 @@ LAYOUT = re.compile(
     r"pointer_to=([0-9]+):([0-9]+),([0-9]+) drawn=1"
 )
 DRAWN = (f"WOLFOS_WOLFDISPLAY_DRAWN heads=2 resources=2 width=1024 height=768 pixels={2 * 1024 * 768} "
-         f"commands={DRAW_COMMANDS} captures=2 extended=1 mirrored=1 scanouts_disabled=2 resources_released=2 "
+         f"commands={DRAW_COMMANDS} captures=4 extended=1 mirrored=1 display_changes=2 generation=3 "
+         f"scanouts_disabled=2 resources_released=2 "
          f"frames_allocated={DUAL_HEAD_FRAMES} frames_released={DUAL_HEAD_FRAMES}")
-STAGES = ["extended", "mirrored"]
+STAGES = ["extended", "mirrored", "resized", "restored"]
+HOTPLUG = {"resize": RESIZED, "restore": SECOND}
+RECONFIGURED = re.compile(
+    r"WOLFOS_WOLFDISPLAY_RECONFIGURED stage=(resized|restored) events=1 generation=([0-9]+) "
+    r"scanout1=([0-9]+)x([0-9]+) enabled=1 edid_preferred=([0-9]+)x([0-9]+) refresh_millihz=([0-9]+) "
+    r"extended1=([0-9]+),([0-9]+),([0-9]+)x([0-9]+) bounds=([0-9]+)x([0-9]+) shown=([01])"
+)
 
 
 def scene(x: int, y: int) -> tuple[int, int, int]:
@@ -87,8 +98,14 @@ def ppm(path: Path) -> tuple[int, int, bytes]:
 
 def check_capture(stage: str, shots: list[tuple[int, int, bytes]]) -> str | None:
     """None when each head shows its part of the picture for `stage`."""
-    origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0]}[stage]
+    origins = {"extended": [0, FIRST[0]], "mirrored": [0, 0], "resized": [0, None], "restored": [0, FIRST[0]]}[stage]
     for head, ((width, height, pixels), origin) in enumerate(zip(shots, origins)):
+        if origin is None:
+            # Turned off: whatever QEMU shows for an inactive head, it is
+            # not this head's old picture.
+            if (width, height) == (1024, 768) and pixels == expected_head(FIRST[0], width, height):
+                return f"{stage}: head {head} still shows its old picture"
+            continue
         if (width, height) != (1024, 768):
             return f"{stage}: head {head} is {width}x{height}"
         if pixels != expected_head(origin, width, height):
@@ -123,6 +140,19 @@ def check_dual(output: str) -> str | None:
         return "the kernel did not stop for exactly the extended and mirrored captures"
     if lines.count(DRAWN) != 1 or not li < lines.index(DRAWN) < lines.index(TEST_OK):
         return "the drawing summary is missing or wrong"
+    if [line for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG ")] != [
+            f"WOLFOS_WOLFDISPLAY_HOTPLUG stage={stage}" for stage in HOTPLUG]:
+        return "the kernel did not wait for exactly the resize and the restore"
+    changes = [RECONFIGURED.fullmatch(line) for line in lines if line.startswith("WOLFOS_WOLFDISPLAY_RECONFIGURED ")]
+    if len(changes) != 2 or None in changes:
+        return "the two reconfigurations are missing or malformed"
+    for change, (stage, size, generation, shown) in zip(changes, (("resized", RESIZED, 2, 0), ("restored", SECOND, 3, 1))):
+        got = (change.group(1), int(change.group(2)), *map(int, change.groups()[2:6]))
+        if got != (stage, generation, *size, *size) or not 1000 <= int(change.group(7)) <= 1_000_000:
+            return f"{stage}: the device reported {got}, expected {size[0]}x{size[1]} at generation {generation}"
+        place = tuple(map(int, change.groups()[7:14]))
+        if place != (FIRST[0], 0, *size, FIRST[0] + size[0], max(FIRST[1], size[1]), shown):
+            return f"{stage}: the layout is {place}"
     enabled, w0, h0 = map(int, display.groups())
     if enabled != 1 or (int(edid.group(3)), int(edid.group(4))) != (w0, h0) or (w0, h0) != FIRST:
         return f"scanout 0 is {w0}x{h0}, not enabled at {FIRST[0]}x{FIRST[1]} and its EDID's preferred size"
@@ -173,9 +203,14 @@ def rfb_set_desktop_size(port: int, width: int, height: int) -> socket.socket:
     sock.sendall(struct.pack(">BxH", 2, len(encodings)) + b"".join(struct.pack(">i", e) for e in encodings))
     sock.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, 16, 16))
     time.sleep(0.5)
+    set_desktop_size(sock, width, height)
+    return sock
+
+
+def set_desktop_size(sock: socket.socket, width: int, height: int) -> None:
+    """RFB SetDesktopSize: one screen of width x height."""
     screen = struct.pack(">IHHHHI", 0, 0, 0, width, height, 0)
     sock.sendall(struct.pack(">BxHHBx", 251, width, height, 1) + screen)
-    return sock
 
 
 def free_display() -> int:
@@ -252,6 +287,12 @@ def main() -> int:
                     continue
                 text = line.decode(errors="replace").rstrip("\r")
                 line.clear()
+                if text.startswith("WOLFOS_WOLFDISPLAY_HOTPLUG stage="):
+                    stage = text.split("=", 1)[1]
+                    if stage not in HOTPLUG or client is None:
+                        raise ValueError(f"unknown display change {stage}")
+                    set_desktop_size(client, *HOTPLUG[stage])
+                    continue
                 if text.startswith("WOLFOS_WOLFDISPLAY_CAPTURE stage="):
                     stage = text.split("=", 1)[1]
                     if stage not in STAGES:
@@ -262,7 +303,7 @@ def main() -> int:
                         qmp.run("screendump", filename=str(path), device="gpu", head=head)
                         shots.append(ppm(path))
                     verdicts.append(check_capture(stage, shots))
-                    qemu.stdin.write(stage[0].upper().encode())
+                    qemu.stdin.write({"extended": b"E", "mirrored": b"M", "resized": b"R", "restored": b"S"}[stage])
                     qemu.stdin.flush()
             code = qemu.wait(timeout=30)
         except (OSError, RuntimeError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
@@ -294,8 +335,9 @@ def main() -> int:
         if len(verdicts) != len(STAGES) or any(verdicts):
             print(f"FAIL: screendumps: {[v for v in verdicts if v] or 'missing'}")
             return 1
-        print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it; "
-              "every pixel of both screendumps at both stages matched")
+        print("PASS: WolfDisplay drew one extended desktop across QEMU's two heads and mirrored it, turned the "
+              "second head off when its monitor changed size and on again when it came back; every pixel of "
+              "the screendumps at all four stages matched")
         return 0
 
 

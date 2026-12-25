@@ -51,3 +51,22 @@ nothing on it.
 - **Network drivers in the normal boot** wait for production DMA, which
   stays off.
 - **Emulator only**; no real monitors or network hardware.
+
+## Addendum: display changes
+
+6. **A monitor that changes is read again.** After the mirror, the kernel
+   clears the display events pending since boot (`events_clear`, VirtIO
+   1.2 5.7.4) and waits. The host asks QEMU for 800 x 600 on head 1 over
+   VNC; QEMU raises `VIRTIO_GPU_EVENT_DISPLAY`. The kernel counts it,
+   advances the connector generation, clears it and checks that it
+   cleared, reads GET_DISPLAY_INFO (fenced, every entry checked) and the
+   head's EDID at the new generation, which must prefer the reported size,
+   and moves the head in the layout. Its 1024 x 768 resource no longer
+   fits, so scanout 1 is turned off rather than shown wrongly, while head
+   0 keeps its picture. When the host sets 1024 x 768 again, the same
+   steps run and head 1 shows its part of the extended desktop again at
+   its old place. The host checks the screendumps of both stages.
+7. **Unplugging is not emulated.** QEMU 8.2 has no command that removes one
+   VirtIO-GPU output while the guest runs, and a closing VNC client does
+   not disable its head; a head reported disabled is detached from the
+   layout by the same code, but that path has run in host tests only.

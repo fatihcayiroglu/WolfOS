@@ -2,6 +2,9 @@
 //! Never access the events_clear W1C field; no queue or command transport.
 
 pub const EVENTS_READ:u64=0;
+/// events_clear: writing a 1 bit clears that event (VirtIO 1.2 5.7.4).
+#[cfg(feature="qemu-virtio-gpu-dual-head-smoke")]
+pub const EVENTS_CLEAR:u64=4;
 pub const NUM_SCANOUTS:u64=8;
 pub const NUM_CAPSETS:u64=12;
 pub const MIN_DEVICE_BYTES:u32=16;

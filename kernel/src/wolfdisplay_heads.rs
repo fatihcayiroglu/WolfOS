@@ -14,10 +14,12 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-use wolfos_model::display_layout::Rect;
+use wolfos_model::display_layout::{Arrangement, Layout, Rect};
+use wolfos_model::display_mode_policy::DisplayMode;
+use wolfos_model::virtio_gpu_edid_wire as edid;
 use wolfos_model::virtio_gpu_heads::{self as heads, Head};
 
-use crate::serial;
+use crate::{serial, virtio_gpu_device_mmio_contract as config, virtio_gpu_display_info_contract as display};
 
 /// The queue pages: descriptor table, available ring, used ring, request,
 /// response; then each head's backing, one page per row.
@@ -72,7 +74,19 @@ impl<'a> Queue<'a> {
     }
 
     fn send_bytes(&mut self, request: &[u8], fence_id: u64) -> Result<(), &'static str> {
-        if request.len() > heads::REQUEST_LIMIT || self.selected == 0 {
+        let mut response = [0u8; heads::RESPONSE_BYTES];
+        self.exchange(request, &mut response)?;
+        heads::check_nodata(&response, fence_id).map_err(|_| "response")?;
+        self.next = self.next.wrapping_add(1);
+        self.fences += 1;
+        Ok(())
+    }
+
+    /// Queue `request`, wait for its completion and copy the device's
+    /// answer, which must be exactly `response.len()` bytes, into
+    /// `response`. The caller checks the answer and advances the queue.
+    fn exchange(&mut self, request: &[u8], response: &mut [u8]) -> Result<(), &'static str> {
+        if request.len() > heads::REQUEST_LIMIT || response.len() > 4096 || self.selected == 0 {
             return Err("request_length");
         }
         let request_ptr = self.vas[REQUEST] as *mut u8;
@@ -100,7 +114,7 @@ impl<'a> Queue<'a> {
             });
             descriptors.add(1).write_volatile(Desc {
                 addr: self.frames[RESPONSE].to_le(),
-                len: (heads::RESPONSE_BYTES as u32).to_le(),
+                len: (response.len() as u32).to_le(),
                 flags: 2u16.to_le(),
                 next: 0,
             });
@@ -136,19 +150,51 @@ impl<'a> Queue<'a> {
                 u32::from_le((used(8 + slot * 8) as *const u32).read_volatile()),
             )
         };
-        let mut response = [0u8; heads::RESPONSE_BYTES];
         for (i, byte) in response.iter_mut().enumerate() {
             // SAFETY: the response page, written by the device before it
             // advanced the used index.
             *byte = unsafe { response_ptr.add(i).read_volatile() };
         }
-        if head != 0 || len as usize != heads::RESPONSE_BYTES {
+        if head != 0 || len as usize != response.len() {
             return Err("used_entry");
         }
-        heads::check_nodata(&response, fence_id).map_err(|_| "response")?;
+        Ok(())
+    }
+
+    /// GET_DISPLAY_INFO, fenced, every scanout entry checked.
+    fn display_info(&mut self) -> Result<display::DisplayInfoAll, &'static str> {
+        let fence_id = 0x574f_4c46_4448_0000 + self.fences + 1;
+        let mut request = [0u8; display::REQUEST_BYTES];
+        request[0..4].copy_from_slice(&display::CMD_GET_DISPLAY_INFO.to_le_bytes());
+        request[4..8].copy_from_slice(&1u32.to_le_bytes());
+        request[8..16].copy_from_slice(&fence_id.to_le_bytes());
+        let mut response = [0u8; display::RESPONSE_BYTES];
+        self.exchange(&request, &mut response)?;
+        let all = display::validate_index_fenced_all(
+            self.next, self.selected, self.next, 0, display::RESPONSE_BYTES as u32, &response, fence_id,
+        )
+        .map_err(|_| "display_info")?;
         self.next = self.next.wrapping_add(1);
         self.fences += 1;
-        Ok(())
+        Ok(all)
+    }
+
+    /// GET_EDID for `scanout` at connector `generation`, decoded and its
+    /// preferred mode returned.
+    fn edid(&mut self, scanouts: u32, scanout: u32, generation: u64) -> Result<DisplayMode, &'static str> {
+        let fence_id = 0x574f_4c46_4448_0000 + self.fences + 1;
+        let request = edid::encode_get_edid(edid::VIRTIO_GPU_F_EDID, scanouts, scanout, generation, fence_id)
+            .map_err(|_| "edid_request")?;
+        let mut response = [0u8; edid::RESPONSE_LEN];
+        self.exchange(&request.bytes, &mut response)?;
+        let verified = edid::decode_get_edid(request, generation, &response).map_err(|_| "edid_decode")?;
+        if verified.scanout != scanout {
+            return Err("edid_for_another_scanout");
+        }
+        self.next = self.next.wrapping_add(1);
+        self.fences += 1;
+        let modes = verified.modes();
+        modes.iter().find(|m| m.preferred).or(modes.first()).copied().ok_or("edid_no_modes")
     }
 }
 
@@ -157,6 +203,92 @@ pub struct Drawn {
     pub commands: u64,
     pub captures: u32,
     pub pixels: u64,
+    /// Display-change events handled and the connector generation after
+    /// them.
+    pub changes: u32,
+    pub generation: u64,
+}
+
+/// The device configuration's event registers, mapped by the caller.
+#[derive(Clone, Copy)]
+pub struct Events {
+    pub config: u64,
+}
+
+impl Events {
+    fn read(self) -> u32 {
+        // SAFETY: events_read of the mapped, verified device configuration.
+        u32::from_le(unsafe { ((self.config + config::EVENTS_READ) as *const u32).read_volatile() })
+    }
+
+    fn clear(self, bits: u32) {
+        // SAFETY: events_clear, write-one-to-clear, of the same mapping.
+        unsafe { ((self.config + config::EVENTS_CLEAR) as *mut u32).write_volatile(bits.to_le()) };
+        fence(Ordering::SeqCst);
+    }
+}
+
+/// The second head as the device reports it after a display change.
+struct Change {
+    events: u32,
+    width: u32,
+    height: u32,
+    enabled: u32,
+    preferred: DisplayMode,
+}
+
+/// Wait for the host's display change, count it, clear it, and read the
+/// second head's place and EDID again at the new connector generation.
+fn display_change(
+    queue: &mut Queue<'_>,
+    events: Events,
+    scanouts: u32,
+    generation: &mut u64,
+    stage: &str,
+) -> Result<Change, &'static str> {
+    serial::write_fmt(format_args!("WOLFOS_WOLFDISPLAY_HOTPLUG stage={stage}\n"));
+    let mut pending = 0;
+    for _ in 0..600_000_000u32 {
+        pending = events.read();
+        if pending & edid::VIRTIO_GPU_EVENT_DISPLAY != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if pending & edid::VIRTIO_GPU_EVENT_DISPLAY == 0 {
+        return Err("no_display_event");
+    }
+    *generation = edid::generation_after_event(*generation, pending).map_err(|_| "generation")?;
+    events.clear(pending);
+    if events.read() & edid::VIRTIO_GPU_EVENT_DISPLAY != 0 {
+        return Err("event_not_cleared");
+    }
+    let second = queue.display_info()?.entry(1).ok_or("no_entry")?;
+    let preferred = queue.edid(scanouts, 1, *generation)?;
+    // A head that is on must prefer the size it reports.
+    if second.enabled == 1 && (preferred.width, preferred.height) != (second.width, second.height) {
+        return Err("edid_disagrees_with_display_info");
+    }
+    Ok(Change { events: pending, width: second.width, height: second.height, enabled: second.enabled, preferred })
+}
+
+fn report(stage: &str, change: &Change, generation: u64, layout: &Layout, shown: bool) {
+    let area = layout.area(1).unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 });
+    let bounds = layout.bounds().unwrap_or(area);
+    serial::write_fmt(format_args!(
+        "WOLFOS_WOLFDISPLAY_RECONFIGURED stage={stage} events={} generation={generation} scanout1={}x{} enabled={} edid_preferred={}x{} refresh_millihz={} extended1={},{},{}x{} bounds={}x{} shown={}\n",
+        change.events, change.width, change.height, change.enabled, change.preferred.width, change.preferred.height,
+        change.preferred.refresh_millihz, area.x, area.y, area.w, area.h, bounds.w, bounds.h, u8::from(shown),
+    ));
+}
+
+/// Put the second head where the layout says, at its new size.
+fn relayout(layout: &mut Layout, change: &Change) -> Result<(), &'static str> {
+    layout.detach(1).map_err(|_| "detach")?;
+    if change.enabled == 1 {
+        layout.attach(1, change.width, change.height).map_err(|_| "attach")?;
+    }
+    Ok(())
 }
 
 fn capture(stage: &str, ack: u8) -> Result<(), &'static str> {
@@ -189,7 +321,7 @@ fn paint(queue: &Queue<'_>, index: usize, area: Rect) -> u64 {
 /// Draw the extended desktop across both heads, mirror it, and take both
 /// down again. `areas` are the heads' places in the extended layout; both
 /// must be 1024x768, the one size this wire presents.
-pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2]) -> Result<Drawn, &'static str> {
+pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2], events: Events, scanouts: u32) -> Result<Drawn, &'static str> {
     if areas.iter().any(|a| a.w != heads::WIDTH || a.h != heads::HEIGHT || a.x < 0 || a.y < 0) {
         return Err("head_size_unsupported");
     }
@@ -215,6 +347,36 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2]) -> Result<Drawn, &'stati
     queue.send(|f| heads::show(1, both[0].resource(), f))?;
     queue.send(|f| heads::flush(both[0], f))?;
     capture("mirrored", b'M')?;
+    // Display changes: the events pending since boot are cleared first,
+    // so only the host's next change counts.
+    events.clear(events.read());
+    let mut layout = Layout::new(Arrangement::Extended);
+    layout.attach(0, areas[0].w, areas[0].h).map_err(|_| "attach")?;
+    layout.attach(1, areas[1].w, areas[1].h).map_err(|_| "attach")?;
+    let mut generation = 1;
+    // The second monitor changes size. The resource it showed no longer
+    // fits it, so it is turned off rather than shown wrongly, and the
+    // first head keeps its picture.
+    let resized = display_change(queue, events, scanouts, &mut generation, "resize")?;
+    relayout(&mut layout, &resized)?;
+    let fits = |c: &Change| c.enabled == 1 && (c.width, c.height) == (heads::WIDTH, heads::HEIGHT);
+    if fits(&resized) {
+        return Err("resize_did_not_change_the_size");
+    }
+    queue.send(|f| heads::disable(1, f))?;
+    report("resized", &resized, generation, &layout, false);
+    capture("resized", b'R')?;
+    // It comes back at the size its resource has: shown again, at its
+    // place in the extended layout.
+    let restored = display_change(queue, events, scanouts, &mut generation, "restore")?;
+    relayout(&mut layout, &restored)?;
+    if !fits(&restored) || layout.area(1) != Some(areas[1]) {
+        return Err("restore_did_not_return_the_head");
+    }
+    queue.send(|f| heads::show(1, both[1].resource(), f))?;
+    queue.send(|f| heads::flush(both[1], f))?;
+    report("restored", &restored, generation, &layout, true);
+    capture("restored", b'S')?;
     for head in both.iter().rev() {
         queue.send(|f| heads::disable(head.scanout(), f))?;
     }
@@ -222,5 +384,5 @@ pub fn present(queue: &mut Queue<'_>, areas: [Rect; 2]) -> Result<Drawn, &'stati
         queue.send(|f| heads::detach(head, f))?;
         queue.send(|f| heads::unref(head, f))?;
     }
-    Ok(Drawn { commands: queue.sent(), captures: 2, pixels })
+    Ok(Drawn { commands: queue.sent(), captures: 4, pixels, changes: 2, generation })
 }
