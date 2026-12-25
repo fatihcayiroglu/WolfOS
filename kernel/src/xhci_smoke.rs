@@ -3491,7 +3491,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
     );
     let outcome = run(&frames, regs, caps, msix);
     let quiesced = quiesce(function, original_command, Some(regs));
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_all(&mut mapper);
 
     let evidence = match outcome {

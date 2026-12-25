@@ -904,7 +904,9 @@ pub(crate) fn session<T>(
     let mut controller_was_enabled = false;
     let outcome = body(&frames, &mut controller_was_enabled);
     let quiesced = quiesce(function, original_command);
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_device_page(&mut mapper, DOORBELL_SLOT, bar0 + PAGE_BYTES as u64)
         & unmap_device_page(&mut mapper, REGISTER_SLOT, bar0);
 

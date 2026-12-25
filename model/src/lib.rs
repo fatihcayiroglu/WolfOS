@@ -43,6 +43,7 @@ pub mod virtio_gpu_scanout_contract;
 // WolfGPU's device-independent core: resources, owners and fences, and
 // where a hardware backend reaches them by DMA.
 pub mod wolfgpu;
+pub mod wolfgpu_backend;
 pub mod wolfgpu_memory;
 pub mod wolfgpu_residency;
 

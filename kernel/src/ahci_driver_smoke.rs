@@ -224,6 +224,13 @@ impl Port<'_> {
             write32(is, status);
             return Ok(());
         }
+        if !done && status & layout::IS_FATAL == 0 {
+            // No completion and no error in time: stop the command engine,
+            // so the HBA drops the command and its buffers before anything
+            // reuses them (AHCI 1.3.1 10.4.1). The port stays stopped; the
+            // session's teardown resets the HBA.
+            let _ = self.stop();
+        }
         Err(Refusal { is: status, tfd: read32(self.register(layout::PX_TFD)), moved: self.moved(mask.trailing_zeros()) })
     }
 
@@ -455,7 +462,9 @@ pub(crate) fn session<T>(
     config_write_u16(function, PCI_COMMAND, original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE);
     let outcome = run(&frames, body);
     let quiesced = quiesce(function, original_command);
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_device_page(&mut mapper, ABAR_SLOT, abar);
     let reason = match (&outcome, quiesced, returned, unmapped) {
         (Err(reason), ..) => *reason,

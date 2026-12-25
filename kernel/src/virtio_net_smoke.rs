@@ -1417,7 +1417,9 @@ pub fn verify(
         }
     };
     let quiesced = quiesce(device, function, original_command);
-    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    // Frames go back only once the device can no longer master the bus;
+    // otherwise they are kept, as a device still running may write them.
+    let returned = quiesced && frames.release() && pmm::statistics().allocated_frames == frames_before;
     let unmapped = unmap_all(&mut mapper, base, &mut mapped);
     #[cfg(feature = "virtio-net-msix-smoke")]
     let unmapped = irq::unmap(&mut mapper, msix_pages) && unmapped;
