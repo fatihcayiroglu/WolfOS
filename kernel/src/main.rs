@@ -586,6 +586,8 @@ mod input_event;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_device;
 #[cfg(feature = "xhci-smoke")]
+mod usb_storage;
+#[cfg(feature = "xhci-smoke")]
 mod xhci_smoke;
 #[cfg(feature = "ps2-graphics-ioapic-smoke")]
 mod ps2_ioapic_route;

@@ -48,6 +48,12 @@
 //!   the entry, MSI-X control, interrupter, SVR and 8259 masks are put
 //!   back, nothing is pending in the PBA and the vector is idle; any other
 //!   HID interface gets a 4 ms idle period and its first report is read,
+//! - configures each Bulk-Only mass storage device (ADR-0388): Configure
+//!   Endpoint for its bulk IN and bulk OUT endpoints, SET_CONFIGURATION,
+//!   then SCSI commands in command and status wrappers: TEST UNIT READY
+//!   (with REQUEST SENSE while the device reports a condition), INQUIRY,
+//!   READ CAPACITY (10), READ (10) of the first and the last block, WRITE
+//!   (10) of the second and a READ (10) of it back,
 //! - keeps every device's slot while the others are enumerated, and then
 //!   disables the slots.
 //!
@@ -103,7 +109,9 @@ use crate::xhci_layout::{
     self as layout, Capabilities, CommandRing, Event, EventRing, PAGE_BYTES, PortMap, TRB_BYTES,
     Trb,
 };
+use crate::usb_storage::{self as storage, Data, Status};
 use crate::{pmm, serial};
+use wolfos_model::disk_pattern;
 
 /// Register, runtime and doorbell pages; distinct from every other proof slot.
 const REGISTER_SLOT: u64 = 0x0000_4000_001c_0000;
@@ -149,14 +157,28 @@ const COMMANDS: usize = 1;
 const EVENTS: usize = 2;
 const ERST: usize = 3;
 /// Per addressed device: input context, output device context, endpoint 0
-/// transfer ring, a descriptor and report buffer, and the interrupt IN
-/// endpoint's transfer ring.
-const DEVICE_FRAMES: usize = 5;
+/// transfer ring, a descriptor and report buffer, the interrupt or bulk IN
+/// endpoint's transfer ring, and the bulk OUT endpoint's.
+const DEVICE_FRAMES: usize = 6;
 const INPUT: usize = 0;
 const OUTPUT: usize = 1;
 const RING: usize = 2;
 const BUFFER: usize = 3;
 const INTERRUPT_RING: usize = 4;
+const BULK_OUT_RING: usize = 5;
+/// Where a mass storage device's wrappers and data sit in its buffer page.
+const CBW_AT: usize = 0;
+const CSW_AT: usize = 64;
+const DATA_AT: usize = 512;
+/// Entries in each bulk ring: a command takes at most three TRBs, and the
+/// proof's commands wrap the IN ring through its Link TRB.
+const BULK_ENTRIES: u16 = 8;
+/// TEST UNIT READY tries: a device may first report a condition, such as
+/// a unit attention after reset, which REQUEST SENSE clears.
+const UNIT_READY_TRIES: u32 = 3;
+const TAG_FIRST: &[u8; 16] = b"WOLFOS-USB-HEAD.";
+const TAG_LAST: &[u8; 16] = b"WOLFOS-USB-TAIL.";
+const TAG_WRITE: &[u8; 16] = b"WOLFOS-USB-WROT.";
 const FRAMES: usize = 4 + MAX_RESET_PORTS * DEVICE_FRAMES;
 /// Entries in each transfer ring; five descriptor reads of three TRBs and
 /// three requests of two fit in endpoint 0's without a Link TRB.
@@ -1027,6 +1049,24 @@ struct DeviceEvidence {
     config: ConfigSummary,
     transfers: u32,
     hid: Option<HidEvidence>,
+    storage: Option<StorageEvidence>,
+    /// Endpoint 0's max packet size was not the speed's default and went
+    /// to the controller by Evaluate Context.
+    ep0_evaluated: bool,
+}
+
+/// A Bulk-Only mass storage device configured and read from (ADR-0388).
+struct StorageEvidence {
+    dci_in: u8,
+    dci_out: u8,
+    max_packet: u16,
+    inquiry: storage::Inquiry,
+    blocks: u64,
+    block_bytes: u32,
+    unit_ready_tries: u32,
+    sense: Option<(u8, u8, u8)>,
+    commands: u32,
+    in_wraps: u32,
 }
 
 /// A HID device taken from Addressed to Configured and read from.
@@ -1451,10 +1491,25 @@ fn enumerate(
             device::get_descriptor(device::DESCRIPTOR_DEVICE, 0, 8),
         )?;
         let max_packet0 = device::max_packet0_from_prefix(prefix).map_err(reason)?;
-        // Evaluate Context is not implemented: a device whose endpoint 0
-        // differs from the speed's default is refused, not guessed at.
-        if u16::from(max_packet0) != device::default_max_packet0(port.speed).map_err(reason)? {
-            return Err("max_packet0_differs_from_default");
+        // A device whose endpoint 0 differs from the speed's default, as a
+        // full-speed device with 64-byte packets does, gets its real size
+        // through Evaluate Context before the next request (xHCI 4.6.7).
+        let ep0_bytes = device::ep0_packet_bytes(port.speed, max_packet0).map_err(reason)?;
+        let ep0_evaluated = ep0_bytes != device::default_max_packet0(port.speed).map_err(reason)?;
+        if ep0_evaluated {
+            let context = device::evaluate_ep0_input(max_packet0).map_err(reason)?;
+            frames.write_u32s(device_role(index, INPUT), &context);
+            let (evaluate_cc, evaluated) = controller.execute(|cycle| {
+                device::evaluate_context(input, slot, cycle).map(Trb::from_words).map_err(reason)
+            })?;
+            if evaluate_cc != layout::CC_SUCCESS || evaluated != slot {
+                return Err("evaluate_context_failed");
+            }
+            fence(Ordering::Acquire);
+            let ep0 = frames.read_u32(device_role(index, OUTPUT), device::CONTEXT_BYTES / 4 + 1);
+            if ep0 >> 16 != u32::from(max_packet0) {
+                return Err("evaluate_context_not_applied");
+            }
         }
         let bytes = controller.control_in(
             slot,
@@ -1491,6 +1546,11 @@ fn enumerate(
             device::get_descriptor(device::DESCRIPTOR_CONFIGURATION, 0, total),
         )?;
         let config = device::parse_configuration(whole).map_err(reason)?;
+        let bulk = if config.interface_class == device::MASS_STORAGE_CLASS {
+            Some(device::bulk_pair(whole).map_err(reason)?)
+        } else {
+            None
+        };
         let descriptor_reads = u32::from(ring.enqueue / 3);
         let hid = if config.interface_class == device::HID_CLASS {
             Some(configure_hid(
@@ -1498,6 +1558,16 @@ fn enumerate(
             )?)
         } else {
             None
+        };
+        let storage = match bulk {
+            Some(pair)
+                if config.interface_subclass == device::MASS_STORAGE_SCSI
+                    && config.interface_protocol == device::MASS_STORAGE_BOT =>
+            {
+                Some(configure_storage(controller, index, slot, port, &config, pair, &mut ring)?)
+            }
+            Some(_) => return Err("mass_storage_not_scsi_bulk_only"),
+            None => None,
         };
 
         devices[index] = Some(DeviceEvidence {
@@ -1510,6 +1580,8 @@ fn enumerate(
             config,
             transfers: descriptor_reads,
             hid,
+            storage,
+            ep0_evaluated,
         });
     }
     // Every device keeps its slot while the others are enumerated, as a
@@ -1526,6 +1598,190 @@ fn enumerate(
         frames.write_u64(DCBAA, 8 * usize::from(slot), 0);
     }
     Ok(devices)
+}
+
+/// A bulk endpoint's transfer ring: its frame and its place.
+struct Pipe {
+    dci: u8,
+    role: usize,
+    ring: TransferRing,
+}
+
+impl Controller<'_> {
+    /// One Normal TRB for `length` bytes at `offset` of device `index`'s
+    /// buffer page on `pipe`, its doorbell, and the Transfer Event that
+    /// completes it; the bytes moved. A short packet is fine on IN.
+    fn bulk(&mut self, slot: u8, index: usize, pipe: &mut Pipe, offset: usize, length: u16) -> Result<u16, &'static str> {
+        let reason = |error: device::DeviceError| error.reason();
+        if offset + usize::from(length) > PAGE_BYTES {
+            return Err("bulk_buffer_overrun");
+        }
+        let buffer = self
+            .caps
+            .reachable(self.frames.phys[device_role(index, BUFFER)] + offset as u64)
+            .map_err(|error| error.reason())?;
+        let ring_base = self.caps.reachable(self.frames.phys[pipe.role]).map_err(|error| error.reason())?;
+        let (at, link) = pipe.ring.next_wrapping().map_err(reason)?;
+        self.frames.write_words(pipe.role, at, device::normal_trb(buffer, length, pipe.ring.cycle).map_err(reason)?);
+        if let Some((link_at, link_cycle)) = link {
+            let trb = layout::link(ring_base, link_cycle).map_err(|error| error.reason())?;
+            self.frames.write_trb(pipe.role, link_at, trb);
+        }
+        // The wrapper and any data are ordinary stores; the fence keeps them
+        // ahead of the doorbell.
+        fence(Ordering::SeqCst);
+        self.regs.ring_doorbell(slot, pipe.dci);
+        let trb = self.frames.trb_address(pipe.role, at);
+        let event = self.transfer_event(slot, pipe.dci, trb, WAIT_SPINS)?;
+        let moved = device::transferred(length, event.code, event.residual).ok_or("bulk_transfer_failed")?;
+        fence(Ordering::Acquire);
+        Ok(moved)
+    }
+
+    /// One SCSI command in a CBW tagged `tag`, its data stage from or into
+    /// the buffer at `DATA_AT`, and the CSW that answers it.
+    fn scsi(
+        &mut self,
+        slot: u8,
+        index: usize,
+        (pipe_in, pipe_out): (&mut Pipe, &mut Pipe),
+        command: storage::Command,
+        tag: u32,
+    ) -> Result<(Status, u16), &'static str> {
+        let buffer = device_role(index, BUFFER);
+        self.frames.page(buffer)[CBW_AT..CBW_AT + storage::CBW_BYTES].copy_from_slice(&command.wrapper(tag));
+        if self.bulk(slot, index, pipe_out, CBW_AT, storage::CBW_BYTES as u16)? != storage::CBW_BYTES as u16 {
+            return Err("cbw_short");
+        }
+        let length = u16::try_from(command.data.length()).map_err(|_| "scsi_data_too_long")?;
+        let moved = match command.data {
+            Data::None => 0,
+            Data::In(_) => self.bulk(slot, index, pipe_in, DATA_AT, length)?,
+            Data::Out(_) => self.bulk(slot, index, pipe_out, DATA_AT, length)?,
+        };
+        let page = self.frames.page(buffer);
+        page[CSW_AT..CSW_AT + storage::CSW_BYTES].fill(0);
+        let got = self.bulk(slot, index, pipe_in, CSW_AT, storage::CSW_BYTES as u16)?;
+        let page = self.frames.page(buffer);
+        let status = storage::status(&page[CSW_AT..CSW_AT + usize::from(got)], tag, command.data.length())
+            .map_err(|_| "csw_invalid")?;
+        Ok((status, moved))
+    }
+}
+
+/// Take a Bulk-Only mass storage device from Addressed to Configured, then
+/// read and write it with SCSI commands (ADR-0388).
+fn configure_storage(
+    controller: &mut Controller<'_>,
+    index: usize,
+    slot: u8,
+    port: &PortEvidence,
+    config: &ConfigSummary,
+    pair: (device::Bulk, device::Bulk),
+    ep0: &mut TransferRing,
+) -> Result<StorageEvidence, &'static str> {
+    let reason = |error: device::DeviceError| error.reason();
+    let frames = controller.frames;
+    let caps = controller.caps;
+    let reachable = |role: usize| caps.reachable(frames.phys[device_role(index, role)]).map_err(|error| error.reason());
+    let (ring_in, ring_out, input) = (reachable(INTERRUPT_RING)?, reachable(BULK_OUT_RING)?, reachable(INPUT)?);
+    let (context, dci_in, dci_out) =
+        device::configure_bulk_input(port.port, port.speed, pair, ring_in, ring_out, true).map_err(reason)?;
+    frames.write_u32s(device_role(index, INPUT), &context);
+    let (configure_cc, configured) = controller.execute(|cycle| {
+        device::configure_endpoint(input, slot, cycle).map(Trb::from_words).map_err(reason)
+    })?;
+    if configure_cc != layout::CC_SUCCESS || configured != slot {
+        return Err("configure_endpoint_failed");
+    }
+    fence(Ordering::Acquire);
+    let output = device_role(index, OUTPUT);
+    let (slot_state, _) = device::slot_output(frames.read_u32(output, 3));
+    let running = |dci: u8| device::endpoint_state(frames.read_u32(output, usize::from(dci) * device::CONTEXT_BYTES / 4));
+    if slot_state != device::SLOT_STATE_CONFIGURED || frames.read_u32(output, 0) >> 27 != u32::from(dci_in.max(dci_out)) {
+        return Err("slot_not_configured");
+    }
+    if running(dci_in) != device::EP_STATE_RUNNING || running(dci_out) != device::EP_STATE_RUNNING {
+        return Err("bulk_endpoint_not_running");
+    }
+    controller.control_no_data(slot, index, ep0, device::set_configuration(config.value))?;
+
+    let mut pipe_in = Pipe { dci: dci_in, role: device_role(index, INTERRUPT_RING), ring: TransferRing::new(BULK_ENTRIES) };
+    let mut pipe_out = Pipe { dci: dci_out, role: device_role(index, BULK_OUT_RING), ring: TransferRing::new(BULK_ENTRIES) };
+    let mut tag = 0u32;
+    let mut run = |controller: &mut Controller<'_>, command: storage::Command| {
+        tag += 1;
+        controller.scsi(slot, index, (&mut pipe_in, &mut pipe_out), command, tag)
+    };
+    let buffer = device_role(index, BUFFER);
+    let data = |len: usize| &frames.page(buffer)[DATA_AT..DATA_AT + len];
+
+    // The unit becomes ready, a reported condition read and cleared on the way.
+    let (mut tries, mut sense) = (0, None);
+    loop {
+        tries += 1;
+        match run(controller, storage::test_unit_ready())? {
+            (Status::Passed { .. }, _) => break,
+            (Status::Failed { .. }, _) if tries < UNIT_READY_TRIES => {
+                let (status, moved) = run(controller, storage::request_sense())?;
+                if !matches!(status, Status::Passed { .. }) {
+                    return Err("request_sense_failed");
+                }
+                sense = Some(storage::parse_sense(data(usize::from(moved))).map_err(|_| "sense_unreadable")?);
+            }
+            (Status::Failed { .. }, _) => return Err("unit_never_ready"),
+            (Status::PhaseError, _) => return Err("scsi_phase_error"),
+        }
+    }
+    let passed = |result: (Status, u16), want: u16, what: &'static str| match result {
+        (Status::Passed { residue: 0 }, moved) if moved == want => Ok(()),
+        _ => Err(what),
+    };
+    let result = run(controller, storage::inquiry())?;
+    passed(result, u16::from(storage::INQUIRY_BYTES), "inquiry_failed")?;
+    let inquiry = storage::parse_inquiry(data(usize::from(storage::INQUIRY_BYTES))).map_err(|_| "inquiry_unreadable")?;
+    if inquiry.device_type != 0 {
+        return Err("not_a_block_device");
+    }
+    let result = run(controller, storage::read_capacity())?;
+    passed(result, storage::READ_CAPACITY_BYTES as u16, "read_capacity_failed")?;
+    let (blocks, block_bytes) = storage::parse_capacity(data(8)).map_err(|_| "capacity_unreadable")?;
+    if block_bytes != 512 || blocks < 3 {
+        return Err("unexpected_geometry");
+    }
+    let block = block_bytes as usize;
+    let mut expected = [0u8; 512];
+    for (lba, tag_bytes) in [(0, TAG_FIRST), (blocks - 1, TAG_LAST)] {
+        frames.page(buffer)[DATA_AT..DATA_AT + block].fill(0xee);
+        let result = run(controller, storage::read10(lba, 1, block_bytes).map_err(|_| "read10")?)?;
+        passed(result, block as u16, "read_failed")?;
+        disk_pattern::fill(tag_bytes, lba, &mut expected);
+        if data(block) != expected {
+            return Err("block_mismatch");
+        }
+    }
+    disk_pattern::fill(TAG_WRITE, 1, &mut expected);
+    frames.page(buffer)[DATA_AT..DATA_AT + block].copy_from_slice(&expected);
+    let result = run(controller, storage::write10(1, 1, block_bytes).map_err(|_| "write10")?)?;
+    passed(result, block as u16, "write_failed")?;
+    frames.page(buffer)[DATA_AT..DATA_AT + block].fill(0xee);
+    let result = run(controller, storage::read10(1, 1, block_bytes).map_err(|_| "read10")?)?;
+    passed(result, block as u16, "readback_failed")?;
+    if data(block) != expected {
+        return Err("readback_mismatch");
+    }
+    Ok(StorageEvidence {
+        dci_in,
+        dci_out,
+        max_packet: pair.0.max_packet,
+        inquiry,
+        blocks,
+        block_bytes,
+        unit_ready_tries: tries,
+        sense,
+        commands: tag,
+        in_wraps: pipe_in.ring.wraps,
+    })
 }
 
 /// Take a HID device from Addressed to Configured and read reports from its
@@ -2766,6 +3022,38 @@ fn hex_bytes(bytes: &[u8], out: &mut [u8; 48]) -> usize {
     len
 }
 
+/// A SCSI text field without its padding.
+fn scsi_text(field: &[u8]) -> &str {
+    let end = field.iter().rposition(|&b| b != b' ' && b != 0).map_or(0, |i| i + 1);
+    core::str::from_utf8(&field[..end]).unwrap_or("?").trim_start()
+}
+
+fn report_storage(device: &DeviceEvidence, disk: &StorageEvidence) {
+    let text = scsi_text;
+    let (key, asc, ascq) = disk.sense.unwrap_or((0, 0, 0));
+    serial::write_fmt(format_args!(
+        "WOLFOS_XHCI_STORAGE port={} slot={} protocol=bulk-only ep0_evaluated={} dci_in={} dci_out={} max_packet={} vendor=\"{}\" product=\"{}\" revision=\"{}\" removable={} blocks={} block_bytes={} unit_ready_tries={} sense={:#04x}/{:#04x}/{:#04x} read_first=1 read_last=1 write_lba=1 write_readback=1 commands={} in_ring_wraps={}\n",
+        device.port,
+        device.slot,
+        u8::from(device.ep0_evaluated),
+        disk.dci_in,
+        disk.dci_out,
+        disk.max_packet,
+        text(&disk.inquiry.vendor),
+        text(&disk.inquiry.product),
+        text(&disk.inquiry.revision),
+        u8::from(disk.inquiry.removable),
+        disk.blocks,
+        disk.block_bytes,
+        disk.unit_ready_tries,
+        key,
+        asc,
+        ascq,
+        disk.commands,
+        disk.in_wraps,
+    ));
+}
+
 fn report_hid(device: &DeviceEvidence, hid: &HidEvidence) {
     serial::write_fmt(format_args!(
         "WOLFOS_XHCI_CONFIGURED port={} slot={} slot_state={} context_entries={} dci={} ep_state={} interval_field={} set_configuration={} requests={}\n",
@@ -3214,6 +3502,9 @@ pub fn verify(bsp_lapic_id: u32, hhdm: u64, entries: &[&Entry]) -> bool {
         ));
         if let Some(hid) = &device.hid {
             report_hid(device, hid);
+        }
+        if let Some(disk) = &device.storage {
+            report_storage(device, disk);
         }
     }
     serial::write_fmt(format_args!(

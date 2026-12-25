@@ -14,6 +14,7 @@ pub const TRB_STATUS_STAGE: u32 = 4;
 pub const TRB_NORMAL: u32 = 1;
 pub const TRB_ADDRESS_DEVICE: u32 = 11;
 pub const TRB_CONFIGURE_ENDPOINT: u32 = 12;
+pub const TRB_EVALUATE_CONTEXT: u32 = 13;
 pub const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_TYPE_SHIFT: u32 = 10;
 pub const TRB_ISP: u32 = 1 << 2;
@@ -43,6 +44,10 @@ const SPEED_SUPER: u32 = 4;
 const EP_TYPE_CONTROL: u32 = 4;
 const EP_TYPE_INTERRUPT_OUT: u32 = 3;
 const EP_TYPE_INTERRUPT_IN: u32 = 7;
+const EP_TYPE_BULK_OUT: u32 = 2;
+const EP_TYPE_BULK_IN: u32 = 6;
+/// Average TRB Length for a bulk endpoint (xHCI 4.14.1.1 suggests 3 KiB).
+const BULK_AVERAGE_TRB: u32 = 3072;
 /// Highest Device Context Index (endpoint 15 IN).
 pub const MAX_DCI: u8 = 31;
 /// Input context dwords for a Configure Endpoint that may add any DCI.
@@ -69,6 +74,11 @@ pub const HID_SET_PROTOCOL: u8 = 0x0b;
 pub const HID_CLASS: u8 = 3;
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
+/// Mass storage, SCSI transparent command set, Bulk-Only Transport (USB
+/// Mass Storage Class Specification Overview 1.4, sections 2 and 3).
+pub const MASS_STORAGE_CLASS: u8 = 8;
+pub const MASS_STORAGE_SCSI: u8 = 6;
+pub const MASS_STORAGE_BOT: u8 = 0x50;
 /// A boot-protocol keyboard report (HID 1.11, appendix B.1).
 pub const BOOT_KEYBOARD_REPORT_BYTES: usize = 8;
 pub const DEVICE_DESCRIPTOR_BYTES: u16 = 18;
@@ -96,6 +106,9 @@ pub enum DeviceError {
     /// A HID class descriptor that is too short or lists no report
     /// descriptor.
     BadHidDescriptor,
+    /// The first interface lacks a bulk IN or a bulk OUT endpoint, or has
+    /// more than one of either.
+    NoBulkPair,
 }
 
 impl DeviceError {
@@ -119,6 +132,7 @@ impl DeviceError {
             Self::IntervalOutOfRange => "interval_out_of_range",
             Self::ReportTooShort => "report_too_short",
             Self::BadHidDescriptor => "bad_hid_descriptor",
+            Self::NoBulkPair => "no_bulk_pair",
         }
     }
 }
@@ -170,6 +184,34 @@ pub fn input_context(
     context[ep0 + 3] = (ring >> 32) as u32;
     context[ep0 + 4] = 8;
     Ok(context)
+}
+
+/// Input context for Evaluate Context telling the controller endpoint 0's
+/// real max packet size, read from the device descriptor's first eight
+/// bytes when it differs from the speed's default (xHCI 4.6.7, 6.2.3.1):
+/// add flag A1 alone; of the endpoint 0 context only Max Packet Size is
+/// evaluated.
+pub fn evaluate_ep0_input(max_packet0: u8) -> Result<[u32; INPUT_DWORDS], DeviceError> {
+    if !matches!(max_packet0, 8 | 16 | 32 | 64) {
+        // USB 2.0 9.6.1: bMaxPacketSize0 of a non-SuperSpeed device.
+        return Err(DeviceError::DescriptorTypeMismatch);
+    }
+    let mut context = [0u32; INPUT_DWORDS];
+    context[1] = 1 << EP0_DCI;
+    let ep0 = 2 * CONTEXT_BYTES / 4;
+    context[ep0 + 1] = (CERR_MAX << 1) | (EP_TYPE_CONTROL << 3) | (u32::from(max_packet0) << 16);
+    Ok(context)
+}
+
+/// Evaluate Context for `slot` with the input context at `input`.
+pub fn evaluate_context(input: u64, slot: u8, cycle: bool) -> Result<[u32; 4], DeviceError> {
+    if slot == 0 {
+        return Err(DeviceError::SlotOutOfRange);
+    }
+    if input % 64 != 0 {
+        return Err(DeviceError::MisalignedAddress);
+    }
+    Ok(words(input, 0, control(TRB_EVALUATE_CONTEXT, cycle) | (u32::from(slot) << 24)))
 }
 
 /// Address Device for `slot` with the input context at `input`; `bsr`
@@ -390,6 +432,16 @@ fn le16(bytes: &[u8], at: usize) -> u16 {
 }
 
 /// bMaxPacketSize0 from the first eight bytes of a device descriptor.
+/// Endpoint 0's max packet size in bytes from bMaxPacketSize0: SuperSpeed
+/// devices give it as a power of two (USB 3.2 9.6.1, where it must be 9).
+pub fn ep0_packet_bytes(speed: u32, max_packet0: u8) -> Result<u16, DeviceError> {
+    match speed {
+        SPEED_SUPER if max_packet0 == 9 => Ok(512),
+        SPEED_SUPER => Err(DeviceError::DescriptorTypeMismatch),
+        _ => Ok(u16::from(max_packet0)),
+    }
+}
+
 pub fn max_packet0_from_prefix(bytes: &[u8]) -> Result<u8, DeviceError> {
     if bytes.len() < 8 {
         return Err(DeviceError::DescriptorTooShort);
@@ -565,6 +617,109 @@ pub fn parse_configuration(bytes: &[u8]) -> Result<ConfigSummary, DeviceError> {
         return Err(DeviceError::NoEndpoint);
     }
     Ok(summary)
+}
+
+/// A bulk endpoint: its address, wMaxPacketSize and, at SuperSpeed, the
+/// bMaxBurst of its companion descriptor (USB 3.2 9.6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bulk {
+    pub address: u8,
+    pub max_packet: u16,
+    pub burst: u8,
+}
+
+const DESCRIPTOR_SS_COMPANION: u8 = 0x30;
+
+/// The first interface's one bulk IN and one bulk OUT endpoint, as a
+/// Bulk-Only Transport interface has (BOT 1.0, section 4.3). The
+/// configuration must already have passed `parse_configuration`.
+pub fn bulk_pair(bytes: &[u8]) -> Result<(Bulk, Bulk), DeviceError> {
+    let (mut input, mut output) = (None, None);
+    let mut last: Option<bool> = None;
+    let mut interfaces = 0u8;
+    let mut at = usize::from(CONFIG_HEADER_BYTES);
+    while at + 2 <= bytes.len() {
+        let length = usize::from(bytes[at]);
+        if length < 2 || at + length > bytes.len() {
+            return Err(DeviceError::DescriptorOverrun);
+        }
+        let descriptor = &bytes[at..at + length];
+        match descriptor[1] {
+            DESCRIPTOR_INTERFACE => interfaces = interfaces.saturating_add(1),
+            DESCRIPTOR_ENDPOINT if interfaces == 1 && length >= 7 && descriptor[3] & 0x3 == 2 => {
+                let bulk = Bulk { address: descriptor[2], max_packet: le16(descriptor, 4) & 0x7ff, burst: 0 };
+                let is_in = bulk.address & 0x80 != 0;
+                let slot = if is_in { &mut input } else { &mut output };
+                if slot.replace(bulk).is_some() {
+                    return Err(DeviceError::NoBulkPair);
+                }
+                last = Some(is_in);
+            }
+            // The companion follows its endpoint; bMaxBurst is 0 to 15.
+            DESCRIPTOR_SS_COMPANION if length >= 6 => {
+                let endpoint = match last.take() {
+                    Some(true) => input.as_mut(),
+                    Some(false) => output.as_mut(),
+                    None => None,
+                };
+                if let Some(bulk) = endpoint {
+                    if descriptor[2] > 15 {
+                        return Err(DeviceError::NoBulkPair);
+                    }
+                    bulk.burst = descriptor[2];
+                }
+            }
+            _ => last = None,
+        }
+        at += length;
+    }
+    match (input, output) {
+        (Some(input), Some(output)) if input.max_packet != 0 && output.max_packet != 0 => Ok((input, output)),
+        _ => Err(DeviceError::NoBulkPair),
+    }
+}
+
+/// Input context for Configure Endpoint adding a bulk IN and a bulk OUT
+/// endpoint of the device on root-hub `port`, with transfer rings at
+/// `ring_in` and `ring_out` and dequeue cycle state `dcs`: add flags A0
+/// and both DCIs, Context Entries raised to the higher one. Returns the
+/// context and the IN and OUT DCIs.
+pub fn configure_bulk_input(
+    port: u8,
+    speed: u32,
+    pair: (Bulk, Bulk),
+    ring_in: u64,
+    ring_out: u64,
+    dcs: bool,
+) -> Result<([u32; CONFIGURE_DWORDS], u8, u8), DeviceError> {
+    if port == 0 {
+        return Err(DeviceError::PortOutOfRange);
+    }
+    if ring_in % 16 != 0 || ring_out % 16 != 0 {
+        return Err(DeviceError::MisalignedAddress);
+    }
+    if !matches!(speed, SPEED_FULL | SPEED_HIGH | SPEED_SUPER) {
+        // Low speed has no bulk endpoints (USB 2.0 5.8.3).
+        return Err(DeviceError::UnknownSpeed);
+    }
+    let (input, output) = pair;
+    if input.address & 0x80 == 0 || output.address & 0x80 != 0 {
+        return Err(DeviceError::NoBulkPair);
+    }
+    let (dci_in, dci_out) = (endpoint_dci(input.address)?, endpoint_dci(output.address)?);
+    let mut context = [0u32; CONFIGURE_DWORDS];
+    context[1] = 1 | (1 << dci_in) | (1 << dci_out);
+    let slot = CONTEXT_BYTES / 4;
+    context[slot] = (speed << 20) | (u32::from(dci_in.max(dci_out)) << 27);
+    context[slot + 1] = u32::from(port) << 16;
+    for (dci, kind, bulk, ring) in [(dci_in, EP_TYPE_BULK_IN, input, ring_in), (dci_out, EP_TYPE_BULK_OUT, output, ring_out)] {
+        let ep = (usize::from(dci) + 1) * CONTEXT_BYTES / 4;
+        context[ep + 1] = (CERR_MAX << 1) | (kind << 3) | (u32::from(bulk.burst) << 8) | (u32::from(bulk.max_packet) << 16);
+        context[ep + 2] = ring as u32 | u32::from(dcs);
+        context[ep + 3] = (ring >> 32) as u32;
+        context[ep + 4] = BULK_AVERAGE_TRB;
+    }
+    Ok((context, dci_in, dci_out))
 }
 
 /// GET_DESCRIPTOR of an interface's HID report descriptor: standard, to
@@ -1283,4 +1438,87 @@ mod tests {
         assert_eq!(ring.reserve(3), Ok(0));
         assert_eq!(ring.reserve(1), Err(DeviceError::RingFull));
     }
+    fn storage_configuration() -> Vec<u8> {
+        let mut c = vec![9, 2, 32, 0, 1, 1, 0, 0x80, 50];
+        c.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
+        c.extend([7, 5, 0x81, 2, 0x00, 0x02, 0]);
+        c.extend([7, 5, 0x02, 2, 0x00, 0x02, 0]);
+        c
+    }
+
+    #[test]
+    fn a_bulk_only_interface_has_one_bulk_endpoint_each_way() {
+        let config = storage_configuration();
+        let summary = parse_configuration(&config).unwrap();
+        assert_eq!(
+            (summary.interface_class, summary.interface_subclass, summary.interface_protocol),
+            (MASS_STORAGE_CLASS, MASS_STORAGE_SCSI, MASS_STORAGE_BOT)
+        );
+        assert_eq!(
+            bulk_pair(&config),
+            Ok((Bulk { address: 0x81, max_packet: 512, burst: 0 }, Bulk { address: 0x02, max_packet: 512, burst: 0 }))
+        );
+        let mut twice = config.clone();
+        twice[9 + 9 + 7 + 2] = 0x83;
+        assert_eq!(bulk_pair(&twice), Err(DeviceError::NoBulkPair));
+        let mut interrupt = config.clone();
+        interrupt[9 + 9 + 3] = 3;
+        assert_eq!(bulk_pair(&interrupt), Err(DeviceError::NoBulkPair));
+        // SuperSpeed: each endpoint's companion gives its burst.
+        let mut ss = vec![9, 2, 44, 0, 1, 1, 0, 0x80, 50];
+        ss.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
+        ss.extend([7, 5, 0x81, 2, 0x00, 0x04, 0, 6, 0x30, 3, 0, 0, 0]);
+        ss.extend([7, 5, 0x02, 2, 0x00, 0x04, 0, 6, 0x30, 15, 0, 0, 0]);
+        let (input, output) = bulk_pair(&ss).unwrap();
+        assert_eq!((input.max_packet, input.burst, output.burst), (1024, 3, 15));
+        let (context, ..) = configure_bulk_input(1, SPEED_SUPER, (input, output), 0x2000, 0x3000, true).unwrap();
+        assert_eq!(context[4 * 8 + 1] >> 8 & 0xff, 3);
+        assert_eq!(context[5 * 8 + 1] >> 8 & 0xff, 15);
+        ss[9 + 9 + 7 + 2] = 16;
+        assert_eq!(bulk_pair(&ss), Err(DeviceError::NoBulkPair));
+    }
+
+    #[test]
+    fn the_bulk_input_context_adds_both_endpoints() {
+        let pair = bulk_pair(&storage_configuration()).unwrap();
+        let (context, dci_in, dci_out) = configure_bulk_input(5, SPEED_HIGH, pair, 0x2000, 0x3000, true).unwrap();
+        assert_eq!((dci_in, dci_out), (3, 4));
+        assert_eq!(context[1], 1 | 1 << 3 | 1 << 4);
+        assert_eq!(context[8] >> 27, 4);
+        assert_eq!(context[8] >> 20 & 0xf, SPEED_HIGH);
+        assert_eq!(context[9] >> 16, 5);
+        let ep_in = 4 * 8;
+        assert_eq!(context[ep_in + 1], 3 << 1 | 6 << 3 | 512 << 16);
+        assert_eq!((context[ep_in + 2], context[ep_in + 3], context[ep_in + 4]), (0x2001, 0, 3072));
+        let ep_out = 5 * 8;
+        assert_eq!(context[ep_out + 1], 3 << 1 | 2 << 3 | 512 << 16);
+        assert_eq!(context[ep_out + 2], 0x3001);
+        assert_eq!(configure_bulk_input(0, SPEED_HIGH, pair, 0x2000, 0x3000, true).map(|c| c.1), Err(DeviceError::PortOutOfRange));
+        assert_eq!(configure_bulk_input(5, SPEED_LOW, pair, 0x2000, 0x3000, true).map(|c| c.1), Err(DeviceError::UnknownSpeed));
+        assert_eq!(configure_bulk_input(5, SPEED_HIGH, pair, 0x2008, 0x3000, true).map(|c| c.1), Err(DeviceError::MisalignedAddress));
+        assert_eq!(configure_bulk_input(5, SPEED_HIGH, (pair.1, pair.0), 0x2000, 0x3000, true).map(|c| c.1), Err(DeviceError::NoBulkPair));
+    }
+
+    #[test]
+    fn evaluate_context_names_endpoint_0_and_its_real_packet_size() {
+        let context = evaluate_ep0_input(64).unwrap();
+        assert_eq!(context[1], 0b10);
+        assert_eq!(context[0], 0);
+        assert_eq!(context[17], 3 << 1 | 4 << 3 | 64 << 16);
+        assert!(context[8..16].iter().all(|&w| w == 0));
+        assert_eq!(evaluate_ep0_input(12), Err(DeviceError::DescriptorTypeMismatch));
+        let trb = evaluate_context(0x4000, 3, true).unwrap();
+        assert_eq!(trb, [0x4000, 0, 0, 13 << 10 | 1 | 3 << 24]);
+        assert_eq!(evaluate_context(0x4010, 3, true), Err(DeviceError::MisalignedAddress));
+        assert_eq!(evaluate_context(0x4000, 0, true), Err(DeviceError::SlotOutOfRange));
+    }
+
+    #[test]
+    fn superspeed_gives_endpoint_0_as_a_power_of_two() {
+        assert_eq!(ep0_packet_bytes(SPEED_SUPER, 9), Ok(512));
+        assert_eq!(ep0_packet_bytes(SPEED_SUPER, 64), Err(DeviceError::DescriptorTypeMismatch));
+        assert_eq!(ep0_packet_bytes(SPEED_HIGH, 64), Ok(64));
+        assert_eq!(ep0_packet_bytes(SPEED_FULL, 8), Ok(8));
+    }
+
 }
