@@ -1142,7 +1142,7 @@ class SplitSession(unittest.TestCase):
         wolffs = Path(__file__).parent.parent / "kernel" / "src" / "wolffs.rs"
         library = Path(cls.tmp.name) / "libwolffs.rlib"
         subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type", "lib", "--crate-name", "wolffs",
-                        "--cfg", 'feature="nvme-wolffs-smoke"', str(wolffs), "-o", str(library)],
+                        "--cfg", 'feature="nvme-wolffs-smoke"', "--cfg", "wolffs_writer", str(wolffs), "-o", str(library)],
                        check=True)
         subprocess.run(["rustc", "--edition=2024", "-O", "--extern", f"wolffs={library}", str(source),
                         "-o", str(cls.host)],

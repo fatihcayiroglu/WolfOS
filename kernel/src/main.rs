@@ -245,7 +245,7 @@ mod recovery;
 mod recovery_data;
 // WolfFS v0 crash-consistent file store: the desktop's RAM-disk volume
 // (ADR-0335), the NVMe WolfFS runtime and Recovery's data view use it.
-#[cfg(any(wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke"))]
+#[cfg(any(wolfos_desktop, feature = "nvme-wolffs-smoke", feature = "nvme-boot-volume-smoke", feature = "ahci-wolffs-smoke"))]
 mod wolffs;
 // The VFS /data/ mount over WolfFS. Only the NVMe WolfFS runtime mounts it;
 // the host tests build it directly.
@@ -394,7 +394,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -566,10 +566,12 @@ compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings liv
     any(feature = "edu-msi-smoke", feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke")
 ))]
 compile_error!("xhci-smoke must be built without the other BSP interrupt proofs: it owns the spurious vector and the BSP xAPIC slot");
-#[cfg(feature = "ahci-driver-smoke")]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
 mod ahci_layout;
-#[cfg(feature = "ahci-driver-smoke")]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
 mod ahci_driver_smoke;
+#[cfg(feature = "ahci-wolffs-smoke")]
+mod ahci_wolffs_smoke;
 #[cfg(feature = "xhci-smoke")]
 mod xhci_layout;
 #[cfg(feature = "xhci-smoke")]
@@ -2106,6 +2108,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "ahci-driver-smoke")]
     if !ahci_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_AHCI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ahci-wolffs-smoke")]
+    if !ahci_wolffs_smoke::verify(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AHCI_WOLFFS_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "nvme-boot-volume-smoke")]

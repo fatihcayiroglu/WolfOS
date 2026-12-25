@@ -363,6 +363,8 @@ jobs:
         run: make xhci-smoke
       - name: Native AHCI driver core resets QEMU's ICH9 AHCI, reads, writes, flushes, has a read past the end refused, recovers the port and stops it; host checks the disk image
         run: make ahci-driver-smoke
+      - name: WolfFS formats, changes and remounts a SATA disk through the native AHCI driver across three boots; host checks every file on the image
+        run: make ahci-wolffs-smoke
       - name: Desktop terminal typed on QEMU's USB keyboard through the xHCI MSI-X handler on Turkish Q, same screen checksum as PS/2, keyboard still served after the line
         run: make usb-desktop-terminal-smoke
       - name: Live desktop on QEMU's USB tablet and keyboard through one xHCI MSI-X handler; tablet clicks move the keys to the panel and back, published screen checksum

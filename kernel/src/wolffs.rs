@@ -70,7 +70,7 @@ pub const NAME_BYTES: usize = 32;
 pub const MAX_FILES: usize = 8192 / ENTRY_BYTES;
 /// The entries a kernel from ADR-0205 to ADR-0219 reads: one 4096-byte
 /// block, or eight 512-byte blocks.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 const NARROW_FILES: usize = 4096 / ENTRY_BYTES;
 const SLOTS: u64 = 2;
 const SUPER_BYTES: usize = 48;
@@ -83,10 +83,10 @@ pub trait Disk {
     fn read(&mut self, lba: u64, block: &mut [u8]) -> Result<(), IoError>;
     /// Write exactly one block. It may sit in a volatile cache, and reach
     /// the medium in any order with other unflushed writes, until `flush`.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn write(&mut self, lba: u64, block: &[u8]) -> Result<(), IoError>;
     /// Return only once every completed write is on the medium.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn flush(&mut self) -> Result<(), IoError>;
 }
 
@@ -105,15 +105,15 @@ pub enum Error {
     BadName,
     NotFound,
     /// No free directory entry.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     DirectoryFull,
     /// No free run of blocks long enough.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     NoSpace,
     /// The caller's buffer is smaller than the file.
     BufferTooSmall,
     /// The generation counter cannot advance; nothing may change.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     GenerationExhausted,
     /// A superblock write failed, so the change may or may not have taken
     /// effect on disk: mount again to learn which.
@@ -123,23 +123,23 @@ pub enum Error {
     /// The path names a directory where a file is needed.
     IsADirectory,
     /// A directory still holds entries.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     NotEmpty,
     /// The name is already taken where the change needs a free one.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     AlreadyExists,
     /// The path, or a directory moved there, would nest deeper than
     /// `MAX_DEPTH` names.
     TooDeep,
     /// A directory cannot move into itself or anything below it.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     IntoItself,
     /// The free blocks are there, but only in more than `MAX_RUNS` runs.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     TooFragmented,
     /// The volume was mounted from its previous generation, for reading
     /// only (ADR-0303); nothing may change through it.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     ReadOnly,
 }
 
@@ -148,7 +148,7 @@ pub const RUNS_PER_RECORD: usize = 3;
 /// Extent records one file may have.
 pub const MAX_RECORDS: usize = 5;
 /// The most runs a file's blocks may lie in: its own and its records'.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 pub const MAX_RUNS: usize = 1 + MAX_RECORDS * RUNS_PER_RECORD;
 
 /// The most names a path may hold, its last one included (ADR-0209).
@@ -265,7 +265,7 @@ impl Entry {
         self.used() && !self.dir
     }
 
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn encode(&self, out: &mut [u8]) {
         out[..ENTRY_BYTES].fill(0);
         if self.record {
@@ -379,7 +379,7 @@ impl Table {
         Entry::parse(&self.0[index])
     }
 
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn set(&mut self, index: usize, entry: &Entry) {
         entry.encode(&mut self.0[index]);
     }
@@ -422,7 +422,7 @@ const fn max_directory_blocks(block_size: usize) -> u64 {
 }
 
 /// The most directory blocks a kernel from before ADR-0220 reads.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 const fn narrow_directory_blocks(block_size: usize) -> u64 {
     (NARROW_FILES / per_block(block_size)) as u64
 }
@@ -461,7 +461,7 @@ const TREE: u32 = 1 << 31;
 const WIDE: u32 = 1 << 30;
 
 impl Super {
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn encode(&self, out: &mut [u8]) {
         out.fill(0);
         out[..8].copy_from_slice(&MAGIC);
@@ -532,20 +532,20 @@ pub struct Volume {
     blocks: u64,
     generation: u64,
     /// The slot holding the committed superblock.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     slot: u64,
     directory: u64,
     directory_blocks: u64,
     entries: Table,
     /// The committed superblock carries `TREE`.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     tree: bool,
     /// The committed superblock carries `WIDE`.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     wide: bool,
     stale: bool,
     /// Mounted from the older slot (ADR-0303): every change is refused.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     previous: bool,
 }
 
@@ -594,7 +594,7 @@ fn all_runs(entries: &Table) -> impl Iterator<Item = (u64, u64)> + Clone + '_ {
 /// Put `file` at `index` with its blocks in `runs`: the first in the entry,
 /// the rest three to an extent record, in the lowest free slots in order
 /// (ADR-0210).
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 fn put_file(entries: &mut Table, index: usize, file: Entry, runs: &[(u64, u64)]) -> Result<(), Error> {
     let (first, count) = runs.first().copied().unwrap_or((0, 0));
     entries.set(index, &Entry { first, count, ..file });
@@ -615,7 +615,7 @@ fn put_file(entries: &mut Table, index: usize, file: Entry, runs: &[(u64, u64)])
 }
 
 /// Free the extent records of the file at `index`.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 fn clear_records(entries: &mut Table, index: usize) {
     for slot in 0..MAX_FILES {
         let entry = entries.get(slot);
@@ -660,7 +660,7 @@ fn depth(entries: &Table, index: usize) -> Option<usize> {
 
 /// How many names lie from `entries[index]` down to the deepest entry
 /// below it, both ends included. Only for a tree `consistent` accepts.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 fn levels(entries: &Table, index: usize) -> usize {
     let Some(id) = entries.get(index).id() else {
         return 1;
@@ -694,7 +694,7 @@ fn resolve<'p>(entries: &Table, path: &'p str) -> Result<(u16, &'p str), Error> 
     Ok((parent, last))
 }
 
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 fn named(name: &str, parent: u16) -> Entry {
     let mut bytes = [0u8; NAME_BYTES];
     bytes[..name.len()].copy_from_slice(name.as_bytes());
@@ -720,7 +720,7 @@ fn check_geometry(dev: &impl Disk, scratch: &[u8]) -> Result<(usize, u64), Error
 
 /// Write an empty volume: its directory, an invalid second slot, then the
 /// first superblock. Anything on the device is lost.
-#[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+#[cfg(any(test, wolffs_writer))]
 pub fn format(dev: &mut impl Disk, scratch: &mut [u8]) -> Result<(), Error> {
     let (size, blocks) = check_geometry(dev, scratch)?;
     scratch.fill(0);
@@ -830,17 +830,17 @@ impl Volume {
             block_size: size,
             blocks: sb.blocks,
             generation: sb.generation,
-            #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+            #[cfg(any(test, wolffs_writer))]
             slot,
             directory: sb.directory,
             directory_blocks: sb.directory_blocks,
             entries: Table::EMPTY,
-            #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+            #[cfg(any(test, wolffs_writer))]
             tree: sb.tree,
-            #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+            #[cfg(any(test, wolffs_writer))]
             wide: sb.wide,
             stale: false,
-            #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+            #[cfg(any(test, wolffs_writer))]
             previous,
         });
         let mut files = 0u32;
@@ -955,14 +955,14 @@ impl Volume {
     }
 
     /// Every file and directory, wherever it is.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
         self.entries.iter().filter(|e| e.used())
     }
 
     /// The files and directories directly in directory `parent`; 0 is the
     /// root.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn children(&self, parent: u16) -> impl Iterator<Item = Entry> + '_ {
         self.entries
             .iter()
@@ -999,7 +999,7 @@ impl Volume {
     }
 
     /// Blocks not used by the committed state.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn free_blocks(&self) -> u64 {
         let used: u64 = all_runs(&self.entries).map(|run| run.1).sum();
         self.blocks - SLOTS - self.directory_blocks - used
@@ -1198,7 +1198,7 @@ impl Volume {
     }
 
     /// Whether `[first, first + count)` is free in the committed state.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn run_free(&self, first: u64, count: u64) -> bool {
         first >= SLOTS
             && first + count <= self.blocks
@@ -1207,7 +1207,7 @@ impl Volume {
     }
 
     /// The lowest free run of `count` blocks, clear of every run in `avoid`.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn allocate(&self, count: u64, avoid: &[(u64, u64)]) -> Option<u64> {
         let mut first = SLOTS;
         while first + count <= self.blocks {
@@ -1221,7 +1221,7 @@ impl Volume {
     }
 
     /// The longest free run clear of `avoid`, the lowest of equals.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn longest_free(&self, avoid: &[(u64, u64)]) -> Option<(u64, u64)> {
         let mut best: Option<(u64, u64)> = None;
         let mut start = None;
@@ -1248,7 +1248,7 @@ impl Volume {
     /// before ADR-0210; otherwise the longest free runs, each taken whole
     /// but the last, in at most `MAX_RUNS` runs. The number of runs is
     /// returned.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn place(&self, count: u64, keep: (u64, u64), runs: &mut [(u64, u64); MAX_RUNS]) -> Result<usize, Error> {
         if count == 0 {
             return Ok(0);
@@ -1281,7 +1281,7 @@ impl Volume {
     /// Write `entries` to the `count` blocks from `block`, then commit them
     /// with a new superblock in the other slot. Only then does this volume
     /// take the new state.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn commit(
         &mut self,
         dev: &mut impl Disk,
@@ -1382,7 +1382,7 @@ impl Volume {
     /// Encode the first `count` blocks of `entries` one at a time into
     /// `scratch`, passing each to `out`; their CRC and the used entries are
     /// returned.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn encode_directory(
         &self,
         scratch: &mut [u8],
@@ -1413,7 +1413,7 @@ impl Volume {
     /// or was mounted from its previous generation, or with a scratch
     /// block of the wrong size. Every change starts here, before it
     /// writes a block (ADR-0303).
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn usable(&self, scratch: &[u8]) -> Result<(), Error> {
         if self.stale {
             return Err(Error::Remount);
@@ -1429,7 +1429,7 @@ impl Volume {
 
     /// Write `entries` as the new directory, wherever it fits clear of
     /// `avoid`, and commit it.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     fn commit_entries(
         &mut self,
         dev: &mut impl Disk,
@@ -1444,7 +1444,7 @@ impl Volume {
 
     /// Create the file at `path`, or replace its contents, in one
     /// transaction. Every directory on the path must exist.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn write(
         &mut self,
         dev: &mut impl Disk,
@@ -1511,7 +1511,7 @@ impl Volume {
     /// Its parent must exist and nothing may already have its name. The
     /// first directory on a volume makes it one that kernels from before
     /// ADR-0209 refuse to mount.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn mkdir(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.usable(scratch)?;
         let (parent, name) = resolve(&self.entries, path)?;
@@ -1539,7 +1539,7 @@ impl Volume {
     }
 
     /// Remove the file or empty directory at `path` in one transaction.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn remove(&mut self, dev: &mut impl Disk, scratch: &mut [u8], path: &str) -> Result<(), Error> {
         self.usable(scratch)?;
         let (parent, name) = resolve(&self.entries, path)?;
@@ -1564,7 +1564,7 @@ impl Volume {
     /// written, and a replaced file's blocks become free once the change
     /// commits. Power lost before that leaves both paths as they were.
     /// Moving an entry to its own path writes nothing.
-    #[cfg(any(test, wolfos_desktop, feature = "nvme-wolffs-smoke"))]
+    #[cfg(any(test, wolffs_writer))]
     pub fn rename(
         &mut self,
         dev: &mut impl Disk,

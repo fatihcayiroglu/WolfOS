@@ -278,6 +278,15 @@ fn main() {
         println!("cargo::rustc-cfg=wolfos_desktop");
         desktop_apps();
     }
+    // WolfFS's write path: the desktop's volume and the disk proofs that
+    // format and change a volume.
+    println!("cargo::rustc-check-cfg=cfg(wolffs_writer)");
+    if !flavor
+        || env::var_os("CARGO_FEATURE_NVME_WOLFFS_SMOKE").is_some()
+        || env::var_os("CARGO_FEATURE_AHCI_WOLFFS_SMOKE").is_some()
+    {
+        println!("cargo::rustc-cfg=wolffs_writer");
+    }
     if env::var_os("CARGO_FEATURE_AP_RING3_ELF_SMOKE").is_some() {
         // Separate, independently linked secondary-CPU Ring3 guest.
         // Do not silently reuse the BSP's multi-syscall hello workload.
