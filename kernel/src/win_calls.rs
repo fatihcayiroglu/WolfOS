@@ -30,17 +30,25 @@ pub const SYS_WIN_DRAW: u64 = 31;
 pub const SYS_WIN_EVENT: u64 = 32;
 /// `WIN_DESTROY(handle)`.
 pub const SYS_WIN_DESTROY: u64 = 33;
+/// `IMAGE_CREATE(width << 16 | height)`: a handle for a clear image
+/// (ADR-0382) that the program's command lists draw with IMAGE.
+pub const SYS_IMAGE_CREATE: u64 = 34;
+/// `IMAGE_WRITE(handle, pixels, y << 16 | count)`: `count` 0xAARRGGBB
+/// pixels, whole rows, from row `y`. 0.
+pub const SYS_IMAGE_WRITE: u64 = 35;
+/// `IMAGE_DESTROY(handle)`.
+pub const SYS_IMAGE_DESTROY: u64 = 36;
 
 /// Whether `number` is one of these calls.
 pub const fn is_window_call(number: u64) -> bool {
-    matches!(number, SYS_WIN_CREATE..=SYS_WIN_DESTROY)
+    matches!(number, SYS_WIN_CREATE..=SYS_IMAGE_DESTROY)
 }
 
 /// The longest wait one `WIN_EVENT` may ask for, in ticks.
 pub const MAX_WAIT: u64 = 1000;
 /// The longest title, in bytes.
 pub const TITLE_BYTES: usize = 32;
-/// The longest command list, in bytes.
+/// The longest command list, in bytes; also the most one IMAGE_WRITE moves.
 pub const LIST_BYTES: usize = 4096;
 /// One event record.
 pub const EVENT_BYTES: usize = 16;
@@ -79,6 +87,10 @@ pub trait Windows {
     /// The next waiting event, if any.
     fn event(&mut self, pid: u64, handle: u64) -> Result<Option<[u8; EVENT_BYTES]>, Refused>;
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
+    fn image_create(&mut self, pid: u64, width: u32, height: u32) -> Result<u64, Refused>;
+    /// Whole rows of an image from row `y`.
+    fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), Refused>;
+    fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused>;
 }
 
 /// What to do with a call.
@@ -107,6 +119,11 @@ pub fn call(
         SYS_WIN_DRAW => draw(pid, args, memory, windows, list),
         SYS_WIN_EVENT => return event(pid, args, since, now, memory, windows),
         SYS_WIN_DESTROY if args[1] == 0 && args[2] == 0 => windows.destroy(pid, args[0]).map(|()| 0),
+        SYS_IMAGE_CREATE if args[0] >> 32 == 0 && args[1] == 0 && args[2] == 0 => {
+            windows.image_create(pid, (args[0] >> 16) as u32, (args[0] & 0xffff) as u32)
+        }
+        SYS_IMAGE_WRITE => image_write(pid, args, memory, windows, list),
+        SYS_IMAGE_DESTROY if args[1] == 0 && args[2] == 0 => windows.image_destroy(pid, args[0]).map(|()| 0),
         _ => Err(Refused::Invalid),
     };
     Answer::Now(result.unwrap_or_else(Refused::errno))
@@ -146,6 +163,32 @@ fn draw(
         }
     }
     windows.draw(pid, handle, list)
+}
+
+fn image_write(
+    pid: u64,
+    args: [u64; 3],
+    memory: &mut dyn UserMemory,
+    windows: &mut dyn Windows,
+    buffer: &mut [u8],
+) -> Result<u64, Refused> {
+    let [handle, at, place] = args;
+    let (y, count) = ((place >> 16) as u32, (place & 0xffff) as usize);
+    if place >> 32 != 0 || count == 0 || count * 4 > LIST_BYTES || buffer.len() < count * 4 {
+        return Err(Refused::Invalid);
+    }
+    let bytes = &mut buffer[..count * 4];
+    for (n, part) in bytes.chunks_mut(COPY).enumerate() {
+        let Some(from) = at.checked_add((n * COPY) as u64) else { return Ok(EFAULT) };
+        if !memory.read(from, part) {
+            return Ok(EFAULT);
+        }
+    }
+    let mut rows = [0u32; LIST_BYTES / 4];
+    for (pixel, word) in rows.iter_mut().zip(bytes.chunks_exact(4)) {
+        *pixel = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    windows.image_write(pid, handle, y, &rows[..count]).map(|()| 0)
 }
 
 fn event(
@@ -212,6 +255,8 @@ mod tests {
         open: Vec<(u64, u64, Vec<u8>)>,
         drawn: Vec<Vec<u8>>,
         queue: Vec<[u8; EVENT_BYTES]>,
+        /// pid, handle, width, and each write: its first row and pixels.
+        images: Vec<(u64, u64, u32, Vec<(u32, Vec<u32>)>)>,
     }
 
     impl Windows for Desk {
@@ -236,6 +281,26 @@ mod tests {
             self.mine(pid, handle)?;
             self.open.retain(|w| w.1 != handle);
             Ok(())
+        }
+        fn image_create(&mut self, pid: u64, width: u32, height: u32) -> Result<u64, Refused> {
+            if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+                return Err(Refused::Invalid);
+            }
+            self.images.push((pid, 0x200 + self.images.len() as u64, width, Vec::new()));
+            Ok(self.images.last().unwrap().1)
+        }
+        fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), Refused> {
+            let image = self.images.iter_mut().find(|i| i.0 == pid && i.1 == handle).ok_or(Refused::Handle)?;
+            if rows.len() as u32 % image.2 != 0 {
+                return Err(Refused::Invalid);
+            }
+            image.3.push((y, rows.to_vec()));
+            Ok(())
+        }
+        fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), Refused> {
+            let before = self.images.len();
+            self.images.retain(|i| !(i.0 == pid && i.1 == handle));
+            if self.images.len() == before { Err(Refused::Handle) } else { Ok(()) }
         }
     }
 
@@ -276,6 +341,36 @@ mod tests {
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_CREATE, [(10 << 16) | 10, 0x1000, 4], (0, 0)), Answer::Now(EINVAL));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DESTROY, [handle, 0, 0], (0, 0)), Answer::Now(0));
         assert_eq!(run(&mut desk, &mut page, 5, SYS_WIN_DESTROY, [handle, 0, 0], (0, 0)), Answer::Now(EBADF));
+    }
+
+    #[test]
+    fn images_are_made_written_by_whole_rows_and_given_back() {
+        let (mut desk, mut page) = (Desk::default(), Page([0; 4096]));
+        let Answer::Now(image) = run(&mut desk, &mut page, 5, SYS_IMAGE_CREATE, [(4 << 16) | 3, 0, 0], (0, 0)) else {
+            panic!("answered now")
+        };
+        for (i, word) in page.0[..400 * 4].chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&(0xff00_0000 | i as u32).to_le_bytes());
+        }
+        // Two rows from row 1; a long write comes in by parts, whole.
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x1000 + 4, (1 << 16) | 8], (0, 0)), Answer::Now(0));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x1000, 400], (0, 0)), Answer::Now(0));
+        let writes = &desk.images[0].3;
+        assert_eq!(writes[0], (1, (1..9).map(|i| 0xff00_0000 | i).collect()));
+        assert_eq!(writes[1].1.len(), 400);
+        assert_eq!(writes[1].1[399], 0xff00_0000 | 399);
+        // Another process, part of a row, too much, a bad address, bad sizes.
+        assert_eq!(run(&mut desk, &mut page, 6, SYS_IMAGE_WRITE, [image, 0x1000, 4], (0, 0)), Answer::Now(EBADF));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x1000, 3], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x1000, 1025], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x1000, 0], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_WRITE, [image, 0x9000, 4], (0, 0)), Answer::Now(EFAULT));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_CREATE, [(0 << 16) | 3, 0, 0], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_CREATE, [1 << 32, 0, 0], (0, 0)), Answer::Now(EINVAL));
+        assert_eq!(run(&mut desk, &mut page, 6, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(EBADF));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(0));
+        assert_eq!(run(&mut desk, &mut page, 5, SYS_IMAGE_DESTROY, [image, 0, 0], (0, 0)), Answer::Now(EBADF));
+        assert!(is_window_call(SYS_IMAGE_CREATE) && is_window_call(SYS_IMAGE_DESTROY) && !is_window_call(37));
     }
 
     #[test]

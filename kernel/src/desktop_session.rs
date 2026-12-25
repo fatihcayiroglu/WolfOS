@@ -176,6 +176,15 @@ impl win_calls::Windows for DeskWindows<'_, '_> {
     fn destroy(&mut self, pid: u64, handle: u64) -> Result<(), win_calls::Refused> {
         self.0.program_destroy(pid, handle).map_err(refused)
     }
+    fn image_create(&mut self, pid: u64, width: u32, height: u32) -> Result<u64, win_calls::Refused> {
+        self.0.image_create(pid, width, height).map_err(refused)
+    }
+    fn image_write(&mut self, pid: u64, handle: u64, y: u32, rows: &[u32]) -> Result<(), win_calls::Refused> {
+        self.0.image_write(pid, handle, y, rows).map_err(refused)
+    }
+    fn image_destroy(&mut self, pid: u64, handle: u64) -> Result<(), win_calls::Refused> {
+        self.0.image_destroy(pid, handle).map_err(refused)
+    }
 }
 
 fn refused(error: desk::ProgramError) -> win_calls::Refused {
@@ -186,6 +195,8 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
         // The window was found, so WolfGPU refusing its surface means the
         // process holds as much as it may.
         desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
+        desk::ProgramError::NoImage => win_calls::Refused::Handle,
+        desk::ProgramError::ImageSize => win_calls::Refused::Invalid,
         desk::ProgramError::Gpu(_) | desk::ProgramError::Desk => win_calls::Refused::Desk,
     }
 }
@@ -447,6 +458,7 @@ struct Buffers {
     program_frames: [[u32; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
     /// The depth buffer programs' lists draw with (ADR-0359).
     program_depth: [u16; desk::PROGRAM_PIXELS],
+    program_images: [u32; desk::IMAGES * desk::IMAGE_PIXELS],
 }
 
 /// WolfTerminal's window, opened in place (ADR-0333).
@@ -490,6 +502,7 @@ static mut BUFFERS: Buffers = Buffers {
     programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
     program_depth: [0; desk::PROGRAM_PIXELS],
+    program_images: [0; desk::IMAGES * desk::IMAGE_PIXELS],
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -774,6 +787,7 @@ pub fn run(boot: Boot) -> ! {
         programs: buffers.programs.each_mut().map(|p| &mut p[..]),
         program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
         program_depth: &mut buffers.program_depth,
+        program_images: &mut buffers.program_images,
     };
     let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {

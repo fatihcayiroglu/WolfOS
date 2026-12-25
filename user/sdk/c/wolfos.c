@@ -415,3 +415,10 @@ void gfx_view(struct gfx_list *l, int cx, int cy, int focal) {
 void gfx_raster(struct gfx_list *l, int flags) {
     if (room(l, 2)) op(l, 14), op(l, (u8)flags);
 }
+void gfx_image(struct gfx_list *l, i64 image, int sx, int sy, int w, int h, int x, int y) {
+    u32 id = (u32)image;
+    if (!room(l, 17)) return;
+    op(l, 15);
+    bytes(l, &id, 4);
+    s16(l, sx), s16(l, sy), s16(l, w), s16(l, h), s16(l, x), s16(l, y);
+}
