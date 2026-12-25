@@ -21,9 +21,7 @@ mod boot_image_check;
 #[cfg(test)]
 #[path = "boot_slots.rs"]
 mod boot_slots;
-// Included for its types; this crate does not use all of it.
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "boot_volume.rs"]
 mod boot_volume;
 #[cfg(test)]

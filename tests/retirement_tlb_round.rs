@@ -1,11 +1,6 @@
 //! Host-only contract tests of the exact kernel retirement/barrier modules.
 //! No synthetic ack is evidence that any physical CPU executed INVLPG.
-#[path = "../kernel/src/address_space_retirement.rs"]
-mod address_space_retirement;
-#[path = "../kernel/src/tlb_shootdown.rs"]
-mod tlb_shootdown;
-#[path = "../kernel/src/retirement_tlb_round.rs"]
-mod retirement_tlb_round;
+use crate::{address_space_retirement, tlb_shootdown, retirement_tlb_round};
 
 use address_space_retirement::{RetirementGate, Phase as RetirementPhase};
 use retirement_tlb_round::{begin_retirement_shootdown, Error};

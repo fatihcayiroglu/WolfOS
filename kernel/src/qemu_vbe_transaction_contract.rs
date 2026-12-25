@@ -4,6 +4,8 @@
 
 use crate::qemu_dispi_contract::DispiObservation;
 
+// Only the enable transaction selects it; the host checks do not.
+#[cfg(feature = "qemu-stdvga-enable-tx-smoke")]
 pub const ENABLE_INDEX: u16 = 4;
 pub const INITIAL_ENABLE: u16 = 0x0041;
 pub const TRANSIENT_ENABLE: u16 = 0x00c1;

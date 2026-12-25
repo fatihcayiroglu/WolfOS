@@ -869,6 +869,8 @@ pub(super) fn function_removal(
 }
 
 /// What the removal check would read at a port, for boot diagnostics.
+/// Only the kernel's PCI reader, which the host checks do not build, asks.
+#[cfg(not(test))]
 pub(super) fn port_slot_evidence(
     config: &impl PciConfigRead,
     segment: u16,
@@ -1207,8 +1209,9 @@ fn function_quiet(config: &impl PciConfigRead, segment: u16, bus: u8, device: u8
     bus_master_state(config, segment, bus, device, function) == BusMasterState::Disabled
 }
 
-/// A port's slot registers as [`slot_capability`] finds them.
-#[cfg(any(test, feature = "pcie-hotplug-smoke"))]
+/// A port's slot registers as [`slot_capability`] finds them, for the
+/// hot-plug smoke's PCI reader.
+#[cfg(feature = "pcie-hotplug-smoke")]
 pub(super) fn port_slot_capability(
     config: &impl PciConfigRead,
     segment: u16,

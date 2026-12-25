@@ -25,7 +25,6 @@ mod boot_image_check;
 #[path = "boot_slots.rs"]
 mod boot_slots;
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "boot_volume.rs"]
 mod boot_volume;
 

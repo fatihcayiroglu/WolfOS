@@ -1,9 +1,6 @@
 //! Host integration proof of real four-level page-table user copy + PID VFS.
 //! Keep these tests inside 'make test' before enabling a new CPL3 QEMU gate.
-#[path = "../kernel/src/user_copy.rs"]
-mod user_copy;
-#[path = "../kernel/src/user_file_io.rs"]
-mod user_file_io;
+use crate::{user_copy, user_file_io};
 
 use user_file_io::*;
 use wolfos_model::vfs::{Mode, Vfs};
@@ -127,7 +124,7 @@ fn path_fault_or_traversal_never_opens_descriptor() {
     assert_eq!(fs.open_count(), 0);
 }
 #[test]
-fn Vfs_is_not_exposed_as_readwrite_to_user_processes() {
+fn vfs_is_not_exposed_as_readwrite_to_user_processes() {
     let (mut fs, guest) = fixture();
     let fd = open(&mut fs, &guest, 2);
     assert!(fd > 0);

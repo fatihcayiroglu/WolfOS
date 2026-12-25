@@ -39,9 +39,14 @@
 /// Register select and data window offsets in the I/O APIC page
 /// (QEMU `IOAPIC_IOREGSEL` 0x00 / `IOAPIC_IOWIN` 0x10; Linux
 /// `struct io_apic`: `index` at 0x00, `data` after three unused words).
+/// These three are for the kernel's own register access, which the host
+/// checks do not build.
+#[cfg(not(test))]
 pub const IOAPIC_IOREGSEL: usize = 0x00;
+#[cfg(not(test))]
 pub const IOAPIC_IOWIN: usize = 0x10;
 /// Version register index (QEMU `IOAPIC_REG_VER`; Linux `reg_01`).
+#[cfg(not(test))]
 pub const IOAPIC_REG_VERSION: u32 = 0x01;
 #[path = "ioapic_register_geometry.rs"]
 mod register_geometry;

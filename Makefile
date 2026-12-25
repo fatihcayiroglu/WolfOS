@@ -1328,12 +1328,8 @@ test:
 	$(OUT)/framebuffer_text_tests
 	rustc --edition=2024 --test tests/framebuffer_console.rs -o $(OUT)/framebuffer_console_tests
 	$(OUT)/framebuffer_console_tests
-	rustc --edition=2024 --test tests/graphical_line_editor.rs -o $(OUT)/graphical_line_editor_tests
-	$(OUT)/graphical_line_editor_tests
-	rustc --edition=2024 --test tests/graphical_diagnostics.rs -o $(OUT)/graphical_diagnostics_tests
-	$(OUT)/graphical_diagnostics_tests
-	rustc --edition=2024 --test tests/serial_shell.rs -o $(OUT)/serial_shell_tests
-	$(OUT)/serial_shell_tests
+	rustc --edition=2024 --test tests/shell_host.rs -o $(OUT)/shell_host_tests
+	$(OUT)/shell_host_tests
 	python3 -m unittest discover -s tests -v
 	python3 -m unittest discover -s scripts -p test_compiler_warning_audit.py -v
 	python3 -m unittest discover -s scripts -p test_qemu_amdvi_smoke.py -v
@@ -1417,18 +1413,12 @@ test:
 	$(OUT)/pmm_bitmap_scan_tests
 	rustc --edition=2024 --test kernel/src/pmm_layout.rs -o $(OUT)/pmm_layout_tests
 	rustc --edition=2024 --test kernel/src/cpu_identity.rs -o $(OUT)/cpu_identity_tests
-	rustc --edition=2024 --test tests/pmm_frame_batch.rs -o $(OUT)/pmm_frame_batch_tests
-	$(OUT)/pmm_frame_batch_tests
 	rustc --edition=2024 --test kernel/src/address_space_retirement.rs -o $(OUT)/address_space_retirement_tests
 	$(OUT)/address_space_retirement_tests
 	rustc --edition=2024 --test kernel/src/tlb_shootdown.rs -o $(OUT)/tlb_shootdown_tests
 	$(OUT)/tlb_shootdown_tests
-	rustc --edition=2024 --test tests/retirement_tlb_round.rs -o $(OUT)/retirement_tlb_round_tests
-	$(OUT)/retirement_tlb_round_tests
 	rustc --edition=2024 --test kernel/src/saved_context_retirement.rs -o $(OUT)/saved_context_retirement_tests
 	$(OUT)/saved_context_retirement_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/active_address_space.rs -o $(OUT)/active_address_space_tests
-	$(OUT)/active_address_space_tests
 	rustc --edition=2024 --test kernel/src/acpi_layout.rs -o $(OUT)/acpi_layout_tests
 	$(OUT)/acpi_layout_tests
 	rustc --edition=2024 --test kernel/src/acpi_tables.rs -o $(OUT)/acpi_tables_tests
@@ -1509,21 +1499,11 @@ test:
 	# Host Rust tests use a REAL standalone independently linked ELF64 file.
 	as --64 -o $(OUT)/wolfos-user-hello.o user/hello.S
 	ld -m elf_x86_64 -nostdlib -static -T user/hello.ld -o $(OUT)/wolfos-user-hello.elf $(OUT)/wolfos-user-hello.o
-	rustc --edition=2024 --test tests/elf_user_app.rs -o $(OUT)/elf_user_app_tests
-	$(OUT)/elf_user_app_tests
 	rustc --edition=2024 --test kernel/src/elf64_preflight.rs -o $(OUT)/elf64_preflight_tests
 	$(OUT)/elf64_preflight_tests
-	rustc --edition=2024 --test tests/user_elf_launch_layout.rs -o $(OUT)/user_elf_launch_layout_tests
-	$(OUT)/user_elf_launch_layout_tests
-	rustc --edition=2024 --test tests/user_elf_page_tables.rs -o $(OUT)/user_elf_page_tables_tests
-	$(OUT)/user_elf_page_tables_tests
 	rustc --edition=2024 --target x86_64-unknown-none --crate-type lib --cfg wolfos_contract --crate-name wolfos_launch_contract tests/elf_launch_transaction_no_std.rs -o $(OUT)/libwolfos_launch_contract.rlib
-	rustc --edition=2024 --test tests/elf_launch_transaction.rs -o $(OUT)/elf_launch_transaction_tests
-	$(OUT)/elf_launch_transaction_tests
-	rustc --edition=2024 --test tests/user_vm_layout.rs -o $(OUT)/user_vm_layout_tests
-	$(OUT)/user_vm_layout_tests
-	rustc --edition=2024 --test tests/user_vm_two_pt.rs -o $(OUT)/user_vm_two_pt_tests
-	$(OUT)/user_vm_two_pt_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/launch_host.rs -o $(OUT)/launch_host_tests
+	$(OUT)/launch_host_tests
 	rustc --edition=2024 --test kernel/src/kernel_half_shadow.rs -o $(OUT)/kernel_half_shadow_tests
 	$(OUT)/kernel_half_shadow_tests
 	rustc --edition=2024 --test kernel/src/user_ring_entry.rs -o $(OUT)/user_ring_entry_tests
@@ -1578,14 +1558,10 @@ test:
 	$(OUT)/wolfshader_tests
 	rustc --edition=2024 --test tests/wolfshader_wolfir_contract.rs -o $(OUT)/wolfshader_wolfir_contract_tests
 	$(OUT)/wolfshader_wolfir_contract_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/user_file_io_contract.rs -o $(OUT)/user_file_io_contract_tests
-	$(OUT)/user_file_io_contract_tests
-	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/data_file_io_contract.rs -o $(OUT)/data_file_io_contract_tests
-	$(OUT)/data_file_io_contract_tests
+	rustc --edition=2024 --test --extern wolfos_model=$(OUT)/libwolfos_model.rlib tests/file_io_host.rs -o $(OUT)/file_io_host_tests
+	$(OUT)/file_io_host_tests
 	rustc --edition=2024 --test kernel/src/user_syscall_abi.rs -o $(OUT)/user_syscall_abi_tests
 	$(OUT)/user_syscall_abi_tests
-	rustc --edition=2024 --test tests/elf64_page_image.rs -o $(OUT)/elf64_page_image_tests
-	$(OUT)/elf64_page_image_tests
 	rustc --edition=2024 --test kernel/src/preempt_depth.rs -o $(OUT)/preempt_depth_tests
 	$(OUT)/preempt_depth_tests
 	rustc --edition=2024 --test kernel/src/fx_state.rs -o $(OUT)/fx_state_tests

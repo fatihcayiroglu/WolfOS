@@ -2816,6 +2816,24 @@ mod tests {
     }
 
     #[test]
+    fn entries_list_the_whole_tree_and_each_names_its_directory() {
+        let (_, volume, _) = tree(48);
+        let mut buf = [0u8; PATH_BYTES];
+        let mut seen = Vec::new();
+        for entry in volume.entries() {
+            let path = volume.path(&entry, &mut buf).unwrap().to_string();
+            let directory = match path.rsplit_once('/') {
+                Some((dir, _)) => volume.find(dir).unwrap().id().unwrap(),
+                None => 0,
+            };
+            assert_eq!(entry.parent(), directory, "{path}");
+            seen.push(path);
+        }
+        seen.sort();
+        assert_eq!(seen, ["docs", "docs/old", "docs/old/plan", "docs/plan", "top"]);
+    }
+
+    #[test]
     fn directories_hold_files_by_path_and_survive_a_mount() {
         let (mut dev, volume, mut scratch) = tree(48);
         assert_eq!(

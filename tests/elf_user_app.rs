@@ -1,10 +1,7 @@
 //! Host negative ELF64 acceptance tests against the INDEPENDENT output
 //! assembled from user/hello.S and user/hello.ld. No fake ELF header; runs
 //! the actual existing kernel's strict preflight and page materializer.
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
+use crate::{elf64_preflight, elf64_page_image};
 
 fn artifact() -> Vec<u8> {
     std::fs::read("out/wolfos-user-hello.elf")

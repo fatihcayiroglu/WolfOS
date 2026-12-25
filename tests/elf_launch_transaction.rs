@@ -1,26 +1,5 @@
 //! Observe the actual preparation owner and backend calls, not hardware CPUs.
-#[path = "../kernel/src/active_address_space.rs"]
-mod active_address_space;
-#[path = "../kernel/src/address_space_retirement.rs"]
-mod address_space_retirement;
-#[path = "../kernel/src/tlb_shootdown.rs"]
-mod tlb_shootdown;
-#[path = "../kernel/src/retirement_tlb_round.rs"]
-mod retirement_tlb_round;
-#[path = "../kernel/src/elf64_page_image.rs"]
-mod elf64_page_image;
-#[path = "../kernel/src/elf64_preflight.rs"]
-mod elf64_preflight;
-#[path = "../kernel/src/elf_launch_transaction.rs"]
-mod elf_launch_transaction;
-#[path = "../kernel/src/pmm_frame_batch.rs"]
-mod pmm_frame_batch;
-#[path = "../kernel/src/saved_context_retirement.rs"]
-mod saved_context_retirement;
-#[path = "../kernel/src/user_elf_launch_layout.rs"]
-mod user_elf_launch_layout;
-#[path = "../kernel/src/user_elf_page_tables.rs"]
-mod user_elf_page_tables;
+use crate::{active_address_space, address_space_retirement, elf_launch_transaction, pmm_frame_batch, user_elf_page_tables};
 
 use elf_launch_transaction::{ElfLaunch, PayloadReady, ReserveError, Reserved, TablesReady};
 use pmm_frame_batch::{AcquireError, FrameSource, ReleaseReport};
