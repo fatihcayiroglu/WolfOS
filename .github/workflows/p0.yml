@@ -365,6 +365,8 @@ jobs:
         run: make nvme-iommu-smoke
       - name: AHCI driver behind the same VT-d proof; DMA to unmapped RAM and to a revoked buffer refused with the HBA's source-id
         run: make ahci-iommu-smoke
+      - name: AHCI driver through injected faults; a media error refused and recovered, a held read timed out and the HBA reset
+        run: make ahci-fault-smoke
       - name: VT-d interrupt remapping steers, retargets and refuses an EDU MSI with source-id, not-present and index faults (1 and 4 vCPUs)
         run: make vtd-ir-smoke
       - name: Native xHCI driver core resets QEMU's USB controller, wraps its command and event rings, enables and disables a slot, and resets two USB 2 ports with Port Status Change events

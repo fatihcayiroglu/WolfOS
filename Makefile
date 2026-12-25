@@ -175,6 +175,8 @@ else ifeq ($(FLAVOR),ahci-wolffs)
 FEATURES := --features ahci-wolffs-smoke
 else ifeq ($(FLAVOR),ahci-iommu)
 FEATURES := --features ahci-iommu-smoke
+else ifeq ($(FLAVOR),ahci-fault)
+FEATURES := --features ahci-fault-smoke
 else ifeq ($(FLAVOR),usb-desktop-terminal)
 FEATURES := --features usb-desktop-terminal-smoke
 else ifeq ($(FLAVOR),usb-desktop-pointer)
@@ -339,7 +341,7 @@ else
 $(error FLAVOR must be normal or smoke)
 endif
 
-.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke ap-steal-smoke ap-sched-smoke hpet-ap-timer-smoke nvme-driver-smoke nvme-msix-ap-smoke nvme-boot-volume-smoke nvme-wolffs-smoke nvme-iommu-smoke vtd-ir-smoke xhci-smoke xhci-storage-smoke ahci-driver-smoke ahci-wolffs-smoke ahci-iommu-smoke virtio-net-smoke virtio-net-msix-smoke
+.PHONY: serial-shell-smoke run-shell tlb-shootdown-hardware-smoke all iso kernel run run-graphics run-uefi smoke exception-smoke paging-fault-smoke hhdm-alias-fault-smoke topology-smoke timer-smoke apic-timer-smoke apic-calibration-smoke apic-preempt-smoke ap-ipi-smoke ap-local-timer-smoke ap-smp-preempt-smoke ap-remote-work-smoke ap-handoff-smoke ap-stack-migrate-smoke ap-irq-migrate-smoke ap-runqueue-smoke elf64-preflight-smoke user-vm-shadow-smoke user-ring-prep-smoke user-ring3-smoke user-ring3-isolation-smoke user-syscall-smoke user-elf-run-smoke user-elf-one-load-run-smoke user-elf-two-pt-run-smoke user-elf-three-load-run-smoke user-exit-status-smoke user-invalid-opcode-retire-smoke user-page-fault-retire-smoke user-process-fault-recovery-smoke user-process-smoke user-ramfs-smoke user-vfs-smoke user-copy-smoke user-file-io-smoke process-table-smoke user-context-smoke kernel-stack-lease-smoke kernel-stack-guard-smoke kernel-stack-guard-fault-smoke kernel-stack-guard-upper-fault-smoke ap-stack-guard-overflow-smoke bsp-stack-guard-overflow-smoke bsp-ist-guard-overflow-smoke ap-ist-guard-overflow-smoke high-half-stack-arena-smoke high-half-stack-arena-lower-fault-smoke high-half-stack-arena-upper-fault-smoke user-fx-smoke p2-handoff-preflight-smoke p3-ring3-event-wait-hardware-smoke p3-ring3-irq-event-wake-smoke p2-ring3-yield-smoke p2-ring3-irq-ready-smoke p2-ring3-timer-observe-smoke p2-ring3-timer-preempt-smoke p2-ring3-timer-nonyield-smoke p3-ring3-four-elf-preflight-smoke p3-ring3-four-live-smoke check clean test doctor ioapic-irq-smoke ioapic-ap-irq-smoke msix-affinity-smoke edu-msi-smoke ap-steal-smoke ap-sched-smoke hpet-ap-timer-smoke nvme-driver-smoke nvme-msix-ap-smoke nvme-boot-volume-smoke nvme-wolffs-smoke nvme-iommu-smoke vtd-ir-smoke xhci-smoke xhci-storage-smoke ahci-driver-smoke ahci-wolffs-smoke ahci-iommu-smoke ahci-fault-smoke virtio-net-smoke virtio-net-msix-smoke
 all: iso
 
 limine/limine:
@@ -907,6 +909,11 @@ ahci-driver-smoke:
 	$(MAKE) iso FLAVOR=ahci-driver
 	python3 scripts/ahci_driver_smoke.py $(OUT)/wolfos-ahci-driver.iso
 
+# ADR-0397: the AHCI driver's error paths, with faults the host injects.
+ahci-fault-smoke:
+	$(MAKE) iso FLAVOR=ahci-fault
+	PYTHONPATH=scripts python3 scripts/ahci_fault_smoke.py $(OUT)/wolfos-ahci-fault.iso
+
 # ADR-0395: the same AHCI driver behind a VT-d domain.
 ahci-iommu-smoke:
 	$(MAKE) iso FLAVOR=ahci-iommu
@@ -1451,6 +1458,7 @@ test:
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_qemu_nvme_wolffs_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_nvme_iommu_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ahci_iommu_smoke.py' -v
+	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_ahci_fault_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_vtd_ir_smoke.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_driver_admission_evidence.py' -v
 	PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_edu_msi_smoke.py' -v

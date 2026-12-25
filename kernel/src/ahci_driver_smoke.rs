@@ -32,14 +32,14 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 use limine::memmap::Entry;
 
 use crate::ahci_layout::{self as layout, Capabilities, Identity};
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 use crate::ioapic_probe::{map_device_page, unmap_device_page};
 use crate::pci::{PciAddress, config_read_u32};
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 use crate::pci::{self, config_snapshot};
 use crate::qemu_pci_write::config_write_u16;
 use crate::{pmm, serial};
@@ -67,7 +67,7 @@ const SECTOR: usize = layout::SECTOR_BYTES as usize;
 #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
 const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / SECTOR) as u16;
 const BATCH: u32 = 4;
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
 const TAG_FIRST: &[u8; 16] = b"WOLFOS-AHCI-HEAD";
 #[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-iommu-smoke"))]
 const TAG_LAST: &[u8; 16] = b"WOLFOS-AHCI-TAIL";
@@ -83,7 +83,7 @@ const DATA_B: usize = 4;
 const DATA_C: usize = 5;
 pub(crate) const FRAMES: usize = 6;
 
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 fn fail(reason: &str) -> bool {
     serial::write_fmt(format_args!("WOLFOS_AHCI_ERROR reason={}\n", reason));
     false
@@ -333,6 +333,20 @@ pub(crate) struct Found {
     pub(crate) identity: Identity,
 }
 
+/// AHCI mode, then an HBA reset (AHCI 10.4.3), which stops every port and
+/// drops every command the HBA held; interrupts stay off.
+fn reset_hba() -> Result<(), &'static str> {
+    write32(layout::REG_GHC, layout::GHC_AE);
+    write32(layout::REG_GHC, layout::GHC_AE | layout::GHC_HR);
+    wait(layout::REG_GHC, |v| v & layout::GHC_HR == 0).map_err(|_| "hba_reset_timeout")?;
+    write32(layout::REG_GHC, layout::GHC_AE);
+    if read32(layout::REG_GHC) & (layout::GHC_AE | layout::GHC_IE) != layout::GHC_AE {
+        return Err("ahci_mode_not_set");
+    }
+    write32(layout::REG_IS, u32::MAX);
+    Ok(())
+}
+
 /// Set AHCI mode, reset the HBA, find the one SATA disk, start its port and
 /// identify it; run `body` on it; stop the port whatever `body` reached.
 fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, &'static str>) -> Result<(Found, T, u32), &'static str> {
@@ -343,15 +357,7 @@ fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, 
     if read32(layout::REG_CAP) & layout::CAP_SSS != 0 {
         return Err("staggered_spin_up");
     }
-    // AHCI mode, then an HBA reset (AHCI 10.4.3), which stops every port.
-    write32(layout::REG_GHC, layout::GHC_AE);
-    write32(layout::REG_GHC, layout::GHC_AE | layout::GHC_HR);
-    wait(layout::REG_GHC, |v| v & layout::GHC_HR == 0).map_err(|_| "hba_reset_timeout")?;
-    write32(layout::REG_GHC, layout::GHC_AE);
-    if read32(layout::REG_GHC) & (layout::GHC_AE | layout::GHC_IE) != layout::GHC_AE {
-        return Err("ahci_mode_not_set");
-    }
-    write32(layout::REG_IS, u32::MAX);
+    reset_hba()?;
     let version = read32(layout::REG_VS);
     let implemented = read32(layout::REG_PI);
 
@@ -415,7 +421,7 @@ pub(crate) fn text<'a>(field: &'a [u8]) -> &'a str {
 /// and how many commands ran, or None after printing why.
 ///
 /// BSP only, interrupts disabled, after the APs park.
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-fault-smoke"))]
 pub(crate) fn session<T>(
     hhdm: u64,
     entries: &[&Entry],
@@ -771,4 +777,140 @@ pub(crate) mod translated {
             read_write,
         ));
     }
+}
+
+/// The driver's error paths, driven by faults the host injects into the
+/// disk (ADR-0397): a sector whose every read fails, and a read the host
+/// holds back until the driver has given up on it.
+#[cfg(feature = "ahci-fault-smoke")]
+mod faults {
+    use super::{DATA_A, DATA_C, IDENTIFY, MARK, Port, Refusal, SECTOR, TAG_FIRST, layout, read32, receive, reset_hba, wait, write32};
+    use crate::ahci_layout::Identity;
+    use crate::serial;
+    use wolfos_model::disk_pattern;
+
+    /// The sector the host's rule fails every read of.
+    pub(super) const MEDIA_LBA: u64 = 1024;
+    /// Spins the driver waits for a held-back command to land after the
+    /// host lets it go, before resetting the HBA.
+    const SETTLE_SPINS: u32 = 50_000_000;
+
+    pub(super) struct Faulted {
+        pub(super) media: Refusal,
+        pub(super) timeout: Refusal,
+        /// The command engine stopped when the driver gave up.
+        pub(super) stopped: bool,
+        /// The held-back read reached the buffer after the driver gave up.
+        pub(super) late_dma: bool,
+        pub(super) reads_after: u32,
+    }
+
+    /// Say where the driver is and wait for the host's byte.
+    fn ack(stage: &str, byte: u8) -> Result<(), &'static str> {
+        serial::write_fmt(format_args!("WOLFOS_AHCI_FAULT stage={stage}\n"));
+        for _ in 0..1_000_000_000u32 {
+            if let Some(got) = serial::read_byte_nonblocking() {
+                return if got == byte { Ok(()) } else { Err("unexpected_host_ack") };
+            }
+            core::hint::spin_loop();
+        }
+        Err("host_ack_timeout")
+    }
+
+    /// The first sector, which the host patterned, read into DATA_A.
+    fn good_read(p: &mut Port, reason: &'static str) -> Result<(), &'static str> {
+        p.frames.page(DATA_A).fill(MARK);
+        p.require(0, layout::ATA_READ_DMA_EXT, 0, 1, Some((DATA_A, 0)), reason)?;
+        let mut expected = [0u8; 4096];
+        disk_pattern::fill(TAG_FIRST, 0, &mut expected);
+        if p.frames.page(DATA_A)[..SECTOR] != expected[..SECTOR] {
+            return Err("read_after_recovery_mismatch");
+        }
+        Ok(())
+    }
+
+    /// Stop the port after a device error and start it again (AHCI
+    /// 6.2.2.1).
+    fn restart(p: &mut Port) -> Result<(), &'static str> {
+        p.stop()?;
+        write32(p.register(layout::PX_CMD), read32(p.register(layout::PX_CMD)) | layout::CMD_FRE);
+        p.start()
+    }
+
+    pub(super) fn exercise(p: &mut Port, _identity: &Identity) -> Result<Faulted, &'static str> {
+        // A media error: the device reports it, nothing moves, and the
+        // port is recovered for the next command.
+        p.frames.page(DATA_C).fill(MARK);
+        let media = match p.one(0, layout::ATA_READ_DMA_EXT, MEDIA_LBA, 1, Some((DATA_C, 0))) {
+            Ok(()) => return Err("media_error_not_reported"),
+            Err(refusal) => refusal,
+        };
+        let (status, _) = layout::task_file(media.tfd);
+        if media.is & layout::IS_TFES == 0 || status & layout::STS_ERR == 0 {
+            return Err("media_error_not_a_device_error");
+        }
+        if p.frames.page(DATA_C).iter().any(|&b| b != MARK) {
+            return Err("media_error_moved_data");
+        }
+        restart(p)?;
+        good_read(p, "read_after_media_error_failed")?;
+
+        // A command that never completes: the host holds the read back.
+        // The driver gives up, stops the command engine, and must not
+        // touch the buffer until the HBA is reset.
+        ack("hold", b'H')?;
+        p.frames.page(DATA_A).fill(MARK);
+        let timeout = match p.one(0, layout::ATA_READ_DMA_EXT, 0, 1, Some((DATA_A, 0))) {
+            Ok(()) => return Err("held_read_completed"),
+            Err(refusal) => refusal,
+        };
+        if timeout.is & layout::IS_FATAL != 0 {
+            return Err("held_read_reported_an_error");
+        }
+        let stopped = read32(p.register(layout::PX_CMD)) & layout::CMD_CR == 0;
+        ack("timed_out", b'L')?;
+        // The host has let the read go. Whatever it does now lands in a
+        // buffer the driver has not reused.
+        for _ in 0..SETTLE_SPINS {
+            core::hint::spin_loop();
+        }
+        let late_dma = p.frames.page(DATA_A).iter().any(|&b| b != MARK);
+        // Recovery: reset the HBA, bring the port up again, identify the
+        // disk and read from it.
+        reset_hba()?;
+        wait(p.register(layout::PX_SSTS), layout::link_up).map_err(|_| "link_down_after_reset")?;
+        receive(p.port, p.frames, layout::capabilities(read32(layout::REG_CAP)).wide)?;
+        p.start()?;
+        p.require(0, layout::ATA_IDENTIFY, 0, 0, Some((IDENTIFY, 0)), "identify_after_reset_failed")?;
+        layout::identify(&p.frames.page(IDENTIFY)[..SECTOR]).map_err(|_| "identify_after_reset_unusable")?;
+        let mut reads_after = 0;
+        for _ in 0..4 {
+            good_read(p, "read_after_reset_failed")?;
+            reads_after += 1;
+        }
+        Ok(Faulted { media, timeout, stopped, late_dma, reads_after })
+    }
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+#[cfg(feature = "ahci-fault-smoke")]
+pub fn verify_faults(hhdm: u64, entries: &[&Entry]) -> bool {
+    let Some((_, done, commands)) = session(hhdm, entries, faults::exercise) else {
+        return false;
+    };
+    let (media_status, media_error) = layout::task_file(done.media.tfd);
+    serial::write_fmt(format_args!(
+        "WOLFOS_AHCI_FAULT_OK media_lba={} media_status={:#04x} media_error={:#04x} media_moved={} recovered=1 timeout_is={:#010x} timeout_tfd={:#06x} engine_stopped={} late_dma={} reset=1 identify_again=1 reads_after={} commands={} bus_master_left=0 frames_returned=1 unmapped=1\n",
+        faults::MEDIA_LBA,
+        media_status,
+        media_error,
+        done.media.moved,
+        done.timeout.is,
+        done.timeout.tfd,
+        u8::from(done.stopped),
+        u8::from(done.late_dma),
+        done.reads_after,
+        commands,
+    ));
+    true
 }

@@ -394,7 +394,7 @@ mod edu_msi_smoke;
 // Pure decoding library: each flavor uses only its own capability kind.
 #[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-msix-ap-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-msix-smoke"))]
 mod msi_layout;
-#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "edu-msi-smoke", feature = "msix-affinity-smoke", feature = "nvme-driver-smoke", feature = "nvme-msix-ap-smoke", feature = "nvme-boot-volume-smoke", feature = "nvme-wolffs-smoke", feature = "nvme-iommu-smoke", feature = "vtd-ir-smoke", feature = "xhci-smoke", feature = "virtio-net-smoke", feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
 mod qemu_pci_write;
 #[cfg(all(
     feature = "virtio-net-smoke",
@@ -591,10 +591,14 @@ compile_error!("xhci-smoke must be built without the IOMMU proofs: its rings liv
     any(feature = "edu-msi-smoke", feature = "ioapic-irq-smoke", feature = "ps2-graphics-ioapic-smoke", feature = "vtd-ir-smoke")
 ))]
 compile_error!("xhci-smoke must be built without the other BSP interrupt proofs: it owns the spurious vector and the BSP xAPIC slot");
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
 mod ahci_layout;
-#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke"))]
+#[cfg(any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke", feature = "ahci-fault-smoke"))]
 mod ahci_driver_smoke;
+// The AHCI fault proof drives the driver's error paths with faults the
+// host injects; it owns the AHCI function as the driver proof does.
+#[cfg(all(feature = "ahci-fault-smoke", any(feature = "ahci-driver-smoke", feature = "ahci-wolffs-smoke", feature = "ahci-iommu-smoke")))]
+compile_error!("ahci-fault-smoke must be built without the other AHCI proofs: each owns the AHCI function and its disk");
 #[cfg(feature = "ahci-iommu-smoke")]
 mod ahci_iommu_smoke;
 #[cfg(feature = "ahci-wolffs-smoke")]
@@ -2139,6 +2143,11 @@ extern "C" fn kmain_on_guarded_stack(report_word: u64) -> ! {
     #[cfg(feature = "ahci-driver-smoke")]
     if !ahci_driver_smoke::verify(hhdm.offset, entries) {
         serial::write_line("WOLFOS_AHCI_TEST_FAILED");
+        halt_forever();
+    }
+    #[cfg(feature = "ahci-fault-smoke")]
+    if !ahci_driver_smoke::verify_faults(hhdm.offset, entries) {
+        serial::write_line("WOLFOS_AHCI_FAULT_TEST_FAILED");
         halt_forever();
     }
     #[cfg(feature = "ahci-wolffs-smoke")]

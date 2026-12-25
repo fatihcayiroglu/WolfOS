@@ -25,6 +25,8 @@ unsafe fn port_in(port: u16) -> u8 {
     feature = "qemu-virtio-gpu-scanout-live-smoke",
     feature = "qemu-virtio-gpu-dual-head-smoke",
     feature = "user-surface-writer-display-smoke",
+    // The AHCI fault proof waits for the host to hold and release a read.
+    feature = "ahci-fault-smoke",
 ))]
 pub fn read_byte_nonblocking() -> Option<u8> {
     // SAFETY: COM1 line-status register advertises a ready receiver byte.
