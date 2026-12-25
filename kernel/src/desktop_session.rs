@@ -19,6 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
+use wolfos_model::wolfgpu;
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -182,7 +183,10 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
         desk::ProgramError::Window(app_windows::Fail::Handle) => win_calls::Refused::Handle,
         desk::ProgramError::Window(app_windows::Fail::Full) => win_calls::Refused::Full,
         desk::ProgramError::Window(_) | desk::ProgramError::List(_) => win_calls::Refused::Invalid,
-        desk::ProgramError::Desk => win_calls::Refused::Desk,
+        // The window was found, so WolfGPU refusing its surface means the
+        // process holds as much as it may.
+        desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
+        desk::ProgramError::Gpu(_) | desk::ProgramError::Desk => win_calls::Refused::Desk,
     }
 }
 

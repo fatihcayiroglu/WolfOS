@@ -186,6 +186,11 @@ impl AppWindows {
         }
     }
 
+    /// The process that owns the window in `slot`.
+    pub fn owner(&self, slot: usize) -> Option<u64> {
+        self.slots.get(slot)?.as_ref().map(|r| r.pid)
+    }
+
     /// The slots `pid` owns.
     pub fn owned(&self, pid: u64) -> impl Iterator<Item = usize> + '_ {
         (0..SLOTS).filter(move |&slot| self.slots[slot].is_some_and(|r| r.pid == pid))

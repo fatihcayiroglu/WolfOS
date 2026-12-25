@@ -23,6 +23,7 @@
 //! | 11 | MATRIX | 12 i32, 16.16 fixed point: a 3x4 matrix, row by row |
 //! | 12 | VIEW | cx i16, cy i16, focal u16 |
 //! | 13 | TRIANGLE3D | 3 vertices: x i16, y i16, z i16, colour u32, u u8, v u8 |
+//! | 14 | RASTER | flags u8: bit 0 clip, bit 1 perspective, bit 2 blend |
 //!
 //! 3D (ADR-0359): triangles are filled with colour, depth and texture
 //! coordinates interpolated across them. With DEPTH on, a pixel is drawn
@@ -36,6 +37,15 @@
 //! shader, matrix and view last until the list ends. The work a list may
 //! do is bounded: triangles past `FRAGMENT_BUDGET` covered pixels (times
 //! the shader's length) are skipped and counted.
+//!
+//! RASTER (ADR-0380) turns on, for the rest of the list, what ADR-0359 left
+//! out; with no RASTER a list draws exactly as before. `RASTER_CLIP` cuts a
+//! TRIANGLE3D at z = 1 in view space and draws the part in front, so only
+//! a triangle wholly nearer is skipped. `RASTER_PERSPECTIVE` interpolates a
+//! TRIANGLE3D's colour, texture coordinates and depth correctly for
+//! perspective, weighting each vertex by 1 / z. `RASTER_BLEND` draws
+//! triangles source-over with their vertices' interpolated alpha; blended
+//! pixels are depth-tested but leave the depth buffer as it was.
 //!
 //! Every pixel a command writes is inside the clip and the surface; text
 //! uses WolfOS's own glyphs (`terminal_render`). Nothing here touches a
@@ -65,6 +75,12 @@ pub const SHADER: u8 = 10;
 pub const MATRIX: u8 = 11;
 pub const VIEW: u8 = 12;
 pub const TRIANGLE3D: u8 = 13;
+pub const RASTER: u8 = 14;
+
+/// RASTER flags.
+pub const RASTER_CLIP: u8 = 1;
+pub const RASTER_PERSPECTIVE: u8 = 2;
+pub const RASTER_BLEND: u8 = 4;
 /// The largest texture side.
 pub const MAX_TEXTURE: usize = 16;
 /// Pixels a list's triangles may cover, each weighted by the shader's
@@ -178,6 +194,13 @@ fn length(list: &[u8], at: usize) -> Result<usize, Error> {
         }
         MATRIX => need(49),
         VIEW => need(7),
+        RASTER => {
+            let n = need(2)?;
+            if list[at + 1] & !(RASTER_CLIP | RASTER_PERSPECTIVE | RASTER_BLEND) != 0 {
+                return Err(Error::Operand { at });
+            }
+            Ok(n)
+        }
         _ => Err(Error::Opcode { at }),
     }
 }
@@ -242,7 +265,26 @@ struct Vertex {
     color: u32,
     u: i32,
     v: i32,
+    /// The vertex's weight in every mix: 1, or 2^48 / its view-space z
+    /// (16.16) for perspective-correct attributes.
+    q: i64,
 }
+
+/// A TRIANGLE3D vertex in view space, 16.16, before projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewVertex {
+    x: i64,
+    y: i64,
+    z: i64,
+    color: u32,
+    u: i32,
+    v: i32,
+}
+
+/// Nearest view-space z a vertex may have: 1, in 16.16.
+const NEAR: i64 = 1 << 16;
+/// `q` is this over the view-space z.
+const PERSPECTIVE_ONE: i64 = 1 << 48;
 
 /// What a list's 3D commands set, for the rest of the list.
 struct Scene<'l, 'd> {
@@ -256,6 +298,8 @@ struct Scene<'l, 'd> {
     view: (i64, i64, i64),
     budget: u64,
     skipped: usize,
+    /// RASTER flags.
+    raster: u8,
 }
 
 impl Scene<'_, '_> {
@@ -264,13 +308,17 @@ impl Scene<'_, '_> {
         (i16_at(b, at), i16_at(b, at + 2), z, u32_at(b, at + 6), i32::from(b[at + 10]), i32::from(b[at + 11]))
     }
 
-    /// A model-space point through MATRIX and VIEW, or none if it is
-    /// nearer than z = 1.
-    fn project(&self, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    /// A model-space point through MATRIX into view space, 16.16.
+    fn transform(&self, x: i32, y: i32, z: i32) -> (i64, i64, i64) {
         let m = &self.matrix;
         let p = |row: usize| m[4 * row] * x as i64 + m[4 * row + 1] * y as i64 + m[4 * row + 2] * z as i64 + m[4 * row + 3];
-        let (vx, vy, vz) = (p(0), p(1), p(2));
-        if vz < 1 << 16 {
+        (p(0), p(1), p(2))
+    }
+
+    /// A view-space point through VIEW, or none if it is nearer than
+    /// z = 1 or lands too far off the surface.
+    fn project_view(&self, vx: i64, vy: i64, vz: i64) -> Option<(i32, i32, i32)> {
+        if vz < NEAR {
             return None;
         }
         let (cx, cy, focal) = self.view;
@@ -280,6 +328,49 @@ impl Scene<'_, '_> {
         let fits = |v: i64| (-0x4000..=0x4000).contains(&v);
         (fits(sx) && fits(sy)).then_some((sx as i32, sy as i32, depth as i32))
     }
+
+    /// A view-space vertex on the surface, weighted for perspective if
+    /// RASTER asks; none if VIEW cannot place it.
+    fn place(&self, v: ViewVertex) -> Option<Vertex> {
+        let (x, y, z) = self.project_view(v.x, v.y, v.z)?;
+        let q = if self.raster & RASTER_PERSPECTIVE != 0 { PERSPECTIVE_ONE / v.z } else { 1 };
+        Some(Vertex { x, y, z, color: v.color, u: v.u, v: v.v, q })
+    }
+}
+
+/// The point where the edge from `a` (nearer than z = 1) to `b` (not)
+/// crosses z = 1, its attributes mixed in view space.
+fn crossing(a: ViewVertex, b: ViewVertex) -> ViewVertex {
+    let (num, den) = (i128::from(NEAR - a.z), i128::from(b.z - a.z));
+    let lerp = |p: i64, q: i64| (i128::from(p) + (i128::from(q) - i128::from(p)) * num / den) as i64;
+    let channel = |shift: u32| (lerp(i64::from((a.color >> shift) & 0xff), i64::from((b.color >> shift) & 0xff)) as u32) << shift;
+    ViewVertex {
+        x: lerp(a.x, b.x),
+        y: lerp(a.y, b.y),
+        z: NEAR,
+        color: channel(24) | channel(16) | channel(8) | channel(0),
+        u: lerp(i64::from(a.u), i64::from(b.u)) as i32,
+        v: lerp(i64::from(a.v), i64::from(b.v)) as i32,
+    }
+}
+
+/// The part of a view-space triangle at z >= 1: a polygon of up to four
+/// vertices in order, and how many it has (fewer than 3: nothing).
+fn clip_near(v: [ViewVertex; 3]) -> ([ViewVertex; 4], usize) {
+    let mut out = [v[0]; 4];
+    let mut n = 0;
+    for i in 0..3 {
+        let (a, b) = (v[i], v[(i + 1) % 3]);
+        if a.z >= NEAR {
+            out[n] = a;
+            n += 1;
+        }
+        if (a.z >= NEAR) != (b.z >= NEAR) {
+            out[n] = if a.z < NEAR { crossing(a, b) } else { crossing(b, a) };
+            n += 1;
+        }
+    }
+    (out, n)
 }
 
 impl Canvas<'_, '_> {
@@ -328,16 +419,26 @@ impl Canvas<'_, '_> {
                 if w.iter().any(|&e| e < 0) {
                     continue;
                 }
-                let total = area.abs();
-                let mix = |a: [i64; 3]| ((a[0] * w[0] + a[1] * w[1] + a[2] * w[2]) / total) as i32;
+                // Each vertex weighs its edge function times its q: with
+                // q = 1 the weights sum to the area, as before RASTER.
+                let p = [0, 1, 2].map(|i| i128::from(w[i]) * i128::from(v[i].q));
+                let total = p[0] + p[1] + p[2];
+                let mix = |a: [i64; 3]| {
+                    ((i128::from(a[0]) * p[0] + i128::from(a[1]) * p[1] + i128::from(a[2]) * p[2]) / total) as i32
+                };
                 let z = mix([v[0].z as i64, v[1].z as i64, v[2].z as i64]).clamp(0, 0xfffe);
                 let at = y as usize * width + x as usize;
+                let blending = scene.raster & RASTER_BLEND != 0;
                 if scene.testing {
                     if let Some(depth) = scene.depth.as_deref_mut() {
                         if z as u16 >= depth[at] {
                             continue;
                         }
-                        depth[at] = z as u16;
+                        // A blended pixel shows what is behind it, so it
+                        // must not hide what is drawn there later.
+                        if !blending {
+                            depth[at] = z as u16;
+                        }
                     }
                 }
                 let channel = |shift: u32| mix(v.map(|p| ((p.color >> shift) & 0xff) as i64));
@@ -356,7 +457,12 @@ impl Canvas<'_, '_> {
                     let fragment = wolfir::Fragment { inputs };
                     wolfir::run(scene.shader, &fragment, &textures)
                 };
-                self.surface.pixels[at] = 0xff00_0000 | color;
+                self.surface.pixels[at] = if blending {
+                    let alpha = channel(24).clamp(0, 255) as u32;
+                    blend(alpha << 24 | color, self.surface.pixels[at])
+                } else {
+                    0xff00_0000 | color
+                };
                 touched = true;
             }
         }
@@ -462,6 +568,7 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) ->
         view: (0, 0, 1),
         budget: FRAGMENT_BUDGET,
         skipped: 0,
+        raster: 0,
     };
     let mut canvas = Canvas { clip: (0, 0, surface.width as i32, surface.height as i32), surface, damage: None };
     let mut at = 0;
@@ -492,27 +599,37 @@ pub fn run(list: &[u8], surface: &mut Surface<'_>, depth: Option<&mut [u16]>) ->
                     depth[..pixels].fill(0xffff);
                 }
             }
-            TRIANGLE | TRIANGLE3D => {
-                let mut v = [Vertex { x: 0, y: 0, z: 0, color: 0, u: 0, v: 0 }; 3];
-                let mut near = false;
-                for (i, vertex) in v.iter_mut().enumerate() {
-                    let (x, y, z, color, u, tv) = Scene::vertex(b, 1 + 12 * i, b[0] == TRIANGLE3D);
-                    let (x, y, z) = if b[0] == TRIANGLE3D {
-                        scene.project(x, y, z).unwrap_or_else(|| {
-                            near = true;
-                            (0, 0, 0)
-                        })
-                    } else {
-                        (x, y, z)
-                    };
-                    *vertex = Vertex { x, y, z, color, u, v: tv };
-                }
-                if near {
-                    scene.skipped += 1;
+            TRIANGLE => {
+                let v = core::array::from_fn(|i| {
+                    let (x, y, z, color, u, tv) = Scene::vertex(b, 1 + 12 * i, false);
+                    Vertex { x, y, z, color, u, v: tv, q: 1 }
+                });
+                canvas.triangle(&mut scene, v);
+            }
+            TRIANGLE3D => {
+                let view: [ViewVertex; 3] = core::array::from_fn(|i| {
+                    let (x, y, z, color, u, tv) = Scene::vertex(b, 1 + 12 * i, true);
+                    let (x, y, z) = scene.transform(x, y, z);
+                    ViewVertex { x, y, z, color, u, v: tv }
+                });
+                // Without RASTER_CLIP a vertex nearer than z = 1 skips the
+                // whole triangle, as in ADR-0359.
+                let (polygon, corners) = if scene.raster & RASTER_CLIP != 0 {
+                    clip_near(view)
                 } else {
-                    canvas.triangle(&mut scene, v);
+                    ([view[0], view[1], view[2], view[2]], 3)
+                };
+                if corners < 3 {
+                    scene.skipped += 1;
+                }
+                for k in 1..corners.saturating_sub(1) {
+                    match [polygon[0], polygon[k], polygon[k + 1]].map(|p| scene.place(p)) {
+                        [Some(a), Some(b), Some(c)] => canvas.triangle(&mut scene, [a, b, c]),
+                        _ => scene.skipped += 1,
+                    }
                 }
             }
+            RASTER => scene.raster = b[1],
             TEXTURE => {
                 let (slot, w, h) = (usize::from(b[1]), usize::from(b[2]), usize::from(b[3]));
                 for (texel, px) in scene.textures[slot].iter_mut().zip(b[4..].chunks_exact(4)) {
@@ -633,6 +750,10 @@ impl<const N: usize> List<N> {
 
     pub fn view(&mut self, cx: i16, cy: i16, focal: u16) -> &mut Self {
         self.put(&[VIEW]).put(&cx.to_le_bytes()).put(&cy.to_le_bytes()).put(&focal.to_le_bytes())
+    }
+
+    pub fn raster(&mut self, flags: u8) -> &mut Self {
+        self.put(&[RASTER, flags])
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -887,5 +1008,108 @@ mod tests {
         let drawn = run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: big, height: big }, None).unwrap();
         assert_eq!(drawn.commands, 41);
         assert!(drawn.skipped > 0 && drawn.skipped < 40, "{}", drawn.skipped);
+    }
+
+    const ONE: i32 = 1 << 16;
+
+    #[test]
+    fn raster_flags_are_checked() {
+        assert_eq!(check(&[RASTER, RASTER_CLIP | RASTER_PERSPECTIVE | RASTER_BLEND]), Ok(1));
+        assert_eq!(check(&[RASTER, 8]), Err(Error::Operand { at: 0 }));
+        assert_eq!(check(&[RASTER]), Err(Error::Truncated { at: 0 }));
+    }
+
+    #[test]
+    fn clipping_draws_the_part_in_front_of_the_eye() {
+        // The same triangle as the skipped one above: two corners at z = 5,
+        // one behind the eye.
+        let mut list = List::<1024>::new();
+        list.raster(RASTER_CLIP).matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(20, 15, 10);
+        list.triangle(true, [(0, 0, 5, RED, 0, 0), (10, 0, 5, RED, 0, 0), (0, 10, -5, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(drawn.skipped, 0);
+        // (0,0,5) and (10,0,5) land on (20,15) and (40,15); the cut edge is
+        // far above, so the strip just above y = 15 is covered.
+        assert_eq!(at(&pixels, 22, 14), RED);
+        assert_eq!(at(&pixels, 22, 16), 0xff00_0000, "below the visible edge");
+        // Wholly behind the eye: skipped and counted.
+        let mut list = List::<1024>::new();
+        list.raster(RASTER_CLIP).matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(20, 15, 10);
+        list.triangle(true, [(0, 0, -5, RED, 0, 0), (10, 0, -5, RED, 0, 0), (0, 10, 0, RED, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let drawn = run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!((drawn.skipped, drawn.damage), (1, None));
+    }
+
+    #[test]
+    fn the_cut_point_mixes_attributes_in_view_space() {
+        let a = ViewVertex { x: 0, y: 0, z: 0, color: 0x0000_0000, u: 0, v: 0 };
+        let b = ViewVertex { x: 4 << 16, y: 0, z: 2 << 16, color: 0xff_ff_ff_ff, u: 200, v: 100 };
+        let c = crossing(a, b);
+        assert_eq!((c.x, c.z, c.u, c.v), (2 << 16, NEAR, 100, 50));
+        assert_eq!(c.color, 0x7f7f_7f7f);
+        // One corner behind: a quad; two behind: a smaller triangle.
+        let front = ViewVertex { z: 4 << 16, ..a };
+        assert_eq!(clip_near([front, front, a]).1, 4);
+        assert_eq!(clip_near([front, a, a]).1, 3);
+        assert_eq!(clip_near([a, a, a]).1, 0);
+    }
+
+    /// A floor receding from z = 2 to z = 8, u running 0 to 255 with z,
+    /// drawn with u as its grey level; the grey at the middle column of row
+    /// 15.
+    fn floor(flags: u8) -> u32 {
+        const S: u32 = 64;
+        let program = [[wolfir::OP_IN, 0, wolfir::IN_U, 0], [wolfir::OP_OUT, 0, 0, 0]].concat();
+        let mut list = List::<1024>::new();
+        list.raster(flags).shader(&program).matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(32, 8, 16);
+        list.triangle(true, [(-50, -2, 2, 0, 0, 0), (50, -2, 2, 0, 0, 0), (0, -2, 8, 0, 255, 0)]);
+        let mut pixels = vec![0xff00_0000; (S * S) as usize];
+        run(list.as_bytes(), &mut Surface { pixels: &mut pixels, width: S, height: S }, None).unwrap();
+        pixels[(15 * S + 32) as usize] & 0xff
+    }
+
+    #[test]
+    fn perspective_puts_texture_coordinates_where_the_view_has_them() {
+        // Row 15's centre sees the floor at z = 32 / 7.5, so u is
+        // 255 * (z - 2) / 6, about 96. Mixing on the screen instead gives
+        // about 180.
+        let correct = floor(RASTER_PERSPECTIVE);
+        assert!((93..=99).contains(&correct), "{correct}");
+        let affine = floor(0);
+        assert!((175..=185).contains(&affine), "{affine}");
+    }
+
+    #[test]
+    fn perspective_keeps_flat_attributes_exact() {
+        // Equal colours stay exactly equal whatever the weights.
+        let mut list = List::<1024>::new();
+        list.raster(RASTER_PERSPECTIVE).matrix([ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0]).view(20, 15, 10);
+        list.triangle(true, [(-20, -20, 2, GREEN, 0, 0), (20, -20, 9, GREEN, 0, 0), (0, 20, 30, GREEN, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        let lit: Vec<u32> = pixels.iter().copied().filter(|&p| p != 0xff00_0000).collect();
+        assert!(lit.len() > 50 && lit.iter().all(|&p| p == GREEN), "{}", lit.len());
+    }
+
+    #[test]
+    fn blended_triangles_show_what_is_behind_and_keep_the_depth() {
+        let half_blue = 0x8000_00ff;
+        let mut list = List::<1024>::new();
+        list.depth(true).rect(0, 0, 40, 30, RED).raster(RASTER_BLEND);
+        list.triangle(false, [(0, 0, 100, half_blue, 0, 0), (40, 0, 100, half_blue, 0, 0), (0, 30, 100, half_blue, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        let mut depth = vec![0u16; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), Some(&mut depth)).unwrap();
+        assert_eq!(at(&pixels, 2, 2), blend(half_blue, RED));
+        assert_eq!(depth[2 * W as usize + 2], 0xffff, "a blended pixel writes no depth");
+        // Without RASTER_BLEND the same triangle is opaque.
+        let mut list = List::<1024>::new();
+        list.rect(0, 0, 40, 30, RED);
+        list.triangle(false, [(0, 0, 100, half_blue, 0, 0), (40, 0, 100, half_blue, 0, 0), (0, 30, 100, half_blue, 0, 0)]);
+        let mut pixels = vec![0xff00_0000; (W * H) as usize];
+        run(list.as_bytes(), &mut surface(&mut pixels), None).unwrap();
+        assert_eq!(at(&pixels, 2, 2), BLUE);
     }
 }

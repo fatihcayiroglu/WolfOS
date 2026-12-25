@@ -412,3 +412,6 @@ void gfx_matrix(struct gfx_list *l, const i32 m[12]) {
 void gfx_view(struct gfx_list *l, int cx, int cy, int focal) {
     if (room(l, 7)) op(l, 12), s16(l, cx), s16(l, cy), s16(l, focal);
 }
+void gfx_raster(struct gfx_list *l, int flags) {
+    if (room(l, 2)) op(l, 14), op(l, (u8)flags);
+}
