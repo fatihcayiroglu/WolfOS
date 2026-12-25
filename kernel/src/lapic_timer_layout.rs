@@ -4,6 +4,7 @@
 
 pub const LVT_TIMER_OFFSET: usize = 0x320;
 pub const INITIAL_COUNT_OFFSET: usize = 0x380;
+#[cfg(any(test, feature = "apic-calibration-smoke", feature = "ap-ring3-timer-migration-smoke"))]
 pub const CURRENT_COUNT_OFFSET: usize = 0x390;
 pub const DIVIDE_CONFIG_OFFSET: usize = 0x3e0;
 #[cfg(test)]
@@ -11,21 +12,48 @@ pub const APIC_REGISTER_BYTES: usize = 4;
 #[cfg(test)]
 pub const APIC_PAGE_BYTES: usize = 4096;
 
+// Decoding status needs the whole LVT; only the timer migration proof
+// reads a live LVT back through parse_lvt.
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub const LVT_VECTOR_MASK: u32 = 0xff;
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub const LVT_DELIVERY_STATUS: u32 = 1 << 12;
 pub const LVT_MASKED: u32 = 1 << 16;
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub const LVT_MODE_MASK: u32 = 0b11 << 17;
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub const LVT_RESERVED_MASK: u32 = !(
     LVT_VECTOR_MASK | LVT_DELIVERY_STATUS | LVT_MASKED | LVT_MODE_MASK
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerMode {
+    #[cfg(any(
+        test,
+        feature = "ap-irq-migrate-smoke",
+        feature = "ap-ring3-timer-migration-smoke",
+        feature = "ap-sched-smoke",
+        feature = "apic-calibration-smoke",
+    ))]
     OneShot,
+    #[cfg(any(
+        test,
+        feature = "ap-local-timer-smoke",
+        feature = "ap-ring3-timer-migration-smoke",
+        feature = "ap-smp-preempt-smoke",
+        feature = "apic-calibration-smoke",
+        feature = "apic-preempt-smoke",
+        feature = "apic-timer-smoke",
+        feature = "p2-ring3-timer-observe-smoke",
+        feature = "p2-ring3-timer-preempt-smoke",
+    ))]
     Periodic,
+    // Only decoded from hardware; no WolfOS proof arms TSC-deadline mode.
+    #[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
     TscDeadline,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub struct TimerLvt {
     pub vector: u8,
     pub masked: bool,
@@ -35,7 +63,9 @@ pub struct TimerLvt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerError {
     InvalidVector,
+    #[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
     ReservedBits,
+    #[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
     InvalidMode,
     ZeroInitialCount,
     InvalidDivisor,
@@ -48,14 +78,34 @@ pub fn make_lvt(vector: u8, masked: bool, mode: TimerMode) -> Result<u32, TimerE
         return Err(TimerError::InvalidVector);
     }
     let bits = match mode {
+        #[cfg(any(
+            test,
+            feature = "ap-irq-migrate-smoke",
+            feature = "ap-ring3-timer-migration-smoke",
+            feature = "ap-sched-smoke",
+            feature = "apic-calibration-smoke",
+        ))]
         TimerMode::OneShot => 0,
+        #[cfg(any(
+            test,
+            feature = "ap-local-timer-smoke",
+            feature = "ap-ring3-timer-migration-smoke",
+            feature = "ap-smp-preempt-smoke",
+            feature = "apic-calibration-smoke",
+            feature = "apic-preempt-smoke",
+            feature = "apic-timer-smoke",
+            feature = "p2-ring3-timer-observe-smoke",
+            feature = "p2-ring3-timer-preempt-smoke",
+        ))]
         TimerMode::Periodic => 1 << 17,
+        #[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
         TimerMode::TscDeadline => 2 << 17,
     };
     Ok(vector as u32 | bits | if masked { LVT_MASKED } else { 0 })
 }
 
 /// Decode hardware status, including the read-only delivery-status bit.
+#[cfg(any(test, feature = "ap-ring3-timer-migration-smoke"))]
 pub fn parse_lvt(raw: u32) -> Result<TimerLvt, TimerError> {
     if raw & LVT_RESERVED_MASK != 0 {
         return Err(TimerError::ReservedBits);

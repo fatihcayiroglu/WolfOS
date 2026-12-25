@@ -52,8 +52,12 @@ use crate::process_lifecycle::ProcessState;
 
 // Reuse the strict allocation-free ET_EXEC validator directly so this
 // policy module remains independently rustc --test-able across QEMU flavors.
+// The kernel shares its one copy; only the host test compiles a private one.
+#[cfg(test)]
 #[path = "elf64_preflight.rs"]
 mod elf_preflight_for_admission;
+#[cfg(all(not(test), feature = "process-table-smoke"))]
+use crate::elf64_preflight as elf_preflight_for_admission;
 #[cfg(any(test, feature = "process-table-smoke"))]
 use elf_preflight_for_admission::ElfError;
 // Only `admit_elf_batch` validates images: the same gates as it.

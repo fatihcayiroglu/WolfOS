@@ -13,10 +13,16 @@ pub enum Phase { Live, Closing, Closed }
 pub enum Error {
     InvalidCapacity,
     InvalidGeneration,
+    // Only ticket admission and checking report these; proofs that never
+    // admit a saved context (ADR-0377) build the ledger without them.
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     InvalidSlot,
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     Busy,
     WrongPhase,
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     StaleTicket,
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     EpochExhausted,
     OutstandingContexts,
 }
@@ -39,6 +45,8 @@ pub struct Snapshot {
 }
 
 pub struct SavedContextGate<const SLOTS: usize> {
+    /// Kept only to authenticate tickets; new() validates it either way.
+    #[cfg(any(test, wolfos_contract, feature = "smp-address-space-retirement-smoke", wolfos_desktop))]
     generation: u64,
     phase: Phase,
     epoch: u64,
@@ -50,7 +58,13 @@ impl<const SLOTS: usize> SavedContextGate<SLOTS> {
         if SLOTS == 0 || SLOTS > 64 { return Err(Error::InvalidCapacity); }
         if generation == 0 { return Err(Error::InvalidGeneration); }
         Ok(Self {
-                    generation,
+            #[cfg(any(
+                test,
+                wolfos_contract,
+                feature = "smp-address-space-retirement-smoke",
+                wolfos_desktop,
+            ))]
+            generation,
             phase: Phase::Live,
             epoch: 0,
             live: [0; SLOTS],
