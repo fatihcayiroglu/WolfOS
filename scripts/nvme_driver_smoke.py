@@ -67,7 +67,7 @@ OK = re.compile(
 
 
 def pattern(tag: bytes, seed: int) -> bytes:
-    """Same stream as nvme_layout::pattern."""
+    """Same stream as wolfos_model::disk_pattern::fill."""
     out = bytearray(tag) + seed.to_bytes(8, "little")
     state = ((seed * 0x9E3779B9) & 0xFFFFFFFF) ^ 0x7F4A7C15
     state = state or 1

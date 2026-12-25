@@ -91,9 +91,8 @@ pub fn validate(selected:u16,used_idx:u16,head:u32,written:u32,
 /// is all-or-nothing: one malformed entry refuses the whole response, so
 /// enumeration can never act on a partially trusted reply. A disabled
 /// entry is a disconnected/headless scanout, not an error. The live
-/// path consumes `primary()`/`enabled_count()`; full enumeration
-/// accessors are exercised by host contract tests until the
-/// multi-head consumer lands.
+/// path consumes `primary()`/`enabled_count()`, and the dual-head proof
+/// (ADR-0390) `entry()`; the rest is exercised by host contract tests.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct DisplayInfoAll{
     entries:[DisplayOne;MAX_SCANOUTS],
@@ -101,7 +100,7 @@ pub struct DisplayInfoAll{
 impl DisplayInfoAll{
     #[cfg(test)]
     pub fn entries(&self)->&[DisplayOne;MAX_SCANOUTS]{&self.entries}
-    #[cfg(test)]
+    #[cfg(any(test,feature="qemu-virtio-gpu-dual-head-smoke"))]
     pub fn entry(&self,index:usize)->Option<DisplayOne>{
         self.entries.get(index).copied()
     }

@@ -27,10 +27,13 @@ TEST_OK = "WOLFOS_VIRTIO_GPU_EDID_LIVE_TEST_OK"
 MONITOR_ID = "WOLFOS_VIRTIO_GPU_MONITOR_ID scanout=0 manufacturer=RHT product=1234"
 MONITOR_NAME = "WOLFOS_VIRTIO_GPU_MONITOR_NAME scanout=0 name=QEMU Monitor"
 
-def validate_edid_marker(output: str, frame_count: int = 5) -> bool:
-    if frame_count not in (5,9):
+def validate_edid_marker(output: str, frame_count: int = 5, notify_writes: int = 2) -> bool:
+    """`notify_writes` is 3 where a second scanout's GET_EDID follows."""
+    if frame_count not in (5,9) or notify_writes not in (2,3):
         return False
     pattern = EDID if frame_count == 5 else EDID_NINE
+    if notify_writes != 2:
+        pattern = re.compile(pattern.pattern.replace("notify_writes=2", f"notify_writes={notify_writes}"))
     lines = output.splitlines()
     if any("WOLFOS_VIRTIO_GPU_EDID_LIVE_FAIL" in line for line in lines):
         return False
@@ -119,8 +122,8 @@ def expected_scale(base: bytes, enabled: int, width: int, height: int) -> str | 
     )
 
 
-def validate_scale_preview(output: str, frame_count: int = 5) -> bool:
-    if not validate_edid_marker(output, frame_count):
+def validate_scale_preview(output: str, frame_count: int = 5, notify_writes: int = 2) -> bool:
+    if not validate_edid_marker(output, frame_count, notify_writes):
         return False
     lines = output.splitlines()
     display_pattern = DISPLAY_INFO if frame_count == 5 else DISPLAY_INFO_NINE

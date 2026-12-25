@@ -18,6 +18,9 @@ pub mod process_table;
 pub mod ring3_event_wait_gate;
 pub mod ring3_runqueue;
 
+// Storage proofs: the page patterns host validators write and drivers read.
+pub mod disk_pattern;
+
 // Display selection: policy, EDID parsing, verified mode catalogs,
 // mode-change transactions and the multi-output layout.
 pub mod display_edid_base;
@@ -36,8 +39,11 @@ pub mod virtio_gpu_edid_wire;
 pub mod virtio_gpu_resource2d_contract;
 pub mod virtio_gpu_scanout_contract;
 
-// WolfGPU's device-independent core: resources, owners and fences.
+// WolfGPU's device-independent core: resources, owners and fences, and
+// where a hardware backend reaches them by DMA.
 pub mod wolfgpu;
+pub mod wolfgpu_memory;
+pub mod wolfgpu_residency;
 
 // Files and permissions: the RAM file system, the VFS over it and the
 // default-deny application permissions.

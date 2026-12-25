@@ -19,7 +19,7 @@ use crate::taskbar::State;
 use crate::terminal_window::desk::{self, Desk, Outcome};
 use crate::wolf_editor::Editor;
 use crate::wolf_files::{self, Files};
-use wolfos_model::wolfgpu;
+use wolfos_model::{wolfgpu, wolfgpu_memory};
 use crate::{
     acpi_walk, ap_desktop, app_files, app_windows, ata_pio, ipc_ports, ps2_irq, ps2_mouse, serial, shared_memory, user_app, user_heap,
     win_calls,
@@ -196,8 +196,14 @@ fn refused(error: desk::ProgramError) -> win_calls::Refused {
         // process holds as much as it may.
         desk::ProgramError::Gpu(wolfgpu::Error::Quota | wolfgpu::Error::Full) => win_calls::Refused::Full,
         desk::ProgramError::NoImage => win_calls::Refused::Handle,
+        // The image pool has no range that large now.
+        desk::ProgramError::Memory(wolfgpu_memory::Error::NoRoom | wolfgpu_memory::Error::TooManyBlocks) => {
+            win_calls::Refused::Full
+        }
         desk::ProgramError::ImageSize => win_calls::Refused::Invalid,
-        desk::ProgramError::Gpu(_) | desk::ProgramError::Desk => win_calls::Refused::Desk,
+        desk::ProgramError::Gpu(_) | desk::ProgramError::Memory(_) | desk::ProgramError::Desk => {
+            win_calls::Refused::Desk
+        }
     }
 }
 
@@ -458,7 +464,8 @@ struct Buffers {
     program_frames: [[u32; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
     /// The depth buffer programs' lists draw with (ADR-0359).
     program_depth: [u16; desk::PROGRAM_PIXELS],
-    program_images: [u32; desk::IMAGES * desk::IMAGE_PIXELS],
+    program_images: [u32; desk::IMAGE_POOL],
+    image_memory: desk::ImageMemory,
 }
 
 /// WolfTerminal's window, opened in place (ADR-0333).
@@ -502,7 +509,8 @@ static mut BUFFERS: Buffers = Buffers {
     programs: [[0; desk::PROGRAM_PIXELS]; app_windows::SLOTS],
     program_frames: [[0; desk::PROGRAM_FRAME_PIXELS]; app_windows::SLOTS],
     program_depth: [0; desk::PROGRAM_PIXELS],
-    program_images: [0; desk::IMAGES * desk::IMAGE_PIXELS],
+    program_images: [0; desk::IMAGE_POOL],
+    image_memory: desk::ImageMemory::new(desk::IMAGE_POOL as u32, desk::IMAGE_ALIGN),
 };
 
 /// The framebuffer region the desktop is shown in, checked once.
@@ -788,6 +796,7 @@ pub fn run(boot: Boot) -> ! {
         program_frames: buffers.program_frames.each_mut().map(|p| &mut p[..]),
         program_depth: &mut buffers.program_depth,
         program_images: &mut buffers.program_images,
+        image_memory: &mut buffers.image_memory,
     };
     let mut kernel = KernelProcs;
     let mut desk = match Desk::open(width, height, windows) {

@@ -1,0 +1,638 @@
+//! QEMU proof of WolfOS's native AHCI driver core (ADR-0384).
+//!
+//! The BSP, with interrupts disabled, finds the single AHCI function (class
+//! 01:06:01) on bus 0, maps the first page of its ABAR (BAR5), sets AHCI
+//! mode and resets the HBA, which stops every port firmware left running.
+//! It finds the one port with a SATA disk, by link state and by the
+//! signature the device sends once FIS receive is on, gives that port a
+//! command list, a received-FIS area and command tables in kernel frames,
+//! and starts it. Commands are polled on PxCI. It then:
+//!
+//! - identifies the disk (ATA IDENTIFY DEVICE),
+//! - reads the first and the last 4 KiB of the disk and compares them with
+//!   patterns the host validator wrote into the image,
+//! - writes a pattern to the second 4 KiB, flushes the write cache and
+//!   reads it back,
+//! - issues four reads in four command slots with one PxCI write and waits
+//!   for all of them,
+//! - reads one sector past the end and requires the device to refuse it
+//!   with no data moved, then recovers the port as AHCI section 6.2.2
+//!   describes (stop, clear errors, restart),
+//! - reads enough times to use every command slot it set up twice over.
+//!
+//! It then stops the port, turns bus mastering off, unmaps the page and
+//! returns every frame. After QEMU exits the validator checks the image
+//! itself: the written page holds the pattern and nothing else changed.
+//!
+//! This is a proof flavor, not production binding: DMA goes to kernel frames
+//! without an IOMMU domain, so `driver_security::native_binding_available`
+//! stays false.
+
+use core::sync::atomic::{Ordering, fence};
+
+use limine::memmap::Entry;
+
+use crate::ahci_layout::{self as layout, Capabilities, Identity};
+use crate::ioapic_probe::{map_device_page, unmap_device_page};
+use crate::pci::{self, PciAddress, config_read_u32, config_snapshot};
+use crate::qemu_pci_write::config_write_u16;
+use crate::{pmm, serial};
+#[cfg(feature = "ahci-driver-smoke")]
+use wolfos_model::disk_pattern;
+
+/// ABAR's first page; distinct from every other proof slot.
+const ABAR_SLOT: u64 = 0x0000_4000_0019_0000;
+const PAGE_BYTES: usize = 4096;
+const AHCI_CLASS: u32 = 0x01_06_01;
+const PCI_COMMAND: u8 = 0x04;
+const COMMAND_MEMORY: u16 = 1 << 1;
+const COMMAND_BUS_MASTER: u16 = 1 << 2;
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
+/// BAR5 in configuration space.
+const ABAR: usize = 0x24;
+/// Spins per wait. QEMU completes commands in its main loop, so the polling
+/// CPU only waits for another host thread.
+const WAIT_SPINS: u64 = 100_000_000;
+const MARK: u8 = 0xee;
+/// A table per slot, 256 bytes apart in one frame: at most 16 slots.
+const TABLE_STRIDE: usize = 256;
+const MAX_SLOTS: u32 = (PAGE_BYTES / TABLE_STRIDE) as u32;
+const SECTOR: usize = layout::SECTOR_BYTES as usize;
+#[cfg(feature = "ahci-driver-smoke")]
+const SECTORS_PER_PAGE: u16 = (PAGE_BYTES / SECTOR) as u16;
+const BATCH: u32 = 4;
+#[cfg(feature = "ahci-driver-smoke")]
+const TAG_FIRST: &[u8; 16] = b"WOLFOS-AHCI-HEAD";
+#[cfg(feature = "ahci-driver-smoke")]
+const TAG_LAST: &[u8; 16] = b"WOLFOS-AHCI-TAIL";
+#[cfg(feature = "ahci-driver-smoke")]
+const TAG_WRITE: &[u8; 16] = b"WOLFOS-AHCI-WROT";
+
+/// Frame roles.
+const LIST: usize = 0;
+const TABLES: usize = 1;
+const IDENTIFY: usize = 2;
+const DATA_A: usize = 3;
+const DATA_B: usize = 4;
+const DATA_C: usize = 5;
+const FRAMES: usize = 6;
+
+fn fail(reason: &str) -> bool {
+    serial::write_fmt(format_args!("WOLFOS_AHCI_ERROR reason={}\n", reason));
+    false
+}
+
+fn read32(offset: usize) -> u32 {
+    // SAFETY: ABAR's first page is mapped uncached for the whole proof, and
+    // every offset is an HBA register or a register of a port that
+    // `port_within` placed inside that page.
+    unsafe { ((ABAR_SLOT + offset as u64) as *const u32).read_volatile() }
+}
+
+fn write32(offset: usize, value: u32) {
+    // SAFETY: as in `read32`.
+    unsafe { ((ABAR_SLOT + offset as u64) as *mut u32).write_volatile(value) }
+}
+
+/// Wait until `done` holds for the register at `offset`; its last value.
+fn wait(offset: usize, done: impl Fn(u32) -> bool) -> Result<u32, u32> {
+    let mut value = read32(offset);
+    for _ in 0..WAIT_SPINS / 64 {
+        if done(value) {
+            return Ok(value);
+        }
+        core::hint::spin_loop();
+        value = read32(offset);
+    }
+    if done(value) { Ok(value) } else { Err(value) }
+}
+
+/// Kernel-owned frames for the command list, tables and buffers.
+struct Frames {
+    phys: [u64; FRAMES],
+    count: usize,
+    hhdm: u64,
+}
+
+impl Frames {
+    fn allocate(hhdm: u64) -> Option<Self> {
+        let mut frames = Self { phys: [0; FRAMES], count: 0, hhdm };
+        while frames.count < FRAMES {
+            let Some(frame) = pmm::allocate_frame() else {
+                frames.release();
+                return None;
+            };
+            frames.phys[frames.count] = frame;
+            frames.count += 1;
+            frames.page(frames.count - 1).fill(0);
+        }
+        Some(frames)
+    }
+
+    fn page(&self, role: usize) -> &'static mut [u8; PAGE_BYTES] {
+        // SAFETY: the frame was allocated for this proof and is mapped by
+        // the HHDM; callers never hold two references to one role at once.
+        unsafe { &mut *((self.hhdm + self.phys[role]) as *mut [u8; PAGE_BYTES]) }
+    }
+
+    fn release(&mut self) -> bool {
+        let mut released = true;
+        while self.count > 0 {
+            self.count -= 1;
+            released &= pmm::free_frame(self.phys[self.count]).is_ok();
+        }
+        released
+    }
+}
+
+/// One port, started, with its command list and tables in `frames`.
+pub(crate) struct Port<'a> {
+    port: usize,
+    /// Command slots with a table: the driver proof uses every one.
+    #[cfg(feature = "ahci-driver-smoke")]
+    slots: u32,
+    frames: &'a Frames,
+    commands: u32,
+}
+
+/// Why a command did not complete.
+#[derive(Clone, Copy)]
+struct Refusal {
+    is: u32,
+    tfd: u32,
+    moved: u32,
+}
+
+impl Port<'_> {
+    fn register(&self, register: usize) -> usize {
+        layout::port_register(self.port, register)
+    }
+
+    /// Write slot `slot`'s header and table for `command` at `lba` for
+    /// `count` sectors, its data at `buffer` (`bytes` long, 0 for none).
+    fn prepare(&self, slot: u32, command: u8, lba: u64, count: u16, buffer: u64, bytes: u32) -> Result<(), &'static str> {
+        let write = command == layout::ATA_WRITE_DMA_EXT;
+        let table_offset = slot as usize * TABLE_STRIDE;
+        let table = self.frames.phys[TABLES] + table_offset as u64;
+        let tables = self.frames.page(TABLES);
+        let entry = &mut tables[table_offset..table_offset + TABLE_STRIDE];
+        entry.fill(0);
+        entry[..20].copy_from_slice(&layout::command_fis(command, lba, count));
+        let prds = if bytes == 0 {
+            0
+        } else {
+            let prd = layout::prd(buffer, bytes).map_err(|_| "bad_prd")?;
+            entry[layout::TABLE_PRDT..layout::TABLE_PRDT + layout::PRD_BYTES].copy_from_slice(&prd);
+            1
+        };
+        let header = layout::header(table, prds, write);
+        let at = slot as usize * layout::HEADER_BYTES;
+        self.frames.page(LIST)[at..at + layout::HEADER_BYTES].copy_from_slice(&header);
+        Ok(())
+    }
+
+    fn moved(&self, slot: u32) -> u32 {
+        let at = slot as usize * layout::HEADER_BYTES;
+        layout::transferred(&self.frames.page(LIST)[at..at + layout::HEADER_BYTES])
+    }
+
+    /// Issue the prepared commands in `mask` with one PxCI write and wait
+    /// until every one completes or the port reports an error.
+    fn issue(&mut self, mask: u32) -> Result<(), Refusal> {
+        // The headers and tables are ordinary stores to write-back memory;
+        // the fence keeps them ahead of the uncached PxCI store.
+        fence(Ordering::SeqCst);
+        write32(self.register(layout::PX_CI), mask);
+        self.commands += mask.count_ones();
+        let ci = self.register(layout::PX_CI);
+        let is = self.register(layout::PX_IS);
+        let mut done = false;
+        for _ in 0..WAIT_SPINS / 64 {
+            if read32(is) & layout::IS_FATAL != 0 {
+                break;
+            }
+            if read32(ci) & mask == 0 {
+                done = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        fence(Ordering::SeqCst);
+        let status = read32(is);
+        if done && status & layout::IS_FATAL == 0 {
+            // Completion interrupts are off; clear what the commands set.
+            write32(is, status);
+            return Ok(());
+        }
+        Err(Refusal { is: status, tfd: read32(self.register(layout::PX_TFD)), moved: self.moved(mask.trailing_zeros()) })
+    }
+
+    /// One command in slot `slot`, `count` sectors of `role` at `offset`.
+    fn one(&mut self, slot: u32, command: u8, lba: u64, count: u16, data: Option<(usize, usize)>) -> Result<(), Refusal> {
+        let (buffer, bytes) = match data {
+            // IDENTIFY DEVICE returns one 512-byte block whatever the count.
+            Some((role, offset)) if command == layout::ATA_IDENTIFY => (self.frames.phys[role] + offset as u64, layout::SECTOR_BYTES),
+            Some((role, offset)) => (self.frames.phys[role] + offset as u64, u32::from(count) * layout::SECTOR_BYTES),
+            None => (0, 0),
+        };
+        self.prepare(slot, command, lba, count, buffer, bytes)
+            .map_err(|_| Refusal { is: 0, tfd: 0, moved: 0 })?;
+        self.issue(1 << slot)
+    }
+
+    /// One command that must complete; a refusal is printed with the
+    /// port's interrupt status, task file and bytes moved.
+    fn require(&mut self, slot: u32, command: u8, lba: u64, count: u16, data: Option<(usize, usize)>, reason: &'static str) -> Result<(), &'static str> {
+        self.one(slot, command, lba, count, data).map_err(|refusal| {
+            serial::write_fmt(format_args!(
+                "WOLFOS_AHCI_COMMAND_REFUSED command={:#04x} lba={} is={:#010x} tfd={:#06x} moved={}\n",
+                command, lba, refusal.is, refusal.tfd, refusal.moved,
+            ));
+            reason
+        })
+    }
+
+    /// Stop the command engine and FIS receive (AHCI 10.1.2).
+    fn stop(&self) -> Result<(), &'static str> {
+        let cmd = self.register(layout::PX_CMD);
+        write32(cmd, read32(cmd) & !layout::CMD_ST);
+        wait(cmd, |v| v & layout::CMD_CR == 0).map_err(|_| "command_engine_did_not_stop")?;
+        write32(cmd, read32(cmd) & !layout::CMD_FRE);
+        wait(cmd, |v| !layout::engines_running(v)).map_err(|_| "fis_receive_did_not_stop")?;
+        Ok(())
+    }
+
+    /// Clear the port's error and interrupt status, wait for the device to
+    /// be idle and start the command engine.
+    fn start(&self) -> Result<(), &'static str> {
+        write32(self.register(layout::PX_SERR), u32::MAX);
+        write32(self.register(layout::PX_IS), u32::MAX);
+        wait(self.register(layout::PX_TFD), layout::idle).map_err(|_| "device_busy")?;
+        let cmd = self.register(layout::PX_CMD);
+        write32(cmd, read32(cmd) | layout::CMD_ST);
+        Ok(())
+    }
+}
+
+/// Point port `port` at the command list and received-FIS area in
+/// `frames` and turn FIS receive on, so the device's first FIS lands.
+fn receive(port: usize, frames: &Frames, wide: bool) -> Result<(), &'static str> {
+    let list = layout::dma_address(frames.phys[LIST], 1024, wide).map_err(|_| "list_address")?;
+    let fis = layout::dma_address(frames.phys[LIST] + layout::LIST_BYTES as u64, layout::RECEIVED_FIS_BYTES as u64, wide)
+        .map_err(|_| "fis_address")?;
+    layout::dma_address(frames.phys[TABLES], 128, wide).map_err(|_| "table_address")?;
+    for role in [IDENTIFY, DATA_A, DATA_B, DATA_C] {
+        layout::dma_address(frames.phys[role], 2, wide).map_err(|_| "buffer_address")?;
+    }
+    let at = |register| layout::port_register(port, register);
+    write32(at(layout::PX_IE), 0);
+    write32(at(layout::PX_CLB), list as u32);
+    write32(at(layout::PX_CLBU), (list >> 32) as u32);
+    write32(at(layout::PX_FB), fis as u32);
+    write32(at(layout::PX_FBU), (fis >> 32) as u32);
+    write32(at(layout::PX_CMD), read32(at(layout::PX_CMD)) | layout::CMD_FRE);
+    Ok(())
+}
+
+/// Turn FIS receive off again and take the port's addresses back.
+fn forget(port: usize) -> Result<(), &'static str> {
+    let at = |register| layout::port_register(port, register);
+    write32(at(layout::PX_CMD), read32(at(layout::PX_CMD)) & !(layout::CMD_ST | layout::CMD_FRE));
+    wait(at(layout::PX_CMD), |v| !layout::engines_running(v)).map_err(|_| "port_did_not_stop")?;
+    for register in [layout::PX_CLB, layout::PX_CLBU, layout::PX_FB, layout::PX_FBU] {
+        write32(at(register), 0);
+    }
+    Ok(())
+}
+
+/// The HBA and the disk the session found.
+pub(crate) struct Found {
+    version: u32,
+    caps: Capabilities,
+    implemented: u32,
+    port: usize,
+    atapi_ports: u32,
+    pub(crate) identity: Identity,
+}
+
+/// Set AHCI mode, reset the HBA, find the one SATA disk, start its port and
+/// identify it; run `body` on it; stop the port whatever `body` reached.
+fn run<T>(frames: &Frames, body: impl FnOnce(&mut Port, &Identity) -> Result<T, &'static str>) -> Result<(Found, T, u32), &'static str> {
+    let caps = layout::capabilities(read32(layout::REG_CAP));
+    if read32(layout::REG_CAP2) & layout::CAP2_BOH != 0 {
+        return Err("bios_handoff_needed");
+    }
+    if read32(layout::REG_CAP) & layout::CAP_SSS != 0 {
+        return Err("staggered_spin_up");
+    }
+    // AHCI mode, then an HBA reset (AHCI 10.4.3), which stops every port.
+    write32(layout::REG_GHC, layout::GHC_AE);
+    write32(layout::REG_GHC, layout::GHC_AE | layout::GHC_HR);
+    wait(layout::REG_GHC, |v| v & layout::GHC_HR == 0).map_err(|_| "hba_reset_timeout")?;
+    write32(layout::REG_GHC, layout::GHC_AE);
+    if read32(layout::REG_GHC) & (layout::GHC_AE | layout::GHC_IE) != layout::GHC_AE {
+        return Err("ahci_mode_not_set");
+    }
+    write32(layout::REG_IS, u32::MAX);
+    let version = read32(layout::REG_VS);
+    let implemented = read32(layout::REG_PI);
+
+    // The one SATA disk among the ports with a link.
+    let (mut disk, mut atapi_ports) = (None, 0);
+    for port in (0..layout::MAX_PORTS).filter(|&p| implemented & (1 << p) != 0) {
+        if !layout::port_within(port, PAGE_BYTES)
+            || wait(layout::port_register(port, layout::PX_SSTS), layout::link_up).is_err()
+        {
+            continue;
+        }
+        receive(port, frames, caps.wide)?;
+        let signed = wait(layout::port_register(port, layout::PX_TFD), layout::idle).is_ok();
+        let signature = read32(layout::port_register(port, layout::PX_SIG));
+        forget(port)?;
+        match (signed, signature) {
+            (true, layout::SIG_ATA) if disk.is_none() => disk = Some(port),
+            (true, layout::SIG_ATA) => return Err("more_than_one_disk"),
+            (true, layout::SIG_ATAPI) => atapi_ports += 1,
+            _ => {}
+        }
+    }
+    let port = disk.ok_or("no_sata_disk")?;
+    let slots = caps.slots.min(MAX_SLOTS);
+    if slots < BATCH {
+        return Err("too_few_command_slots");
+    }
+    let mut p = Port {
+        port,
+        #[cfg(feature = "ahci-driver-smoke")]
+        slots,
+        frames,
+        commands: 0,
+    };
+    receive(port, frames, caps.wide)?;
+    let outcome = p.start().and_then(|()| {
+        p.require(0, layout::ATA_IDENTIFY, 0, 0, Some((IDENTIFY, 0)), "identify_failed")?;
+        let identity = layout::identify(&frames.page(IDENTIFY)[..SECTOR]).map_err(|_| "identify_unusable")?;
+        let done = body(&mut p, &identity)?;
+        Ok((identity, done))
+    });
+    let stopped = p.stop().and_then(|()| forget(port));
+    let (identity, done) = outcome?;
+    stopped?;
+    Ok((Found { version, caps, implemented, port, atapi_ports, identity }, done, p.commands))
+}
+
+fn quiesce(function: PciAddress, original_command: u16) -> bool {
+    let command = original_command & !COMMAND_BUS_MASTER;
+    config_write_u16(function, PCI_COMMAND, command);
+    (config_read_u32(function, PCI_COMMAND) as u16) == command
+}
+
+pub(crate) fn text<'a>(field: &'a [u8]) -> &'a str {
+    core::str::from_utf8(layout::trimmed(field)).unwrap_or("?")
+}
+
+/// Find and map QEMU's single AHCI function, run `body` on its one SATA
+/// disk, then stop the port, clear bus mastering, return the frames and
+/// unmap ABAR whatever `body` reached. What `body` produced, what was found
+/// and how many commands ran, or None after printing why.
+///
+/// BSP only, interrupts disabled, after the APs park.
+pub(crate) fn session<T>(
+    hhdm: u64,
+    entries: &[&Entry],
+    body: impl FnOnce(&mut Port, &Identity) -> Result<T, &'static str>,
+) -> Option<(Found, T, u32)> {
+    x86_64::instructions::interrupts::disable();
+    let Some(function) = pci::qemu_single_class_on_bus0(AHCI_CLASS) else {
+        fail("no_single_ahci_function");
+        return None;
+    };
+    let config = config_snapshot(function);
+    let dword = |at: usize| u32::from_le_bytes([config[at], config[at + 1], config[at + 2], config[at + 3]]);
+    let (vendor, device) = (dword(0) as u16, (dword(0) >> 16) as u16);
+    let original_command = dword(4) as u16;
+    let bar = dword(ABAR);
+    // A 32-bit memory BAR, assigned and page aligned.
+    let abar = u64::from(bar & !0xf);
+    let refused = if bar & 0x7 != 0 {
+        Some("abar_not_32bit_memory")
+    } else if abar == 0 || abar % PAGE_BYTES as u64 != 0 {
+        Some("abar_not_assigned")
+    } else {
+        None
+    };
+    if let Some(reason) = refused {
+        fail(reason);
+        return None;
+    }
+    // SAFETY: only the BSP changes the page tables; the APs and this CPU's
+    // interrupt handlers never touch them, and no other mapper is live.
+    let Some(mut mapper) = (unsafe { crate::paging::live_mapper(hhdm) }) else {
+        fail("invalid_cr3_or_hhdm");
+        return None;
+    };
+    if let Err(reason) = map_device_page(&mut mapper, hhdm, entries, ABAR_SLOT, abar) {
+        fail(reason);
+        return None;
+    }
+    let frames_before = pmm::statistics().allocated_frames;
+    let Some(mut frames) = Frames::allocate(hhdm) else {
+        let _ = unmap_device_page(&mut mapper, ABAR_SLOT, abar);
+        fail("frame_allocation_failed");
+        return None;
+    };
+    serial::write_fmt(format_args!(
+        "WOLFOS_AHCI_BEGIN bdf={:02x}:{:02x}.{} vendor={:#06x} device={:#06x} abar={:#x} bus_master_was_on={}\n",
+        function.bus,
+        function.device,
+        function.function,
+        vendor,
+        device,
+        abar,
+        u8::from(original_command & COMMAND_BUS_MASTER != 0),
+    ));
+    // Memory decoding and bus mastering on, INTx off, for the proof only.
+    config_write_u16(function, PCI_COMMAND, original_command | COMMAND_MEMORY | COMMAND_BUS_MASTER | COMMAND_INTX_DISABLE);
+    let outcome = run(&frames, body);
+    let quiesced = quiesce(function, original_command);
+    let returned = frames.release() && pmm::statistics().allocated_frames == frames_before;
+    let unmapped = unmap_device_page(&mut mapper, ABAR_SLOT, abar);
+    let reason = match (&outcome, quiesced, returned, unmapped) {
+        (Err(reason), ..) => *reason,
+        (Ok(_), false, ..) => "bus_master_not_cleared",
+        (Ok(_), true, false, _) => "frames_not_returned",
+        (Ok(_), true, true, false) => "unmap_failed",
+        (Ok(_), true, true, true) => {
+            let found = outcome.ok()?;
+            let id = &found.0.identity;
+            serial::write_fmt(format_args!(
+                "WOLFOS_AHCI_HBA version={:#010x} ports={} slots={} s64a={} implemented={:#x} disk_port={} atapi_ports={}\n",
+                found.0.version,
+                found.0.caps.ports,
+                found.0.caps.slots,
+                u8::from(found.0.caps.wide),
+                found.0.implemented,
+                found.0.port,
+                found.0.atapi_ports,
+            ));
+            serial::write_fmt(format_args!(
+                "WOLFOS_AHCI_IDENTIFY serial=\"{}\" model=\"{}\" firmware=\"{}\" sectors={} sector_bytes={}\n",
+                text(&id.serial),
+                text(&id.model),
+                text(&id.firmware),
+                id.sectors,
+                id.sector_bytes,
+            ));
+            return Some(found);
+        }
+    };
+    fail(reason);
+    None
+}
+
+/// One sector of the disk through one polled command: the block device
+/// WolfFS runs on (ADR-0385).
+#[cfg(feature = "ahci-wolffs-smoke")]
+impl Port<'_> {
+    pub(crate) fn read_sector(&mut self, lba: u64, block: &mut [u8]) -> Result<(), &'static str> {
+        let page = self.frames.page(DATA_A);
+        page[..SECTOR].fill(MARK);
+        self.require(0, layout::ATA_READ_DMA_EXT, lba, 1, Some((DATA_A, 0)), "read_failed")?;
+        block.copy_from_slice(&self.frames.page(DATA_A)[..SECTOR]);
+        Ok(())
+    }
+
+    pub(crate) fn write_sector(&mut self, lba: u64, block: &[u8]) -> Result<(), &'static str> {
+        self.frames.page(DATA_C)[..SECTOR].copy_from_slice(block);
+        self.require(1, layout::ATA_WRITE_DMA_EXT, lba, 1, Some((DATA_C, 0)), "write_failed")
+    }
+
+    pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
+        self.require(2, layout::ATA_FLUSH_CACHE_EXT, 0, 0, None, "flush_failed")
+    }
+
+    /// A page the device never transfers into, for the caller's work.
+    pub(crate) fn spare(&self) -> &'static mut [u8; PAGE_BYTES] {
+        self.frames.page(DATA_B)
+    }
+
+    /// The rest of the identify page once IDENTIFY DEVICE is read.
+    pub(crate) fn scratch(&self) -> &'static mut [u8] {
+        &mut self.frames.page(IDENTIFY)[SECTOR..2 * SECTOR]
+    }
+}
+
+#[cfg(feature = "ahci-driver-smoke")]
+fn check_page(page: &[u8; PAGE_BYTES], tag: &[u8; 16], lba: u64, scratch: &mut [u8; PAGE_BYTES]) -> bool {
+    disk_pattern::fill(tag, lba, scratch);
+    page == scratch
+}
+
+#[cfg(feature = "ahci-driver-smoke")]
+struct Exercised {
+    tail_lba: u64,
+    write_lba: u64,
+    refused: Refusal,
+    slot_reads: u32,
+    slots_used: u32,
+}
+
+#[cfg(feature = "ahci-driver-smoke")]
+fn exercise(p: &mut Port, identity: &Identity) -> Result<Exercised, &'static str> {
+    let frames = p.frames;
+    let per_page = u64::from(SECTORS_PER_PAGE);
+    if identity.sectors < 3 * per_page {
+        return Err("disk_too_small");
+    }
+    let scratch = frames.page(DATA_B);
+
+    // The first and the last 4 KiB.
+    let tail_lba = identity.sectors - per_page;
+    for (lba, tag, reason) in [(0, TAG_FIRST, "first_page_mismatch"), (tail_lba, TAG_LAST, "last_page_mismatch")] {
+        frames.page(DATA_A).fill(MARK);
+        p.require(0, layout::ATA_READ_DMA_EXT, lba, SECTORS_PER_PAGE, Some((DATA_A, 0)), "read_failed")?;
+        if !check_page(frames.page(DATA_A), tag, lba, scratch) {
+            return Err(reason);
+        }
+    }
+
+    // Write the second 4 KiB, flush, read it back.
+    let write_lba = per_page;
+    disk_pattern::fill(TAG_WRITE, write_lba, frames.page(DATA_C));
+    p.require(1, layout::ATA_WRITE_DMA_EXT, write_lba, SECTORS_PER_PAGE, Some((DATA_C, 0)), "write_failed")?;
+    p.require(2, layout::ATA_FLUSH_CACHE_EXT, 0, 0, None, "flush_failed")?;
+    frames.page(DATA_A).fill(MARK);
+    p.require(3, layout::ATA_READ_DMA_EXT, write_lba, SECTORS_PER_PAGE, Some((DATA_A, 0)), "readback_failed")?;
+    if frames.page(DATA_A) != frames.page(DATA_C) {
+        return Err("readback_mismatch");
+    }
+
+    // Four reads, one sector each into its own part of DATA_A, in four
+    // slots issued with one PxCI write.
+    frames.page(DATA_A).fill(MARK);
+    for slot in 0..BATCH {
+        let at = slot as usize * SECTOR;
+        p.prepare(slot, layout::ATA_READ_DMA_EXT, u64::from(slot), 1, frames.phys[DATA_A] + at as u64, layout::SECTOR_BYTES)?;
+    }
+    p.issue((1 << BATCH) - 1).map_err(|_| "batch_failed")?;
+    disk_pattern::fill(TAG_FIRST, 0, scratch);
+    let batch_bytes = BATCH as usize * SECTOR;
+    if frames.page(DATA_A)[..batch_bytes] != scratch[..batch_bytes] || frames.page(DATA_A)[batch_bytes..].iter().any(|&b| b != MARK) {
+        return Err("batch_mismatch");
+    }
+
+    // A sector past the end: refused, nothing moved, then the port is
+    // recovered (AHCI 6.2.2.1).
+    frames.page(DATA_C).fill(MARK);
+    let refused = match p.one(0, layout::ATA_READ_DMA_EXT, identity.sectors, 1, Some((DATA_C, 0))) {
+        Ok(()) => return Err("out_of_range_read_accepted"),
+        Err(refusal) => refusal,
+    };
+    let (status, _) = layout::task_file(refused.tfd);
+    if refused.is & layout::IS_TFES == 0 || status & layout::STS_ERR == 0 {
+        return Err("out_of_range_not_a_device_error");
+    }
+    if refused.moved != 0 || frames.page(DATA_C).iter().any(|&b| b != MARK) {
+        return Err("out_of_range_moved_data");
+    }
+    p.stop()?;
+    write32(p.register(layout::PX_CMD), read32(p.register(layout::PX_CMD)) | layout::CMD_FRE);
+    p.start()?;
+
+    // Every slot set up, twice over, after the recovery.
+    let slot_reads = 2 * p.slots + 3;
+    let mut used = 0u32;
+    for n in 0..slot_reads {
+        let slot = n % p.slots;
+        let lba = u64::from(n % SECTORS_PER_PAGE as u32);
+        frames.page(DATA_A)[..SECTOR].fill(MARK);
+        p.require(slot, layout::ATA_READ_DMA_EXT, lba, 1, Some((DATA_A, 0)), "slot_read_failed")?;
+        let at = lba as usize * SECTOR;
+        if frames.page(DATA_A)[..SECTOR] != scratch[at..at + SECTOR] {
+            return Err("slot_read_mismatch");
+        }
+        used |= 1 << slot;
+    }
+    Ok(Exercised { tail_lba, write_lba, refused, slot_reads, slots_used: used.count_ones() })
+}
+
+/// BSP only, interrupts disabled, after the APs park.
+#[cfg(feature = "ahci-driver-smoke")]
+pub fn verify(hhdm: u64, entries: &[&Entry]) -> bool {
+    let Some((_, done, commands)) = session(hhdm, entries, exercise) else {
+        return false;
+    };
+    let (status, error) = layout::task_file(done.refused.tfd);
+    serial::write_fmt(format_args!(
+        "WOLFOS_AHCI_OK hba_reset=1 read_first=1 read_last=1 tail_lba={} write_lba={} flush=1 write_readback=1 batch_depth={} out_of_range_status={:#04x} out_of_range_error={:#04x} out_of_range_dma=0 recovered=1 slot_reads={} slots_used={} commands={} stopped=1 bus_master_left=0 frames_returned=1 unmapped=1\n",
+        done.tail_lba,
+        done.write_lba,
+        BATCH,
+        status,
+        error,
+        done.slot_reads,
+        done.slots_used,
+        commands,
+    ));
+    true
+}

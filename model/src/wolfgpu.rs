@@ -307,6 +307,18 @@ impl<const R: usize, const Q: usize> Gpu<R, Q> {
         revoked
     }
 
+    /// Whether WolfGPU has let go of the resource `handle` named: it is
+    /// neither live nor waiting for a fence, so memory behind it may be
+    /// reused. A handle that was never issued names nothing held.
+    pub fn released(&self, handle: Handle) -> bool {
+        match self.slots.get(usize::from(handle.slot)) {
+            Some(slot) if slot.generation == handle.generation => {
+                !matches!(slot.state, State::Live { .. } | State::Retiring { .. })
+            }
+            _ => true,
+        }
+    }
+
     /// Resources not yet free: live, retiring or spent.
     pub fn in_use(&self) -> usize {
         self.slots.iter().filter(|slot| slot.state != State::Free).count()

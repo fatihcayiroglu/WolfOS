@@ -13,8 +13,9 @@
 //! the header length are accepted only as far as stated in `Ipv4::parse`.
 //!
 //! `Host` answers the traffic an address owner must answer, ARP requests
-//! and ICMP echo requests for its own address, and hands UDP datagrams for
-//! its own address to the caller. It never answers a broadcast or multicast
+//! and ICMP echo requests for its own address, and hands UDP datagrams and
+//! TCP segments for its own address to the caller (`tcp` reads the latter,
+//! ADR-0386). It never answers a broadcast or multicast
 //! source, and never answers a packet sent to a broadcast address.
 
 
@@ -44,6 +45,8 @@ pub const IPV4_HEADER: usize = 20;
 /// IPv4 protocol numbers (`IPPROTO_ICMP`, `IPPROTO_UDP`).
 pub const PROTO_ICMP: u8 = 1;
 pub const PROTO_UDP: u8 = 17;
+/// IPv4 protocol number of TCP (`IPPROTO_TCP`).
+pub const PROTO_TCP: u8 = 6;
 /// `frag_off` bits (`IP_DF`, `IP_MF`, `IP_OFFSET`).
 const IP_DF: u16 = 0x4000;
 const IP_MF: u16 = 0x2000;
@@ -565,6 +568,9 @@ pub enum Handled<'a> {
     Send(usize),
     /// A UDP datagram for this host.
     Datagram { from: Ipv4Addr, udp: Udp<'a> },
+    /// A TCP segment for this host, as the IPv4 packet carried it: its
+    /// checksum and header are for `tcp::Segment::parse` to check.
+    Segment { from: Ipv4Addr, bytes: &'a [u8] },
 }
 
 /// One IPv4 address on one Ethernet interface.
@@ -663,6 +669,7 @@ impl Host {
                 Ok(udp) => Handled::Datagram { from: ip.source, udp },
                 Err(error) => Handled::Dropped(error),
             },
+            PROTO_TCP => Handled::Segment { from: ip.source, bytes: ip.payload },
             _ => Handled::Ignored,
         }
     }
@@ -1222,7 +1229,7 @@ mod tests {
         damaged[ETH_HEADER + 8] ^= 1;
         assert_eq!(host.handle(&damaged, &mut out), Handled::Dropped(Error::BadChecksum));
         // Other protocols and EtherTypes are ignored.
-        let packet = ipv4_packet(6, &[0; 20]);
+        let packet = ipv4_packet(47, &[0; 20]);
         assert_eq!(host.handle(&frame(ME, PEER, ETHERTYPE_IPV4, &packet), &mut out), Handled::Ignored);
         assert_eq!(host.handle(&frame(ME, PEER, 0x86dd, &[0; 40]), &mut out), Handled::Ignored);
         assert_eq!(host.handle(&[0u8; 10], &mut out), Handled::Dropped(Error::Truncated));
@@ -1249,6 +1256,23 @@ mod tests {
         fragment[6] = 0x20;
         reseal(&mut fragment);
         assert_eq!(host.handle(&frame(ME, PEER, ETHERTYPE_IPV4, &fragment), &mut out), Handled::Dropped(Error::Fragment));
+    }
+
+    #[test]
+    fn a_host_hands_tcp_for_it_to_the_caller_unread() {
+        let mut host = Host::new(ME, MY_IP);
+        let mut out = [0u8; 1514];
+        let segment = [7u8; 24];
+        let packet = ipv4_packet(PROTO_TCP, &segment);
+        assert_eq!(
+            host.handle(&frame(ME, PEER, ETHERTYPE_IPV4, &packet), &mut out),
+            Handled::Segment { from: PEER_IP, bytes: &segment }
+        );
+        // Not to this host's address: ignored as any other packet is.
+        let mut elsewhere = packet.clone();
+        elsewhere[19] ^= 1;
+        reseal(&mut elsewhere);
+        assert_eq!(host.handle(&frame(ME, PEER, ETHERTYPE_IPV4, &elsewhere), &mut out), Handled::Ignored);
     }
 
     #[test]
